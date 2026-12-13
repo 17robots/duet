@@ -4938,6 +4938,26 @@ select {
   margin-top: 2px;
 }
 
+.settings-nav-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px 6px;
+}
+
+.open-config-btn {
+  color: var(--text-muted);
+}
+
+.open-config-btn:hover {
+  color: var(--text);
+}
+
+.open-config-arrow {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
 [data-theme="paper"] .t3-think-trigger:hover,
 [data-theme="paper"] .t3-fbtn:hover {
   background: rgba(15, 23, 42, 0.05);

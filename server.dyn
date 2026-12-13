@@ -139,6 +139,15 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
   })
 }
 
+fn api_config_open(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := open_file_in_editor(arena, app.eng.config_path)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<OpenConfigResponse>(response, status, res)
+}
+
 fn api_workflows(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -936,12 +945,13 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [54]http.Route<ServerApp> = [
+  routes: [55]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
     http.get<ServerApp>("/api/config", api_config_get),
     http.post<ServerApp>("/api/config", api_config_save),
+    http.post<ServerApp>("/api/config/open", api_config_open),
     http.get<ServerApp>("/api/settings", api_settings_get),
     http.put<ServerApp>("/api/settings", api_settings_save),
     http.get<ServerApp>("/api/connections", api_connections_list),

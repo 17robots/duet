@@ -220,6 +220,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source }),
     }),
+  configOpen: () =>
+    jsonFetch<{ ok: boolean; editor: string; path: string; error: string }>("/api/config/open", {
+      method: "POST",
+      body: "{}",
+    }),
   skillsList: (dir = ".") =>
     jsonFetch<SkillInfo[]>(`/api/skills?dir=${encodeURIComponent(dir)}`),
   skillRead: (name: string, dir = ".") =>

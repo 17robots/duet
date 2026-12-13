@@ -345,6 +345,13 @@ struct SaveConfigResponse {
   providers: []ProviderStatus,
 }
 
+struct OpenConfigResponse {
+  ok: bool,
+  editor: []const u8,
+  path: []const u8,
+  error: []const u8,
+}
+
 struct SkillInfo {
   name: []const u8,
   description: []const u8,

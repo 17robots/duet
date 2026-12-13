@@ -647,3 +647,94 @@ fn save_uploaded_image(arena: *mem.Arena, name: []const u8, data_b64: []const u8
     size: decoded.len,
   }
 }
+
+fn is_tui_editor(name: []const u8) bool {
+  return bytes.equal(name, "vi") ||
+    bytes.equal(name, "vim") ||
+    bytes.equal(name, "nvim") ||
+    bytes.equal(name, "nano") ||
+    bytes.equal(name, "hx") ||
+    bytes.equal(name, "helix") ||
+    bytes.equal(name, "micro")
+}
+
+fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResponse {
+  target := rel_or_abs
+  if !bytes.starts_with(target, "/") {
+    pwd := process.environment_or(arena, "PWD", "")
+    if pwd.len > 0 {
+      target = strings.format(arena, "{}/{}", pwd, target)
+    }
+  }
+
+  candidates: [9][]const u8 = [
+    process.environment_or(arena, "VISUAL", ""),
+    process.environment_or(arena, "EDITOR", ""),
+    "zed",
+    "code",
+    "cursor",
+    "subl",
+    "codium",
+    "xdg-open",
+    "open",
+  ]
+  chosen_exe: []const u8 = ""
+  chosen_name: []const u8 = ""
+  for cand, idx in candidates {
+    if cand.len == 0 { continue }
+    if idx == 1 && is_tui_editor(cand) { continue }
+    empty_b: []u8
+    found := process.find_executable(arena, cand) catch { break empty_b }
+    if found.len > 0 {
+      chosen_exe = found
+      chosen_name = cand
+      break
+    }
+  }
+  if chosen_exe.len == 0 {
+    return OpenConfigResponse{
+      ok: false,
+      path: target,
+      error: "no desktop text editor or xdg-open found on PATH",
+    }
+  }
+
+  argv: [2][]const u8 = [chosen_exe, target]
+  spawn_arena := mem.arena_alloc(0)
+  env := inherit_environment(spawn_arena)
+  dev_null := fs.open("/dev/null") catch {
+    break fs.File{}
+  }
+  redir := process.Redirect{}
+  if fs.is_open(&dev_null) {
+    redir = process.redirect(dev_null.descriptor)
+  }
+  defer {
+    if fs.is_open(&dev_null) { fs.close(&dev_null) }
+  }
+  _ = process.spawn(
+    spawn_arena,
+    chosen_exe,
+    argv[..],
+    process.Options{
+      input: redir,
+      output: redir,
+      error: redir,
+      environment: env,
+      group: true,
+    },
+  ) catch err {
+    mem.arena_release(spawn_arena)
+    return OpenConfigResponse{
+      ok: false,
+      editor: chosen_name,
+      path: target,
+      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+    }
+  }
+  return OpenConfigResponse{
+    ok: true,
+    editor: chosen_name,
+    path: target,
+  }
+}

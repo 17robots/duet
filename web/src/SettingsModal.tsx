@@ -39,8 +39,7 @@ export type SettingsTabId =
   | "vcs"
   | "connections"
   | "schedules"
-  | "keys"
-  | "config";
+  | "keys";
 
 const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
   "Workspaces",
@@ -345,10 +344,26 @@ export function SettingsModal(props: SettingsModalProps) {
       title: "Keybinds",
       sub: "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces.",
     },
-    config: {
-      title: "Advanced · duet.dcf",
-      sub: "Validated via schemas/providers.schema.dcf with zero-restart hot reload.",
-    },
+  };
+
+  const openConfigInEditor = async () => {
+    setSaveMsg(null);
+    try {
+      const res = await api.configOpen();
+      if (res.ok) {
+        setSaveMsg({
+          ok: true,
+          text: `Opened ${(res.path || "duet.dcf").split("/").pop()} in ${res.editor}`,
+        });
+      } else {
+        setSaveMsg({ ok: false, text: res.error || "Could not open config file" });
+      }
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Could not open config file",
+      });
+    }
   };
 
   return (
@@ -432,21 +447,18 @@ export function SettingsModal(props: SettingsModalProps) {
                 <IconKeyboard size={13} />
                 <span>Keybinds</span>
               </button>
+              <div class="spacer" />
+              <div class="settings-nav-divider" />
               <button
                 type="button"
-                class={`settings-nav-btn ${tab() === "config" ? "active" : ""}`}
-                onClick={() => setTab("config")}
+                class="settings-nav-btn open-config-btn"
+                title={`Open ${cfg()?.path || "duet.dcf"} in your text editor`}
+                onClick={() => void openConfigInEditor()}
               >
                 <IconFileCode size={13} />
-                <span>duet.dcf</span>
+                <span>Open Config</span>
+                <span class="open-config-arrow">↗</span>
               </button>
-              <div class="spacer" />
-              <div class="settings-foot-meta">
-                <span title={cfg()?.path || "duet.dcf"}>
-                  {(cfg()?.path || "duet.dcf").split("/").pop()}
-                </span>
-                <span>:{cfg()?.port || 4321}</span>
-              </div>
             </aside>
 
             {/* Right content pane */}
@@ -1418,37 +1430,6 @@ export function SettingsModal(props: SettingsModalProps) {
                       </div>
                     )}
                   </For>
-                </div>
-              </Show>
-
-              {/* Tab 7: Raw duet.dcf editor */}
-              <Show when={tab() === "config"}>
-                <div class="settings-config-wrap">
-                  <textarea
-                    class="dcf-editor settings-dcf-editor"
-                    spellcheck={false}
-                    value={cfgSource()}
-                    onInput={(e) => setCfgSource(e.currentTarget.value)}
-                  />
-                  <div class="settings-config-foot">
-                    <span class="tp-tag">schemas/providers.schema.dcf</span>
-                    <div class="spacer" />
-                    <button
-                      type="button"
-                      class="chrome-btn"
-                      onClick={() => void loadConfig()}
-                    >
-                      Revert
-                    </button>
-                    <button
-                      type="button"
-                      class="primary-btn"
-                      disabled={saving()}
-                      onClick={() => void saveConfigSource(cfgSource())}
-                    >
-                      {saving() ? "Validating…" : "Validate & Save"}
-                    </button>
-                  </div>
                 </div>
               </Show>
             </section>
