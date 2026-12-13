@@ -256,7 +256,7 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ws-slash {
@@ -389,7 +389,7 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .chrome-btn:hover {
@@ -486,7 +486,7 @@ select {
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ws-dot-add:hover {
@@ -508,7 +508,7 @@ select {
   opacity: 0;
   pointer-events: none;
   transform: translateX(-4px);
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ws-dot-tip small {
@@ -534,11 +534,11 @@ select {
 @keyframes zen-in {
   from {
     opacity: 0.72;
-    transform: scale(0.992);
+    transform: translate3d(0, 3px, 0);
   }
   to {
     opacity: 1;
-    transform: scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -587,6 +587,7 @@ select {
   padding: 12px 24px 28px 4px;
   overflow-x: auto;
   overflow-y: hidden;
+  contain: strict;
 }
 
 .niri-col {
@@ -906,7 +907,7 @@ select {
   cursor: pointer;
   display: grid;
   place-items: center;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .niri-tail-add.term {
@@ -943,7 +944,7 @@ select {
   background: rgba(255, 255, 255, 0.16);
   cursor: pointer;
   padding: 0;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .mini-bar.w-narrow {
@@ -987,17 +988,16 @@ select {
   overflow-y: auto;
   padding: 22px 28px 48px 14px;
   background: #16171b;
-  animation: overview-in 130ms var(--ease-snap);
+  contain: strict;
+  animation: overview-in 85ms var(--ease-snap);
 }
 
 @keyframes overview-in {
   from {
     opacity: 0;
-    transform: scale(1.026);
   }
   to {
     opacity: 1;
-    transform: scale(1);
   }
 }
 
@@ -1067,7 +1067,7 @@ select {
 .ov-window-slot:hover {
   transform: translateY(-2px);
   outline-color: rgba(255, 255, 255, 0.34);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.52);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.48);
 }
 
 .ov-window-slot.focused {
@@ -1137,7 +1137,7 @@ select {
   cursor: pointer;
   display: grid;
   place-items: center;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ov-empty-frame:hover,
@@ -1158,7 +1158,7 @@ select {
   display: grid;
   place-items: center;
   opacity: 0.55;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ov-add-slot:hover {
@@ -1210,7 +1210,7 @@ select {
 
 .thread-pane.focused {
   border-color: var(--focus-ring);
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
 }
 
 .thread-pane.status-border-waiting_approval {
@@ -1229,7 +1229,7 @@ select {
   gap: 10px;
 }
 
-.tp-header:has(.glass-menu) {
+.tp-header.has-menu {
   z-index: 65;
 }
 
@@ -1270,7 +1270,7 @@ select {
 
 .thread-pane.focused .tp-actions,
 .thread-pane:hover .tp-actions,
-.tp-actions:has(.glass-menu) {
+.tp-actions.has-menu {
   opacity: 1;
 }
 
@@ -1288,7 +1288,7 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .icon-btn:hover {
@@ -1326,7 +1326,7 @@ select {
   font-size: 11.5px;
   color: var(--text-muted);
   cursor: pointer;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .dag-pill:hover {
@@ -2082,7 +2082,7 @@ button.msg-att-chip:hover,
   display: flex;
   flex-direction: column;
   gap: 3px;
-  transition: all var(--dur-ui) var(--ease);
+  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .preset-chip:hover {
@@ -2140,6 +2140,7 @@ button.msg-att-chip:hover,
   place-items: center;
   z-index: 80;
   padding: 20px;
+  contain: strict;
 }
 
 .modal-card {
@@ -2148,7 +2149,8 @@ button.msg-att-chip:hover,
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 15px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.56);
+  contain: layout style;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2187,7 +2189,7 @@ button.msg-att-chip:hover,
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .lab-lang-pill:hover {
@@ -2437,7 +2439,7 @@ button.msg-att-chip:hover,
   padding: 2px 8px;
   border-radius: 5px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .md-run-btn:hover:not(:disabled) {
@@ -2648,7 +2650,7 @@ button.msg-att-chip:hover,
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .diff-tab:hover {
@@ -2832,7 +2834,7 @@ button.msg-att-chip:hover,
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .pr-card:hover {
@@ -3122,11 +3124,11 @@ button.msg-att-chip:hover,
 @keyframes menuIn {
   from {
     opacity: 0;
-    transform: translateY(2px) scale(0.988);
+    transform: translate3d(0, 2px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -3193,17 +3195,16 @@ button.msg-att-chip:hover,
 .glass-menu {
   padding: 6px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.095);
-  background: rgba(15, 17, 23, 0.96);
-  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #11131a;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 14px 36px rgba(0, 0, 0, 0.58),
-    0 2px 8px rgba(0, 0, 0, 0.35);
+    0 10px 24px rgba(0, 0, 0, 0.52);
   display: flex;
   flex-direction: column;
   gap: 3px;
-  animation: menuIn 85ms var(--ease-snap);
+  contain: layout style;
+  animation: menuIn 70ms var(--ease-snap);
 }
 
 .spawn-menu {
@@ -3359,7 +3360,7 @@ button.msg-att-chip:hover,
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .ws-manage-btn:hover {
@@ -3498,7 +3499,7 @@ button.msg-att-chip:hover,
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .composer-pill.quiet {
@@ -3577,12 +3578,13 @@ button.msg-att-chip:hover,
    SETTINGS MODAL (Alt+,)
    ============================================================ */
 .glass-dialog {
-  background: rgba(15, 17, 23, 0.97);
+  background: #101219;
   border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 24px 64px rgba(0, 0, 0, 0.68);
-  animation: menuIn 95ms var(--ease-snap);
+    0 14px 32px rgba(0, 0, 0, 0.6);
+  contain: layout style;
+  animation: menuIn 75ms var(--ease-snap);
 }
 
 .modal-card.settings-card {
@@ -3626,7 +3628,7 @@ button.msg-att-chip:hover,
   color: var(--text-muted);
   font-size: 12.5px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .settings-nav-btn:hover {
@@ -3882,7 +3884,7 @@ button.msg-att-chip:hover,
   font-family: var(--mono);
   font-size: 11px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .keybind-btn:hover {
@@ -4043,7 +4045,7 @@ button.msg-att-chip:hover,
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .side-badge-pill:hover {
@@ -4335,7 +4337,7 @@ button.msg-att-chip:hover,
   gap: 6px;
   cursor: pointer;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .side-dock-pill:hover,
@@ -4552,7 +4554,7 @@ button.msg-att-chip:hover,
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .seg-btn:hover {
@@ -5036,44 +5038,44 @@ button.conn-badge.clickable:hover {
 @keyframes colSlideIn {
   from {
     opacity: 0;
-    transform: translateY(4px) scale(0.994);
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes glassPop {
   from {
     opacity: 0;
-    transform: translateY(-2px) scale(0.985);
+    transform: translate3d(0, -2px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes trayExpand {
   from {
     opacity: 0;
-    transform: translateY(-2px);
+    transform: translate3d(0, -2px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes turnFadeIn {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translate3d(0, 3px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -5100,25 +5102,25 @@ button.conn-badge.clickable:hover {
 }
 
 [data-motion="smooth"] .niri-col {
-  animation: colSlideIn 125ms var(--ease-snap) both;
+  animation: colSlideIn 95ms var(--ease-snap) both;
 }
 
 [data-motion="smooth"] .glass-menu,
 [data-motion="smooth"] .glass-dialog {
-  animation: glassPop 90ms var(--ease-snap) both;
+  animation: glassPop 70ms var(--ease-snap) both;
 }
 
 [data-motion="smooth"] .msg-turn,
 [data-motion="smooth"] .msg-user,
 [data-motion="smooth"] .subagent-card {
-  animation: turnFadeIn 105ms var(--ease) both;
+  animation: turnFadeIn 85ms var(--ease) both;
 }
 
 [data-motion="smooth"] .t3-think-drawer,
 [data-motion="smooth"] .t3-live-peek,
 [data-motion="smooth"] .subagent-body,
 [data-motion="smooth"] .turn-diff-box {
-  animation: trayExpand 95ms var(--ease-snap) both;
+  animation: trayExpand 75ms var(--ease-snap) both;
 }
 
 .shimmer-text {
@@ -5645,11 +5647,10 @@ button.conn-badge.clickable:hover {
 .glass-dialog {
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.09);
-  background: rgba(15, 17, 23, 0.98);
+  background: #101219;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.075),
-    0 0 0 1px rgba(0, 0, 0, 0.35),
-    0 24px 64px rgba(0, 0, 0, 0.68);
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 12px 28px rgba(0, 0, 0, 0.56);
 }
 
 .modal-card.settings-card {
@@ -5757,7 +5758,7 @@ button.conn-badge.clickable:hover {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .settings-close-btn:hover {
@@ -5906,12 +5907,10 @@ button.conn-badge.clickable:hover {
   padding: 5px;
   border-radius: 13px;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(14, 16, 22, 0.97);
-  backdrop-filter: blur(8px);
+  background: #11131a;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.075),
-    0 0 0 1px rgba(0, 0, 0, 0.32),
-    0 16px 40px rgba(0, 0, 0, 0.6);
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 10px 22px rgba(0, 0, 0, 0.52);
   gap: 2px;
 }
 
@@ -6113,7 +6112,7 @@ kbd {
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .accent-swatch:hover {
@@ -6273,7 +6272,7 @@ kbd {
   color: var(--text-muted);
   font-size: 10.5px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .preset-chip:hover {
@@ -6436,7 +6435,7 @@ kbd {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .conn-act-btn:hover:not(:disabled) {
@@ -6477,7 +6476,7 @@ kbd {
   justify-content: center;
   cursor: pointer;
   opacity: 0.45;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .conn-row-wrap:hover .conn-del-btn {
@@ -7008,7 +7007,7 @@ kbd {
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .settled-dock-pill:hover,
@@ -7134,7 +7133,7 @@ kbd {
   background: rgba(255, 255, 255, 0.035);
   color: var(--text-muted);
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .usage-pill.clickable:hover,
@@ -7241,7 +7240,7 @@ kbd {
   color: var(--text-muted);
   font-size: 10.5px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .ov-sweep-btn:hover {
@@ -7670,8 +7669,7 @@ kbd {
   z-index: 35;
   border-radius: 10px;
   border: 1.5px dashed var(--accent);
-  background: rgba(15, 19, 28, 0.88);
-  backdrop-filter: blur(8px);
+  background: rgba(15, 19, 28, 0.94);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -7783,8 +7781,8 @@ kbd {
   padding: 12px;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(14, 16, 22, 0.98);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  background: #101219;
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.6);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -7838,7 +7836,7 @@ kbd {
   font-size: 11px;
   font-weight: 580;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .toast-undo-btn:hover {
@@ -7915,7 +7913,7 @@ kbd {
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: all var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .preset-w-btn:hover {

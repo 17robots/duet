@@ -164,7 +164,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ provider, model }),
     }),
-  discovery: () => jsonFetch<DiscoveryResponse>("/api/discovery"),
+  discovery: (refresh = false) =>
+    jsonFetch<DiscoveryResponse>(refresh ? "/api/discovery?refresh=1" : "/api/discovery"),
   discoveryCheckUpdates: () =>
     jsonFetch<DiscoveryResponse>("/api/discovery/check-updates", {
       method: "POST",

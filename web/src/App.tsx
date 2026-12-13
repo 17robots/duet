@@ -1294,7 +1294,7 @@ export function App() {
   createEffect(
     () => wsMenuOpen() && wsCreateOpen(),
     (open) => {
-      if (open) setTimeout(() => wsInputRef?.focus(), 20);
+      if (open) requestAnimationFrame(() => wsInputRef?.focus());
     },
   );
 

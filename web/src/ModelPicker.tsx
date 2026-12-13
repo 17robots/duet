@@ -115,7 +115,7 @@ export function ModelPicker(props: ModelPickerProps) {
         setQuery("");
         return;
       }
-      setTimeout(() => searchRef?.focus(), 20);
+      requestAnimationFrame(() => searchRef?.focus());
       const onDocClick = (e: MouseEvent) => {
         if (rootRef && !rootRef.contains(e.target as Node)) {
           setOpen(false);

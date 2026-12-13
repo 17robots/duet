@@ -713,7 +713,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       onMouseDown={() => props.onFocus()}
     >
       {/* Clean single-line T3 header with explicit status badge + Side Chat & Focus controls */}
-      <header class="tp-header">
+      <header class={`tp-header ${sideMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
           <Show when={props.sideOf}>
             {(s) => (
@@ -888,7 +888,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
 
         <Show when={!props.overviewMode}>
-          <div class="tp-actions">
+          <div class={`tp-actions ${sideMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
             <Show when={props.sideOf && latestOutputText()}>
               <button
                 type="button"

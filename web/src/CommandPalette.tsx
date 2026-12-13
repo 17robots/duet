@@ -155,7 +155,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       if (shouldFocus) {
         setQuery("");
         setSearchHits([]);
-        setTimeout(() => inputRef?.focus(), 20);
+        requestAnimationFrame(() => inputRef?.focus());
       }
     },
   );

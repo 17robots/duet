@@ -209,10 +209,12 @@ export function SettingsModal(props: SettingsModalProps) {
     } catch {}
   };
 
-  const loadDiscovery = async (checkUpdates = false) => {
+  const loadDiscovery = async (checkUpdates = false, forceRefresh = false) => {
     if (checkUpdates) setCheckingUpdates(true);
     try {
-      const res = checkUpdates ? await api.discoveryCheckUpdates() : await api.discovery();
+      const res = checkUpdates
+        ? await api.discoveryCheckUpdates()
+        : await api.discovery(forceRefresh);
       setDiscoveredTools(res.tools);
       if (checkUpdates) {
         const avail = res.tools.filter((t) => t.update_available).length;
@@ -808,7 +810,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       title="Re-probe provider availability and auth status"
                       onClick={() => {
                         void refreshProvidersList();
-                        void loadDiscovery(false);
+                        void loadDiscovery(false, true);
                       }}
                     >
                       Refresh

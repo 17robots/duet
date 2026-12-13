@@ -600,12 +600,52 @@ fn api_jj_action(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<JjActionResponse>(response, status, res)
 }
 
+fn parse_i64_decimal(s: []const u8) i64 {
+  v: i64 = 0
+  for i in 0..s.len {
+    ch := s[i]
+    if ch >= '0' && ch <= '9' {
+      v = v * 10 + (ch - '0')
+    }
+  }
+  return v
+}
+
+fn get_cached_vcs_tools(eng: *Engine, arena: *mem.Arena, force: bool) VcsToolsStatus {
+  now := unix_ms()
+  if !force {
+    ts_str := get_setting_raw(eng, arena, "vcs_tools_cache_ts", "0")
+    ts := parse_i64_decimal(ts_str)
+    if ts > 0 && now - ts < 300000 {
+      raw := get_setting_raw(eng, arena, "vcs_tools_cache_json", "")
+      if raw.len > 2 {
+        parsed := json.unmarshal<VcsToolsStatus>(arena, raw) catch {
+          break VcsToolsStatus{}
+        }
+        if parsed.git_available || parsed.jj_available || parsed.ssh_available || parsed.gh_available {
+          return parsed
+        }
+      }
+    }
+  }
+  tools := detect_vcs_tools(arena)
+  empty_b: []u8
+  encoded := json.marshal<VcsToolsStatus>(arena, tools) catch { break empty_b }
+  if encoded.len > 2 {
+    set_setting_raw(eng, "vcs_tools_cache_json", encoded)
+    set_setting_raw(eng, "vcs_tools_cache_ts", strings.format_i64(arena, now))
+  }
+  return tools
+}
+
 fn api_connections_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  ref_buf: [16]u8
+  force := bytes.equal(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
   payload := ConnectionsListResponse{
     connections: list_connections(app.eng, arena),
-    tools: detect_vcs_tools(arena),
+    tools: get_cached_vcs_tools(app.eng, arena, force),
   }
   try send_json_value<ConnectionsListResponse>(response, 200, payload)
 }
@@ -802,15 +842,41 @@ fn api_run_resume(response: *http.Response, request: *const http.Request, app: *
 fn api_discovery_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  ref_buf: [16]u8
+  force := bytes.equal(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
+  now := unix_ms()
+  if !force {
+    ts_str := get_setting_raw(app.eng, arena, "discovery_cache_ts", "0")
+    ts := parse_i64_decimal(ts_str)
+    if ts > 0 && now - ts < 300000 {
+      cached := get_setting_raw(app.eng, arena, "discovery_cache_json", "")
+      if cached.len > 2 {
+        try http.json(response, 200, cached)
+        return
+      }
+    }
+  }
   res := run_discovery(app.eng, arena, false)
-  try send_json_value<DiscoveryResponse>(response, 200, res)
+  encoded := json.marshal<DiscoveryResponse>(arena, res) catch {
+    try send_json_value<DiscoveryResponse>(response, 200, res)
+    return
+  }
+  set_setting_raw(app.eng, "discovery_cache_json", encoded)
+  set_setting_raw(app.eng, "discovery_cache_ts", strings.format_i64(arena, now))
+  try http.json(response, 200, encoded)
 }
 
 fn api_discovery_check_updates(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   res := run_discovery(app.eng, arena, true)
-  try send_json_value<DiscoveryResponse>(response, 200, res)
+  encoded := json.marshal<DiscoveryResponse>(arena, res) catch {
+    try send_json_value<DiscoveryResponse>(response, 200, res)
+    return
+  }
+  set_setting_raw(app.eng, "discovery_cache_json", encoded)
+  set_setting_raw(app.eng, "discovery_cache_ts", strings.format_i64(arena, unix_ms()))
+  try http.json(response, 200, encoded)
 }
 
 fn api_discovery_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
