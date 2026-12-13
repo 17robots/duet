@@ -1,34 +1,31 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconChevronDown, IconSparkles, IconTerminal } from "./icons";
+import { IconChevronDown, IconTerminal } from "./icons";
 import type { EventRecord } from "./types";
 
-interface NormalizedActivity {
+interface TimelineEntry {
   key: string;
   category: "thought" | "command" | "tool";
-  rawKind: string;
   text: string;
   ts: number;
 }
 
-function normalizeActivities(events: EventRecord[]): NormalizedActivity[] {
-  const out: NormalizedActivity[] = [];
+function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
+  const out: TimelineEntry[] = [];
   for (const ev of events) {
     const isCommand =
       ev.kind === "command" ||
       (ev.kind === "tool" && ev.text.trim().startsWith("$ "));
-    const category: NormalizedActivity["category"] =
+    const category: TimelineEntry["category"] =
       ev.kind === "thought" ? "thought" : isCommand ? "command" : "tool";
 
-    // Coalesce consecutive streamed thought deltas cleanly into readable paragraphs.
+    // Merge consecutive streamed thought chunks smoothly into cohesive reasoning blocks
     const prev = out[out.length - 1];
     if (category === "thought" && prev && prev.category === "thought") {
-      // If both look like full sentences/paragraphs separated by >120ms, add a newline;
-      // otherwise concatenate streaming token deltas smoothly.
       const needsBreak =
         ev.ts - prev.ts > 220 &&
         prev.text.length > 24 &&
         /[.!?:\n]$/.test(prev.text.trim());
-      prev.text = needsBreak ? `${prev.text}\n\n${ev.text}` : `${prev.text}${prev.text.endsWith(" ") || ev.text.startsWith(" ") || ev.text.startsWith("\n") ? "" : ""}${ev.text}`;
+      prev.text = needsBreak ? `${prev.text}\n\n${ev.text}` : `${prev.text}${ev.text}`;
       prev.ts = ev.ts;
       continue;
     }
@@ -36,7 +33,6 @@ function normalizeActivities(events: EventRecord[]): NormalizedActivity[] {
     out.push({
       key: `${ev.id}-${category}`,
       category,
-      rawKind: ev.kind,
       text: ev.text,
       ts: ev.ts,
     });
@@ -44,10 +40,14 @@ function normalizeActivities(events: EventRecord[]): NormalizedActivity[] {
   return out;
 }
 
-function formatRelTime(ts: number, baseMs: number): string {
-  if (!ts || !baseMs || ts < baseMs) return "";
-  const sec = (ts - baseMs) / 1000;
-  return `+${sec.toFixed(1)}s`;
+function formatWorkedDuration(startMs: number, endMs: number, nowMs: number): string {
+  if (!startMs) return "";
+  const end = endMs > 0 ? endMs : nowMs;
+  const sec = Math.max(0, (end - startMs) / 1000);
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}m ${s}s`;
 }
 
 export interface ActivityWindowProps {
@@ -61,13 +61,26 @@ export interface ActivityWindowProps {
 }
 
 export function ActivityWindow(props: ActivityWindowProps) {
-  const [open, setOpen] = createSignal(Boolean(props.defaultOpen));
+  const [expanded, setExpanded] = createSignal(Boolean(props.defaultOpen));
+  const [userToggled, setUserToggled] = createSignal(false);
   const [taller, setTaller] = createSignal(false);
-  const [filter, setFilter] = createSignal<"all" | "thought" | "command" | "tool">("all");
+  const [filter, setFilter] = createSignal<"all" | "thought" | "command">("all");
   const [copiedKey, setCopiedKey] = createSignal("");
   let scrollRef: HTMLDivElement | undefined;
+  let livePeekRef: HTMLDivElement | undefined;
 
-  const items = createMemo(() => normalizeActivities(props.events));
+  // T3 Code behavior: auto-collapse into quiet "Worked for X.Xs" once finished
+  // unless the user manually toggled it open.
+  createEffect(
+    () => props.running,
+    (isRunning, prev) => {
+      if (prev === true && !isRunning && !userToggled()) {
+        setExpanded(false);
+      }
+    },
+  );
+
+  const items = createMemo(() => normalizeTimeline(props.events));
   const thoughtCount = createMemo(() => items().filter((i) => i.category === "thought").length);
   const cmdCount = createMemo(() => items().filter((i) => i.category === "command").length);
   const toolCount = createMemo(() => items().filter((i) => i.category === "tool").length);
@@ -75,56 +88,64 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const visibleItems = createMemo(() => {
     const f = filter();
     if (f === "all") return items();
-    return items().filter((i) => i.category === f);
+    if (f === "thought") return items().filter((i) => i.category === "thought");
+    return items().filter((i) => i.category === "command" || i.category === "tool");
   });
 
-  const baseTs = createMemo(() => props.startedAt || props.events[0]?.ts || 0);
+  const elapsed = createMemo(() =>
+    formatWorkedDuration(props.startedAt ?? 0, props.finishedAt ?? 0, props.nowMs ?? Date.now()),
+  );
 
-  const elapsedLabel = createMemo(() => {
-    if (!props.startedAt) return "";
-    const end = props.finishedAt && props.finishedAt > 0 ? props.finishedAt : props.nowMs ?? Date.now();
-    const sec = Math.max(0, (end - props.startedAt) / 1000);
-    if (sec < 60) return `${sec.toFixed(1)}s`;
-    return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
-  });
-
-  const summaryText = createMemo(() => {
-    const parts: string[] = [];
-    if (thoughtCount() > 0) {
-      parts.push(`${thoughtCount()} ${thoughtCount() === 1 ? "thought" : "thoughts"}`);
+  const activeHeadline = createMemo(() => {
+    const list = items();
+    const last = list[list.length - 1];
+    if (props.running) {
+      if (last?.category === "command") {
+        const clean = last.text.replace(/^\$\s*/, "");
+        return `Running ${clean.length > 42 ? `${clean.slice(0, 42)}…` : clean}`;
+      }
+      if (last?.category === "tool") {
+        return last.text.length > 46 ? `${last.text.slice(0, 46)}…` : last.text;
+      }
+      return "Thinking…";
     }
+    const dur = elapsed();
+    const head = dur ? `Worked for ${dur}` : "Thought process";
+    const meta: string[] = [];
+    if (thoughtCount() > 0) {
+      meta.push(`${thoughtCount()} ${thoughtCount() === 1 ? "thought" : "thoughts"}`);
+    }
+    const actionCount = cmdCount() + toolCount();
     if (cmdCount() > 0) {
-      parts.push(`${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
+      meta.push(`${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
     }
     if (toolCount() > 0) {
-      parts.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
+      meta.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
+    } else if (actionCount === 0 && thoughtCount() === 0) {
+      meta.push(`${items().length} steps`);
     }
-    if (parts.length === 0) return `${items().length} events`;
-    return parts.join(" · ");
+    return meta.length > 0 ? `${head} · ${meta.join(" · ")}` : head;
   });
 
-  const latestSnippet = createMemo(() => {
-    const list = items();
-    if (list.length === 0) return "";
-    const last = list[list.length - 1];
-    const line = last.text.replace(/\s+/g, " ").trim();
-    return line.length > 78 ? `${line.slice(0, 78)}…` : line;
-  });
-
-  // Auto-scroll activity window while open and streaming
+  // Auto-scroll live peek or expanded window while streaming
   createEffect(
-    () => [open(), visibleItems().length, props.events.length] as const,
+    () => [expanded(), visibleItems().length, props.events.length] as const,
     ([isOpen]) => {
-      if (!isOpen || !scrollRef) return;
       requestAnimationFrame(() => {
-        if (!scrollRef) return;
-        const dist = scrollRef.scrollHeight - scrollRef.scrollTop - scrollRef.clientHeight;
-        if (dist < 120 || props.running) {
-          scrollRef.scrollTop = scrollRef.scrollHeight;
+        const el = isOpen ? scrollRef : livePeekRef;
+        if (!el) return;
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (dist < 100 || props.running) {
+          el.scrollTop = el.scrollHeight;
         }
       });
     },
   );
+
+  const toggleOpen = () => {
+    setUserToggled(true);
+    setExpanded((v) => !v);
+  };
 
   const copyText = (key: string, text: string) => {
     const clean = text.replace(/^\$\s+/, "");
@@ -132,104 +153,91 @@ export function ActivityWindow(props: ActivityWindowProps) {
     setCopiedKey(key);
     window.setTimeout(() => {
       if (copiedKey() === key) setCopiedKey("");
-    }, 1200);
-  };
-
-  const copyAll = () => {
-    const dump = visibleItems()
-      .map((i) => `[${i.category}] ${i.text}`)
-      .join("\n");
-    void navigator.clipboard?.writeText(dump);
-    setCopiedKey("__all");
-    window.setTimeout(() => {
-      if (copiedKey() === "__all") setCopiedKey("");
-    }, 1200);
+    }, 1100);
   };
 
   return (
     <Show when={items().length > 0}>
-      <div class={`act-win ${open() ? "open" : ""} ${props.running ? "live" : ""} ${props.compact ? "compact" : ""}`}>
+      <div class={`t3-think ${expanded() ? "open" : ""} ${props.running ? "live" : ""} ${props.compact ? "compact" : ""}`}>
+        {/* Whisper-quiet inline T3 Code disclosure line */}
         <button
           type="button"
-          class="act-win-head"
-          onClick={() => setOpen((v) => !v)}
+          class="t3-think-trigger"
+          onClick={() => toggleOpen()}
         >
-          <span class={`act-win-ico ${props.running ? "live" : ""}`}>
-            <Show when={props.running} fallback={<IconSparkles size={12} />}>
-              <span class="mini-spinner" />
-            </Show>
-          </span>
-          <span class={`act-win-title ${props.running ? "shimmer-text" : ""}`}>
-            {props.running ? "Thinking & Running" : "Thought & Activity"}
-          </span>
-          <span class="act-win-meta">{summaryText()}</span>
-          <Show when={elapsedLabel()}>
-            <span class="act-win-dur">{elapsedLabel()}</span>
+          <Show when={props.running}>
+            <span class="mini-spinner" />
           </Show>
-          <span class="spacer" />
-          <span class={`act-win-chev ${open() ? "open" : ""}`}>
-            <IconChevronDown size={12} />
+          <span class={`t3-think-label ${props.running ? "shimmer-text" : ""}`}>
+            {activeHeadline()}
+          </span>
+          <Show when={props.running && elapsed()}>
+            <span class="t3-think-dur">{elapsed()}</span>
+          </Show>
+          <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
+            <IconChevronDown size={11} />
           </span>
         </button>
 
-        <Show when={!open() && latestSnippet()}>
-          <div class="act-win-preview" onClick={() => setOpen(true)}>
-            {latestSnippet()}
+        {/* Live compact scrolling peek while actively thinking/running (when not manually expanded) */}
+        <Show when={props.running && !expanded()}>
+          <div
+            ref={(el) => {
+              livePeekRef = el;
+            }}
+            class="t3-live-peek"
+            onClick={() => toggleOpen()}
+            title="Click to expand full thinking & commands log"
+          >
+            <For each={items().slice(-4)} keyed={(it) => it.key}>
+              {(item) => (
+                <div class={`t3-peek-line kind-${item().category}`}>
+                  <Show when={item().category === "command"}>
+                    <span class="t3-peek-glyph">$</span>
+                  </Show>
+                  <span>{item().text.replace(/^\$\s*/, "")}</span>
+                </div>
+              )}
+            </For>
           </div>
         </Show>
 
-        <Show when={open()}>
-          <div class="act-win-panel">
-            <div class="act-win-toolbar">
-              <div class="act-win-tabs">
+        {/* Expanded quiet scrollable chronological trace */}
+        <Show when={expanded()}>
+          <div class="t3-think-drawer">
+            <div class="t3-think-bar">
+              <div class="t3-think-filters">
                 <button
                   type="button"
-                  class={`act-tab ${filter() === "all" ? "active" : ""}`}
+                  class={`t3-fbtn ${filter() === "all" ? "active" : ""}`}
                   onClick={() => setFilter("all")}
                 >
-                  All ({items().length})
+                  All
                 </button>
                 <Show when={thoughtCount() > 0}>
                   <button
                     type="button"
-                    class={`act-tab ${filter() === "thought" ? "active" : ""}`}
+                    class={`t3-fbtn ${filter() === "thought" ? "active" : ""}`}
                     onClick={() => setFilter("thought")}
                   >
                     Thinking ({thoughtCount()})
                   </button>
                 </Show>
-                <Show when={cmdCount() > 0}>
+                <Show when={cmdCount() + toolCount() > 0}>
                   <button
                     type="button"
-                    class={`act-tab ${filter() === "command" ? "active" : ""}`}
+                    class={`t3-fbtn ${filter() === "command" ? "active" : ""}`}
                     onClick={() => setFilter("command")}
                   >
-                    Commands ({cmdCount()})
-                  </button>
-                </Show>
-                <Show when={toolCount() > 0}>
-                  <button
-                    type="button"
-                    class={`act-tab ${filter() === "tool" ? "active" : ""}`}
-                    onClick={() => setFilter("tool")}
-                  >
-                    Tools ({toolCount()})
+                    Commands &amp; tools ({cmdCount() + toolCount()})
                   </button>
                 </Show>
               </div>
-              <div class="act-win-tools">
+              <div class="t3-think-actions">
                 <button
                   type="button"
-                  class="act-mini-btn"
-                  title="Copy activity log"
-                  onClick={() => copyAll()}
-                >
-                  {copiedKey() === "__all" ? "Copied" : "Copy"}
-                </button>
-                <button
-                  type="button"
-                  class={`act-mini-btn ${taller() ? "active" : ""}`}
-                  title={taller() ? "Compact height" : "Expand taller"}
+                  class="t3-fbtn"
+                  title={taller() ? "Compact height" : "Expand scrollable window"}
                   onClick={() => setTaller((v) => !v)}
                 >
                   {taller() ? "↕ Compact" : "↕ Taller"}
@@ -241,7 +249,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
               ref={(el) => {
                 scrollRef = el;
               }}
-              class={`act-win-scroll ${taller() ? "tall" : ""}`}
+              class={`t3-think-scroll ${taller() ? "tall" : ""}`}
             >
               <For each={visibleItems()} keyed={(it) => it.key}>
                 {(item) => (
@@ -251,22 +259,20 @@ export function ActivityWindow(props: ActivityWindowProps) {
                       <Show
                         when={item().category === "command"}
                         fallback={
-                          <div class="act-item act-tool">
-                            <span class="act-badge tool">tool</span>
-                            <span class="act-tool-text">{item().text}</span>
-                            <span class="act-ts">{formatRelTime(item().ts, baseTs())}</span>
+                          <div class="t3-step-row tool">
+                            <span class="t3-step-dot" />
+                            <span class="t3-step-text">{item().text}</span>
                           </div>
                         }
                       >
-                        <div class="act-item act-cmd">
-                          <span class="act-cmd-ico">
+                        <div class="t3-step-row cmd">
+                          <span class="t3-cmd-ico">
                             <IconTerminal size={11} />
                           </span>
-                          <code class="act-cmd-code">{item().text}</code>
-                          <span class="act-ts">{formatRelTime(item().ts, baseTs())}</span>
+                          <code class="t3-cmd-text">{item().text}</code>
                           <button
                             type="button"
-                            class="act-copy-cmd"
+                            class="t3-copy-btn"
                             title="Copy command"
                             onClick={() => copyText(item().key, item().text)}
                           >
@@ -276,13 +282,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
                       </Show>
                     }
                   >
-                    <div class="act-item act-thought">
-                      <div class="act-thought-head">
-                        <span class="act-badge thought">thinking</span>
-                        <span class="act-ts">{formatRelTime(item().ts, baseTs())}</span>
-                      </div>
-                      <div class="act-thought-body">{item().text}</div>
-                    </div>
+                    <div class="t3-thought-prose">{item().text}</div>
                   </Show>
                 )}
               </For>

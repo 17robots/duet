@@ -330,8 +330,8 @@ export function SettingsModal(props: SettingsModalProps) {
       sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
     },
     vcs: {
-      title: "Version Control (jj & Git)",
-      sub: "Configure Jujutsu (jj) and Git isolation workspaces, base revisions, and safe op-restore rewind.",
+      title: "VCS",
+      sub: "Configure version control isolation workspaces, base revisions, and per-turn rewind.",
     },
     connections: {
       title: "Connections",
@@ -397,7 +397,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 }}
               >
                 <IconBranch size={13} />
-                <span>VCS · jj &amp; Git</span>
+                <span>VCS</span>
               </button>
               <button
                 type="button"
@@ -823,64 +823,22 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 3: VCS (Jujutsu jj & Git) */}
+              {/* Tab 3: VCS (with Jujutsu & Git subsections) */}
               <Show when={tab() === "vcs"}>
                 <div class="settings-scroll">
-                  <div class="vcs-tools-grid">
-                    <div class={`settings-prov-card ${tools().jj_available ? "active" : ""}`}>
-                      <div class="settings-prov-top">
-                        <span class={tools().jj_available ? "t-dot ok" : "t-dot"} />
-                        <strong>Jujutsu (jj)</strong>
-                        <span class="spacer" />
-                        <span class="tp-tag">
-                          {tools().jj_available ? "Detected" : "Not found"}
-                        </span>
-                      </div>
-                      <div class="settings-prov-detail">
-                        {tools().jj_version || "Install jj for native workspaces & op-restore rewind."}
-                      </div>
-                    </div>
-                    <div class={`settings-prov-card ${tools().git_available ? "active" : ""}`}>
-                      <div class="settings-prov-top">
-                        <span class={tools().git_available ? "t-dot ok" : "t-dot"} />
-                        <strong>Git</strong>
-                        <span class="spacer" />
-                        <span class="tp-tag">
-                          {tools().git_available ? "Detected" : "Not found"}
-                        </span>
-                      </div>
-                      <div class="settings-prov-detail">
-                        {tools().git_version || "git not detected on PATH."}
-                      </div>
-                    </div>
-                    <div class={`settings-prov-card ${tools().gh_available ? "active" : ""}`}>
-                      <div class="settings-prov-top">
-                        <span class={tools().gh_available ? "t-dot ok" : "t-dot"} />
-                        <strong>GitHub CLI (gh)</strong>
-                        <span class="spacer" />
-                        <span class="tp-tag">
-                          {tools().gh_available ? "Detected" : "Optional"}
-                        </span>
-                      </div>
-                      <div class="settings-prov-detail">
-                        {tools().gh_version || "Install gh to browse & review Pull Requests in Alt+D."}
-                      </div>
-                    </div>
-                  </div>
-
                   <div class="settings-section-card">
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Preferred VCS Backend</strong>
+                        <strong>Preferred Backend</strong>
                         <div class="settings-prov-detail">
-                          Auto prefers <code>jj workspace add</code> &amp; <code>jj op restore</code> whenever <code>.jj/</code> is present, falling back to Git worktrees.
+                          Auto detects <code>.jj/</code> first and falls back to Git in Git-only repositories.
                         </div>
                       </div>
                       <div class="segmented-group">
                         {[
-                          { id: "auto", label: "Auto (.jj first)" },
-                          { id: "jj", label: "Jujutsu (jj)" },
-                          { id: "git", label: "Git only" },
+                          { id: "auto", label: "Auto" },
+                          { id: "jj", label: "jj" },
+                          { id: "git", label: "Git" },
                         ].map((opt) => (
                           <button
                             type="button"
@@ -895,42 +853,9 @@ export function SettingsModal(props: SettingsModalProps) {
 
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Default Base Revision / Branch</strong>
-                        <div class="settings-prov-detail">
-                          Optional base ref passed to <code>jj workspace add -r</code> (e.g. <code>trunk()</code> or <code>main</code>). Leave blank to branch from <code>@</code>.
-                        </div>
-                      </div>
-                      <div style="display:flex; gap:6px; align-items:center;">
-                        <input
-                          class="settings-path-input small"
-                          type="text"
-                          placeholder="trunk() / main"
-                          value={appSettings().vcs_base_ref}
-                          onInput={(e) =>
-                            setAppSettings((s) => ({ ...s, vcs_base_ref: e.currentTarget.value }))
-                          }
-                          onBlur={() =>
-                            void persistAppSettings({ vcs_base_ref: appSettings().vcs_base_ref })
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Rewind Strategy</strong>
-                        <div class="settings-prov-detail">
-                          In <code>jj</code> repos, every agent step records the pre-turn operation ID so <code>↺ Rewind</code> safely restores exact repo state via <code>jj op restore</code>.
-                        </div>
-                      </div>
-                      <span class="status-pill st-ok">jj op restore · git checkout</span>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
                         <strong>Auto-cleanup Isolated Workspaces</strong>
                         <div class="settings-prov-detail">
-                          Prompt or clean up temporary <code>.duet/workspaces</code> when archiving threads.
+                          Clean up temporary isolated checkouts under <code>.duet/</code> when archiving threads.
                         </div>
                       </div>
                       <button
@@ -944,6 +869,83 @@ export function SettingsModal(props: SettingsModalProps) {
                       >
                         {appSettings().vcs_auto_cleanup ? "Enabled" : "Disabled"}
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Subsection: Jujutsu (jj) */}
+                  <div class="menu-section-label">Jujutsu (jj)</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div style="min-width:0;">
+                        <div style="display:flex; align-items:center; gap:7px;">
+                          <span class={tools().jj_available ? "t-dot ok" : "t-dot"} />
+                          <strong>jj CLI</strong>
+                          <span class="tp-tag">
+                            {tools().jj_available ? "Detected" : "Not found"}
+                          </span>
+                        </div>
+                        <div class="settings-prov-detail vcs-ver-line">
+                          {tools().jj_version || "Install jj for native workspaces & op-restore rewind."}
+                        </div>
+                      </div>
+                      <span class="status-pill st-ok">jj workspace · op restore</span>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Base Revision</strong>
+                        <div class="settings-prov-detail">
+                          Optional revset passed to <code>jj workspace add -r</code> (e.g. <code>trunk()</code>). Leave blank to branch from <code>@</code>.
+                        </div>
+                      </div>
+                      <input
+                        class="settings-path-input small"
+                        type="text"
+                        placeholder="trunk()"
+                        value={appSettings().vcs_base_ref}
+                        onInput={(e) =>
+                          setAppSettings((s) => ({ ...s, vcs_base_ref: e.currentTarget.value }))
+                        }
+                        onBlur={() =>
+                          void persistAppSettings({ vcs_base_ref: appSettings().vcs_base_ref })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {/* Subsection: Git */}
+                  <div class="menu-section-label">Git</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div style="min-width:0;">
+                        <div style="display:flex; align-items:center; gap:7px;">
+                          <span class={tools().git_available ? "t-dot ok" : "t-dot"} />
+                          <strong>Git CLI</strong>
+                          <span class="tp-tag">
+                            {tools().git_available ? "Detected" : "Not found"}
+                          </span>
+                        </div>
+                        <div class="settings-prov-detail vcs-ver-line">
+                          {tools().git_version || "git not detected on PATH."}
+                        </div>
+                      </div>
+                      <span class="tp-tag">git worktree · git checkout</span>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div style="min-width:0;">
+                        <div style="display:flex; align-items:center; gap:7px;">
+                          <span class={tools().gh_available ? "t-dot ok" : "t-dot"} />
+                          <strong>GitHub CLI (gh)</strong>
+                          <span class="tp-tag">
+                            {tools().gh_available ? "Detected" : "Optional"}
+                          </span>
+                        </div>
+                        <div class="settings-prov-detail vcs-ver-line">
+                          {tools().gh_version || "Install gh to browse & review Pull Requests in Alt+D."}
+                        </div>
+                      </div>
+                      <span class="tp-tag">Pull Requests</span>
                     </div>
                   </div>
                 </div>
