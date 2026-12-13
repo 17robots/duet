@@ -542,4 +542,6 @@ export interface NiriColumn {
   width: ColumnWidthPreset;
   /** Niri toggle-column-tabbed-display: overlap windows in this column with a tab rail. */
   tabbed?: boolean;
+  /** Collapsed in-place on the Niri strip as a slim vertical spine. */
+  collapsed?: boolean;
 }

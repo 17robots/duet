@@ -136,6 +136,11 @@ export interface CommandPaletteProps {
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
   onOpenSettledDrawer?: () => void;
+  onGoHome?: () => void;
+  onToggleCollapse?: () => void;
+  onMinimizeToDock?: () => void;
+  onToggleScratchpad?: () => void;
+  onJumpAttention?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -368,6 +373,81 @@ export function CommandPalette(props: CommandPaletteProps) {
           props.onCycleWidth();
         },
       },
+      ...(props.onGoHome
+        ? [
+            {
+              id: "act-go-home",
+              group: "Actions",
+              title: "Jump to Home Row (No Project)",
+              sub: "Project-free scratchpad & general chats at top of stack",
+              shortcut: "Alt+0",
+              run: () => {
+                props.onClose();
+                props.onGoHome?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleScratchpad
+        ? [
+            {
+              id: "act-scratchpad",
+              group: "Actions",
+              title: "Toggle Floating Scratchpad",
+              sub: "Quick overlay chat & terminal over any workspace",
+              shortcut: "Alt+`",
+              run: () => {
+                props.onClose();
+                props.onToggleScratchpad?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleCollapse
+        ? [
+            {
+              id: "act-collapse-spine",
+              group: "Actions",
+              title: "Collapse / Expand Column Spine",
+              sub: "Shrink focused column into a slim vertical spine on the strip",
+              shortcut: "Alt+M",
+              run: () => {
+                props.onClose();
+                props.onToggleCollapse?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onMinimizeToDock
+        ? [
+            {
+              id: "act-minimize-dock",
+              group: "Actions",
+              title: "Minimize Thread to Bottom Dock",
+              sub: "Hide thread from strip without settling or archiving it",
+              shortcut: "Alt+Shift+M",
+              run: () => {
+                props.onClose();
+                props.onMinimizeToDock?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onJumpAttention
+        ? [
+            {
+              id: "act-jump-attention",
+              group: "Actions",
+              title: "Jump to Next Thread Needing Attention",
+              sub: "Cycle across workspaces to approval gates, failures, or finished runs",
+              shortcut: "Alt+U",
+              run: () => {
+                props.onClose();
+                props.onJumpAttention?.();
+              },
+            },
+          ]
+        : []),
       ...(props.onOpenSettledDrawer
         ? [
             {

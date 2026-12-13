@@ -1,4 +1,5 @@
 export type KeybindActionId =
+  | "goHome"
   | "wsDown"
   | "wsUp"
   | "moveWsDown"
@@ -14,6 +15,8 @@ export type KeybindActionId =
   | "consumeOrExpelLeft"
   | "consumeOrExpelRight"
   | "toggleTabbed"
+  | "toggleCollapse"
+  | "minimizeToDock"
   | "cycleWidth"
   | "consumeRight"
   | "expelPane"
@@ -21,6 +24,8 @@ export type KeybindActionId =
   | "newChat"
   | "stackNewChat"
   | "sideChat"
+  | "toggleScratchpad"
+  | "jumpAttention"
   | "newTerminal"
   | "openFiles"
   | "openDiff"
@@ -40,6 +45,7 @@ export interface KeybindMeta {
 
 export const KEYBIND_DEFS: KeybindMeta[] = [
   // Workspaces
+  { id: "goHome", group: "Workspaces", label: "Jump to Home row (no project)", defaultChord: "Alt+0" },
   { id: "wsDown", group: "Workspaces", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
   { id: "wsUp", group: "Workspaces", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
   { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
@@ -57,6 +63,8 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "consumeOrExpelLeft", group: "Columns", label: "Stack into left column / expel left", defaultChord: "Alt+[" },
   { id: "consumeOrExpelRight", group: "Columns", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
   { id: "toggleTabbed", group: "Columns", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
+  { id: "toggleCollapse", group: "Columns", label: "Collapse / expand column to spine", defaultChord: "Alt+M" },
+  { id: "minimizeToDock", group: "Columns", label: "Minimize thread to bottom dock", defaultChord: "Alt+Shift+M" },
   { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
   { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
   { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
@@ -66,6 +74,8 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
   { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
+  { id: "toggleScratchpad", group: "Open & Views", label: "Toggle floating Scratchpad", defaultChord: "Alt+`" },
+  { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
@@ -185,6 +195,7 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   if (keyToken === "/" && e.code === "Slash") return true;
   if (keyToken === "-" && e.code === "Minus") return true;
   if (keyToken === "=" && e.code === "Equal") return true;
+  if (keyToken === "`" && e.code === "Backquote") return true;
   return false;
 }
 

@@ -201,6 +201,9 @@ export interface ThreadPaneProps {
   onExpel: () => void;
   onSpawnRight: () => void;
   onSpawnSideChat: (prefill?: string, turnContext?: string) => void;
+  projectFree?: boolean;
+  onCollapseColumn?: () => void;
+  onMinimizeToDock?: () => void;
   onMinimizeSideChat?: () => void;
   onRestoreSideChat?: (sideId: string) => void;
   onMinimizeSpecificSideChat?: (sideId: string) => void;
@@ -924,6 +927,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                 —
               </button>
             </Show>
+            <Show when={!props.sideOf && (props.onCollapseColumn || props.onMinimizeToDock)}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Collapse to spine (Alt+M) · Shift+click to minimize to dock (Alt+Shift+M)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.shiftKey && props.onMinimizeToDock) {
+                    props.onMinimizeToDock();
+                  } else if (props.onCollapseColumn) {
+                    props.onCollapseColumn();
+                  } else {
+                    props.onMinimizeToDock?.();
+                  }
+                }}
+              >
+                —
+              </button>
+            </Show>
             <Show when={isActiveRun()}>
               <button
                 type="button"
@@ -1061,15 +1083,45 @@ export function ThreadPane(props: ThreadPaneProps) {
                   class="glass-menu thread-more-menu"
                   onMouseDown={(e) => e.stopPropagation()}
                 >
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => void openShipDrawer()}
-                  >
-                    <IconGitPr size={13} />
-                    <span class="menu-row-label">Ship (Commit / PR)</span>
-                    <kbd>/ship</kbd>
-                  </button>
+                  <Show when={!props.projectFree}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => void openShipDrawer()}
+                    >
+                      <IconGitPr size={13} />
+                      <span class="menu-row-label">Ship (Commit / PR)</span>
+                      <kbd>/ship</kbd>
+                    </button>
+                  </Show>
+                  <Show when={props.onCollapseColumn}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onCollapseColumn?.();
+                      }}
+                    >
+                      <span class="menu-glyph">⇥</span>
+                      <span class="menu-row-label">Collapse to spine</span>
+                      <kbd>Alt+M</kbd>
+                    </button>
+                  </Show>
+                  <Show when={props.onMinimizeToDock}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onMinimizeToDock?.();
+                      }}
+                    >
+                      <span class="menu-glyph">—</span>
+                      <span class="menu-row-label">Minimize to dock</span>
+                      <kbd>Alt+⇧M</kbd>
+                    </button>
+                  </Show>
                   <button
                     type="button"
                     class="menu-row"

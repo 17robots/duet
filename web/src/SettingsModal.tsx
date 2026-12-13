@@ -673,7 +673,7 @@ export function SettingsModal(props: SettingsModalProps) {
     },
     keys: {
       title: "Keybinds",
-      sub: "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces.",
+      sub: "Click any shortcut to rebind it (saved automatically). Alt+0 jumps Home; Alt+1–9 jumps to project workspaces.",
     },
   };
 
@@ -1418,17 +1418,18 @@ export function SettingsModal(props: SettingsModalProps) {
                     <div class="ws-slim-rows">
                       <For each={props.workspaces} keyed={(ws) => ws}>
                         {(ws, i) => {
+                          const isHome = () => ws() === "home";
                           const preset = () => parsedPresets()[ws()] ?? { dev_cmd: "", preview_url: "" };
                           const hasPreset = () => Boolean(preset().dev_cmd.trim() || preset().preview_url.trim());
                           const isExpanded = () => expandedWsPreset() === ws();
                           return (
-                            <div class={`ws-slim-item ${isExpanded() ? "expanded" : ""}`}>
+                            <div class={`ws-slim-item ${isExpanded() ? "expanded" : ""} ${isHome() ? "is-home" : ""}`}>
                               <div class="ws-slim-row">
                                 <div class="ws-slim-order">
                                   <button
                                     type="button"
                                     class="ws-ord-btn"
-                                    disabled={i() === 0}
+                                    disabled={isHome() || i() <= (props.workspaces[0] === "home" ? 1 : 0)}
                                     title="Move up"
                                     onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
                                   >
@@ -1437,7 +1438,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class="ws-ord-btn"
-                                    disabled={i() === props.workspaces.length - 1}
+                                    disabled={isHome() || i() === props.workspaces.length - 1}
                                     title="Move down"
                                     onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
                                   >
@@ -1446,23 +1447,32 @@ export function SettingsModal(props: SettingsModalProps) {
                                 </div>
 
                                 <span class="ws-slim-name">
-                                  <span class="ws-slim-slash">/</span>
-                                  <span>{ws()}</span>
+                                  <span class="ws-slim-slash">{isHome() ? "⌂" : "/"}</span>
+                                  <span>{isHome() ? "Home" : ws()}</span>
                                 </span>
 
-                                <input
-                                  class="ws-slim-path"
-                                  type="text"
-                                  placeholder=". (server root)"
-                                  title="Project root directory"
-                                  value={props.workspaceDirs[ws()] ?? "."}
-                                  onInput={(e) =>
-                                    props.onSetWorkspaceDir(ws(), e.currentTarget.value)
+                                <Show
+                                  when={!isHome()}
+                                  fallback={
+                                    <span class="ws-slim-home-note">
+                                      Project-free scratch &amp; general chats · Alt+0
+                                    </span>
                                   }
-                                />
+                                >
+                                  <input
+                                    class="ws-slim-path"
+                                    type="text"
+                                    placeholder=". (server root)"
+                                    title="Project root directory"
+                                    value={props.workspaceDirs[ws()] ?? "."}
+                                    onInput={(e) =>
+                                      props.onSetWorkspaceDir(ws(), e.currentTarget.value)
+                                    }
+                                  />
+                                </Show>
 
                                 <div class="ws-slim-actions">
-                                  <Show when={props.onLaunchWorkspacePreset && hasPreset()}>
+                                  <Show when={!isHome() && props.onLaunchWorkspacePreset && hasPreset()}>
                                     <button
                                       type="button"
                                       class="ws-icon-btn accent"
@@ -1475,20 +1485,22 @@ export function SettingsModal(props: SettingsModalProps) {
                                       ▶
                                     </button>
                                   </Show>
-                                  <button
-                                    type="button"
-                                    class={`ws-preset-pill ${hasPreset() ? "configured" : ""} ${isExpanded() ? "active" : ""}`}
-                                    title="Configure startup dev command & preview URL"
-                                    onClick={() =>
-                                      setExpandedWsPreset(isExpanded() ? null : ws())
-                                    }
-                                  >
-                                    <Show when={hasPreset()}>
-                                      <span class="ws-preset-dot" />
-                                    </Show>
-                                    <span>Dev</span>
-                                  </button>
-                                  <Show when={props.onRemoveWorkspace && props.workspaces.length > 1}>
+                                  <Show when={!isHome()}>
+                                    <button
+                                      type="button"
+                                      class={`ws-preset-pill ${hasPreset() ? "configured" : ""} ${isExpanded() ? "active" : ""}`}
+                                      title="Configure startup dev command & preview URL"
+                                      onClick={() =>
+                                        setExpandedWsPreset(isExpanded() ? null : ws())
+                                      }
+                                    >
+                                      <Show when={hasPreset()}>
+                                        <span class="ws-preset-dot" />
+                                      </Show>
+                                      <span>Dev</span>
+                                    </button>
+                                  </Show>
+                                  <Show when={!isHome() && props.onRemoveWorkspace && props.workspaces.length > 1}>
                                     <button
                                       type="button"
                                       class="ws-icon-btn danger ws-del-btn"

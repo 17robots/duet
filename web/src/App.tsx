@@ -64,8 +64,14 @@ import type {
 } from "./types";
 
 const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
-const BASE_WORKSPACES = ["main", "review"];
+const HOME_WS = "home";
+const BASE_WORKSPACES = [HOME_WS, "main", "review"];
 const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
+
+function ensureHomeAtTop(list: string[]): string[] {
+  const rest = list.filter((w) => w && w !== HOME_WS);
+  return [HOME_WS, ...(rest.length > 0 ? rest : ["main"])];
+}
 
 interface SavedLayout {
   workspaces: string[];
@@ -75,6 +81,8 @@ interface SavedLayout {
   workspaceDirs?: Record<string, string>;
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
   minimizedSideIds?: string[];
+  minimizedThreadIds?: string[];
+  scratchpadRunId?: string | null;
 }
 
 function loadSavedLayout(): SavedLayout | null {
@@ -146,20 +154,21 @@ export function App() {
   const savedLayout = loadSavedLayout();
 
   // Niri workspaces (vertical) -> horizontal strip of columns (restored from localStorage)
+  // "home" is always pinned at index 0 as a project-free row for general & scratch chats.
   const [workspaces, setWorkspaces] = createSignal<string[]>(
-    savedLayout?.workspaces?.length ? savedLayout.workspaces : BASE_WORKSPACES,
+    ensureHomeAtTop(savedLayout?.workspaces?.length ? savedLayout.workspaces : BASE_WORKSPACES),
   );
   const [activeWorkspace, setActiveWorkspace] = createSignal<string>(
     savedLayout?.activeWorkspace || "main",
   );
   const [columnsByWs, setColumnsByWs] = createSignal<Record<string, NiriColumn[]>>(
-    savedLayout?.columnsByWs ?? { main: [], review: [] },
+    { [HOME_WS]: [], ...(savedLayout?.columnsByWs ?? { main: [], review: [] }) },
   );
   const [focusedColByWs, setFocusedColByWs] = createSignal<Record<string, string>>(
     savedLayout?.focusedColByWs ?? {},
   );
   const [workspaceDirs, setWorkspaceDirs] = createSignal<Record<string, string>>(
-    savedLayout?.workspaceDirs ?? { main: ".", review: "." },
+    { ...(savedLayout?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" },
   );
   const [sideMeta, setSideMeta] = createSignal<
     Record<string, { parentRunId: string; parentTitle: string }>
@@ -167,7 +176,27 @@ export function App() {
   const [minimizedSideIds, setMinimizedSideIds] = createSignal<string[]>(
     savedLayout?.minimizedSideIds ?? [],
   );
+  const [minimizedThreadIds, setMinimizedThreadIds] = createSignal<string[]>(
+    savedLayout?.minimizedThreadIds ?? [],
+  );
   const [sideDockOpen, setSideDockOpen] = createSignal(false);
+  const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
+
+  // Floating Scratchpad (Alt+`) — overlays any workspace without disturbing tiled columns
+  const [scratchpadOpen, setScratchpadOpen] = createSignal(false);
+  const [scratchpadTab, setScratchpadTab] = createSignal<"chat" | "term">("chat");
+  const [scratchpadRunId, setScratchpadRunId] = createSignal<string | null>(
+    savedLayout?.scratchpadRunId ?? null,
+  );
+  const [scratchpadTermId, setScratchpadTermId] = createSignal<string | null>(null);
+  const [scratchpadPrompt, setScratchpadPrompt] = createSignal("");
+  const [scratchpadModel, setScratchpadModel] = createSignal("");
+  const [scratchpadProvider, setScratchpadProvider] = createSignal("");
+  const [scratchpadSending, setScratchpadSending] = createSignal(false);
+  const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
+  const [homeQuickSending, setHomeQuickSending] = createSignal(false);
+  const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
+  const [railPeekOpen, setRailPeekOpen] = createSignal(false);
   const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
     localStorage.getItem("duet.notify") === "1",
   );
@@ -470,7 +499,27 @@ export function App() {
     }
   };
 
-  const workspaceDirOf = (ws: string) => (workspaceDirs()[ws] ?? ".").trim() || ".";
+  const isHomeWorkspace = (ws: string) => ws === HOME_WS;
+
+  const workspaceDirOf = (ws: string) => {
+    if (ws === HOME_WS) return "";
+    return (workspaceDirs()[ws] ?? ".").trim() || ".";
+  };
+
+  const goToWorkspace = (ws: string) => {
+    ensureWorkspaceRegistered(ws);
+    setActiveWorkspace(ws);
+    setWsMenuOpen(false);
+    setWsCreateOpen(false);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    const cols = columnsByWs()[ws] ?? [];
+    if (cols.length > 0) {
+      glideToColumn(focusedColByWs()[ws] ?? cols[cols.length - 1].id);
+    }
+  };
+
+  const goHome = () => goToWorkspace(HOME_WS);
 
   const createAndSwitchWorkspace = (rawName: string, rawDir = "") => {
     const clean = rawName
@@ -498,9 +547,13 @@ export function App() {
   };
 
   const removeWorkspace = (ws: string) => {
+    if (ws === HOME_WS) {
+      showError("Home is pinned at the top of the workspace stack.");
+      return;
+    }
     const curList = workspaces();
-    if (curList.length <= 1) {
-      showError("Keep at least one workspace.");
+    if (curList.length <= 2) {
+      showError("Keep at least one project workspace.");
       return;
     }
     const idx = curList.indexOf(ws);
@@ -661,7 +714,7 @@ export function App() {
     initCmd = "",
   ) => {
     ensureWorkspaceRegistered(ws);
-    const dir = cwd ?? workspaceDirOf(ws);
+    const dir = (cwd ?? workspaceDirOf(ws)) || ".";
     try {
       const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30, ssh_target: sshTarget });
       const colId = makeColId();
@@ -709,7 +762,7 @@ export function App() {
 
   const spawnFilesColumn = (ws = activeWorkspace(), dir?: string, initialPath = "", initialLine = 0) => {
     ensureWorkspaceRegistered(ws);
-    const resolvedDir = dir ?? workspaceDirOf(ws);
+    const resolvedDir = (dir ?? workspaceDirOf(ws)) || ".";
     const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setFilesPanesMap((prev) => ({
@@ -738,7 +791,7 @@ export function App() {
 
   const spawnDiffColumn = (ws = activeWorkspace(), dir?: string) => {
     ensureWorkspaceRegistered(ws);
-    const resolvedDir = dir ?? workspaceDirOf(ws);
+    const resolvedDir = (dir ?? workspaceDirOf(ws)) || ".";
     const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
@@ -1013,7 +1066,9 @@ export function App() {
   };
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
-    const minSet = new Set(minimizedSideIds());
+    const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
+    const spRun = scratchpadRunId();
+    if (spRun) minSet.add(spRun);
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
     const activeIds = new Set(activeRuns.map((r) => r.id));
 
@@ -1039,7 +1094,7 @@ export function App() {
 
     const wsSet = new Set(workspaces());
     for (const r of activeRuns) wsSet.add(r.workspace || "main");
-    const wsList = Array.from(wsSet);
+    const wsList = ensureHomeAtTop(Array.from(wsSet));
     setWorkspaces(wsList);
 
     setColumnsByWs((prev) => {
@@ -1198,6 +1253,270 @@ export function App() {
 
   const minimizedSideChats = createMemo(() => allWorkspaceSideChats().filter((s) => s.minimized));
 
+  const toggleCollapseColumn = (colId: string, ws = activeWorkspace()) => {
+    let becameCollapsed = false;
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => {
+        if (c.id !== colId) return c;
+        becameCollapsed = !c.collapsed;
+        return { ...c, collapsed: !c.collapsed };
+      }),
+    }));
+    if (!becameCollapsed && ws === activeWorkspace()) {
+      focusColumn(colId, ws);
+    }
+  };
+
+  const minimizeThreadToDock = (paneId: string, ws = activeWorkspace()) => {
+    if (sideMeta()[paneId] || drafts()[paneId]?.sideOf) {
+      minimizeSideChat(paneId, ws);
+      return;
+    }
+    setMinimizedThreadIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const nextList: NiriColumn[] = [];
+      for (const c of list) {
+        const rem = c.runIds.filter((id) => id !== paneId);
+        if (rem.length > 0) {
+          nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+        }
+      }
+      return { ...prev, [ws]: nextList };
+    });
+  };
+
+  const restoreMinimizedThread = (paneId: string) => {
+    setMinimizedThreadIds((prev) => prev.filter((id) => id !== paneId));
+    setMinimizedDockOpen(false);
+    const runRec = runs().find((r) => r.id === paneId);
+    const ws = runRec?.workspace || activeWorkspace();
+    ensureWorkspaceRegistered(ws);
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    if (runRec) void ensureRunDetail(runRec.id);
+
+    const existing = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(paneId));
+    if (existing) {
+      if (existing.collapsed) {
+        setColumnsByWs((prev) => ({
+          ...prev,
+          [ws]: (prev[ws] ?? []).map((c) => (c.id === existing.id ? { ...c, collapsed: false } : c)),
+        }));
+      }
+      focusColumn(existing.id, ws);
+      return;
+    }
+    const newColId = makeColId();
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: [
+        ...(prev[ws] ?? []),
+        { id: newColId, runIds: [paneId], activePane: 0, width: appearance().defaultChatWidth },
+      ],
+    }));
+    focusColumn(newColId, ws);
+  };
+
+  const restoreAllMinimizedThreads = () => {
+    const ids = [...minimizedThreadIds()];
+    for (const id of ids) {
+      restoreMinimizedThread(id);
+    }
+  };
+
+  const minimizedThreads = createMemo(() => {
+    const out: Array<{ id: string; title: string; workspace: string; status: string }> = [];
+    for (const id of minimizedThreadIds()) {
+      if (id.startsWith("draft-")) {
+        const d = drafts()[id];
+        if (!d) continue;
+        out.push({
+          id,
+          title: d.prompt.trim().slice(0, 56) || "New chat draft",
+          workspace: activeWorkspace(),
+          status: "draft",
+        });
+        continue;
+      }
+      const r = runs().find((x) => x.id === id);
+      if (!r || r.archived) continue;
+      const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
+      out.push({
+        id: r.id,
+        title:
+          (r.title || "").trim() ||
+          cleanPromptText(r.prompt || "", r.workflow_name || "Thread").slice(0, 56) ||
+          "Thread",
+        workspace: r.workspace || "main",
+        status: liveSt,
+      });
+    }
+    return out;
+  });
+
+  // Cross-workspace "Needs Attention" queue (Alt+U): waiting_approval -> rate_limited -> failed -> completed
+  const attentionRuns = createMemo(() => {
+    const priority = (st: string): number => {
+      if (st === "waiting_approval") return 0;
+      if (st === "rate_limited") return 1;
+      if (st === "failed") return 2;
+      if (st === "completed") return 3;
+      return 99;
+    };
+    const items: Array<{ run: RunRecord; status: string; prio: number }> = [];
+    for (const r of runs()) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      const st = detailsMap()[r.id]?.run.status ?? r.status;
+      const p = priority(st);
+      if (p < 99) items.push({ run: r, status: st, prio: p });
+    }
+    items.sort((a, b) => a.prio - b.prio || (b.run.updated_at || 0) - (a.run.updated_at || 0));
+    return items;
+  });
+
+  const urgentAttentionCount = createMemo(
+    () => attentionRuns().filter((item) => item.prio <= 2).length,
+  );
+
+  const jumpToNextAttention = () => {
+    const list = attentionRuns();
+    if (list.length === 0) {
+      showToast("All clear — no threads need attention.");
+      return;
+    }
+    const curCol = focusedCol();
+    const curRunId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    const lastId = lastAttentionRunId() || curRunId;
+    const curIdx = list.findIndex((x) => x.run.id === lastId);
+    const nextItem = list[(curIdx + 1) % list.length];
+    if (!nextItem) return;
+    setLastAttentionRunId(nextItem.run.id);
+    if (scratchpadRunId() === nextItem.run.id) {
+      setScratchpadTab("chat");
+      setScratchpadOpen(true);
+      return;
+    }
+    jumpToRun(nextItem.run);
+  };
+
+  // Floating Scratchpad (Alt+`): persistent overlay chat + terminal over any workspace
+  const ensureScratchpadTerminal = async () => {
+    const existing = scratchpadTermId();
+    if (existing && terminalsMap()[existing] && !terminalsMap()[existing].exited) return;
+    const dir = workspaceDirOf(activeWorkspace()) || ".";
+    try {
+      const info = await api.createTerminal({ cwd: dir, cols: 88, rows: 24, ssh_target: "" });
+      setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+      setScratchpadTermId(info.id);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to start scratchpad terminal");
+    }
+  };
+
+  const toggleScratchpad = () => {
+    const next = !scratchpadOpen();
+    setScratchpadOpen(next);
+    if (next) {
+      const rid = scratchpadRunId();
+      if (rid) void ensureRunDetail(rid);
+      if (scratchpadTab() === "term") {
+        void ensureScratchpadTerminal();
+      } else if (!rid) {
+        requestAnimationFrame(() => {
+          const el = document.querySelector("[data-scratchpad-input]") as HTMLTextAreaElement | null;
+          el?.focus();
+        });
+      }
+    }
+  };
+
+  const sendScratchpadPrompt = async () => {
+    const text = scratchpadPrompt().trim();
+    if (!text || scratchpadSending()) return;
+    setScratchpadSending(true);
+    try {
+      const prov = scratchpadProvider() || defaultProvider();
+      const res = await api.createRun({
+        workspace: HOME_WS,
+        workflow: "quick",
+        prompt: text,
+        provider: prov,
+        model: scratchpadModel(),
+        cwd: ".",
+        thread_kind: "main",
+        effort: defaultEffortSetting(),
+        mode: defaultModeSetting(),
+      });
+      setScratchpadPrompt("");
+      setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
+      setScratchpadRunId(res.run.id);
+      await refreshRunsAndUsage();
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to start scratchpad chat");
+    } finally {
+      setScratchpadSending(false);
+    }
+  };
+
+  const popOutScratchpadChat = () => {
+    const rid = scratchpadRunId();
+    if (!rid) return;
+    const targetWs = activeWorkspace();
+    setScratchpadRunId(null);
+    setScratchpadOpen(false);
+    ensureWorkspaceRegistered(targetWs);
+    void api.moveWorkspace(rid, targetWs).catch(() => {});
+    setRuns((prev) => prev.map((r) => (r.id === rid ? { ...r, workspace: targetWs } : r)));
+    const newColId = makeColId();
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [targetWs]: [
+        ...(prev[targetWs] ?? []),
+        { id: newColId, runIds: [rid], activePane: 0, width: appearance().defaultChatWidth },
+      ],
+    }));
+    focusColumn(newColId, targetWs);
+    showToast(`Moved Scratchpad chat into ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`);
+  };
+
+  const launchHomeQuickChat = async () => {
+    const text = homeQuickPrompt().trim();
+    if (!text || homeQuickSending()) return;
+    setHomeQuickSending(true);
+    try {
+      const res = await api.createRun({
+        workspace: HOME_WS,
+        workflow: "quick",
+        prompt: text,
+        provider: defaultProvider(),
+        model: "",
+        cwd: ".",
+        thread_kind: "main",
+        effort: defaultEffortSetting(),
+        mode: defaultModeSetting(),
+      });
+      setHomeQuickPrompt("");
+      setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
+      const newColId = makeColId();
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [HOME_WS]: [
+          ...(prev[HOME_WS] ?? []),
+          { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
+        ],
+      }));
+      focusColumn(newColId, HOME_WS);
+      await refreshRunsAndUsage();
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to start Home chat");
+    } finally {
+      setHomeQuickSending(false);
+    }
+  };
+
   // Debounced Niri layout persistence so focusing/spawning/gliding never blocks a paint frame.
   let layoutPersistTimer: ReturnType<typeof setTimeout> | null = null;
   createEffect(
@@ -1209,6 +1528,8 @@ export function App() {
       workspaceDirs: workspaceDirs(),
       sideMeta: sideMeta(),
       minimizedSideIds: minimizedSideIds(),
+      minimizedThreadIds: minimizedThreadIds(),
+      scratchpadRunId: scratchpadRunId(),
     }),
     (state) => {
       if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
@@ -1235,6 +1556,8 @@ export function App() {
               workspaceDirs: state.workspaceDirs,
               sideMeta: state.sideMeta,
               minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
+              minimizedThreadIds: state.minimizedThreadIds.filter((id) => !id.startsWith("draft-")),
+              scratchpadRunId: state.scratchpadRunId,
             }),
           );
         } catch {
@@ -1431,6 +1754,14 @@ export function App() {
             setLightboxImage(null);
             return;
           }
+          if (scratchpadOpen()) {
+            setScratchpadOpen(false);
+            return;
+          }
+          if (minimizedDockOpen()) {
+            setMinimizedDockOpen(false);
+            return;
+          }
           if (settledDrawerOpen()) {
             setSettledDrawerOpen(false);
             return;
@@ -1469,19 +1800,20 @@ export function App() {
         // Ignore global shortcuts when Settings is open (so keybind recording / editing stays clean)
         if (settingsOpen()) return;
 
-        // Alt+1..9 quick jump to workspace by index
+        if (matchChord(e, kb.goHome)) {
+          e.preventDefault();
+          goHome();
+          return;
+        }
+
+        // Alt+1..9 quick jump to project workspace by index (Alt+0 = Home)
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
           const list = visibleWorkspaces();
-          const targetIdx = Number(e.key) - 1;
+          const hasHomeFirst = list[0] === HOME_WS;
+          const targetIdx = hasHomeFirst ? Number(e.key) : Number(e.key) - 1;
           if (targetIdx < list.length) {
             e.preventDefault();
-            const targetWs = list[targetIdx];
-            ensureWorkspaceRegistered(targetWs);
-            setActiveWorkspace(targetWs);
-            const tCols = columnsByWs()[targetWs] ?? [];
-            if (tCols.length > 0 && !overviewMode() && !zenFocusMode()) {
-              glideToColumn(focusedColByWs()[targetWs] ?? tCols[tCols.length - 1].id);
-            }
+            goToWorkspace(list[targetIdx]);
           }
           return;
         }
@@ -1489,7 +1821,23 @@ export function App() {
         const cols = activeColumns();
         const idx = cols.findIndex((c) => c.id === focusedColId());
 
-        if (matchChord(e, kb.toggleOverview)) {
+        if (matchChord(e, kb.toggleScratchpad)) {
+          e.preventDefault();
+          toggleScratchpad();
+        } else if (matchChord(e, kb.jumpAttention)) {
+          e.preventDefault();
+          jumpToNextAttention();
+        } else if (matchChord(e, kb.toggleCollapse)) {
+          e.preventDefault();
+          if (idx >= 0) toggleCollapseColumn(cols[idx].id);
+        } else if (matchChord(e, kb.minimizeToDock)) {
+          e.preventDefault();
+          if (idx >= 0) {
+            const col = cols[idx];
+            const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
+            if (paneRunId) minimizeThreadToDock(paneRunId);
+          }
+        } else if (matchChord(e, kb.toggleOverview)) {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
@@ -1734,10 +2082,12 @@ export function App() {
   };
 
   const moveWorkspaceOrder = (ws: string, delta: -1 | 1) => {
+    if (ws === HOME_WS) return;
     setWorkspaces((prev) => {
       const idx = prev.indexOf(ws);
+      const minTarget = prev[0] === HOME_WS ? 1 : 0;
       const target = idx + delta;
-      if (idx < 0 || target < 0 || target >= prev.length) return prev;
+      if (idx < minTarget || target < minTarget || target >= prev.length) return prev;
       const next = [...prev];
       const [item] = next.splice(idx, 1);
       next.splice(target, 0, item);
@@ -2220,6 +2570,12 @@ export function App() {
   const jumpToRun = (run: RunRecord) => {
     const ws = run.workspace || "main";
     ensureWorkspaceRegistered(ws);
+    if (minimizedThreadIds().includes(run.id)) {
+      setMinimizedThreadIds((prev) => prev.filter((id) => id !== run.id));
+    }
+    if (minimizedSideIds().includes(run.id)) {
+      setMinimizedSideIds((prev) => prev.filter((id) => id !== run.id));
+    }
     if (run.archived) {
       void api.unarchiveRun(run.id).catch(() => {});
       setRuns((prev) => prev.map((r) => (r.id === run.id ? { ...r, archived: false } : r)));
@@ -2231,6 +2587,12 @@ export function App() {
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
     if (existing) {
+      if (existing.collapsed) {
+        setColumnsByWs((prev) => ({
+          ...prev,
+          [ws]: (prev[ws] ?? []).map((c) => (c.id === existing.id ? { ...c, collapsed: false } : c)),
+        }));
+      }
       focusColumn(existing.id, ws);
       return;
     }
@@ -2639,6 +3001,19 @@ export function App() {
                                 —
                               </button>
                             </Show>
+                            <Show when={!draft().sideOf && !isZen}>
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                title="Collapse to spine (Alt+M) · Shift+click to minimize to dock"
+                                onClick={(e) => {
+                                  if (e.shiftKey) minimizeThreadToDock(rid(), ws());
+                                  else toggleCollapseColumn(col().id, ws());
+                                }}
+                              >
+                                —
+                              </button>
+                            </Show>
                             <button
                               type="button"
                               class={`icon-btn ${isZen ? "active" : ""}`}
@@ -2681,8 +3056,10 @@ export function App() {
                           when={draft().sideOf}
                           fallback={
                             <div class="empty-chat-mark">
-                              <span class="brand-glyph lg">d</span>
-                              <div class="empty-chat-sub">/{ws()}</div>
+                              <span class="brand-glyph lg">{isHomeWorkspace(ws()) ? "⌂" : "d"}</span>
+                              <div class="empty-chat-sub">
+                                {isHomeWorkspace(ws()) ? "Home · no project" : `/${ws()}`}
+                              </div>
                             </div>
                           }
                         >
@@ -2778,19 +3155,21 @@ export function App() {
                                 }
                               />
 
-                              <button
-                                type="button"
-                                class={`composer-pill quiet mono ${draft().useWorktree ? "tinted" : ""}`}
-                                title="Isolate this thread in its own Git worktree branch"
-                                onClick={() =>
-                                  setDrafts((p) => ({
-                                    ...p,
-                                    [rid()]: { ...p[rid()], useWorktree: !p[rid()].useWorktree },
-                                  }))
-                                }
-                              >
-                                ⎇ {draft().useWorktree ? "Worktree" : "wt"}
-                              </button>
+                              <Show when={!isHomeWorkspace(ws())}>
+                                <button
+                                  type="button"
+                                  class={`composer-pill quiet mono ${draft().useWorktree ? "tinted" : ""}`}
+                                  title="Isolate this thread in its own Git worktree branch"
+                                  onClick={() =>
+                                    setDrafts((p) => ({
+                                      ...p,
+                                      [rid()]: { ...p[rid()], useWorktree: !p[rid()].useWorktree },
+                                    }))
+                                  }
+                                >
+                                  ⎇ {draft().useWorktree ? "Worktree" : "wt"}
+                                </button>
+                              </Show>
 
                               <button
                                 type="button"
@@ -2965,6 +3344,9 @@ export function App() {
                     onSpawnSideChat={(prefill, turnCtx) =>
                       spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "")
                     }
+                    projectFree={isHomeWorkspace(ws())}
+                    onCollapseColumn={!isZen ? () => toggleCollapseColumn(col().id, ws()) : undefined}
+                    onMinimizeToDock={!isZen ? () => minimizeThreadToDock(rid(), ws()) : undefined}
                     onMinimizeSideChat={
                       sideMeta()[rid()] ? () => minimizeSideChat(rid(), ws()) : undefined
                     }
@@ -3122,10 +3504,12 @@ export function App() {
                 setNewMenuOpen(false);
                 setWsMenuOpen((v) => !v);
               }}
-              title="Switch or create a workspace (Alt+J / Alt+K)"
+              title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
             >
-              <span class="ws-slash">/</span>
-              <span class="ws-crumb-name">{activeWorkspace()}</span>
+              <span class="ws-slash">{isHomeWorkspace(activeWorkspace()) ? "⌂" : "/"}</span>
+              <span class="ws-crumb-name">
+                {isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
+              </span>
               <IconChevronDown size={11} class="pill-caret" />
             </button>
 
@@ -3140,26 +3524,17 @@ export function App() {
                 <div class="menu-list">
                   <For each={workspaces()} keyed={(ws) => ws}>
                     {(ws, idx) => {
+                      const isHome = () => isHomeWorkspace(ws());
                       const st = () => workspaceStatus(ws());
                       const cnt = () => (columnsByWs()[ws()] ?? []).length;
                       const dir = () => workspaceDirs()[ws()] || "";
                       const isCur = () => activeWorkspace() === ws();
                       return (
-                        <div class={`menu-row ws-row ${isCur() ? "active" : ""}`}>
+                        <div class={`menu-row ws-row ${isCur() ? "active" : ""} ${isHome() ? "is-home" : ""}`}>
                           <button
                             type="button"
                             class="ws-row-hit"
-                            onClick={() => {
-                              ensureWorkspaceRegistered(ws());
-                              setActiveWorkspace(ws());
-                              setWsMenuOpen(false);
-                              setWsCreateOpen(false);
-                              setOverviewMode(false);
-                              const cols = columnsByWs()[ws()] ?? [];
-                              if (cols.length > 0) {
-                                glideToColumn(focusedColByWs()[ws()] ?? cols[cols.length - 1].id);
-                              }
-                            }}
+                            onClick={() => goToWorkspace(ws())}
                           >
                             <span
                               class={`ws-row-dot ${
@@ -3173,9 +3548,16 @@ export function App() {
                               }`}
                             />
                             <span class="menu-row-stack">
-                              <span class="menu-row-label">{ws()}</span>
-                              <Show when={dir() && dir() !== "."}>
-                                <span class="menu-row-path">{dir()}</span>
+                              <span class="menu-row-label">
+                                {isHome() ? "⌂ Home" : ws()}
+                              </span>
+                              <Show
+                                when={!isHome()}
+                                fallback={<span class="menu-row-path">No project · Alt+0</span>}
+                              >
+                                <Show when={dir() && dir() !== "."}>
+                                  <span class="menu-row-path">{dir()}</span>
+                                </Show>
                               </Show>
                             </span>
                             <span class="spacer" />
@@ -3183,45 +3565,47 @@ export function App() {
                               <span class="ws-count-pill">{cnt()}</span>
                             </Show>
                           </button>
-                          <div class="ws-row-reorder">
-                            <button
-                              type="button"
-                              class="ws-ord-btn"
-                              disabled={idx() === 0}
-                              title={`Move up (${formatChord(keybinds().moveWsUp)})`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                moveWorkspaceOrder(ws(), -1);
-                              }}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              class="ws-ord-btn"
-                              disabled={idx() === workspaces().length - 1}
-                              title={`Move down (${formatChord(keybinds().moveWsDown)})`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                moveWorkspaceOrder(ws(), 1);
-                              }}
-                            >
-                              ↓
-                            </button>
-                            <Show when={workspaces().length > 1}>
+                          <Show when={!isHome()}>
+                            <div class="ws-row-reorder">
                               <button
                                 type="button"
-                                class="ws-ord-btn danger"
-                                title={`Remove /${ws()}`}
+                                class="ws-ord-btn"
+                                disabled={idx() <= (workspaces()[0] === HOME_WS ? 1 : 0)}
+                                title={`Move up (${formatChord(keybinds().moveWsUp)})`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  removeWorkspace(ws());
+                                  moveWorkspaceOrder(ws(), -1);
                                 }}
                               >
-                                ×
+                                ↑
                               </button>
-                            </Show>
-                          </div>
+                              <button
+                                type="button"
+                                class="ws-ord-btn"
+                                disabled={idx() === workspaces().length - 1}
+                                title={`Move down (${formatChord(keybinds().moveWsDown)})`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveWorkspaceOrder(ws(), 1);
+                                }}
+                              >
+                                ↓
+                              </button>
+                              <Show when={workspaces().length > 2}>
+                                <button
+                                  type="button"
+                                  class="ws-ord-btn danger"
+                                  title={`Remove /${ws()}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    removeWorkspace(ws());
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </Show>
+                            </div>
+                          </Show>
                           <Show when={isCur()}>
                             <span class="menu-check-slot">
                               <IconCheck size={12} />
@@ -3340,9 +3724,24 @@ export function App() {
               </button>
             </Show>
             <Show when={globalStatusCounts().done > 0}>
-              <span class="status-pill st-ok subtle">
+              <button
+                type="button"
+                class="status-pill st-ok subtle clickable"
+                title={`Jump to next finished or needing-attention thread (${formatChord(keybinds().jumpAttention)})`}
+                onClick={() => jumpToNextAttention()}
+              >
                 <span>✓ {globalStatusCounts().done} done</span>
-              </span>
+              </button>
+            </Show>
+            <Show when={urgentAttentionCount() > 0}>
+              <button
+                type="button"
+                class="status-pill st-warn clickable"
+                title={`Jump to next thread needing attention (${formatChord(keybinds().jumpAttention)})`}
+                onClick={() => jumpToNextAttention()}
+              >
+                <span>⚡ {urgentAttentionCount()} needs you</span>
+              </button>
             </Show>
           </div>
         </div>
@@ -3637,6 +4036,35 @@ export function App() {
                           <span class="spacer" />
                           <span class="kbd">{formatChord(keybinds().consumeOrExpelRight)}</span>
                         </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            toggleCollapseColumn(col().id);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">⇥</span>
+                          <span class="menu-row-label">
+                            {col().collapsed ? "Expand Spine" : "Collapse to Spine"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().toggleCollapse)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            const paneId = col().runIds[col().activePane] ?? col().runIds[0];
+                            if (paneId) minimizeThreadToDock(paneId);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">—</span>
+                          <span class="menu-row-label">Minimize to Dock</span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().minimizeToDock)}</span>
+                        </button>
                         <Show when={col().runIds.length > 1}>
                           <button
                             type="button"
@@ -3717,6 +4145,18 @@ export function App() {
 
           <button
             type="button"
+            class={`chrome-btn scratchpad-trigger ${scratchpadOpen() ? "active" : ""}`}
+            onClick={() => {
+              setNewMenuOpen(false);
+              toggleScratchpad();
+            }}
+            title={`Toggle Floating Scratchpad (${formatChord(keybinds().toggleScratchpad)})`}
+          >
+            <span class={`scratch-dot ${scratchpadRunId() || scratchpadTermId() ? "live" : ""}`} />
+            <span>Scratch</span>
+          </button>
+          <button
+            type="button"
             class={`chrome-btn icon-only ${overviewMode() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
@@ -3764,34 +4204,39 @@ export function App() {
           if (newMenuOpen()) setNewMenuOpen(false);
           if (layoutMenuOpen()) setLayoutMenuOpen(false);
           if (settledDrawerOpen()) setSettledDrawerOpen(false);
+          if (minimizedDockOpen()) setMinimizedDockOpen(false);
+          if (sideDockOpen()) setSideDockOpen(false);
         }}
       >
-        {/* Far-left minimal Niri workspace pills + quick `+` workspace trigger */}
-        <nav class="ws-dots-rail" aria-label="Workspaces">
+        {/* Far-left minimal Niri workspace rail with Home pin + hover Quick-Peek */}
+        <nav
+          class={`ws-dots-rail ${railPeekOpen() ? "peek-open" : ""}`}
+          aria-label="Workspaces"
+          onMouseEnter={() => setRailPeekOpen(true)}
+          onMouseLeave={() => setRailPeekOpen(false)}
+        >
           <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-            {(ws) => {
+            {(ws, idx) => {
+              const isHome = () => isHomeWorkspace(ws());
               const st = () => workspaceStatus(ws());
               const isActive = () => activeWorkspace() === ws();
               const count = () => (columnsByWs()[ws()] ?? []).length;
               return (
-                <button
-                  type="button"
-                  class={`ws-dot-btn ${isActive() ? "active" : ""} st-${st()}`}
-                  title={`${ws()} (${count()})`}
-                  onClick={() => {
-                    ensureWorkspaceRegistered(ws());
-                    setActiveWorkspace(ws());
-                    const cols = columnsByWs()[ws()] ?? [];
-                    if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
-                      glideToColumn(focusedColByWs()[ws()] ?? cols[0].id);
-                    }
-                  }}
-                >
-                  <span class="ws-dot-pill" />
-                  <span class="ws-dot-tip">
-                    {ws()} <small>{count()}</small>
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} st-${st()}`}
+                    title={isHome() ? `Home (${count()}) · Alt+0` : `/${ws()} (${count()})`}
+                    onClick={() => goToWorkspace(ws())}
+                  >
+                    <Show when={!isHome()} fallback={<span class="ws-home-glyph">⌂</span>}>
+                      <span class="ws-dot-pill" />
+                    </Show>
+                  </button>
+                  <Show when={isHome() && idx() === 0}>
+                    <span class="ws-rail-sep" aria-hidden="true" />
+                  </Show>
+                </>
               );
             }}
           </For>
@@ -3806,6 +4251,74 @@ export function App() {
           >
             +
           </button>
+
+          {/* Left Rail Quick-Peek: hover rail to see every row name + live status badges */}
+          <div class="ws-rail-peek" onMouseDown={(e) => e.stopPropagation()}>
+            <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+              {(ws, idx) => {
+                const isHome = () => isHomeWorkspace(ws());
+                const st = () => workspaceStatus(ws());
+                const isActive = () => activeWorkspace() === ws();
+                const count = () => (columnsByWs()[ws()] ?? []).length;
+                const runningCount = () =>
+                  runs().filter(
+                    (r) =>
+                      !r.archived &&
+                      r.thread_kind !== "subagent" &&
+                      (r.workspace || "main") === ws() &&
+                      (detailsMap()[r.id]?.run.status ?? r.status) === "running",
+                  ).length;
+                const attnCount = () =>
+                  runs().filter((r) => {
+                    if (r.archived || r.thread_kind === "subagent" || (r.workspace || "main") !== ws()) {
+                      return false;
+                    }
+                    const s = detailsMap()[r.id]?.run.status ?? r.status;
+                    return s === "waiting_approval" || s === "rate_limited" || s === "failed";
+                  }).length;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      class={`ws-peek-row ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""}`}
+                      onClick={() => {
+                        setRailPeekOpen(false);
+                        goToWorkspace(ws());
+                      }}
+                    >
+                      <span
+                        class={`ws-peek-dot ${
+                          st() === "running"
+                            ? "running"
+                            : st() === "warn"
+                              ? "warn"
+                              : st() === "ok"
+                                ? "ok"
+                                : ""
+                        }`}
+                      />
+                      <span class="ws-peek-name">
+                        {isHome() ? "⌂ Home" : `/${ws()}`}
+                      </span>
+                      <span class="spacer" />
+                      <Show when={runningCount() > 0}>
+                        <span class="ws-peek-badge running">{runningCount()}●</span>
+                      </Show>
+                      <Show when={attnCount() > 0}>
+                        <span class="ws-peek-badge warn">{attnCount()}!</span>
+                      </Show>
+                      <Show when={count() > 0}>
+                        <span class="ws-peek-count">{count()}</span>
+                      </Show>
+                    </button>
+                    <Show when={isHome() && idx() === 0}>
+                      <div class="ws-peek-divider" />
+                    </Show>
+                  </>
+                );
+              }}
+            </For>
+          </div>
         </nav>
 
         {/* View 1: Frameless Niri Expanded-Out Overview */}
@@ -3995,32 +4508,209 @@ export function App() {
                 each={activeColumns()}
                 keyed={(c) => c.id}
                 fallback={
-                  <div class="strip-empty">
-                    <button
-                      type="button"
-                      class="send-btn primary"
-                      style="height: 36px; padding: 0 18px;"
-                      onClick={() => spawnDraftColumn("quick")}
-                    >
-                      + Start a Thread
-                    </button>
-                  </div>
+                  <Show
+                    when={isHomeWorkspace(activeWorkspace())}
+                    fallback={
+                      <div class="strip-empty">
+                        <button
+                          type="button"
+                          class="send-btn primary"
+                          style="height: 36px; padding: 0 18px;"
+                          onClick={() => spawnDraftColumn("quick")}
+                        >
+                          + Start a Thread
+                        </button>
+                      </div>
+                    }
+                  >
+                    <div class="home-launchpad">
+                      <div class="home-lp-card">
+                        <div class="home-lp-head">
+                          <span class="home-lp-glyph">⌂</span>
+                          <div>
+                            <h2 class="home-lp-title">Home</h2>
+                            <p class="home-lp-sub">
+                              Project-free general chats, quick questions, and scratch work
+                            </p>
+                          </div>
+                        </div>
+
+                        <form
+                          class="home-lp-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void launchHomeQuickChat();
+                          }}
+                        >
+                          <input
+                            class="home-lp-input"
+                            type="text"
+                            placeholder="Ask anything without a project… (Enter to start)"
+                            value={homeQuickPrompt()}
+                            onInput={(e) => setHomeQuickPrompt(e.currentTarget.value)}
+                          />
+                          <button
+                            type="submit"
+                            class="send-btn primary home-lp-send"
+                            disabled={!homeQuickPrompt().trim() || homeQuickSending()}
+                          >
+                            {homeQuickSending() ? "…" : "Start ↵"}
+                          </button>
+                        </form>
+
+                        <Show when={attentionRuns().length > 0}>
+                          <div class="home-lp-section">
+                            <div class="home-lp-sec-head">
+                              <span>Active Across Projects</span>
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                onClick={() => jumpToNextAttention()}
+                              >
+                                Next ({formatChord(keybinds().jumpAttention)})
+                              </button>
+                            </div>
+                            <div class="home-lp-pills">
+                              <For each={attentionRuns().slice(0, 6)} keyed={(x) => x.run.id}>
+                                {(item) => {
+                                  const label = () =>
+                                    (item().run.title || "").trim() ||
+                                    cleanPromptText(item().run.prompt || "", item().run.workflow_name || "Thread");
+                                  return (
+                                    <button
+                                      type="button"
+                                      class={`home-lp-thread st-${item().status}`}
+                                      onClick={() => jumpToRun(item().run)}
+                                    >
+                                      <span
+                                        class={
+                                          item().status === "running"
+                                            ? "t-dot running"
+                                            : item().status === "waiting_approval" || item().status === "rate_limited"
+                                              ? "t-dot warn"
+                                              : item().status === "failed"
+                                                ? "t-dot err"
+                                                : "t-dot ok"
+                                        }
+                                      />
+                                      <span class="home-lp-thread-title">{label()}</span>
+                                      <span class="home-lp-thread-ws">
+                                        /{item().run.workspace || "main"}
+                                      </span>
+                                    </button>
+                                  );
+                                }}
+                              </For>
+                            </div>
+                          </div>
+                        </Show>
+
+                        <div class="home-lp-section">
+                          <div class="home-lp-sec-head">
+                            <span>Project Rows</span>
+                            <button
+                              type="button"
+                              class="home-lp-link"
+                              onClick={() => toggleScratchpad()}
+                            >
+                              Scratchpad ({formatChord(keybinds().toggleScratchpad)})
+                            </button>
+                          </div>
+                          <div class="home-lp-ws-chips">
+                            <For
+                              each={workspaces().filter((w) => w !== HOME_WS)}
+                              keyed={(w) => w}
+                            >
+                              {(wsName) => {
+                                const cnt = () => (columnsByWs()[wsName()] ?? []).length;
+                                const st = () => workspaceStatus(wsName());
+                                return (
+                                  <button
+                                    type="button"
+                                    class={`home-lp-ws-chip st-${st()}`}
+                                    onClick={() => goToWorkspace(wsName())}
+                                  >
+                                    <span class={`ws-peek-dot ${st() === "idle" ? "" : st()}`} />
+                                    <span>/{wsName()}</span>
+                                    <Show when={cnt() > 0}>
+                                      <small>{cnt()}</small>
+                                    </Show>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </Show>
                 }
               >
                 {(col, idx) => {
                   const isFocused = () => focusedColId() === col().id;
+                  const isCollapsed = () => Boolean(col().collapsed);
+                  const spineInfo = () => {
+                    const activeId = col().runIds[col().activePane] ?? col().runIds[0];
+                    return paneSummary(activeId);
+                  };
+                  const spineStatus = () => columnPrimaryStatus(col());
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
-                      class={`niri-col w-${col().width} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""}`}
+                      class={`niri-col ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""}`}
                       onMouseDown={() => focusColumn(col().id, activeWorkspace())}
                     >
-                      {renderColumnInner(
-                        col,
-                        activeWorkspace,
-                        idx,
-                        () => activeColumns().length,
-                      )}
+                      <Show
+                        when={!isCollapsed()}
+                        fallback={
+                          <div class={`niri-spine st-${spineStatus()}`}>
+                            <button
+                              type="button"
+                              class="niri-spine-hit"
+                              title={`Expand "${spineInfo().label}" (${formatChord(keybinds().toggleCollapse)})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleCollapseColumn(col().id, activeWorkspace());
+                              }}
+                            >
+                              <span
+                                class={`niri-spine-dot ${
+                                  spineStatus() === "running"
+                                    ? "running"
+                                    : spineStatus() === "warn" || spineStatus() === "waiting_approval"
+                                      ? "warn"
+                                      : spineStatus() === "failed" || spineStatus() === "rejected"
+                                        ? "err"
+                                        : "ok"
+                                }`}
+                              />
+                              <span class="niri-spine-title">{spineInfo().label}</span>
+                              <Show when={col().runIds.length > 1}>
+                                <span class="niri-spine-count">{col().runIds.length}</span>
+                              </Show>
+                            </button>
+                            <button
+                              type="button"
+                              class="niri-spine-dock-btn"
+                              title={`Send to bottom dock (${formatChord(keybinds().minimizeToDock)})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const activeId = col().runIds[col().activePane] ?? col().runIds[0];
+                                if (activeId) minimizeThreadToDock(activeId, activeWorkspace());
+                              }}
+                            >
+                              ↓
+                            </button>
+                          </div>
+                        }
+                      >
+                        {renderColumnInner(
+                          col,
+                          activeWorkspace,
+                          idx,
+                          () => activeColumns().length,
+                        )}
+                      </Show>
                     </div>
                   );
                 }}
@@ -4246,103 +4936,477 @@ export function App() {
               </button>
             </div>
 
-            {/* Floating Side Chats Dock (view, minimize, or restore any side chats cleanly) */}
-            <Show when={allWorkspaceSideChats().length > 0}>
-              <div class="side-dock-anchor">
-                <Show when={sideDockOpen()}>
-                  <div
-                    class="glass-menu side-dock-popover"
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    <div class="ws-menu-head">
-                      <span class="menu-section-label">
-                        Side Chats ({allWorkspaceSideChats().length})
-                      </span>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => {
-                          setSideDockOpen(false);
-                          spawnSideChatForRun();
-                        }}
+            {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
+            <Show when={minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0}>
+              <div class="right-dock-cluster">
+                <Show when={minimizedThreads().length > 0}>
+                  <div class="min-dock-anchor">
+                    <Show when={minimizedDockOpen()}>
+                      <div
+                        class="glass-menu side-dock-popover"
+                        onMouseDown={(e) => e.stopPropagation()}
                       >
-                        + Side
-                      </button>
-                    </div>
-                    <div class="menu-list">
-                      <For each={allWorkspaceSideChats()} keyed={(s) => s.id}>
-                        {(sc) => (
-                          <div class="menu-row side-item-row">
-                            <button
-                              type="button"
-                              class="ws-row-hit"
-                              onClick={() => restoreSideChat(sc().id)}
-                            >
-                              <span
-                                class={`ws-row-dot ${
-                                  sc().status === "running"
-                                    ? "running"
-                                    : sc().status === "completed"
-                                      ? "active"
-                                      : ""
-                                }`}
-                              />
-                              <span class="menu-row-stack">
-                                <span class="menu-row-label">{sc().title}</span>
-                                <span class="menu-row-path">
-                                  ↳ {sc().parentTitle} · {sc().minimized ? "Minimized" : "Open"}
-                                </span>
-                              </span>
-                            </button>
-                            <Show
-                              when={sc().minimized}
-                              fallback={
+                        <div class="ws-menu-head">
+                          <span class="menu-section-label">
+                            Minimized Threads ({minimizedThreads().length})
+                          </span>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => restoreAllMinimizedThreads()}
+                          >
+                            Restore all
+                          </button>
+                        </div>
+                        <div class="menu-list">
+                          <For each={minimizedThreads()} keyed={(t) => t.id}>
+                            {(mt) => (
+                              <div class="menu-row side-item-row">
                                 <button
                                   type="button"
-                                  class="ws-ord-btn"
-                                  title="Minimize side chat"
-                                  onClick={() => minimizeSideChat(sc().id, activeWorkspace())}
+                                  class="ws-row-hit"
+                                  onClick={() => restoreMinimizedThread(mt().id)}
                                 >
-                                  —
+                                  <span
+                                    class={`ws-row-dot ${
+                                      mt().status === "running"
+                                        ? "running"
+                                        : mt().status === "waiting_approval" || mt().status === "rate_limited"
+                                          ? "warn"
+                                          : mt().status === "completed"
+                                            ? "active"
+                                            : ""
+                                    }`}
+                                  />
+                                  <span class="menu-row-stack">
+                                    <span class="menu-row-label">{mt().title}</span>
+                                    <span class="menu-row-path">
+                                      {mt().workspace === HOME_WS ? "⌂ Home" : `/${mt().workspace}`} ·{" "}
+                                      {statusMeta(mt().status).label}
+                                    </span>
+                                  </span>
                                 </button>
-                              }
-                            >
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                onClick={() => restoreSideChat(sc().id)}
-                              >
-                                Open
-                              </button>
-                            </Show>
-                          </div>
-                        )}
-                      </For>
-                    </div>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => restoreMinimizedThread(mt().id)}
+                                >
+                                  Open
+                                </button>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <button
+                      type="button"
+                      class={`side-dock-pill min-dock-pill ${minimizedDockOpen() ? "open" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSideDockOpen(false);
+                        setSettledDrawerOpen(false);
+                        setMinimizedDockOpen((v) => !v);
+                      }}
+                      title="Restore minimized threads (Alt+Shift+M to minimize)"
+                    >
+                      <span
+                        class={
+                          minimizedThreads().some((t) => t.status === "running")
+                            ? "t-dot running"
+                            : minimizedThreads().some(
+                                  (t) => t.status === "waiting_approval" || t.status === "failed",
+                                )
+                              ? "t-dot warn"
+                              : "t-dot ok"
+                        }
+                      />
+                      <span>
+                        {minimizedThreads().length} minimized
+                      </span>
+                    </button>
                   </div>
                 </Show>
 
-                <button
-                  type="button"
-                  class={`side-dock-pill ${sideDockOpen() ? "open" : ""}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSideDockOpen((v) => !v);
-                  }}
-                  title="View, restore, or minimize side chats"
-                >
-                  <IconBranch size={12} />
-                  <span>
-                    {minimizedSideChats().length > 0
-                      ? `${minimizedSideChats().length} minimized`
-                      : `${allWorkspaceSideChats().length} side`}
-                  </span>
-                </button>
+                <Show when={allWorkspaceSideChats().length > 0}>
+                  <div class="side-dock-anchor">
+                    <Show when={sideDockOpen()}>
+                      <div
+                        class="glass-menu side-dock-popover"
+                        onMouseDown={(e) => e.stopPropagation()}
+                      >
+                        <div class="ws-menu-head">
+                          <span class="menu-section-label">
+                            Side Chats ({allWorkspaceSideChats().length})
+                          </span>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => {
+                              setSideDockOpen(false);
+                              spawnSideChatForRun();
+                            }}
+                          >
+                            + Side
+                          </button>
+                        </div>
+                        <div class="menu-list">
+                          <For each={allWorkspaceSideChats()} keyed={(s) => s.id}>
+                            {(sc) => (
+                              <div class="menu-row side-item-row">
+                                <button
+                                  type="button"
+                                  class="ws-row-hit"
+                                  onClick={() => restoreSideChat(sc().id)}
+                                >
+                                  <span
+                                    class={`ws-row-dot ${
+                                      sc().status === "running"
+                                        ? "running"
+                                        : sc().status === "completed"
+                                          ? "active"
+                                          : ""
+                                    }`}
+                                  />
+                                  <span class="menu-row-stack">
+                                    <span class="menu-row-label">{sc().title}</span>
+                                    <span class="menu-row-path">
+                                      ↳ {sc().parentTitle} · {sc().minimized ? "Minimized" : "Open"}
+                                    </span>
+                                  </span>
+                                </button>
+                                <Show
+                                  when={sc().minimized}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      class="ws-ord-btn"
+                                      title="Minimize side chat"
+                                      onClick={() => minimizeSideChat(sc().id, activeWorkspace())}
+                                    >
+                                      —
+                                    </button>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    onClick={() => restoreSideChat(sc().id)}
+                                  >
+                                    Open
+                                  </button>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <button
+                      type="button"
+                      class={`side-dock-pill ${sideDockOpen() ? "open" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMinimizedDockOpen(false);
+                        setSideDockOpen((v) => !v);
+                      }}
+                      title="View, restore, or minimize side chats"
+                    >
+                      <IconBranch size={12} />
+                      <span>
+                        {minimizedSideChats().length > 0
+                          ? `${minimizedSideChats().length} side min`
+                          : `${allWorkspaceSideChats().length} side`}
+                      </span>
+                    </button>
+                  </div>
+                </Show>
               </div>
             </Show>
           </Show>
         </Show>
       </main>
+
+      {/* Floating Scratchpad Overlay (Alt+`) — stays alive across workspace switches */}
+      <Show when={scratchpadOpen()}>
+        <aside
+          class="scratchpad-overlay"
+          aria-label="Floating Scratchpad"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <header class="scratchpad-head">
+            <div class="scratchpad-title-grp">
+              <span class="scratch-dot live" />
+              <span class="scratchpad-label">Scratchpad</span>
+              <div class="segmented-group compact">
+                <button
+                  type="button"
+                  class={`seg-btn ${scratchpadTab() === "chat" ? "active" : ""}`}
+                  onClick={() => setScratchpadTab("chat")}
+                >
+                  Chat
+                </button>
+                <button
+                  type="button"
+                  class={`seg-btn ${scratchpadTab() === "term" ? "active" : ""}`}
+                  onClick={() => {
+                    setScratchpadTab("term");
+                    void ensureScratchpadTerminal();
+                  }}
+                >
+                  Terminal
+                </button>
+              </div>
+            </div>
+            <div class="scratchpad-actions">
+              <Show when={scratchpadTab() === "chat" && scratchpadRunId()}>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Move this scratchpad chat into your current workspace strip"
+                  onClick={() => popOutScratchpadChat()}
+                >
+                  ↗ Pop out
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Start a fresh scratchpad chat"
+                  onClick={() => setScratchpadRunId(null)}
+                >
+                  + New
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="icon-btn"
+                title={`Hide Scratchpad (${formatChord(keybinds().toggleScratchpad)} or Esc)`}
+                onClick={() => setScratchpadOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+          </header>
+
+          <div class="scratchpad-body">
+            <Show
+              when={scratchpadTab() === "chat"}
+              fallback={
+                <Show
+                  when={scratchpadTermId() ? terminalsMap()[scratchpadTermId()!] : undefined}
+                  fallback={
+                    <div class="scratchpad-empty">
+                      <button
+                        type="button"
+                        class="send-btn primary"
+                        onClick={() => void ensureScratchpadTerminal()}
+                      >
+                        Start Scratchpad Terminal
+                      </button>
+                    </div>
+                  }
+                >
+                  {(termInfo) => (
+                    <TerminalPane
+                      info={termInfo()}
+                      focused={true}
+                      zenFocused={false}
+                      overviewMode={false}
+                      columnWidth="half"
+                      isStacked={false}
+                      canConsumeRight={false}
+                      onFocus={() => {}}
+                      onToggleZenFocus={() => setScratchpadOpen(false)}
+                      onCycleWidth={() => {}}
+                      onConsumeRight={() => {}}
+                      onExpel={() => {}}
+                      onSpawnChatRight={() => setScratchpadTab("chat")}
+                      onClosePane={() => {
+                        const tid = termInfo().id;
+                        void api.closeTerminal(tid).catch(() => {});
+                        setScratchpadTermId(null);
+                      }}
+                      onExited={() => {
+                        const tid = termInfo().id;
+                        setTerminalsMap((prev) =>
+                          prev[tid] ? { ...prev, [tid]: { ...prev[tid], exited: true } } : prev,
+                        );
+                      }}
+                    />
+                  )}
+                </Show>
+              }
+            >
+              <Show
+                when={scratchpadRunId() ? detailsMap()[scratchpadRunId()!] : undefined}
+                fallback={
+                  <div class="scratchpad-compose-wrap">
+                    <div class="scratchpad-empty-hero">
+                      <span class="home-lp-glyph sm">⌘</span>
+                      <p>
+                        Quick floating chat over any workspace. Press{" "}
+                        <kbd>{formatChord(keybinds().toggleScratchpad)}</kbd> to tuck it away without
+                        stopping replies.
+                      </p>
+                    </div>
+                    <form
+                      class="tp-composer scratchpad-composer"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void sendScratchpadPrompt();
+                      }}
+                    >
+                      <textarea
+                        data-scratchpad-input=""
+                        class="composer-input"
+                        rows={3}
+                        placeholder="Quick question, note, or one-off task…"
+                        value={scratchpadPrompt()}
+                        onInput={(e) => setScratchpadPrompt(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            void sendScratchpadPrompt();
+                          }
+                        }}
+                      />
+                      <div class="tp-composer-foot">
+                        <ModelPicker
+                          providers={providers()}
+                          provider={scratchpadProvider() || defaultProvider()}
+                          model={scratchpadModel()}
+                          onChange={(prov, mod) => {
+                            setScratchpadProvider(prov);
+                            setScratchpadModel(mod);
+                          }}
+                        />
+                        <span class="spacer" />
+                        <button
+                          type="submit"
+                          class="send-btn primary"
+                          disabled={!scratchpadPrompt().trim() || scratchpadSending()}
+                        >
+                          {scratchpadSending() ? "…" : "Send ↵"}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                }
+              >
+                {(spDetail) => (
+                  <ThreadPane
+                    detail={spDetail()}
+                    providers={providers()}
+                    workflows={validWorkflows()}
+                    focused={true}
+                    zenFocused={false}
+                    overviewMode={false}
+                    columnWidth="half"
+                    isStacked={false}
+                    canConsumeRight={false}
+                    nowMs={nowMs()}
+                    defaultProvider={defaultProvider()}
+                    projectFree={true}
+                    remoteConnections={remoteConnections()}
+                    queuedMessages={queuedByRun()[spDetail().run.id] ?? []}
+                    usageSummary={usageSummary()}
+                    soundEnabled={soundEnabled()}
+                    onRefreshUsage={() => void refreshRunsAndUsage()}
+                    onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                    onNotify={(msg) => showToast(msg)}
+                    onFocus={() => {}}
+                    onToggleZenFocus={() => popOutScratchpadChat()}
+                    onCycleWidth={() => {}}
+                    onConsumeRight={() => {}}
+                    onExpel={() => popOutScratchpadChat()}
+                    onSpawnRight={() => popOutScratchpadChat()}
+                    onSpawnSideChat={(prefill, turnCtx) =>
+                      spawnSideChatForRun(spDetail().run.id, prefill ?? "", HOME_WS, turnCtx ?? "")
+                    }
+                    onOpenSubagentColumn={(subId) => {
+                      const r = runs().find((x) => x.id === subId);
+                      if (r) jumpToRun(r);
+                    }}
+                    onCancelSubagent={(subId) =>
+                      void api.cancelRun(subId).then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onDelegateSubagent={(payload) =>
+                      void api
+                        .delegateRun(spDetail().run.id, {
+                          role: payload.role,
+                          prompt: payload.prompt,
+                          provider: payload.provider,
+                          model: payload.model,
+                          use_worktree: false,
+                        })
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                        .catch((err) => showError(err.message))
+                    }
+                    onRewind={(opId) =>
+                      void api
+                        .rewindRun(spDetail().run.id, opId ?? "")
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onResumeRun={(prov, mod) =>
+                      void api
+                        .resumeRun(spDetail().run.id, prov ?? "", mod ?? "")
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onSettleRun={async (payload) => {
+                      const rid = spDetail().run.id;
+                      setScratchpadRunId(null);
+                      await api.settleRun(rid, {
+                        note: payload.note,
+                        cleanup_worktree: payload.cleanupWorktree,
+                        commit_message: payload.commitMessage,
+                      });
+                      await refreshRunsAndUsage();
+                    }}
+                    onUpdateMeta={(patch) => updateRunMetaAction(spDetail().run.id, patch)}
+                    onForkRun={(stepId) => void forkRunAction(spDetail().run.id, stepId ?? "", HOME_WS)}
+                    onCompactRun={() => void compactRunAction(spDetail().run.id)}
+                    onExportRun={() => void exportRunAction(spDetail().run.id)}
+                    onHandoffRun={(connId) => void handoffRunAction(spDetail().run.id, connId, HOME_WS)}
+                    onQueueMessage={(txt) => enqueueMessage(spDetail().run.id, txt)}
+                    onRemoveQueued={(i) => removeQueuedMessage(spDetail().run.id, i)}
+                    onSendQueuedNow={(i) => sendQueuedMessageNow(spDetail().run.id, i)}
+                    onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, spDetail().run.id, HOME_WS)}
+                    onClosePane={() => setScratchpadOpen(false)}
+                    onCancel={() =>
+                      void api
+                        .cancelRun(spDetail().run.id)
+                        .then(() => Promise.all([ensureRunDetail(spDetail().run.id), refreshRunsAndUsage()]))
+                    }
+                    onApprove={(stepId, note) =>
+                      void api
+                        .approveStep(spDetail().run.id, stepId, note)
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onReject={(stepId, note) =>
+                      void api
+                        .rejectStep(spDetail().run.id, stepId, note)
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onRetry={(stepId, note) =>
+                      void api
+                        .retryStep(spDetail().run.id, stepId, note)
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                    }
+                    onSteer={(note, prov, model, eff, mode) =>
+                      void api
+                        .steerRun(spDetail().run.id, note, prov, model, eff ?? "", mode ?? "")
+                        .then(() => ensureRunDetail(spDetail().run.id))
+                        .catch((err) => showError(err.message))
+                    }
+                  />
+                )}
+              </Show>
+            </Show>
+          </div>
+        </aside>
+      </Show>
 
       <CommandPalette
         open={modalOpen()}
@@ -4352,6 +5416,20 @@ export function App() {
         workspaces={visibleWorkspaces()}
         onClose={() => setModalOpen(false)}
         onSelectRun={jumpToRun}
+        onGoHome={() => goHome()}
+        onToggleCollapse={() => {
+          const c = focusedCol();
+          if (c) toggleCollapseColumn(c.id);
+        }}
+        onMinimizeToDock={() => {
+          const c = focusedCol();
+          if (c) {
+            const pid = c.runIds[c.activePane] ?? c.runIds[0];
+            if (pid) minimizeThreadToDock(pid);
+          }
+        }}
+        onToggleScratchpad={() => toggleScratchpad()}
+        onJumpAttention={() => jumpToNextAttention()}
         onSpawnDraft={(wf, prefill) => {
           setZenFocusMode(false);
           spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
