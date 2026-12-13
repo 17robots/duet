@@ -530,4 +530,6 @@ export interface NiriColumn {
   /** Focused pane index inside this column. */
   activePane: number;
   width: ColumnWidthPreset;
+  /** Niri toggle-column-tabbed-display: overlap windows in this column with a tab rail. */
+  tabbed?: boolean;
 }

@@ -9,11 +9,17 @@ export type KeybindActionId =
   | "focusRight"
   | "moveColLeft"
   | "moveColRight"
+  | "movePaneUp"
+  | "movePaneDown"
+  | "consumeOrExpelLeft"
+  | "consumeOrExpelRight"
+  | "toggleTabbed"
   | "cycleWidth"
   | "consumeRight"
   | "expelPane"
   | "closePane"
   | "newChat"
+  | "stackNewChat"
   | "sideChat"
   | "newTerminal"
   | "openFiles"
@@ -34,25 +40,31 @@ export interface KeybindMeta {
 
 export const KEYBIND_DEFS: KeybindMeta[] = [
   // Workspaces
-  { id: "wsDown", group: "Workspaces", label: "Jump workspace down", defaultChord: "Alt+J" },
-  { id: "wsUp", group: "Workspaces", label: "Jump workspace up", defaultChord: "Alt+K" },
+  { id: "wsDown", group: "Workspaces", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
+  { id: "wsUp", group: "Workspaces", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
   { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
   { id: "moveWsUp", group: "Workspaces", label: "Reorder workspace up", defaultChord: "Alt+Shift+K" },
   { id: "moveColWsDown", group: "Workspaces", label: "Move column to workspace below", defaultChord: "Ctrl+Alt+J" },
   { id: "moveColWsUp", group: "Workspaces", label: "Move column to workspace above", defaultChord: "Ctrl+Alt+K" },
 
   // Columns
-  { id: "focusLeft", group: "Columns", label: "Focus column left", defaultChord: "Alt+H" },
-  { id: "focusRight", group: "Columns", label: "Focus column right", defaultChord: "Alt+L" },
-  { id: "moveColLeft", group: "Columns", label: "Reorder column left", defaultChord: "Alt+Shift+H" },
-  { id: "moveColRight", group: "Columns", label: "Reorder column right", defaultChord: "Alt+Shift+L" },
+  { id: "focusLeft", group: "Columns", label: "Focus window / column left", defaultChord: "Alt+H" },
+  { id: "focusRight", group: "Columns", label: "Focus window / column right", defaultChord: "Alt+L" },
+  { id: "moveColLeft", group: "Columns", label: "Move column left", defaultChord: "Alt+Shift+H" },
+  { id: "moveColRight", group: "Columns", label: "Move column right", defaultChord: "Alt+Shift+L" },
+  { id: "movePaneUp", group: "Columns", label: "Move window up in column", defaultChord: "Alt+Shift+Up" },
+  { id: "movePaneDown", group: "Columns", label: "Move window down in column", defaultChord: "Alt+Shift+Down" },
+  { id: "consumeOrExpelLeft", group: "Columns", label: "Stack into left column / expel left", defaultChord: "Alt+[" },
+  { id: "consumeOrExpelRight", group: "Columns", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
+  { id: "toggleTabbed", group: "Columns", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
   { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
-  { id: "consumeRight", group: "Columns", label: "Stack right column into focused", defaultChord: "Alt+C" },
-  { id: "expelPane", group: "Columns", label: "Expel pane into own column", defaultChord: "Alt+E" },
-  { id: "closePane", group: "Columns", label: "Close / archive focused pane", defaultChord: "Alt+W" },
+  { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
+  { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
+  { id: "closePane", group: "Columns", label: "Close / archive focused window", defaultChord: "Alt+W" },
 
   // Open & Views
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
+  { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },

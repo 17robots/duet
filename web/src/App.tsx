@@ -446,6 +446,21 @@ export function App() {
     }
   };
 
+  const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace()) => {
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) =>
+        c.id === colId
+          ? { ...c, activePane: Math.max(0, Math.min(paneIdx, c.runIds.length - 1)) }
+          : c,
+      ),
+    }));
+    if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
+      glideToColumn(colId);
+    }
+  };
+
   const ensureWorkspaceRegistered = (ws: string) => {
     if (!workspaces().includes(ws)) {
       setWorkspaces((prev) => [...prev, ws]);
@@ -816,6 +831,52 @@ export function App() {
     setZenFocusMode(false);
     setWsMenuOpen(false);
     focusColumn(colId, ws);
+    setTimeout(() => {
+      const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
+      el?.focus();
+    }, 40);
+  };
+
+  /** Stack a new chat directly underneath the focused window in the same column (Alt+Shift+N). */
+  const spawnStackedDraftBelow = (colId?: string, ws = activeWorkspace()) => {
+    const targetColId = colId ?? focusedColId();
+    const curCols = columnsByWs()[ws] ?? [];
+    const targetCol = curCols.find((c) => c.id === targetColId);
+    if (!targetCol) {
+      spawnDraftColumn("quick", ws);
+      return;
+    }
+    const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setDrafts((prev) => ({
+      ...prev,
+      [draftId]: {
+        workflow: "quick",
+        provider: defaultProvider(),
+        model: "",
+        effort: defaultEffortSetting(),
+        mode: defaultModeSetting(),
+        useWorktree: false,
+        prompt: "",
+        tags: [],
+        cwd: workspaceDirOf(ws),
+        launching: false,
+      },
+    }));
+    const insertIdx = Math.min(targetCol.runIds.length, (targetCol.activePane ?? 0) + 1);
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => {
+        if (c.id !== targetCol.id) return c;
+        const nextIds = [...c.runIds];
+        nextIds.splice(insertIdx, 0, draftId);
+        return { ...c, runIds: nextIds, activePane: insertIdx };
+      }),
+    }));
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusPane(targetCol.id, insertIdx, ws);
     setTimeout(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
       el?.focus();
@@ -1403,6 +1464,9 @@ export function App() {
         } else if (matchChord(e, kb.newChat)) {
           e.preventDefault();
           spawnDraftColumn("quick");
+        } else if (matchChord(e, kb.stackNewChat)) {
+          e.preventDefault();
+          spawnStackedDraftBelow();
         } else if (matchChord(e, kb.sideChat)) {
           e.preventDefault();
           spawnSideChatForRun();
@@ -1432,6 +1496,12 @@ export function App() {
         } else if (matchChord(e, kb.moveColWsUp)) {
           e.preventDefault();
           moveFocusedColumnAcrossWorkspace(-1);
+        } else if (matchChord(e, kb.movePaneDown)) {
+          e.preventDefault();
+          if (idx >= 0) movePaneInColumn(cols[idx].id, 1);
+        } else if (matchChord(e, kb.movePaneUp)) {
+          e.preventDefault();
+          if (idx >= 0) movePaneInColumn(cols[idx].id, -1);
         } else if (matchChord(e, kb.moveWsDown)) {
           e.preventDefault();
           moveWorkspaceOrder(activeWorkspace(), 1);
@@ -1440,10 +1510,19 @@ export function App() {
           moveWorkspaceOrder(activeWorkspace(), -1);
         } else if (matchChord(e, kb.wsDown) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown")) {
           e.preventDefault();
-          switchWorkspaceByDelta(1);
+          focusWindowOrWorkspace(1);
         } else if (matchChord(e, kb.wsUp) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp")) {
           e.preventDefault();
-          switchWorkspaceByDelta(-1);
+          focusWindowOrWorkspace(-1);
+        } else if (matchChord(e, kb.consumeOrExpelLeft)) {
+          e.preventDefault();
+          if (idx >= 0) consumeOrExpelWindow(cols[idx].id, -1);
+        } else if (matchChord(e, kb.consumeOrExpelRight)) {
+          e.preventDefault();
+          if (idx >= 0) consumeOrExpelWindow(cols[idx].id, 1);
+        } else if (matchChord(e, kb.toggleTabbed)) {
+          e.preventDefault();
+          if (idx >= 0) toggleColumnTabbed(cols[idx].id);
         } else if (matchChord(e, kb.moveColLeft) || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
           e.preventDefault();
           if (idx > 0) moveColumn(cols[idx].id, -1);
@@ -1500,6 +1579,107 @@ export function App() {
     if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
       glideToColumn(focusedColByWs()[targetWs] ?? cols[cols.length - 1].id);
     }
+  };
+
+  /** Niri focus-window-or-workspace-down/up: step inside a stacked/tabbed column, then cross workspaces at edges. */
+  const focusWindowOrWorkspace = (delta: -1 | 1) => {
+    const ws = activeWorkspace();
+    const col = focusedCol();
+    if (col && col.runIds.length > 1 && !overviewMode()) {
+      const cur = Math.max(0, Math.min(col.activePane ?? 0, col.runIds.length - 1));
+      const next = cur + delta;
+      if (next >= 0 && next < col.runIds.length) {
+        focusPane(col.id, next, ws);
+        return;
+      }
+    }
+    switchWorkspaceByDelta(delta);
+  };
+
+  /** Reorder the focused window up or down inside its stacked/overlapping column. */
+  const movePaneInColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      if (idx < 0) return prev;
+      const col = list[idx];
+      if (col.runIds.length <= 1) return prev;
+      const cur = Math.max(0, Math.min(col.activePane ?? 0, col.runIds.length - 1));
+      const target = cur + delta;
+      if (target < 0 || target >= col.runIds.length) return prev;
+      const nextIds = [...col.runIds];
+      const [item] = nextIds.splice(cur, 1);
+      nextIds.splice(target, 0, item);
+      list[idx] = { ...col, runIds: nextIds, activePane: target };
+      return { ...prev, [ws]: list };
+    });
+  };
+
+  /**
+   * Niri consume-or-expel-window-left / -right (Alt+[ / Alt+]):
+   * - Single-window column -> consume into neighbor column (stacked underneath).
+   * - Multi-window column -> expel focused window out into its own column on that side.
+   */
+  const consumeOrExpelWindow = (colId: string, dir: -1 | 1, ws = activeWorkspace()) => {
+    let nextFocusColId = colId;
+    let nextFocusPaneIdx: number | null = null;
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      if (idx < 0) return prev;
+      const col = list[idx];
+      const curPane = Math.max(0, Math.min(col.activePane ?? 0, col.runIds.length - 1));
+
+      if (col.runIds.length === 1) {
+        const targetIdx = idx + dir;
+        if (targetIdx < 0 || targetIdx >= list.length) return prev;
+        const winId = col.runIds[0];
+        const targetCol = list[targetIdx];
+        const nextRunIds = [...targetCol.runIds, winId];
+        list[targetIdx] = {
+          ...targetCol,
+          runIds: nextRunIds,
+          activePane: nextRunIds.length - 1,
+        };
+        list.splice(idx, 1);
+        nextFocusColId = targetCol.id;
+        nextFocusPaneIdx = nextRunIds.length - 1;
+        return { ...prev, [ws]: list };
+      }
+
+      // Multi-window column: expel active window to left or right as its own column
+      const winId = col.runIds[curPane];
+      const remaining = col.runIds.filter((_, i) => i !== curPane);
+      list[idx] = {
+        ...col,
+        runIds: remaining,
+        activePane: Math.min(curPane, remaining.length - 1),
+      };
+      const newColId = makeColId();
+      const insertAt = dir < 0 ? idx : idx + 1;
+      list.splice(insertAt, 0, {
+        id: newColId,
+        runIds: [winId],
+        activePane: 0,
+        width: col.width,
+      });
+      nextFocusColId = newColId;
+      nextFocusPaneIdx = 0;
+      return { ...prev, [ws]: list };
+    });
+    if (nextFocusPaneIdx !== null) {
+      focusPane(nextFocusColId, nextFocusPaneIdx, ws);
+    }
+  };
+
+  /** Niri toggle-column-tabbed-display (Alt+G): switch between vertical stack & overlapping tabs. */
+  const toggleColumnTabbed = (colId: string, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) =>
+        c.id === colId ? { ...c, tabbed: !c.tabbed } : c,
+      ),
+    }));
   };
 
   const moveWorkspaceOrder = (ws: string, delta: -1 | 1) => {
@@ -2070,6 +2250,29 @@ export function App() {
     return "idle";
   };
 
+  const paneSummary = (id: string): { label: string; status: string } => {
+    if (id.startsWith("draft-")) {
+      const d = drafts()[id];
+      const p = d?.prompt.trim();
+      return {
+        label: p ? p.slice(0, 32) : d?.sideOf ? `Side · ${d.sideOf.parentTitle}` : "New chat",
+        status: "draft",
+      };
+    }
+    if (id.startsWith("term-")) return { label: "Terminal", status: "shell" };
+    if (id.startsWith("files-")) {
+      const fp = filesPanesMap()[id]?.path;
+      return { label: fp ? fp.split("/").pop() || "Files" : "Files", status: "files" };
+    }
+    if (id.startsWith("diff-")) return { label: "PR & Diff", status: "diff" };
+    if (id.startsWith("preview-")) return { label: "Preview", status: "preview" };
+    const r = detailsMap()[id]?.run ?? runs().find((x) => x.id === id);
+    const label =
+      (r?.title || "").trim() ||
+      cleanPromptText(r?.prompt || "", r?.workflow_name || "Thread");
+    return { label: label.slice(0, 36), status: r?.status || "completed" };
+  };
+
   const renderColumnInner = (
     col: () => NiriColumn,
     ws: () => string,
@@ -2078,166 +2281,260 @@ export function App() {
     isZen = false,
   ) => {
     const isFocusedCol = () => isZen || (activeWorkspace() === ws() && focusedColId() === col().id);
+    const activeIdx = () =>
+      Math.max(0, Math.min(col().activePane ?? 0, Math.max(0, col().runIds.length - 1)));
+    const isTabbed = () => Boolean(col().tabbed);
+
     return (
-      <For each={col().runIds} keyed={(id) => id}>
-        {(rid) => {
-          const isDraft = () => rid().startsWith("draft-");
-          const isTerm = () => rid().startsWith("term-");
-          const isFiles = () => rid().startsWith("files-");
-          const isDiff = () => rid().startsWith("diff-");
-          const isPreview = () => rid().startsWith("preview-");
-          return (
-            <Show
-              when={!isPreview()}
-              fallback={
-                <Show when={previewPanesMap()[rid()]}>
-                  {(pinfo) => (
-                    <PreviewPane
-                      initialUrl={pinfo().url}
-                      focused={isFocusedCol()}
-                      zenFocused={isZen}
-                      overviewMode={overviewMode()}
-                      columnWidth={col().width}
-                      isStacked={col().runIds.length > 1}
-                      canConsumeRight={colIndex() < totalCols() - 1}
-                      onFocus={() => focusColumn(col().id, ws())}
-                      onToggleZenFocus={() => {
-                        focusColumn(col().id, ws());
-                        setOverviewMode(false);
-                        setZenFocusMode((v) => !v);
-                      }}
-                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                      onExpel={() => expelPane(col().id, rid(), ws())}
-                      onClosePane={() => {
-                        setZenFocusMode(false);
-                        closePane(col().id, rid(), ws());
-                      }}
-                    />
-                  )}
-                </Show>
-              }
-            >
-            <Show
-              when={!isFiles()}
-              fallback={
-                <Show when={filesPanesMap()[rid()]}>
-                  {(finfo) => (
-                    <FilesPane
-                      dir={finfo().dir}
-                      initialPath={finfo().path}
-                      initialLine={finfo().line}
-                      focused={isFocusedCol()}
-                      zenFocused={isZen}
-                      overviewMode={overviewMode()}
-                      columnWidth={col().width}
-                      isStacked={col().runIds.length > 1}
-                      canConsumeRight={colIndex() < totalCols() - 1}
-                      onFocus={() => focusColumn(col().id, ws())}
-                      onToggleZenFocus={() => {
-                        focusColumn(col().id, ws());
-                        setOverviewMode(false);
-                        setZenFocusMode((v) => !v);
-                      }}
-                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                      onExpel={() => expelPane(col().id, rid(), ws())}
-                      onSpawnChatWithPrompt={(prompt) => {
-                        setZenFocusMode(false);
-                        spawnDraftColumn("quick", ws(), prompt);
-                      }}
-                      onClosePane={() => {
-                        setZenFocusMode(false);
-                        closePane(col().id, rid(), ws());
-                      }}
-                    />
-                  )}
-                </Show>
-              }
-            >
-            <Show
-              when={!isDiff()}
-              fallback={
-                <Show when={diffPanesMap()[rid()]}>
-                  {(dinfo) => (
-                    <DiffPane
-                      dir={dinfo().dir}
-                      focused={isFocusedCol()}
-                      zenFocused={isZen}
-                      overviewMode={overviewMode()}
-                      columnWidth={col().width}
-                      isStacked={col().runIds.length > 1}
-                      canConsumeRight={colIndex() < totalCols() - 1}
-                      onFocus={() => focusColumn(col().id, ws())}
-                      onToggleZenFocus={() => {
-                        focusColumn(col().id, ws());
-                        setOverviewMode(false);
-                        setZenFocusMode((v) => !v);
-                      }}
-                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                      onExpel={() => expelPane(col().id, rid(), ws())}
-                      onSpawnChatWithPrompt={(prompt) => {
-                        setZenFocusMode(false);
-                        spawnDraftColumn("quick", ws(), prompt);
-                      }}
-                      onClosePane={() => {
-                        setZenFocusMode(false);
-                        closePane(col().id, rid(), ws());
-                      }}
-                    />
-                  )}
-                </Show>
-              }
-            >
-            <Show
-              when={!isTerm()}
-              fallback={
-                <Show when={terminalsMap()[rid()]}>
-                  {(tinfo) => (
-                    <TerminalPane
-                      info={tinfo()}
-                      focused={isFocusedCol()}
-                      zenFocused={isZen}
-                      overviewMode={overviewMode()}
-                      columnWidth={col().width}
-                      isStacked={col().runIds.length > 1}
-                      canConsumeRight={colIndex() < totalCols() - 1}
-                      onFocus={() => focusColumn(col().id, ws())}
-                      onToggleZenFocus={() => {
-                        focusColumn(col().id, ws());
-                        setOverviewMode(false);
-                        setZenFocusMode((v) => !v);
-                      }}
-                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                      onExpel={() => expelPane(col().id, rid(), ws())}
-                      onSpawnChatRight={() => {
-                        setZenFocusMode(false);
-                        spawnDraftColumn("quick", ws());
-                      }}
-                      onClosePane={() => {
-                        setZenFocusMode(false);
-                        closePane(col().id, rid(), ws());
-                      }}
-                      onExited={() =>
-                        setTerminalsMap((prev) =>
-                          prev[rid()] ? { ...prev, [rid()]: { ...prev[rid()], exited: true } } : prev,
-                        )
+      <>
+        {/* Niri Overlapping (Tabbed) Column Header + Left Indicator Rail */}
+        <Show when={isTabbed()}>
+          <div class="niri-tab-bar" onMouseDown={(e) => e.stopPropagation()}>
+            <div class="niri-tab-pills">
+              <For each={col().runIds} keyed={(id) => id}>
+                {(rid, idx) => {
+                  const info = () => paneSummary(rid());
+                  const active = () => activeIdx() === idx();
+                  return (
+                    <div class={`niri-tab-pill ${active() ? "active" : ""}`}>
+                      <button
+                        type="button"
+                        class="niri-tab-hit"
+                        onClick={() => focusPane(col().id, idx(), ws())}
+                        title={info().label}
+                      >
+                        <span
+                          class={`niri-tab-dot st-${info().status}`}
+                        />
+                        <span class="niri-tab-label">{info().label}</span>
+                      </button>
+                      <Show when={!overviewMode()}>
+                        <button
+                          type="button"
+                          class="niri-tab-close"
+                          title="Close window (Alt+W)"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closePane(col().id, rid(), ws());
+                          }}
+                        >
+                          ×
+                        </button>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+            <Show when={!overviewMode()}>
+              <div class="niri-tab-bar-actions">
+                <button
+                  type="button"
+                  class="niri-tab-act"
+                  title="Stack new chat in this column (Alt+Shift+N)"
+                  onClick={() => spawnStackedDraftBelow(col().id, ws())}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  class="niri-tab-act"
+                  title="Un-overlap into vertical split (Alt+G)"
+                  onClick={() => toggleColumnTabbed(col().id, ws())}
+                >
+                  ⊟
+                </button>
+              </div>
+            </Show>
+          </div>
+        </Show>
+
+        <div class={`niri-col-body ${isTabbed() ? "tabbed" : ""}`}>
+          <Show when={isTabbed() && col().runIds.length > 1}>
+            <div class="niri-tab-rail" aria-hidden="true">
+              <For each={col().runIds} keyed={(id) => id}>
+                {(rid, idx) => (
+                  <button
+                    type="button"
+                    class={`niri-tab-rail-seg ${activeIdx() === idx() ? "active" : ""}`}
+                    title={paneSummary(rid()).label}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusPane(col().id, idx(), ws());
+                    }}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <div class="niri-pane-stack">
+            <For each={col().runIds} keyed={(id) => id}>
+              {(rid, paneIdx) => {
+                const isDraft = () => rid().startsWith("draft-");
+                const isTerm = () => rid().startsWith("term-");
+                const isFiles = () => rid().startsWith("files-");
+                const isDiff = () => rid().startsWith("diff-");
+                const isPreview = () => rid().startsWith("preview-");
+                const isActiveInCol = () => activeIdx() === paneIdx();
+                const isFocusedPane = () => isFocusedCol() && isActiveInCol();
+                const hiddenByTab = () => isTabbed() && !isActiveInCol();
+                return (
+                  <div
+                    class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
+                    onMouseDown={() => focusPane(col().id, paneIdx(), ws())}
+                  >
+                    <Show
+                      when={!isPreview()}
+                      fallback={
+                        <Show when={previewPanesMap()[rid()]}>
+                          {(pinfo) => (
+                            <PreviewPane
+                              initialUrl={pinfo().url}
+                              focused={isFocusedPane()}
+                              zenFocused={isZen}
+                              overviewMode={overviewMode()}
+                              columnWidth={col().width}
+                              isStacked={col().runIds.length > 1}
+                              canConsumeRight={colIndex() < totalCols() - 1}
+                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                              onToggleZenFocus={() => {
+                                focusPane(col().id, paneIdx(), ws());
+                                setOverviewMode(false);
+                                setZenFocusMode((v) => !v);
+                              }}
+                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                              onExpel={() => expelPane(col().id, rid(), ws())}
+                              onClosePane={() => {
+                                setZenFocusMode(false);
+                                closePane(col().id, rid(), ws());
+                              }}
+                            />
+                          )}
+                        </Show>
                       }
-                    />
-                  )}
-                </Show>
-              }
-            >
-            <Show
-              when={!isDraft()}
-              fallback={
-                <Show when={drafts()[rid()]}>
-                  {(draft) => (
-                    <article
-                      class={`thread-pane draft-pane ${draft().sideOf ? "side-pane" : ""} ${isFocusedCol() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
                     >
+                    <Show
+                      when={!isFiles()}
+                      fallback={
+                        <Show when={filesPanesMap()[rid()]}>
+                          {(finfo) => (
+                            <FilesPane
+                              dir={finfo().dir}
+                              initialPath={finfo().path}
+                              initialLine={finfo().line}
+                              focused={isFocusedPane()}
+                              zenFocused={isZen}
+                              overviewMode={overviewMode()}
+                              columnWidth={col().width}
+                              isStacked={col().runIds.length > 1}
+                              canConsumeRight={colIndex() < totalCols() - 1}
+                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                              onToggleZenFocus={() => {
+                                focusPane(col().id, paneIdx(), ws());
+                                setOverviewMode(false);
+                                setZenFocusMode((v) => !v);
+                              }}
+                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                              onExpel={() => expelPane(col().id, rid(), ws())}
+                              onSpawnChatWithPrompt={(prompt) => {
+                                setZenFocusMode(false);
+                                spawnDraftColumn("quick", ws(), prompt);
+                              }}
+                              onClosePane={() => {
+                                setZenFocusMode(false);
+                                closePane(col().id, rid(), ws());
+                              }}
+                            />
+                          )}
+                        </Show>
+                      }
+                    >
+                    <Show
+                      when={!isDiff()}
+                      fallback={
+                        <Show when={diffPanesMap()[rid()]}>
+                          {(dinfo) => (
+                            <DiffPane
+                              dir={dinfo().dir}
+                              focused={isFocusedPane()}
+                              zenFocused={isZen}
+                              overviewMode={overviewMode()}
+                              columnWidth={col().width}
+                              isStacked={col().runIds.length > 1}
+                              canConsumeRight={colIndex() < totalCols() - 1}
+                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                              onToggleZenFocus={() => {
+                                focusPane(col().id, paneIdx(), ws());
+                                setOverviewMode(false);
+                                setZenFocusMode((v) => !v);
+                              }}
+                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                              onExpel={() => expelPane(col().id, rid(), ws())}
+                              onSpawnChatWithPrompt={(prompt) => {
+                                setZenFocusMode(false);
+                                spawnDraftColumn("quick", ws(), prompt);
+                              }}
+                              onClosePane={() => {
+                                setZenFocusMode(false);
+                                closePane(col().id, rid(), ws());
+                              }}
+                            />
+                          )}
+                        </Show>
+                      }
+                    >
+                    <Show
+                      when={!isTerm()}
+                      fallback={
+                        <Show when={terminalsMap()[rid()]}>
+                          {(tinfo) => (
+                            <TerminalPane
+                              info={tinfo()}
+                              focused={isFocusedPane()}
+                              zenFocused={isZen}
+                              overviewMode={overviewMode()}
+                              columnWidth={col().width}
+                              isStacked={col().runIds.length > 1}
+                              canConsumeRight={colIndex() < totalCols() - 1}
+                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                              onToggleZenFocus={() => {
+                                focusPane(col().id, paneIdx(), ws());
+                                setOverviewMode(false);
+                                setZenFocusMode((v) => !v);
+                              }}
+                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                              onExpel={() => expelPane(col().id, rid(), ws())}
+                              onSpawnChatRight={() => {
+                                setZenFocusMode(false);
+                                spawnDraftColumn("quick", ws());
+                              }}
+                              onClosePane={() => {
+                                setZenFocusMode(false);
+                                closePane(col().id, rid(), ws());
+                              }}
+                              onExited={() =>
+                                setTerminalsMap((prev) =>
+                                  prev[rid()] ? { ...prev, [rid()]: { ...prev[rid()], exited: true } } : prev,
+                                )
+                              }
+                            />
+                          )}
+                        </Show>
+                      }
+                    >
+                    <Show
+                      when={!isDraft()}
+                      fallback={
+                        <Show when={drafts()[rid()]}>
+                          {(draft) => (
+                            <article
+                              class={`thread-pane draft-pane ${draft().sideOf ? "side-pane" : ""} ${isFocusedPane() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
+                            >
                       <header class="tp-header">
                         <div class="tp-header-left">
                           <Show
@@ -2577,7 +2874,7 @@ export function App() {
                     detail={detail()}
                     providers={providers()}
                     workflows={workflows()}
-                    focused={isFocusedCol()}
+                    focused={isFocusedPane()}
                     zenFocused={isZen}
                     overviewMode={overviewMode()}
                     columnWidth={col().width}
@@ -2601,9 +2898,9 @@ export function App() {
                     }}
                     onPreviewImage={(url, name) => setLightboxImage({ url, name })}
                     onNotify={(msg) => showToast(msg)}
-                    onFocus={() => focusColumn(col().id, ws())}
+                    onFocus={() => focusPane(col().id, paneIdx(), ws())}
                     onToggleZenFocus={() => {
-                      focusColumn(col().id, ws());
+                      focusPane(col().id, paneIdx(), ws());
                       setOverviewMode(false);
                       setZenFocusMode((v) => !v);
                     }}
@@ -2737,9 +3034,13 @@ export function App() {
             </Show>
             </Show>
             </Show>
-          );
-        }}
-      </For>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+      </>
     );
   };
 
@@ -3054,6 +3355,20 @@ export function App() {
                     class="menu-row"
                     onClick={() => {
                       setNewMenuOpen(false);
+                      setZenFocusMode(false);
+                      spawnStackedDraftBelow();
+                    }}
+                  >
+                    <span class="layout-menu-sym">⊞</span>
+                    <span class="menu-row-label">Stack Chat Below</span>
+                    <span class="spacer" />
+                    <span class="kbd">{formatChord(keybinds().stackNewChat)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
                       spawnSideChatForRun();
                     }}
                   >
@@ -3158,6 +3473,11 @@ export function App() {
                   >
                     <span class="layout-sym">{curMeta().short}</span>
                     <span>{curMeta().pct}</span>
+                    <Show when={col().runIds.length > 1 || col().tabbed}>
+                      <span class="layout-stack-badge">
+                        {col().tabbed ? `⧉${col().runIds.length}` : `⊟${col().runIds.length}`}
+                      </span>
+                    </Show>
                   </button>
                   <Show when={layoutMenuOpen()}>
                     <div
@@ -3194,6 +3514,99 @@ export function App() {
                             </button>
                           );
                         })}
+                      </div>
+                      <div class="menu-divider" />
+                      <div class="menu-section-label">Stack &amp; Overlap</div>
+                      <div class="menu-list">
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            spawnStackedDraftBelow(col().id);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">⊞</span>
+                          <span class="menu-row-label">Stack Chat Below</span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().stackNewChat)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={`menu-row ${col().tabbed ? "active" : ""}`}
+                          onClick={() => {
+                            toggleColumnTabbed(col().id);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">⧉</span>
+                          <span class="menu-row-label">Overlapping Tabs</span>
+                          <span class="spacer" />
+                          <Show
+                            when={col().tabbed}
+                            fallback={<span class="kbd">{formatChord(keybinds().toggleTabbed)}</span>}
+                          >
+                            <IconCheck size={12} />
+                          </Show>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            consumeOrExpelWindow(col().id, -1);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">⇤</span>
+                          <span class="menu-row-label">
+                            {col().runIds.length > 1 ? "Expel Left" : "Stack Into Left"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().consumeOrExpelLeft)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            consumeOrExpelWindow(col().id, 1);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">⇥</span>
+                          <span class="menu-row-label">
+                            {col().runIds.length > 1 ? "Expel Right" : "Stack Into Right"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().consumeOrExpelRight)}</span>
+                        </button>
+                        <Show when={col().runIds.length > 1}>
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => {
+                              movePaneInColumn(col().id, -1);
+                              setLayoutMenuOpen(false);
+                            }}
+                          >
+                            <span class="layout-menu-sym">↑</span>
+                            <span class="menu-row-label">Move Window Up</span>
+                            <span class="spacer" />
+                            <span class="kbd">{formatChord(keybinds().movePaneUp)}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => {
+                              movePaneInColumn(col().id, 1);
+                              setLayoutMenuOpen(false);
+                            }}
+                          >
+                            <span class="layout-menu-sym">↓</span>
+                            <span class="menu-row-label">Move Window Down</span>
+                            <span class="spacer" />
+                            <span class="kbd">{formatChord(keybinds().movePaneDown)}</span>
+                          </button>
+                        </Show>
                       </div>
                       <div class="menu-divider" />
                       <div class="menu-section-label">Workspace Strip</div>
@@ -3541,7 +3954,7 @@ export function App() {
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
-                      class={`niri-col w-${col().width} ${isFocused() ? "focused" : ""}`}
+                      class={`niri-col w-${col().width} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""}`}
                       onMouseDown={() => focusColumn(col().id, activeWorkspace())}
                     >
                       {renderColumnInner(
