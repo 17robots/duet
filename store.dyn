@@ -1543,6 +1543,7 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     default_mode: get_setting_raw(eng, arena, "default_mode", "default"),
     auto_minimize_sides: bytes.equal(get_setting_raw(eng, arena, "auto_minimize_sides", "false"), "true"),
     notify_enabled: bytes.equal(get_setting_raw(eng, arena, "notify_enabled", "false"), "true"),
+    sound_enabled: bytes.equal(get_setting_raw(eng, arena, "sound_enabled", "true"), "true"),
     workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
   }
 }
@@ -1555,6 +1556,7 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   if s.default_mode.len > 0 { set_setting_raw(eng, "default_mode", s.default_mode) }
   if s.auto_minimize_sides { set_setting_raw(eng, "auto_minimize_sides", "true") } else { set_setting_raw(eng, "auto_minimize_sides", "false") }
   if s.notify_enabled { set_setting_raw(eng, "notify_enabled", "true") } else { set_setting_raw(eng, "notify_enabled", "false") }
+  if s.sound_enabled { set_setting_raw(eng, "sound_enabled", "true") } else { set_setting_raw(eng, "sound_enabled", "false") }
   if s.workspace_presets_json.len > 0 {
     set_setting_raw(eng, "workspace_presets_json", s.workspace_presets_json)
   }

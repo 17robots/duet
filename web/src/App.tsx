@@ -13,6 +13,7 @@ import {
   IconGlobe,
   IconGrid,
   IconMessage,
+  IconPaperclip,
   IconPlus,
   IconSettings,
   IconTerminal,
@@ -35,6 +36,7 @@ import {
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
+import { playAttentionChime, playDoneChime } from "./sound";
 import {
   type AppearancePrefs,
   THEMES,
@@ -44,6 +46,7 @@ import {
 } from "./themes";
 import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
+import { VoiceInputButton } from "./VoiceInput";
 import type {
   ColumnWidthPreset,
   ConnectionRecord,
@@ -164,9 +167,15 @@ export function App() {
   );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
-  const [filesPanesMap, setFilesPanesMap] = createSignal<Record<string, { dir: string }>>({});
+  const [filesPanesMap, setFilesPanesMap] = createSignal<
+    Record<string, { dir: string; path?: string; line?: number }>
+  >({});
   const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
   const [previewPanesMap, setPreviewPanesMap] = createSignal<Record<string, { url: string }>>({});
+  const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
+  const [draftVoiceInterim, setDraftVoiceInterim] = createSignal<Record<string, string>>({});
+  const [soundEnabled, setSoundEnabled] = createSignal(true);
+  const [lightboxImage, setLightboxImage] = createSignal<{ url: string; name: string } | null>(null);
 
   // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
@@ -228,7 +237,11 @@ export function App() {
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
   const [modalMode, setModalMode] = createSignal<"palette" | "lab">("palette");
-  const [errorToast, setErrorToast] = createSignal("");
+  const [toastState, setToastState] = createSignal<{
+    text: string;
+    undoLabel?: string;
+    onUndo?: () => void;
+  } | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
@@ -242,12 +255,16 @@ export function App() {
 
   const colElementRefs = new Map<string, HTMLElement>();
 
-  const showError = (msg: string) => {
-    setErrorToast(msg);
-    setTimeout(() => {
-      if (errorToast() === msg) setErrorToast("");
-    }, 4500);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  const showToast = (text: string, opts?: { undoLabel?: string; onUndo?: () => void }) => {
+    if (toastTimer) clearTimeout(toastTimer);
+    setToastState({ text, undoLabel: opts?.undoLabel, onUndo: opts?.onUndo });
+    toastTimer = setTimeout(() => {
+      setToastState(null);
+      toastTimer = null;
+    }, opts?.onUndo ? 5500 : 4200);
   };
+  const showError = (msg: string) => showToast(msg);
 
   // Niri dynamic workspace list: always ensures one empty workspace at the bottom
   const visibleWorkspaces = createMemo(() => {
@@ -444,12 +461,15 @@ export function App() {
     }
   };
 
-  const spawnFilesColumn = (ws = activeWorkspace(), dir?: string) => {
+  const spawnFilesColumn = (ws = activeWorkspace(), dir?: string, initialPath = "", initialLine = 0) => {
     ensureWorkspaceRegistered(ws);
     const resolvedDir = dir ?? workspaceDirOf(ws);
     const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
-    setFilesPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
+    setFilesPanesMap((prev) => ({
+      ...prev,
+      [paneId]: { dir: resolvedDir, path: initialPath || undefined, line: initialLine || undefined },
+    }));
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
       const curId = focusedColByWs()[ws];
@@ -907,6 +927,7 @@ export function App() {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+          setSoundEnabled(s.sound_enabled !== false);
           if (s.workspace_presets_json) {
             try {
               const p = JSON.parse(s.workspace_presets_json);
@@ -1011,6 +1032,14 @@ export function App() {
             const rec = runs().find((r) => r.id === ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
 
+            // Gentle glass completion/attention chimes (Web Audio API)
+            if (soundEnabled()) {
+              if (ev.kind === "run_completed") playDoneChime();
+              else if (ev.kind === "approval_needed" || ev.kind === "rate_limited") {
+                playAttentionChime();
+              }
+            }
+
             // Auto-dispatch next queued follow-up message when a thread finishes a turn!
             if (ev.kind === "run_completed") {
               void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {});
@@ -1063,6 +1092,10 @@ export function App() {
           return;
         }
         if (e.key === "Escape") {
+          if (lightboxImage()) {
+            setLightboxImage(null);
+            return;
+          }
           if (settledDrawerOpen()) {
             setSettledDrawerOpen(false);
             return;
@@ -1513,6 +1546,18 @@ export function App() {
       return { ...prev, [ws]: list };
     });
     await refreshRunsAndUsage();
+    const runObj = runs().find((r) => r.id === runId);
+    const label = (runObj?.title || runObj?.prompt || "Thread").slice(0, 36);
+    showToast(`Settled "${label}"`, {
+      undoLabel: "Undo",
+      onUndo: () => {
+        void api.unarchiveRun(runId).then(async () => {
+          await refreshRunsAndUsage();
+          const restored = runs().find((r) => r.id === runId);
+          if (restored) jumpToRun(restored);
+        });
+      },
+    });
   };
 
   const settleAllAction = async (ws = activeWorkspace()) => {
@@ -1790,6 +1835,8 @@ export function App() {
                   {(finfo) => (
                     <FilesPane
                       dir={finfo().dir}
+                      initialPath={finfo().path}
+                      initialLine={finfo().line}
                       focused={isFocusedCol()}
                       zenFocused={isZen}
                       overviewMode={overviewMode()}
@@ -2038,6 +2085,9 @@ export function App() {
                               value={draft().prompt}
                               tags={draft().tags}
                               forceOpenSignal={draftTagPulse()[rid()]}
+                              attachPulse={draftAttachPulse()[rid()] ?? 0}
+                              voiceInterim={draftVoiceInterim()[rid()] ?? ""}
+                              onPreviewImage={(url, name) => setLightboxImage({ url, name })}
                               onValueChange={(val) =>
                                 setDrafts((p) => ({
                                   ...p,
@@ -2130,6 +2180,37 @@ export function App() {
                               >
                                 /
                               </button>
+                              <button
+                                type="button"
+                                class="composer-pill quiet"
+                                title="Attach any file or image from disk (or drag & drop)"
+                                onClick={() =>
+                                  setDraftAttachPulse((prev) => ({
+                                    ...prev,
+                                    [rid()]: (prev[rid()] ?? 0) + 1,
+                                  }))
+                                }
+                              >
+                                <IconPaperclip size={12} />
+                              </button>
+                              <VoiceInputButton
+                                soundEnabled={soundEnabled()}
+                                onTranscript={(txt) =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: {
+                                      ...p[rid()],
+                                      prompt: p[rid()].prompt.trim()
+                                        ? `${p[rid()].prompt.trim()} ${txt}`
+                                        : txt,
+                                    },
+                                  }))
+                                }
+                                onStatusChange={(st) =>
+                                  setDraftVoiceInterim((prev) => ({ ...prev, [rid()]: st.interim }))
+                                }
+                                onError={(msg) => showToast(msg)}
+                              />
 
                               <Show
                                 when={editingCwdDraft() === rid()}
@@ -2217,9 +2298,17 @@ export function App() {
                     remoteConnections={remoteConnections()}
                     queuedMessages={queuedByRun()[rid()] ?? []}
                     usageSummary={usageSummary()}
+                    soundEnabled={soundEnabled()}
                     onRefreshUsage={() =>
                       void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {})
                     }
+                    onOpenFileRef={(path, line) => {
+                      setZenFocusMode(false);
+                      const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
+                      spawnFilesColumn(ws(), dir, path, line ?? 0);
+                    }}
+                    onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                    onNotify={(msg) => showToast(msg)}
                     onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
                       focusColumn(col().id, ws());
@@ -3442,6 +3531,7 @@ export function App() {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+          setSoundEnabled(s.sound_enabled !== false);
           if (s.workspace_presets_json) {
             try {
               const p = JSON.parse(s.workspace_presets_json);
@@ -3457,8 +3547,53 @@ export function App() {
         }}
       />
 
-      <Show when={errorToast()}>
-        <div class="toast">{errorToast()}</div>
+      {/* Image Lightbox Modal */}
+      <Show when={lightboxImage()}>
+        {(img) => (
+          <div
+            class="modal-backdrop lightbox-backdrop"
+            onMouseDown={() => setLightboxImage(null)}
+          >
+            <div class="lightbox-frame" onMouseDown={(e) => e.stopPropagation()}>
+              <div class="lightbox-head">
+                <span class="lightbox-title">{img().name}</span>
+                <a class="mini-btn" href={img().url} target="_blank" rel="noreferrer">
+                  Open ↗
+                </a>
+                <button
+                  type="button"
+                  class="settings-close-btn"
+                  onClick={() => setLightboxImage(null)}
+                >
+                  ×
+                </button>
+              </div>
+              <img class="lightbox-img" src={img().url} alt={img().name} />
+            </div>
+          </div>
+        )}
+      </Show>
+
+      {/* Glass Toast with Optional Undo Action */}
+      <Show when={toastState()}>
+        {(t) => (
+          <div class="toast glass-toast">
+            <span>{t().text}</span>
+            <Show when={t().onUndo}>
+              <button
+                type="button"
+                class="toast-undo-btn"
+                onClick={() => {
+                  const fn = t().onUndo;
+                  setToastState(null);
+                  fn?.();
+                }}
+              >
+                {t().undoLabel || "Undo"}
+              </button>
+            </Show>
+          </div>
+        )}
       </Show>
     </div>
   );

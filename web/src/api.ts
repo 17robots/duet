@@ -38,6 +38,7 @@ import type {
   VcsCommitResponse,
   VcsPrCreateResponse,
   VcsShipStatusResponse,
+  VoiceTranscribeResponse,
   WorkflowFileInfo,
 } from "./types";
 
@@ -336,6 +337,16 @@ export const api = {
     jsonFetch<UploadResponse>("/api/uploads", {
       method: "POST",
       body: JSON.stringify({ name, data_base64 }),
+    }),
+  uploadFile: (name: string, data_base64: string) =>
+    jsonFetch<UploadResponse>("/api/uploads", {
+      method: "POST",
+      body: JSON.stringify({ name, data_base64 }),
+    }),
+  transcribeVoice: (mime_type: string, data_base64: string) =>
+    jsonFetch<VoiceTranscribeResponse>("/api/voice/transcribe", {
+      method: "POST",
+      body: JSON.stringify({ mime_type, data_base64 }),
     }),
   schedulesList: () => jsonFetch<ScheduleRecord[]>("/api/schedules"),
   scheduleCreate: (payload: {

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { playDoneChime } from "./sound";
 import {
   IconBranch,
   IconChevronDown,
@@ -126,6 +127,7 @@ export function SettingsModal(props: SettingsModalProps) {
     default_mode: "default",
     auto_minimize_sides: false,
     notify_enabled: false,
+    sound_enabled: true,
     workspace_presets_json: "{}",
   });
 
@@ -832,6 +834,24 @@ export function SettingsModal(props: SettingsModalProps) {
                           const next = !props.notifyEnabled;
                           props.onToggleNotify(next);
                           void persistAppSettings({ notify_enabled: next });
+                        }}
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Completion Chimes</strong>
+                        <div class="settings-prov-detail">
+                          Whisper-quiet glass chime when a thread completes or pauses for approval.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={appSettings().sound_enabled !== false}
+                        label="Completion Chimes"
+                        onChange={() => {
+                          const next = appSettings().sound_enabled === false;
+                          if (next) playDoneChime();
+                          void persistAppSettings({ sound_enabled: next });
                         }}
                       />
                     </div>

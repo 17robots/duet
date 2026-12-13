@@ -33,6 +33,8 @@ function extOf(path: string): string {
 
 export interface FilesPaneProps {
   dir: string;
+  initialPath?: string;
+  initialLine?: number;
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -80,7 +82,9 @@ export function FilesPane(props: FilesPaneProps) {
   const [filter, setFilter] = createSignal("");
   const [selectedPath, setSelectedPath] = createSignal("");
   const [fileData, setFileData] = createSignal<FileReadResponse | null>(null);
+  const [highlightLine, setHighlightLine] = createSignal<number>(0);
   const [loading, setLoading] = createSignal(false);
+  let codeScrollRef: HTMLDivElement | undefined;
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
@@ -103,13 +107,20 @@ export function FilesPane(props: FilesPaneProps) {
     }
   };
 
-  const openFile = async (path: string) => {
+  const openFile = async (path: string, line = 0) => {
     setSelectedPath(path);
+    setHighlightLine(line);
     setRunResult(null);
     setLoading(true);
     try {
       const data = await api.filesRead(path, props.dir);
       setFileData(data);
+      if (line > 0) {
+        requestAnimationFrame(() => {
+          const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
+          row?.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+      }
     } catch {
       setFileData(null);
     } finally {
@@ -118,9 +129,12 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   createEffect(
-    () => props.dir,
-    () => {
+    () => ({ dir: props.dir, path: props.initialPath ?? "", line: props.initialLine ?? 0 }),
+    ({ path, line }) => {
       void loadTree();
+      if (path) {
+        void openFile(path, line);
+      }
     },
   );
 
@@ -368,12 +382,15 @@ export function FilesPane(props: FilesPaneProps) {
                   when={!fd().binary}
                   fallback={<div class="files-empty">Binary file ({fd().size} bytes)</div>}
                 >
-                  <div class="code-lines-scroll">
+                  <div ref={codeScrollRef} class="code-lines-scroll">
                     <table class="code-table">
                       <tbody>
                         <For each={highlightedLines()}>
                           {(line, idx) => (
-                            <tr>
+                            <tr
+                              data-ln={idx() + 1}
+                              class={highlightLine() === idx() + 1 ? "hl-target" : ""}
+                            >
                               <td class="code-ln">{idx() + 1}</td>
                               <td class="code-cell">
                                 <Show

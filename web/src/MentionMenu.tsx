@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import { IconBranch, IconCommand, IconFileCode, IconSparkles } from "./icons";
+import { IconBranch, IconCommand, IconFileCode, IconPaperclip, IconSparkles } from "./icons";
 import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 
 export type BuiltinSlashCommand =
@@ -64,7 +64,36 @@ export type ContextTag =
   | { kind: "file"; key: string; path: string; label: string }
   | { kind: "skill"; key: string; name: string; description: string; source: string }
   | { kind: "command"; key: string; name: string; description: string; source: string }
-  | { kind: "image"; key: string; name: string; path: string; url: string };
+  | { kind: "image"; key: string; name: string; path: string; url: string }
+  | { kind: "attachment"; key: string; name: string; path: string; url: string; size: number; mime: string }
+  | { kind: "paste"; key: string; label: string; lines: number; content: string };
+
+const PROMPT_HISTORY_KEY = "duet.prompt.history.v1";
+
+export function recordPromptHistory(text: string) {
+  const clean = text.trim();
+  if (!clean) return;
+  try {
+    const prev = JSON.parse(localStorage.getItem(PROMPT_HISTORY_KEY) || "[]") as string[];
+    const next = [clean, ...prev.filter((x) => x !== clean)].slice(0, 35);
+    localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+function loadPromptHistory(): string[] {
+  try {
+    const arr = JSON.parse(localStorage.getItem(PROMPT_HISTORY_KEY) || "[]");
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
 interface DirCache {
   files: FileTreeEntry[];
@@ -129,6 +158,12 @@ export async function buildTaggedPrompt(
       }
     } else if (tag.kind === "image") {
       blocks.push(`[Attached image "${tag.name}" saved at: ${tag.path}]`);
+    } else if (tag.kind === "attachment") {
+      blocks.push(
+        `[Attached file "${tag.name}" (${formatByteSize(tag.size)}) saved at: ${tag.path}]`,
+      );
+    } else if (tag.kind === "paste") {
+      blocks.push(`<pasted_snippet lines="${tag.lines}">\n${tag.content}\n</pasted_snippet>`);
     } else {
       try {
         const res = await api.filesRead(tag.path, dir);
@@ -184,6 +219,9 @@ export interface MentionComposerProps {
   rows?: number;
   dataAttr?: string;
   forceOpenSignal?: { mode: "all" | "slash"; seq: number };
+  attachPulse?: number;
+  voiceInterim?: string;
+  onPreviewImage?: (url: string, name: string) => void;
   onValueChange: (val: string) => void;
   onTagsChange: (tags: ContextTag[]) => void;
   onBuiltinCommand?: (cmd: BuiltinSlashCommand, arg: string) => void;
@@ -196,7 +234,35 @@ export function MentionComposer(props: MentionComposerProps) {
   const [commands, setCommands] = createSignal<CommandInfo[]>([]);
   const [trigger, setTrigger] = createSignal<MentionTrigger | null>(null);
   const [selectedIdx, setSelectedIdx] = createSignal(0);
+  const [dragActive, setDragActive] = createSignal(false);
+  const [histIdx, setHistIdx] = createSignal(-1);
+  const [draftBeforeHist, setDraftBeforeHist] = createSignal("");
   let taRef: HTMLTextAreaElement | undefined;
+  let fileInputRef: HTMLInputElement | undefined;
+
+  // Smooth auto-growing textarea (up to 184px ~8 lines)
+  const syncHeight = () => {
+    if (!taRef) return;
+    taRef.style.height = "auto";
+    const minH = (props.rows ?? 2) <= 1 ? 30 : 48;
+    const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
+    taRef.style.height = `${nextH}px`;
+  };
+
+  createEffect(
+    () => props.value,
+    () => {
+      requestAnimationFrame(syncHeight);
+    },
+  );
+
+  // External attach paperclip trigger
+  createEffect(
+    () => props.attachPulse ?? 0,
+    (seq) => {
+      if (seq > 0) fileInputRef?.click();
+    },
+  );
 
   const ensureLoaded = () => {
     void loadDirContext(props.dir).then((ctx) => {
@@ -403,26 +469,36 @@ export function MentionComposer(props: MentionComposerProps) {
     props.onTagsChange(props.tags.filter((t) => t.key !== key));
   };
 
-  const handleImageFiles = (fileList: FileList | null | undefined) => {
+  const handleDroppedOrPickedFiles = (fileList: FileList | null | undefined) => {
     if (!fileList) return;
     for (const file of Array.from(fileList)) {
-      if (!file.type.startsWith("image/")) continue;
+      const isImg = file.type.startsWith("image/");
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = typeof reader.result === "string" ? reader.result : "";
         if (!dataUrl) return;
         void api
-          .uploadImage(file.name || "pasted.png", dataUrl)
+          .uploadFile(file.name || (isImg ? "pasted.png" : "attachment.txt"), dataUrl)
           .then((res) => {
-            const imgTag: ContextTag = {
-              kind: "image",
-              key: `img:${res.name}`,
-              name: res.name,
-              path: res.path,
-              url: res.url,
-            };
-            if (!props.tags.some((t) => t.key === imgTag.key)) {
-              props.onTagsChange([...props.tags, imgTag]);
+            const tag: ContextTag = isImg
+              ? {
+                  kind: "image",
+                  key: `img:${res.name}`,
+                  name: file.name || res.name,
+                  path: res.path,
+                  url: res.url,
+                }
+              : {
+                  kind: "attachment",
+                  key: `att:${res.name}`,
+                  name: file.name || res.name,
+                  path: res.path,
+                  url: res.url,
+                  size: res.size || file.size,
+                  mime: file.type || "application/octet-stream",
+                };
+            if (!props.tags.some((t) => t.key === tag.key)) {
+              props.onTagsChange([...props.tags, tag]);
             }
           })
           .catch(() => {});
@@ -442,18 +518,51 @@ export function MentionComposer(props: MentionComposerProps) {
 
   return (
     <div
-      class="mention-composer-wrap"
+      class={`mention-composer-wrap ${dragActive() ? "drag-over" : ""}`}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDragActive(false);
       }}
       onDrop={(e) => {
+        setDragActive(false);
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
-          handleImageFiles(e.dataTransfer.files);
+          handleDroppedOrPickedFiles(e.dataTransfer.files);
         }
       }}
     >
-      {/* Tagged files, skills, commands & pasted image thumbnails */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style="display:none;"
+        onChange={(e) => {
+          handleDroppedOrPickedFiles(e.currentTarget.files);
+          e.currentTarget.value = "";
+        }}
+      />
+
+      <Show when={dragActive()}>
+        <div class="composer-drop-overlay">
+          <IconPaperclip size={15} />
+          <span>Drop files or images to attach</span>
+        </div>
+      </Show>
+
+      <Show when={props.voiceInterim}>
+        <div class="voice-interim-bar">
+          <span class="t-dot err" />
+          <span class="voice-interim-text">{props.voiceInterim}</span>
+        </div>
+      </Show>
+
+      {/* Tagged files, skills, commands, pasted snippets & attachments */}
       <Show when={props.tags.length > 0}>
         <div class="ctx-tag-bar">
           <For each={props.tags} keyed={(t) => t.key}>
@@ -462,11 +571,21 @@ export function MentionComposer(props: MentionComposerProps) {
                 when={tag().kind !== "image"}
                 fallback={
                   <span class="ctx-chip image" title={(tag() as { path: string }).path}>
-                    <img
-                      class="ctx-img-thumb"
-                      src={(tag() as { url: string }).url}
-                      alt={(tag() as { name: string }).name}
-                    />
+                    <button
+                      type="button"
+                      class="ctx-img-btn"
+                      title="Click to zoom image"
+                      onClick={() => {
+                        const t = tag() as { url: string; name: string };
+                        props.onPreviewImage?.(t.url, t.name);
+                      }}
+                    >
+                      <img
+                        class="ctx-img-thumb"
+                        src={(tag() as { url: string }).url}
+                        alt={(tag() as { name: string }).name}
+                      />
+                    </button>
                     <span class="ctx-chip-label">{(tag() as { name: string }).name}</span>
                     <button
                       type="button"
@@ -484,17 +603,35 @@ export function MentionComposer(props: MentionComposerProps) {
                   title={
                     tag().kind === "file"
                       ? (tag() as { path: string }).path
-                      : (tag() as { description: string }).description
+                      : tag().kind === "attachment"
+                        ? (tag() as { path: string }).path
+                        : tag().kind === "paste"
+                          ? (tag() as { content: string }).content.slice(0, 260)
+                          : (tag() as { description: string }).description
                   }
                 >
                   <Show
                     when={tag().kind === "file"}
                     fallback={
                       <Show
-                        when={tag().kind === "command"}
-                        fallback={<IconSparkles size={11} />}
+                        when={tag().kind === "attachment"}
+                        fallback={
+                          <Show
+                            when={tag().kind === "paste"}
+                            fallback={
+                              <Show
+                                when={tag().kind === "command"}
+                                fallback={<IconSparkles size={11} />}
+                              >
+                                <IconCommand size={11} />
+                              </Show>
+                            }
+                          >
+                            <span class="paste-glyph">¶</span>
+                          </Show>
+                        }
                       >
-                        <IconCommand size={11} />
+                        <IconPaperclip size={11} />
                       </Show>
                     }
                   >
@@ -503,7 +640,11 @@ export function MentionComposer(props: MentionComposerProps) {
                   <span class="ctx-chip-label">
                     {tag().kind === "file"
                       ? (tag() as { label: string }).label
-                      : `/${(tag() as { name: string }).name}`}
+                      : tag().kind === "attachment"
+                        ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
+                        : tag().kind === "paste"
+                          ? (tag() as { label: string }).label
+                          : `/${(tag() as { name: string }).name}`}
                   </span>
                   <button
                     type="button"
@@ -606,11 +747,28 @@ export function MentionComposer(props: MentionComposerProps) {
         onPaste={(e) => {
           const files = e.clipboardData?.files;
           if (files && files.length > 0) {
-            handleImageFiles(files);
+            e.preventDefault();
+            handleDroppedOrPickedFiles(files);
+            return;
+          }
+          const pasted = e.clipboardData?.getData("text/plain") ?? "";
+          const lineCount = pasted.split(/\r?\n/).length;
+          if (lineCount >= 12 || pasted.length >= 900) {
+            e.preventDefault();
+            const key = `paste:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const pasteTag: ContextTag = {
+              kind: "paste",
+              key,
+              label: `Pasted ${lineCount} lines`,
+              lines: lineCount,
+              content: pasted,
+            };
+            props.onTagsChange([...props.tags, pasteTag]);
           }
         }}
         onInput={(e) => {
           const val = e.currentTarget.value;
+          setHistIdx(-1);
           props.onValueChange(val);
           syncTriggerFromCaret(val, e.currentTarget.selectionStart ?? val.length);
         }}
@@ -648,8 +806,30 @@ export function MentionComposer(props: MentionComposerProps) {
               return;
             }
           }
+          // Prompt history recall with Up/Down when box is empty or browsing history
+          if (e.key === "ArrowUp" && (!props.value || histIdx() >= 0)) {
+            const hist = loadPromptHistory();
+            if (hist.length > 0) {
+              e.preventDefault();
+              if (histIdx() === -1) setDraftBeforeHist(props.value);
+              const nextIdx = Math.min(hist.length - 1, histIdx() + 1);
+              setHistIdx(nextIdx);
+              props.onValueChange(hist[nextIdx]);
+              return;
+            }
+          }
+          if (e.key === "ArrowDown" && histIdx() >= 0) {
+            const hist = loadPromptHistory();
+            e.preventDefault();
+            const nextIdx = histIdx() - 1;
+            setHistIdx(nextIdx);
+            props.onValueChange(nextIdx < 0 ? draftBeforeHist() : hist[nextIdx] ?? "");
+            return;
+          }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
+            recordPromptHistory(props.value);
+            setHistIdx(-1);
             executeOrSubmit();
           }
         }}

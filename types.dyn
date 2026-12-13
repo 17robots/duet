@@ -551,6 +551,7 @@ struct AppSettings {
   default_mode: []const u8,
   auto_minimize_sides: bool,
   notify_enabled: bool,
+  sound_enabled: bool,
   workspace_presets_json: []const u8,
 }
 
@@ -732,5 +733,17 @@ struct HandoffRunResponse {
   ssh_cwd: []const u8,
   ssh_cmd: []const u8,
   detail: []const u8,
+  error: []const u8,
+}
+
+struct VoiceTranscribeRequest {
+  mime_type: []const u8,
+  data_base64: []const u8,
+}
+
+struct VoiceTranscribeResponse {
+  ok: bool,
+  text: []const u8,
+  engine: []const u8,
   error: []const u8,
 }

@@ -158,6 +158,23 @@ export function IconFocus(p: IconProps) {
   );
 }
 
+export function IconMic(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="5.75" y="2.25" width="4.5" height="7" rx="2.25" />
+      <path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v2M5.75 14.25h4.5" />
+    </svg>
+  );
+}
+
+export function IconPaperclip(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M12.2 7.2l-5 5a3 3 0 0 1-4.24-4.24l5.65-5.65a2 2 0 0 1 2.83 2.83L5.8 10.78a1 1 0 0 1-1.42-1.41l4.95-4.95" />
+    </svg>
+  );
+}
+
 export function IconBranch(p: IconProps) {
   return (
     <svg {...base(p)}>

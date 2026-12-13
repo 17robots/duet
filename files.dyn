@@ -598,7 +598,7 @@ fn decode_base64(arena: *mem.Arena, src: []const u8) []u8 {
     if c == '=' { break }
     v := b64_val(c)
     if v < 0 { continue }
-    acc = (acc << 6) | #cast(u32, v)
+    acc = ((acc & 0xFF) << 6) | #cast(u32, v)
     bits += 6
     if bits >= 8 {
       bits -= 8
@@ -623,8 +623,103 @@ fn sanitize_upload_name(arena: *mem.Arena, raw: []const u8) []const u8 {
       n += 1
     }
   }
-  if n == 0 { return "image.png" }
+  if n == 0 { return "attachment.bin" }
   return out[..n]
+}
+
+struct OpenAiWhisperJson {
+  text: []const u8,
+}
+
+fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest) VoiceTranscribeResponse {
+  decoded := decode_base64(arena, req.data_base64)
+  if decoded.len == 0 {
+    return VoiceTranscribeResponse{ ok: false, error: "Empty audio recording" }
+  }
+  fs.make_directory_all(".duet/uploads") catch {}
+  ext: []const u8 = "webm"
+  if bytes.contains(req.mime_type, "wav") { ext = "wav" }
+  else if bytes.contains(req.mime_type, "ogg") { ext = "ogg" }
+  else if bytes.contains(req.mime_type, "mp4") || bytes.contains(req.mime_type, "m4a") { ext = "m4a" }
+  else if bytes.contains(req.mime_type, "mpeg") || bytes.contains(req.mime_type, "mp3") { ext = "mp3" }
+
+  tmp_path := strings.format(arena, ".duet/uploads/voice-{}.{}", unix_ms(), ext)
+  fs.write_all(tmp_path, decoded) catch err {
+    return VoiceTranscribeResponse{ ok: false, error: strings.format(arena, "Failed saving audio: {}", err) }
+  }
+  defer fs.remove(tmp_path) catch {}
+
+  // 1. Try OpenAI Whisper API when OPENAI_API_KEY is available
+  api_key := process.environment_or(arena, "OPENAI_API_KEY", "")
+  empty_b: []u8
+  if api_key.len > 0 {
+    curl_bin := process.find_executable(arena, "curl") catch { break empty_b }
+    if curl_bin.len > 0 {
+      auth_hdr := strings.format(arena, "Authorization: Bearer {}", api_key)
+      file_arg := strings.format(arena, "file=@{}", tmp_path)
+      argv: [11][]const u8 = [
+        curl_bin,
+        "-sS",
+        "-X",
+        "POST",
+        "https://api.openai.com/v1/audio/transcriptions",
+        "-H",
+        auth_hdr,
+        "-F",
+        file_arg,
+        "-F",
+        "model=whisper-1",
+      ]
+      cap := run_lab_cmd(arena, curl_bin, argv[..], ".") catch { break process.Captured{} }
+      if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+        parsed := json.unmarshal<OpenAiWhisperJson>(arena, cap.output) catch {
+          break OpenAiWhisperJson{}
+        }
+        if bytes.trim(parsed.text).len > 0 {
+          return VoiceTranscribeResponse{
+            ok: true,
+            text: bytes.trim(parsed.text),
+            engine: "openai-whisper",
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: local whisper CLI (`whisper-cli` or `whisper`)
+  whisper_cli := process.find_executable(arena, "whisper-cli") catch { break empty_b }
+  if whisper_cli.len > 0 {
+    argv: [3][]const u8 = [whisper_cli, "-nt", tmp_path]
+    cap := run_lab_cmd(arena, whisper_cli, argv[..], ".") catch { break process.Captured{} }
+    if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+      return VoiceTranscribeResponse{
+        ok: true,
+        text: bytes.trim(cap.output),
+        engine: "whisper-cli",
+      }
+    }
+  }
+
+  whisper_py := process.find_executable(arena, "whisper") catch { break empty_b }
+  if whisper_py.len > 0 {
+    argv: [6][]const u8 = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
+    cap := run_lab_cmd(arena, whisper_py, argv[..], ".") catch { break process.Captured{} }
+    if cap.exit.code == 0 {
+      out_trim := bytes.trim(cap.output)
+      if out_trim.len > 0 {
+        return VoiceTranscribeResponse{
+          ok: true,
+          text: out_trim,
+          engine: "whisper",
+        }
+      }
+    }
+  }
+
+  return VoiceTranscribeResponse{
+    ok: false,
+    error: "No server transcription engine available (set OPENAI_API_KEY or install whisper-cli). Browser live SpeechRecognition works automatically in Chromium/Chrome.",
+  }
 }
 
 fn save_uploaded_image(arena: *mem.Arena, name: []const u8, data_b64: []const u8) UploadResponse!io.IoErr {

@@ -381,7 +381,15 @@ export interface AppSettings {
   default_mode: string;
   auto_minimize_sides: boolean;
   notify_enabled: boolean;
+  sound_enabled?: boolean;
   workspace_presets_json?: string;
+}
+
+export interface VoiceTranscribeResponse {
+  ok: boolean;
+  text: string;
+  engine: string;
+  error: string;
 }
 
 export interface WorkspacePreset {

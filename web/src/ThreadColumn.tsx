@@ -1,16 +1,18 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconSparkles } from "./icons";
+import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconPaperclip, IconSparkles } from "./icons";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
   MentionComposer,
   buildTaggedPrompt,
+  recordPromptHistory,
 } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { SubagentCard } from "./SubagentCard";
+import { VoiceInputButton } from "./VoiceInput";
 import type {
   ColumnWidthPreset,
   ConnectionRecord,
@@ -182,7 +184,11 @@ export interface ThreadPaneProps {
   remoteConnections?: ConnectionRecord[];
   queuedMessages?: string[];
   usageSummary?: UsageSummaryResponse | null;
+  soundEnabled?: boolean;
   onRefreshUsage?: () => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
+  onPreviewImage?: (url: string, alt: string) => void;
+  onNotify?: (msg: string) => void;
   onFocus: () => void;
   onToggleZenFocus: () => void;
   onCycleWidth: () => void;
@@ -225,12 +231,40 @@ export interface ThreadPaneProps {
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
-  const [composerText, setComposerText] = createSignal("");
+  const draftStorageKey = () => `duet.thread.draft.${props.detail.run.id}`;
+  const loadSavedDraft = () => {
+    try {
+      return localStorage.getItem(draftStorageKey()) || "";
+    } catch {
+      return "";
+    }
+  };
+  const [composerText, setComposerText] = createSignal(loadSavedDraft());
   const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
+  const [attachPulse, setAttachPulse] = createSignal(0);
+  const [voiceInterim, setVoiceInterim] = createSignal("");
+  const [optimisticMsg, setOptimisticMsg] = createSignal("");
   const [tagPulse, setTagPulse] = createSignal<{ mode: "all" | "slash"; seq: number }>({
     mode: "all",
     seq: 0,
   });
+
+  // Persist unsent per-thread draft automatically & clear optimistic bubble once server step arrives
+  createEffect(
+    () => composerText(),
+    (txt) => {
+      try {
+        if (txt.trim()) localStorage.setItem(draftStorageKey(), txt);
+        else localStorage.removeItem(draftStorageKey());
+      } catch {}
+    },
+  );
+  createEffect(
+    () => props.detail.steps.length,
+    () => {
+      if (optimisticMsg()) setOptimisticMsg("");
+    },
+  );
   const [composerProvider, setComposerProvider] = createSignal(
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
@@ -473,10 +507,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     const note = composerText().trim();
     const tags = composerTags();
     if (!note && tags.length === 0) return;
+    recordPromptHistory(note);
     setStickBottom(true);
     setComposerText("");
     setComposerTags([]);
+    try {
+      localStorage.removeItem(draftStorageKey());
+    } catch {}
     const cwd = run().cwd || ".";
+    if (run().status !== "running") {
+      setOptimisticMsg(note || `${tags.length} attached item${tags.length === 1 ? "" : "s"}`);
+    }
     void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
       if (run().status === "running") {
         props.onQueueMessage(finalText);
@@ -1316,7 +1357,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().output}>
                     <div class="turn-output-wrap">
                       <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
-                        <RichText text={step().output} mono={step().kind === "shell"} />
+                        <RichText
+                          text={step().output}
+                          mono={step().kind === "shell"}
+                          onOpenFile={props.onOpenFileRef}
+                          onPreviewImage={props.onPreviewImage}
+                        />
                       </div>
                       <Show when={!props.overviewMode && step().status !== "running"}>
                         <div class="turn-hover-actions">
@@ -1367,6 +1413,23 @@ export function ThreadPane(props: ThreadPaneProps) {
               );
             }}
           </For>
+
+          {/* Instant Optimistic User Message + Thinking Shimmer (zero perceived send lag) */}
+          <Show when={optimisticMsg()}>
+            <div class="turn-block optimistic-turn">
+              <div class="msg-user">
+                <div class="msg-user-bubble">{optimisticMsg()}</div>
+              </div>
+              <div class="optimistic-think">
+                <span class="t3-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span class="t3-shimmer-text">Sending…</span>
+              </div>
+            </div>
+          </Show>
 
           {/* Rate-Limit / Usage Exhaustion Auto-Resume Banner */}
           <Show when={run().status === "rate_limited"}>
@@ -1577,11 +1640,14 @@ export function ThreadPane(props: ThreadPaneProps) {
               placeholder={
                 run().status === "running"
                   ? "Queue your next message while agent works… (/settle, /ship, @file)"
-                  : "Message or steer… / for commands & skills, @ for files"
+                  : "Message or steer… / for commands, @ for files, drop files or use mic"
               }
               value={composerText()}
               tags={composerTags()}
               forceOpenSignal={tagPulse()}
+              attachPulse={attachPulse()}
+              voiceInterim={voiceInterim()}
+              onPreviewImage={props.onPreviewImage}
               onValueChange={(val) => setComposerText(val)}
               onTagsChange={(nextTags) => setComposerTags(nextTags)}
               onBuiltinCommand={(cmd, arg) => {
@@ -1649,6 +1715,22 @@ export function ThreadPane(props: ThreadPaneProps) {
               >
                 /
               </button>
+              <button
+                type="button"
+                class="composer-pill quiet"
+                title="Attach any file or image from disk (or drag & drop)"
+                onClick={() => setAttachPulse((n) => n + 1)}
+              >
+                <IconPaperclip size={12} />
+              </button>
+              <VoiceInputButton
+                soundEnabled={props.soundEnabled}
+                onTranscript={(txt) => {
+                  setComposerText((prev) => (prev.trim() ? `${prev.trim()} ${txt}` : txt));
+                }}
+                onStatusChange={(st) => setVoiceInterim(st.interim)}
+                onError={(msg) => props.onNotify?.(msg)}
+              />
               <div class="spacer" />
               <Show when={usageLabel() || steps().length > 0}>
                 <div class="menu-anchor">

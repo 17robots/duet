@@ -126,11 +126,25 @@ function splitSegments(source: string): Segment[] {
   return out;
 }
 
-function renderProseHtml(md: string): string {
+const FILE_REF_RE =
+  /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
+
+function renderProseHtml(md: string, linkifyFiles: boolean): string {
   const raw = marked.parse(md, { async: false }) as string;
-  return DOMPurify.sanitize(raw, {
+  let html = DOMPurify.sanitize(raw, {
     ADD_ATTR: ["target", "rel", "type", "checked", "disabled"],
   });
+  if (linkifyFiles) {
+    html = html.replace(/<code>([^<]+)<\/code>/g, (full, inner: string) => {
+      const trimmed = inner.trim();
+      const m = trimmed.match(FILE_REF_RE);
+      if (!m) return full;
+      const safePath = m[1].replace(/"/g, "");
+      const lineAttr = m[2] ? ` data-file-line="${m[2]}"` : "";
+      return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
+    });
+  }
+  return html;
 }
 
 let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
@@ -236,7 +250,7 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
             Source
           </button>
           <button type="button" class="md-copy-btn" onClick={copy}>
-            {copied() ? "Copied" : "Copy"}
+            {copied() ? "Copied ✓" : "Copy"}
           </button>
         </div>
       </div>
@@ -298,7 +312,7 @@ function SvgPreview(props: { code: string }) {
             Source
           </button>
           <button type="button" class="md-copy-btn" onClick={copy}>
-            {copied() ? "Copied" : "Copy"}
+            {copied() ? "Copied ✓" : "Copy"}
           </button>
         </div>
       </div>
@@ -382,7 +396,7 @@ function CodeBlock(props: { lang: string; text: string }) {
             </button>
           </Show>
           <button type="button" class="md-copy-btn" onClick={copy}>
-            {copied() ? "Copied" : "Copy"}
+            {copied() ? "Copied ✓" : "Copy"}
           </button>
         </div>
       </div>
@@ -428,7 +442,12 @@ function CodeBlock(props: { lang: string; text: string }) {
   );
 }
 
-export function RichText(props: { text: string; mono?: boolean }) {
+export function RichText(props: {
+  text: string;
+  mono?: boolean;
+  onOpenFile?: (path: string, line?: number) => void;
+  onPreviewImage?: (url: string, alt: string) => void;
+}) {
   if (props.mono) {
     return (
       <pre class="md-shell-pre">
@@ -437,6 +456,25 @@ export function RichText(props: { text: string; mono?: boolean }) {
     );
   }
   const segments = createMemo(() => splitSegments(props.text));
+  const handleProseClick = (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const refBtn = target.closest(".md-file-ref") as HTMLElement | null;
+    if (refBtn && props.onOpenFile) {
+      e.preventDefault();
+      e.stopPropagation();
+      const p = refBtn.getAttribute("data-file-path") || "";
+      const lnStr = refBtn.getAttribute("data-file-line") || "";
+      if (p) props.onOpenFile(p, lnStr ? Number(lnStr) : undefined);
+      return;
+    }
+    const img = target.closest("img") as HTMLImageElement | null;
+    if (img && props.onPreviewImage) {
+      e.preventDefault();
+      e.stopPropagation();
+      props.onPreviewImage(img.src, img.alt || "Image");
+    }
+  };
   return (
     <div class="md-prose">
       <For each={segments()}>
@@ -450,7 +488,13 @@ export function RichText(props: { text: string; mono?: boolean }) {
             }
             return <CodeBlock lang={seg.lang} text={seg.text} />;
           }
-          return <div class="md-html" innerHTML={renderProseHtml(seg.text)} />;
+          return (
+            <div
+              class="md-html"
+              onClick={handleProseClick}
+              innerHTML={renderProseHtml(seg.text, Boolean(props.onOpenFile))}
+            />
+          );
         }}
       </For>
     </div>

@@ -518,15 +518,35 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
     return
   }
   path := strings.format(arena, ".duet/uploads/{}", name)
-  raw := fs.read_all(arena, path, 8 * mem.MiB) catch {
+  raw := fs.read_all(arena, path, 16 * mem.MiB) catch {
     try send_api_error(response, 404, "upload not found")
     return
   }
-  ct: []const u8 = "image/png"
-  if bytes.ends_with(name, ".jpg") || bytes.ends_with(name, ".jpeg") { ct = "image/jpeg" }
+  ct: []const u8 = "application/octet-stream"
+  if bytes.ends_with(name, ".png") { ct = "image/png" }
+  else if bytes.ends_with(name, ".jpg") || bytes.ends_with(name, ".jpeg") { ct = "image/jpeg" }
   else if bytes.ends_with(name, ".webp") { ct = "image/webp" }
   else if bytes.ends_with(name, ".gif") { ct = "image/gif" }
+  else if bytes.ends_with(name, ".svg") { ct = "image/svg+xml" }
+  else if bytes.ends_with(name, ".pdf") { ct = "application/pdf" }
+  else if bytes.ends_with(name, ".json") { ct = "application/json" }
+  else if bytes.ends_with(name, ".txt") || bytes.ends_with(name, ".md") || bytes.ends_with(name, ".log") || bytes.ends_with(name, ".csv") {
+    ct = "text/plain; charset=utf-8"
+  }
   try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct })
+}
+
+fn api_voice_transcribe(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<VoiceTranscribeRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := transcribe_voice_audio(arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<VoiceTranscribeResponse>(response, status, res)
 }
 
 fn api_schedules_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -1237,7 +1257,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [72]http.Route<ServerApp> = [
+  routes: [73]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1276,6 +1296,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),
     http.get<ServerApp>("/api/uploads/:name", api_upload_serve),
+    http.post<ServerApp>("/api/voice/transcribe", api_voice_transcribe),
     http.get<ServerApp>("/api/schedules", api_schedules_list),
     http.post<ServerApp>("/api/schedules", api_schedules_create),
     http.post<ServerApp>("/api/schedules/:id/toggle", api_schedules_toggle),
