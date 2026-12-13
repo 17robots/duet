@@ -59,8 +59,9 @@ install-desktop prefix=(env('HOME') / ".local"): build-all
 # Install a systemd --user service so duet stays running automatically on login
 install-service port="4321": build
   mkdir -p "$HOME/.config/systemd/user"
-  printf '[Unit]\nDescription=duet Local Multi-Agent Orchestrator\nAfter=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s/build/duet serve --port %s\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n' "$(pwd)" "$(pwd)" "{{port}}" > "$HOME/.config/systemd/user/duet.service"
+  printf '[Unit]\nDescription=duet Local Multi-Agent Orchestrator\nAfter=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=%s\nEnvironment="PATH=%s"\nExecStart=%s/build/duet serve --port %s\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n' "$(pwd)" "$PATH" "$(pwd)" "{{port}}" > "$HOME/.config/systemd/user/duet.service"
   systemctl --user daemon-reload
+  systemctl --user reset-failed duet.service 2>/dev/null || true
   systemctl --user enable duet.service
   @if systemctl --user is-active --quiet duet.service; then \
     systemctl --user restart duet.service; \
