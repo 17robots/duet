@@ -3,7 +3,20 @@ import { api } from "./api";
 import { CommandPalette } from "./CommandPalette";
 import { DiffPane } from "./DiffPane";
 import { FilesPane } from "./FilesPane";
-import { ModelPicker } from "./ModelPicker";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconFlask,
+  IconFolder,
+  IconGitPr,
+  IconGlobe,
+  IconGrid,
+  IconMessage,
+  IconPlus,
+  IconSettings,
+  IconTerminal,
+} from "./icons";
+import { ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal } from "./SettingsModal";
 import { TerminalPane } from "./TerminalPane";
@@ -114,9 +127,16 @@ export function App() {
 
   // Named Workspace Switcher / Creator Popover
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
+  const [wsCreateOpen, setWsCreateOpen] = createSignal(false);
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
+
+  // Sleek "+ New" split dropdown menu
+  const [newMenuOpen, setNewMenuOpen] = createSignal(false);
+
+  // Per-draft inline folder editor toggle
+  const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
 
   // Settings Modal
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -505,7 +525,7 @@ export function App() {
   };
 
   createEffect(
-    () => wsMenuOpen(),
+    () => wsMenuOpen() && wsCreateOpen(),
     (open) => {
       if (open) setTimeout(() => wsInputRef?.focus(), 20);
     },
@@ -577,8 +597,13 @@ export function App() {
             setSettingsOpen(false);
             return;
           }
+          if (newMenuOpen()) {
+            setNewMenuOpen(false);
+            return;
+          }
           if (wsMenuOpen()) {
             setWsMenuOpen(false);
+            setWsCreateOpen(false);
             return;
           }
           if (modalOpen()) {
@@ -1224,39 +1249,56 @@ export function App() {
                                 }
                               />
 
-                              <select
-                                class="tp-provider-select"
-                                title="Workflow mode"
-                                value={draft().workflow}
-                                onChange={(e) =>
+                              <ModePicker
+                                workflow={draft().workflow}
+                                workflows={validWorkflows()}
+                                onChange={(wf) =>
                                   setDrafts((p) => ({
                                     ...p,
-                                    [rid()]: { ...draft(), workflow: e.currentTarget.value },
-                                  }))
-                                }
-                              >
-                                <option value="quick">Chat</option>
-                                <For each={validWorkflows()} keyed={(w) => w.workflow.name}>
-                                  {(w) => (
-                                    <option value={w().workflow.name}>
-                                      {w().workflow.name} ({w().workflow.steps.length})
-                                    </option>
-                                  )}
-                                </For>
-                              </select>
-
-                              <input
-                                class="cwd-mini"
-                                type="text"
-                                title="Working directory"
-                                value={draft().cwd}
-                                onInput={(e) =>
-                                  setDrafts((p) => ({
-                                    ...p,
-                                    [rid()]: { ...draft(), cwd: e.currentTarget.value },
+                                    [rid()]: { ...draft(), workflow: wf },
                                   }))
                                 }
                               />
+
+                              <Show
+                                when={editingCwdDraft() === rid()}
+                                fallback={
+                                  <button
+                                    type="button"
+                                    class="composer-pill quiet mono"
+                                    title={`Working directory: ${draft().cwd} (click to change)`}
+                                    onClick={() => setEditingCwdDraft(rid())}
+                                  >
+                                    <IconFolder size={12} />
+                                    <span>
+                                      {draft().cwd === "."
+                                        ? "./"
+                                        : draft().cwd.split("/").filter(Boolean).pop() || draft().cwd}
+                                    </span>
+                                  </button>
+                                }
+                              >
+                                <input
+                                  class="cwd-mini"
+                                  type="text"
+                                  title="Working directory"
+                                  value={draft().cwd}
+                                  autofocus
+                                  onBlur={() => setEditingCwdDraft("")}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === "Escape") {
+                                      e.preventDefault();
+                                      setEditingCwdDraft("");
+                                    }
+                                  }}
+                                  onInput={(e) =>
+                                    setDrafts((p) => ({
+                                      ...p,
+                                      [rid()]: { ...draft(), cwd: e.currentTarget.value },
+                                    }))
+                                  }
+                                />
+                              </Show>
                               <div class="spacer" />
                               <button
                                 type="submit"
@@ -1371,29 +1413,35 @@ export function App() {
             <button
               type="button"
               class={`ws-crumb-btn ${wsMenuOpen() ? "open" : ""}`}
-              onClick={() => setWsMenuOpen((v) => !v)}
+              onClick={() => {
+                setNewMenuOpen(false);
+                setWsMenuOpen((v) => !v);
+              }}
               title="Switch or create a workspace"
             >
               <span>/ {activeWorkspace()}</span>
-              <span class="ws-chevron">▾</span>
+              <IconChevronDown size={11} class="pill-caret" />
             </button>
 
             <Show when={wsMenuOpen()}>
-              <div class="ws-popover">
-                <div class="ws-popover-label">Workspaces</div>
-                <div class="ws-popover-list">
+              <div class="glass-menu ws-popover">
+                <div class="menu-section-label">Workspaces</div>
+                <div class="menu-list">
                   <For each={visibleWorkspaces()} keyed={(ws) => ws}>
                     {(ws) => {
                       const st = () => workspaceStatus(ws());
                       const cnt = () => (columnsByWs()[ws()] ?? []).length;
+                      const dir = () => workspaceDirs()[ws()] || "";
+                      const isCur = () => activeWorkspace() === ws();
                       return (
                         <button
                           type="button"
-                          class={`ws-pop-item ${activeWorkspace() === ws() ? "active" : ""}`}
+                          class={`menu-row ${isCur() ? "active" : ""}`}
                           onClick={() => {
                             ensureWorkspaceRegistered(ws());
                             setActiveWorkspace(ws());
                             setWsMenuOpen(false);
+                            setWsCreateOpen(false);
                             setOverviewMode(false);
                             const cols = columnsByWs()[ws()] ?? [];
                             if (cols.length > 0) {
@@ -1402,43 +1450,70 @@ export function App() {
                           }}
                         >
                           <span class={`t-dot ${st() === "idle" ? "" : st()}`} />
-                          <span class="ws-pop-name">{ws()}</span>
+                          <span class="menu-row-stack">
+                            <span class="menu-row-label">{ws()}</span>
+                            <Show when={dir() && dir() !== "."}>
+                              <span class="menu-row-path">{dir()}</span>
+                            </Show>
+                          </span>
                           <span class="spacer" />
-                          <span class="ws-pop-count">{cnt()}</span>
+                          <span class="menu-row-meta">{cnt()}</span>
+                          <span class="menu-check-slot">
+                            <Show when={isCur()}>
+                              <IconCheck size={12} />
+                            </Show>
+                          </span>
                         </button>
                       );
                     }}
                   </For>
                 </div>
 
-                <form
-                  class="ws-create-form col"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    createAndSwitchWorkspace(newWsName(), newWsDir());
-                  }}
-                >
-                  <div class="ws-create-row">
-                    <input
-                      ref={wsInputRef}
-                      class="ws-create-input"
-                      type="text"
-                      placeholder="New workspace name…"
-                      value={newWsName()}
-                      onInput={(e) => setNewWsName(e.currentTarget.value)}
-                    />
-                    <button type="submit" class="ws-create-btn">
-                      Create
+                <div class="menu-divider" />
+
+                <Show
+                  when={wsCreateOpen()}
+                  fallback={
+                    <button
+                      type="button"
+                      class="menu-subtle-action"
+                      onClick={() => setWsCreateOpen(true)}
+                    >
+                      <IconPlus size={12} />
+                      <span>New workspace…</span>
                     </button>
-                  </div>
-                  <input
-                    class="ws-create-input path"
-                    type="text"
-                    placeholder="Project folder (optional, e.g. /path/to/repo)"
-                    value={newWsDir()}
-                    onInput={(e) => setNewWsDir(e.currentTarget.value)}
-                  />
-                </form>
+                  }
+                >
+                  <form
+                    class="ws-create-form col"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      createAndSwitchWorkspace(newWsName(), newWsDir());
+                      setWsCreateOpen(false);
+                    }}
+                  >
+                    <div class="ws-create-row">
+                      <input
+                        ref={wsInputRef}
+                        class="ws-create-input"
+                        type="text"
+                        placeholder="Workspace name…"
+                        value={newWsName()}
+                        onInput={(e) => setNewWsName(e.currentTarget.value)}
+                      />
+                      <button type="submit" class="ws-create-btn">
+                        Create
+                      </button>
+                    </div>
+                    <input
+                      class="ws-create-input path"
+                      type="text"
+                      placeholder="Project folder (optional)"
+                      value={newWsDir()}
+                      onInput={(e) => setNewWsDir(e.currentTarget.value)}
+                    />
+                  </form>
+                </Show>
               </div>
             </Show>
           </div>
@@ -1490,123 +1565,149 @@ export function App() {
               ← Strip
             </button>
           </Show>
-          <Show when={!zenFocusMode() && !overviewMode() && focusedCol()}>
-            <button
-              type="button"
-              class="chrome-btn"
-              onClick={() => setZenFocusMode(true)}
-              title="Focus on current thread (Alt+F)"
-            >
-              ⤢ Focus
-            </button>
-          </Show>
+
+          {/* Sleek Split "+ New" Menu (Chat, Terminal, Files, PR/Diff, Preview, Code Lab) */}
+          <div class="menu-anchor">
+            <div class={`split-pill ${newMenuOpen() ? "open" : ""}`}>
+              <button
+                type="button"
+                class="split-pill-main"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  setZenFocusMode(false);
+                  spawnDraftColumn("quick");
+                }}
+                title="New Chat (Alt+N)"
+              >
+                <IconPlus size={12} />
+                <span>New</span>
+              </button>
+              <button
+                type="button"
+                class="split-pill-caret"
+                aria-label="Open pane menu"
+                title="Open Terminal, Files, PR/Diff, Preview, or Code Lab"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setWsMenuOpen(false);
+                  setNewMenuOpen((v) => !v);
+                }}
+              >
+                <IconChevronDown size={11} />
+              </button>
+            </div>
+
+            <Show when={newMenuOpen()}>
+              <div class="glass-menu spawn-menu">
+                <div class="menu-section-label">Open Column</div>
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setZenFocusMode(false);
+                      spawnDraftColumn("quick");
+                    }}
+                  >
+                    <IconMessage size={13} class="menu-ico" />
+                    <span class="menu-row-label">New Chat</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+N</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      void spawnTerminalColumn();
+                    }}
+                  >
+                    <IconTerminal size={13} class="menu-ico" />
+                    <span class="menu-row-label">Terminal</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+T</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      spawnFilesColumn();
+                    }}
+                  >
+                    <IconFolder size={13} class="menu-ico" />
+                    <span class="menu-row-label">Files</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+P</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      spawnDiffColumn();
+                    }}
+                  >
+                    <IconGitPr size={13} class="menu-ico" />
+                    <span class="menu-row-label">PR &amp; Diff</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+D</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      spawnPreviewColumn();
+                    }}
+                  >
+                    <IconGlobe size={13} class="menu-ico" />
+                    <span class="menu-row-label">Dev Preview</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+V</span>
+                  </button>
+                </div>
+
+                <div class="menu-divider" />
+
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setModalMode("lab");
+                      setModalOpen(true);
+                    }}
+                  >
+                    <IconFlask size={13} class="menu-ico" />
+                    <span class="menu-row-label">Code Lab</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+B</span>
+                  </button>
+                </div>
+              </div>
+            </Show>
+          </div>
+
           <button
             type="button"
-            class="chrome-btn"
+            class={`chrome-btn icon-only ${overviewMode() ? "active" : ""}`}
             onClick={() => {
-              setZenFocusMode(false);
-              spawnDraftColumn("quick");
-            }}
-            title="New chat (Alt+N)"
-          >
-            + Chat
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => void spawnTerminalColumn()}
-            title="New terminal (Alt+T)"
-          >
-            &gt;_ Terminal
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => spawnFilesColumn()}
-            title="Browse & run project files (Alt+P)"
-          >
-            Files
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => spawnDiffColumn()}
-            title="View Git diffs & Pull Requests (Alt+D)"
-          >
-            PR / Diff
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => spawnPreviewColumn()}
-            title="Live localhost dev preview (Alt+V)"
-          >
-            Preview
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => {
-              setModalMode("lab");
-              setModalOpen(true);
-            }}
-            title="Polyglot Code Lab (Alt+B)"
-          >
-            Lab
-          </button>
-          <button
-            type="button"
-            class={`chrome-btn ${overviewMode() ? "active" : ""}`}
-            onClick={() => {
+              setNewMenuOpen(false);
               setZenFocusMode(false);
               setOverviewMode((v) => !v);
             }}
             title="Expanded-out Niri Overview (Alt+O)"
           >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-              <rect
-                x="1.5"
-                y="2"
-                width="5.5"
-                height="5"
-                rx="1.4"
-                stroke="currentColor"
-                stroke-width="1.4"
-              />
-              <rect
-                x="9"
-                y="2"
-                width="5.5"
-                height="5"
-                rx="1.4"
-                stroke="currentColor"
-                stroke-width="1.4"
-              />
-              <rect
-                x="1.5"
-                y="9"
-                width="5.5"
-                height="5"
-                rx="1.4"
-                stroke="currentColor"
-                stroke-width="1.4"
-              />
-              <rect
-                x="9"
-                y="9"
-                width="5.5"
-                height="5"
-                rx="1.4"
-                stroke="currentColor"
-                stroke-width="1.4"
-              />
-            </svg>
-            <span>Overview</span>
+            <IconGrid size={14} />
           </button>
           <button
             type="button"
             class="chrome-btn"
             onClick={() => {
+              setNewMenuOpen(false);
               setModalMode("palette");
               setModalOpen(true);
             }}
@@ -1616,11 +1717,14 @@ export function App() {
           </button>
           <button
             type="button"
-            class={`chrome-btn ${settingsOpen() ? "active" : ""}`}
-            onClick={() => setSettingsOpen((v) => !v)}
+            class={`chrome-btn icon-only ${settingsOpen() ? "active" : ""}`}
+            onClick={() => {
+              setNewMenuOpen(false);
+              setSettingsOpen((v) => !v);
+            }}
             title="Settings & Projects (Alt+,)"
           >
-            ⚙
+            <IconSettings size={14} />
           </button>
         </div>
       </header>
@@ -1629,7 +1733,11 @@ export function App() {
       <main
         class="niri-stage"
         onMouseDown={() => {
-          if (wsMenuOpen()) setWsMenuOpen(false);
+          if (wsMenuOpen()) {
+            setWsMenuOpen(false);
+            setWsCreateOpen(false);
+          }
+          if (newMenuOpen()) setNewMenuOpen(false);
         }}
       >
         {/* Far-left minimal Niri workspace pills + quick `+` workspace trigger */}

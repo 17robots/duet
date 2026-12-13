@@ -384,7 +384,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         <Show
           when={props.mode === "palette"}
           fallback={
-            <div class="modal-card lab-card">
+            <div class="modal-card lab-card glass-dialog">
               <div class="modal-head">
                 <div>
                   <div class="modal-title">Code Lab</div>
@@ -513,7 +513,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             </div>
           }
         >
-          <div class="modal-card">
+          <div class="modal-card glass-dialog">
             <div class="palette-search-row">
               <span class="palette-icon">⌘</span>
               <input

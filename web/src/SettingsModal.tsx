@@ -1,24 +1,25 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
+import { IconFileCode, IconFolder, IconKeyboard, IconSparkles } from "./icons";
 import type { ConfigResponse, ProviderStatus } from "./types";
 
 const SHORTCUTS: Array<{ keys: string; desc: string }> = [
-  { keys: "Alt+H / Alt+L", desc: "Glide focus left / right across columns" },
-  { keys: "Alt+Shift+H / L", desc: "Reorder focused column left / right" },
-  { keys: "Alt+K / Alt+J", desc: "Switch vertical workspace up / down" },
+  { keys: "Alt+H / L", desc: "Glide focus left / right" },
+  { keys: "Alt+Shift+H / L", desc: "Reorder focused column" },
+  { keys: "Alt+K / J", desc: "Switch workspace up / down" },
   { keys: "Alt+N", desc: "New Chat column" },
-  { keys: "Alt+T", desc: "New native PTY Terminal column" },
-  { keys: "Alt+P", desc: "Open Files Viewer column" },
-  { keys: "Alt+D", desc: "Open PR & Git Diff column" },
-  { keys: "Alt+V", desc: "Open Live Dev Preview column" },
+  { keys: "Alt+T", desc: "New PTY Terminal" },
+  { keys: "Alt+P", desc: "Open Files Viewer" },
+  { keys: "Alt+D", desc: "Open PR & Git Diff" },
+  { keys: "Alt+V", desc: "Open Live Dev Preview" },
   { keys: "Alt+B", desc: "Open Polyglot Code Lab" },
-  { keys: "Alt+F", desc: "Toggle single-thread Zen Focus Mode" },
-  { keys: "Alt+O", desc: "Toggle frameless Niri Overview" },
-  { keys: "Alt+R", desc: "Cycle column width (⅓ · ½ · ⅔ · 1)" },
-  { keys: "Alt+C / Alt+E", desc: "Stack right column / expel pane" },
-  { keys: "Alt+W", desc: "Archive / close focused pane" },
+  { keys: "Alt+F", desc: "Toggle Focus Mode" },
+  { keys: "Alt+O", desc: "Toggle Niri Overview" },
+  { keys: "Alt+R", desc: "Cycle column width" },
+  { keys: "Alt+C / E", desc: "Stack / expel column" },
+  { keys: "Alt+W", desc: "Close focused pane" },
   { keys: "Alt+,", desc: "Open Settings" },
-  { keys: "⌘K / Ctrl+K", desc: "Command Palette" },
+  { keys: "⌘K", desc: "Command Palette" },
 ];
 
 export interface SettingsModalProps {
@@ -101,9 +102,9 @@ export function SettingsModal(props: SettingsModalProps) {
           if (e.target === e.currentTarget) props.onClose();
         }}
       >
-        <div class="modal-card settings-card">
+        <div class="modal-card settings-card glass-dialog">
           <div class="settings-layout">
-            {/* Quiet left nav rail */}
+            {/* Sleek left nav rail */}
             <aside class="settings-nav">
               <div class="settings-nav-title">Settings</div>
               <button
@@ -111,28 +112,32 @@ export function SettingsModal(props: SettingsModalProps) {
                 class={`settings-nav-btn ${tab() === "projects" ? "active" : ""}`}
                 onClick={() => setTab("projects")}
               >
-                Projects &amp; Workspaces
+                <IconFolder size={13} />
+                <span>Workspaces</span>
               </button>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "providers" ? "active" : ""}`}
                 onClick={() => setTab("providers")}
               >
-                Providers &amp; Models
+                <IconSparkles size={13} />
+                <span>Providers</span>
               </button>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "config" ? "active" : ""}`}
                 onClick={() => setTab("config")}
               >
-                Config (duet.dcf)
+                <IconFileCode size={13} />
+                <span>duet.dcf</span>
               </button>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
                 onClick={() => setTab("keys")}
               >
-                Keybindings
+                <IconKeyboard size={13} />
+                <span>Shortcuts</span>
               </button>
               <div class="spacer" />
               <div class="settings-foot-meta">
@@ -147,20 +152,20 @@ export function SettingsModal(props: SettingsModalProps) {
                 <div>
                   <div class="modal-title">
                     {tab() === "projects"
-                      ? "Projects & Workspaces"
+                      ? "Workspaces & Projects"
                       : tab() === "providers"
                         ? "Providers & Models"
                         : tab() === "config"
                           ? "Typed DCF Config"
-                          : "Niri & Duet Keybindings"}
+                          : "Keybindings"}
                   </div>
                   <div class="modal-sub">
                     {tab() === "projects"
-                      ? "Bind each workspace to a project directory — Chats, Terminals, Files, and PR/Diff open there automatically."
+                      ? "Bind each workspace to a project root for Chats, Terminals, Files, and Diffs."
                       : tab() === "providers"
-                        ? "Live health of local CLI agents and OpenAI-compatible HTTP endpoints from duet.dcf."
+                        ? "Detected local CLIs and OpenAI-compatible HTTP endpoints."
                         : tab() === "config"
-                          ? "Validated against schemas/providers.schema.dcf and hot-reloaded with zero restart."
+                          ? "Validated via schemas/providers.schema.dcf with zero-restart hot reload."
                           : "Keyboard-first navigation styled after niri."}
                   </div>
                 </div>
@@ -186,7 +191,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           <input
                             class="settings-path-input"
                             type="text"
-                            placeholder=". (current server directory)"
+                            placeholder=". (server root)"
                             value={props.workspaceDirs[ws()] ?? "."}
                             onInput={(e) =>
                               props.onSetWorkspaceDir(ws(), e.currentTarget.value)
@@ -275,7 +280,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     onInput={(e) => setCfgSource(e.currentTarget.value)}
                   />
                   <div class="settings-config-foot">
-                    <span class="tp-tag">schema: schemas/providers.schema.dcf</span>
+                    <span class="tp-tag">schemas/providers.schema.dcf</span>
                     <div class="spacer" />
                     <button
                       type="button"
