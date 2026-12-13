@@ -113,6 +113,25 @@ export interface TerminalInfo {
   exited: boolean;
 }
 
+export interface LabLanguageInfo {
+  id: string;
+  label: string;
+  ext: string;
+  tool: string;
+  available: boolean;
+  supports_check: boolean;
+  detail: string;
+}
+
+export interface LabRunResponse {
+  ok: boolean;
+  exit_code: number;
+  timed_out: boolean;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+}
+
 export interface NiriColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), draft chats (`draft-*`), or terminals (`term-*`). */

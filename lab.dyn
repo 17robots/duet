@@ -1,0 +1,322 @@
+// Polyglot Code Lab runner: auto-detects installed language toolchains on PATH
+// and executes or type-checks snippets in isolated temporary scratch directories
+// with strict timeout and process-group cleanup.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+struct LabLanguageSpec {
+  id: []const u8,
+  label: []const u8,
+  ext: []const u8,
+  tool: []const u8,
+  supports_check: bool,
+}
+
+const LabSpecs: [10]LabLanguageSpec = [
+  LabLanguageSpec{ id: "dyn",    label: "Dyn",        ext: "dyn", tool: "dyn",     supports_check: true },
+  LabLanguageSpec{ id: "dcf",    label: "DCF",        ext: "dcf", tool: "dcf",     supports_check: true },
+  LabLanguageSpec{ id: "ts",     label: "TypeScript", ext: "ts",  tool: "bun",     supports_check: false },
+  LabLanguageSpec{ id: "python", label: "Python",     ext: "py",  tool: "python3", supports_check: true },
+  LabLanguageSpec{ id: "rust",   label: "Rust",       ext: "rs",  tool: "rustc",   supports_check: true },
+  LabLanguageSpec{ id: "go",     label: "Go",         ext: "go",  tool: "go",      supports_check: false },
+  LabLanguageSpec{ id: "c",      label: "C",          ext: "c",   tool: "clang",   supports_check: true },
+  LabLanguageSpec{ id: "zig",    label: "Zig",        ext: "zig", tool: "zig",     supports_check: true },
+  LabLanguageSpec{ id: "lua",    label: "Lua",        ext: "lua", tool: "lua",     supports_check: false },
+  LabLanguageSpec{ id: "bash",   label: "Bash",       ext: "sh",  tool: "bash",    supports_check: true },
+]
+
+fn detect_lab_languages(arena: *mem.Arena) []LabLanguageInfo {
+  out := mem.push_array<LabLanguageInfo>(arena, LabSpecs.len)
+  for spec, i in LabSpecs {
+    empty_b: []u8
+    found_b := process.find_executable(arena, spec.tool) catch { break empty_b }
+    found: []const u8 = found_b
+    avail := found.len > 0
+    detail := found
+    if !avail {
+      detail = strings.format(arena, "`{}` not found on PATH", spec.tool)
+    }
+    out[i] = LabLanguageInfo{
+      id: spec.id,
+      label: spec.label,
+      ext: spec.ext,
+      tool: spec.tool,
+      available: avail,
+      supports_check: spec.supports_check,
+      detail: detail,
+    }
+  }
+  return out
+}
+
+fn run_lab_cmd(
+  arena: *mem.Arena,
+  exe: []const u8,
+  argv: [][]const u8,
+  cwd: []const u8,
+) process.Captured!io.IoErr {
+  env := inherit_environment(arena)
+  dev_null_open := false
+  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  if fs.is_open(&dev_null) { dev_null_open = true }
+  defer {
+    if dev_null_open { fs.close(&dev_null) }
+  }
+  in_redir := process.Redirect{}
+  if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
+  return try process.capture(
+    arena,
+    exe,
+    argv,
+    process.Options{
+      input: in_redir,
+      environment: env,
+      directory: cwd,
+      group: true,
+    },
+    process.CaptureOptions{
+      timeout: 12 * time.Second,
+      output_limit: 512 * mem.KiB,
+      error_limit: 512 * mem.KiB,
+    },
+  )
+}
+
+fn cleanup_lab_files(dir: []const u8, file1: []const u8, file2: []const u8) {
+  if file1.len > 0 { fs.remove(file1) catch {} }
+  if file2.len > 0 { fs.remove(file2) catch {} }
+  if dir.len > 0 { fs.remove_directory(dir) catch {} }
+}
+
+fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabRunResponse {
+  start_ms := unix_ms()
+  lang := bytes.trim(req.language)
+  mode := bytes.trim(req.mode)
+  if mode.len == 0 { mode = "run" }
+  is_check := bytes.equal(mode, "check")
+
+  // Special case: DCF validates against workflow.schema.dcf (or freeform if no `steps`).
+  if bytes.equal(lang, "dcf") {
+    _ = fs.make_directory_all(".duet/lab") catch {}
+    tmp := strings.format(arena, ".duet/lab/dcf-{}.dcf", time.monotonic_ns())
+    fs.write_all(tmp, req.source) catch err {
+      return LabRunResponse{ ok: false, stderr: strings.format(arena, "write failed: {}", err) }
+    }
+    defer fs.remove(tmp) catch {}
+    dcf_bin := process.find_executable(arena, "dcf") catch {
+      return LabRunResponse{ ok: false, stderr: "`dcf` not found on PATH" }
+    }
+    has_steps := bytes.contains(req.source, "steps")
+    cap: process.Captured
+    if has_steps {
+      argv_wf: [6][]const u8 = [dcf_bin, "json", tmp, "--schema", eng.workflow_schema, "--resolve"]
+      if !is_check {
+        argv_pretty: [7][]const u8 = [dcf_bin, "json", tmp, "--schema", eng.workflow_schema, "--resolve", "--pretty"]
+        cap = run_lab_cmd(arena, dcf_bin, argv_pretty[..], ".") catch err {
+          return LabRunResponse{ ok: false, stderr: strings.format(arena, "dcf failed: {}", err) }
+        }
+      } else {
+        cap = run_lab_cmd(arena, dcf_bin, argv_wf[..], ".") catch err {
+          return LabRunResponse{ ok: false, stderr: strings.format(arena, "dcf failed: {}", err) }
+        }
+      }
+    } else {
+      argv_free: [4][]const u8 = [dcf_bin, "json", tmp, "--pretty"]
+      cap = run_lab_cmd(arena, dcf_bin, argv_free[..], ".") catch err {
+        return LabRunResponse{ ok: false, stderr: strings.format(arena, "dcf failed: {}", err) }
+      }
+    }
+    elapsed := unix_ms() - start_ms
+    ok := cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out
+    out_text: []const u8 = cap.output
+    if ok && is_check { out_text = "✓ Valid DCF" }
+    return LabRunResponse{
+      ok: ok,
+      exit_code: cap.exit.code,
+      timed_out: cap.timed_out,
+      duration_ms: elapsed,
+      stdout: out_text,
+      stderr: cap.errors,
+    }
+  }
+
+  // Find matching spec
+  found_spec := false
+  spec := LabLanguageSpec{}
+  for item in LabSpecs {
+    if bytes.equal(item.id, lang) {
+      spec = item
+      found_spec = true
+      break
+    }
+  }
+  if !found_spec {
+    return LabRunResponse{ ok: false, stderr: strings.format(arena, "unsupported language `{}`", lang) }
+  }
+
+  exe := process.find_executable(arena, spec.tool) catch {
+    return LabRunResponse{ ok: false, stderr: strings.format(arena, "`{}` not found on PATH", spec.tool) }
+  }
+
+  run_dir := strings.format(arena, ".duet/lab/run-{}", time.monotonic_ns())
+  fs.make_directory_all(run_dir) catch err {
+    return LabRunResponse{ ok: false, stderr: strings.format(arena, "mkdir failed: {}", err) }
+  }
+  src_name := strings.format(arena, "main.{}", spec.ext)
+  src_path := strings.format(arena, "{}/{}", run_dir, src_name)
+  bin_path := strings.format(arena, "{}/out.bin", run_dir)
+  fs.write_all(src_path, req.source) catch err {
+    cleanup_lab_files(run_dir, src_path, bin_path)
+    return LabRunResponse{ ok: false, stderr: strings.format(arena, "write failed: {}", err) }
+  }
+  defer cleanup_lab_files(run_dir, src_path, bin_path)
+
+  // Compiled two-step languages: C and Rust
+  if bytes.equal(lang, "c") {
+    if is_check {
+      argv: [5][]const u8 = [exe, "-Wall", "-Wextra", "-fsyntax-only", src_path]
+      cap := run_lab_cmd(arena, exe, argv[..], ".") catch err {
+        return LabRunResponse{ ok: false, stderr: strings.format(arena, "clang failed: {}", err) }
+      }
+      return LabRunResponse{
+        ok: cap.exit.code == 0 && !cap.timed_out,
+        exit_code: cap.exit.code,
+        timed_out: cap.timed_out,
+        duration_ms: unix_ms() - start_ms,
+        stdout: cap.output,
+        stderr: cap.errors,
+      }
+    }
+    c_argv: [6][]const u8 = [exe, "-Wall", "-O1", src_path, "-o", bin_path]
+    c_cap := run_lab_cmd(arena, exe, c_argv[..], ".") catch err {
+      return LabRunResponse{ ok: false, stderr: strings.format(arena, "clang failed: {}", err) }
+    }
+    if c_cap.exit.code != 0 || c_cap.timed_out {
+      return LabRunResponse{
+        ok: false,
+        exit_code: c_cap.exit.code,
+        timed_out: c_cap.timed_out,
+        duration_ms: unix_ms() - start_ms,
+        stdout: c_cap.output,
+        stderr: c_cap.errors,
+      }
+    }
+    r_argv: [1][]const u8 = [bin_path]
+    r_cap := run_lab_cmd(arena, bin_path, r_argv[..], ".") catch err {
+      return LabRunResponse{ ok: false, stderr: strings.format(arena, "exec failed: {}", err) }
+    }
+    return LabRunResponse{
+      ok: r_cap.exit.code == 0 && !r_cap.timed_out,
+      exit_code: r_cap.exit.code,
+      timed_out: r_cap.timed_out,
+      duration_ms: unix_ms() - start_ms,
+      stdout: r_cap.output,
+      stderr: r_cap.errors,
+    }
+  }
+
+  if bytes.equal(lang, "rust") {
+    if is_check {
+      argv: [5][]const u8 = [exe, "--emit=metadata", "-o", bin_path, src_path]
+      cap := run_lab_cmd(arena, exe, argv[..], ".") catch err {
+        return LabRunResponse{ ok: false, stderr: strings.format(arena, "rustc failed: {}", err) }
+      }
+      return LabRunResponse{
+        ok: cap.exit.code == 0 && !cap.timed_out,
+        exit_code: cap.exit.code,
+        timed_out: cap.timed_out,
+        duration_ms: unix_ms() - start_ms,
+        stdout: cap.output,
+        stderr: cap.errors,
+      }
+    }
+    c_argv: [4][]const u8 = [exe, src_path, "-o", bin_path]
+    c_cap := run_lab_cmd(arena, exe, c_argv[..], ".") catch err {
+      return LabRunResponse{ ok: false, stderr: strings.format(arena, "rustc failed: {}", err) }
+    }
+    if c_cap.exit.code != 0 || c_cap.timed_out {
+      return LabRunResponse{
+        ok: false,
+        exit_code: c_cap.exit.code,
+        timed_out: c_cap.timed_out,
+        duration_ms: unix_ms() - start_ms,
+        stdout: c_cap.output,
+        stderr: c_cap.errors,
+      }
+    }
+    r_argv: [1][]const u8 = [bin_path]
+    r_cap := run_lab_cmd(arena, bin_path, r_argv[..], ".") catch err {
+      return LabRunResponse{ ok: false, stderr: strings.format(arena, "exec failed: {}", err) }
+    }
+    return LabRunResponse{
+      ok: r_cap.exit.code == 0 && !r_cap.timed_out,
+      exit_code: r_cap.exit.code,
+      timed_out: r_cap.timed_out,
+      duration_ms: unix_ms() - start_ms,
+      stdout: r_cap.output,
+      stderr: r_cap.errors,
+    }
+  }
+
+  // Single-command runners: Dyn, TypeScript (Bun), Python, Go, Zig, Lua, Bash
+  args_buf: [6][]const u8
+  argc: usize = 0
+  push_arg(args_buf[..], &argc, exe)
+
+  if bytes.equal(lang, "dyn") {
+    if is_check {
+      push_arg(args_buf[..], &argc, "check")
+      push_arg(args_buf[..], &argc, run_dir)
+    } else {
+      push_arg(args_buf[..], &argc, "run")
+      push_arg(args_buf[..], &argc, run_dir)
+    }
+  } else if bytes.equal(lang, "ts") {
+    push_arg(args_buf[..], &argc, "run")
+    push_arg(args_buf[..], &argc, src_path)
+  } else if bytes.equal(lang, "python") {
+    if is_check {
+      push_arg(args_buf[..], &argc, "-m")
+      push_arg(args_buf[..], &argc, "py_compile")
+      push_arg(args_buf[..], &argc, src_path)
+    } else {
+      push_arg(args_buf[..], &argc, src_path)
+    }
+  } else if bytes.equal(lang, "go") {
+    push_arg(args_buf[..], &argc, "run")
+    push_arg(args_buf[..], &argc, src_path)
+  } else if bytes.equal(lang, "zig") {
+    if is_check {
+      push_arg(args_buf[..], &argc, "ast-check")
+      push_arg(args_buf[..], &argc, src_path)
+    } else {
+      push_arg(args_buf[..], &argc, "run")
+      push_arg(args_buf[..], &argc, src_path)
+    }
+  } else if bytes.equal(lang, "lua") {
+    push_arg(args_buf[..], &argc, src_path)
+  } else if bytes.equal(lang, "bash") {
+    if is_check {
+      push_arg(args_buf[..], &argc, "-n")
+    }
+    push_arg(args_buf[..], &argc, src_path)
+  }
+
+  cap := run_lab_cmd(arena, exe, args_buf[..argc], ".") catch err {
+    return LabRunResponse{ ok: false, stderr: strings.format(arena, "exec failed: {}", err) }
+  }
+  return LabRunResponse{
+    ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
+    exit_code: cap.exit.code,
+    timed_out: cap.timed_out,
+    duration_ms: unix_ms() - start_ms,
+    stdout: cap.output,
+    stderr: cap.errors,
+  }
+}

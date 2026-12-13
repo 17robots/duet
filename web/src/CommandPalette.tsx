@@ -1,8 +1,29 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import type { RunRecord, ValidateWorkflowResponse, WorkflowFileInfo } from "./types";
+import { RichText } from "./markdown";
+import type { LabLanguageInfo, LabRunResponse, RunRecord, WorkflowFileInfo } from "./types";
 
-const SAMPLE_DCF = `name = custom-check
+const LAB_STARTERS: Record<string, string> = {
+  dyn: `use "std/console"
+
+fn fib(n: u64) u64 {
+  if n <= 1 { return n }
+  a: u64 = 0
+  b: u64 = 1
+  for _ in 1..n {
+    next := a + b
+    a = b
+    b = next
+  }
+  return b
+}
+
+fn main() {
+  for i in 0..10 {
+    console.println("fib({}) = {}", i, fib(i))
+  }
+}`,
+  dcf: `name = custom-check
 description = "Draft a plan, run tests, then review"
 
 steps = [
@@ -27,29 +48,90 @@ steps = [
     approval = true
     prompt = "Review this plan:\\n{{steps.draft.output}}"
   }
-]`;
+]`,
+  ts: `const items = [1, 2, 3, 4, 5];
+const squares = items.map((n) => ({ n, sq: n * n }));
+console.log("Running on Bun:", Bun.version);
+console.table(squares);`,
+  python: `import sys
+
+def fib(n: int) -> list[int]:
+    a, b = 0, 1
+    out = []
+    for _ in range(n):
+        out.append(a)
+        a, b = b, a + b
+    return out
+
+print(f"Python {sys.version.split()[0]}:", fib(10))`,
+  rust: `fn main() {
+    let nums: Vec<u64> = (1..=8).map(|n| n * n).collect();
+    println!("Squares: {:?}", nums);
+}`,
+  go: `package main
+
+import "fmt"
+
+func main() {
+	sum := 0
+	for i := 1; i <= 10; i++ {
+		sum += i
+	}
+	fmt.Printf("Sum 1..10 = %d\\n", sum)
+}`,
+  c: `#include <stdio.h>
+
+int main(void) {
+  int sum = 0;
+  for (int i = 1; i <= 10; i++) sum += i;
+  printf("C sum 1..10 = %d\\n", sum);
+  return 0;
+}`,
+  zig: `const std = @import("std");
+
+pub fn main() void {
+    std.debug.print("Hello from Zig!\\n", .{});
+}`,
+  lua: `local t = {}
+for i = 1, 6 do
+  t[i] = i * i
+end
+print("Lua squares:", table.concat(t, ", "))`,
+  bash: `echo "Host: $(uname -srm)"
+echo "Tools: dyn=$(dyn --version), dcf=$(dcf --version)"`,
+  mermaid: `flowchart LR
+  A[Code Lab] --> B{Language}
+  B --> C[Dyn / DCF]
+  B --> D[TS / Python / Lua]
+  B --> E[Rust / Go / C / Zig]
+  C --> F[Live Output]
+  D --> F
+  E --> F`,
+};
 
 export interface CommandPaletteProps {
   open: boolean;
-  mode: "palette" | "dcf";
+  mode: "palette" | "lab";
   runs: RunRecord[];
   workflows: WorkflowFileInfo[];
   workspaces: string[];
   onClose: () => void;
   onSelectRun: (run: RunRecord) => void;
-  onSpawnDraft: (workflowName?: string) => void;
+  onSpawnDraft: (workflowName?: string, prefillPrompt?: string) => void;
   onSpawnTerminal: () => void;
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
   onCycleWidth: () => void;
-  onOpenDcfLab: () => void;
+  onOpenLab: (lang?: string) => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
-  const [dcfSource, setDcfSource] = createSignal(SAMPLE_DCF);
-  const [dcfResult, setDcfResult] = createSignal<ValidateWorkflowResponse | null>(null);
-  const [validating, setValidating] = createSignal(false);
+  const [labLanguages, setLabLanguages] = createSignal<LabLanguageInfo[]>([]);
+  const [activeLang, setActiveLang] = createSignal("dyn");
+  const [sources, setSources] = createSignal<Record<string, string>>({ ...LAB_STARTERS });
+  const [labResult, setLabResult] = createSignal<LabRunResponse | null>(null);
+  const [running, setRunning] = createSignal(false);
   let inputRef: HTMLInputElement | undefined;
 
   createEffect(
@@ -61,6 +143,74 @@ export function CommandPalette(props: CommandPaletteProps) {
       }
     },
   );
+
+  createEffect(
+    () => props.open && props.mode === "lab",
+    (openedLab) => {
+      if (openedLab && labLanguages().length === 0) {
+        void api
+          .labLanguages()
+          .then((list) => {
+            setLabLanguages([
+              ...list,
+              {
+                id: "mermaid",
+                label: "Mermaid",
+                ext: "mmd",
+                tool: "mermaid",
+                available: true,
+                supports_check: false,
+                detail: "Built-in live SVG renderer",
+              },
+            ]);
+          })
+          .catch(() => {});
+      }
+    },
+  );
+
+  const currentSource = () => sources()[activeLang()] ?? "";
+  const setCurrentSource = (val: string) =>
+    setSources((prev) => ({ ...prev, [activeLang()]: val }));
+
+  const currentLangInfo = createMemo(
+    () => labLanguages().find((l) => l.id === activeLang()) ?? null,
+  );
+
+  const runLab = async (mode: "run" | "check") => {
+    if (activeLang() === "mermaid") return;
+    setRunning(true);
+    try {
+      const res = await api.labRun(activeLang(), currentSource(), mode);
+      setLabResult(res);
+    } catch (err) {
+      setLabResult({
+        ok: false,
+        exit_code: 1,
+        timed_out: false,
+        duration_ms: 0,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : "Lab execution failed",
+      });
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const sendToAgent = () => {
+    const lang = activeLang();
+    const code = currentSource().trim();
+    const res = labResult();
+    let prompt = `Help me with this ${lang} snippet:\n\n\`\`\`${lang}\n${code}\n\`\`\``;
+    if (res) {
+      const out = (res.stdout || res.stderr || "").trim();
+      if (out) {
+        prompt += `\n\nLatest output (${res.ok ? "ok" : `exit ${res.exit_code}`}):\n\`\`\`\n${out}\n\`\`\``;
+      }
+    }
+    props.onClose();
+    props.onSpawnDraft("quick", prompt);
+  };
 
   const items = createMemo(() => {
     const q = query().trim().toLowerCase();
@@ -95,6 +245,14 @@ export function CommandPalette(props: CommandPaletteProps) {
         },
       },
       {
+        id: "act-lab",
+        group: "Actions",
+        title: "Open Code Lab (All Languages)",
+        sub: "Run & check Dyn, DCF, TypeScript, Python, Rust, Go, C, Zig, Lua, Bash, Mermaid",
+        shortcut: "Alt+B",
+        run: () => props.onOpenLab(),
+      },
+      {
         id: "act-overview",
         group: "Actions",
         title: "Toggle Niri Overview",
@@ -115,13 +273,6 @@ export function CommandPalette(props: CommandPaletteProps) {
           props.onClose();
           props.onCycleWidth();
         },
-      },
-      {
-        id: "act-dcf",
-        group: "Actions",
-        title: "Open DCF Workflow Schema Lab",
-        sub: "Edit and validate .dcf pipelines live against workflow.schema.dcf",
-        run: () => props.onOpenDcfLab(),
       },
     ];
 
@@ -174,22 +325,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     );
   });
 
-  const validateDcf = async () => {
-    setValidating(true);
-    try {
-      const res = await api.validateWorkflow(dcfSource());
-      setDcfResult(res);
-    } catch (err) {
-      setDcfResult({
-        valid: false,
-        error: err instanceof Error ? err.message : "Validation failed",
-        workflow: { name: "", description: "", cwd: ".", steps: [] },
-      });
-    } finally {
-      setValidating(false);
-    }
-  };
-
   return (
     <Show when={props.open}>
       <div
@@ -201,54 +336,132 @@ export function CommandPalette(props: CommandPaletteProps) {
         <Show
           when={props.mode === "palette"}
           fallback={
-            <div class="modal-card wide">
+            <div class="modal-card lab-card">
               <div class="modal-head">
                 <div>
-                  <div class="modal-title">DCF Workflow Schema Lab</div>
+                  <div class="modal-title">Code Lab</div>
                   <div class="modal-sub">
-                    Live validation via native <code>dcf</code> against{" "}
-                    <code>schemas/workflow.schema.dcf</code>
+                    {currentLangInfo()
+                      ? `${currentLangInfo()!.label} · ${currentLangInfo()!.detail}`
+                      : "Run and check snippets across all installed languages"}
                   </div>
                 </div>
-                <div style="display:flex; gap:8px;">
+                <div style="display:flex; gap:6px; align-items:center;">
                   <button
                     type="button"
-                    class="primary-btn"
-                    disabled={validating()}
-                    onClick={() => void validateDcf()}
+                    class="chrome-btn"
+                    onClick={sendToAgent}
+                    title="Open a new chat with this snippet & output"
                   >
-                    {validating() ? "Validating…" : "Validate with DCF"}
+                    Ask Chat →
                   </button>
+                  <Show when={currentLangInfo()?.supports_check}>
+                    <button
+                      type="button"
+                      class="chrome-btn"
+                      disabled={running()}
+                      onClick={() => void runLab("check")}
+                    >
+                      Check
+                    </button>
+                  </Show>
+                  <Show when={activeLang() !== "mermaid"}>
+                    <button
+                      type="button"
+                      class="primary-btn"
+                      disabled={running() || !currentLangInfo()?.available}
+                      onClick={() => void runLab("run")}
+                    >
+                      {running() ? "Running…" : "Run ⌘↵"}
+                    </button>
+                  </Show>
                   <button type="button" class="icon-btn" onClick={() => props.onClose()}>
                     Esc
                   </button>
                 </div>
               </div>
-              <textarea
-                class="dcf-editor"
-                value={dcfSource()}
-                onInput={(e) => setDcfSource(e.currentTarget.value)}
-              />
-              <Show when={dcfResult()}>
-                {(res) => (
+
+              {/* Language selector strip */}
+              <div class="lab-lang-strip">
+                <For each={labLanguages()} keyed={(l) => l.id}>
+                  {(lang) => (
+                    <button
+                      type="button"
+                      class={`lab-lang-pill ${activeLang() === lang().id ? "active" : ""} ${lang().available ? "" : "dim"}`}
+                      title={lang().detail}
+                      onClick={() => {
+                        setActiveLang(lang().id);
+                        setLabResult(null);
+                      }}
+                    >
+                      <span class={lang().available ? "t-dot ok" : "t-dot"} />
+                      <span>{lang().label}</span>
+                    </button>
+                  )}
+                </For>
+              </div>
+
+              {/* Editor + Live Output split */}
+              <div class="lab-split">
+                <textarea
+                  class="dcf-editor lab-editor"
+                  spellcheck={false}
+                  value={currentSource()}
+                  onInput={(e) => setCurrentSource(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void runLab("run");
+                    }
+                  }}
+                />
+
+                <div class="lab-output-pane">
                   <Show
-                    when={res().valid}
-                    fallback={<div class="turn-error">{res().error}</div>}
+                    when={activeLang() !== "mermaid"}
+                    fallback={
+                      <RichText
+                        text={`\`\`\`mermaid\n${currentSource()}\n\`\`\``}
+                      />
+                    }
                   >
-                    <div class="dcf-ok-box">
-                      {`✓ Valid DCF workflow "${res().workflow.name}" (${res().workflow.steps.length} steps)\n\n`}
-                      {res()
-                        .workflow.steps.map(
-                          (s) =>
-                            `• ${s.id} [${s.kind}${s.provider ? ` / ${s.provider}` : ""}]${
-                              s.needs.length ? ` <- ${s.needs.join(", ")}` : ""
-                            }${s.approval ? " (approval)" : ""}`,
-                        )
-                        .join("\n")}
-                    </div>
+                    <Show
+                      when={labResult()}
+                      fallback={
+                        <div class="lab-output-empty">
+                          Press <strong>Run</strong> (<span class="kbd">⌘↵</span>) or{" "}
+                          <strong>Check</strong> to execute with{" "}
+                          <code>{currentLangInfo()?.tool || activeLang()}</code>.
+                        </div>
+                      }
+                    >
+                      {(res) => (
+                        <div class="lab-output-wrap">
+                          <div class="lab-output-head">
+                            <span class={`status-pill ${res().ok ? "st-ok" : "st-err"}`}>
+                              {res().timed_out
+                                ? "Timed out"
+                                : res().ok
+                                  ? "✓ Passed"
+                                  : `✕ Exit ${res().exit_code}`}
+                            </span>
+                            <span class="tp-tag">{res().duration_ms}ms</span>
+                          </div>
+                          <Show when={res().stdout}>
+                            <pre class="lab-pre ok">{res().stdout}</pre>
+                          </Show>
+                          <Show when={res().stderr}>
+                            <pre class="lab-pre err">{res().stderr}</pre>
+                          </Show>
+                          <Show when={!res().stdout && !res().stderr && res().ok}>
+                            <div class="lab-output-empty">Completed with no output.</div>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
                   </Show>
-                )}
-              </Show>
+                </div>
+              </div>
             </div>
           }
         >
@@ -259,7 +472,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 ref={inputRef}
                 class="palette-input"
                 type="text"
-                placeholder="Jump to thread, launch .dcf workflow, switch workspace…"
+                placeholder="Jump to thread, open Code Lab, launch .dcf workflow…"
                 value={query()}
                 onInput={(e) => setQuery(e.currentTarget.value)}
                 onKeyDown={(e) => {

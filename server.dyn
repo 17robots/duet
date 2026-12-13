@@ -71,6 +71,24 @@ fn api_workflows(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<[]WorkflowFileInfo>(response, 200, wfs)
 }
 
+fn api_lab_languages(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  langs := detect_lab_languages(arena)
+  try send_json_value<[]LabLanguageInfo>(response, 200, langs)
+}
+
+fn api_lab_run(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<LabRunRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := execute_lab_snippet(app.eng, arena, req)
+  try send_json_value<LabRunResponse>(response, 200, res)
+}
+
 fn api_workflows_validate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -510,12 +528,14 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [23]http.Route<ServerApp> = [
+  routes: [25]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
     http.get<ServerApp>("/api/workflows", api_workflows),
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
+    http.get<ServerApp>("/api/lab/languages", api_lab_languages),
+    http.post<ServerApp>("/api/lab/run", api_lab_run),
     http.get<ServerApp>("/api/runs", api_runs_list),
     http.post<ServerApp>("/api/runs", api_runs_create),
     http.get<ServerApp>("/api/runs/:id", api_run_detail),

@@ -1,5 +1,7 @@
 import type {
   BootstrapResponse,
+  LabLanguageInfo,
+  LabRunResponse,
   ProviderStatus,
   RunDetailResponse,
   RunRecord,
@@ -128,5 +130,11 @@ export const api = {
   closeTerminal: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  labLanguages: () => jsonFetch<LabLanguageInfo[]>("/api/lab/languages"),
+  labRun: (language: string, source: string, mode: "run" | "check" = "run") =>
+    jsonFetch<LabRunResponse>("/api/lab/run", {
+      method: "POST",
+      body: JSON.stringify({ language, source, mode }),
     }),
 };

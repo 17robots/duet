@@ -110,9 +110,9 @@ export function App() {
   const [dropTargetWs, setDropTargetWs] = createSignal<string>("");
   const [dropTargetCol, setDropTargetCol] = createSignal<string>("");
 
-  // Command Palette / DCF Lab modal
+  // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
-  const [modalMode, setModalMode] = createSignal<"palette" | "dcf">("palette");
+  const [modalMode, setModalMode] = createSignal<"palette" | "lab">("palette");
   const [errorToast, setErrorToast] = createSignal("");
   const [nowMs, setNowMs] = createSignal(Date.now());
 
@@ -258,7 +258,7 @@ export function App() {
     }
   };
 
-  const spawnDraftColumn = (workflowName = "quick", ws = activeWorkspace()) => {
+  const spawnDraftColumn = (workflowName = "quick", ws = activeWorkspace(), prefillPrompt = "") => {
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
@@ -268,7 +268,7 @@ export function App() {
         workflow: workflowName,
         provider: defaultProvider(),
         model: "",
-        prompt: "",
+        prompt: prefillPrompt,
         cwd: ".",
         launching: false,
       },
@@ -502,6 +502,10 @@ export function App() {
         } else if (k === "t") {
           e.preventDefault();
           void spawnTerminalColumn();
+        } else if (k === "b") {
+          e.preventDefault();
+          setModalMode("lab");
+          setModalOpen((v) => !v);
         } else if ((k === "h" || k === "arrowleft") && !e.shiftKey) {
           e.preventDefault();
           if (idx > 0) focusColumn(cols[idx - 1].id);
@@ -1269,6 +1273,17 @@ export function App() {
           </button>
           <button
             type="button"
+            class="chrome-btn"
+            onClick={() => {
+              setModalMode("lab");
+              setModalOpen(true);
+            }}
+            title="Polyglot Code Lab (Alt+B)"
+          >
+            Lab
+          </button>
+          <button
+            type="button"
             class={`chrome-btn ${overviewMode() ? "active" : ""}`}
             onClick={() => {
               setZenFocusMode(false);
@@ -1633,9 +1648,9 @@ export function App() {
         workspaces={visibleWorkspaces()}
         onClose={() => setModalOpen(false)}
         onSelectRun={jumpToRun}
-        onSpawnDraft={(wf) => {
+        onSpawnDraft={(wf, prefill) => {
           setZenFocusMode(false);
-          spawnDraftColumn(wf ?? "quick");
+          spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
         }}
         onSpawnTerminal={() => void spawnTerminalColumn()}
         onSwitchWorkspace={(ws) => {
@@ -1652,8 +1667,8 @@ export function App() {
           const id = focusedColId();
           if (id) cycleColumnWidth(id);
         }}
-        onOpenDcfLab={() => {
-          setModalMode("dcf");
+        onOpenLab={() => {
+          setModalMode("lab");
           setModalOpen(true);
         }}
       />

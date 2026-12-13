@@ -193,3 +193,28 @@ struct TerminalChunkEvent {
 struct TerminalExitEvent {
   code: u32,
 }
+
+struct LabLanguageInfo {
+  id: []const u8,
+  label: []const u8,
+  ext: []const u8,
+  tool: []const u8,
+  available: bool,
+  supports_check: bool,
+  detail: []const u8,
+}
+
+struct LabRunRequest {
+  language: []const u8,
+  source: []const u8,
+  mode: []const u8,
+}
+
+struct LabRunResponse {
+  ok: bool,
+  exit_code: u32,
+  timed_out: bool,
+  duration_ms: i64,
+  stdout: []const u8,
+  stderr: []const u8,
+}
