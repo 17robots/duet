@@ -36,6 +36,7 @@ import {
 } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
+import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
 import {
@@ -196,6 +197,15 @@ export function App() {
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
+  const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
+  const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
+
+  const openProjectCreator = (initialTab: "open" | "create" = "open") => {
+    setWsMenuOpen(false);
+    setNewMenuOpen(false);
+    setProjectCreatorTab(initialTab);
+    setProjectCreatorOpen(true);
+  };
   const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
     localStorage.getItem("duet.notify") === "1",
   );
@@ -1750,6 +1760,10 @@ export function App() {
             setLightboxImage(null);
             return;
           }
+          if (projectCreatorOpen()) {
+            setProjectCreatorOpen(false);
+            return;
+          }
           if (quickLaunchOpen()) {
             setQuickLaunchOpen(false);
             return;
@@ -2980,6 +2994,37 @@ export function App() {
                               </>
                             )}
                           </Show>
+                          <Show
+                            when={!isHomeWorkspace(ws())}
+                            fallback={
+                              <span class="tp-tag proj-tag home" title="Home · no project bound">
+                                ⌂ Home
+                              </span>
+                            }
+                          >
+                            {(() => {
+                              const rawDir = () => (draft().cwd || workspaceDirOf(ws()) || "").replace(/\/+$/, "");
+                              const baseName = () => {
+                                const d = rawDir();
+                                if (!d || d === ".") return ws();
+                                return d.split("/").filter(Boolean).pop() || ws();
+                              };
+                              return (
+                                <button
+                                  type="button"
+                                  class="tp-tag proj-tag"
+                                  title={rawDir() && rawDir() !== "." ? `Project: ${rawDir()} (/${ws()})` : `Workspace /${ws()}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    spawnFilesColumn(ws(), rawDir() || ".");
+                                  }}
+                                >
+                                  <IconFolder size={11} />
+                                  <span>{baseName()}</span>
+                                </button>
+                              );
+                            })()}
+                          </Show>
                           <Show when={draft().workflow !== "quick"}>
                             <span class="tp-tag">{draft().workflow}</span>
                           </Show>
@@ -3321,6 +3366,10 @@ export function App() {
                       const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
                       spawnFilesColumn(ws(), dir, path, line ?? 0);
                     }}
+                    onOpenProjectFiles={(dir) => {
+                      setZenFocusMode(false);
+                      spawnFilesColumn(ws(), dir);
+                    }}
                     onPreviewImage={(url, name) => setLightboxImage({ url, name })}
                     onNotify={(msg) => showToast(msg)}
                     onFocus={() => focusPane(col().id, paneIdx(), ws())}
@@ -3621,10 +3670,10 @@ export function App() {
                       <button
                         type="button"
                         class="menu-subtle-action"
-                        onClick={() => setWsCreateOpen(true)}
+                        onClick={() => openProjectCreator("open")}
                       >
                         <IconPlus size={12} />
-                        <span>New workspace</span>
+                        <span>Open or create project…</span>
                       </button>
                       <button
                         type="button"
@@ -4239,10 +4288,10 @@ export function App() {
           <button
             type="button"
             class="ws-dot-add"
-            title="Create new workspace"
+            title="Open or create project workspace"
             onClick={(e) => {
               e.stopPropagation();
-              setWsMenuOpen(true);
+              openProjectCreator("open");
             }}
           >
             +
@@ -4604,13 +4653,22 @@ export function App() {
                         <div class="home-lp-section">
                           <div class="home-lp-sec-head">
                             <span>Project Rows</span>
-                            <button
-                              type="button"
-                              class="home-lp-link"
-                              onClick={() => openQuickLaunch(HOME_WS)}
-                            >
-                              Quick spin-up ({formatChord(keybinds().quickLaunch)})
-                            </button>
+                            <div style="display:flex;align-items:center;gap:8px;">
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                onClick={() => openProjectCreator("create")}
+                              >
+                                + New project
+                              </button>
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                onClick={() => openQuickLaunch(HOME_WS)}
+                              >
+                                Quick spin-up ({formatChord(keybinds().quickLaunch)})
+                              </button>
+                            </div>
                           </div>
                           <div class="home-lp-ws-chips">
                             <For
@@ -5263,6 +5321,7 @@ export function App() {
           }
         }}
         onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
+        onOpenProjectCreator={() => openProjectCreator("open")}
         onJumpAttention={() => jumpToNextAttention()}
         onSpawnDraft={(wf, prefill) => {
           setZenFocusMode(false);
@@ -5297,6 +5356,16 @@ export function App() {
           setSettledTab("settled");
           setSettledDrawerOpen(true);
         }}
+      />
+
+      <ProjectCreatorModal
+        open={projectCreatorOpen()}
+        initialTab={projectCreatorTab()}
+        workspaces={workspaces()}
+        workspaceDirs={workspaceDirs()}
+        onClose={() => setProjectCreatorOpen(false)}
+        onOpenProject={(name, dir) => createAndSwitchWorkspace(name, dir)}
+        onSwitchWorkspace={(ws) => goToWorkspace(ws)}
       />
 
       <SettingsModal

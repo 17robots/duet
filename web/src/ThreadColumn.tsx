@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
+import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
@@ -192,6 +192,7 @@ export interface ThreadPaneProps {
   soundEnabled?: boolean;
   onRefreshUsage?: () => void;
   onOpenFileRef?: (path: string, line?: number) => void;
+  onOpenProjectFiles?: (dir: string) => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onNotify?: (msg: string) => void;
   onFocus: () => void;
@@ -818,7 +819,52 @@ export function ThreadPane(props: ThreadPaneProps) {
               {displayTitle()}
             </span>
           </Show>
-          <span class="tp-tag">{primaryTag()}</span>
+          <Show
+            when={!props.projectFree && run().workspace !== "home"}
+            fallback={
+              <span class="tp-tag proj-tag home" title="Home · no project bound">
+                ⌂ Home
+              </span>
+            }
+          >
+            {(() => {
+              const rawDir = () => (run().cwd || "").replace(/\/+$/, "");
+              const baseName = () => {
+                const d = rawDir();
+                if (!d || d === ".") return run().workspace || "main";
+                const seg = d.split("/").filter(Boolean).pop();
+                return seg || run().workspace || "main";
+              };
+              const fullTip = () => {
+                const d = rawDir();
+                const ws = run().workspace || "main";
+                return d && d !== "." ? `Project: ${d} (/${ws}) — click to open Files` : `Workspace /${ws} — click to open Files`;
+              };
+              return (
+                <button
+                  type="button"
+                  class="tp-tag proj-tag"
+                  title={fullTip()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onOpenProjectFiles?.(rawDir() || ".");
+                  }}
+                >
+                  <IconFolder size={11} />
+                  <span>{baseName()}</span>
+                </button>
+              );
+            })()}
+          </Show>
+          <span class="tp-tag prov-tag">
+            <ProviderIcon
+              provider={steps()[0]?.provider || props.defaultProvider}
+              model={steps()[0]?.model}
+              preferModel={Boolean(steps()[0]?.model)}
+              size={11}
+            />
+            <span>{primaryTag()}</span>
+          </span>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
               ⎇ {run().worktree_branch}

@@ -8,7 +8,10 @@ import type {
   ConnectionRecord,
   ConnectionsListResponse,
   ConnectionTestResponse,
+  CreateProjectResponse,
+  DiscoveredProject,
   DiscoveryResponse,
+  ProjectDiscoverResponse,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
@@ -477,6 +480,15 @@ export const api = {
   settingsSave: (payload: AppSettings) =>
     jsonFetch<AppSettings>("/api/settings", {
       method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  projectsDiscover: (q = "") =>
+    jsonFetch<ProjectDiscoverResponse>(
+      `/api/projects/discover${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`,
+    ),
+  projectsCreate: (payload: { name: string; parent_dir: string; vcs: "none" | "git" | "jj" }) =>
+    jsonFetch<CreateProjectResponse>("/api/projects/create", {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 };

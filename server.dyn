@@ -401,6 +401,28 @@ fn api_commands_read(response: *http.Response, request: *const http.Request, app
   try send_json_value<CommandReadResponse>(response, 200, res)
 }
 
+fn api_projects_discover(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  q_buf: [512]u8
+  q := http.query_or(request, "q", q_buf[..], "") catch ""
+  res := discover_projects(arena, q)
+  try send_json_value<ProjectDiscoverResponse>(response, 200, res)
+}
+
+fn api_projects_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<CreateProjectRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid project create payload")
+    return
+  }
+  res := create_project_dir(arena, req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<CreateProjectResponse>(response, status, res)
+}
+
 fn api_git_overview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1500,7 +1522,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [76]http.Route<ServerApp> = [
+  routes: [78]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1532,6 +1554,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/lab/run", api_lab_run),
     http.get<ServerApp>("/api/files/tree", api_files_tree),
     http.get<ServerApp>("/api/files/read", api_files_read),
+    http.get<ServerApp>("/api/projects/discover", api_projects_discover),
+    http.post<ServerApp>("/api/projects/create", api_projects_create),
     http.get<ServerApp>("/api/skills", api_skills_list),
     http.get<ServerApp>("/api/skills/read", api_skills_read),
     http.get<ServerApp>("/api/commands", api_commands_list),

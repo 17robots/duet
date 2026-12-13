@@ -833,3 +833,289 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResp
     path: target,
   }
 }
+
+fn ascii_lower_byte(c: u8) u8 {
+  if c >= 'A' && c <= 'Z' { return c + 32 }
+  return c
+}
+
+fn contains_ascii_ci(haystack: []const u8, needle: []const u8) bool {
+  if needle.len == 0 { return true }
+  if needle.len > haystack.len { return false }
+  limit := haystack.len - needle.len + 1
+  for i in 0..limit {
+    matched := true
+    for j in 0..needle.len {
+      if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle[j]) {
+        matched = false
+        break
+      }
+    }
+    if matched { return true }
+  }
+  return false
+}
+
+fn trim_trailing_slash(path: []const u8) []const u8 {
+  end := path.len
+  for end > 1 && path[end - 1] == '/' {
+    end -= 1
+  }
+  return path[..end]
+}
+
+fn parent_dir_of(path: []const u8) []const u8 {
+  clean := trim_trailing_slash(path)
+  if clean.len <= 1 { return clean }
+  idx := clean.len
+  for idx > 0 {
+    idx -= 1
+    if clean[idx] == '/' {
+      if idx == 0 { return "/" }
+      return clean[..idx]
+    }
+  }
+  return ""
+}
+
+fn expand_home_path(arena: *mem.Arena, raw: []const u8) []const u8 {
+  trimmed := bytes.trim(raw)
+  if trimmed.len == 0 { return "" }
+  if trimmed[0] == '~' {
+    home := process.environment_or(arena, "HOME", "")
+    if home.len > 0 {
+      if trimmed.len == 1 { return home }
+      if trimmed[1] == '/' {
+        return strings.format(arena, "{}{}", trim_trailing_slash(home), trimmed[1..])
+      }
+    }
+  }
+  return trimmed
+}
+
+fn detect_dir_vcs(arena: *mem.Arena, dir_path: []const u8) []const u8 {
+  clean := trim_trailing_slash(dir_path)
+  if fs.exists(strings.format(arena, "{}/.jj", clean)) { return "jj" }
+  if fs.exists(strings.format(arena, "{}/.git", clean)) { return "git" }
+  return ""
+}
+
+fn default_projects_parent(arena: *mem.Arena) []const u8 {
+  pwd := process.environment_or(arena, "PWD", "")
+  if pwd.len > 1 && pwd[0] == '/' {
+    p := parent_dir_of(pwd)
+    if p.len > 1 && fs.exists(p) {
+      return p
+    }
+  }
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    clean_home := trim_trailing_slash(home)
+    candidates: [4][]const u8 = ["projects", "dev", "code", "src"]
+    for sub in candidates {
+      cand := strings.format(arena, "{}/{}", clean_home, sub)
+      if fs.exists(cand) { return cand }
+    }
+    return clean_home
+  }
+  return "."
+}
+
+fn push_unique_project(
+  out: []DiscoveredProject,
+  count: *usize,
+  name: []const u8,
+  path: []const u8,
+  vcs: []const u8,
+) {
+  if count.* >= out.len { return }
+  for i in 0..count.* {
+    if bytes.equal(out[i].path, path) { return }
+  }
+  out[count.*] = DiscoveredProject{
+    name: name,
+    path: path,
+    vcs: vcs,
+  }
+  count.* += 1
+}
+
+fn scan_projects_dir(
+  arena: *mem.Arena,
+  root: []const u8,
+  only_repos: bool,
+  query: []const u8,
+  out: []DiscoveredProject,
+  count: *usize,
+) {
+  clean_root := trim_trailing_slash(root)
+  if clean_root.len == 0 || !fs.exists(clean_root) { return }
+  entries := fs.list(arena, clean_root) catch { return }
+  for entry in entries {
+    if count.* >= out.len { return }
+    if entry.kind != .Directory { continue }
+    if entry.name.len == 0 || entry.name[0] == '.' { continue }
+    if is_ignored_name(entry.name) { continue }
+    full := strings.format(arena, "{}/{}", clean_root, entry.name)
+    if bytes.equal(clean_root, "/") {
+      full = strings.format(arena, "/{}", entry.name)
+    }
+    vcs := detect_dir_vcs(arena, full)
+    if only_repos && vcs.len == 0 { continue }
+    if query.len > 0 && !contains_ascii_ci(entry.name, query) && !contains_ascii_ci(full, query) {
+      continue
+    }
+    push_unique_project(out, count, entry.name, full, vcs)
+  }
+}
+
+fn discover_projects(arena: *mem.Arena, raw_query: []const u8) ProjectDiscoverResponse {
+  def_parent := default_projects_parent(arena)
+  q := bytes.trim(raw_query)
+  out := mem.push_array<DiscoveredProject>(arena, 64)
+  count: usize = 0
+
+  // Path autocomplete mode when query starts with `/` or `~`
+  if q.len > 0 && (q[0] == '/' || q[0] == '~') {
+    expanded := expand_home_path(arena, q)
+    if expanded.len > 0 && expanded[expanded.len - 1] == '/' {
+      scan_projects_dir(arena, expanded, false, "", out, &count)
+    } else {
+      // Split into parent dir and name prefix
+      last_slash: isize = -1
+      for i in 0..expanded.len {
+        if expanded[i] == '/' { last_slash = #cast(isize, i) }
+      }
+      if last_slash >= 0 {
+        base_dir := expanded[..#cast(usize, last_slash)]
+        if base_dir.len == 0 { base_dir = "/" }
+        prefix := expanded[#cast(usize, last_slash) + 1..]
+        scan_projects_dir(arena, base_dir, false, prefix, out, &count)
+        // If expanded itself is an existing directory, also list its immediate children
+        if fs.exists(expanded) && count < out.len {
+          scan_projects_dir(arena, expanded, false, "", out, &count)
+        }
+      }
+    }
+    return ProjectDiscoverResponse{
+      default_parent: def_parent,
+      projects: out[..count],
+    }
+  }
+
+  // Smart nearby discovery: scan server's sibling parent dir (all folders) + standard dev roots (repos)
+  scan_projects_dir(arena, def_parent, false, q, out, &count)
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    clean_home := trim_trailing_slash(home)
+    roots: [6][]const u8 = ["projects", "dev", "code", "src", "work", "repos"]
+    for sub in roots {
+      cand := strings.format(arena, "{}/{}", clean_home, sub)
+      if bytes.equal(cand, def_parent) { continue }
+      scan_projects_dir(arena, cand, true, q, out, &count)
+    }
+  }
+
+  return ProjectDiscoverResponse{
+    default_parent: def_parent,
+    projects: out[..count],
+  }
+}
+
+fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjectResponse {
+  name := bytes.trim(req.name)
+  if name.len == 0 {
+    return CreateProjectResponse{ ok: false, error: "Project name is required" }
+  }
+  if bytes.contains(name, "/") || bytes.contains(name, "\\") || bytes.contains(name, "..") {
+    return CreateProjectResponse{ ok: false, error: "Project name cannot contain path separators or .." }
+  }
+
+  parent := expand_home_path(arena, req.parent_dir)
+  if parent.len == 0 {
+    parent = default_projects_parent(arena)
+  }
+  clean_parent := trim_trailing_slash(parent)
+  full_path := strings.format(arena, "{}/{}", clean_parent, name)
+  if bytes.equal(clean_parent, "/") {
+    full_path = strings.format(arena, "/{}", name)
+  }
+
+  fs.make_directory_all(full_path) catch err {
+    return CreateProjectResponse{
+      ok: false,
+      name: name,
+      path: full_path,
+      error: strings.format(arena, "Failed creating directory: {}", err),
+    }
+  }
+
+  vcs := bytes.trim(req.vcs)
+  actual_vcs: []const u8 = detect_dir_vcs(arena, full_path)
+  if bytes.equal(vcs, "jj") && !bytes.equal(actual_vcs, "jj") {
+    empty_b: []u8
+    jj_bin := process.find_executable(arena, "jj") catch { break empty_b }
+    if jj_bin.len == 0 {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: "Created directory, but `jj` was not found on PATH",
+      }
+    }
+    argv: [3][]const u8 = [jj_bin, "git", "init"]
+    cap := run_lab_cmd(arena, jj_bin, argv[..], full_path) catch err {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: strings.format(arena, "Directory created, but `jj git init` failed: {}", err),
+      }
+    }
+    if cap.exit.code != 0 {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: strings.format(arena, "Directory created, but `jj git init` exited {}: {}", cap.exit.code, bytes.trim(cap.errors)),
+      }
+    }
+    actual_vcs = "jj"
+  } else if bytes.equal(vcs, "git") && actual_vcs.len == 0 {
+    empty_b: []u8
+    git_bin := process.find_executable(arena, "git") catch { break empty_b }
+    if git_bin.len == 0 {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: "Created directory, but `git` was not found on PATH",
+      }
+    }
+    argv: [2][]const u8 = [git_bin, "init"]
+    cap := run_lab_cmd(arena, git_bin, argv[..], full_path) catch err {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: strings.format(arena, "Directory created, but `git init` failed: {}", err),
+      }
+    }
+    if cap.exit.code != 0 {
+      return CreateProjectResponse{
+        ok: false,
+        name: name,
+        path: full_path,
+        error: strings.format(arena, "Directory created, but `git init` exited {}: {}", cap.exit.code, bytes.trim(cap.errors)),
+      }
+    }
+    actual_vcs = "git"
+  }
+
+  return CreateProjectResponse{
+    ok: true,
+    name: name,
+    path: full_path,
+    vcs: actual_vcs,
+  }
+}

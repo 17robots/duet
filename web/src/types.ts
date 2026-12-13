@@ -533,6 +533,25 @@ export interface DiscoveryResponse {
   checked_updates_at: number;
 }
 
+export interface DiscoveredProject {
+  name: string;
+  path: string;
+  vcs: "jj" | "git" | "";
+}
+
+export interface ProjectDiscoverResponse {
+  default_parent: string;
+  projects: DiscoveredProject[];
+}
+
+export interface CreateProjectResponse {
+  ok: boolean;
+  name: string;
+  path: string;
+  vcs: string;
+  error: string;
+}
+
 export interface NiriColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), drafts (`draft-*`), terminals (`term-*`), files (`files-*`), diffs (`diff-*`), or previews (`preview-*`). */

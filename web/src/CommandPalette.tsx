@@ -140,6 +140,7 @@ export interface CommandPaletteProps {
   onToggleCollapse?: () => void;
   onMinimizeToDock?: () => void;
   onQuickLaunch?: () => void;
+  onOpenProjectCreator?: () => void;
   onJumpAttention?: () => void;
 }
 
@@ -399,6 +400,20 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onQuickLaunch?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenProjectCreator
+        ? [
+            {
+              id: "act-project-creator",
+              group: "Actions",
+              title: "Open or Create Project…",
+              sub: "Pick an existing repo on disk or create a new project folder with git/jj",
+              run: () => {
+                props.onClose();
+                props.onOpenProjectCreator?.();
               },
             },
           ]

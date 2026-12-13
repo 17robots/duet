@@ -768,3 +768,28 @@ struct VoiceTranscribeResponse {
   engine: []const u8,
   error: []const u8,
 }
+
+struct DiscoveredProject {
+  name: []const u8,
+  path: []const u8,
+  vcs: []const u8,
+}
+
+struct ProjectDiscoverResponse {
+  default_parent: []const u8,
+  projects: []DiscoveredProject,
+}
+
+struct CreateProjectRequest {
+  name: []const u8,
+  parent_dir: []const u8,
+  vcs: []const u8,
+}
+
+struct CreateProjectResponse {
+  ok: bool,
+  name: []const u8,
+  path: []const u8,
+  vcs: []const u8,
+  error: []const u8,
+}
