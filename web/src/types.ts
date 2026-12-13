@@ -228,6 +228,20 @@ export interface SkillReadResponse {
   content: string;
 }
 
+export interface CommandInfo {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
+export interface CommandReadResponse {
+  name: string;
+  description: string;
+  source: string;
+  content: string;
+}
+
 export interface NiriColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), drafts (`draft-*`), terminals (`term-*`), files (`files-*`), diffs (`diff-*`), or previews (`preview-*`). */

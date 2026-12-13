@@ -14,6 +14,7 @@ export type KeybindActionId =
   | "expelPane"
   | "closePane"
   | "newChat"
+  | "sideChat"
   | "newTerminal"
   | "openFiles"
   | "openDiff"
@@ -52,6 +53,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
 
   // Open & Views
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
+  { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },

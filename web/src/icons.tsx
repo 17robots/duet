@@ -157,3 +157,22 @@ export function IconFocus(p: IconProps) {
     </svg>
   );
 }
+
+export function IconBranch(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <circle cx="4.5" cy="4" r="1.5" />
+      <circle cx="4.5" cy="12" r="1.5" />
+      <circle cx="11.5" cy="5.5" r="1.5" />
+      <path d="M4.5 5.5v5M11.5 7c0 2.5-2 3.5-7 3.5" />
+    </svg>
+  );
+}
+
+export function IconCommand(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M9.75 2.75l-3.5 10.5" />
+    </svg>
+  );
+}

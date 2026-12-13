@@ -323,3 +323,17 @@ struct SkillReadResponse {
   source: []const u8,
   content: []const u8,
 }
+
+struct CommandInfo {
+  name: []const u8,
+  description: []const u8,
+  source: []const u8,
+  path: []const u8,
+}
+
+struct CommandReadResponse {
+  name: []const u8,
+  description: []const u8,
+  source: []const u8,
+  content: []const u8,
+}

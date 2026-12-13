@@ -192,6 +192,29 @@ fn api_skills_read(response: *http.Response, request: *const http.Request, app: 
   try send_json_value<SkillReadResponse>(response, 200, res)
 }
 
+fn api_commands_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  items := list_custom_commands(arena, dir)
+  try send_json_value<[]CommandInfo>(response, 200, items)
+}
+
+fn api_commands_read(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  name_buf: [256]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  name := http.query_or(request, "name", name_buf[..], "") catch ""
+  res := read_custom_command_by_name(arena, dir, name) catch {
+    try send_api_error(response, 404, "command not found")
+    return
+  }
+  try send_json_value<CommandReadResponse>(response, 200, res)
+}
+
 fn api_git_overview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -688,7 +711,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [35]http.Route<ServerApp> = [
+  routes: [37]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
@@ -702,6 +725,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/files/read", api_files_read),
     http.get<ServerApp>("/api/skills", api_skills_list),
     http.get<ServerApp>("/api/skills/read", api_skills_read),
+    http.get<ServerApp>("/api/commands", api_commands_list),
+    http.get<ServerApp>("/api/commands/read", api_commands_read),
     http.get<ServerApp>("/api/git/overview", api_git_overview),
     http.get<ServerApp>("/api/git/diff", api_git_file_diff),
     http.get<ServerApp>("/api/prs", api_prs_list),

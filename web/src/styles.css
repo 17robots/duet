@@ -3634,3 +3634,94 @@ select {
   background: rgba(192, 132, 252, 0.12);
   color: #d8b4fe;
 }
+
+.mention-ico.builtin {
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--ok);
+}
+
+.mention-ico.command {
+  background: rgba(251, 191, 36, 0.12);
+  color: var(--warn);
+}
+
+.ctx-chip.command {
+  border-color: rgba(251, 191, 36, 0.34);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+}
+
+/* ============================================================
+   SIDE CHATS (Alt+S / /side)
+   ============================================================ */
+.thread-pane.side-pane {
+  border-color: rgba(192, 132, 252, 0.22);
+}
+
+.thread-pane.side-pane.focused {
+  border-color: rgba(192, 132, 252, 0.48);
+}
+
+.side-badge-pill {
+  flex-shrink: 0;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(192, 132, 252, 0.35);
+  background: rgba(192, 132, 252, 0.12);
+  color: #e9d5ff;
+  font-size: 11px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: all 120ms var(--ease);
+}
+
+.side-badge-pill:hover {
+  background: rgba(192, 132, 252, 0.2);
+  border-color: rgba(192, 132, 252, 0.55);
+}
+
+.side-badge-pill.lg {
+  height: 26px;
+  padding: 0 11px;
+  font-size: 12px;
+  gap: 6px;
+  cursor: default;
+}
+
+.icon-btn.fold-btn {
+  color: #e9d5ff;
+  background: rgba(192, 132, 252, 0.12);
+  padding: 0 8px;
+}
+
+.icon-btn.fold-btn:hover {
+  background: rgba(192, 132, 252, 0.22);
+  color: #ffffff;
+}
+
+.side-canvas-note {
+  max-width: 310px;
+  padding: 0 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.side-canvas-parent {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text-soft);
+}
+
+.side-canvas-note p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}

@@ -1,6 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { IconBranch } from "./icons";
 import { RichText } from "./markdown";
-import { type ContextTag, MentionComposer, buildTaggedPrompt } from "./MentionMenu";
+import {
+  type BuiltinSlashCommand,
+  type ContextTag,
+  MentionComposer,
+  buildTaggedPrompt,
+} from "./MentionMenu";
 import { ModelPicker } from "./ModelPicker";
 import type {
   ColumnWidthPreset,
@@ -104,12 +110,17 @@ export interface ThreadPaneProps {
   canConsumeRight: boolean;
   nowMs: number;
   defaultProvider: string;
+  sideOf?: { parentRunId: string; parentTitle: string } | null;
   onFocus: () => void;
   onToggleZenFocus: () => void;
   onCycleWidth: () => void;
   onConsumeRight: () => void;
   onExpel: () => void;
   onSpawnRight: () => void;
+  onSpawnSideChat: (prefill?: string) => void;
+  onJumpToParent?: (parentRunId: string) => void;
+  onFoldIntoParent?: (parentRunId: string, summary: string) => void;
+  onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onClosePane: () => void;
   onCancel: () => void;
   onApprove: (stepId: string, note: string) => void;
@@ -121,7 +132,10 @@ export interface ThreadPaneProps {
 export function ThreadPane(props: ThreadPaneProps) {
   const [composerText, setComposerText] = createSignal("");
   const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
-  const [tagPulse, setTagPulse] = createSignal(0);
+  const [tagPulse, setTagPulse] = createSignal<{ mode: "all" | "slash"; seq: number }>({
+    mode: "all",
+    seq: 0,
+  });
   const [composerProvider, setComposerProvider] = createSignal(
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
@@ -202,14 +216,38 @@ export function ThreadPane(props: ThreadPaneProps) {
     });
   };
 
+  const latestOutputText = () => {
+    const list = steps();
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].output.trim()) return list[i].output.trim();
+    }
+    return "";
+  };
+
   return (
     <article
-      class={`thread-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""} status-border-${run().status}`}
+      class={`thread-pane ${props.sideOf ? "side-pane" : ""} ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""} status-border-${run().status}`}
       onMouseDown={() => props.onFocus()}
     >
-      {/* Clean single-line T3 header with explicit status badge + Focus Mode toggle */}
+      {/* Clean single-line T3 header with explicit status badge + Side Chat & Focus controls */}
       <header class="tp-header">
         <div class="tp-header-left">
+          <Show when={props.sideOf}>
+            {(s) => (
+              <button
+                type="button"
+                class="side-badge-pill"
+                title={`Branched from "${s().parentTitle}" — click to jump to parent`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onJumpToParent?.(s().parentRunId);
+                }}
+              >
+                <IconBranch size={11} />
+                <span>Side</span>
+              </button>
+            )}
+          </Show>
           <span class={`status-pill st-${stMeta().cls}`}>
             <Show when={run().status === "running"}>
               <span class="mini-spinner" />
@@ -236,6 +274,21 @@ export function ThreadPane(props: ThreadPaneProps) {
 
         <Show when={!props.overviewMode}>
           <div class="tp-actions">
+            <Show when={props.sideOf && latestOutputText()}>
+              <button
+                type="button"
+                class="icon-btn fold-btn"
+                title="Send this side chat's answer back into the parent thread"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (props.sideOf) {
+                    props.onFoldIntoParent?.(props.sideOf.parentRunId, latestOutputText());
+                  }
+                }}
+              >
+                ↵ Fold
+              </button>
+            </Show>
             <Show when={run().status === "running" || run().status === "waiting_approval"}>
               <button
                 type="button"
@@ -249,6 +302,17 @@ export function ThreadPane(props: ThreadPaneProps) {
                 Stop
               </button>
             </Show>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Open a Side Chat from this thread (Alt+S or /side)"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onSpawnSideChat();
+              }}
+            >
+              <IconBranch size={13} />
+            </button>
             <button
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
@@ -492,12 +556,13 @@ export function ThreadPane(props: ThreadPaneProps) {
             <MentionComposer
               dir={run().cwd || "."}
               rows={1}
-              placeholder="Message or steer… @ for files, / for skills"
+              placeholder="Message or steer… / for commands & skills, @ for files"
               value={composerText()}
               tags={composerTags()}
               forceOpenSignal={tagPulse()}
               onValueChange={(val) => setComposerText(val)}
               onTagsChange={(nextTags) => setComposerTags(nextTags)}
+              onBuiltinCommand={(cmd, arg) => props.onBuiltinCommand(cmd, arg)}
               onSubmit={handleSend}
             />
             <div class="tp-composer-foot">
@@ -513,10 +578,18 @@ export function ThreadPane(props: ThreadPaneProps) {
               <button
                 type="button"
                 class="composer-pill quiet mono"
-                title="Tag a file (@) or skill (/)"
-                onClick={() => setTagPulse((n) => n + 1)}
+                title="Tag a file (@)"
+                onClick={() => setTagPulse((p) => ({ mode: "all", seq: p.seq + 1 }))}
               >
                 @
+              </button>
+              <button
+                type="button"
+                class="composer-pill quiet mono"
+                title="Commands & skills (/)"
+                onClick={() => setTagPulse((p) => ({ mode: "slash", seq: p.seq + 1 }))}
+              >
+                /
               </button>
               <div class="spacer" />
               <button

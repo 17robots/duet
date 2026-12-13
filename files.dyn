@@ -412,3 +412,98 @@ fn read_skill_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) Skil
   }
   fail .NotFound
 }
+
+fn command_already_present(items: []CommandInfo, count: usize, name: []const u8) bool {
+  for i in 0..count {
+    if bytes.equal(items[i].name, name) { return true }
+  }
+  return false
+}
+
+fn first_meaningful_line(raw: []const u8) []const u8 {
+  pos: usize = 0
+  in_frontmatter := false
+  if bytes.starts_with(raw, "---") {
+    in_frontmatter = true
+    nl := bytes.find_byte(raw, '\n') catch raw.len
+    pos = nl + 1
+  }
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch raw.len - pos
+    line := bytes.trim(raw[pos..pos + nl])
+    pos = pos + nl + 1
+    if in_frontmatter {
+      if bytes.equal(line, "---") { in_frontmatter = false }
+      continue
+    }
+    if line.len == 0 { continue }
+    clean := bytes.trim(bytes.strip_prefix(line, "#"))
+    if clean.len > 90 { return clean[..90] }
+    return clean
+  }
+  return ""
+}
+
+fn scan_commands_dir(
+  arena: *mem.Arena,
+  base_dir: []const u8,
+  source_label: []const u8,
+  out: []CommandInfo,
+  count: *usize,
+) {
+  entries := fs.list(arena, base_dir) catch { return }
+  for entry in entries {
+    if count.* >= out.len { return }
+    if entry.name.len == 0 || entry.name[0] == '.' { continue }
+    if !bytes.ends_with(entry.name, ".md") { continue }
+    stem := entry.name[..entry.name.len - 3]
+    if stem.len == 0 { continue }
+    full := strings.format(arena, "{}/{}", base_dir, entry.name)
+    raw := fs.read_all(arena, full, 128 * mem.KiB) catch { continue }
+    parsed := parse_skill_frontmatter(raw, stem)
+    desc := parsed.description
+    if desc.len == 0 { desc = first_meaningful_line(raw) }
+    if command_already_present(out, count.*, parsed.name) { continue }
+    out[count.*] = CommandInfo{
+      name: strings.clone(arena, parsed.name),
+      description: strings.clone(arena, desc),
+      source: source_label,
+      path: full,
+    }
+    count.* += 1
+  }
+}
+
+fn list_custom_commands(arena: *mem.Arena, cwd: []const u8) []CommandInfo {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  buf := mem.push_array<CommandInfo>(arena, 200)
+  count: usize = 0
+
+  scan_commands_dir(arena, strings.format(arena, "{}/.agents/commands", dir), "project", buf, &count)
+  scan_commands_dir(arena, strings.format(arena, "{}/.claude/commands", dir), "project", buf, &count)
+  scan_commands_dir(arena, strings.format(arena, "{}/commands", dir), "project", buf, &count)
+
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    scan_commands_dir(arena, strings.format(arena, "{}/.agents/commands", home), "user", buf, &count)
+    scan_commands_dir(arena, strings.format(arena, "{}/.claude/commands", home), "claude", buf, &count)
+  }
+  return buf[..count]
+}
+
+fn read_custom_command_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) CommandReadResponse!io.IoErr {
+  cmds := list_custom_commands(arena, cwd)
+  for c in cmds {
+    if bytes.equal(c.name, name) {
+      raw := try fs.read_all(arena, c.path, 256 * mem.KiB)
+      return CommandReadResponse{
+        name: c.name,
+        description: c.description,
+        source: c.source,
+        content: raw,
+      }
+    }
+  }
+  fail .NotFound
+}

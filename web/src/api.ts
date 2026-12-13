@@ -1,5 +1,7 @@
 import type {
   BootstrapResponse,
+  CommandInfo,
+  CommandReadResponse,
   ConfigResponse,
   FileReadResponse,
   FileTreeEntry,
@@ -175,5 +177,11 @@ export const api = {
   skillRead: (name: string, dir = ".") =>
     jsonFetch<SkillReadResponse>(
       `/api/skills/read?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
+    ),
+  commandsList: (dir = ".") =>
+    jsonFetch<CommandInfo[]>(`/api/commands?dir=${encodeURIComponent(dir)}`),
+  commandRead: (name: string, dir = ".") =>
+    jsonFetch<CommandReadResponse>(
+      `/api/commands/read?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
     ),
 };

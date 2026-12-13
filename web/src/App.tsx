@@ -4,6 +4,7 @@ import { CommandPalette } from "./CommandPalette";
 import { DiffPane } from "./DiffPane";
 import { FilesPane } from "./FilesPane";
 import {
+  IconBranch,
   IconCheck,
   IconChevronDown,
   IconFlask,
@@ -25,7 +26,12 @@ import {
   matchChord,
   saveKeybinds,
 } from "./keybinds";
-import { type ContextTag, MentionComposer, buildTaggedPrompt } from "./MentionMenu";
+import {
+  type BuiltinSlashCommand,
+  type ContextTag,
+  MentionComposer,
+  buildTaggedPrompt,
+} from "./MentionMenu";
 import { ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal } from "./SettingsModal";
@@ -52,6 +58,7 @@ interface SavedLayout {
   columnsByWs: Record<string, NiriColumn[]>;
   focusedColByWs: Record<string, string>;
   workspaceDirs?: Record<string, string>;
+  sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
 }
 
 function loadSavedLayout(): SavedLayout | null {
@@ -93,6 +100,11 @@ interface DraftState {
   tags: ContextTag[];
   cwd: string;
   launching: boolean;
+  sideOf?: {
+    parentRunId: string;
+    parentTitle: string;
+    parentContext: string;
+  };
 }
 
 interface DragPayload {
@@ -126,6 +138,9 @@ export function App() {
   const [workspaceDirs, setWorkspaceDirs] = createSignal<Record<string, string>>(
     savedLayout?.workspaceDirs ?? { main: ".", review: "." },
   );
+  const [sideMeta, setSideMeta] = createSignal<
+    Record<string, { parentRunId: string; parentTitle: string }>
+  >(savedLayout?.sideMeta ?? {});
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
   const [filesPanesMap, setFilesPanesMap] = createSignal<Record<string, { dir: string }>>({});
@@ -146,9 +161,11 @@ export function App() {
   // Sleek "+ New" split dropdown menu
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
 
-  // Per-draft inline folder editor toggle & @ tag trigger
+  // Per-draft inline folder editor toggle & @ / tag trigger
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
-  const [draftTagPulse, setDraftTagPulse] = createSignal<Record<string, number>>({});
+  const [draftTagPulse, setDraftTagPulse] = createSignal<
+    Record<string, { mode: "all" | "slash"; seq: number }>
+  >({});
 
   // Settings Modal + Customizable Keybinds
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -413,7 +430,13 @@ export function App() {
     focusColumn(colId, ws);
   };
 
-  const spawnDraftColumn = (workflowName = "quick", ws = activeWorkspace(), prefillPrompt = "") => {
+  const spawnDraftColumn = (
+    workflowName = "quick",
+    ws = activeWorkspace(),
+    prefillPrompt = "",
+    sideOf?: DraftState["sideOf"],
+    overrideCwd?: string,
+  ) => {
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
@@ -425,8 +448,9 @@ export function App() {
         model: "",
         prompt: prefillPrompt,
         tags: [],
-        cwd: workspaceDirOf(ws),
+        cwd: overrideCwd || workspaceDirOf(ws),
         launching: false,
+        sideOf,
       },
     }));
     setColumnsByWs((prev) => {
@@ -438,18 +462,94 @@ export function App() {
         id: colId,
         runIds: [draftId],
         activePane: 0,
-        width: "half",
+        width: sideOf ? "narrow" : "half",
       });
       return { ...prev, [ws]: list };
     });
     setActiveWorkspace(ws);
     setOverviewMode(false);
+    setZenFocusMode(false);
     setWsMenuOpen(false);
     focusColumn(colId, ws);
     setTimeout(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
       el?.focus();
     }, 40);
+  };
+
+  const spawnSideChatForRun = (parentRunId?: string, prefill = "", ws = activeWorkspace()) => {
+    let resolvedParentId = parentRunId;
+    if (!resolvedParentId) {
+      const fc = focusedCol();
+      const candidate = fc?.runIds[fc.activePane] ?? fc?.runIds[0];
+      if (candidate && !isVirtualPaneId(candidate)) {
+        resolvedParentId = candidate;
+      }
+    }
+    if (!resolvedParentId) {
+      spawnDraftColumn("quick", ws, prefill, {
+        parentRunId: "",
+        parentTitle: `${ws} scratchpad`,
+        parentContext: "",
+      });
+      return;
+    }
+    const detail = detailsMap()[resolvedParentId];
+    const runRec = detail?.run ?? runs().find((r) => r.id === resolvedParentId);
+    const title = (runRec?.prompt || runRec?.workflow_name || "Parent thread").slice(0, 72);
+    const latestStep = detail?.steps
+      ? [...detail.steps].reverse().find((s) => s.output.trim().length > 0)
+      : null;
+    const excerptParts: string[] = [];
+    if (runRec?.prompt) excerptParts.push(`Parent prompt: ${runRec.prompt.slice(0, 800)}`);
+    if (latestStep?.output) {
+      excerptParts.push(`Latest response:\n${latestStep.output.slice(0, 3200)}`);
+    }
+    spawnDraftColumn(
+      "quick",
+      ws,
+      prefill,
+      {
+        parentRunId: resolvedParentId,
+        parentTitle: title,
+        parentContext: excerptParts.join("\n\n"),
+      },
+      runRec?.cwd || workspaceDirOf(ws),
+    );
+  };
+
+  const executeSlashCommand = (
+    cmd: BuiltinSlashCommand,
+    arg: string,
+    contextRunId?: string,
+    ws = activeWorkspace(),
+  ) => {
+    if (cmd === "side") {
+      spawnSideChatForRun(contextRunId, arg, ws);
+    } else if (cmd === "new") {
+      setZenFocusMode(false);
+      spawnDraftColumn("quick", ws, arg);
+    } else if (cmd === "terminal") {
+      void spawnTerminalColumn(ws);
+    } else if (cmd === "files") {
+      spawnFilesColumn(ws);
+    } else if (cmd === "diff") {
+      spawnDiffColumn(ws);
+    } else if (cmd === "preview") {
+      spawnPreviewColumn(ws, arg);
+    } else if (cmd === "lab") {
+      setModalMode("lab");
+      setModalOpen(true);
+    } else if (cmd === "focus") {
+      setOverviewMode(false);
+      if (focusedCol()) setZenFocusMode((v) => !v);
+    } else if (cmd === "overview") {
+      setZenFocusMode(false);
+      setOverviewMode((v) => !v);
+    } else if (cmd === "settings") {
+      setSettingsTab("projects");
+      setSettingsOpen(true);
+    }
   };
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
@@ -502,6 +602,7 @@ export function App() {
       columnsByWs: columnsByWs(),
       focusedColByWs: focusedColByWs(),
       workspaceDirs: workspaceDirs(),
+      sideMeta: sideMeta(),
     }),
     (state) => {
       try {
@@ -523,6 +624,7 @@ export function App() {
             columnsByWs: sanitizedCols,
             focusedColByWs: state.focusedColByWs,
             workspaceDirs: state.workspaceDirs,
+            sideMeta: state.sideMeta,
           }),
         );
       } catch {
@@ -684,6 +786,9 @@ export function App() {
         } else if (matchChord(e, kb.newChat)) {
           e.preventDefault();
           spawnDraftColumn("quick");
+        } else if (matchChord(e, kb.sideChat)) {
+          e.preventDefault();
+          spawnSideChatForRun();
         } else if (matchChord(e, kb.newTerminal)) {
           e.preventDefault();
           void spawnTerminalColumn();
@@ -984,11 +1089,14 @@ export function App() {
     setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
     try {
       const cwd = draft.cwd.trim() || ".";
-      const finalPrompt = await buildTaggedPrompt(
+      let finalPrompt = await buildTaggedPrompt(
         prompt || `Run ${draft.workflow}`,
         draft.tags,
         cwd,
       );
+      if (draft.sideOf?.parentContext) {
+        finalPrompt = `<side_chat parent="${draft.sideOf.parentTitle}">\n${draft.sideOf.parentContext}\n</side_chat>\n\n${finalPrompt}`;
+      }
       const detail = await api.createRun({
         workspace: ws,
         workflow: draft.workflow,
@@ -997,6 +1105,15 @@ export function App() {
         model: draft.model,
         cwd,
       });
+      if (draft.sideOf) {
+        setSideMeta((prev) => ({
+          ...prev,
+          [detail.run.id]: {
+            parentRunId: draft.sideOf!.parentRunId,
+            parentTitle: draft.sideOf!.parentTitle,
+          },
+        }));
+      }
       setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
       setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
       setColumnsByWs((prev) => ({
@@ -1264,12 +1381,45 @@ export function App() {
                 <Show when={drafts()[rid()]}>
                   {(draft) => (
                     <article
-                      class={`thread-pane draft-pane ${isFocusedCol() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
+                      class={`thread-pane draft-pane ${draft().sideOf ? "side-pane" : ""} ${isFocusedCol() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
                     >
                       <header class="tp-header">
                         <div class="tp-header-left">
-                          <span class="t-dot" />
-                          <span class="tp-title">New chat</span>
+                          <Show
+                            when={draft().sideOf}
+                            fallback={
+                              <>
+                                <span class="t-dot" />
+                                <span class="tp-title">New chat</span>
+                              </>
+                            }
+                          >
+                            {(side) => (
+                              <>
+                                <button
+                                  type="button"
+                                  class="side-badge-pill"
+                                  title={
+                                    side().parentRunId
+                                      ? `Jump back to "${side().parentTitle}"`
+                                      : "Side scratchpad"
+                                  }
+                                  onClick={() => {
+                                    if (side().parentRunId) {
+                                      const parent = runs().find((r) => r.id === side().parentRunId);
+                                      if (parent) jumpToRun(parent);
+                                    }
+                                  }}
+                                >
+                                  <IconBranch size={11} />
+                                  <span>Side</span>
+                                </button>
+                                <span class="tp-title" title={side().parentTitle}>
+                                  ↳ {side().parentTitle}
+                                </span>
+                              </>
+                            )}
+                          </Show>
                           <Show when={draft().workflow !== "quick"}>
                             <span class="tp-tag">{draft().workflow}</span>
                           </Show>
@@ -1312,12 +1462,31 @@ export function App() {
                         </Show>
                       </header>
 
-                      {/* Calm, uncluttered empty chat canvas — just ready to talk! */}
+                      {/* Calm, uncluttered empty chat canvas — or sleek Side Chat handoff note */}
                       <div class="empty-chat-canvas">
-                        <div class="empty-chat-mark">
-                          <span class="brand-glyph lg">d</span>
-                          <div class="empty-chat-sub">/{ws()}</div>
-                        </div>
+                        <Show
+                          when={draft().sideOf}
+                          fallback={
+                            <div class="empty-chat-mark">
+                              <span class="brand-glyph lg">d</span>
+                              <div class="empty-chat-sub">/{ws()}</div>
+                            </div>
+                          }
+                        >
+                          {(side) => (
+                            <div class="side-canvas-note">
+                              <span class="side-badge-pill lg">
+                                <IconBranch size={13} />
+                                <span>Side Chat</span>
+                              </span>
+                              <div class="side-canvas-parent">↳ {side().parentTitle}</div>
+                              <p>
+                                Context from the parent thread is attached automatically. Explore a
+                                tangent or ask another model without cluttering your main thread.
+                              </p>
+                            </div>
+                          )}
+                        </Show>
                       </div>
 
                       <Show when={!overviewMode()}>
@@ -1333,10 +1502,14 @@ export function App() {
                               dir={draft().cwd}
                               dataAttr={rid()}
                               rows={2}
-                              placeholder="Ask anything… type @ for files or / for skills"
+                              placeholder={
+                                draft().sideOf
+                                  ? "Ask a side question… / for commands & skills, @ for files"
+                                  : "Ask anything… / for commands & skills, @ for files"
+                              }
                               value={draft().prompt}
                               tags={draft().tags}
-                              forceOpenSignal={draftTagPulse()[rid()] ?? 0}
+                              forceOpenSignal={draftTagPulse()[rid()]}
                               onValueChange={(val) =>
                                 setDrafts((p) => ({
                                   ...p,
@@ -1349,6 +1522,9 @@ export function App() {
                                   [rid()]: { ...p[rid()], tags: nextTags },
                                 }))
                               }
+                              onBuiltinCommand={(cmd, arg) =>
+                                executeSlashCommand(cmd, arg, draft().sideOf?.parentRunId, ws())
+                              }
                               onSubmit={() => void launchDraftInPlace(col().id, rid(), ws())}
                             />
                             <div class="tp-composer-foot">
@@ -1359,7 +1535,7 @@ export function App() {
                                 onChange={(prov, mod) =>
                                   setDrafts((p) => ({
                                     ...p,
-                                    [rid()]: { ...draft(), provider: prov, model: mod },
+                                    [rid()]: { ...p[rid()], provider: prov, model: mod },
                                   }))
                                 }
                               />
@@ -1370,7 +1546,7 @@ export function App() {
                                 onChange={(wf) =>
                                   setDrafts((p) => ({
                                     ...p,
-                                    [rid()]: { ...draft(), workflow: wf },
+                                    [rid()]: { ...p[rid()], workflow: wf },
                                   }))
                                 }
                               />
@@ -1378,15 +1554,28 @@ export function App() {
                               <button
                                 type="button"
                                 class="composer-pill quiet mono"
-                                title="Tag a file (@) or skill (/)"
+                                title="Tag a file (@)"
                                 onClick={() =>
                                   setDraftTagPulse((prev) => ({
                                     ...prev,
-                                    [rid()]: (prev[rid()] ?? 0) + 1,
+                                    [rid()]: { mode: "all", seq: (prev[rid()]?.seq ?? 0) + 1 },
                                   }))
                                 }
                               >
                                 @
+                              </button>
+                              <button
+                                type="button"
+                                class="composer-pill quiet mono"
+                                title="Commands & skills (/)"
+                                onClick={() =>
+                                  setDraftTagPulse((prev) => ({
+                                    ...prev,
+                                    [rid()]: { mode: "slash", seq: (prev[rid()]?.seq ?? 0) + 1 },
+                                  }))
+                                }
+                              >
+                                /
                               </button>
 
                               <Show
@@ -1470,6 +1659,7 @@ export function App() {
                     canConsumeRight={colIndex() < totalCols() - 1}
                     nowMs={nowMs()}
                     defaultProvider={defaultProvider()}
+                    sideOf={sideMeta()[rid()] ?? null}
                     onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
                       focusColumn(col().id, ws());
@@ -1483,6 +1673,21 @@ export function App() {
                       setZenFocusMode(false);
                       spawnDraftColumn("quick", ws());
                     }}
+                    onSpawnSideChat={(prefill) => spawnSideChatForRun(rid(), prefill ?? "", ws())}
+                    onJumpToParent={(parentRunId) => {
+                      const parent = runs().find((r) => r.id === parentRunId);
+                      if (parent) jumpToRun(parent);
+                    }}
+                    onFoldIntoParent={(parentRunId, summary) => {
+                      const parent = runs().find((r) => r.id === parentRunId);
+                      const note = `Summary from Side Chat:\n\n${summary.slice(0, 6000)}`;
+                      void api
+                        .steerRun(parentRunId, note, defaultProvider(), "")
+                        .then(() => ensureRunDetail(parentRunId))
+                        .catch((err) => showError(err.message));
+                      if (parent) jumpToRun(parent);
+                    }}
+                    onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, rid(), ws())}
                     onClosePane={() => {
                       setZenFocusMode(false);
                       closePane(col().id, rid(), ws());
@@ -1801,7 +2006,20 @@ export function App() {
                     <IconMessage size={13} class="menu-ico" />
                     <span class="menu-row-label">New Chat</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+N</span>
+                    <span class="kbd">{formatChord(keybinds().newChat)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      spawnSideChatForRun();
+                    }}
+                  >
+                    <IconBranch size={13} class="menu-ico" />
+                    <span class="menu-row-label">Side Chat</span>
+                    <span class="spacer" />
+                    <span class="kbd">{formatChord(keybinds().sideChat)}</span>
                   </button>
                   <button
                     type="button"
@@ -2235,6 +2453,7 @@ export function App() {
           setZenFocusMode(false);
           spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
         }}
+        onSpawnSideChat={() => spawnSideChatForRun()}
         onSpawnTerminal={() => void spawnTerminalColumn()}
         onSpawnFiles={() => spawnFilesColumn()}
         onSpawnDiff={() => spawnDiffColumn()}

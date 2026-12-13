@@ -118,6 +118,7 @@ export interface CommandPaletteProps {
   onClose: () => void;
   onSelectRun: (run: RunRecord) => void;
   onSpawnDraft: (workflowName?: string, prefillPrompt?: string) => void;
+  onSpawnSideChat: () => void;
   onSpawnTerminal: () => void;
   onSpawnFiles: () => void;
   onSpawnDiff: () => void;
@@ -235,6 +236,17 @@ export function CommandPalette(props: CommandPaletteProps) {
         run: () => {
           props.onClose();
           props.onSpawnDraft();
+        },
+      },
+      {
+        id: "act-side",
+        group: "Actions",
+        title: "Open Side Chat",
+        sub: "Branch a side conversation from the focused thread (or type /side)",
+        shortcut: "Alt+S",
+        run: () => {
+          props.onClose();
+          props.onSpawnSideChat();
         },
       },
       {

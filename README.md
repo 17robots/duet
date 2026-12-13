@@ -42,7 +42,7 @@ just serve
 - **Settings, Custom Keybinds, Per-Workspace Project Roots & Model Switcher (`web/src/SettingsModal.tsx`, `web/src/ModelPicker.tsx`, `web/src/keybinds.ts`)**
   - Bind each workspace to a project directory and reorder workspaces via `Alt+Shift+J/K` or Settings (`Alt+,` / `⚙`) — new Chats, Terminals, Files, and PR/Diff columns automatically open in that project.
   - Rebind any shortcut interactively in Settings → **Keybinds** (saved to `localStorage`), including workspace jump (`Alt+J/K`, `Alt+1–9`), workspace reorder (`Alt+Shift+J/K`), and moving a column across workspaces (`Ctrl+Alt+J/K`).
-  - Unified provider-grouped model picker (`ModelPicker`) plus **`@file`** and **`/skill`** chat tagging (`MentionMenu.tsx`, `GET /api/skills`) that auto-discovers project and `~/.agents/skills` / `~/.claude/skills` / `~/.codex/skills` `SKILL.md` skills and attaches context chips directly to your prompts.
+  - Unified provider-grouped model picker (`ModelPicker`), **Side Chats (`Alt+S` / `/side`)** that branch right beside a parent thread with automatic parent context handoff and one-click **`↵ Fold`** back into the parent, plus **`@file`**, **`/command`**, and **`/skill`** chat tagging (`MentionMenu.tsx`, `GET /api/skills`, `GET /api/commands`) supporting built-in slash commands, custom `.md` commands (`.claude/commands`, `.agents/commands`), and `SKILL.md` skills.
 - **Typed DCF Workflows & Native Session Resume (`config.dyn`, `providers.dyn`, `runner.dyn`)**
   - Parallel DAG execution with `{{input}}` and `{{steps.<id>.output}}` templates, inline approval gates, retries, cancellation (`process.terminate_tree`), per-turn model overrides, and native `--resume` / `codex exec resume` session continuity persisted in SQLite.
 
@@ -56,6 +56,7 @@ just serve
 | Reorder active workspace up / down | `Alt+Shift+K` / `Alt+Shift+J` |
 | Move focused column to workspace above / below | `Ctrl+Alt+K` / `Ctrl+Alt+J` |
 | Open new chat column right | `Alt+N` |
+| Open Side Chat branched from focused thread | `Alt+S` (or `/side`) |
 | Open native PTY terminal column right | `Alt+T` |
 | Open Files Viewer column right | `Alt+P` |
 | Open PR & Git Diff column right | `Alt+D` |

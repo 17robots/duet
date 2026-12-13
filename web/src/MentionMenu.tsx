@@ -1,15 +1,59 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import { IconFileCode, IconSparkles } from "./icons";
-import type { FileTreeEntry, SkillInfo } from "./types";
+import { IconBranch, IconCommand, IconFileCode, IconSparkles } from "./icons";
+import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
+
+export type BuiltinSlashCommand =
+  | "side"
+  | "new"
+  | "terminal"
+  | "files"
+  | "diff"
+  | "preview"
+  | "lab"
+  | "focus"
+  | "overview"
+  | "settings"
+  | "clear";
+
+export interface BuiltinCommandDef {
+  id: BuiltinSlashCommand;
+  name: string;
+  desc: string;
+  hint?: string;
+}
+
+export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
+  { id: "side", name: "side", desc: "Open a Side Chat branched from this thread", hint: "Alt+S" },
+  { id: "new", name: "new", desc: "Open a fresh Chat column right", hint: "Alt+N" },
+  { id: "terminal", name: "terminal", desc: "Open a native PTY Terminal column", hint: "Alt+T" },
+  { id: "files", name: "files", desc: "Open Files Viewer column", hint: "Alt+P" },
+  { id: "diff", name: "diff", desc: "Open PR & Git Diff column", hint: "Alt+D" },
+  { id: "preview", name: "preview", desc: "Open Live Dev Preview column", hint: "Alt+V" },
+  { id: "lab", name: "lab", desc: "Open Polyglot Code Lab", hint: "Alt+B" },
+  { id: "focus", name: "focus", desc: "Toggle single-thread Focus Mode", hint: "Alt+F" },
+  { id: "overview", name: "overview", desc: "Toggle Niri Overview", hint: "Alt+O" },
+  { id: "settings", name: "settings", desc: "Open Settings & Keybinds", hint: "Alt+," },
+  { id: "clear", name: "clear", desc: "Clear composer text and attached tags" },
+];
+
+const BUILTIN_MAP = new Map<string, BuiltinSlashCommand>(
+  BUILTIN_COMMANDS.map((c) => [c.name, c.id]),
+);
+// Friendly aliases
+BUILTIN_MAP.set("branch", "side");
+BUILTIN_MAP.set("pr", "diff");
+BUILTIN_MAP.set("term", "terminal");
 
 export type ContextTag =
   | { kind: "file"; key: string; path: string; label: string }
-  | { kind: "skill"; key: string; name: string; description: string; source: string };
+  | { kind: "skill"; key: string; name: string; description: string; source: string }
+  | { kind: "command"; key: string; name: string; description: string; source: string };
 
 interface DirCache {
   files: FileTreeEntry[];
   skills: SkillInfo[];
+  commands: CommandInfo[];
   ts: number;
 }
 
@@ -21,13 +65,15 @@ async function loadDirContext(dir: string): Promise<DirCache> {
   if (existing && Date.now() - existing.ts < 20_000) {
     return existing;
   }
-  const [files, skills] = await Promise.all([
+  const [files, skills, commands] = await Promise.all([
     api.filesTree(key).catch(() => [] as FileTreeEntry[]),
     api.skillsList(key).catch(() => [] as SkillInfo[]),
+    api.commandsList(key).catch(() => [] as CommandInfo[]),
   ]);
   const entry: DirCache = {
     files: files.filter((f) => !f.is_dir),
     skills: [...skills].sort((a, b) => a.name.localeCompare(b.name)),
+    commands: [...commands].sort((a, b) => a.name.localeCompare(b.name)),
     ts: Date.now(),
   };
   dirCache.set(key, entry);
@@ -35,8 +81,8 @@ async function loadDirContext(dir: string): Promise<DirCache> {
 }
 
 /**
- * Expands any tagged skills and files into clean structured context blocks
- * prepended to the user's message before sending to the agent.
+ * Expands any tagged skills, custom .md commands, and files into structured
+ * context blocks prepended to the user's message before sending to the agent.
  */
 export async function buildTaggedPrompt(
   rawPrompt: string,
@@ -54,6 +100,16 @@ export async function buildTaggedPrompt(
         );
       } catch {
         blocks.push(`<skill name="${tag.name}" />`);
+      }
+    } else if (tag.kind === "command") {
+      try {
+        const res = await api.commandRead(tag.name, dir);
+        const rendered = res.content.replace(/\$ARGUMENTS/g, rawPrompt.trim());
+        blocks.push(
+          `<command name="${res.name}" source="${res.source}">\n${rendered.slice(0, 14000)}\n</command>`,
+        );
+      } catch {
+        blocks.push(`<command name="${tag.name}" />`);
       }
     } else {
       try {
@@ -75,7 +131,7 @@ export async function buildTaggedPrompt(
 }
 
 interface MentionTrigger {
-  mode: "all" | "skill";
+  mode: "all" | "slash";
   query: string;
   start: number;
   end: number;
@@ -83,14 +139,13 @@ interface MentionTrigger {
 
 function detectTrigger(text: string, caret: number): MentionTrigger | null {
   const before = text.slice(0, caret);
-  // Match `@query` or `/query` preceded by start-of-string or whitespace
   const m = before.match(/(?:^|\s)([@/])([^\s]*)$/);
   if (!m) return null;
   const sym = m[1];
   const query = m[2] ?? "";
   const tokenStart = before.length - query.length - 1;
   return {
-    mode: sym === "/" ? "skill" : "all",
+    mode: sym === "/" ? "slash" : "all",
     query,
     start: tokenStart,
     end: caret,
@@ -98,6 +153,8 @@ function detectTrigger(text: string, caret: number): MentionTrigger | null {
 }
 
 type MentionItem =
+  | { kind: "builtin"; key: string; name: string; sub: string; hint?: string; cmd: BuiltinCommandDef }
+  | { kind: "command"; key: string; name: string; sub: string; source: string; cmd: CommandInfo }
   | { kind: "skill"; key: string; name: string; sub: string; source: string; skill: SkillInfo }
   | { kind: "file"; key: string; name: string; sub: string; file: FileTreeEntry };
 
@@ -108,15 +165,17 @@ export interface MentionComposerProps {
   placeholder: string;
   rows?: number;
   dataAttr?: string;
-  forceOpenSignal?: number;
+  forceOpenSignal?: { mode: "all" | "slash"; seq: number };
   onValueChange: (val: string) => void;
   onTagsChange: (tags: ContextTag[]) => void;
+  onBuiltinCommand?: (cmd: BuiltinSlashCommand, arg: string) => void;
   onSubmit: () => void;
 }
 
 export function MentionComposer(props: MentionComposerProps) {
   const [files, setFiles] = createSignal<FileTreeEntry[]>([]);
   const [skills, setSkills] = createSignal<SkillInfo[]>([]);
+  const [commands, setCommands] = createSignal<CommandInfo[]>([]);
   const [trigger, setTrigger] = createSignal<MentionTrigger | null>(null);
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   let taRef: HTMLTextAreaElement | undefined;
@@ -125,6 +184,7 @@ export function MentionComposer(props: MentionComposerProps) {
     void loadDirContext(props.dir).then((ctx) => {
       setFiles(ctx.files);
       setSkills(ctx.skills);
+      setCommands(ctx.commands);
     });
   };
 
@@ -133,17 +193,19 @@ export function MentionComposer(props: MentionComposerProps) {
     () => ensureLoaded(),
   );
 
-  // Allow external `@` footer button to open the mention popover cleanly
+  // Allow external `@` or `/` footer button to open the popover cleanly
   createEffect(
-    () => props.forceOpenSignal ?? 0,
-    (sig) => {
-      if (sig <= 0) return;
+    () => props.forceOpenSignal?.seq ?? 0,
+    (seq) => {
+      if (seq <= 0) return;
+      const mode = props.forceOpenSignal?.mode ?? "all";
+      const sym = mode === "slash" ? "/" : "@";
       ensureLoaded();
       const cur = props.value;
       const needsSpace = cur.length > 0 && !/\s$/.test(cur);
-      const next = `${cur}${needsSpace ? " " : ""}@`;
+      const next = `${cur}${needsSpace ? " " : ""}${sym}`;
       props.onValueChange(next);
-      setTrigger({ mode: "all", query: "", start: next.length - 1, end: next.length });
+      setTrigger({ mode, query: "", start: next.length - 1, end: next.length });
       setSelectedIdx(0);
       setTimeout(() => {
         if (taRef) {
@@ -160,22 +222,40 @@ export function MentionComposer(props: MentionComposerProps) {
     const q = tr.query.toLowerCase();
     const out: MentionItem[] = [];
 
-    // Skills first when `/` is typed, or matching skills + files when `@` is typed
-    const matchingSkills = skills().filter(
-      (s) =>
-        !q ||
-        s.name.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q),
-    );
-    const matchingFiles =
-      tr.mode === "skill"
-        ? []
-        : files().filter(
-            (f) => !q || f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q),
-          );
-
-    if (tr.mode === "skill") {
-      for (const s of matchingSkills.slice(0, 12)) {
+    if (tr.mode === "slash") {
+      // 1. Built-in slash commands (/side, /terminal, /files, /diff, /preview, /lab, ...)
+      const matchedBuiltins = BUILTIN_COMMANDS.filter(
+        (c) => !q || c.name.includes(q) || c.desc.toLowerCase().includes(q),
+      );
+      for (const c of matchedBuiltins.slice(0, 8)) {
+        out.push({
+          kind: "builtin",
+          key: `builtin:${c.id}`,
+          name: `/${c.name}`,
+          sub: c.desc,
+          hint: c.hint,
+          cmd: c,
+        });
+      }
+      // 2. Custom .md commands (.claude/commands, .agents/commands)
+      const matchedCmds = commands().filter(
+        (c) => !q || c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q),
+      );
+      for (const c of matchedCmds.slice(0, 6)) {
+        out.push({
+          kind: "command",
+          key: `cmd:${c.name}`,
+          name: `/${c.name}`,
+          sub: c.description || `${c.source} command`,
+          source: c.source,
+          cmd: c,
+        });
+      }
+      // 3. Skills (SKILL.md)
+      const matchedSkills = skills().filter(
+        (s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+      );
+      for (const s of matchedSkills.slice(0, 10)) {
         out.push({
           kind: "skill",
           key: `skill:${s.name}`,
@@ -186,7 +266,10 @@ export function MentionComposer(props: MentionComposerProps) {
         });
       }
     } else {
-      for (const f of matchingFiles.slice(0, 8)) {
+      const matchedFiles = files().filter(
+        (f) => !q || f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q),
+      );
+      for (const f of matchedFiles.slice(0, 8)) {
         out.push({
           kind: "file",
           key: `file:${f.path}`,
@@ -195,7 +278,10 @@ export function MentionComposer(props: MentionComposerProps) {
           file: f,
         });
       }
-      for (const s of matchingSkills.slice(0, 6)) {
+      const matchedSkills = skills().filter(
+        (s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+      );
+      for (const s of matchedSkills.slice(0, 5)) {
         out.push({
           kind: "skill",
           key: `skill:${s.name}`,
@@ -209,10 +295,54 @@ export function MentionComposer(props: MentionComposerProps) {
     return out;
   });
 
+  const executeOrSubmit = () => {
+    const trimmed = props.value.trim();
+    const m = trimmed.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+    if (m) {
+      const cmdId = BUILTIN_MAP.get(m[1].toLowerCase());
+      if (cmdId) {
+        const arg = (m[2] ?? "").trim();
+        if (cmdId === "clear") {
+          props.onValueChange("");
+          props.onTagsChange([]);
+          setTrigger(null);
+          return;
+        }
+        props.onValueChange("");
+        setTrigger(null);
+        props.onBuiltinCommand?.(cmdId, arg);
+        return;
+      }
+    }
+    props.onSubmit();
+  };
+
   const pickItem = (item: MentionItem) => {
     const tr = trigger();
     const cur = props.value;
-    const token = item.kind === "file" ? `@${item.file.path} ` : `/${item.skill.name} `;
+
+    if (item.kind === "builtin") {
+      // Remove the `/query` token cleanly and execute right away!
+      const cleaned = tr ? (cur.slice(0, tr.start) + cur.slice(tr.end)).trim() : cur.trim();
+      setTrigger(null);
+      setSelectedIdx(0);
+      if (item.cmd.id === "clear") {
+        props.onValueChange("");
+        props.onTagsChange([]);
+        return;
+      }
+      props.onValueChange("");
+      props.onBuiltinCommand?.(item.cmd.id, cleaned);
+      return;
+    }
+
+    const token =
+      item.kind === "file"
+        ? `@${item.file.path} `
+        : item.kind === "command"
+          ? `/${item.cmd.name} `
+          : `/${item.skill.name} `;
+
     if (tr) {
       const next = cur.slice(0, tr.start) + token + cur.slice(tr.end);
       props.onValueChange(next);
@@ -228,13 +358,21 @@ export function MentionComposer(props: MentionComposerProps) {
     const newTag: ContextTag =
       item.kind === "file"
         ? { kind: "file", key: `file:${item.file.path}`, path: item.file.path, label: item.file.name }
-        : {
-            kind: "skill",
-            key: `skill:${item.skill.name}`,
-            name: item.skill.name,
-            description: item.skill.description,
-            source: item.skill.source,
-          };
+        : item.kind === "command"
+          ? {
+              kind: "command",
+              key: `cmd:${item.cmd.name}`,
+              name: item.cmd.name,
+              description: item.cmd.description,
+              source: item.cmd.source,
+            }
+          : {
+              kind: "skill",
+              key: `skill:${item.skill.name}`,
+              name: item.skill.name,
+              description: item.skill.description,
+              source: item.skill.source,
+            };
 
     if (!props.tags.some((t) => t.key === newTag.key)) {
       props.onTagsChange([...props.tags, newTag]);
@@ -258,7 +396,7 @@ export function MentionComposer(props: MentionComposerProps) {
 
   return (
     <div class="mention-composer-wrap">
-      {/* Tagged files & skills chips */}
+      {/* Tagged files, skills & custom commands chips */}
       <Show when={props.tags.length > 0}>
         <div class="ctx-tag-bar">
           <For each={props.tags} keyed={(t) => t.key}>
@@ -271,7 +409,17 @@ export function MentionComposer(props: MentionComposerProps) {
                     : (tag() as { description: string }).description
                 }
               >
-                <Show when={tag().kind === "file"} fallback={<IconSparkles size={11} />}>
+                <Show
+                  when={tag().kind === "file"}
+                  fallback={
+                    <Show
+                      when={tag().kind === "command"}
+                      fallback={<IconSparkles size={11} />}
+                    >
+                      <IconCommand size={11} />
+                    </Show>
+                  }
+                >
                   <IconFileCode size={11} />
                 </Show>
                 <span class="ctx-chip-label">
@@ -293,12 +441,12 @@ export function MentionComposer(props: MentionComposerProps) {
         </div>
       </Show>
 
-      {/* Frosted-glass @file / /skill autocomplete popover */}
+      {/* Frosted-glass @file / /command / /skill autocomplete popover */}
       <Show when={trigger() && items().length > 0}>
         <div class="glass-menu mention-popover">
           <div class="ws-menu-head">
             <span class="menu-section-label">
-              {trigger()?.mode === "skill" ? "Skills" : "Tag File or Skill"}
+              {trigger()?.mode === "slash" ? "Commands & Skills" : "Tag File or Skill"}
             </span>
             <span class="ws-head-hint">↑↓ · Enter</span>
           </div>
@@ -315,7 +463,29 @@ export function MentionComposer(props: MentionComposerProps) {
                   }}
                 >
                   <span class={`mention-ico ${item.kind}`}>
-                    <Show when={item.kind === "file"} fallback={<IconSparkles size={12} />}>
+                    <Show
+                      when={item.kind === "file"}
+                      fallback={
+                        <Show
+                          when={item.kind === "builtin"}
+                          fallback={
+                            <Show
+                              when={item.kind === "command"}
+                              fallback={<IconSparkles size={12} />}
+                            >
+                              <IconCommand size={12} />
+                            </Show>
+                          }
+                        >
+                          <Show
+                            when={item.kind === "builtin" && item.cmd.id === "side"}
+                            fallback={<IconCommand size={12} />}
+                          >
+                            <IconBranch size={12} />
+                          </Show>
+                        </Show>
+                      }
+                    >
                       <IconFileCode size={12} />
                     </Show>
                   </span>
@@ -324,9 +494,22 @@ export function MentionComposer(props: MentionComposerProps) {
                     <span class="menu-row-path">{item.sub}</span>
                   </span>
                   <span class="spacer" />
-                  <span class="menu-row-meta">
-                    {item.kind === "file" ? "file" : item.source}
-                  </span>
+                  <Show
+                    when={item.kind === "builtin" && item.hint}
+                    fallback={
+                      <span class="menu-row-meta">
+                        {item.kind === "file"
+                          ? "file"
+                          : item.kind === "builtin"
+                            ? "cmd"
+                            : item.kind === "command"
+                              ? item.source
+                              : "skill"}
+                      </span>
+                    }
+                  >
+                    <span class="kbd">{item.kind === "builtin" ? item.hint : ""}</span>
+                  </Show>
                 </button>
               )}
             </For>
@@ -382,7 +565,7 @@ export function MentionComposer(props: MentionComposerProps) {
           }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            props.onSubmit();
+            executeOrSubmit();
           }
         }}
       />
