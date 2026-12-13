@@ -564,3 +564,86 @@ export interface NiriColumn {
   /** Collapsed in-place on the Niri strip as a slim vertical spine. */
   collapsed?: boolean;
 }
+
+export interface ImportProjectItem {
+  source: string;
+  name: string;
+  path: string;
+  vcs: string;
+  exists: boolean;
+}
+
+export interface ImportThreadItem {
+  source: string;
+  external_id: string;
+  external_ref: string;
+  title: string;
+  cwd: string;
+  project_name: string;
+  provider: string;
+  model: string;
+  session_id: string;
+  resumable: boolean;
+  message_count: number;
+  updated_at: number;
+  already_imported: boolean;
+  source_path: string;
+}
+
+export interface ImportMcpItem {
+  source: string;
+  name: string;
+  command: string;
+  args: string;
+  endpoint: string;
+  scope: string;
+  already_imported: boolean;
+}
+
+export interface ImportSourceSummary {
+  id: string;
+  label: string;
+  detected: boolean;
+  location: string;
+  project_count: number;
+  thread_count: number;
+  mcp_count: number;
+  detail: string;
+}
+
+export interface ImportScanResponse {
+  sources: ImportSourceSummary[];
+  projects: ImportProjectItem[];
+  threads: ImportThreadItem[];
+  mcps: ImportMcpItem[];
+  shared_skills_count: number;
+}
+
+export interface ImportedRunInfo {
+  run_id: string;
+  workspace: string;
+  title: string;
+  source: string;
+  resumable: boolean;
+}
+
+export interface ImportApplyResponse {
+  ok: boolean;
+  imported_runs: ImportedRunInfo[];
+  skipped_threads: number;
+  imported_mcps: number;
+  skipped_mcps: number;
+  errors: string[];
+}
+
+export interface ImportFileResponse {
+  ok: boolean;
+  kind: "chat" | "mcp" | string;
+  run_id: string;
+  workspace: string;
+  title: string;
+  turn_count: number;
+  imported_mcps: number;
+  skipped_mcps: number;
+  error: string;
+}

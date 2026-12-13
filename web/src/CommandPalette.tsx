@@ -141,6 +141,7 @@ export interface CommandPaletteProps {
   onMinimizeToDock?: () => void;
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
+  onOpenImport?: () => void;
   onReopenClosed?: () => void;
   onShowShortcuts?: () => void;
   onJumpAttention?: () => void;
@@ -416,6 +417,20 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onOpenProjectCreator?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenImport
+        ? [
+            {
+              id: "act-import-apps",
+              group: "Actions",
+              title: "Import from Other Apps…",
+              sub: "Import projects, resumable threads & MCP servers from T3 Code, Claude Code, Codex, OpenCode, or files",
+              run: () => {
+                props.onClose();
+                props.onOpenImport?.();
               },
             },
           ]

@@ -101,6 +101,7 @@ export interface SettingsModalProps {
   onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
   onApplyWidthToOpenChats?: (width: ColumnWidthPreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
+  onOpenImport?: (category?: "projects" | "threads" | "mcps") => void;
 }
 
 export function SettingsModal(props: SettingsModalProps) {
@@ -1359,14 +1360,29 @@ export function SettingsModal(props: SettingsModalProps) {
                         <span class="settings-card-label">Workspaces</span>
                         <span class="ws-slim-count">{props.workspaces.length}</span>
                       </div>
-                      <button
-                        type="button"
-                        class={`ws-add-pill ${wsAddOpen() ? "active" : ""}`}
-                        onClick={() => setWsAddOpen((v) => !v)}
-                      >
-                        <IconPlus size={11} />
-                        <span>Add</span>
-                      </button>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <Show when={props.onOpenImport}>
+                          <button
+                            type="button"
+                            class="ws-add-pill"
+                            title="Import projects & threads from T3 Code, Claude Code, Codex, or OpenCode"
+                            onClick={() => {
+                              props.onClose();
+                              props.onOpenImport?.("projects");
+                            }}
+                          >
+                            <span>Import…</span>
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class={`ws-add-pill ${wsAddOpen() ? "active" : ""}`}
+                          onClick={() => setWsAddOpen((v) => !v)}
+                        >
+                          <IconPlus size={11} />
+                          <span>Add</span>
+                        </button>
+                      </div>
                     </div>
 
                     <Show when={wsAddOpen()}>
@@ -1712,6 +1728,19 @@ export function SettingsModal(props: SettingsModalProps) {
                     </div>
                     <span class="spacer" />
                     <div class="conn-net-flags">
+                      <Show when={props.onOpenImport}>
+                        <button
+                          type="button"
+                          class="ws-add-pill"
+                          title="Import MCP servers from Claude Code, Codex, OpenCode, Cursor, or JSON"
+                          onClick={() => {
+                            props.onClose();
+                            props.onOpenImport?.("mcps");
+                          }}
+                        >
+                          <span>Import MCP…</span>
+                        </button>
+                      </Show>
                       <Show when={tools().tailscale_available}>
                         <span class="conn-net-flag ok" title="Tailscale mesh available">
                           <span class="t-dot ok" />

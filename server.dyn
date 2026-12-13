@@ -622,6 +622,37 @@ fn api_jj_action(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<JjActionResponse>(response, status, res)
 }
 
+fn api_import_scan(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := scan_external_apps(app.eng, arena)
+  try send_json_value<ImportScanResponse>(response, 200, res)
+}
+
+fn api_import_apply(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ImportApplyRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid import request JSON")
+    return
+  }
+  res := apply_external_imports(app.eng, arena, &req)
+  try send_json_value<ImportApplyResponse>(response, 200, res)
+}
+
+fn api_import_file(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ImportFileRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid file import request JSON")
+    return
+  }
+  res := import_from_file(app.eng, arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ImportFileResponse>(response, status, res)
+}
+
 fn parse_i64_decimal(s: []const u8) i64 {
   v: i64 = 0
   for i in 0..s.len {
@@ -1522,10 +1553,13 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [78]http.Route<ServerApp> = [
+  routes: [81]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
+    http.get<ServerApp>("/api/import/scan", api_import_scan),
+    http.post<ServerApp>("/api/import/apply", api_import_apply),
+    http.post<ServerApp>("/api/import/file", api_import_file),
     http.get<ServerApp>("/api/providers", api_providers),
     http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
     http.delete<ServerApp>("/api/providers/:id", api_provider_delete),

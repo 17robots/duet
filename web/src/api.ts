@@ -16,6 +16,9 @@ import type {
   FileTreeEntry,
   GitOverviewResponse,
   HandoffRunResponse,
+  ImportApplyResponse,
+  ImportFileResponse,
+  ImportScanResponse,
   JjActionResponse,
   JjStatusResponse,
   LabLanguageInfo,
@@ -490,5 +493,46 @@ export const api = {
     jsonFetch<CreateProjectResponse>("/api/projects/create", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  importScan: () => jsonFetch<ImportScanResponse>("/api/import/scan"),
+  importApply: (payload: {
+    threads: Array<{
+      source: string;
+      external_id: string;
+      workspace: string;
+      source_path: string;
+    }>;
+    mcps: Array<{
+      name: string;
+      command: string;
+      args: string;
+      endpoint: string;
+      scope: string;
+    }>;
+  }) =>
+    jsonFetch<ImportApplyResponse>("/api/import/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importFile: (payload: {
+    filename?: string;
+    content: string;
+    kind?: "auto" | "chat" | "mcp";
+    title?: string;
+    workspace?: string;
+    cwd?: string;
+    provider?: string;
+  }) =>
+    jsonFetch<ImportFileResponse>("/api/import/file", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: payload.filename ?? "",
+        content: payload.content,
+        kind: payload.kind ?? "auto",
+        title: payload.title ?? "",
+        workspace: payload.workspace ?? "home",
+        cwd: payload.cwd ?? ".",
+        provider: payload.provider ?? "",
+      }),
     }),
 };

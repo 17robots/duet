@@ -793,3 +793,119 @@ struct CreateProjectResponse {
   vcs: []const u8,
   error: []const u8,
 }
+
+// ============================================================
+// IMPORT FROM OTHER APPS (T3 Code, Claude Code, Codex, OpenCode, File)
+// ============================================================
+struct ImportProjectItem {
+  source: []const u8,
+  name: []const u8,
+  path: []const u8,
+  vcs: []const u8,
+  exists: bool,
+}
+
+struct ImportThreadItem {
+  source: []const u8,
+  external_id: []const u8,
+  external_ref: []const u8,
+  title: []const u8,
+  cwd: []const u8,
+  project_name: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  session_id: []const u8,
+  resumable: bool,
+  message_count: i64,
+  updated_at: i64,
+  already_imported: bool,
+  source_path: []const u8,
+}
+
+struct ImportMcpItem {
+  source: []const u8,
+  name: []const u8,
+  command: []const u8,
+  args: []const u8,
+  endpoint: []const u8,
+  scope: []const u8,
+  already_imported: bool,
+}
+
+struct ImportSourceSummary {
+  id: []const u8,
+  label: []const u8,
+  detected: bool,
+  location: []const u8,
+  project_count: usize,
+  thread_count: usize,
+  mcp_count: usize,
+  detail: []const u8,
+}
+
+struct ImportScanResponse {
+  sources: []ImportSourceSummary,
+  projects: []ImportProjectItem,
+  threads: []ImportThreadItem,
+  mcps: []ImportMcpItem,
+  shared_skills_count: usize,
+}
+
+struct ImportThreadSelection {
+  source: []const u8,
+  external_id: []const u8,
+  workspace: []const u8,
+  source_path: []const u8,
+}
+
+struct ImportMcpSelection {
+  name: []const u8,
+  command: []const u8,
+  args: []const u8,
+  endpoint: []const u8,
+  scope: []const u8,
+}
+
+struct ImportApplyRequest {
+  threads: []ImportThreadSelection,
+  mcps: []ImportMcpSelection,
+}
+
+struct ImportedRunInfo {
+  run_id: []const u8,
+  workspace: []const u8,
+  title: []const u8,
+  source: []const u8,
+  resumable: bool,
+}
+
+struct ImportApplyResponse {
+  ok: bool,
+  imported_runs: []ImportedRunInfo,
+  skipped_threads: usize,
+  imported_mcps: usize,
+  skipped_mcps: usize,
+  errors: [][]const u8,
+}
+
+struct ImportFileRequest {
+  filename: []const u8,
+  content: []const u8,
+  kind: []const u8,
+  title: []const u8,
+  workspace: []const u8,
+  cwd: []const u8,
+  provider: []const u8,
+}
+
+struct ImportFileResponse {
+  ok: bool,
+  kind: []const u8,
+  run_id: []const u8,
+  workspace: []const u8,
+  title: []const u8,
+  turn_count: usize,
+  imported_mcps: usize,
+  skipped_mcps: usize,
+  error: []const u8,
+}

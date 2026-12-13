@@ -38,6 +38,7 @@ import {
 } from "./MentionMenu";
 import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
+import { ImportModal, type ImportCategory, type ImportInitialSource } from "./ImportModal";
 import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
@@ -264,6 +265,13 @@ export function App() {
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
+  const [importModalOpen, setImportModalOpen] = createSignal(false);
+  const [importModalSource, setImportModalSource] = createSignal<ImportInitialSource | undefined>(
+    undefined,
+  );
+  const [importModalCategory, setImportModalCategory] = createSignal<ImportCategory | undefined>(
+    undefined,
+  );
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
@@ -279,6 +287,95 @@ export function App() {
     setNewMenuOpen(false);
     setProjectCreatorTab(initialTab);
     setProjectCreatorOpen(true);
+  };
+
+  const openImportModal = (category?: ImportCategory, source?: ImportInitialSource) => {
+    setWsMenuOpen(false);
+    setNewMenuOpen(false);
+    setImportModalCategory(category);
+    setImportModalSource(source);
+    setImportModalOpen(true);
+  };
+
+  const handleImportProjects = (projects: Array<{ name: string; path: string }>) => {
+    let added = 0;
+    const existingDirs = { ...workspaceDirs() };
+    const existingPathSet = new Set(
+      Object.values(existingDirs)
+        .map((d) => d.replace(/\/+$/, ""))
+        .filter((d) => d && d !== "."),
+    );
+    const nextWs = [...workspaces()];
+    const nextDirs = { ...existingDirs };
+    const nextCols = { ...columnsByWs() };
+    for (const p of projects) {
+      const cleanDir = p.path.replace(/\/+$/, "");
+      if (!cleanDir || existingPathSet.has(cleanDir)) continue;
+      const base = p.name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      let wsName = base || `proj-${nextWs.length + 1}`;
+      let suffix = 2;
+      while (nextWs.includes(wsName)) {
+        wsName = `${base || "proj"}-${suffix}`;
+        suffix += 1;
+      }
+      nextWs.push(wsName);
+      nextDirs[wsName] = cleanDir;
+      if (!nextCols[wsName]) nextCols[wsName] = [];
+      existingPathSet.add(cleanDir);
+      added += 1;
+    }
+    if (added > 0) {
+      setWorkspaces(ensureHomeAtTop(nextWs));
+      setWorkspaceDirs(nextDirs);
+      setColumnsByWs(nextCols);
+      showToast(`Added ${added} project workspace${added === 1 ? "" : "s"}`);
+    }
+  };
+
+  const handleThreadsImported = (
+    importedRuns: Array<{ run_id: string; workspace: string; title: string; source: string; resumable: boolean }>,
+    openInStrip: boolean,
+  ) => {
+    void (async () => {
+      await refreshRunsAndUsage();
+      for (const info of importedRuns) {
+        ensureWorkspaceRegistered(info.workspace || HOME_WS);
+        void ensureRunDetail(info.run_id);
+      }
+      if (openInStrip && importedRuns.length > 0) {
+        setColumnsByWs((prev) => {
+          const next = { ...prev };
+          for (const info of importedRuns) {
+            const ws = info.workspace || HOME_WS;
+            const list = [...(next[ws] ?? [])];
+            if (!list.some((c) => c.runIds.includes(info.run_id))) {
+              list.push({
+                id: makeColId(),
+                runIds: [info.run_id],
+                activePane: 0,
+                width: appearance().defaultChatWidth,
+              });
+            }
+            next[ws] = list;
+          }
+          return next;
+        });
+        const first = importedRuns[0];
+        const firstWs = first.workspace || HOME_WS;
+        setActiveWorkspace(firstWs);
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        const col = (columnsByWs()[firstWs] ?? []).find((c) => c.runIds.includes(first.run_id));
+        if (col) focusColumn(col.id, firstWs);
+      }
+      showToast(
+        `Imported ${importedRuns.length} thread${importedRuns.length === 1 ? "" : "s"}`,
+      );
+    })();
   };
 
   const isRunUnread = (runId: string) => unreadRunIds().includes(runId);
@@ -5311,6 +5408,13 @@ export function App() {
                               <button
                                 type="button"
                                 class="home-lp-link"
+                                onClick={() => openImportModal()}
+                              >
+                                Import…
+                              </button>
+                              <button
+                                type="button"
+                                class="home-lp-link"
                                 onClick={() => openQuickLaunch(HOME_WS)}
                               >
                                 Quick spin-up ({formatChord(keybinds().quickLaunch)})
@@ -6094,6 +6198,7 @@ export function App() {
         }}
         onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
         onOpenProjectCreator={() => openProjectCreator("open")}
+        onOpenImport={() => openImportModal()}
         onReopenClosed={() => reopenLastClosed()}
         onShowShortcuts={() => setShortcutsOpen(true)}
         onJumpAttention={() => jumpToNextAttention()}
@@ -6203,6 +6308,23 @@ export function App() {
         onClose={() => setProjectCreatorOpen(false)}
         onOpenProject={(name, dir) => createAndSwitchWorkspace(name, dir)}
         onSwitchWorkspace={(ws) => goToWorkspace(ws)}
+        onOpenImport={() => openImportModal("projects")}
+      />
+
+      <ImportModal
+        open={importModalOpen()}
+        initialSource={importModalSource()}
+        initialCategory={importModalCategory()}
+        workspaces={workspaces()}
+        workspaceDirs={workspaceDirs()}
+        activeWorkspace={activeWorkspace()}
+        defaultProvider={defaultProvider()}
+        onClose={() => setImportModalOpen(false)}
+        onImportProjects={(projs) => handleImportProjects(projs)}
+        onThreadsImported={(runsInfo, openInStrip) => handleThreadsImported(runsInfo, openInStrip)}
+        onMcpsImported={(count) => {
+          showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
+        }}
       />
 
       <SettingsModal
@@ -6215,6 +6337,7 @@ export function App() {
         keybinds={keybinds()}
         appearance={appearance()}
         notifyEnabled={notifyEnabled()}
+        onOpenImport={(cat) => openImportModal(cat)}
         onUpdateAppearance={(patch) => updateAppearance(patch)}
         onToggleNotify={(enabled) => {
           setNotifyEnabled(enabled);

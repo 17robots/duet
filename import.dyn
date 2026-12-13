@@ -1,0 +1,2338 @@
+// Read-only importers for T3 Code, Claude Code, Codex, OpenCode, Cursor MCP,
+// and generic Markdown / JSON file & clipboard imports.
+// Never mutates any external application's files or databases.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use cstr "heap/c"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "vendor/sqlite"
+
+#link("sqlite3")
+
+extern fn import_sqlite_open_v2 "sqlite3_open_v2"(name: cstr.string, database: *rawptr, flags: i32, vfs: cstr.string) i32
+
+struct ImportedTurn {
+  user_text: []const u8,
+  assistant_text: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  started_at: i64,
+  finished_at: i64,
+}
+
+// Opens an external SQLite database strictly READ-ONLY (SQLITE_OPEN_READONLY = 1).
+fn open_external_sqlite_ro(path: []const u8) sqlite.Database!io.IoErr {
+  if !fs.exists(path) { fail .NotFound }
+  path_buf: [1024]u8
+  cpath := try cstr.string_into(path_buf[..], path)
+  db: rawptr = nil
+  code := import_sqlite_open_v2(cpath, &db, 1, nil)
+  if code != 0 {
+    if db != nil { sqlite.close(db) }
+    fail .PermissionDenied
+  }
+  pragma_buf: [256]u8
+  sqlite.execute(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=1000;", pragma_buf[..]) catch {}
+  return db
+}
+
+fn path_basename(path: []const u8) []const u8 {
+  clean := trim_trailing_slash(path)
+  if clean.len == 0 { return "" }
+  idx := bytes.find_last_byte(clean, '/') catch { return clean }
+  if idx + 1 >= clean.len { return clean }
+  return clean[idx + 1..]
+}
+
+fn home_dir(arena: *mem.Arena) []const u8 {
+  return trim_trailing_slash(process.environment_or(arena, "HOME", ""))
+}
+
+fn parse_uint_slice(s: []const u8) i64 {
+  v: i64 = 0
+  for i in 0..s.len {
+    ch := s[i]
+    if ch < '0' || ch > '9' { return -1 }
+    v = v * 10 + (ch - '0')
+  }
+  return v
+}
+
+// Converts ISO-8601 UTC timestamp ("2026-12-13T17:27:00.123Z") to Unix milliseconds.
+fn parse_iso_ms(s: []const u8) i64 {
+  if s.len < 19 { return 0 }
+  if s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
+    return 0
+  }
+  y := parse_uint_slice(s[0..4])
+  m := parse_uint_slice(s[5..7])
+  d := parse_uint_slice(s[8..10])
+  hh := parse_uint_slice(s[11..13])
+  mm := parse_uint_slice(s[14..16])
+  ss := parse_uint_slice(s[17..19])
+  if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || mm < 0 || ss < 0 {
+    return 0
+  }
+  // Howard Hinnant's civil_from_days inverse algorithm (days since 1970-01-01).
+  yr := y
+  if m <= 2 { yr -= 1 }
+  era := yr / 400
+  yoe := yr - era * 400
+  mo_adj := m - 3
+  if m <= 2 { mo_adj = m + 9 }
+  doy := (153 * mo_adj + 2) / 5 + d - 1
+  doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  days := era * 146097 + doe - 719468
+  secs := days * 86400 + hh * 3600 + mm * 60 + ss
+  return secs * 1000
+}
+
+fn map_external_provider(eng: *Engine, raw_provider: []const u8, raw_model: []const u8) []const u8 {
+  if contains_ascii_ci(raw_provider, "claude") || contains_ascii_ci(raw_provider, "anthropic") || contains_ascii_ci(raw_model, "claude") {
+    return "claude"
+  }
+  if contains_ascii_ci(raw_provider, "codex") || contains_ascii_ci(raw_provider, "openai") || contains_ascii_ci(raw_model, "gpt-") || contains_ascii_ci(raw_model, "codex") {
+    return "codex"
+  }
+  if contains_ascii_ci(raw_provider, "antigravity") {
+    return "antigravity"
+  }
+  if contains_ascii_ci(raw_provider, "gemini") || contains_ascii_ci(raw_provider, "google") || contains_ascii_ci(raw_model, "gemini") {
+    return "gemini"
+  }
+  if eng.config.default_provider.len > 0 {
+    return eng.config.default_provider
+  }
+  return "claude"
+}
+
+fn normalize_text_snippet(arena: *mem.Arena, raw: []const u8, max_len: usize) []const u8 {
+  trimmed := bytes.trim(raw)
+  if trimmed.len == 0 { return "" }
+  // Strip common XML-like injected wrapper blocks (<skill ...>...</skill>, <system-reminder>, etc.)
+  s := trimmed
+  for s.len > 0 {
+    if bytes.starts_with(s, "<skill") ||
+      bytes.starts_with(s, "<system-reminder") ||
+      bytes.starts_with(s, "<environment_context") ||
+      bytes.starts_with(s, "<permissions") ||
+      bytes.starts_with(s, "<skills_instructions") ||
+      bytes.starts_with(s, "<t3_code_instructions") ||
+      bytes.starts_with(s, "<t3_context") ||
+      bytes.starts_with(s, "<local-command-") ||
+      bytes.starts_with(s, "<command-name") ||
+      bytes.starts_with(s, "<command-message") ||
+      bytes.starts_with(s, "<command-args")
+    {
+      close_idx := bytes.find(s, "</") catch s.len
+      if close_idx < s.len {
+        after := bytes.find_byte(s[close_idx..], '>') catch s.len
+        if close_idx + after < s.len {
+          s = bytes.trim(s[close_idx + after + 1..])
+          continue
+        }
+      }
+      gt := bytes.find_byte(s, '>') catch s.len
+      if gt < s.len {
+        s = bytes.trim(s[gt + 1..])
+        continue
+      }
+    }
+    break
+  }
+  if s.len == 0 { s = trimmed }
+  nl := bytes.find_byte(s, '\n') catch s.len
+  line := bytes.trim(s[..nl])
+  if line.len == 0 { line = s }
+  if line.len <= max_len { return strings.clone(arena, line) }
+  cut := max_len
+  for cut > max_len / 2 && line[cut] != ' ' { cut -= 1 }
+  if cut <= max_len / 2 { cut = max_len }
+  return strings.format(arena, "{}…", bytes.trim(line[..cut]))
+}
+
+fn is_system_wrapper_only(raw: []const u8) bool {
+  s := bytes.trim(raw)
+  if s.len == 0 { return true }
+  return bytes.starts_with(s, "<environment_context") ||
+    bytes.starts_with(s, "<permissions") ||
+    bytes.starts_with(s, "<skills_instructions") ||
+    bytes.starts_with(s, "<collaboration_mode") ||
+    bytes.starts_with(s, "<INSTRUCTIONS") ||
+    bytes.starts_with(s, "<turn_aborted")
+}
+
+fn strip_leading_wrapper_blocks(raw: []const u8) []const u8 {
+  s := bytes.trim(raw)
+  for s.len > 0 {
+    if bytes.starts_with(s, "<t3_code_instructions") ||
+      bytes.starts_with(s, "<system-reminder") ||
+      bytes.starts_with(s, "<environment_context") ||
+      bytes.starts_with(s, "<permissions") ||
+      bytes.starts_with(s, "<skills_instructions")
+    {
+      close_idx := bytes.find(s, "</") catch s.len
+      if close_idx < s.len {
+        after := bytes.find_byte(s[close_idx..], '>') catch s.len
+        if close_idx + after < s.len {
+          s = bytes.trim(s[close_idx + after + 1..])
+          continue
+        }
+      }
+    }
+    break
+  }
+  return s
+}
+
+fn push_import_project(
+  arena: *mem.Arena,
+  out: []ImportProjectItem,
+  count: *usize,
+  source: []const u8,
+  raw_name: []const u8,
+  raw_path: []const u8,
+) {
+  if count.* >= out.len { return }
+  clean := trim_trailing_slash(bytes.trim(raw_path))
+  if clean.len == 0 || bytes.equal(clean, ".") || bytes.equal(clean, "/") { return }
+  for i in 0..count.* {
+    if bytes.equal(out[i].source, source) && bytes.equal(out[i].path, clean) {
+      return
+    }
+  }
+  name := bytes.trim(raw_name)
+  if name.len == 0 { name = path_basename(clean) }
+  exists := fs.exists(clean)
+  vcs: []const u8 = ""
+  if exists { vcs = detect_dir_vcs(arena, clean) }
+  out[count.*] = ImportProjectItem{
+    source: source,
+    name: strings.clone(arena, name),
+    path: strings.clone(arena, clean),
+    vcs: vcs,
+    exists: exists,
+  }
+  count.* += 1
+}
+
+fn push_import_mcp(
+  eng: *Engine,
+  arena: *mem.Arena,
+  out: []ImportMcpItem,
+  count: *usize,
+  source: []const u8,
+  name: []const u8,
+  command: []const u8,
+  args: []const u8,
+  endpoint: []const u8,
+  scope: []const u8,
+) {
+  if count.* >= out.len || name.len == 0 { return }
+  if command.len == 0 && endpoint.len == 0 { return }
+  for i in 0..count.* {
+    if bytes.equal(out[i].source, source) && bytes.equal(out[i].name, name) {
+      return
+    }
+  }
+  sc := scope
+  if sc.len == 0 { sc = "global" }
+  out[count.*] = ImportMcpItem{
+    source: source,
+    name: strings.clone(arena, name),
+    command: strings.clone(arena, command),
+    args: strings.clone(arena, args),
+    endpoint: strings.clone(arena, endpoint),
+    scope: strings.clone(arena, sc),
+    already_imported: has_mcp_connection_name_db(eng, name),
+  }
+  count.* += 1
+}
+
+fn join_json_string_array(arena: *mem.Arena, arr: *const json.Value) []const u8 {
+  if !json.is_array(arr) { return "" }
+  n := json.count(arr)
+  if n == 0 { return "" }
+  b := strings.make_builder(arena, 256)
+  for i in 0..n {
+    item := json.at(arr, i)
+    if json.is_string(item) && item.text.len > 0 {
+      if strings.len(&b) > 0 { strings.push(&b, " ") }
+      if bytes.contains(item.text, " ") {
+        strings.push(&b, "\"")
+        strings.push(&b, item.text)
+        strings.push(&b, "\"")
+      } else {
+        strings.push(&b, item.text)
+      }
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn extract_mcp_servers_from_object(
+  eng: *Engine,
+  arena: *mem.Arena,
+  mcp_obj: *const json.Value,
+  source: []const u8,
+  scope: []const u8,
+  out: []ImportMcpItem,
+  count: *usize,
+) {
+  if !json.is_object(mcp_obj) { return }
+  cur := mcp_obj.first
+  for cur != nil {
+    if count.* >= out.len { break }
+    if json.is_object(cur) && cur.key.len > 0 {
+      cmd := json_str(cur, "command")
+      args_str := join_json_string_array(arena, json.object_get(cur, "args"))
+      // OpenCode format uses command: ["cmd", "arg1", ...]
+      if cmd.len == 0 {
+        cmd_arr := json.object_get(cur, "command")
+        if json.is_array(cmd_arr) && json.count(cmd_arr) > 0 {
+          first := json.at(cmd_arr, 0)
+          if json.is_string(first) { cmd = first.text }
+          if json.count(cmd_arr) > 1 {
+            b := strings.make_builder(arena, 256)
+            for i in 1..json.count(cmd_arr) {
+              it := json.at(cmd_arr, i)
+              if json.is_string(it) {
+                if strings.len(&b) > 0 { strings.push(&b, " ") }
+                strings.push(&b, it.text)
+              }
+            }
+            args_str = strings.bytes(&b)
+          }
+        }
+      }
+      endpoint := json_str(cur, "url")
+      if endpoint.len == 0 { endpoint = json_str(cur, "endpoint") }
+      if endpoint.len == 0 { endpoint = json_str(cur, "serverUrl") }
+      push_import_mcp(eng, arena, out, count, source, cur.key, cmd, args_str, endpoint, scope)
+    }
+    cur = cur.next
+  }
+}
+
+fn extract_mcp_servers_from_json_file(
+  eng: *Engine,
+  arena: *mem.Arena,
+  path: []const u8,
+  source: []const u8,
+  out: []ImportMcpItem,
+  count: *usize,
+) {
+  if !fs.exists(path) { return }
+  raw := fs.read_all(arena, path, 2 * mem.MiB) catch { return }
+  root := json.parse(arena, raw) catch { return }
+  if !json.is_object(root) { return }
+  extract_mcp_servers_from_object(eng, arena, json.object_get(root, "mcpServers"), source, "global", out, count)
+  extract_mcp_servers_from_object(eng, arena, json.object_get(root, "mcp"), source, "global", out, count)
+  // Claude Code also stores per-project mcpServers under projects.<path>.mcpServers
+  projs := json.object_get(root, "projects")
+  if json.is_object(projs) {
+    pcur := projs.first
+    for pcur != nil {
+      if json.is_object(pcur) && pcur.key.len > 0 {
+        extract_mcp_servers_from_object(
+          eng,
+          arena,
+          json.object_get(pcur, "mcpServers"),
+          source,
+          path_basename(pcur.key),
+          out,
+          count,
+        )
+      }
+      pcur = pcur.next
+    }
+  }
+}
+
+// ============================================================
+// 1. T3 CODE SCANNER & IMPORTER (~/.t3/userdata/statev2.sqlite)
+// ============================================================
+fn t3_db_path(arena: *mem.Arena) []const u8 {
+  home := home_dir(arena)
+  if home.len == 0 { return "" }
+  v2 := strings.format(arena, "{}/.t3/userdata/statev2.sqlite", home)
+  if fs.exists(v2) { return v2 }
+  v1 := strings.format(arena, "{}/.t3/userdata/state.sqlite", home)
+  if fs.exists(v1) { return v1 }
+  return ""
+}
+
+fn parse_t3_resume_session_id(arena: *mem.Arena, cursor_json: []const u8, fallback_sid: []const u8) []const u8 {
+  if cursor_json.len > 0 {
+    root := json.parse(arena, cursor_json) catch { return fallback_sid }
+    if json.is_object(root) {
+      res := json_str(root, "resume")
+      if res.len > 0 { return strings.clone(arena, res) }
+      sid := json_str(root, "sessionId")
+      if sid.len > 0 { return strings.clone(arena, sid) }
+      tid := json_str(root, "threadId")
+      if tid.len > 0 { return strings.clone(arena, tid) }
+    }
+  }
+  return fallback_sid
+}
+
+fn parse_t3_model_name(arena: *mem.Arena, model_json: []const u8) []const u8 {
+  if model_json.len == 0 { return "" }
+  root := json.parse(arena, model_json) catch { return "" }
+  if !json.is_object(root) { return "" }
+  m := json_str(root, "model")
+  if m.len > 0 { return strings.clone(arena, m) }
+  return ""
+}
+
+fn scan_t3_code(
+  eng: *Engine,
+  arena: *mem.Arena,
+  projects: []ImportProjectItem,
+  proj_count: *usize,
+  threads: []ImportThreadItem,
+  thread_count: *usize,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) ImportSourceSummary {
+  db_path := t3_db_path(arena)
+  home := home_dir(arena)
+  if db_path.len == 0 {
+    return ImportSourceSummary{
+      id: "t3code",
+      label: "T3 Code",
+      detected: false,
+      location: "~/.t3/userdata",
+      detail: "Not detected on this machine",
+    }
+  }
+  p_start := proj_count.*
+  t_start := thread_count.*
+  m_start := mcp_count.*
+
+  // Optional MCP servers from T3 settings.json
+  if home.len > 0 {
+    t3_settings := strings.format(arena, "{}/.t3/userdata/settings.json", home)
+    extract_mcp_servers_from_json_file(eng, arena, t3_settings, "t3code", mcps, mcp_count)
+  }
+
+  db := open_external_sqlite_ro(db_path) catch {
+    return ImportSourceSummary{
+      id: "t3code",
+      label: "T3 Code",
+      detected: true,
+      location: db_path,
+      detail: "Database present but could not be opened read-only",
+    }
+  }
+  defer sqlite.close(db)
+
+  // Projects
+  p_prep_ok := true
+  p_prep := sqlite.prepare(
+    db,
+    "SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 64",
+  ) catch {
+    p_prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if p_prep_ok {
+    stmt := p_prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt) catch {}
+    for sqlite.next(&stmt) catch false {
+      title := sqlite.text(arena, &stmt, 0)
+      root := sqlite.text(arena, &stmt, 1)
+      push_import_project(arena, projects, proj_count, "t3code", title, root)
+    }
+    sqlite.done(&stmt)
+  }
+
+  // Threads + sessions + message counts (latest 60)
+  t_prep := sqlite.prepare(
+    db,
+    `SELECT t.thread_id,
+            t.title,
+            COALESCE(p.workspace_root, ''),
+            COALESCE(p.title, ''),
+            COALESCE(s.provider_name, r.provider_name, ''),
+            COALESCE(t.model_selection_json, ''),
+            COALESCE(r.resume_cursor_json, ''),
+            COALESCE(s.provider_session_id, s.provider_thread_id, ''),
+            t.updated_at,
+            (SELECT COUNT(*) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt
+     FROM projection_threads t
+     LEFT JOIN projection_projects p ON p.project_id = t.project_id
+     LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+     LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+     WHERE t.deleted_at IS NULL
+     ORDER BY t.updated_at DESC
+     LIMIT 60`,
+  ) catch {
+    return ImportSourceSummary{
+      id: "t3code",
+      label: "T3 Code",
+      detected: true,
+      location: db_path,
+      project_count: proj_count.* - p_start,
+      thread_count: 0,
+      mcp_count: mcp_count.* - m_start,
+      detail: "Read projects (thread schema unavailable)",
+    }
+  }
+  stmt := t_prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch {}
+  for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
+    tid := sqlite.text(arena, &stmt, 0)
+    raw_title := sqlite.text(arena, &stmt, 1)
+    cwd := sqlite.text(arena, &stmt, 2)
+    proj_title := sqlite.text(arena, &stmt, 3)
+    prov_name := sqlite.text(arena, &stmt, 4)
+    model_json := sqlite.text(arena, &stmt, 5)
+    cursor_json := sqlite.text(arena, &stmt, 6)
+    fallback_sid := sqlite.text(arena, &stmt, 7)
+    updated_str := sqlite.text(arena, &stmt, 8)
+    msg_cnt := sqlite.integer(&stmt, 9)
+    if msg_cnt <= 0 { continue }
+
+    model := parse_t3_model_name(arena, model_json)
+    mapped_prov := map_external_provider(eng, prov_name, model)
+    sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
+    // Only mark resumable for CLI providers that natively support --resume with this cursor
+    resumable := sid.len > 0 && (bytes.equal(mapped_prov, "claude") || bytes.equal(mapped_prov, "codex"))
+    ext_ref := strings.format(arena, "t3code:{}", tid)
+    already := has_imported_external_ref_db(eng, ext_ref, "")
+
+    title := normalize_text_snippet(arena, raw_title, 72)
+    if title.len == 0 { title = "T3 Code Thread" }
+    pname := proj_title
+    if pname.len == 0 { pname = path_basename(cwd) }
+
+    threads[thread_count.*] = ImportThreadItem{
+      source: "t3code",
+      external_id: tid,
+      external_ref: ext_ref,
+      title: title,
+      cwd: cwd,
+      project_name: pname,
+      provider: mapped_prov,
+      model: model,
+      session_id: sid,
+      resumable: resumable,
+      message_count: msg_cnt,
+      updated_at: parse_iso_ms(updated_str),
+      already_imported: already,
+      source_path: db_path,
+    }
+    thread_count.* += 1
+  }
+  sqlite.done(&stmt)
+
+  return ImportSourceSummary{
+    id: "t3code",
+    label: "T3 Code",
+    detected: true,
+    location: db_path,
+    project_count: proj_count.* - p_start,
+    thread_count: thread_count.* - t_start,
+    mcp_count: mcp_count.* - m_start,
+    detail: "Projects, threads & resumable sessions",
+  }
+}
+
+fn load_t3_thread_turns(
+  eng: *Engine,
+  arena: *mem.Arena,
+  thread_id: []const u8,
+  out_title: *[]const u8,
+  out_cwd: *[]const u8,
+  out_provider: *[]const u8,
+  out_model: *[]const u8,
+  out_session_id: *[]const u8,
+) []ImportedTurn!io.IoErr {
+  db_path := t3_db_path(arena)
+  if db_path.len == 0 { fail .NotFound }
+  db := try open_external_sqlite_ro(db_path)
+  defer sqlite.close(db)
+
+  // Metadata
+  m_prep := try sqlite.prepare(
+    db,
+    `SELECT t.title,
+            COALESCE(p.workspace_root, '.'),
+            COALESCE(s.provider_name, r.provider_name, ''),
+            COALESCE(t.model_selection_json, ''),
+            COALESCE(r.resume_cursor_json, ''),
+            COALESCE(s.provider_session_id, s.provider_thread_id, '')
+     FROM projection_threads t
+     LEFT JOIN projection_projects p ON p.project_id = t.project_id
+     LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+     LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+     WHERE t.thread_id = ?1 LIMIT 1`,
+  )
+  m_stmt := m_prep.statement
+  defer sqlite.finalize(&m_stmt)
+  try sqlite.query(&m_stmt, thread_id)
+  if !(sqlite.next(&m_stmt) catch false) {
+    sqlite.done(&m_stmt)
+    fail .NotFound
+  }
+  raw_title := sqlite.text(arena, &m_stmt, 0)
+  cwd := sqlite.text(arena, &m_stmt, 1)
+  prov_name := sqlite.text(arena, &m_stmt, 2)
+  model_json := sqlite.text(arena, &m_stmt, 3)
+  cursor_json := sqlite.text(arena, &m_stmt, 4)
+  fallback_sid := sqlite.text(arena, &m_stmt, 5)
+  sqlite.done(&m_stmt)
+
+  model := parse_t3_model_name(arena, model_json)
+  mapped_prov := map_external_provider(eng, prov_name, model)
+  sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
+  if !bytes.equal(mapped_prov, "claude") && !bytes.equal(mapped_prov, "codex") {
+    sid = ""
+  }
+  out_title.* = normalize_text_snippet(arena, raw_title, 72)
+  out_cwd.* = cwd
+  out_provider.* = mapped_prov
+  out_model.* = model
+  out_session_id.* = sid
+
+  // Messages
+  q_prep := try sqlite.prepare(
+    db,
+    `SELECT role, text, created_at
+     FROM projection_thread_messages
+     WHERE thread_id = ?1
+     ORDER BY created_at ASC, message_id ASC
+     LIMIT 400`,
+  )
+  q_stmt := q_prep.statement
+  defer sqlite.finalize(&q_stmt)
+  try sqlite.query(&q_stmt, thread_id)
+
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+  cur_user := strings.make_builder(arena, 256)
+  cur_asst := strings.make_builder(arena, 256)
+  cur_started: i64 = 0
+  cur_finished: i64 = 0
+
+  for sqlite.next(&q_stmt) catch false {
+    role := sqlite.text(arena, &q_stmt, 0)
+    raw_txt := sqlite.text(arena, &q_stmt, 1)
+    ts := parse_iso_ms(sqlite.text(arena, &q_stmt, 2))
+    txt := strip_leading_wrapper_blocks(raw_txt)
+    if txt.len == 0 { continue }
+
+    if bytes.equal(role, "user") {
+      if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: strings.bytes(&cur_user),
+          assistant_text: strings.bytes(&cur_asst),
+          provider: mapped_prov,
+          model: model,
+          started_at: cur_started,
+          finished_at: cur_finished,
+        }
+        t_cnt += 1
+        cur_user = strings.make_builder(arena, 256)
+        cur_asst = strings.make_builder(arena, 256)
+        cur_started = 0
+        cur_finished = 0
+      }
+      if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+      strings.push(&cur_user, txt)
+      if cur_started == 0 { cur_started = ts }
+      cur_finished = ts
+    } else if bytes.equal(role, "assistant") {
+      if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+      strings.push(&cur_asst, txt)
+      if cur_started == 0 { cur_started = ts }
+      cur_finished = ts
+    }
+  }
+  sqlite.done(&q_stmt)
+
+  if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+    turns[t_cnt] = ImportedTurn{
+      user_text: strings.bytes(&cur_user),
+      assistant_text: strings.bytes(&cur_asst),
+      provider: mapped_prov,
+      model: model,
+      started_at: cur_started,
+      finished_at: cur_finished,
+    }
+    t_cnt += 1
+  }
+  return turns[..t_cnt]
+}
+
+// ============================================================
+// 2. CLAUDE CODE SCANNER & IMPORTER (~/.claude, ~/.claude.json)
+// ============================================================
+fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) []const u8 {
+  if json.is_string(content) {
+    return strings.clone(arena, content.text)
+  }
+  if json.is_array(content) {
+    b := strings.make_builder(arena, 256)
+    n := json.count(content)
+    for i in 0..n {
+      item := json.at(content, i)
+      t := json_str(item, "type")
+      if bytes.equal(t, "text") {
+        txt := json_str(item, "text")
+        if txt.len > 0 {
+          if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
+          strings.push(&b, txt)
+        }
+      }
+    }
+    return strings.bytes(&b)
+  }
+  return ""
+}
+
+struct ClaudeSessionMeta {
+  valid: bool,
+  session_id: []const u8,
+  cwd: []const u8,
+  title: []const u8,
+  model: []const u8,
+  message_count: i64,
+  updated_at: i64,
+  file_path: []const u8,
+}
+
+fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSessionMeta {
+  raw := fs.read_all(arena, file_path, 2 * mem.MiB) catch {
+    return ClaudeSessionMeta{}
+  }
+  if raw.len == 0 { return ClaudeSessionMeta{} }
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  sid: []const u8 = ""
+  cwd: []const u8 = ""
+  title: []const u8 = ""
+  model: []const u8 = ""
+  msg_cnt: i64 = 0
+  last_ts: i64 = 0
+
+  pos: usize = 0
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := bytes.trim(raw[pos..pos + nl])
+    pos = pos + nl + 1
+    if line.len < 2 || line[0] != '{' { continue }
+
+    mem.arena_reset(scratch)
+    root := json.parse(scratch, line) catch { continue }
+    if !json.is_object(root) { continue }
+
+    if sid.len == 0 {
+      s := json_str(root, "sessionId")
+      if s.len > 0 { sid = strings.clone(arena, s) }
+    }
+    if cwd.len == 0 {
+      cpath := json_str(root, "cwd")
+      if cpath.len > 0 { cwd = strings.clone(arena, cpath) }
+    }
+    ts_str := json_str(root, "timestamp")
+    if ts_str.len > 0 {
+      ts := parse_iso_ms(ts_str)
+      if ts > last_ts { last_ts = ts }
+    }
+
+    typ := json_str(root, "type")
+    if bytes.equal(typ, "user") {
+      msg := json.object_get(root, "message")
+      txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
+      clean := strip_leading_wrapper_blocks(txt)
+      if clean.len > 0 && !is_system_wrapper_only(clean) {
+        msg_cnt += 1
+        if title.len == 0 {
+          cand := normalize_text_snippet(arena, clean, 72)
+          if cand.len > 0 && !bytes.starts_with(cand, "<") {
+            title = cand
+          }
+        }
+      }
+    } else if bytes.equal(typ, "assistant") {
+      msg := json.object_get(root, "message")
+      m := json_str(msg, "model")
+      if m.len > 0 && !bytes.equal(m, "<synthetic>") {
+        model = strings.clone(arena, m)
+      }
+      txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
+      if bytes.trim(txt).len > 0 {
+        msg_cnt += 1
+      }
+    }
+  }
+
+  if sid.len == 0 || msg_cnt == 0 {
+    return ClaudeSessionMeta{}
+  }
+  if title.len == 0 { title = "Claude Code Session" }
+  return ClaudeSessionMeta{
+    valid: true,
+    session_id: sid,
+    cwd: cwd,
+    title: title,
+    model: model,
+    message_count: msg_cnt,
+    updated_at: last_ts,
+    file_path: strings.clone(arena, file_path),
+  }
+}
+
+fn scan_claude_code(
+  eng: *Engine,
+  arena: *mem.Arena,
+  projects: []ImportProjectItem,
+  proj_count: *usize,
+  threads: []ImportThreadItem,
+  thread_count: *usize,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) ImportSourceSummary {
+  home := home_dir(arena)
+  if home.len == 0 {
+    return ImportSourceSummary{ id: "claude", label: "Claude Code", detected: false }
+  }
+  claude_dir := strings.format(arena, "{}/.claude", home)
+  claude_json := strings.format(arena, "{}/.claude.json", home)
+  if !fs.exists(claude_dir) && !fs.exists(claude_json) {
+    return ImportSourceSummary{
+      id: "claude",
+      label: "Claude Code",
+      detected: false,
+      location: "~/.claude",
+      detail: "Not detected on this machine",
+    }
+  }
+
+  p_start := proj_count.*
+  t_start := thread_count.*
+  m_start := mcp_count.*
+
+  // MCP servers + projects from ~/.claude.json and ~/.claude/settings.json
+  if fs.exists(claude_json) {
+    extract_mcp_servers_from_json_file(eng, arena, claude_json, "claude", mcps, mcp_count)
+    raw: []const u8 = fs.read_all(arena, claude_json, 2 * mem.MiB) catch ""
+    if raw.len > 0 {
+      root := json.parse(arena, raw) catch nil
+      if root != nil {
+        projs := json.object_get(root, "projects")
+        if json.is_object(projs) {
+          cur := projs.first
+          for cur != nil {
+            if cur.key.len > 0 && cur.key[0] == '/' {
+              push_import_project(arena, projects, proj_count, "claude", "", cur.key)
+            }
+            cur = cur.next
+          }
+        }
+      }
+    }
+  }
+  settings_json := strings.format(arena, "{}/settings.json", claude_dir)
+  extract_mcp_servers_from_json_file(eng, arena, settings_json, "claude", mcps, mcp_count)
+
+  // Sessions under ~/.claude/projects/<encoded-dir>/*.jsonl
+  projects_dir := strings.format(arena, "{}/projects", claude_dir)
+  collected := mem.push_array<ClaudeSessionMeta>(arena, 128)
+  col_cnt: usize = 0
+
+  if fs.exists(projects_dir) {
+    empty_entries: []fs.DirectoryEntry
+    pdirs := fs.list(arena, projects_dir) catch empty_entries
+    for pdir in pdirs {
+      if pdir.kind != .Directory { continue }
+      sub := strings.format(arena, "{}/{}", projects_dir, pdir.name)
+      files := fs.list(arena, sub) catch empty_entries
+      for f in files {
+        if f.kind != .File || !bytes.ends_with(f.name, ".jsonl") { continue }
+        if bytes.starts_with(f.name, "agent-") { continue }
+        full := strings.format(arena, "{}/{}", sub, f.name)
+        meta := inspect_claude_jsonl_meta(arena, full)
+        if !meta.valid { continue }
+        if meta.cwd.len > 0 {
+          push_import_project(arena, projects, proj_count, "claude", "", meta.cwd)
+        }
+        if col_cnt < collected.len {
+          collected[col_cnt] = meta
+          col_cnt += 1
+        } else {
+          // Replace oldest entry if this one is newer
+          oldest_idx: usize = 0
+          for i in 1..col_cnt {
+            if collected[i].updated_at < collected[oldest_idx].updated_at {
+              oldest_idx = i
+            }
+          }
+          if meta.updated_at > collected[oldest_idx].updated_at {
+            collected[oldest_idx] = meta
+          }
+        }
+      }
+    }
+  }
+
+  // Sort collected descending by updated_at (simple selection sort, <= 128 items)
+  for i in 0..col_cnt {
+    best := i
+    for j in (i + 1)..col_cnt {
+      if collected[j].updated_at > collected[best].updated_at {
+        best = j
+      }
+    }
+    if best != i {
+      tmp := collected[i]
+      collected[i] = collected[best]
+      collected[best] = tmp
+    }
+  }
+
+  limit := col_cnt
+  if limit > 50 { limit = 50 }
+  for i in 0..limit {
+    if thread_count.* >= threads.len { break }
+    m := collected[i]
+    ext_ref := strings.format(arena, "claude:{}", m.session_id)
+    already := has_imported_external_ref_db(eng, ext_ref, m.session_id)
+    threads[thread_count.*] = ImportThreadItem{
+      source: "claude",
+      external_id: m.session_id,
+      external_ref: ext_ref,
+      title: m.title,
+      cwd: m.cwd,
+      project_name: path_basename(m.cwd),
+      provider: "claude",
+      model: m.model,
+      session_id: m.session_id,
+      resumable: true,
+      message_count: m.message_count,
+      updated_at: m.updated_at,
+      already_imported: already,
+      source_path: m.file_path,
+    }
+    thread_count.* += 1
+  }
+
+  return ImportSourceSummary{
+    id: "claude",
+    label: "Claude Code",
+    detected: true,
+    location: claude_dir,
+    project_count: proj_count.* - p_start,
+    thread_count: thread_count.* - t_start,
+    mcp_count: mcp_count.* - m_start,
+    detail: "Resumable CLI sessions, projects & MCP servers",
+  }
+}
+
+fn find_claude_session_file(arena: *mem.Arena, session_id: []const u8, hint_path: []const u8) []const u8 {
+  home := home_dir(arena)
+  claude_root := strings.format(arena, "{}/.claude/projects", home)
+  if hint_path.len > 0 && bytes.starts_with(hint_path, claude_root) && !bytes.contains(hint_path, "..") && fs.exists(hint_path) {
+    return hint_path
+  }
+  if !fs.exists(claude_root) { return "" }
+  target_file := strings.format(arena, "{}.jsonl", session_id)
+  empty_entries: []fs.DirectoryEntry
+  pdirs := fs.list(arena, claude_root) catch empty_entries
+  for pdir in pdirs {
+    if pdir.kind != .Directory { continue }
+    cand := strings.format(arena, "{}/{}/{}", claude_root, pdir.name, target_file)
+    if fs.exists(cand) { return cand }
+  }
+  return ""
+}
+
+fn load_claude_thread_turns(
+  arena: *mem.Arena,
+  session_id: []const u8,
+  hint_path: []const u8,
+  out_title: *[]const u8,
+  out_cwd: *[]const u8,
+  out_model: *[]const u8,
+) []ImportedTurn!io.IoErr {
+  fpath := find_claude_session_file(arena, session_id, hint_path)
+  if fpath.len == 0 { fail .NotFound }
+  raw := try fs.read_all(arena, fpath, 8 * mem.MiB)
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+  cur_user := strings.make_builder(arena, 256)
+  cur_asst := strings.make_builder(arena, 256)
+  cur_started: i64 = 0
+  cur_finished: i64 = 0
+  cwd: []const u8 = "."
+  title: []const u8 = ""
+  model: []const u8 = ""
+
+  pos: usize = 0
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := bytes.trim(raw[pos..pos + nl])
+    pos = pos + nl + 1
+    if line.len < 2 || line[0] != '{' { continue }
+
+    mem.arena_reset(scratch)
+    root := json.parse(scratch, line) catch { continue }
+    if !json.is_object(root) { continue }
+
+    if bytes.equal(cwd, ".") {
+      cpath := json_str(root, "cwd")
+      if cpath.len > 0 { cwd = strings.clone(arena, cpath) }
+    }
+    ts := parse_iso_ms(json_str(root, "timestamp"))
+    typ := json_str(root, "type")
+    if bytes.equal(typ, "user") {
+      msg := json.object_get(root, "message")
+      raw_txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
+      txt := strip_leading_wrapper_blocks(raw_txt)
+      if txt.len == 0 || is_system_wrapper_only(txt) { continue }
+      if title.len == 0 {
+        cand := normalize_text_snippet(arena, txt, 72)
+        if cand.len > 0 { title = cand }
+      }
+      if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: strings.bytes(&cur_user),
+          assistant_text: strings.bytes(&cur_asst),
+          provider: "claude",
+          model: model,
+          started_at: cur_started,
+          finished_at: cur_finished,
+        }
+        t_cnt += 1
+        cur_user = strings.make_builder(arena, 256)
+        cur_asst = strings.make_builder(arena, 256)
+        cur_started = 0
+        cur_finished = 0
+      }
+      if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+      strings.push(&cur_user, txt)
+      if cur_started == 0 { cur_started = ts }
+      cur_finished = ts
+    } else if bytes.equal(typ, "assistant") {
+      msg := json.object_get(root, "message")
+      m := json_str(msg, "model")
+      if m.len > 0 && !bytes.equal(m, "<synthetic>") {
+        model = strings.clone(arena, m)
+      }
+      txt := bytes.trim(extract_claude_content_text(scratch, json.object_get(msg, "content")))
+      if txt.len == 0 { continue }
+      if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+      strings.push(&cur_asst, txt)
+      if cur_started == 0 { cur_started = ts }
+      cur_finished = ts
+    }
+  }
+
+  if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+    turns[t_cnt] = ImportedTurn{
+      user_text: strings.bytes(&cur_user),
+      assistant_text: strings.bytes(&cur_asst),
+      provider: "claude",
+      model: model,
+      started_at: cur_started,
+      finished_at: cur_finished,
+    }
+    t_cnt += 1
+  }
+  if title.len == 0 { title = "Claude Code Session" }
+  out_title.* = title
+  out_cwd.* = cwd
+  out_model.* = model
+  return turns[..t_cnt]
+}
+
+// ============================================================
+// 3. CODEX SCANNER & IMPORTER (~/.codex/state_5.sqlite + config.toml)
+// ============================================================
+fn codex_db_path(arena: *mem.Arena) []const u8 {
+  home := home_dir(arena)
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.codex", home)
+  if !fs.exists(dir) { return "" }
+  // Prefer state_5.sqlite or highest state_*.sqlite
+  p5 := strings.format(arena, "{}/state_5.sqlite", dir)
+  if fs.exists(p5) { return p5 }
+  empty_entries: []fs.DirectoryEntry
+  entries := fs.list(arena, dir) catch empty_entries
+  best: []const u8 = ""
+  for e in entries {
+    if e.kind == .File && bytes.starts_with(e.name, "state_") && bytes.ends_with(e.name, ".sqlite") {
+      cand := strings.format(arena, "{}/{}", dir, e.name)
+      if best.len == 0 || cand.len >= best.len { best = cand }
+    }
+  }
+  return best
+}
+
+fn parse_toml_string_val(raw: []const u8) []const u8 {
+  t := bytes.trim(raw)
+  if t.len >= 2 && (t[0] == '"' || t[0] == '\'') && t[t.len - 1] == t[0] {
+    return t[1..t.len - 1]
+  }
+  return t
+}
+
+fn parse_toml_args_array(arena: *mem.Arena, raw: []const u8) []const u8 {
+  t := bytes.trim(raw)
+  if t.len < 2 || t[0] != '[' { return "" }
+  end := bytes.find_last_byte(t, ']') catch t.len
+  inner := bytes.trim(t[1..end])
+  if inner.len == 0 { return "" }
+  b := strings.make_builder(arena, 256)
+  pos: usize = 0
+  for pos < inner.len {
+    for pos < inner.len && (inner[pos] == ' ' || inner[pos] == ',' || inner[pos] == '\t') { pos += 1 }
+    if pos >= inner.len { break }
+    if inner[pos] == '"' || inner[pos] == '\'' {
+      q := inner[pos]
+      pos += 1
+      start := pos
+      for pos < inner.len && inner[pos] != q { pos += 1 }
+      if strings.len(&b) > 0 { strings.push(&b, " ") }
+      strings.push(&b, inner[start..pos])
+      if pos < inner.len { pos += 1 }
+    } else {
+      start := pos
+      for pos < inner.len && inner[pos] != ',' { pos += 1 }
+      tok := bytes.trim(inner[start..pos])
+      if tok.len > 0 {
+        if strings.len(&b) > 0 { strings.push(&b, " ") }
+        strings.push(&b, tok)
+      }
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn parse_codex_config_toml(
+  eng: *Engine,
+  arena: *mem.Arena,
+  toml_path: []const u8,
+  projects: []ImportProjectItem,
+  proj_count: *usize,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) {
+  if !fs.exists(toml_path) { return }
+  raw := fs.read_all(arena, toml_path, 512 * mem.KiB) catch { return }
+
+  cur_mcp_name: []const u8 = ""
+  cur_mcp_cmd: []const u8 = ""
+  cur_mcp_args: []const u8 = ""
+  cur_mcp_url: []const u8 = ""
+
+  pos: usize = 0
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := bytes.trim(raw[pos..pos + nl])
+    pos = pos + nl + 1
+    if line.len == 0 || line[0] == '#' { continue }
+
+    if line[0] == '[' && line[line.len - 1] == ']' {
+      if cur_mcp_name.len > 0 {
+        push_import_mcp(eng, arena, mcps, mcp_count, "codex", cur_mcp_name, cur_mcp_cmd, cur_mcp_args, cur_mcp_url, "global")
+        cur_mcp_name = ""
+        cur_mcp_cmd = ""
+        cur_mcp_args = ""
+        cur_mcp_url = ""
+      }
+      sec := bytes.trim(line[1..line.len - 1])
+      if bytes.starts_with(sec, "projects.") {
+        p := parse_toml_string_val(sec[9..])
+        if p.len > 0 && p[0] == '/' {
+          push_import_project(arena, projects, proj_count, "codex", "", p)
+        }
+      } else if bytes.starts_with(sec, "mcp_servers.") {
+        rest := sec[12..]
+        // Ignore nested tables like [mcp_servers.foo.env]
+        if !bytes.contains(rest, ".") {
+          cur_mcp_name = parse_toml_string_val(rest)
+        }
+      }
+      continue
+    }
+
+    if cur_mcp_name.len > 0 {
+      eq := bytes.find_byte(line, '=') catch line.len
+      if eq < line.len {
+        k := bytes.trim(line[..eq])
+        v := bytes.trim(line[eq + 1..])
+        if bytes.equal(k, "command") {
+          cur_mcp_cmd = parse_toml_string_val(v)
+        } else if bytes.equal(k, "args") {
+          cur_mcp_args = parse_toml_args_array(arena, v)
+        } else if bytes.equal(k, "url") {
+          cur_mcp_url = parse_toml_string_val(v)
+        }
+      }
+    }
+  }
+  if cur_mcp_name.len > 0 {
+    push_import_mcp(eng, arena, mcps, mcp_count, "codex", cur_mcp_name, cur_mcp_cmd, cur_mcp_args, cur_mcp_url, "global")
+  }
+}
+
+fn scan_codex(
+  eng: *Engine,
+  arena: *mem.Arena,
+  projects: []ImportProjectItem,
+  proj_count: *usize,
+  threads: []ImportThreadItem,
+  thread_count: *usize,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) ImportSourceSummary {
+  home := home_dir(arena)
+  if home.len == 0 {
+    return ImportSourceSummary{ id: "codex", label: "Codex", detected: false }
+  }
+  codex_dir := strings.format(arena, "{}/.codex", home)
+  if !fs.exists(codex_dir) {
+    return ImportSourceSummary{
+      id: "codex",
+      label: "Codex",
+      detected: false,
+      location: "~/.codex",
+      detail: "Not detected on this machine",
+    }
+  }
+
+  p_start := proj_count.*
+  t_start := thread_count.*
+  m_start := mcp_count.*
+
+  toml_path := strings.format(arena, "{}/config.toml", codex_dir)
+  parse_codex_config_toml(eng, arena, toml_path, projects, proj_count, mcps, mcp_count)
+
+  db_path := codex_db_path(arena)
+  if db_path.len > 0 {
+    db := open_external_sqlite_ro(db_path) catch nil
+    if db != nil {
+      defer sqlite.close(db)
+      prep_ok := true
+      prep := sqlite.prepare(
+        db,
+        `SELECT id, title, cwd, COALESCE(rollout_path, ''), updated_at
+         FROM threads
+         WHERE archived = 0
+         ORDER BY updated_at DESC
+         LIMIT 60`,
+      ) catch {
+        prep_ok = false
+        break sqlite.Prepared{}
+      }
+      if prep_ok {
+        stmt := prep.statement
+        defer sqlite.finalize(&stmt)
+        sqlite.query(&stmt) catch {}
+        for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
+          tid := sqlite.text(arena, &stmt, 0)
+          raw_title := sqlite.text(arena, &stmt, 1)
+          cwd := sqlite.text(arena, &stmt, 2)
+          rollout := sqlite.text(arena, &stmt, 3)
+          upd := sqlite.integer(&stmt, 4)
+          if upd > 0 && upd < 100000000000 { upd = upd * 1000 }
+          if cwd.len > 0 {
+            push_import_project(arena, projects, proj_count, "codex", "", cwd)
+          }
+          title := normalize_text_snippet(arena, raw_title, 72)
+          if title.len == 0 { title = "Codex Thread" }
+          ext_ref := strings.format(arena, "codex:{}", tid)
+          already := has_imported_external_ref_db(eng, ext_ref, tid)
+          threads[thread_count.*] = ImportThreadItem{
+            source: "codex",
+            external_id: tid,
+            external_ref: ext_ref,
+            title: title,
+            cwd: cwd,
+            project_name: path_basename(cwd),
+            provider: "codex",
+            model: "",
+            session_id: tid,
+            resumable: true,
+            message_count: 1,
+            updated_at: upd,
+            already_imported: already,
+            source_path: rollout,
+          }
+          thread_count.* += 1
+        }
+        sqlite.done(&stmt)
+      }
+    }
+  }
+
+  return ImportSourceSummary{
+    id: "codex",
+    label: "Codex",
+    detected: true,
+    location: codex_dir,
+    project_count: proj_count.* - p_start,
+    thread_count: thread_count.* - t_start,
+    mcp_count: mcp_count.* - m_start,
+    detail: "Resumable Codex threads, projects & config.toml MCPs",
+  }
+}
+
+fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) []const u8 {
+  if json.is_string(content) { return strings.clone(arena, content.text) }
+  if json.is_array(content) {
+    b := strings.make_builder(arena, 256)
+    n := json.count(content)
+    for i in 0..n {
+      item := json.at(content, i)
+      t := json_str(item, "type")
+      if bytes.equal(t, "input_text") || bytes.equal(t, "output_text") || bytes.equal(t, "text") {
+        txt := json_str(item, "text")
+        if txt.len > 0 {
+          if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
+          strings.push(&b, txt)
+        }
+      }
+    }
+    return strings.bytes(&b)
+  }
+  return ""
+}
+
+fn load_codex_thread_turns(
+  arena: *mem.Arena,
+  thread_id: []const u8,
+  hint_rollout: []const u8,
+  out_title: *[]const u8,
+  out_cwd: *[]const u8,
+) []ImportedTurn!io.IoErr {
+  db_path := codex_db_path(arena)
+  rollout := hint_rollout
+  cwd: []const u8 = "."
+  title: []const u8 = ""
+
+  if db_path.len > 0 {
+    db := open_external_sqlite_ro(db_path) catch nil
+    if db != nil {
+      defer sqlite.close(db)
+      prep_ok := true
+      prep := sqlite.prepare(db, "SELECT title, cwd, COALESCE(rollout_path, '') FROM threads WHERE id = ?1 LIMIT 1") catch {
+        prep_ok = false
+        break sqlite.Prepared{}
+      }
+      if prep_ok {
+        stmt := prep.statement
+        defer sqlite.finalize(&stmt)
+        sqlite.query(&stmt, thread_id) catch {}
+        if sqlite.next(&stmt) catch false {
+          title = normalize_text_snippet(arena, sqlite.text(arena, &stmt, 0), 72)
+          cpath := sqlite.text(arena, &stmt, 1)
+          if cpath.len > 0 { cwd = cpath }
+          rpath := sqlite.text(arena, &stmt, 2)
+          if rpath.len > 0 { rollout = rpath }
+        }
+        sqlite.done(&stmt)
+      }
+    }
+  }
+
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+
+  home := home_dir(arena)
+  codex_root := strings.format(arena, "{}/.codex/", home)
+  if rollout.len > 0 && bytes.starts_with(rollout, codex_root) && !bytes.contains(rollout, "..") && fs.exists(rollout) {
+    raw: []const u8 = fs.read_all(arena, rollout, 8 * mem.MiB) catch ""
+    if raw.len > 0 {
+      scratch := mem.arena_alloc(0)
+      defer mem.arena_release(scratch)
+
+      cur_user := strings.make_builder(arena, 256)
+      cur_asst := strings.make_builder(arena, 256)
+      cur_ts: i64 = 0
+
+      pos: usize = 0
+      for pos < raw.len {
+        nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+        line := bytes.trim(raw[pos..pos + nl])
+        pos = pos + nl + 1
+        if line.len < 2 || line[0] != '{' { continue }
+
+        mem.arena_reset(scratch)
+        root := json.parse(scratch, line) catch { continue }
+        if !json.is_object(root) { continue }
+        typ := json_str(root, "type")
+        payload := json.object_get(root, "payload")
+        if !json.is_object(payload) { continue }
+        ts := parse_iso_ms(json_str(root, "timestamp"))
+
+        if bytes.equal(typ, "response_item") && bytes.equal(json_str(payload, "type"), "message") {
+          role := json_str(payload, "role")
+          txt := bytes.trim(extract_codex_content_text(scratch, json.object_get(payload, "content")))
+          if txt.len == 0 || is_system_wrapper_only(txt) { continue }
+          if bytes.equal(role, "user") {
+            if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
+              turns[t_cnt] = ImportedTurn{
+                user_text: strings.bytes(&cur_user),
+                assistant_text: strings.bytes(&cur_asst),
+                provider: "codex",
+                started_at: cur_ts,
+                finished_at: ts,
+              }
+              t_cnt += 1
+              cur_user = strings.make_builder(arena, 256)
+              cur_asst = strings.make_builder(arena, 256)
+              cur_ts = 0
+            }
+            if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+            strings.push(&cur_user, txt)
+            if cur_ts == 0 { cur_ts = ts }
+          } else if bytes.equal(role, "assistant") {
+            if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+            strings.push(&cur_asst, txt)
+            if cur_ts == 0 { cur_ts = ts }
+          }
+        } else if bytes.equal(typ, "event_msg") {
+          etyp := json_str(payload, "type")
+          if bytes.equal(etyp, "task_complete") {
+            last_msg := bytes.trim(json_str(payload, "last_agent_message"))
+            if last_msg.len > 0 && strings.len(&cur_asst) == 0 {
+              strings.push(&cur_asst, last_msg)
+            }
+          }
+        }
+      }
+      if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: strings.bytes(&cur_user),
+          assistant_text: strings.bytes(&cur_asst),
+          provider: "codex",
+          started_at: cur_ts,
+          finished_at: cur_ts,
+        }
+        t_cnt += 1
+      }
+    }
+  }
+
+  // Even if rollout file was pruned, still allow importing as a resumable Codex thread!
+  if t_cnt == 0 {
+    turns[0] = ImportedTurn{
+      user_text: title,
+      assistant_text: "_Imported Codex session — send a reply to resume this thread natively with Codex._",
+      provider: "codex",
+    }
+    t_cnt = 1
+  }
+  if title.len == 0 { title = "Codex Thread" }
+  out_title.* = title
+  out_cwd.* = cwd
+  return turns[..t_cnt]
+}
+
+// ============================================================
+// 4. OPENCODE SCANNER & IMPORTER (~/.local/share/opencode/opencode.db)
+// ============================================================
+fn strip_jsonc_line_comments(arena: *mem.Arena, raw: []const u8) []const u8 {
+  b := strings.make_builder(arena, 256)
+  in_str := false
+  esc := false
+  i: usize = 0
+  for i < raw.len {
+    ch := raw[i]
+    if in_str {
+      strings.push_byte(&b, ch)
+      if esc {
+        esc = false
+      } else if ch == '\\' {
+        esc = true
+      } else if ch == '"' {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if ch == '"' {
+      in_str = true
+      strings.push_byte(&b, ch)
+      i += 1
+      continue
+    }
+    if ch == '/' && i + 1 < raw.len && raw[i + 1] == '/' {
+      for i < raw.len && raw[i] != '\n' { i += 1 }
+      continue
+    }
+    strings.push_byte(&b, ch)
+    i += 1
+  }
+  return strings.bytes(&b)
+}
+
+fn scan_opencode(
+  eng: *Engine,
+  arena: *mem.Arena,
+  projects: []ImportProjectItem,
+  proj_count: *usize,
+  threads: []ImportThreadItem,
+  thread_count: *usize,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) ImportSourceSummary {
+  home := home_dir(arena)
+  if home.len == 0 {
+    return ImportSourceSummary{ id: "opencode", label: "OpenCode", detected: false }
+  }
+  db_path := strings.format(arena, "{}/.local/share/opencode/opencode.db", home)
+  cfg_jsonc := strings.format(arena, "{}/.config/opencode/opencode.jsonc", home)
+  cfg_json := strings.format(arena, "{}/.config/opencode/opencode.json", home)
+  if !fs.exists(db_path) && !fs.exists(cfg_jsonc) && !fs.exists(cfg_json) {
+    return ImportSourceSummary{
+      id: "opencode",
+      label: "OpenCode",
+      detected: false,
+      location: "~/.local/share/opencode",
+      detail: "Not detected on this machine",
+    }
+  }
+
+  p_start := proj_count.*
+  t_start := thread_count.*
+  m_start := mcp_count.*
+
+  // Parse OpenCode MCP config (JSON or JSONC)
+  cfg_path := cfg_json
+  if !fs.exists(cfg_path) { cfg_path = cfg_jsonc }
+  if fs.exists(cfg_path) {
+    raw: []const u8 = fs.read_all(arena, cfg_path, 512 * mem.KiB) catch ""
+    if raw.len > 0 {
+      cleaned := strip_jsonc_line_comments(arena, raw)
+      root := json.parse(arena, cleaned) catch nil
+      if root != nil {
+        extract_mcp_servers_from_object(eng, arena, json.object_get(root, "mcp"), "opencode", "global", mcps, mcp_count)
+        extract_mcp_servers_from_object(eng, arena, json.object_get(root, "mcpServers"), "opencode", "global", mcps, mcp_count)
+      }
+    }
+  }
+
+  if fs.exists(db_path) {
+    db := open_external_sqlite_ro(db_path) catch nil
+    if db != nil {
+      defer sqlite.close(db)
+      p_ok := true
+      p_prep := sqlite.prepare(db, "SELECT COALESCE(name, ''), worktree FROM project ORDER BY time_updated DESC LIMIT 64") catch {
+        p_ok = false
+        break sqlite.Prepared{}
+      }
+      if p_ok {
+        stmt := p_prep.statement
+        defer sqlite.finalize(&stmt)
+        sqlite.query(&stmt) catch {}
+        for sqlite.next(&stmt) catch false {
+          pname := sqlite.text(arena, &stmt, 0)
+          wt := sqlite.text(arena, &stmt, 1)
+          push_import_project(arena, projects, proj_count, "opencode", pname, wt)
+        }
+        sqlite.done(&stmt)
+      }
+
+      s_ok := true
+      s_prep := sqlite.prepare(
+        db,
+        `SELECT s.id, s.title, s.directory, COALESCE(s.model, ''), s.time_updated,
+                (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt
+         FROM session s
+         WHERE s.parent_id IS NULL
+         ORDER BY s.time_updated DESC
+         LIMIT 50`,
+      ) catch {
+        s_ok = false
+        break sqlite.Prepared{}
+      }
+      if s_ok {
+        stmt := s_prep.statement
+        defer sqlite.finalize(&stmt)
+        sqlite.query(&stmt) catch {}
+        for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
+          sid := sqlite.text(arena, &stmt, 0)
+          raw_title := sqlite.text(arena, &stmt, 1)
+          dir := sqlite.text(arena, &stmt, 2)
+          model := sqlite.text(arena, &stmt, 3)
+          upd := sqlite.integer(&stmt, 4)
+          msg_cnt := sqlite.integer(&stmt, 5)
+          if msg_cnt <= 0 { continue }
+
+          title := normalize_text_snippet(arena, raw_title, 72)
+          if title.len == 0 { title = "OpenCode Session" }
+          ext_ref := strings.format(arena, "opencode:{}", sid)
+          already := has_imported_external_ref_db(eng, ext_ref, "")
+          threads[thread_count.*] = ImportThreadItem{
+            source: "opencode",
+            external_id: sid,
+            external_ref: ext_ref,
+            title: title,
+            cwd: dir,
+            project_name: path_basename(dir),
+            provider: map_external_provider(eng, "", model),
+            model: model,
+            session_id: "",
+            resumable: false,
+            message_count: msg_cnt,
+            updated_at: upd,
+            already_imported: already,
+            source_path: db_path,
+          }
+          thread_count.* += 1
+        }
+        sqlite.done(&stmt)
+      }
+    }
+  }
+
+  return ImportSourceSummary{
+    id: "opencode",
+    label: "OpenCode",
+    detected: true,
+    location: db_path,
+    project_count: proj_count.* - p_start,
+    thread_count: thread_count.* - t_start,
+    mcp_count: mcp_count.* - m_start,
+    detail: "Projects, sessions & MCP config",
+  }
+}
+
+fn load_opencode_thread_turns(
+  eng: *Engine,
+  arena: *mem.Arena,
+  session_id: []const u8,
+  out_title: *[]const u8,
+  out_cwd: *[]const u8,
+  out_provider: *[]const u8,
+  out_model: *[]const u8,
+) []ImportedTurn!io.IoErr {
+  home := home_dir(arena)
+  db_path := strings.format(arena, "{}/.local/share/opencode/opencode.db", home)
+  db := try open_external_sqlite_ro(db_path)
+  defer sqlite.close(db)
+
+  s_prep := try sqlite.prepare(db, "SELECT title, directory, COALESCE(model, '') FROM session WHERE id = ?1 LIMIT 1")
+  s_stmt := s_prep.statement
+  defer sqlite.finalize(&s_stmt)
+  try sqlite.query(&s_stmt, session_id)
+  if !(sqlite.next(&s_stmt) catch false) {
+    sqlite.done(&s_stmt)
+    fail .NotFound
+  }
+  title := normalize_text_snippet(arena, sqlite.text(arena, &s_stmt, 0), 72)
+  cwd := sqlite.text(arena, &s_stmt, 1)
+  model := sqlite.text(arena, &s_stmt, 2)
+  sqlite.done(&s_stmt)
+
+  prov := map_external_provider(eng, "", model)
+  out_title.* = title
+  out_cwd.* = cwd
+  out_provider.* = prov
+  out_model.* = model
+
+  q_prep := try sqlite.prepare(
+    db,
+    `SELECT m.data, p.data, m.time_created
+     FROM message m
+     JOIN part p ON p.message_id = m.id
+     WHERE m.session_id = ?1
+     ORDER BY m.time_created ASC, p.time_created ASC
+     LIMIT 800`,
+  )
+  q_stmt := q_prep.statement
+  defer sqlite.finalize(&q_stmt)
+  try sqlite.query(&q_stmt, session_id)
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+  cur_user := strings.make_builder(arena, 256)
+  cur_asst := strings.make_builder(arena, 256)
+  cur_ts: i64 = 0
+
+  for sqlite.next(&q_stmt) catch false {
+    mem.arena_reset(scratch)
+    m_raw := sqlite.text(scratch, &q_stmt, 0)
+    p_raw := sqlite.text(scratch, &q_stmt, 1)
+    ts := sqlite.integer(&q_stmt, 2)
+
+    m_obj := json.parse(scratch, m_raw) catch { continue }
+    p_obj := json.parse(scratch, p_raw) catch { continue }
+    if !bytes.equal(json_str(p_obj, "type"), "text") { continue }
+    syn := json.object_get(p_obj, "synthetic")
+    if json.is_bool(syn) && syn.boolean { continue }
+    txt := bytes.trim(json_str(p_obj, "text"))
+    if txt.len == 0 { continue }
+
+    role := json_str(m_obj, "role")
+    if bytes.equal(role, "user") {
+      if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: strings.bytes(&cur_user),
+          assistant_text: strings.bytes(&cur_asst),
+          provider: prov,
+          model: model,
+          started_at: cur_ts,
+          finished_at: ts,
+        }
+        t_cnt += 1
+        cur_user = strings.make_builder(arena, 256)
+        cur_asst = strings.make_builder(arena, 256)
+        cur_ts = 0
+      }
+      if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+      strings.push(&cur_user, txt)
+      if cur_ts == 0 { cur_ts = ts }
+    } else if bytes.equal(role, "assistant") {
+      if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+      strings.push(&cur_asst, txt)
+      if cur_ts == 0 { cur_ts = ts }
+    }
+  }
+  sqlite.done(&q_stmt)
+
+  if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+    turns[t_cnt] = ImportedTurn{
+      user_text: strings.bytes(&cur_user),
+      assistant_text: strings.bytes(&cur_asst),
+      provider: prov,
+      model: model,
+      started_at: cur_ts,
+      finished_at: cur_ts,
+    }
+    t_cnt += 1
+  }
+  return turns[..t_cnt]
+}
+
+// ============================================================
+// 5. CURSOR / CLAUDE DESKTOP MCP SCANNER (OPTIONAL AUTO-DETECT)
+// ============================================================
+fn scan_cursor_mcps(
+  eng: *Engine,
+  arena: *mem.Arena,
+  mcps: []ImportMcpItem,
+  mcp_count: *usize,
+) ImportSourceSummary {
+  home := home_dir(arena)
+  if home.len == 0 {
+    return ImportSourceSummary{ id: "cursor", label: "Cursor", detected: false }
+  }
+  mcp_path := strings.format(arena, "{}/.cursor/mcp.json", home)
+  if !fs.exists(mcp_path) {
+    return ImportSourceSummary{
+      id: "cursor",
+      label: "Cursor",
+      detected: false,
+      location: "~/.cursor/mcp.json",
+      detail: "Not detected on this machine",
+    }
+  }
+  m_start := mcp_count.*
+  extract_mcp_servers_from_json_file(eng, arena, mcp_path, "cursor", mcps, mcp_count)
+  return ImportSourceSummary{
+    id: "cursor",
+    label: "Cursor",
+    detected: true,
+    location: mcp_path,
+    mcp_count: mcp_count.* - m_start,
+    detail: "MCP servers from ~/.cursor/mcp.json",
+  }
+}
+
+// ============================================================
+// PUBLIC SCAN & APPLY ENTRYPOINTS
+// ============================================================
+fn scan_external_apps(eng: *Engine, arena: *mem.Arena) ImportScanResponse {
+  sources := mem.push_array<ImportSourceSummary>(arena, 5)
+  projects := mem.push_array<ImportProjectItem>(arena, 256)
+  threads := mem.push_array<ImportThreadItem>(arena, 240)
+  mcps := mem.push_array<ImportMcpItem>(arena, 128)
+  proj_count: usize = 0
+  thread_count: usize = 0
+  mcp_count: usize = 0
+
+  sources[0] = scan_t3_code(eng, arena, projects, &proj_count, threads, &thread_count, mcps, &mcp_count)
+  sources[1] = scan_claude_code(eng, arena, projects, &proj_count, threads, &thread_count, mcps, &mcp_count)
+  sources[2] = scan_codex(eng, arena, projects, &proj_count, threads, &thread_count, mcps, &mcp_count)
+  sources[3] = scan_opencode(eng, arena, projects, &proj_count, threads, &thread_count, mcps, &mcp_count)
+  sources[4] = scan_cursor_mcps(eng, arena, mcps, &mcp_count)
+
+  // Only include Cursor tab if detected, so the UI stays clean and relevant.
+  src_len: usize = 4
+  if sources[4].detected { src_len = 5 }
+
+  // Report already-live shared skills (from ~/.claude/skills, ~/.agents/skills, etc.)
+  skills := list_skills(arena, ".")
+
+  return ImportScanResponse{
+    sources: sources[..src_len],
+    projects: projects[..proj_count],
+    threads: threads[..thread_count],
+    mcps: mcps[..mcp_count],
+    shared_skills_count: skills.len,
+  }
+}
+
+fn create_imported_run_from_turns(
+  eng: *Engine,
+  arena: *mem.Arena,
+  source_label: []const u8,
+  external_ref: []const u8,
+  title: []const u8,
+  workspace: []const u8,
+  cwd: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  session_id: []const u8,
+  turns: []ImportedTurn,
+) ImportedRunInfo!io.IoErr {
+  now := unix_ms()
+  ws := bytes.trim(workspace)
+  if ws.len == 0 { ws = "home" }
+  run_cwd := bytes.trim(cwd)
+  if run_cwd.len == 0 { run_cwd = "." }
+  prov := provider
+  if prov.len == 0 { prov = eng.config.default_provider }
+  if prov.len == 0 { prov = "claude" }
+
+  run_id := next_run_id(eng, arena)
+  first_prompt := title
+  if turns.len > 0 && turns[0].user_text.len > 0 {
+    first_prompt = turns[0].user_text
+  }
+  run_title := bytes.trim(title)
+  if run_title.len == 0 {
+    run_title = derive_auto_title(arena, first_prompt, "Imported Thread")
+  }
+
+  step_cnt := turns.len
+  if step_cnt == 0 { step_cnt = 1 }
+  steps := mem.push_array<StepRecord>(arena, step_cnt)
+  empty_needs: [][]const u8
+
+  if turns.len == 0 {
+    steps[0] = StepRecord{
+      run_id: run_id,
+      step_id: "step-1",
+      title: "Agent",
+      kind: "agent",
+      provider: prov,
+      model: model,
+      needs: empty_needs,
+      prompt: first_prompt,
+      status: "completed",
+      output: "_Imported thread._",
+      started_at: now,
+      finished_at: now,
+      seq: 1,
+    }
+  } else {
+    for t, i in turns {
+      step_id := strings.format(arena, "step-{}", i + 1)
+      step_title: []const u8 = "Agent"
+      if i > 0 { step_title = "Reply" }
+      sp := t.provider
+      if sp.len == 0 { sp = prov }
+      sm := t.model
+      if sm.len == 0 { sm = model }
+      st_ts := t.started_at
+      if st_ts == 0 { st_ts = now }
+      fn_ts := t.finished_at
+      if fn_ts == 0 { fn_ts = st_ts }
+      steps[i] = StepRecord{
+        run_id: run_id,
+        step_id: step_id,
+        title: step_title,
+        kind: "agent",
+        provider: sp,
+        model: sm,
+        needs: empty_needs,
+        prompt: t.user_text,
+        status: "completed",
+        output: t.assistant_text,
+        started_at: st_ts,
+        finished_at: fn_ts,
+        seq: #cast(i64, i + 1),
+      }
+    }
+  }
+
+  created_ts := steps[0].started_at
+  if created_ts == 0 { created_ts = now }
+  updated_ts := steps[step_cnt - 1].finished_at
+  if updated_ts == 0 { updated_ts = now }
+
+  run := RunRecord{
+    id: run_id,
+    workspace: ws,
+    workflow_name: "import",
+    title: run_title,
+    prompt: first_prompt,
+    status: "completed",
+    cwd: run_cwd,
+    session_id: session_id,
+    thread_kind: "main",
+    interaction_mode: "default",
+    created_at: created_ts,
+    updated_at: updated_ts,
+    finished_at: updated_ts,
+  }
+  try insert_imported_run_db(eng, run, steps, external_ref)
+  emit_event(eng, run_id, "", "run_created", strings.format(arena, "Imported from {}", source_label))
+
+  return ImportedRunInfo{
+    run_id: run_id,
+    workspace: ws,
+    title: run_title,
+    source: source_label,
+    resumable: session_id.len > 0,
+  }
+}
+
+fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApplyRequest) ImportApplyResponse {
+  max_runs := req.threads.len
+  if max_runs == 0 { max_runs = 1 }
+  imported_runs := mem.push_array<ImportedRunInfo>(arena, max_runs)
+  run_cnt: usize = 0
+  skipped_threads: usize = 0
+  imported_mcps: usize = 0
+  skipped_mcps: usize = 0
+  err_buf := mem.push_array<[]const u8>(arena, max_runs + req.mcps.len + 1)
+  err_cnt: usize = 0
+
+  for sel in req.threads {
+    ext_ref := strings.format(arena, "{}:{}", sel.source, sel.external_id)
+    if has_imported_external_ref_db(eng, ext_ref, "") {
+      skipped_threads += 1
+      continue
+    }
+
+    title: []const u8 = ""
+    cwd: []const u8 = "."
+    provider: []const u8 = ""
+    model: []const u8 = ""
+    session_id: []const u8 = ""
+    source_label: []const u8 = sel.source
+    empty_turns: []ImportedTurn
+    turns := empty_turns
+    load_ok := false
+
+    if bytes.equal(sel.source, "t3code") {
+      source_label = "T3 Code"
+      load_ok = true
+      turns = load_t3_thread_turns(eng, arena, sel.external_id, &title, &cwd, &provider, &model, &session_id) catch {
+        load_ok = false
+        break empty_turns
+      }
+    } else if bytes.equal(sel.source, "claude") {
+      source_label = "Claude Code"
+      provider = "claude"
+      session_id = sel.external_id
+      load_ok = true
+      turns = load_claude_thread_turns(arena, sel.external_id, sel.source_path, &title, &cwd, &model) catch {
+        load_ok = false
+        break empty_turns
+      }
+    } else if bytes.equal(sel.source, "codex") {
+      source_label = "Codex"
+      provider = "codex"
+      session_id = sel.external_id
+      load_ok = true
+      turns = load_codex_thread_turns(arena, sel.external_id, sel.source_path, &title, &cwd) catch {
+        load_ok = false
+        break empty_turns
+      }
+    } else if bytes.equal(sel.source, "opencode") {
+      source_label = "OpenCode"
+      load_ok = true
+      turns = load_opencode_thread_turns(eng, arena, sel.external_id, &title, &cwd, &provider, &model) catch {
+        load_ok = false
+        break empty_turns
+      }
+    }
+
+    if !load_ok {
+      if err_cnt < err_buf.len {
+        err_buf[err_cnt] = strings.format(arena, "Could not read {} thread {}", sel.source, sel.external_id)
+        err_cnt += 1
+      }
+      continue
+    }
+
+    ws := bytes.trim(sel.workspace)
+    if ws.len == 0 {
+      ws = path_basename(cwd)
+      if ws.len == 0 { ws = "home" }
+    }
+
+    info := create_imported_run_from_turns(
+      eng,
+      arena,
+      source_label,
+      ext_ref,
+      title,
+      ws,
+      cwd,
+      provider,
+      model,
+      session_id,
+      turns,
+    ) catch {
+      if err_cnt < err_buf.len {
+        err_buf[err_cnt] = strings.format(arena, "Failed saving {} thread {}", sel.source, sel.external_id)
+        err_cnt += 1
+      }
+      continue
+    }
+    imported_runs[run_cnt] = info
+    run_cnt += 1
+  }
+
+  for mcp in req.mcps {
+    if mcp.name.len == 0 { continue }
+    if has_mcp_connection_name_db(eng, mcp.name) {
+      skipped_mcps += 1
+      continue
+    }
+    conn_req := UpsertConnectionRequest{
+      kind: "mcp",
+      name: mcp.name,
+      enabled: true,
+      endpoint: mcp.endpoint,
+      command: mcp.command,
+      args: mcp.args,
+      scope: mcp.scope,
+    }
+    _ = upsert_connection_db(eng, arena, &conn_req) catch {
+      if err_cnt < err_buf.len {
+        err_buf[err_cnt] = strings.format(arena, "Failed importing MCP server {}", mcp.name)
+        err_cnt += 1
+      }
+      continue
+    }
+    imported_mcps += 1
+  }
+
+  return ImportApplyResponse{
+    ok: err_cnt == 0 || run_cnt > 0 || imported_mcps > 0,
+    imported_runs: imported_runs[..run_cnt],
+    skipped_threads: skipped_threads,
+    imported_mcps: imported_mcps,
+    skipped_mcps: skipped_mcps,
+    errors: err_buf[..err_cnt],
+  }
+}
+
+// ============================================================
+// 6. GENERIC FILE / PASTE IMPORTER (MCP JSON, CHAT JSON, MARKDOWN)
+// ============================================================
+fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider: []const u8) []ImportedTurn {
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+  cur_user := strings.make_builder(arena, 256)
+  cur_asst := strings.make_builder(arena, 256)
+  mode: u8 = 0 // 0=none, 1=user, 2=assistant
+
+  pos: usize = 0
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := raw[pos..pos + nl]
+    trimmed := bytes.trim(line)
+    pos = pos + nl + 1
+
+    is_user_hdr := bytes.equal(trimmed, "## User") ||
+      bytes.equal(trimmed, "### User") ||
+      bytes.equal(trimmed, "## Prompt") ||
+      bytes.equal(trimmed, "### Prompt") ||
+      bytes.equal(trimmed, "## Human") ||
+      bytes.equal(trimmed, "**User:**") ||
+      bytes.equal(trimmed, "**You:**") ||
+      bytes.starts_with(trimmed, "User: ") ||
+      bytes.starts_with(trimmed, "You: ")
+    is_asst_hdr := bytes.equal(trimmed, "## Assistant") ||
+      bytes.equal(trimmed, "### Assistant") ||
+      bytes.equal(trimmed, "## Response") ||
+      bytes.equal(trimmed, "### Response") ||
+      bytes.equal(trimmed, "## Claude") ||
+      bytes.equal(trimmed, "## Agent") ||
+      bytes.equal(trimmed, "**Assistant:**") ||
+      bytes.starts_with(trimmed, "Assistant: ")
+
+    if is_user_hdr {
+      if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: bytes.trim(strings.bytes(&cur_user)),
+          assistant_text: bytes.trim(strings.bytes(&cur_asst)),
+          provider: provider,
+        }
+        t_cnt += 1
+        cur_user = strings.make_builder(arena, 256)
+        cur_asst = strings.make_builder(arena, 256)
+      }
+      mode = 1
+      if bytes.starts_with(trimmed, "User: ") {
+        strings.push(&cur_user, trimmed[6..])
+        strings.push(&cur_user, "\n")
+      } else if bytes.starts_with(trimmed, "You: ") {
+        strings.push(&cur_user, trimmed[5..])
+        strings.push(&cur_user, "\n")
+      }
+      continue
+    }
+    if is_asst_hdr {
+      mode = 2
+      if bytes.starts_with(trimmed, "Assistant: ") {
+        strings.push(&cur_asst, trimmed[11..])
+        strings.push(&cur_asst, "\n")
+      }
+      continue
+    }
+
+    if mode == 1 {
+      strings.push(&cur_user, line)
+      strings.push(&cur_user, "\n")
+    } else if mode == 2 {
+      strings.push(&cur_asst, line)
+      strings.push(&cur_asst, "\n")
+    }
+  }
+
+  if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+    turns[t_cnt] = ImportedTurn{
+      user_text: bytes.trim(strings.bytes(&cur_user)),
+      assistant_text: bytes.trim(strings.bytes(&cur_asst)),
+      provider: provider,
+    }
+    t_cnt += 1
+  }
+
+  // Fallback: plain markdown document imported as a single context turn
+  if t_cnt == 0 {
+    clean := bytes.trim(raw)
+    if clean.len > 0 {
+      turns[0] = ImportedTurn{
+        user_text: "Imported document",
+        assistant_text: clean,
+        provider: provider,
+      }
+      t_cnt = 1
+    }
+  }
+  return turns[..t_cnt]
+}
+
+fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider: []const u8) []ImportedTurn {
+  turns := mem.push_array<ImportedTurn>(arena, 200)
+  t_cnt: usize = 0
+  cur_user := strings.make_builder(arena, 256)
+  cur_asst := strings.make_builder(arena, 256)
+
+  n := json.count(arr)
+  for i in 0..n {
+    item := json.at(arr, i)
+    if !json.is_object(item) { continue }
+    role := json_str(item, "role")
+    if role.len == 0 { role = json_str(item, "sender") }
+    txt := extract_claude_content_text(arena, json.object_get(item, "content"))
+    if txt.len == 0 { txt = json_str(item, "text") }
+    txt = bytes.trim(txt)
+    if txt.len == 0 { continue }
+
+    if bytes.equal(role, "user") || bytes.equal(role, "human") {
+      if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
+        turns[t_cnt] = ImportedTurn{
+          user_text: strings.bytes(&cur_user),
+          assistant_text: strings.bytes(&cur_asst),
+          provider: provider,
+        }
+        t_cnt += 1
+        cur_user = strings.make_builder(arena, 256)
+        cur_asst = strings.make_builder(arena, 256)
+      }
+      if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+      strings.push(&cur_user, txt)
+    } else if bytes.equal(role, "assistant") || bytes.equal(role, "model") || bytes.equal(role, "bot") {
+      if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+      strings.push(&cur_asst, txt)
+    }
+  }
+
+  if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+    turns[t_cnt] = ImportedTurn{
+      user_text: strings.bytes(&cur_user),
+      assistant_text: strings.bytes(&cur_asst),
+      provider: provider,
+    }
+    t_cnt += 1
+  }
+  return turns[..t_cnt]
+}
+
+fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileRequest) ImportFileResponse {
+  content := bytes.trim(req.content)
+  if content.len == 0 {
+    return ImportFileResponse{ ok: false, error: "File or pasted content is empty" }
+  }
+  prov := bytes.trim(req.provider)
+  if prov.len == 0 { prov = eng.config.default_provider }
+  if prov.len == 0 { prov = "claude" }
+
+  ws := bytes.trim(req.workspace)
+  if ws.len == 0 { ws = "home" }
+  cwd := bytes.trim(req.cwd)
+  if cwd.len == 0 { cwd = "." }
+
+  // Try parsing as JSON (supporting JSONC line comments too)
+  cleaned_json := strip_jsonc_line_comments(arena, content)
+  parsed_json := json.parse(arena, cleaned_json) catch nil
+
+  if parsed_json != nil && (bytes.equal(req.kind, "mcp") || bytes.equal(req.kind, "auto") || req.kind.len == 0) {
+    if json.is_object(parsed_json) {
+      mcp_node := json.object_get(parsed_json, "mcpServers")
+      if !json.is_object(mcp_node) { mcp_node = json.object_get(parsed_json, "mcp") }
+      if json.is_object(mcp_node) {
+        buf := mem.push_array<ImportMcpItem>(arena, 64)
+        cnt: usize = 0
+        extract_mcp_servers_from_object(eng, arena, mcp_node, "file", "global", buf, &cnt)
+        imported: usize = 0
+        skipped: usize = 0
+        for i in 0..cnt {
+          m := buf[i]
+          if has_mcp_connection_name_db(eng, m.name) {
+            skipped += 1
+            continue
+          }
+          creq := UpsertConnectionRequest{
+            kind: "mcp",
+            name: m.name,
+            enabled: true,
+            endpoint: m.endpoint,
+            command: m.command,
+            args: m.args,
+            scope: m.scope,
+          }
+          _ = upsert_connection_db(eng, arena, &creq) catch { continue }
+          imported += 1
+        }
+        return ImportFileResponse{
+          ok: true,
+          kind: "mcp",
+          imported_mcps: imported,
+          skipped_mcps: skipped,
+        }
+      }
+    }
+    if bytes.equal(req.kind, "mcp") {
+      return ImportFileResponse{ ok: false, error: `Expected JSON with an "mcpServers" or "mcp" object` }
+    }
+  }
+
+  // Otherwise import as a chat thread (JSON messages, duet export, or Markdown transcript)
+  title := bytes.trim(req.title)
+  empty_turns: []ImportedTurn
+  turns := empty_turns
+
+  if parsed_json != nil {
+    if json.is_array(parsed_json) {
+      turns = parse_json_messages_array(arena, parsed_json, prov)
+    } else if json.is_object(parsed_json) {
+      if title.len == 0 {
+        t := json_str(parsed_json, "title")
+        if t.len == 0 { t = json_str(parsed_json, "name") }
+        if t.len > 0 { title = t }
+      }
+      // Check duet export shape { run, steps }
+      steps_arr := json.object_get(parsed_json, "steps")
+      if json.is_array(steps_arr) && json.count(steps_arr) > 0 {
+        run_obj := json.object_get(parsed_json, "run")
+        if title.len == 0 && json.is_object(run_obj) {
+          title = json_str(run_obj, "title")
+        }
+        n := json.count(steps_arr)
+        tbuf := mem.push_array<ImportedTurn>(arena, n)
+        tc: usize = 0
+        for i in 0..n {
+          st := json.at(steps_arr, i)
+          if !json.is_object(st) { continue }
+          tbuf[tc] = ImportedTurn{
+            user_text: json_str(st, "prompt"),
+            assistant_text: json_str(st, "output"),
+            provider: json_str(st, "provider"),
+            model: json_str(st, "model"),
+          }
+          tc += 1
+        }
+        turns = tbuf[..tc]
+      } else {
+        msgs := json.object_get(parsed_json, "messages")
+        if !json.is_array(msgs) { msgs = json.object_get(parsed_json, "chat_messages") }
+        if json.is_array(msgs) {
+          turns = parse_json_messages_array(arena, msgs, prov)
+        }
+      }
+    }
+  }
+
+  if turns.len == 0 {
+    turns = parse_markdown_transcript_turns(arena, content, prov)
+  }
+  if turns.len == 0 {
+    return ImportFileResponse{ ok: false, error: "Could not extract any messages or turns from this file" }
+  }
+  if title.len == 0 && req.filename.len > 0 {
+    // Strip extension from filename
+    fname := path_basename(req.filename)
+    dot := bytes.find_last_byte(fname, '.') catch fname.len
+    if dot > 0 { title = fname[..dot] } else { title = fname }
+  }
+  if title.len == 0 { title = "Imported Thread" }
+
+  info := create_imported_run_from_turns(
+    eng,
+    arena,
+    "File",
+    "",
+    title,
+    ws,
+    cwd,
+    prov,
+    "",
+    "",
+    turns,
+  ) catch {
+    return ImportFileResponse{ ok: false, error: "Failed saving imported thread to database" }
+  }
+
+  return ImportFileResponse{
+    ok: true,
+    kind: "chat",
+    run_id: info.run_id,
+    workspace: info.workspace,
+    title: info.title,
+    turn_count: turns.len,
+  }
+}

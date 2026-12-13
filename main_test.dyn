@@ -118,3 +118,28 @@ fn test_run_failed_recovery_on_steer() {
   ]
   testing.expect(should_mark_run_failed(dag_partial_fail[..]), "DAG workflow with a failed step should remain failed")
 }
+
+fn test_import_parsers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  ts := parse_iso_ms("2026-12-13T17:27:00.123Z")
+  testing.expect(ts > 1700000000000, "ISO timestamp should parse to valid Unix ms")
+
+  md := "## User\nHow do I run tests?\n## Assistant\nRun `just test`.\n## User\nThanks!\n## Assistant\nYou're welcome."
+  turns := parse_markdown_transcript_turns(arena, md, "claude")
+  testing.expect(turns.len == 2, "markdown parser should extract 2 turns")
+  testing.expect(bytes.equal(turns[0].user_text, "How do I run tests?"), "turn 0 user mismatch")
+  testing.expect(bytes.equal(turns[0].assistant_text, "Run `just test`."), "turn 0 assistant mismatch")
+  testing.expect(bytes.equal(turns[1].user_text, "Thanks!"), "turn 1 user mismatch")
+
+  cleaned := strip_jsonc_line_comments(arena, "{\n  // comment\n  \"mcp\": {}\n}")
+  testing.expect(!bytes.contains(cleaned, "// comment"), "JSONC line comments should be stripped")
+
+  res_sid := parse_t3_resume_session_id(
+    arena,
+    `{"threadId":"t1","resume":"sess-abc-123"}`,
+    "fallback",
+  )
+  testing.expect(bytes.equal(res_sid, "sess-abc-123"), "T3 resume cursor should prefer resume field")
+}

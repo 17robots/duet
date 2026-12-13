@@ -194,6 +194,25 @@ export function IconCommand(p: IconProps) {
   );
 }
 
+export function IconDownload(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M8 2.5v7.5" />
+      <path d="M5 7.25L8 10.25l3-3" />
+      <path d="M2.75 11.75v1a1 1 0 001 1h8.5a1 1 0 001-1v-1" />
+    </svg>
+  );
+}
+
+export function IconRefresh(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M13.25 8a5.25 5.25 0 11-1.4-3.55" />
+      <path d="M13.25 2.75v2.75H10.5" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

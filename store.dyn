@@ -120,6 +120,7 @@ fn init_engine(
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN external_ref TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   try sqlite.execute(
     db,
     `CREATE TABLE IF NOT EXISTS run_steps (
@@ -2135,4 +2136,77 @@ fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
   res.by_provider = prov_buf[..prov_cnt]
 
   return res
+}
+
+// ============================================================
+// IMPORT DEDUPLICATION & INSERTION HELPERS
+// ============================================================
+fn has_imported_external_ref_db(eng: *Engine, ext_ref: []const u8, session_id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  if ext_ref.len > 0 {
+    prep := sqlite.prepare(eng.db, "SELECT 1 FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+      return false
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, ext_ref) catch {
+      return false
+    }
+    defer sqlite.done(&stmt)
+    if sqlite.next(&stmt) catch false {
+      return true
+    }
+  }
+  if session_id.len > 0 {
+    prep := sqlite.prepare(eng.db, "SELECT 1 FROM runs WHERE session_id = ?1 LIMIT 1") catch {
+      return false
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, session_id) catch {
+      return false
+    }
+    defer sqlite.done(&stmt)
+    if sqlite.next(&stmt) catch false {
+      return true
+    }
+  }
+  return false
+}
+
+fn has_mcp_connection_name_db(eng: *Engine, name: []const u8) bool {
+  if name.len == 0 { return false }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT 1 FROM connections WHERE kind = 'mcp' AND lower(name) = lower(?1) LIMIT 1") catch {
+    return false
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, name) catch {
+    return false
+  }
+  defer sqlite.done(&stmt)
+  return sqlite.next(&stmt) catch false
+}
+
+fn insert_imported_run_db(
+  eng: *Engine,
+  run: RunRecord,
+  steps: []StepRecord,
+  external_ref: []const u8,
+) !io.IoErr {
+  try insert_run(eng, run, steps)
+  if run.session_id.len > 0 || external_ref.len > 0 {
+    sync.lock(&eng.lock)
+    defer sync.unlock(&eng.lock)
+    prep := try sqlite.prepare(
+      eng.db,
+      "UPDATE runs SET session_id = ?1, external_ref = ?2 WHERE id = ?3",
+    )
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    try sqlite.run(&stmt, run.session_id, external_ref, run.id)
+  }
 }

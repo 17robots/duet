@@ -13,6 +13,7 @@ export interface ProjectCreatorModalProps {
   onClose: () => void;
   onOpenProject: (name: string, dir: string) => void;
   onSwitchWorkspace: (ws: string) => void;
+  onOpenImport?: () => void;
 }
 
 export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
@@ -350,6 +351,21 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
                   </For>
                 </Show>
               </div>
+              <Show when={props.onOpenImport}>
+                <div class="proj-import-foot">
+                  <span>Already use T3 Code, Claude Code, Codex, or OpenCode?</span>
+                  <button
+                    type="button"
+                    class="import-link-btn"
+                    onClick={() => {
+                      props.onClose();
+                      props.onOpenImport?.();
+                    }}
+                  >
+                    Import projects &amp; threads…
+                  </button>
+                </div>
+              </Show>
             </div>
           </Show>
         </div>
