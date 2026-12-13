@@ -118,7 +118,7 @@ export function FilesPane(props: FilesPaneProps) {
       if (line > 0) {
         requestAnimationFrame(() => {
           const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
-          row?.scrollIntoView({ behavior: "smooth", block: "center" });
+          row?.scrollIntoView({ behavior: "auto", block: "center" });
         });
       }
     } catch {

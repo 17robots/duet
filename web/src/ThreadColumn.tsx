@@ -340,9 +340,30 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const jumpToBottom = () => {
     setStickBottom(true);
-    if (streamRef) {
-      streamRef.scrollTo({ top: streamRef.scrollHeight, behavior: "smooth" });
+    const el = streamRef;
+    if (!el) return;
+    const target = el.scrollHeight - el.clientHeight;
+    const start = el.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) < 2) {
+      el.scrollTop = target;
+      return;
     }
+    const reduced =
+      document.documentElement.dataset.motion === "reduced" ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      el.scrollTop = target;
+      return;
+    }
+    const t0 = performance.now();
+    const dur = 120;
+    const step = (now: number) => {
+      const p = Math.min(1, (now - t0) / dur);
+      el.scrollTop = start + delta * (1 - Math.pow(1 - p, 4));
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   };
 
   const isWorkflow = createMemo(() => steps().length > 1 || run().workflow_name !== "quick");

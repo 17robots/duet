@@ -260,6 +260,49 @@ export function App() {
   const [queuedByRun, setQueuedByRun] = createSignal<Record<string, string[]>>({});
 
   const colElementRefs = new Map<string, HTMLElement>();
+  let stripRef: HTMLDivElement | undefined;
+  let glideRafId: number | null = null;
+
+  const cancelStripGlide = () => {
+    if (glideRafId !== null) {
+      cancelAnimationFrame(glideRafId);
+      glideRafId = null;
+    }
+  };
+
+  const animateStripScroll = (container: HTMLElement, targetLeft: number, durationMs = 145) => {
+    cancelStripGlide();
+    const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
+    const dest = Math.max(0, Math.min(maxScroll, targetLeft));
+    const start = container.scrollLeft;
+    const delta = dest - start;
+    if (Math.abs(delta) < 1.5) {
+      container.scrollLeft = dest;
+      return;
+    }
+    const reduced =
+      appearance().motion === "reduced" ||
+      (typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    if (reduced || durationMs <= 0) {
+      container.scrollLeft = dest;
+      return;
+    }
+    const t0 = performance.now();
+    const step = (now: number) => {
+      const p = Math.min(1, (now - t0) / durationMs);
+      // Crisp quartic ease-out: immediate impulse, sharp lock-in, zero mush
+      const eased = 1 - Math.pow(1 - p, 4);
+      container.scrollLeft = start + delta * eased;
+      if (p < 1) {
+        glideRafId = requestAnimationFrame(step);
+      } else {
+        container.scrollLeft = dest;
+        glideRafId = null;
+      }
+    };
+    glideRafId = requestAnimationFrame(step);
+  };
 
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const showToast = (text: string, opts?: { undoLabel?: string; onUndo?: () => void }) => {
@@ -349,17 +392,48 @@ export function App() {
     requestAnimationFrame(() => {
       const el = colElementRefs.get(colId);
       if (!el) return;
+      const container = stripRef;
       const mode = appearance().centerFocused;
-      if (mode === "never") {
-        const rect = el.getBoundingClientRect();
-        if (rect.left >= 0 && rect.right <= window.innerWidth) return;
-        el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+      if (!container) {
+        el.scrollIntoView({ behavior: "auto", inline: mode === "always" ? "center" : "nearest", block: "nearest" });
+        return;
+      }
+      const cRect = container.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      const relLeft = eRect.left - cRect.left + container.scrollLeft;
+      const colW = eRect.width;
+      const viewW = container.clientWidth;
+      const pad = 16;
+      const visLeft = container.scrollLeft;
+      const visRight = visLeft + viewW;
+
+      let targetLeft: number | null = null;
+      if (mode === "always") {
+        targetLeft = relLeft - (viewW - colW) / 2;
+      } else if (mode === "on-overflow") {
+        const fits = relLeft >= visLeft + 4 && relLeft + colW <= visRight - 4;
+        if (!fits) {
+          if (colW >= viewW - pad * 2) {
+            targetLeft = relLeft - (viewW - colW) / 2;
+          } else if (relLeft < visLeft + pad) {
+            targetLeft = relLeft - pad;
+          } else {
+            targetLeft = relLeft + colW - viewW + pad;
+          }
+        }
       } else {
-        el.scrollIntoView({
-          behavior: "smooth",
-          inline: mode === "always" ? "center" : "nearest",
-          block: "nearest",
-        });
+        // "never": only scroll minimally when column clips out of view
+        const fits = relLeft >= visLeft && relLeft + colW <= visRight;
+        if (!fits) {
+          if (relLeft < visLeft) {
+            targetLeft = relLeft - pad;
+          } else {
+            targetLeft = relLeft + colW - viewW + pad;
+          }
+        }
+      }
+      if (targetLeft !== null) {
+        animateStripScroll(container, targetLeft, 145);
       }
     });
   };
@@ -3276,7 +3350,12 @@ export function App() {
               </div>
             }
           >
-            <div class="niri-strip">
+            <div
+              class="niri-strip"
+              ref={(el) => (stripRef = el)}
+              onWheel={() => cancelStripGlide()}
+              onTouchStart={() => cancelStripGlide()}
+            >
               <For
                 each={activeColumns()}
                 keyed={(c) => c.id}
