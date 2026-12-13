@@ -5199,6 +5199,360 @@ select {
   border-top: 1px solid rgba(255, 255, 255, 0.045);
 }
 
+/* ============================================================
+   FLAGSHIP SLEEK POLISH — MENUS, POPOVERS, SETTINGS & SWITCHES
+   ============================================================ */
+.modal-backdrop {
+  backdrop-filter: blur(8px) saturate(120%);
+  background: rgba(4, 5, 9, 0.56);
+}
+
+.glass-dialog {
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(15, 17, 23, 0.94);
+  backdrop-filter: blur(28px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    0 0 0 1px rgba(0, 0, 0, 0.35),
+    0 32px 84px rgba(0, 0, 0, 0.72);
+}
+
+.modal-card.settings-card {
+  width: min(880px, 94vw);
+  height: min(600px, 84vh);
+  border-radius: 16px;
+}
+
+.settings-layout {
+  grid-template-columns: 196px 1fr;
+}
+
+.settings-nav {
+  padding: 16px 10px 12px;
+  background: rgba(255, 255, 255, 0.015);
+  border-right: 1px solid rgba(255, 255, 255, 0.05);
+  gap: 1px;
+}
+
+.settings-nav-title {
+  padding: 0 10px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.settings-nav-group {
+  padding: 10px 10px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+}
+
+.settings-nav-group:first-of-type {
+  padding-top: 2px;
+}
+
+.settings-nav-btn {
+  position: relative;
+  border-radius: 8px;
+  padding: 6.5px 10px;
+  font-size: 12.5px;
+  font-weight: 470;
+  color: var(--text-muted);
+  transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+
+.settings-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text);
+}
+
+.settings-nav-btn.active {
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--text);
+  font-weight: 540;
+}
+
+.settings-nav-btn.active::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.settings-body {
+  padding: 20px 24px 18px;
+  gap: 14px;
+}
+
+.settings-head {
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.settings-head .modal-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.settings-head .modal-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.settings-close-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 120ms var(--ease);
+}
+
+.settings-close-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.settings-section-card {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.018);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.settings-opt-row {
+  padding: 13px 15px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.settings-opt-row strong {
+  font-size: 12.8px;
+  font-weight: 540;
+  letter-spacing: -0.01em;
+}
+
+.settings-prov-card,
+.discovery-card {
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.058);
+  background: rgba(255, 255, 255, 0.018);
+  transition: border-color 140ms var(--ease), background 140ms var(--ease), transform 140ms var(--ease);
+}
+
+.settings-prov-card:hover,
+.discovery-card:hover {
+  border-color: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.discovery-card {
+  padding: 11px 13px;
+}
+
+/* Monochrome-crisp elevated primary button (Linear / Vercel style) */
+.send-btn.primary,
+.primary-btn {
+  height: 27px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(232, 238, 248, 0.9));
+  color: #0b0e14;
+  font-size: 12px;
+  font-weight: 580;
+  letter-spacing: -0.01em;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: filter 120ms var(--ease), transform 120ms var(--ease);
+}
+
+.send-btn.primary:hover,
+.primary-btn:hover {
+  filter: brightness(1.06);
+}
+
+.send-btn.primary:active,
+.primary-btn:active {
+  transform: scale(0.985);
+}
+
+[data-theme="paper"] .send-btn.primary,
+[data-theme="paper"] .primary-btn {
+  background: linear-gradient(180deg, #1f2937, #111827);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.2);
+}
+
+/* Silky iOS / Linear Sliding Toggle Switch */
+.toggle-switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.09);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 180ms var(--ease), border-color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+
+.toggle-switch:hover {
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.toggle-switch.on {
+  background: var(--ok);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.28);
+}
+
+.toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toggle-switch.on .toggle-thumb {
+  transform: translateX(15px);
+}
+
+/* Segmented Controls & Sleek Popover Menus */
+.segmented-group {
+  padding: 2.5px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  background: rgba(0, 0, 0, 0.26);
+}
+
+.seg-btn {
+  height: 23px;
+  padding: 0 9px;
+  border-radius: 6.5px;
+  font-size: 11.5px;
+  font-weight: 480;
+}
+
+.seg-btn.active {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font-weight: 560;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+.glass-menu {
+  padding: 5px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  background: rgba(15, 17, 23, 0.92);
+  backdrop-filter: blur(26px) saturate(150%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    0 0 0 1px rgba(0, 0, 0, 0.32),
+    0 20px 52px rgba(0, 0, 0, 0.65);
+  gap: 2px;
+}
+
+.menu-row {
+  border-radius: 8px;
+  padding: 6.5px 9px;
+  transition: background 110ms var(--ease), color 110ms var(--ease);
+}
+
+.menu-row:hover {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.menu-row.active {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.menu-kbd,
+kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1.5px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+}
+
+.settings-select,
+.settings-path-input {
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+
+.settings-select:focus,
+.settings-path-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+/* Light-mode (Daylight Paper) polish for new sleek surfaces */
+[data-theme="paper"] .modal-backdrop {
+  background: rgba(15, 23, 42, 0.22);
+}
+
+[data-theme="paper"] .settings-nav-btn.active {
+  background: rgba(15, 23, 42, 0.065);
+}
+
+[data-theme="paper"] .settings-nav-btn:hover,
+[data-theme="paper"] .menu-row:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+[data-theme="paper"] .seg-btn.active {
+  background: #ffffff;
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+[data-theme="paper"] .toggle-switch {
+  background: rgba(15, 23, 42, 0.14);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+[data-theme="paper"] .toggle-switch.on {
+  background: var(--ok);
+}
+
+[data-theme="paper"] .settings-section-card,
+[data-theme="paper"] .discovery-card {
+  border-color: rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.015);
+}
+
 [data-theme="paper"] .t3-think-trigger:hover,
 [data-theme="paper"] .t3-fbtn:hover {
   background: rgba(15, 23, 42, 0.05);

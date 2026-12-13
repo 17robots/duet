@@ -48,6 +48,21 @@ const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
   "Open & Views",
 ];
 
+function ToggleSwitch(props: { checked: boolean; label: string; onChange: () => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={props.checked ? "true" : "false"}
+      aria-label={props.label}
+      class={`toggle-switch ${props.checked ? "on" : ""}`}
+      onClick={() => props.onChange()}
+    >
+      <span class="toggle-thumb" />
+    </button>
+  );
+}
+
 export interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTabId;
@@ -430,9 +445,10 @@ export function SettingsModal(props: SettingsModalProps) {
       >
         <div class="modal-card settings-card glass-dialog">
           <div class="settings-layout">
-            {/* Clean 7-section T3 Code-style left nav rail */}
+            {/* Sleek grouped left nav rail */}
             <aside class="settings-nav">
               <div class="settings-nav-title">Settings</div>
+              <div class="settings-nav-group">Workspace</div>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "general" ? "active" : ""}`}
@@ -457,6 +473,16 @@ export function SettingsModal(props: SettingsModalProps) {
                 <IconFolder size={13} />
                 <span>Workspaces</span>
               </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
+                onClick={() => setTab("keys")}
+              >
+                <IconKeyboard size={13} />
+                <span>Keybinds</span>
+              </button>
+
+              <div class="settings-nav-group">Integrations</div>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
@@ -492,14 +518,6 @@ export function SettingsModal(props: SettingsModalProps) {
               >
                 <IconSliders size={13} />
                 <span>Schedules</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
-                onClick={() => setTab("keys")}
-              >
-                <IconKeyboard size={13} />
-                <span>Keybinds</span>
               </button>
               <div class="spacer" />
               <div class="settings-nav-divider" />
@@ -549,8 +567,13 @@ export function SettingsModal(props: SettingsModalProps) {
                       Reset defaults
                     </button>
                   </Show>
-                  <button type="button" class="icon-btn" onClick={() => props.onClose()}>
-                    Esc
+                  <button
+                    type="button"
+                    class="settings-close-btn"
+                    title="Close (Esc)"
+                    onClick={() => props.onClose()}
+                  >
+                    ×
                   </button>
                 </div>
               </div>
@@ -635,17 +658,15 @@ export function SettingsModal(props: SettingsModalProps) {
                           Alert when a background thread completes or pauses at an approval gate.
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        class={`mini-btn ${props.notifyEnabled ? "active-pill" : ""}`}
-                        onClick={() => {
+                      <ToggleSwitch
+                        checked={props.notifyEnabled}
+                        label="Desktop Notifications"
+                        onChange={() => {
                           const next = !props.notifyEnabled;
                           props.onToggleNotify(next);
                           void persistAppSettings({ notify_enabled: next });
                         }}
-                      >
-                        {props.notifyEnabled ? "Enabled" : "Disabled"}
-                      </button>
+                      />
                     </div>
 
                     <div class="settings-opt-row">
@@ -655,17 +676,15 @@ export function SettingsModal(props: SettingsModalProps) {
                           Automatically tuck a Side Chat into the bottom-right dock once folded back.
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        class={`mini-btn ${appSettings().auto_minimize_sides ? "active-pill" : ""}`}
-                        onClick={() =>
+                      <ToggleSwitch
+                        checked={appSettings().auto_minimize_sides}
+                        label="Auto-minimize Side Chats after Fold"
+                        onChange={() =>
                           void persistAppSettings({
                             auto_minimize_sides: !appSettings().auto_minimize_sides,
                           })
                         }
-                      >
-                        {appSettings().auto_minimize_sides ? "Enabled" : "Disabled"}
-                      </button>
+                      />
                     </div>
                   </div>
                 </div>
@@ -932,17 +951,15 @@ export function SettingsModal(props: SettingsModalProps) {
                           Clean up temporary isolated checkouts under <code>.duet/</code> when archiving threads.
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        class={`mini-btn ${appSettings().vcs_auto_cleanup ? "active-pill" : ""}`}
-                        onClick={() =>
+                      <ToggleSwitch
+                        checked={appSettings().vcs_auto_cleanup}
+                        label="Auto-cleanup Isolated Workspaces"
+                        onChange={() =>
                           void persistAppSettings({
                             vcs_auto_cleanup: !appSettings().vcs_auto_cleanup,
                           })
                         }
-                      >
-                        {appSettings().vcs_auto_cleanup ? "Enabled" : "Disabled"}
-                      </button>
+                      />
                     </div>
                   </div>
 
@@ -1028,32 +1045,34 @@ export function SettingsModal(props: SettingsModalProps) {
               {/* Tab 4: Unified Connections Hub (Providers, MCP Servers, Remote SSH/Peers, Webhooks) */}
               <Show when={tab() === "connections"}>
                 <div class="settings-scroll">
-                  {/* Filter pills */}
+                  {/* Compact single-row segmented filter bar */}
                   <div class="conn-filter-bar">
-                    {(
-                      [
-                        { id: "all", label: "All" },
-                        { id: "detected", label: "Auto-Discovered" },
-                        { id: "provider", label: "Providers" },
-                        { id: "mcp", label: "MCP Servers" },
-                        { id: "remote", label: "Remote Machines" },
-                        { id: "webhook", label: "Webhooks" },
-                      ] as const
-                    ).map((pill) => (
-                      <button
-                        type="button"
-                        class={`seg-btn ${connFilter() === pill.id ? "active" : ""}`}
-                        onClick={() => setConnFilter(pill.id)}
-                      >
-                        {pill.label}
-                      </button>
-                    ))}
+                    <div class="segmented-group">
+                      {(
+                        [
+                          { id: "all", label: "All" },
+                          { id: "detected", label: "Discovered" },
+                          { id: "provider", label: "Providers" },
+                          { id: "mcp", label: "MCP" },
+                          { id: "remote", label: "Remote" },
+                          { id: "webhook", label: "Webhooks" },
+                        ] as const
+                      ).map((pill) => (
+                        <button
+                          type="button"
+                          class={`seg-btn ${connFilter() === pill.id ? "active" : ""}`}
+                          onClick={() => setConnFilter(pill.id)}
+                        >
+                          {pill.label}
+                        </button>
+                      ))}
+                    </div>
                     <span class="spacer" />
                     <Show when={tools().tailscale_available}>
-                      <span class="tp-tag wt-tag">Tailscale ready</span>
+                      <span class="tp-tag wt-tag">Tailscale</span>
                     </Show>
                     <Show when={tools().ssh_available}>
-                      <span class="tp-tag">SSH ready</span>
+                      <span class="tp-tag">SSH</span>
                     </Show>
                   </div>
 
