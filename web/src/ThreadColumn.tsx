@@ -15,6 +15,7 @@ import {
   tagsToParsedAttachments,
 } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
+import { savePromptSnippet } from "./snippets";
 import { SubagentCard } from "./SubagentCard";
 import { VoiceInputButton } from "./VoiceInput";
 import type {
@@ -99,17 +100,78 @@ function formatUsageLabel(inTok: number, outTok: number, costMicros: number): st
   return tokStr;
 }
 
-function TurnDiffDisclosure(props: { diff: string; opId?: string; onRewind: (opId?: string) => void }) {
+interface ParsedDiffFile {
+  path: string;
+  adds: number;
+  dels: number;
+  lines: string[];
+}
+
+function parseUnifiedDiffFiles(diff: string): ParsedDiffFile[] {
+  const lines = diff.split("\n");
+  const files: ParsedDiffFile[] = [];
+  let current: ParsedDiffFile | null = null;
+
+  const ensureCurrent = (path: string): ParsedDiffFile => {
+    const clean = path.replace(/^[ab]\//, "").trim() || "changes";
+    if (!current || current.path !== clean) {
+      current = { path: clean, adds: 0, dels: 0, lines: [] };
+      files.push(current);
+    }
+    return current;
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      const m = line.match(/diff --git a\/.+ b\/(.+)$/);
+      const cur = ensureCurrent(m ? m[1] : "changes");
+      cur.lines.push(line);
+      continue;
+    }
+    if (line.startsWith("Modified regular file ") || line.startsWith("Added regular file ") || line.startsWith("Removed regular file ")) {
+      const m = line.match(/(?:Modified|Added|Removed) regular file ([^:]+):/);
+      const cur = ensureCurrent(m ? m[1] : "changes");
+      cur.lines.push(line);
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const p = line.slice(4).trim();
+      const cur = current ?? ensureCurrent(p !== "/dev/null" ? p : "changes");
+      if (p !== "/dev/null" && cur.path === "changes") {
+        cur.path = p.replace(/^[ab]\//, "");
+      }
+      cur.lines.push(line);
+      continue;
+    }
+    const cur = current ?? ensureCurrent("changes");
+    cur.lines.push(line);
+    if (line.startsWith("+") && !line.startsWith("+++")) cur.adds += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) cur.dels += 1;
+  }
+  return files;
+}
+
+function TurnDiffDisclosure(props: {
+  diff: string;
+  opId?: string;
+  projectFree?: boolean;
+  onRewind: (opId?: string) => void;
+  onCommit?: () => void;
+  onOpenFile?: (path: string) => void;
+}) {
   const [open, setOpen] = createSignal(false);
+  const [expandedFile, setExpandedFile] = createSignal<string | null>(null);
+  const parsedFiles = createMemo(() => parseUnifiedDiffFiles(props.diff));
   const stats = createMemo(() => {
     let adds = 0;
     let dels = 0;
-    for (const line of props.diff.split("\n")) {
-      if (line.startsWith("+") && !line.startsWith("+++")) adds += 1;
-      else if (line.startsWith("-") && !line.startsWith("---")) dels += 1;
+    for (const f of parsedFiles()) {
+      adds += f.adds;
+      dels += f.dels;
     }
-    return { adds, dels };
+    return { adds, dels, count: parsedFiles().length };
   });
+
   return (
     <Show when={props.diff.trim().length > 0}>
       <div class="turn-diff-wrap">
@@ -120,43 +182,97 @@ function TurnDiffDisclosure(props: { diff: string; opId?: string; onRewind: (opI
             onClick={() => setOpen((v) => !v)}
           >
             <span class={`caret ${open() ? "open" : ""}`}>▸</span>
-            <span>Turn diff</span>
+            <span>
+              {stats().count === 1 ? "1 file changed" : `${stats().count} files changed`}
+            </span>
             <span class="diff-plus">+{stats().adds}</span>
-            <span class="diff-minus">-{stats().dels}</span>
+            <span class="diff-minus">−{stats().dels}</span>
           </button>
-          <button
-            type="button"
-            class="mini-btn"
-            title={
-              props.opId
-                ? `Restore jj operation ${props.opId}`
-                : "Discard working-tree edits back to HEAD"
-            }
-            onClick={() => props.onRewind(props.opId)}
-          >
-            {props.opId ? `↺ jj op ${props.opId.slice(0, 6)}` : "↺ Rewind"}
-          </button>
+          <div class="turn-diff-acts">
+            <Show when={!props.projectFree && props.onCommit}>
+              <button
+                type="button"
+                class="mini-btn"
+                title="Review & commit these changes"
+                onClick={() => props.onCommit?.()}
+              >
+                Commit
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="mini-btn"
+              title={
+                props.opId
+                  ? `Restore jj operation ${props.opId}`
+                  : "Discard working-tree edits back to HEAD"
+              }
+              onClick={() => props.onRewind(props.opId)}
+            >
+              {props.opId ? `↺ jj ${props.opId.slice(0, 6)}` : "↺ Rewind"}
+            </button>
+          </div>
         </div>
         <Show when={open()}>
-          <div class="turn-diff-box">
-            <For each={props.diff.split("\n").slice(0, 120)}>
-              {(line) => (
-                <div
-                  class={`diff-line ${
-                    line.startsWith("+++") || line.startsWith("---")
-                      ? "dl-file"
-                      : line.startsWith("@@")
-                        ? "dl-hunk"
-                        : line.startsWith("+")
-                          ? "dl-add"
-                          : line.startsWith("-")
-                            ? "dl-del"
-                            : "dl-ctx"
-                  }`}
-                >
-                  {line || " "}
-                </div>
-              )}
+          <div class="turn-diff-files">
+            <For each={parsedFiles()}>
+              {(f) => {
+                const isOpen = () => expandedFile() === f.path || parsedFiles().length === 1;
+                return (
+                  <div class="turn-diff-file-item">
+                    <div class="turn-diff-file-row">
+                      <button
+                        type="button"
+                        class="turn-diff-file-hit"
+                        onClick={() =>
+                          setExpandedFile((cur) => (cur === f.path ? null : f.path))
+                        }
+                      >
+                        <span class={`caret ${isOpen() ? "open" : ""}`}>▸</span>
+                        <span class="turn-diff-file-path">{f.path}</span>
+                        <span class="diff-plus">+{f.adds}</span>
+                        <span class="diff-minus">−{f.dels}</span>
+                      </button>
+                      <Show when={props.onOpenFile && f.path !== "changes"}>
+                        <button
+                          type="button"
+                          class="turn-diff-open-btn"
+                          title={`Open ${f.path} in Files pane`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onOpenFile?.(f.path);
+                          }}
+                        >
+                          Open
+                        </button>
+                      </Show>
+                    </div>
+                    <Show when={isOpen()}>
+                      <div class="turn-diff-box">
+                        <For each={f.lines.slice(0, 140)}>
+                          {(line) => (
+                            <div
+                              class={`diff-line ${
+                                line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
+                                  ? "dl-file"
+                                  : line.startsWith("@@")
+                                    ? "dl-hunk"
+                                    : line.startsWith("+")
+                                      ? "dl-add"
+                                      : line.startsWith("-")
+                                        ? "dl-del"
+                                        : "dl-ctx"
+                              }`}
+                            >
+                              {line || " "}
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                );
+              }}
             </For>
           </div>
         </Show>
@@ -193,6 +309,9 @@ export interface ThreadPaneProps {
   onRefreshUsage?: () => void;
   onOpenFileRef?: (path: string, line?: number) => void;
   onOpenProjectFiles?: (dir: string) => void;
+  onRunInTerminal?: (cmd: string) => void;
+  isCompareCandidate?: boolean;
+  onKeepCompareWinner?: () => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onNotify?: (msg: string) => void;
   onFocus: () => void;
@@ -250,8 +369,11 @@ function UserMessageBubble(props: {
   attachments?: ParsedAttachment[];
   onOpenFile?: (path: string, line: number) => void;
   onOpenImage?: (src: string, alt?: string) => void;
+  onSaveSnippet?: (name: string, body: string) => void;
 }) {
   const [expandedPasteIdx, setExpandedPasteIdx] = createSignal<number | null>(null);
+  const [savingSnippet, setSavingSnippet] = createSignal(false);
+  const [snippetName, setSnippetName] = createSignal("");
   const parsed = createMemo(() => {
     if (props.raw !== undefined) {
       return parseUserMessage(props.raw);
@@ -377,7 +499,62 @@ function UserMessageBubble(props: {
         </Show>
 
         <Show when={parsed().text.length > 0}>
-          <div class="msg-user-bubble">{parsed().text}</div>
+          <div class="msg-user-row">
+            <Show when={props.onSaveSnippet && !savingSnippet()}>
+              <button
+                type="button"
+                class="msg-snippet-btn"
+                title="Save this prompt as a reusable /snippet"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const sug = parsed()
+                    .text.toLowerCase()
+                    .replace(/[^a-z0-9\s]+/g, "")
+                    .trim()
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .join("-");
+                  setSnippetName(sug || "prompt");
+                  setSavingSnippet(true);
+                }}
+              >
+                / Save
+              </button>
+            </Show>
+            <div class="msg-user-bubble">{parsed().text}</div>
+          </div>
+          <Show when={savingSnippet()}>
+            <form
+              class="msg-snippet-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const n = snippetName().trim();
+                if (n) {
+                  props.onSaveSnippet?.(n, parsed().text);
+                  setSavingSnippet(false);
+                }
+              }}
+            >
+              <span class="msg-snippet-slash">/</span>
+              <input
+                class="msg-snippet-input"
+                type="text"
+                placeholder="snippet-name"
+                value={snippetName()}
+                autofocus
+                onInput={(e) => setSnippetName(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSavingSnippet(false);
+                }}
+              />
+              <button type="submit" class="mini-btn">
+                Save
+              </button>
+              <button type="button" class="mini-btn" onClick={() => setSavingSnippet(false)}>
+                Cancel
+              </button>
+            </form>
+          </Show>
         </Show>
       </div>
     </Show>
@@ -433,6 +610,86 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
+  const [outlineOpen, setOutlineOpen] = createSignal(false);
+  const [findOpen, setFindOpen] = createSignal(false);
+  const [findQuery, setFindQuery] = createSignal("");
+  const [findIdx, setFindIdx] = createSignal(0);
+  let findInputRef: HTMLInputElement | undefined;
+
+  const findMatches = createMemo(() => {
+    const q = findQuery().trim().toLowerCase();
+    if (!q) return [] as string[];
+    const ids: string[] = [];
+    const r = run();
+    const list = steps();
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const promptText = i === 0 ? r.prompt : s.prompt;
+      if (
+        (promptText || "").toLowerCase().includes(q) ||
+        (s.output || "").toLowerCase().includes(q) ||
+        (s.error || "").toLowerCase().includes(q)
+      ) {
+        ids.push(s.step_id);
+      }
+    }
+    return ids;
+  });
+
+  const scrollToTurn = (stepId: string) => {
+    if (!streamRef || !stepId) return;
+    const el = streamRef.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null;
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
+  const stepFindMatch = (delta: 1 | -1) => {
+    const matches = findMatches();
+    if (matches.length === 0) return;
+    const next = (findIdx() + delta + matches.length) % matches.length;
+    setFindIdx(next);
+    scrollToTurn(matches[next]);
+  };
+
+  createEffect(
+    () => ({ focused: props.focused, ov: props.overviewMode }),
+    ({ focused, ov }) => {
+      if (!focused || ov) return;
+      const onKey = (e: KeyboardEvent) => {
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          setFindOpen(true);
+          requestAnimationFrame(() => {
+            findInputRef?.focus();
+            findInputRef?.select();
+          });
+        } else if (e.key === "Escape" && findOpen()) {
+          setFindOpen(false);
+          setFindQuery("");
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    },
+  );
+
+  createEffect(
+    () => findMatches(),
+    (matches) => {
+      if (matches.length > 0) {
+        setFindIdx(0);
+        scrollToTurn(matches[0]);
+      }
+    },
+  );
+
+  const handleSaveSnippet = (name: string, body: string) => {
+    const saved = savePromptSnippet(name, body);
+    if (saved) {
+      props.onNotify?.(`Saved snippet /${saved.name}`);
+    }
+  };
   const [delegateOpen, setDelegateOpen] = createSignal(false);
   const [delRole, setDelRole] = createSignal("Reviewer");
   const [delPrompt, setDelPrompt] = createSignal("");
@@ -729,11 +986,12 @@ export function ThreadPane(props: ThreadPaneProps) {
       class={`thread-pane ${props.sideOf ? "side-pane" : ""} ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""} status-border-${run().status}`}
       onMouseDown={() => {
         if (projMenuOpen()) setProjMenuOpen(false);
+        if (outlineOpen()) setOutlineOpen(false);
         props.onFocus();
       }}
     >
       {/* Clean single-line T3 header with explicit status badge + Side Chat & Focus controls */}
-      <header class={`tp-header ${sideMenuOpen() || projMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+      <header class={`tp-header ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
           <Show when={!props.overviewMode && !props.zenFocused && props.onDragColumnStart}>
             <span
@@ -1017,7 +1275,85 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
 
         <Show when={!props.overviewMode}>
-          <div class={`tp-actions ${sideMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+          <div class={`tp-actions ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+            <Show when={props.isCompareCandidate && props.onKeepCompareWinner}>
+              <button
+                type="button"
+                class="icon-btn compare-win-btn"
+                title="Keep this model's answer and archive the other comparison threads"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onKeepCompareWinner?.();
+                }}
+              >
+                ★ Keep
+              </button>
+            </Show>
+            <Show when={steps().length >= 2}>
+              <div class="menu-anchor">
+                <button
+                  type="button"
+                  class={`icon-btn turns-outline-btn ${outlineOpen() ? "active" : ""}`}
+                  title="Jump to any turn in this thread"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setProjMenuOpen(false);
+                    setSettleOpen(false);
+                    setMoreMenuOpen(false);
+                    setOutlineOpen((v) => !v);
+                  }}
+                >
+                  <span>{steps().length}t</span>
+                  <IconChevronDown size={10} />
+                </button>
+                <Show when={outlineOpen()}>
+                  <div
+                    class="glass-menu turns-outline-popover"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <div class="ws-menu-head">
+                      <span class="menu-section-label">Jump to Turn</span>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          setOutlineOpen(false);
+                          setFindOpen(true);
+                          requestAnimationFrame(() => findInputRef?.focus());
+                        }}
+                      >
+                        ⌕ Find
+                      </button>
+                    </div>
+                    <div class="menu-list">
+                      <For each={steps()} keyed={(s) => s.step_id}>
+                        {(st, idx) => {
+                          const label = () => {
+                            const raw = idx() === 0 ? run().prompt : st().prompt;
+                            const clean = cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`);
+                            return clean.slice(0, 48) || `Turn ${idx() + 1}`;
+                          };
+                          return (
+                            <button
+                              type="button"
+                              class="menu-row"
+                              onClick={() => {
+                                setOutlineOpen(false);
+                                scrollToTurn(st().step_id);
+                              }}
+                            >
+                              <span class={statusDotClass(st().status)} />
+                              <span class="turn-outline-idx">#{idx() + 1}</span>
+                              <span class="menu-row-label">{label()}</span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
+                </Show>
+              </div>
+            </Show>
             <Show when={props.sideOf && latestOutputText()}>
               <button
                 type="button"
@@ -1265,6 +1601,19 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-row-label">Rename title</span>
                   </button>
                   <div class="menu-sep" />
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setFindOpen(true);
+                      requestAnimationFrame(() => findInputRef?.focus());
+                    }}
+                  >
+                    <span class="menu-glyph">⌕</span>
+                    <span class="menu-row-label">Find in thread</span>
+                    <kbd>⌘F</kbd>
+                  </button>
                   <button
                     type="button"
                     class="menu-row"
@@ -1568,6 +1917,63 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
+      {/* Inline Find-in-Thread Bar (Ctrl/Cmd+F) */}
+      <Show when={findOpen() && !props.overviewMode}>
+        <div class="tp-find-bar" onMouseDown={(e) => e.stopPropagation()}>
+          <input
+            ref={findInputRef}
+            class="tp-find-input"
+            type="text"
+            placeholder="Find in thread…"
+            value={findQuery()}
+            onInput={(e) => setFindQuery(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFindMatch(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                setFindOpen(false);
+                setFindQuery("");
+              }
+            }}
+          />
+          <Show when={findQuery().trim()}>
+            <span class="tp-find-count">
+              {findMatches().length > 0 ? `${findIdx() + 1} / ${findMatches().length}` : "0 matches"}
+            </span>
+          </Show>
+          <button
+            type="button"
+            class="icon-btn"
+            disabled={findMatches().length === 0}
+            title="Previous match (Shift+Enter)"
+            onClick={() => stepFindMatch(-1)}
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            disabled={findMatches().length === 0}
+            title="Next match (Enter)"
+            onClick={() => stepFindMatch(1)}
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            title="Close Find (Esc)"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery("");
+            }}
+          >
+            ×
+          </button>
+        </div>
+      </Show>
+
       {/* Calm Conversational Stream */}
       <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
         <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
@@ -1576,6 +1982,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               raw={run().prompt}
               onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
               onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+              onSaveSnippet={handleSaveSnippet}
             />
           </Show>
 
@@ -1598,13 +2005,22 @@ export function ThreadPane(props: ThreadPaneProps) {
               const setNote = (val: string) =>
                 setApprovalNotes((prev) => ({ ...prev, [step().step_id]: val }));
 
+              const isFindHit = () => {
+                const m = findMatches();
+                return m.length > 0 && m[findIdx()] === step().step_id;
+              };
+
               return (
-                <div class={`turn-block st-${step().status}`}>
+                <div
+                  data-turn-id={step().step_id}
+                  class={`turn-block st-${step().status} ${isFindHit() ? "find-hit-active" : ""}`}
+                >
                   <Show when={isSteer()}>
                     <UserMessageBubble
                       raw={step().prompt}
                       onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
                       onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+                      onSaveSnippet={handleSaveSnippet}
                     />
                   </Show>
 
@@ -1734,6 +2150,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           mono={step().kind === "shell"}
                           onOpenFile={props.onOpenFileRef}
                           onPreviewImage={props.onPreviewImage}
+                          onRunInTerminal={props.onRunInTerminal}
                         />
                       </div>
                       <Show when={!props.overviewMode && step().status !== "running"}>
@@ -1778,7 +2195,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <TurnDiffDisclosure
                       diff={step().diff_snapshot!}
                       opId={step().op_id}
+                      projectFree={props.projectFree}
                       onRewind={(opId) => props.onRewind(opId)}
+                      onCommit={() => void openShipDrawer()}
+                      onOpenFile={(path) => props.onOpenFileRef?.(path, 0)}
                     />
                   </Show>
                 </div>

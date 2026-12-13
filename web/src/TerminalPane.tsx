@@ -1,9 +1,23 @@
 import { Show, createEffect, createSignal } from "solid-js";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import "@xterm/xterm/css/xterm.css";
+import type { Terminal } from "@xterm/xterm";
 import { api } from "./api";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
+
+let xtermLoader: Promise<{
+  Terminal: typeof import("@xterm/xterm").Terminal;
+  FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+}> | null = null;
+
+function loadXterm() {
+  if (!xtermLoader) {
+    xtermLoader = Promise.all([
+      import("@xterm/xterm"),
+      import("@xterm/addon-fit"),
+      import("@xterm/xterm/css/xterm.css"),
+    ]).then(([xt, fit]) => ({ Terminal: xt.Terminal, FitAddon: fit.FitAddon }));
+  }
+  return xtermLoader;
+}
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   narrow: "⅓",
@@ -44,100 +58,111 @@ export function TerminalPane(props: TerminalPaneProps) {
     () => props.info.id,
     (termId) => {
       if (!hostRef) return;
-      const term = new Terminal({
-        cursorBlink: !props.overviewMode,
-        fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
-        fontSize: 13,
-        lineHeight: 1.38,
-        scrollback: 3000,
-        allowProposedApi: false,
-        theme: {
-          background: "#0c0e13",
-          foreground: "#e4e8f0",
-          cursor: "#7dd3fc",
-          cursorAccent: "#0c0e13",
-          selectionBackground: "rgba(125, 211, 252, 0.24)",
-          black: "#181b22",
-          red: "#fb7185",
-          green: "#34d399",
-          yellow: "#fbbf24",
-          blue: "#60a5fa",
-          magenta: "#c084fc",
-          cyan: "#7dd3fc",
-          white: "#e4e8f0",
-          brightBlack: "#525b6e",
-          brightRed: "#fda4af",
-          brightGreen: "#6ee7b7",
-          brightYellow: "#fcd34d",
-          brightBlue: "#93c5fd",
-          brightMagenta: "#d8b4fe",
-          brightCyan: "#bae6fd",
-          brightWhite: "#ffffff",
-        },
-      });
-      const fit = new FitAddon();
-      term.loadAddon(fit);
-      term.open(hostRef);
-      termInstance = term;
+      let disposed = false;
+      let cleanupFn: (() => void) | null = null;
 
-      // Defer fit slightly so container layout is settled
-      const syncSize = () => {
-        if (props.overviewMode) return;
-        try {
-          fit.fit();
-          if (term.cols > 0 && term.rows > 0) {
-            void api.terminalResize(termId, term.cols, term.rows).catch(() => {});
+      void loadXterm().then(({ Terminal: XTerm, FitAddon: XFit }) => {
+        if (disposed || !hostRef) return;
+        const term = new XTerm({
+          cursorBlink: !props.overviewMode,
+          fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
+          fontSize: 13,
+          lineHeight: 1.38,
+          scrollback: 3000,
+          allowProposedApi: false,
+          theme: {
+            background: "#0c0e13",
+            foreground: "#e4e8f0",
+            cursor: "#7dd3fc",
+            cursorAccent: "#0c0e13",
+            selectionBackground: "rgba(125, 211, 252, 0.24)",
+            black: "#181b22",
+            red: "#fb7185",
+            green: "#34d399",
+            yellow: "#fbbf24",
+            blue: "#60a5fa",
+            magenta: "#c084fc",
+            cyan: "#7dd3fc",
+            white: "#e4e8f0",
+            brightBlack: "#525b6e",
+            brightRed: "#fda4af",
+            brightGreen: "#6ee7b7",
+            brightYellow: "#fcd34d",
+            brightBlue: "#93c5fd",
+            brightMagenta: "#d8b4fe",
+            brightCyan: "#bae6fd",
+            brightWhite: "#ffffff",
+          },
+        });
+        const fit = new XFit();
+        term.loadAddon(fit);
+        term.open(hostRef);
+        termInstance = term;
+
+        // Defer fit slightly so container layout is settled
+        const syncSize = () => {
+          if (props.overviewMode) return;
+          try {
+            fit.fit();
+            if (term.cols > 0 && term.rows > 0) {
+              void api.terminalResize(termId, term.cols, term.rows).catch(() => {});
+            }
+          } catch {
+            // Ignore layout race
           }
-        } catch {
-          // Ignore layout race
+        };
+        requestAnimationFrame(syncSize);
+        setTimeout(syncSize, 120);
+
+        // Let Alt+... and Ctrl+Alt+... Niri compositor shortcuts pass through to window!
+        term.attachCustomKeyEventHandler((ev) => {
+          if (ev.altKey && !ev.metaKey) return false;
+          if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") return false;
+          return true;
+        });
+
+        const dataDisp = term.onData((data) => {
+          if (props.overviewMode || exited()) return;
+          void api.terminalInput(termId, data).catch(() => {});
+        });
+
+        const ro = new ResizeObserver(() => {
+          syncSize();
+        });
+        ro.observe(hostRef);
+
+        // Live SSE stream from native Dyn PTY (automatically replays recent ring buffer!)
+        const es = new EventSource(`/api/terminals/${encodeURIComponent(termId)}/stream`);
+        es.addEventListener("data", (msg) => {
+          try {
+            const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
+            if (parsed.data) term.write(parsed.data);
+          } catch {
+            // Ignore malformed chunk
+          }
+        });
+        es.addEventListener("exit", () => {
+          setExited(true);
+          props.onExited();
+          es.close();
+        });
+
+        if (props.focused && !props.overviewMode) {
+          setTimeout(() => term.focus(), 60);
         }
-      };
-      requestAnimationFrame(syncSize);
-      setTimeout(syncSize, 120);
 
-      // Let Alt+... and Ctrl+Alt+... Niri compositor shortcuts pass through to window!
-      term.attachCustomKeyEventHandler((ev) => {
-        if (ev.altKey && !ev.metaKey) return false;
-        if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") return false;
-        return true;
+        cleanupFn = () => {
+          ro.disconnect();
+          dataDisp.dispose();
+          es.close();
+          term.dispose();
+          termInstance = null;
+        };
       });
-
-      const dataDisp = term.onData((data) => {
-        if (props.overviewMode || exited()) return;
-        void api.terminalInput(termId, data).catch(() => {});
-      });
-
-      const ro = new ResizeObserver(() => {
-        syncSize();
-      });
-      ro.observe(hostRef);
-
-      // Live SSE stream from native Dyn PTY (automatically replays recent ring buffer!)
-      const es = new EventSource(`/api/terminals/${encodeURIComponent(termId)}/stream`);
-      es.addEventListener("data", (msg) => {
-        try {
-          const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
-          if (parsed.data) term.write(parsed.data);
-        } catch {
-          // Ignore malformed chunk
-        }
-      });
-      es.addEventListener("exit", () => {
-        setExited(true);
-        props.onExited();
-        es.close();
-      });
-
-      if (props.focused && !props.overviewMode) {
-        setTimeout(() => term.focus(), 60);
-      }
 
       return () => {
-        ro.disconnect();
-        dataDisp.dispose();
-        es.close();
-        term.dispose();
-        termInstance = null;
+        disposed = true;
+        cleanupFn?.();
       };
     },
   );

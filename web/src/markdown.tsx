@@ -1,51 +1,22 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import hljs from "highlight.js/lib/core";
-import bash from "highlight.js/lib/languages/bash";
-import c from "highlight.js/lib/languages/c";
-import cpp from "highlight.js/lib/languages/cpp";
-import css from "highlight.js/lib/languages/css";
-import diff from "highlight.js/lib/languages/diff";
-import go from "highlight.js/lib/languages/go";
-import javascript from "highlight.js/lib/languages/javascript";
-import json from "highlight.js/lib/languages/json";
-import lua from "highlight.js/lib/languages/lua";
-import markdown from "highlight.js/lib/languages/markdown";
-import python from "highlight.js/lib/languages/python";
-import rust from "highlight.js/lib/languages/rust";
-import sql from "highlight.js/lib/languages/sql";
-import typescript from "highlight.js/lib/languages/typescript";
-import xml from "highlight.js/lib/languages/xml";
-import yaml from "highlight.js/lib/languages/yaml";
 import { api } from "./api";
 import type { LabRunResponse } from "./types";
 
-hljs.registerLanguage("bash", bash);
-hljs.registerLanguage("sh", bash);
-hljs.registerLanguage("shell", bash);
-hljs.registerLanguage("c", c);
-hljs.registerLanguage("cpp", cpp);
-hljs.registerLanguage("css", css);
-hljs.registerLanguage("diff", diff);
-hljs.registerLanguage("go", go);
-hljs.registerLanguage("javascript", javascript);
-hljs.registerLanguage("js", javascript);
-hljs.registerLanguage("json", json);
-hljs.registerLanguage("lua", lua);
-hljs.registerLanguage("markdown", markdown);
-hljs.registerLanguage("md", markdown);
-hljs.registerLanguage("python", python);
-hljs.registerLanguage("py", python);
-hljs.registerLanguage("rust", rust);
-hljs.registerLanguage("rs", rust);
-hljs.registerLanguage("sql", sql);
-hljs.registerLanguage("typescript", typescript);
-hljs.registerLanguage("ts", typescript);
-hljs.registerLanguage("xml", xml);
-hljs.registerLanguage("html", xml);
-hljs.registerLanguage("yaml", yaml);
-hljs.registerLanguage("yml", yaml);
+let hlLoader: Promise<typeof import("./highlighter")> | null = null;
+let cachedHl: (typeof import("./highlighter")) | null = null;
+function loadHighlighter() {
+  if (!hlLoader) {
+    hlLoader = import("./highlighter").then((mod) => {
+      cachedHl = mod;
+      return mod;
+    });
+  }
+  return hlLoader;
+}
+
+const SHELL_LANGS = new Set(["sh", "bash", "zsh", "shell", "fish", "console"]);
 
 const RUNNABLE_LANG_MAP: Record<string, string> = {
   dyn: "dyn",
@@ -330,25 +301,30 @@ function SvgPreview(props: { code: string }) {
   );
 }
 
-function CodeBlock(props: { lang: string; text: string }) {
+function CodeBlock(props: {
+  lang: string;
+  text: string;
+  onRunInTerminal?: (cmd: string) => void;
+}) {
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
+  const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
+
+  createEffect(
+    () => hlReady(),
+    (ready) => {
+      if (ready) return;
+      void loadHighlighter().then(() => setHlReady(true));
+    },
+  );
 
   const labLang = () => RUNNABLE_LANG_MAP[props.lang.toLowerCase()] ?? "";
+  const isShell = () => SHELL_LANGS.has(props.lang.toLowerCase());
 
   const highlightedHtml = createMemo(() => {
-    try {
-      if (props.lang && hljs.getLanguage(props.lang)) {
-        return hljs.highlight(props.text, { language: props.lang, ignoreIllegals: true }).value;
-      }
-      if (props.text.length < 12000) {
-        return hljs.highlightAuto(props.text).value;
-      }
-    } catch {
-      // Fallback to plain escaped text
-    }
-    return "";
+    if (!hlReady() || !cachedHl) return "";
+    return cachedHl.highlightCode(props.text, props.lang);
   });
 
   const copy = () => {
@@ -384,6 +360,16 @@ function CodeBlock(props: { lang: string; text: string }) {
       <div class="md-code-bar">
         <span class="md-lang-tag">{props.lang || "code"}</span>
         <div class="md-bar-actions">
+          <Show when={isShell() && props.onRunInTerminal}>
+            <button
+              type="button"
+              class="md-run-btn term"
+              onClick={() => props.onRunInTerminal?.(props.text.trim())}
+              title="Run this command in a live Terminal pane in this project"
+            >
+              &gt;_ Terminal
+            </button>
+          </Show>
           <Show when={labLang()}>
             <button
               type="button"
@@ -447,6 +433,7 @@ export function RichText(props: {
   mono?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onPreviewImage?: (url: string, alt: string) => void;
+  onRunInTerminal?: (cmd: string) => void;
 }) {
   if (props.mono) {
     return (
@@ -486,7 +473,13 @@ export function RichText(props: {
             if (seg.lang === "svg" && seg.closed) {
               return <SvgPreview code={seg.text} />;
             }
-            return <CodeBlock lang={seg.lang} text={seg.text} />;
+            return (
+              <CodeBlock
+                lang={seg.lang}
+                text={seg.text}
+                onRunInTerminal={props.onRunInTerminal}
+              />
+            );
           }
           return (
             <div

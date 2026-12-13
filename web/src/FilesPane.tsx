@@ -1,7 +1,18 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import hljs from "highlight.js";
 import { api } from "./api";
 import type { ColumnWidthPreset, FileReadResponse, FileTreeEntry, LabRunResponse } from "./types";
+
+let filesHlMod: (typeof import("./highlighter")) | null = null;
+let filesHlPromise: Promise<typeof import("./highlighter")> | null = null;
+function ensureFilesHighlighter() {
+  if (!filesHlPromise) {
+    filesHlPromise = import("./highlighter").then((m) => {
+      filesHlMod = m;
+      return m;
+    });
+  }
+  return filesHlPromise;
+}
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   narrow: "⅓",
@@ -159,20 +170,19 @@ export function FilesPane(props: FilesPaneProps) {
 
   const labLang = createMemo(() => EXT_TO_LAB[extOf(selectedPath())] ?? "");
 
+  const [hlReady, setHlReady] = createSignal(Boolean(filesHlMod));
+  createEffect(
+    () => hlReady(),
+    (ready) => {
+      if (!ready) void ensureFilesHighlighter().then(() => setHlReady(true));
+    },
+  );
+
   const highlightedLines = createMemo(() => {
     const fd = fileData();
     if (!fd || fd.binary || !fd.content) return [];
     const ext = extOf(fd.path);
-    let html = "";
-    try {
-      if (ext && hljs.getLanguage(ext)) {
-        html = hljs.highlight(fd.content, { language: ext, ignoreIllegals: true }).value;
-      } else if (fd.content.length < 40000) {
-        html = hljs.highlightAuto(fd.content).value;
-      }
-    } catch {
-      html = "";
-    }
+    const html = hlReady() && filesHlMod ? filesHlMod.highlightCode(fd.content, ext) : "";
     if (!html) {
       return fd.content.split("\n").map((line) => ({ raw: line, html: "" }));
     }

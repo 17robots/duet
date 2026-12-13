@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconBranch, IconCommand, IconFileCode, IconPaperclip, IconSparkles } from "./icons";
+import { type PromptSnippet, loadPromptSnippets } from "./snippets";
 import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 
 export type BuiltinSlashCommand =
@@ -350,6 +351,7 @@ function detectTrigger(text: string, caret: number): MentionTrigger | null {
 
 type MentionItem =
   | { kind: "builtin"; key: string; name: string; sub: string; hint?: string; cmd: BuiltinCommandDef }
+  | { kind: "snippet"; key: string; name: string; sub: string; snippet: PromptSnippet }
   | { kind: "command"; key: string; name: string; sub: string; source: string; cmd: CommandInfo }
   | { kind: "skill"; key: string; name: string; sub: string; source: string; skill: SkillInfo }
   | { kind: "file"; key: string; name: string; sub: string; file: FileTreeEntry };
@@ -375,7 +377,17 @@ export function MentionComposer(props: MentionComposerProps) {
   const [files, setFiles] = createSignal<FileTreeEntry[]>([]);
   const [skills, setSkills] = createSignal<SkillInfo[]>([]);
   const [commands, setCommands] = createSignal<CommandInfo[]>([]);
+  const [snippets, setSnippets] = createSignal<PromptSnippet[]>(loadPromptSnippets());
   const [trigger, setTrigger] = createSignal<MentionTrigger | null>(null);
+
+  createEffect(
+    () => true,
+    () => {
+      const onChange = () => setSnippets(loadPromptSnippets());
+      window.addEventListener("duet:snippets-changed", onChange);
+      return () => window.removeEventListener("duet:snippets-changed", onChange);
+    },
+  );
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [dragActive, setDragActive] = createSignal(false);
   const [histIdx, setHistIdx] = createSignal(-1);
@@ -495,6 +507,19 @@ export function MentionComposer(props: MentionComposerProps) {
           cmd: c,
         });
       }
+      // 2. Saved prompt snippets (/snippet)
+      const matchedSnippets = snippets().filter(
+        (sn) => !q || sn.name.toLowerCase().includes(q) || sn.body.toLowerCase().includes(q),
+      );
+      for (const sn of matchedSnippets.slice(0, 8)) {
+        out.push({
+          kind: "snippet",
+          key: `snippet:${sn.name}`,
+          name: `/${sn.name}`,
+          sub: sn.body.replace(/\s+/g, " ").slice(0, 68),
+          snippet: sn,
+        });
+      }
       // 3. Skills (SKILL.md)
       const matchedSkills = skills().filter(
         (s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
@@ -557,6 +582,14 @@ export function MentionComposer(props: MentionComposerProps) {
         props.onBuiltinCommand?.(cmdId, arg);
         return;
       }
+      const sn = snippets().find((s) => s.name.toLowerCase() === m[1].toLowerCase());
+      if (sn) {
+        const extra = (m[2] ?? "").trim();
+        props.onValueChange(extra ? `${sn.body}\n\n${extra}` : sn.body);
+        setTrigger(null);
+        queueMicrotask(() => props.onSubmit());
+        return;
+      }
     }
     props.onSubmit();
   };
@@ -577,6 +610,22 @@ export function MentionComposer(props: MentionComposerProps) {
       }
       props.onValueChange("");
       props.onBuiltinCommand?.(item.cmd.id, cleaned);
+      return;
+    }
+
+    if (item.kind === "snippet") {
+      const body = item.snippet.body;
+      const next = tr ? cur.slice(0, tr.start) + body + cur.slice(tr.end) : body;
+      props.onValueChange(next);
+      setTrigger(null);
+      setSelectedIdx(0);
+      const nextCaret = (tr ? tr.start : 0) + body.length;
+      setTimeout(() => {
+        if (taRef) {
+          taRef.focus();
+          taRef.selectionStart = taRef.selectionEnd = nextCaret;
+        }
+      }, 10);
       return;
     }
 
@@ -882,9 +931,11 @@ export function MentionComposer(props: MentionComposerProps) {
                           ? "file"
                           : item.kind === "builtin"
                             ? "cmd"
-                            : item.kind === "command"
-                              ? item.source
-                              : "skill"}
+                            : item.kind === "snippet"
+                              ? "snippet"
+                              : item.kind === "command"
+                                ? item.source
+                                : "skill"}
                       </span>
                     }
                   >

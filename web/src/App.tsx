@@ -17,6 +17,7 @@ import {
   IconPlus,
   IconSettings,
   IconTerminal,
+  ProviderIcon,
 } from "./icons";
 import {
   KEYBIND_DEFS,
@@ -35,7 +36,7 @@ import {
   buildTaggedPrompt,
   cleanPromptText,
 } from "./MentionMenu";
-import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
+import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
@@ -254,6 +255,9 @@ export function App() {
   const [quickLaunchMode, setQuickLaunchMode] = createSignal("");
   const [quickLaunchBackground, setQuickLaunchBackground] = createSignal(false);
   const [quickLaunchSending, setQuickLaunchSending] = createSignal(false);
+  const [quickCompareMode, setQuickCompareMode] = createSignal(false);
+  const [quickCompareKeys, setQuickCompareKeys] = createSignal<string[]>([]);
+  const [compareGroups, setCompareGroups] = createSignal<Record<string, string[]>>({});
   const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
@@ -1530,6 +1534,123 @@ export function App() {
     () => attentionRuns().filter((item) => item.prio <= 3).length,
   );
 
+  // Live window <title> + dynamic SVG favicon badge (desktop PWA feel)
+  createEffect(
+    () => ({
+      running: globalStatusCounts().running,
+      approval: globalStatusCounts().approval,
+      unread: unreadRunIds().length,
+    }),
+    ({ running, approval, unread }) => {
+      if (approval > 0) {
+        document.title = `⚡ ${approval} approval · duet`;
+      } else if (running > 0) {
+        document.title = `● ${running} running · duet`;
+      } else if (unread > 0) {
+        document.title = `(${unread}) duet`;
+      } else {
+        document.title = "duet";
+      }
+
+      const badgeColor =
+        approval > 0
+          ? "#fbbf24"
+          : running > 0
+            ? "#38bdf8"
+            : unread > 0
+              ? "#34d399"
+              : "";
+      const badgeSvg = badgeColor
+        ? `<circle cx="51" cy="13" r="10" fill="${badgeColor}" stroke="#0d1118" stroke-width="3" />`
+        : "";
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0d1118"/><rect x="2" y="2" width="60" height="60" rx="14" fill="none" stroke="#7dd3fc" stroke-opacity="0.32" stroke-width="2"/><text x="32" y="45" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif" font-size="38" font-weight="700" fill="#7dd3fc">d</text>${badgeSvg}</svg>`;
+      let link = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+      if (!link) {
+        link = document.createElement("link");
+        link.rel = "icon";
+        document.head.appendChild(link);
+      }
+      link.type = "image/svg+xml";
+      link.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    },
+  );
+
+  const comparePresets = createMemo(() => {
+    const out: Array<{ key: string; provider: string; model: string; label: string; kind: string }> = [];
+    const list = providers().filter((p) => p.available && p.kind !== "mock");
+    for (const p of list) {
+      const models = (MODEL_OPTIONS[p.id] ?? []).filter((m) => m.id).slice(0, 2);
+      if (models.length > 0) {
+        for (const m of models) {
+          out.push({
+            key: `${p.id}::${m.id}`,
+            provider: p.id,
+            model: m.id,
+            label: m.label,
+            kind: p.kind,
+          });
+        }
+      } else {
+        out.push({
+          key: `${p.id}::`,
+          provider: p.id,
+          model: "",
+          label: p.label,
+          kind: p.kind,
+        });
+      }
+    }
+    return out;
+  });
+
+  const toggleComparePreset = (key: string) => {
+    setQuickCompareKeys((prev) => {
+      if (prev.includes(key)) return prev.filter((k) => k !== key);
+      if (prev.length >= 3) return [...prev.slice(1), key];
+      return [...prev, key];
+    });
+  };
+
+  const findCompareGroupForRun = (runId: string): string | null => {
+    for (const [gid, ids] of Object.entries(compareGroups())) {
+      if (ids.includes(runId)) return gid;
+    }
+    return null;
+  };
+
+  const keepCompareWinner = (winnerRunId: string, ws = activeWorkspace()) => {
+    const gid = findCompareGroupForRun(winnerRunId);
+    if (!gid) return;
+    const members = compareGroups()[gid] ?? [];
+    const losers = members.filter((id) => id !== winnerRunId);
+    for (const lid of losers) {
+      void api.archiveRun(lid).catch(() => {});
+      markRunRead(lid);
+    }
+    if (losers.length > 0) {
+      const loserSet = new Set(losers);
+      setRuns((prev) => prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true } : r)));
+      setColumnsByWs((prev) => {
+        const list = (prev[ws] ?? [])
+          .map((c) => {
+            if (c.runIds.includes(winnerRunId)) {
+              return { ...c, width: appearance().defaultChatWidth };
+            }
+            const rem = c.runIds.filter((id) => !loserSet.has(id));
+            return rem.length > 0 ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) } : null;
+          })
+          .filter((c): c is NiriColumn => c !== null);
+        return { ...prev, [ws]: list };
+      });
+    }
+    setCompareGroups((prev) => {
+      const next = { ...prev };
+      delete next[gid];
+      return next;
+    });
+    showToast(`Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`);
+  };
+
   const jumpToNextAttention = () => {
     const list = attentionRuns();
     if (list.length === 0) {
@@ -1588,6 +1709,58 @@ export function App() {
     try {
       const fullPrompt = await buildTaggedPrompt(raw, tags, targetDir);
       ensureWorkspaceRegistered(targetWs);
+
+      // Multi-Model Side-by-Side Compare Arena
+      if (quickCompareMode()) {
+        const chosenKeys = quickCompareKeys();
+        const presets = comparePresets();
+        const targets = presets.filter((p) => chosenKeys.includes(p.key));
+        if (targets.length < 2) {
+          showError("Pick at least 2 models to compare side-by-side.");
+          return;
+        }
+        const created = await Promise.all(
+          targets.map((t) =>
+            api.createRun({
+              workspace: targetWs,
+              workflow: "quick",
+              prompt: fullPrompt,
+              provider: t.provider,
+              model: t.model,
+              cwd: targetDir,
+              thread_kind: "main",
+              effort: quickLaunchEffort() || defaultEffortSetting(),
+              mode: quickLaunchMode() || defaultModeSetting(),
+            }),
+          ),
+        );
+        const colW: ColumnWidthPreset = created.length >= 3 ? "narrow" : "half";
+        const newCols: NiriColumn[] = [];
+        setDetailsMap((prev) => {
+          const next = { ...prev };
+          for (const r of created) next[r.run.id] = r;
+          return next;
+        });
+        for (const r of created) {
+          newCols.push({ id: makeColId(), runIds: [r.run.id], activePane: 0, width: colW });
+        }
+        setColumnsByWs((prev) => ({
+          ...prev,
+          [targetWs]: [...(prev[targetWs] ?? []), ...newCols],
+        }));
+        const gid = `cmp-${Date.now()}`;
+        setCompareGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
+        setQuickLaunchPrompt("");
+        setQuickLaunchTags([]);
+        if (!keepOpen) setQuickLaunchOpen(false);
+        setActiveWorkspace(targetWs);
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        if (newCols[0]) focusColumn(newCols[0].id, targetWs);
+        await refreshRunsAndUsage();
+        return;
+      }
+
       const prov = quickLaunchProvider() || defaultProvider();
       rememberWsModelPref(targetWs, {
         provider: prov,
@@ -3808,6 +3981,13 @@ export function App() {
                       setZenFocusMode(false);
                       spawnFilesColumn(ws(), dir);
                     }}
+                    onRunInTerminal={(cmd) => {
+                      setZenFocusMode(false);
+                      const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws()) || ".";
+                      void spawnTerminalColumn(ws(), dir, "", cmd);
+                    }}
+                    isCompareCandidate={Boolean(findCompareGroupForRun(rid()))}
+                    onKeepCompareWinner={() => keepCompareWinner(rid(), ws())}
                     onPreviewImage={(url, name) => setLightboxImage({ url, name })}
                     onNotify={(msg) => showToast(msg)}
                     onFocus={() => focusPane(col().id, paneIdx(), ws())}
@@ -5745,8 +5925,71 @@ export function App() {
                   }}
                 </For>
               </div>
-              <span class="ql-tab-hint">Tab · Esc</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <Show when={comparePresets().length >= 2}>
+                  <button
+                    type="button"
+                    class={`ql-ws-pill compare-toggle ${quickCompareMode() ? "active" : ""}`}
+                    title="Send the same prompt to 2–3 models side-by-side"
+                    onClick={() => {
+                      const next = !quickCompareMode();
+                      setQuickCompareMode(next);
+                      if (next && quickCompareKeys().length < 2) {
+                        // Pick first 2 distinct providers by default
+                        const seenProv = new Set<string>();
+                        const picked: string[] = [];
+                        for (const p of comparePresets()) {
+                          if (!seenProv.has(p.provider)) {
+                            seenProv.add(p.provider);
+                            picked.push(p.key);
+                          }
+                          if (picked.length === 2) break;
+                        }
+                        if (picked.length < 2) {
+                          for (const p of comparePresets()) {
+                            if (!picked.includes(p.key)) picked.push(p.key);
+                            if (picked.length === 2) break;
+                          }
+                        }
+                        setQuickCompareKeys(picked);
+                      }
+                    }}
+                  >
+                    ⚔ Compare
+                  </button>
+                </Show>
+                <span class="ql-tab-hint">Tab · Esc</span>
+              </div>
             </div>
+
+            <Show when={quickCompareMode()}>
+              <div class="ql-compare-bar">
+                <span class="ql-compare-label">Models ({quickCompareKeys().length}/3)</span>
+                <div class="ql-compare-chips">
+                  <For each={comparePresets()} keyed={(p) => p.key}>
+                    {(preset) => {
+                      const checked = () => quickCompareKeys().includes(preset().key);
+                      return (
+                        <button
+                          type="button"
+                          class={`ql-compare-chip ${checked() ? "active" : ""}`}
+                          onClick={() => toggleComparePreset(preset().key)}
+                        >
+                          <ProviderIcon
+                            provider={preset().provider}
+                            kind={preset().kind}
+                            model={preset().model}
+                            preferModel={Boolean(preset().model)}
+                            size={12}
+                          />
+                          <span>{preset().label}</span>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </div>
+            </Show>
 
             <form
               class="tp-composer ql-composer"
@@ -5769,15 +6012,17 @@ export function App() {
                 onSubmit={() => void submitQuickLaunch(false)}
               />
               <div class="tp-composer-foot">
-                <ModelPicker
-                  providers={providers()}
-                  provider={quickLaunchProvider() || defaultProvider()}
-                  model={quickLaunchModel()}
-                  onChange={(prov, mod) => {
-                    setQuickLaunchProvider(prov);
-                    setQuickLaunchModel(mod);
-                  }}
-                />
+                <Show when={!quickCompareMode()}>
+                  <ModelPicker
+                    providers={providers()}
+                    provider={quickLaunchProvider() || defaultProvider()}
+                    model={quickLaunchModel()}
+                    onChange={(prov, mod) => {
+                      setQuickLaunchProvider(prov);
+                      setQuickLaunchModel(mod);
+                    }}
+                  />
+                </Show>
                 <EffortModePicker
                   mode={quickLaunchMode() || defaultModeSetting()}
                   effort={quickLaunchEffort() || defaultEffortSetting()}
@@ -5809,9 +6054,17 @@ export function App() {
                 <button
                   type="submit"
                   class="send-btn primary"
-                  disabled={(!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) || quickLaunchSending()}
+                  disabled={
+                    (!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) ||
+                    quickLaunchSending() ||
+                    (quickCompareMode() && quickCompareKeys().length < 2)
+                  }
                 >
-                  {quickLaunchSending() ? "…" : "Spin up ↵"}
+                  {quickLaunchSending()
+                    ? "…"
+                    : quickCompareMode()
+                      ? `Compare ${quickCompareKeys().length} ↵`
+                      : "Spin up ↵"}
                 </button>
               </div>
             </form>

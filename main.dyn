@@ -12,14 +12,95 @@ use "core/parse"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
+use "std/fs"
 use "std/process"
+use "std/thread"
+use "std/thread/posix"
 use "std/time"
+
+struct LaunchAppArgs {
+  port: u16,
+  frameless: bool,
+}
+
+fn launch_desktop_app_entry(args: *LaunchAppArgs) {
+  time.sleep(450 * time.Millisecond)
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  url := strings.format(arena, "http://127.0.0.1:{}", args.port)
+  env := inherit_environment(arena)
+  dev_null := fs.open("/dev/null") catch {
+    break fs.File{}
+  }
+  redir := process.Redirect{}
+  if fs.is_open(&dev_null) {
+    redir = process.redirect(dev_null.descriptor)
+  }
+  defer {
+    if fs.is_open(&dev_null) { fs.close(&dev_null) }
+  }
+
+  if args.frameless {
+    browsers: [6][]const u8 = ["chromium", "chromium-browser", "google-chrome", "brave", "brave-browser", "vivaldi"]
+    for name in browsers {
+      empty_b: []u8
+      exe := process.find_executable(arena, name) catch { break empty_b }
+      if exe.len == 0 { continue }
+      app_flag := strings.format(arena, "--app={}", url)
+      argv: [2][]const u8 = [exe, app_flag]
+      _ = process.spawn(
+        arena,
+        exe,
+        argv[..],
+        process.Options{
+          input: redir,
+          output: redir,
+          error: redir,
+          environment: env,
+          group: true,
+        },
+      ) catch { continue }
+      return
+    }
+  }
+
+  openers: [2][]const u8 = ["xdg-open", "open"]
+  for opener in openers {
+    empty_b: []u8
+    exe := process.find_executable(arena, opener) catch { break empty_b }
+    if exe.len == 0 { continue }
+    argv: [2][]const u8 = [exe, url]
+    _ = process.spawn(
+      arena,
+      exe,
+      argv[..],
+      process.Options{
+        input: redir,
+        output: redir,
+        error: redir,
+        environment: env,
+        group: true,
+      },
+    ) catch { continue }
+    return
+  }
+}
+
+fn spawn_desktop_app(port: u16, frameless: bool) {
+  la_arena := mem.arena_alloc(0)
+  largs := mem.push<LaunchAppArgs>(la_arena)
+  largs.* = LaunchAppArgs{ port: port, frameless: frameless }
+  _ = posix.spawn<LaunchAppArgs>(la_arena, launch_desktop_app_entry, largs, thread.SpawnOptions{}) catch {
+    return
+  }
+}
 
 fn print_usage() {
   console.println("duet — fluid local multi-agent orchestrator (Dyn + DCF + Solid 2.0)")
   console.println("")
   console.println("Usage:")
-  console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist]")
+  console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--app | --open]")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -225,6 +306,8 @@ fn main() i32 {
   config_path: []const u8 = "duet.dcf"
   web_dir: []const u8 = "web/dist"
   port_override: u16 = 0
+  launch_app := false
+  launch_open := false
 
   idx: usize = 2
   for idx < program.args.len {
@@ -241,6 +324,12 @@ fn main() i32 {
         port_override = #cast(u16, parsed)
       }
       idx += 2
+    } else if bytes.equal(a, "--app") {
+      launch_app = true
+      idx += 1
+    } else if bytes.equal(a, "--open") {
+      launch_open = true
+      idx += 1
     } else {
       idx += 1
     }
@@ -273,6 +362,9 @@ fn main() i32 {
   if bytes.equal(sub, "serve") {
     port := eng.config.port
     if port_override > 0 { port = port_override }
+    if launch_app || launch_open {
+      spawn_desktop_app(port, launch_app)
+    }
     run_http_server(eng, port) catch err {
       console.eprintln("duet serve: {}", err)
       return 1

@@ -9168,3 +9168,294 @@ kbd {
 .shortcuts-row .kbd {
   flex-shrink: 0;
 }
+
+/* ============================================================
+   PER-TURN CHANGED-FILES CARD, FIND BAR, TURN OUTLINE, SNIPPETS & COMPARE ARENA
+   ============================================================ */
+
+.turn-diff-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.turn-diff-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.turn-diff-file-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+}
+
+.turn-diff-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 6px;
+  min-height: 28px;
+}
+
+.turn-diff-file-hit {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 4px 0;
+  text-align: left;
+}
+
+.turn-diff-file-hit:hover {
+  color: var(--text);
+}
+
+.turn-diff-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-diff-open-btn {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.turn-diff-open-btn:hover {
+  opacity: 1;
+  color: var(--accent);
+  border-color: rgba(125, 211, 252, 0.4);
+}
+
+/* Inline Find-in-Thread Bar */
+.tp-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2, #141720);
+  flex-shrink: 0;
+}
+
+.tp-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.tp-find-input:focus {
+  border-color: rgba(125, 211, 252, 0.5);
+}
+
+.tp-find-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.turn-block.find-hit-active {
+  border-radius: 10px;
+  box-shadow: inset 2px 0 0 var(--accent);
+  padding-left: 8px;
+}
+
+/* Turn Jump Outline */
+.turns-outline-btn {
+  gap: 3px;
+  padding: 0 7px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.turns-outline-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 264px;
+  max-height: 300px;
+  overflow-y: auto;
+  z-index: 65;
+}
+
+.turn-outline-idx {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+/* User Message Save /snippet button */
+.msg-user-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.msg-snippet-btn {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.msg-user:hover .msg-snippet-btn,
+.msg-snippet-btn:focus-visible {
+  opacity: 1;
+}
+
+.msg-snippet-btn:hover {
+  color: var(--accent);
+  border-color: rgba(125, 211, 252, 0.4);
+}
+
+.msg-snippet-form {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.msg-snippet-slash {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.msg-snippet-input {
+  width: 132px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  outline: none;
+}
+
+.msg-snippet-input:focus {
+  border-color: rgba(125, 211, 252, 0.55);
+}
+
+/* Multi-Model Compare Arena */
+.ql-compare-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.ql-compare-label {
+  font-size: 10.5px;
+  font-weight: 560;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+}
+
+.ql-compare-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ql-compare-chip {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.ql-compare-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ql-compare-chip.active {
+  border-color: rgba(125, 211, 252, 0.55);
+  background: rgba(125, 211, 252, 0.14);
+  color: var(--text);
+  font-weight: 560;
+}
+
+.compare-win-btn {
+  padding: 0 8px;
+  border-color: rgba(52, 211, 153, 0.36);
+  background: rgba(52, 211, 153, 0.12);
+  color: #a7f3d0;
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.compare-win-btn:hover {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(52, 211, 153, 0.2);
+  color: #ecfdf5;
+}
+
+.md-run-btn.term {
+  border-color: rgba(125, 211, 252, 0.32);
+  color: var(--accent);
+}
+
+[data-theme="paper"] .turn-diff-file-item {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+[data-theme="paper"] .tp-find-bar {
+  background: #f8fafc;
+}
+
+[data-theme="paper"] .compare-win-btn {
+  color: #059669;
+  background: rgba(16, 185, 129, 0.1);
+}
