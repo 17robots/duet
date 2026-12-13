@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { RichText } from "./markdown";
+import { ModelPicker } from "./ModelPicker";
 import type {
   ColumnWidthPreset,
   EventRecord,
@@ -30,6 +31,7 @@ export function statusMeta(status: string): { label: string; cls: string; icon: 
   if (status === "cancelled") return { label: "Stopped", cls: "muted", icon: "■" };
   if (status === "files") return { label: "Files", cls: "muted", icon: "" };
   if (status === "diff") return { label: "Git / PR", cls: "ok", icon: "" };
+  if (status === "preview") return { label: "Preview", cls: "ok", icon: "" };
   if (status === "shell") return { label: "Shell", cls: "ok", icon: "" };
   return { label: "Draft", cls: "muted", icon: "" };
 }
@@ -493,35 +495,15 @@ export function ThreadPane(props: ThreadPaneProps) {
               }}
             />
             <div class="tp-composer-foot">
-              <select
-                class="tp-provider-select"
-                value={composerProvider()}
-                onChange={(e) => {
-                  setComposerProvider(e.currentTarget.value);
-                  setComposerModel("");
+              <ModelPicker
+                providers={props.providers}
+                provider={composerProvider()}
+                model={composerModel()}
+                onChange={(prov, mod) => {
+                  setComposerProvider(prov);
+                  setComposerModel(mod);
                 }}
-              >
-                <For each={props.providers} keyed={(p) => p.id}>
-                  {(p) => (
-                    <option value={p().id}>
-                      {p().available ? "● " : "○ "}
-                      {p().label}
-                    </option>
-                  )}
-                </For>
-              </select>
-              <Show when={modelChoices().length > 1}>
-                <select
-                  class="tp-provider-select"
-                  title="Model override"
-                  value={composerModel()}
-                  onChange={(e) => setComposerModel(e.currentTarget.value)}
-                >
-                  <For each={modelChoices()}>
-                    {(m) => <option value={m}>{m || "Default model"}</option>}
-                  </For>
-                </select>
-              </Show>
+              />
               <div class="spacer" />
               <button
                 type="submit"

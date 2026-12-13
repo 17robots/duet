@@ -1,5 +1,6 @@
 import type {
   BootstrapResponse,
+  ConfigResponse,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
@@ -10,6 +11,7 @@ import type {
   ProviderStatus,
   RunDetailResponse,
   RunRecord,
+  SaveConfigResponse,
   TerminalInfo,
   ValidateWorkflowResponse,
   WorkflowFileInfo,
@@ -160,4 +162,10 @@ export const api = {
     jsonFetch<PrDetailResponse>(
       `/api/prs/${encodeURIComponent(number)}?dir=${encodeURIComponent(dir)}`,
     ),
+  configGet: () => jsonFetch<ConfigResponse>("/api/config"),
+  configSave: (source: string) =>
+    jsonFetch<SaveConfigResponse>("/api/config", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    }),
 };

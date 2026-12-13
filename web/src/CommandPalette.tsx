@@ -121,6 +121,8 @@ export interface CommandPaletteProps {
   onSpawnTerminal: () => void;
   onSpawnFiles: () => void;
   onSpawnDiff: () => void;
+  onSpawnPreview: () => void;
+  onOpenSettings: () => void;
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
   onCycleWidth: () => void;
@@ -266,6 +268,28 @@ export function CommandPalette(props: CommandPaletteProps) {
         run: () => {
           props.onClose();
           props.onSpawnDiff();
+        },
+      },
+      {
+        id: "act-preview",
+        group: "Actions",
+        title: "Open Live Dev Preview",
+        sub: "Preview localhost dev servers (5173, 3000, 8080…) with viewport presets",
+        shortcut: "Alt+V",
+        run: () => {
+          props.onClose();
+          props.onSpawnPreview();
+        },
+      },
+      {
+        id: "act-settings",
+        group: "Actions",
+        title: "Open Settings",
+        sub: "Workspace project roots, providers & models, duet.dcf config, keybindings",
+        shortcut: "Alt+,",
+        run: () => {
+          props.onClose();
+          props.onOpenSettings();
         },
       },
       {

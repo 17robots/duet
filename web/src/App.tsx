@@ -3,8 +3,11 @@ import { api } from "./api";
 import { CommandPalette } from "./CommandPalette";
 import { DiffPane } from "./DiffPane";
 import { FilesPane } from "./FilesPane";
+import { ModelPicker } from "./ModelPicker";
+import { PreviewPane } from "./PreviewPane";
+import { SettingsModal } from "./SettingsModal";
 import { TerminalPane } from "./TerminalPane";
-import { MODEL_PRESETS, ThreadPane, statusMeta } from "./ThreadColumn";
+import { ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
   ColumnWidthPreset,
   EventRecord,
@@ -25,6 +28,7 @@ interface SavedLayout {
   activeWorkspace: string;
   columnsByWs: Record<string, NiriColumn[]>;
   focusedColByWs: Record<string, string>;
+  workspaceDirs?: Record<string, string>;
 }
 
 function loadSavedLayout(): SavedLayout | null {
@@ -95,10 +99,14 @@ export function App() {
   const [focusedColByWs, setFocusedColByWs] = createSignal<Record<string, string>>(
     savedLayout?.focusedColByWs ?? {},
   );
+  const [workspaceDirs, setWorkspaceDirs] = createSignal<Record<string, string>>(
+    savedLayout?.workspaceDirs ?? { main: ".", review: "." },
+  );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
   const [filesPanesMap, setFilesPanesMap] = createSignal<Record<string, { dir: string }>>({});
   const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
+  const [previewPanesMap, setPreviewPanesMap] = createSignal<Record<string, { url: string }>>({});
 
   // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
@@ -107,7 +115,11 @@ export function App() {
   // Named Workspace Switcher / Creator Popover
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
   const [newWsName, setNewWsName] = createSignal("");
+  const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
+
+  // Settings Modal
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   // Drag-and-Drop in Overview
   const [dragging, setDragging] = createSignal<DragPayload | null>(null);
@@ -202,7 +214,9 @@ export function App() {
     }
   };
 
-  const createAndSwitchWorkspace = (rawName: string) => {
+  const workspaceDirOf = (ws: string) => (workspaceDirs()[ws] ?? ".").trim() || ".";
+
+  const createAndSwitchWorkspace = (rawName: string, rawDir = "") => {
     const clean = rawName
       .trim()
       .toLowerCase()
@@ -210,9 +224,13 @@ export function App() {
       .replace(/^-+|-+$/g, "");
     const name = clean || `ws-${workspaces().length + 1}`;
     ensureWorkspaceRegistered(name);
+    if (rawDir.trim()) {
+      setWorkspaceDirs((prev) => ({ ...prev, [name]: rawDir.trim() }));
+    }
     setActiveWorkspace(name);
     setWsMenuOpen(false);
     setNewWsName("");
+    setNewWsDir("");
     setOverviewMode(false);
     setZenFocusMode(false);
     const existing = columnsByWs()[name] ?? [];
@@ -227,7 +245,8 @@ export function App() {
     id.startsWith("draft-") ||
     id.startsWith("term-") ||
     id.startsWith("files-") ||
-    id.startsWith("diff-");
+    id.startsWith("diff-") ||
+    id.startsWith("preview-");
 
   const ensureRunDetail = async (runId: string) => {
     if (!runId || isVirtualPaneId(runId)) return;
@@ -239,10 +258,11 @@ export function App() {
     }
   };
 
-  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd = ".") => {
+  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd?: string) => {
     ensureWorkspaceRegistered(ws);
+    const dir = cwd ?? workspaceDirOf(ws);
     try {
-      const info = await api.createTerminal({ cwd, cols: 90, rows: 30 });
+      const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30 });
       const colId = makeColId();
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
       setColumnsByWs((prev) => {
@@ -268,11 +288,12 @@ export function App() {
     }
   };
 
-  const spawnFilesColumn = (ws = activeWorkspace(), dir = ".") => {
+  const spawnFilesColumn = (ws = activeWorkspace(), dir?: string) => {
     ensureWorkspaceRegistered(ws);
+    const resolvedDir = dir ?? workspaceDirOf(ws);
     const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
-    setFilesPanesMap((prev) => ({ ...prev, [paneId]: { dir } }));
+    setFilesPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
       const curId = focusedColByWs()[ws];
@@ -293,11 +314,37 @@ export function App() {
     focusColumn(colId, ws);
   };
 
-  const spawnDiffColumn = (ws = activeWorkspace(), dir = ".") => {
+  const spawnDiffColumn = (ws = activeWorkspace(), dir?: string) => {
     ensureWorkspaceRegistered(ws);
+    const resolvedDir = dir ?? workspaceDirOf(ws);
     const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
-    setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir } }));
+    setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: "wide",
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+  };
+
+  const spawnPreviewColumn = (ws = activeWorkspace(), url = "") => {
+    ensureWorkspaceRegistered(ws);
+    const paneId = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setPreviewPanesMap((prev) => ({ ...prev, [paneId]: { url } }));
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
       const curId = focusedColByWs()[ws];
@@ -329,7 +376,7 @@ export function App() {
         provider: defaultProvider(),
         model: "",
         prompt: prefillPrompt,
-        cwd: ".",
+        cwd: workspaceDirOf(ws),
         launching: false,
       },
     }));
@@ -405,6 +452,7 @@ export function App() {
       activeWorkspace: activeWorkspace(),
       columnsByWs: columnsByWs(),
       focusedColByWs: focusedColByWs(),
+      workspaceDirs: workspaceDirs(),
     }),
     (state) => {
       try {
@@ -425,6 +473,7 @@ export function App() {
             activeWorkspace: state.activeWorkspace,
             columnsByWs: sanitizedCols,
             focusedColByWs: state.focusedColByWs,
+            workspaceDirs: state.workspaceDirs,
           }),
         );
       } catch {
@@ -524,6 +573,10 @@ export function App() {
           return;
         }
         if (e.key === "Escape") {
+          if (settingsOpen()) {
+            setSettingsOpen(false);
+            return;
+          }
           if (wsMenuOpen()) {
             setWsMenuOpen(false);
             return;
@@ -566,6 +619,12 @@ export function App() {
         } else if (k === "d") {
           e.preventDefault();
           spawnDiffColumn();
+        } else if (k === "v") {
+          e.preventDefault();
+          spawnPreviewColumn();
+        } else if (k === ",") {
+          e.preventDefault();
+          setSettingsOpen((v) => !v);
         } else if (k === "b") {
           e.preventDefault();
           setModalMode("lab");
@@ -755,6 +814,12 @@ export function App() {
         delete next[runId];
         return next;
       });
+    } else if (runId.startsWith("preview-")) {
+      setPreviewPanesMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
     } else {
       // Archive real threads cleanly on the backend so closing stays persisted across reloads
       // while remaining searchable and reopenable in Cmd+K!
@@ -848,6 +913,7 @@ export function App() {
     let hasShell = false;
     let hasDiff = false;
     let hasFiles = false;
+    let hasPreview = false;
     for (const rid of col.runIds) {
       if (rid.startsWith("draft-")) continue;
       if (rid.startsWith("term-")) {
@@ -863,6 +929,10 @@ export function App() {
         hasDiff = true;
         continue;
       }
+      if (rid.startsWith("preview-")) {
+        hasPreview = true;
+        continue;
+      }
       const st = detailsMap()[rid]?.run.status ?? runs().find((r) => r.id === rid)?.status;
       if (st === "waiting_approval") return "waiting_approval";
       if (st === "running") hasRunning = true;
@@ -873,6 +943,7 @@ export function App() {
     if (hasDone) return "completed";
     if (hasShell) return "shell";
     if (hasDiff) return "diff";
+    if (hasPreview) return "preview";
     if (hasFiles) return "files";
     return "draft";
   };
@@ -907,7 +978,39 @@ export function App() {
           const isTerm = () => rid().startsWith("term-");
           const isFiles = () => rid().startsWith("files-");
           const isDiff = () => rid().startsWith("diff-");
+          const isPreview = () => rid().startsWith("preview-");
           return (
+            <Show
+              when={!isPreview()}
+              fallback={
+                <Show when={previewPanesMap()[rid()]}>
+                  {(pinfo) => (
+                    <PreviewPane
+                      initialUrl={pinfo().url}
+                      focused={isFocusedCol()}
+                      zenFocused={isZen}
+                      overviewMode={overviewMode()}
+                      columnWidth={col().width}
+                      isStacked={col().runIds.length > 1}
+                      canConsumeRight={colIndex() < totalCols() - 1}
+                      onFocus={() => focusColumn(col().id, ws())}
+                      onToggleZenFocus={() => {
+                        focusColumn(col().id, ws());
+                        setOverviewMode(false);
+                        setZenFocusMode((v) => !v);
+                      }}
+                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                      onExpel={() => expelPane(col().id, rid(), ws())}
+                      onClosePane={() => {
+                        setZenFocusMode(false);
+                        closePane(col().id, rid(), ws());
+                      }}
+                    />
+                  )}
+                </Show>
+              }
+            >
             <Show
               when={!isFiles()}
               fallback={
@@ -1109,44 +1212,17 @@ export function App() {
                               }}
                             />
                             <div class="tp-composer-foot">
-                              <select
-                                class="tp-provider-select"
-                                title="Provider"
-                                value={draft().provider}
-                                onChange={(e) =>
+                              <ModelPicker
+                                providers={providers()}
+                                provider={draft().provider}
+                                model={draft().model}
+                                onChange={(prov, mod) =>
                                   setDrafts((p) => ({
                                     ...p,
-                                    [rid()]: { ...draft(), provider: e.currentTarget.value, model: "" },
+                                    [rid()]: { ...draft(), provider: prov, model: mod },
                                   }))
                                 }
-                              >
-                                <For each={providers()} keyed={(p) => p.id}>
-                                  {(p) => (
-                                    <option value={p().id}>
-                                      {p().available ? "● " : "○ "}
-                                      {p().label}
-                                    </option>
-                                  )}
-                                </For>
-                              </select>
-
-                              <Show when={(MODEL_PRESETS[draft().provider] ?? [""]).length > 1}>
-                                <select
-                                  class="tp-provider-select"
-                                  title="Model"
-                                  value={draft().model}
-                                  onChange={(e) =>
-                                    setDrafts((p) => ({
-                                      ...p,
-                                      [rid()]: { ...draft(), model: e.currentTarget.value },
-                                    }))
-                                  }
-                                >
-                                  <For each={MODEL_PRESETS[draft().provider] ?? [""]}>
-                                    {(m) => <option value={m}>{m || "Default model"}</option>}
-                                  </For>
-                                </select>
-                              </Show>
+                              />
 
                               <select
                                 class="tp-provider-select"
@@ -1272,6 +1348,7 @@ export function App() {
             </Show>
             </Show>
             </Show>
+            </Show>
           );
         }}
       </For>
@@ -1335,23 +1412,32 @@ export function App() {
                 </div>
 
                 <form
-                  class="ws-create-form"
+                  class="ws-create-form col"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    createAndSwitchWorkspace(newWsName());
+                    createAndSwitchWorkspace(newWsName(), newWsDir());
                   }}
                 >
+                  <div class="ws-create-row">
+                    <input
+                      ref={wsInputRef}
+                      class="ws-create-input"
+                      type="text"
+                      placeholder="New workspace name…"
+                      value={newWsName()}
+                      onInput={(e) => setNewWsName(e.currentTarget.value)}
+                    />
+                    <button type="submit" class="ws-create-btn">
+                      Create
+                    </button>
+                  </div>
                   <input
-                    ref={wsInputRef}
-                    class="ws-create-input"
+                    class="ws-create-input path"
                     type="text"
-                    placeholder="New workspace name…"
-                    value={newWsName()}
-                    onInput={(e) => setNewWsName(e.currentTarget.value)}
+                    placeholder="Project folder (optional, e.g. /path/to/repo)"
+                    value={newWsDir()}
+                    onInput={(e) => setNewWsDir(e.currentTarget.value)}
                   />
-                  <button type="submit" class="ws-create-btn">
-                    Create
-                  </button>
                 </form>
               </div>
             </Show>
@@ -1452,6 +1538,14 @@ export function App() {
           <button
             type="button"
             class="chrome-btn"
+            onClick={() => spawnPreviewColumn()}
+            title="Live localhost dev preview (Alt+V)"
+          >
+            Preview
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
             onClick={() => {
               setModalMode("lab");
               setModalOpen(true);
@@ -1516,9 +1610,17 @@ export function App() {
               setModalMode("palette");
               setModalOpen(true);
             }}
-            title="Command Palette & DCF Lab (⌘K)"
+            title="Command Palette (⌘K)"
           >
             <span class="kbd">⌘K</span>
+          </button>
+          <button
+            type="button"
+            class={`chrome-btn ${settingsOpen() ? "active" : ""}`}
+            onClick={() => setSettingsOpen((v) => !v)}
+            title="Settings & Projects (Alt+,)"
+          >
+            ⚙
           </button>
         </div>
       </header>
@@ -1805,6 +1907,7 @@ export function App() {
                       const id = firstId();
                       if (id?.startsWith("files-")) return "Files";
                       if (id?.startsWith("diff-")) return "PR & Diff";
+                      if (id?.startsWith("preview-")) return "Preview";
                       if (id?.startsWith("term-")) return "Terminal";
                       return run()?.prompt || run()?.workflow_name || "New Thread";
                     };
@@ -1839,6 +1942,8 @@ export function App() {
         onSpawnTerminal={() => void spawnTerminalColumn()}
         onSpawnFiles={() => spawnFilesColumn()}
         onSpawnDiff={() => spawnDiffColumn()}
+        onSpawnPreview={() => spawnPreviewColumn()}
+        onOpenSettings={() => setSettingsOpen(true)}
         onSwitchWorkspace={(ws) => {
           ensureWorkspaceRegistered(ws);
           setActiveWorkspace(ws);
@@ -1856,6 +1961,23 @@ export function App() {
         onOpenLab={() => {
           setModalMode("lab");
           setModalOpen(true);
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen()}
+        providers={providers()}
+        defaultProvider={defaultProvider()}
+        workspaces={visibleWorkspaces()}
+        workspaceDirs={workspaceDirs()}
+        onClose={() => setSettingsOpen(false)}
+        onSetWorkspaceDir={(ws, dir) =>
+          setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
+        }
+        onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
+        onConfigReloaded={(defProv, provs) => {
+          setDefaultProvider(defProv);
+          setProviders(provs);
         }}
       />
 

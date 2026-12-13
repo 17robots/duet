@@ -38,6 +38,10 @@ just serve
 - **Files Viewer & PR / Git Diff Columns (`files.dyn`, `web/src/FilesPane.tsx`, `web/src/DiffPane.tsx`)**
   - Press `Alt+P` (`Files`) to browse the project tree, view syntax-highlighted files with line numbers, run runnable files inline, or click `Ask` to send a file to a chat.
   - Press `Alt+D` (`PR / Diff`) to inspect live working-tree / commit unified diffs, recent commits, and GitHub Pull Requests (`gh`), with a one-click `Review` button to hand diffs to an agent.
+  - Press `Alt+V` (`Preview`) to open a live `localhost` dev preview column with `Full / 768 / 390` viewport presets and quick port chips.
+- **Settings, Per-Workspace Project Roots & Model Switcher (`web/src/SettingsModal.tsx`, `web/src/ModelPicker.tsx`)**
+  - Bind each workspace to a project directory in Settings (`Alt+,` / `⚙`) or the `/ main ▾` workspace switcher — new Chats, Terminals, Files, and PR/Diff columns automatically open in that project.
+  - Custom T3-style provider & model picker popover in every composer (live CLI detection, model presets, custom model slugs), plus live `duet.dcf` validation & hot-reload in Settings.
 - **Typed DCF Workflows & Native Session Resume (`config.dyn`, `providers.dyn`, `runner.dyn`)**
   - Parallel DAG execution with `{{input}}` and `{{steps.<id>.output}}` templates, inline approval gates, retries, cancellation (`process.terminate_tree`), per-turn model overrides, and native `--resume` / `codex exec resume` session continuity persisted in SQLite.
 
@@ -52,7 +56,9 @@ just serve
 | Open native PTY terminal column right | `Alt+T` |
 | Open Files Viewer column right | `Alt+P` |
 | Open PR & Git Diff column right | `Alt+D` |
+| Open Live Dev Preview column right | `Alt+V` |
 | Open Polyglot Code Lab | `Alt+B` |
+| Open Settings & Projects | `Alt+,` |
 | Toggle single-thread Focus Mode | `Alt+F` (`Esc` to exit) |
 | Toggle expanded-out Niri Overview | `Alt+O` (`Esc` to exit) |
 | Cycle column width (`⅓` · `½` · `⅔` · `1`) | `Alt+R` |

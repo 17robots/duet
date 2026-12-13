@@ -64,6 +64,81 @@ fn api_providers(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<[]ProviderStatus>(response, 200, providers)
 }
 
+fn api_config_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw := fs.read_all(arena, app.eng.config_path, 256 * mem.KiB) catch {
+    try send_api_error(response, 500, "failed to read config file")
+    return
+  }
+  payload := ConfigResponse{
+    path: app.eng.config_path,
+    source: raw,
+    default_provider: app.eng.config.default_provider,
+    port: app.eng.config.port,
+    database: app.eng.config.database,
+    workflows_dir: app.eng.config.workflows_dir,
+  }
+  try send_json_value<ConfigResponse>(response, 200, payload)
+}
+
+fn api_config_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<SaveConfigRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  fs.make_directory_all(".duet") catch {}
+  now := time.monotonic_ns()
+  tmp_path := strings.format(arena, ".duet/config-validate-{}.dcf", now)
+  fs.write_all(tmp_path, req.source) catch err {
+    try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      ok: false,
+      error: strings.format(arena, "failed writing temp config: {}", err),
+    })
+    return
+  }
+  defer fs.remove(tmp_path) catch {}
+
+  resolved := resolve_dcf_file(arena, tmp_path, app.eng.providers_schema)
+  if !resolved.ok {
+    try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      ok: false,
+      error: resolved.error,
+    })
+    return
+  }
+
+  // Decode onto engine arena under lock so hot-reloaded config stays valid.
+  sync.lock(&app.eng.lock)
+  new_cfg := json.unmarshal<DuetConfig>(app.eng.arena, resolved.json_text) catch {
+    sync.unlock(&app.eng.lock)
+    try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      ok: false,
+      error: "failed decoding resolved DCF config",
+    })
+    return
+  }
+  fs.write_all(app.eng.config_path, req.source) catch err {
+    sync.unlock(&app.eng.lock)
+    try send_json_value<SaveConfigResponse>(response, 500, SaveConfigResponse{
+      ok: false,
+      error: strings.format(arena, "failed writing config file: {}", err),
+    })
+    return
+  }
+  app.eng.config = new_cfg
+  sync.unlock(&app.eng.lock)
+
+  providers := detect_providers(arena, &app.eng.config)
+  try send_json_value<SaveConfigResponse>(response, 200, SaveConfigResponse{
+    ok: true,
+    default_provider: app.eng.config.default_provider,
+    providers: providers,
+  })
+}
+
 fn api_workflows(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -590,10 +665,12 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [31]http.Route<ServerApp> = [
+  routes: [33]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
+    http.get<ServerApp>("/api/config", api_config_get),
+    http.post<ServerApp>("/api/config", api_config_save),
     http.get<ServerApp>("/api/workflows", api_workflows),
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
     http.get<ServerApp>("/api/lab/languages", api_lab_languages),

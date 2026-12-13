@@ -289,3 +289,23 @@ struct FileDiffResponse {
   path: []const u8,
   diff: []const u8,
 }
+
+struct ConfigResponse {
+  path: []const u8,
+  source: []const u8,
+  default_provider: []const u8,
+  port: u16,
+  database: []const u8,
+  workflows_dir: []const u8,
+}
+
+struct SaveConfigRequest {
+  source: []const u8,
+}
+
+struct SaveConfigResponse {
+  ok: bool,
+  error: []const u8,
+  default_provider: []const u8,
+  providers: []ProviderStatus,
+}

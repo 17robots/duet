@@ -198,9 +198,25 @@ export interface PrDetailResponse {
   error: string;
 }
 
+export interface ConfigResponse {
+  path: string;
+  source: string;
+  default_provider: string;
+  port: number;
+  database: string;
+  workflows_dir: string;
+}
+
+export interface SaveConfigResponse {
+  ok: boolean;
+  error: string;
+  default_provider: string;
+  providers: ProviderStatus[];
+}
+
 export interface NiriColumn {
   id: string;
-  /** One or more stacked pane IDs: run IDs (`run-*`), draft chats (`draft-*`), or terminals (`term-*`). */
+  /** One or more stacked pane IDs: run IDs (`run-*`), drafts (`draft-*`), terminals (`term-*`), files (`files-*`), diffs (`diff-*`), or previews (`preview-*`). */
   runIds: string[];
   /** Focused pane index inside this column. */
   activePane: number;
