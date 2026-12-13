@@ -235,7 +235,6 @@ export function App() {
   const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
   const [settledTab, setSettledTab] = createSignal<"working" | "settled">("settled");
   const [settledSearch, setSettledSearch] = createSignal("");
-  const [usageOpen, setUsageOpen] = createSignal(false);
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
   const [workspacePresets, setWorkspacePresets] = createSignal<Record<string, WorkspacePreset>>({});
@@ -1066,10 +1065,6 @@ export function App() {
         if (e.key === "Escape") {
           if (settledDrawerOpen()) {
             setSettledDrawerOpen(false);
-            return;
-          }
-          if (usageOpen()) {
-            setUsageOpen(false);
             return;
           }
           if (settingsOpen()) {
@@ -2221,6 +2216,10 @@ export function App() {
                     sideChats={sideChatsForParent(rid())}
                     remoteConnections={remoteConnections()}
                     queuedMessages={queuedByRun()[rid()] ?? []}
+                    usageSummary={usageSummary()}
+                    onRefreshUsage={() =>
+                      void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {})
+                    }
                     onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
                       focusColumn(col().id, ws());
@@ -2595,119 +2594,6 @@ export function App() {
         </div>
 
         <div class="chrome-right">
-          {/* Usage & Spend Analytics Popover */}
-          <div class="menu-anchor">
-            <button
-              type="button"
-              class={`chrome-btn usage-trigger-btn ${usageOpen() ? "active" : ""}`}
-              title="Token usage & spend breakdown across workspaces and providers"
-              onClick={(e) => {
-                e.stopPropagation();
-                setNewMenuOpen(false);
-                setWsMenuOpen(false);
-                const next = !usageOpen();
-                setUsageOpen(next);
-                if (next) void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {});
-              }}
-            >
-              {(() => {
-                const u = usageSummary();
-                const tok = (u?.input_tokens ?? 0) + (u?.output_tokens ?? 0);
-                const usd = (u?.cost_micros ?? 0) / 1_000_000;
-                if (usd > 0) return `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
-                if (tok > 0) return tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : `${tok} tok`;
-                return "Usage";
-              })()}
-            </button>
-            <Show when={usageOpen()}>
-              <div
-                class="glass-menu usage-popover"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <div class="ws-menu-head">
-                  <span class="menu-section-label">Usage &amp; Spend</span>
-                  <span class="tp-tag">
-                    {usageSummary()?.total_runs ?? 0} threads
-                  </span>
-                </div>
-                <div class="usage-kpi-row">
-                  <div class="usage-kpi">
-                    <span class="usage-kpi-val">
-                      {(() => {
-                        const tok = (usageSummary()?.input_tokens ?? 0) + (usageSummary()?.output_tokens ?? 0);
-                        return tok >= 1000 ? `${(tok / 1000).toFixed(1)}k` : String(tok);
-                      })()}
-                    </span>
-                    <span class="usage-kpi-lbl">Total tokens</span>
-                  </div>
-                  <div class="usage-kpi">
-                    <span class="usage-kpi-val">
-                      ${(((usageSummary()?.cost_micros ?? 0) / 1_000_000)).toFixed(3)}
-                    </span>
-                    <span class="usage-kpi-lbl">Est. spend</span>
-                  </div>
-                  <div class="usage-kpi">
-                    <span class="usage-kpi-val">
-                      {usageSummary()?.settled_runs ?? 0}
-                    </span>
-                    <span class="usage-kpi-lbl">Settled</span>
-                  </div>
-                </div>
-                <Show when={(usageSummary()?.by_provider.length ?? 0) > 0}>
-                  <div class="menu-section-label" style="margin-top:4px;">By Provider</div>
-                  <div class="usage-bars">
-                    <For each={usageSummary()!.by_provider.slice(0, 5)}>
-                      {(b) => {
-                        const totalAll = Math.max(
-                          1,
-                          usageSummary()!.by_provider.reduce(
-                            (acc, x) => acc + Math.max(1, x.input_tokens + x.output_tokens || x.runs),
-                            0,
-                          ),
-                        );
-                        const val = b.input_tokens + b.output_tokens;
-                        const pct = Math.min(100, Math.round(((val || b.runs) / totalAll) * 100));
-                        return (
-                          <div class="usage-bar-row">
-                            <div class="usage-bar-top">
-                              <span>{b.key}</span>
-                              <span class="usage-bar-num">
-                                {val > 0 ? `${(val / 1000).toFixed(1)}k` : `${b.runs} runs`}
-                                {b.cost_micros > 0 ? ` · $${(b.cost_micros / 1_000_000).toFixed(3)}` : ""}
-                              </span>
-                            </div>
-                            <div class="usage-bar-track">
-                              <div class="usage-bar-fill" style={{ width: `${Math.max(6, pct)}%` }} />
-                            </div>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </Show>
-                <Show when={(usageSummary()?.by_workspace.length ?? 0) > 0}>
-                  <div class="menu-section-label" style="margin-top:4px;">By Workspace</div>
-                  <div class="usage-bars">
-                    <For each={usageSummary()!.by_workspace.slice(0, 5)}>
-                      {(b) => {
-                        const val = b.input_tokens + b.output_tokens;
-                        return (
-                          <div class="usage-ws-line">
-                            <span>/ {b.key}</span>
-                            <span class="usage-bar-num">
-                              {b.runs} {b.runs === 1 ? "thread" : "threads"}
-                              {val > 0 ? ` · ${(val / 1000).toFixed(1)}k tok` : ""}
-                            </span>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-            </Show>
-          </div>
-
           <Show when={zenFocusMode()}>
             <button
               type="button"
@@ -2904,7 +2790,6 @@ export function App() {
             setWsCreateOpen(false);
           }
           if (newMenuOpen()) setNewMenuOpen(false);
-          if (usageOpen()) setUsageOpen(false);
           if (settledDrawerOpen()) setSettledDrawerOpen(false);
         }}
       >

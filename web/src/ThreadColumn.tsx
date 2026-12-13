@@ -18,6 +18,7 @@ import type {
   ProviderStatus,
   RunDetailResponse,
   SettleInfoResponse,
+  UsageSummaryResponse,
   VcsShipStatusResponse,
   WorkflowFileInfo,
 } from "./types";
@@ -180,6 +181,8 @@ export interface ThreadPaneProps {
   sideChats?: SideChatSummaryItem[];
   remoteConnections?: ConnectionRecord[];
   queuedMessages?: string[];
+  usageSummary?: UsageSummaryResponse | null;
+  onRefreshUsage?: () => void;
   onFocus: () => void;
   onToggleZenFocus: () => void;
   onCycleWidth: () => void;
@@ -265,6 +268,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+  const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
 
   let streamRef: HTMLDivElement | undefined;
 
@@ -332,13 +336,49 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [switchProv, setSwitchProv] = createSignal("");
 
+  const threadUsage = createMemo(() => {
+    const r = run();
+    let inTok = r.input_tokens ?? 0;
+    let outTok = r.output_tokens ?? 0;
+    let costMicros = r.cost_micros ?? 0;
+    let subIn = 0;
+    let subOut = 0;
+    let subCost = 0;
+    for (const c of subagents()) {
+      subIn += c.run.input_tokens ?? 0;
+      subOut += c.run.output_tokens ?? 0;
+      subCost += c.run.cost_micros ?? 0;
+    }
+    const totalIn = inTok + subIn;
+    const totalOut = outTok + subOut;
+    const totalCost = costMicros + subCost;
+    const totalTok = totalIn + totalOut;
+    const inPct = totalTok > 0 ? Math.round((totalIn / totalTok) * 100) : 50;
+    return {
+      inTok: totalIn,
+      outTok: totalOut,
+      totalTok,
+      costMicros: totalCost,
+      subTok: subIn + subOut,
+      subCost,
+      inPct,
+    };
+  });
+
   const usageLabel = createMemo(() =>
     formatUsageLabel(
-      run().input_tokens ?? 0,
-      run().output_tokens ?? 0,
-      run().cost_micros ?? 0,
+      threadUsage().inTok,
+      threadUsage().outTok,
+      threadUsage().costMicros,
     ),
   );
+
+  const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  const fmtUsd = (micros: number) => {
+    const usd = micros / 1_000_000;
+    if (usd <= 0) return "$0.00";
+    return `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
+  };
 
   const otherAvailableProviders = createMemo(() => {
     const cur = steps()[0]?.provider || "";
@@ -1610,10 +1650,107 @@ export function ThreadPane(props: ThreadPaneProps) {
                 /
               </button>
               <div class="spacer" />
-              <Show when={usageLabel()}>
-                <span class="usage-pill" title="Estimated session token usage & cost">
-                  {usageLabel()}
-                </span>
+              <Show when={usageLabel() || steps().length > 0}>
+                <div class="menu-anchor">
+                  <button
+                    type="button"
+                    class={`usage-pill clickable ${threadUsageOpen() ? "open" : ""}`}
+                    title="Inspect this thread's token usage & spend breakdown"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = !threadUsageOpen();
+                      setThreadUsageOpen(next);
+                      if (next) props.onRefreshUsage?.();
+                    }}
+                  >
+                    {usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
+                  </button>
+                  <Show when={threadUsageOpen()}>
+                    <div
+                      class="glass-menu thread-usage-popover"
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <div class="ws-menu-head">
+                        <span class="menu-section-label">Thread Usage &amp; Spend</span>
+                        <span class="tp-tag">
+                          {steps().length} {steps().length === 1 ? "turn" : "turns"}
+                        </span>
+                      </div>
+                      <div class="usage-kpi-row">
+                        <div class="usage-kpi">
+                          <span class="usage-kpi-val">{fmtTok(threadUsage().inTok)}</span>
+                          <span class="usage-kpi-lbl">Input</span>
+                        </div>
+                        <div class="usage-kpi">
+                          <span class="usage-kpi-val">{fmtTok(threadUsage().outTok)}</span>
+                          <span class="usage-kpi-lbl">Output</span>
+                        </div>
+                        <div class="usage-kpi">
+                          <span class="usage-kpi-val">{fmtUsd(threadUsage().costMicros)}</span>
+                          <span class="usage-kpi-lbl">Est. spend</span>
+                        </div>
+                      </div>
+                      <Show when={threadUsage().totalTok > 0}>
+                        <div class="usage-bar-row">
+                          <div class="usage-bar-top">
+                            <span>Input / Output split</span>
+                            <span class="usage-bar-num">
+                              {threadUsage().inPct}% / {100 - threadUsage().inPct}%
+                            </span>
+                          </div>
+                          <div class="usage-bar-track">
+                            <div
+                              class="usage-bar-fill"
+                              style={{ width: `${Math.max(4, threadUsage().inPct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      </Show>
+                      <div class="usage-ws-line">
+                        <span>Provider</span>
+                        <span class="usage-bar-num">
+                          {primaryTag()}
+                          {composerModel() ? ` · ${composerModel()}` : ""}
+                        </span>
+                      </div>
+                      <Show when={subagents().length > 0}>
+                        <div class="usage-ws-line">
+                          <span>Subagents ({subagents().length})</span>
+                          <span class="usage-bar-num">
+                            {fmtTok(threadUsage().subTok)} tok · {fmtUsd(threadUsage().subCost)}
+                          </span>
+                        </div>
+                      </Show>
+                      <Show when={props.usageSummary}>
+                        {(all) => {
+                          const wsKey = run().workspace || "main";
+                          const wsBucket = () =>
+                            all().by_workspace.find((b) => b.key === wsKey);
+                          return (
+                            <div class="usage-foot-summary">
+                              <Show when={wsBucket()}>
+                                {(wb) => (
+                                  <div class="usage-ws-line">
+                                    <span>Workspace /{wsKey}</span>
+                                    <span class="usage-bar-num">
+                                      {fmtTok(wb().input_tokens + wb().output_tokens)} · {fmtUsd(wb().cost_micros)}
+                                    </span>
+                                  </div>
+                                )}
+                              </Show>
+                              <div class="usage-ws-line">
+                                <span>All threads ({all().total_runs})</span>
+                                <span class="usage-bar-num">
+                                  {fmtTok(all().input_tokens + all().output_tokens)} · {fmtUsd(all().cost_micros)}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        }}
+                      </Show>
+                    </div>
+                  </Show>
+                </div>
               </Show>
               <button
                 type="submit"
