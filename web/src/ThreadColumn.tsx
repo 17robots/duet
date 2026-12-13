@@ -514,6 +514,13 @@ export function ThreadPane(props: ThreadPaneProps) {
     requestAnimationFrame(step);
   };
 
+  const isActiveRun = createMemo(
+    () =>
+      run().status === "running" ||
+      run().status === "waiting_approval" ||
+      steps().some((s) => s.status === "running" || s.status === "pending"),
+  );
+
   const isWorkflow = createMemo(() => steps().length > 1 || run().workflow_name !== "quick");
   const stMeta = createMemo(() => statusMeta(run().status));
 
@@ -917,17 +924,18 @@ export function ThreadPane(props: ThreadPaneProps) {
                 —
               </button>
             </Show>
-            <Show when={run().status === "running" || run().status === "waiting_approval"}>
+            <Show when={isActiveRun()}>
               <button
                 type="button"
-                class="icon-btn danger"
-                title="Stop run"
+                class="icon-btn danger stop-header-btn"
+                title="Stop current response (Alt+.)"
                 onClick={(e) => {
                   e.stopPropagation();
+                  setOptimisticMsg(null);
                   props.onCancel();
                 }}
               >
-                Stop
+                ■ Stop
               </button>
             </Show>
 
@@ -2022,18 +2030,35 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
                 </div>
               </Show>
-              <button
-                type="submit"
-                class={`send-btn ${run().status === "running" ? "queue-mode" : ""}`}
-                disabled={!composerText().trim() && composerTags().length === 0}
-                title={
-                  run().status === "running"
-                    ? "Queue message to send automatically after current turn (Enter)"
-                    : "Send (Enter)"
-                }
-              >
-                {run().status === "running" ? "Queue" : "↑"}
-              </button>
+              <Show when={isActiveRun()}>
+                <button
+                  type="button"
+                  class="stop-btn"
+                  title="Stop current response (Alt+.)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOptimisticMsg(null);
+                    props.onCancel();
+                  }}
+                >
+                  <span class="stop-sq" />
+                  <span>Stop</span>
+                </button>
+              </Show>
+              <Show when={!isActiveRun() || composerText().trim().length > 0 || composerTags().length > 0}>
+                <button
+                  type="submit"
+                  class={`send-btn ${isActiveRun() ? "queue-mode" : ""}`}
+                  disabled={!composerText().trim() && composerTags().length === 0}
+                  title={
+                    isActiveRun()
+                      ? "Queue message to send automatically after current turn (Enter)"
+                      : "Send (Enter)"
+                  }
+                >
+                  {isActiveRun() ? "Queue" : "↑"}
+                </button>
+              </Show>
             </div>
           </form>
         </div>

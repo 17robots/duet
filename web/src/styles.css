@@ -6937,6 +6937,55 @@ kbd {
   color: var(--warn);
 }
 
+.stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(251, 113, 133, 0.36);
+  background: rgba(251, 113, 133, 0.14);
+  color: #fda4af;
+  font-size: 11.5px;
+  font-weight: 580;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.stop-btn:hover {
+  background: rgba(251, 113, 133, 0.24);
+  border-color: rgba(251, 113, 133, 0.55);
+  color: #ffffff;
+}
+
+.stop-sq {
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.stop-header-btn {
+  opacity: 1 !important;
+  padding: 0 8px !important;
+  color: #fda4af !important;
+  background: rgba(251, 113, 133, 0.12) !important;
+  border: 1px solid rgba(251, 113, 133, 0.28) !important;
+}
+
+[data-theme="paper"] .stop-btn {
+  background: rgba(225, 29, 72, 0.1);
+  border-color: rgba(225, 29, 72, 0.3);
+  color: #be123c;
+}
+
+[data-theme="paper"] .stop-btn:hover {
+  background: rgba(225, 29, 72, 0.18);
+  color: #881337;
+}
+
 /* Inline Diff Line Comments */
 .diff-line.commentable {
   position: relative;

@@ -1584,6 +1584,21 @@ export function App() {
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) expelPane(col.id, paneRunId);
           }
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === "." || e.code === "Period")) {
+          // Alt+. immediately stops the active response in the focused thread
+          if (idx >= 0) {
+            const col = cols[idx];
+            const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
+            if (paneRunId && !isVirtualPaneId(paneRunId)) {
+              e.preventDefault();
+              void api
+                .cancelRun(paneRunId)
+                .then(async () => {
+                  await Promise.all([ensureRunDetail(paneRunId), refreshRunsAndUsage()]);
+                })
+                .catch(() => {});
+            }
+          }
         } else if (matchChord(e, kb.closePane)) {
           e.preventDefault();
           if (idx >= 0) {
@@ -3037,7 +3052,14 @@ export function App() {
                       setZenFocusMode(false);
                       closePane(col().id, rid(), ws());
                     }}
-                    onCancel={() => void api.cancelRun(rid()).then(() => ensureRunDetail(rid()))}
+                    onCancel={() =>
+                      void api
+                        .cancelRun(rid())
+                        .then(async () => {
+                          await Promise.all([ensureRunDetail(rid()), refreshRunsAndUsage()]);
+                        })
+                        .catch((err) => showError(err.message))
+                    }
                     onApprove={(stepId, note) =>
                       void api
                         .approveStep(rid(), stepId, note)

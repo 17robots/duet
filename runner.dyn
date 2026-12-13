@@ -625,9 +625,10 @@ fn start_scheduler_loop(eng: *Engine) {
 }
 
 fn cancel_run(eng: *Engine, run_id: []const u8) {
-  update_run_status(eng, run_id, "cancelled", "Cancelled by user", true)
+  update_run_status(eng, run_id, "cancelled", "Stopped by user", true)
+  cancel_in_flight_steps(eng, run_id)
   kill_run_children(eng, run_id)
-  emit_event(eng, run_id, "", "run_cancelled", "Cancellation requested")
+  emit_event(eng, run_id, "", "run_cancelled", "Stopped by user")
 }
 
 fn resume_run_if_stopped(eng: *Engine, run_id: []const u8) {

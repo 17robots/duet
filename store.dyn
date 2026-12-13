@@ -223,6 +223,11 @@ fn init_engine(
     "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status = 'running';",
     schema_buf[..],
   ) catch {}
+  sqlite.execute(
+    db,
+    "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+    schema_buf[..],
+  ) catch {}
 
   eng := mem.push<Engine>(arena)
   eng.* = Engine{
@@ -507,6 +512,23 @@ fn update_run_status(eng: *Engine, run_id: []const u8, status: []const u8, err_t
   }
   stmt := prep.statement
   sqlite.run(&stmt, status, err_text, now, fin, run_id) catch {}
+  sqlite.finalize(&stmt)
+  sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+}
+
+fn cancel_in_flight_steps(eng: *Engine, run_id: []const u8) {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE run_steps SET status = 'cancelled', error = CASE WHEN error = '' THEN 'Stopped by user' ELSE error END, finished_at = CASE WHEN finished_at = 0 THEN ?1 ELSE finished_at END WHERE run_id = ?2 AND status IN ('running', 'pending', 'waiting_approval', 'rate_limited')",
+  ) catch {
+    sync.unlock(&eng.lock)
+    return
+  }
+  stmt := prep.statement
+  sqlite.run(&stmt, now, run_id) catch {}
   sqlite.finalize(&stmt)
   sync.condition_broadcast(&eng.event_cond)
   sync.unlock(&eng.lock)
