@@ -1,0 +1,159 @@
+//@schema $deck/deck.schema.dcf
+// Task recipes for duet (replaces justfile). Run `deck list` to see available recipes.
+
+shell = [bash, "-euo", pipefail, "-c"]
+default = check
+
+vars {
+  dyn    { env = DYN, default = "mise exec -- dyn" }
+  dcf    { env = DCF, default = "mise exec -- dcf" }
+  bun    { env = BUN, default = "mise exec -- bun" }
+  port   { env = DUET_PORT, default = "4321" }
+  prefix { env = PREFIX, default = "~/.local" }
+}
+
+recipes {
+  check {
+    doc = "Validate DCF schemas, Dyn backend & desktop shell, Solid web UI, and Expo mobile app"
+    steps {
+      dcf {
+        sh = """
+          {{dcf}} check duet.dcf --schema schemas/providers.schema.dcf
+          for f in workflows/*.dcf; do {{dcf}} check "$f" --schema schemas/workflow.schema.dcf; done
+        """
+      }
+      backend {
+        sh = """
+          {{dyn}} check .
+          {{dyn}} vet .
+        """
+      }
+      desktop {
+        sh = """
+          {{dyn}} check desktop
+          {{dyn}} vet desktop
+        """
+      }
+      web {
+        sh = "cd web && {{bun}} run typecheck"
+      }
+      mobile {
+        sh = "cd mobile && {{bun}} run typecheck"
+      }
+    }
+  }
+
+  test {
+    doc = "Run Dyn backend unit tests"
+    sh = "{{dyn}} test ."
+  }
+
+  "build-web" {
+    doc = "Build Solid 2.0 frontend bundle into web/dist"
+    sh = "cd web && {{bun}} run build"
+  }
+
+  "build-bin" {
+    doc = "Build native Dyn duet server/CLI binary into build/duet"
+    sh = """
+      mkdir -p build
+      {{dyn}} build . --output build/duet.new
+      mv -f build/duet.new build/duet
+    """
+  }
+
+  "build-desktop" {
+    doc = "Build native GTK 3 + WebKitGTK desktop shell into build/duet-desktop"
+    sh = """
+      mkdir -p build
+      {{dyn}} build desktop --output build/duet-desktop.new
+      mv -f build/duet-desktop.new build/duet-desktop
+    """
+  }
+
+  build {
+    doc = "Build Solid web UI and native duet binary"
+    deps = ["build-web", "build-bin"]
+  }
+
+  "build-all" {
+    doc = "Build Solid web UI, duet binary, and duet-desktop native app"
+    deps = ["build-web", "build-bin", "build-desktop"]
+  }
+
+  release {
+    doc = "Build optimized release binaries (duet + duet-desktop) and web UI"
+    deps = ["build-web"]
+    sh = """
+      mkdir -p build
+      {{dyn}} build . --release --output build/duet.new
+      mv -f build/duet.new build/duet
+      {{dyn}} build desktop --release --output build/duet-desktop.new
+      mv -f build/duet-desktop.new build/duet-desktop
+    """
+  }
+
+  serve {
+    doc = "Build and start the duet server (override port with --set port=4321)"
+    deps = [build]
+    sh = "./build/duet serve --port {{port}}"
+  }
+
+  desktop {
+    doc = "Build and launch the native GTK/WebKitGTK desktop app"
+    deps = ["build-all"]
+    sh = "./build/duet-desktop --port {{port}}"
+  }
+
+  "install-desktop" {
+    doc = "Install duet + duet-desktop binaries, .desktop launcher, and icon into ~/.local"
+    deps = ["build-all"]
+    sh = """
+      PREFIX_DIR="{{prefix}}"
+      PREFIX_DIR="${PREFIX_DIR/#\\~/$HOME}"
+      mkdir -p "$PREFIX_DIR/bin" "$PREFIX_DIR/share/applications" "$PREFIX_DIR/share/duet" "$PREFIX_DIR/share/icons/hicolor/scalable/apps"
+      install -m 755 build/duet build/duet-desktop "$PREFIX_DIR/bin/"
+      printf '%s\n' "$(pwd)" > "$PREFIX_DIR/share/duet/root"
+      sed "s|^Exec=duet-desktop|Exec=$PREFIX_DIR/bin/duet-desktop|" desktop/duet.desktop > "$PREFIX_DIR/share/applications/duet.desktop"
+      chmod 644 "$PREFIX_DIR/share/applications/duet.desktop"
+      install -m 644 web/public/icon.svg "$PREFIX_DIR/share/icons/hicolor/scalable/apps/duet.svg"
+      command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX_DIR/share/applications" 2>/dev/null || true
+      command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$PREFIX_DIR/share/icons/hicolor" 2>/dev/null || true
+      echo "Installed duet-desktop. Launch 'duet' from fuzzel / your app menu, or run duet-desktop."
+    """
+  }
+
+  "install-service" {
+    doc = "Install and start the always-on systemd --user duet.service"
+    deps = [build]
+    sh = """
+      mkdir -p "$HOME/.config/systemd/user"
+      printf '[Unit]\nDescription=duet Local Multi-Agent Orchestrator\nAfter=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=%s\nEnvironment="PATH=%s"\nExecStart=%s/build/duet serve --port %s\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n' "$(pwd)" "$PATH" "$(pwd)" "{{port}}" > "$HOME/.config/systemd/user/duet.service"
+      systemctl --user daemon-reload
+      systemctl --user reset-failed duet.service 2>/dev/null || true
+      systemctl --user enable duet.service
+      if systemctl --user is-active --quiet duet.service; then
+        systemctl --user restart duet.service
+        echo "Updated & restarted duet.service at http://127.0.0.1:{{port}}"
+      else
+        systemctl --user start duet.service
+        echo "Installed & started duet.service at http://127.0.0.1:{{port}}"
+      fi
+    """
+  }
+
+  "dev-web" {
+    doc = "Start the Solid 2.0 Vite dev server"
+    sh = "cd web && {{bun}} run dev"
+  }
+
+  mobile {
+    doc = "Start the native iOS & Android Expo phone app (scan QR with Expo Go)"
+    sh = "cd mobile && {{bun}} run start"
+  }
+
+  verify {
+    doc = "Run all checks, tests, and full build"
+    deps = [check, test, "build-all"]
+  }
+}

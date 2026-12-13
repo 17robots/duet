@@ -7,14 +7,18 @@ A fluid, local-first multi-agent orchestrator built with **Dyn**, **DCF**, and *
 ## Quick Start
 
 ```sh
-# Validate DCF schemas, Dyn backend, and Solid 2.0 frontend
-just check
+# Validate DCF schemas, Dyn backend, Solid 2.0 frontend, and Expo mobile app
+deck run check
 
 # Build the Solid 2.0 UI and native Dyn binary
-just build
+deck run build
 
 # Start the live server + UI at http://127.0.0.1:4321
-just serve
+deck run serve
+
+# Or launch the native desktop app / Expo phone app
+deck run desktop
+deck run mobile
 
 # Or drive runs directly from the CLI
 ./build/duet providers

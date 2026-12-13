@@ -1631,7 +1631,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   if !app.has_assets {
     try http.respond(
       response,
-      `<!doctype html><html><body style="font-family:system-ui;background:#0b0e14;color:#e6edf3;padding:3rem"><h1>duet server is running</h1><p>Build the Solid 2.0 frontend with <code>just build-web</code> (or run <code>cd web && bun run dev</code>).</p></body></html>`,
+      `<!doctype html><html><body style="font-family:system-ui;background:#0b0e14;color:#e6edf3;padding:3rem"><h1>duet server is running</h1><p>Build the Solid 2.0 frontend with <code>deck run build-web</code> (or run <code>cd web && bun run dev</code>).</p></body></html>`,
       http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8" },
     )
     return
@@ -1870,7 +1870,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   if has_assets {
     console.println("serving Solid 2.0 UI from {} ({} assets)", eng.web_dir, assets.count)
   } else {
-    console.println("UI bundle not found in {}; run `just build-web` or `cd web && bun run dev`", eng.web_dir)
+    console.println("UI bundle not found in {}; run `deck run build-web` or `cd web && bun run dev`", eng.web_dir)
   }
 
   for {

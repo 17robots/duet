@@ -143,7 +143,7 @@ fn resolve_duet_home(arena: *mem.Arena, exe_dir: []const u8, override_dir: []con
   if home.len > 0 {
     xdg := strings.format(arena, "{}/.local/share/duet", home)
     if is_duet_home(arena, xdg) { return xdg }
-    // Also check a recorded root path file written by `just install-desktop`.
+    // Also check a recorded root path file written by `deck run install-desktop`.
     root_hint_path := strings.format(arena, "{}/.local/share/duet/root", home)
     empty_b: []u8
     raw_hint := fs.read_all(arena, root_hint_path, 4096) catch { break empty_b }
@@ -217,7 +217,7 @@ fn start_local_server(
   exe_dir := directory_of(self_exe)
   duet_home := resolve_duet_home(arena, exe_dir, dir_override)
   if duet_home.len == 0 {
-    tell("could not locate duet.dcf and schemas/. Run `just install-desktop` inside your duet repo or pass --dir FOLDER.")
+    tell("could not locate duet.dcf and schemas/. Run `deck run install-desktop` inside your duet repo or pass --dir FOLDER.")
     fail .NotFound
   }
   duet_bin := resolve_duet_binary(arena, exe_dir, duet_home)

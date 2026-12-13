@@ -439,7 +439,7 @@ export function ConnectModal(props: ConnectModalProps) {
                       when={(status()?.devices?.length ?? 0) > 0}
                       fallback={
                         <div class="connect-dev-empty">
-                          No paired phones yet. Run <code>just mobile</code> to launch the native app on iOS or
+                          No paired phones yet. Run <code>deck run mobile</code> to launch the native app on iOS or
                           Android, then scan the QR code.
                         </div>
                       }
