@@ -1,0 +1,1666 @@
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { api } from "./api";
+import { CommandPalette } from "./CommandPalette";
+import { TerminalPane } from "./TerminalPane";
+import { MODEL_PRESETS, ThreadPane, statusMeta } from "./ThreadColumn";
+import type {
+  ColumnWidthPreset,
+  EventRecord,
+  NiriColumn,
+  ProviderStatus,
+  RunDetailResponse,
+  RunRecord,
+  TerminalInfo,
+  WorkflowFileInfo,
+} from "./types";
+
+const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
+const BASE_WORKSPACES = ["main", "review"];
+const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
+
+interface SavedLayout {
+  workspaces: string[];
+  activeWorkspace: string;
+  columnsByWs: Record<string, NiriColumn[]>;
+  focusedColByWs: Record<string, string>;
+}
+
+function loadSavedLayout(): SavedLayout | null {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedLayout;
+    if (!Array.isArray(parsed.workspaces) || typeof parsed.columnsByWs !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function nextWidth(current: ColumnWidthPreset): ColumnWidthPreset {
+  const idx = WIDTH_CYCLE.indexOf(current);
+  return WIDTH_CYCLE[(idx + 1) % WIDTH_CYCLE.length];
+}
+
+function makeColId(): string {
+  return `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function overviewBaseWidth(w: ColumnWidthPreset): number {
+  if (w === "narrow") return 420;
+  if (w === "wide") return 760;
+  if (w === "full") return 1020;
+  return 580;
+}
+
+const OVERVIEW_SCALE = 0.56;
+const OVERVIEW_BASE_HEIGHT = 620;
+
+interface DraftState {
+  workflow: string;
+  provider: string;
+  model: string;
+  prompt: string;
+  cwd: string;
+  launching: boolean;
+}
+
+interface DragPayload {
+  colId: string;
+  fromWs: string;
+}
+
+export function App() {
+  const [connected, setConnected] = createSignal(false);
+  const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
+  const [workflows, setWorkflows] = createSignal<WorkflowFileInfo[]>([]);
+  const [defaultProvider, setDefaultProvider] = createSignal("claude");
+  const [runs, setRuns] = createSignal<RunRecord[]>([]);
+  const [detailsMap, setDetailsMap] = createSignal<Record<string, RunDetailResponse>>({});
+
+  const savedLayout = loadSavedLayout();
+
+  // Niri workspaces (vertical) -> horizontal strip of columns (restored from localStorage)
+  const [workspaces, setWorkspaces] = createSignal<string[]>(
+    savedLayout?.workspaces?.length ? savedLayout.workspaces : BASE_WORKSPACES,
+  );
+  const [activeWorkspace, setActiveWorkspace] = createSignal<string>(
+    savedLayout?.activeWorkspace || "main",
+  );
+  const [columnsByWs, setColumnsByWs] = createSignal<Record<string, NiriColumn[]>>(
+    savedLayout?.columnsByWs ?? { main: [], review: [] },
+  );
+  const [focusedColByWs, setFocusedColByWs] = createSignal<Record<string, string>>(
+    savedLayout?.focusedColByWs ?? {},
+  );
+  const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
+  const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
+
+  // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
+  const [overviewMode, setOverviewMode] = createSignal(false);
+  const [zenFocusMode, setZenFocusMode] = createSignal(false);
+
+  // Named Workspace Switcher / Creator Popover
+  const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
+  const [newWsName, setNewWsName] = createSignal("");
+  let wsInputRef: HTMLInputElement | undefined;
+
+  // Drag-and-Drop in Overview
+  const [dragging, setDragging] = createSignal<DragPayload | null>(null);
+  const [dropTargetWs, setDropTargetWs] = createSignal<string>("");
+  const [dropTargetCol, setDropTargetCol] = createSignal<string>("");
+
+  // Command Palette / DCF Lab modal
+  const [modalOpen, setModalOpen] = createSignal(false);
+  const [modalMode, setModalMode] = createSignal<"palette" | "dcf">("palette");
+  const [errorToast, setErrorToast] = createSignal("");
+  const [nowMs, setNowMs] = createSignal(Date.now());
+
+  const colElementRefs = new Map<string, HTMLElement>();
+
+  const showError = (msg: string) => {
+    setErrorToast(msg);
+    setTimeout(() => {
+      if (errorToast() === msg) setErrorToast("");
+    }, 4500);
+  };
+
+  // Niri dynamic workspace list: always ensures one empty workspace at the bottom
+  const visibleWorkspaces = createMemo(() => {
+    const list = [...workspaces()];
+    const last = list[list.length - 1];
+    if (!last || (columnsByWs()[last] ?? []).length > 0) {
+      let n = list.length + 1;
+      while (list.includes(`ws-${n}`)) n += 1;
+      list.push(`ws-${n}`);
+    }
+    return list;
+  });
+
+  const activeColumns = createMemo(() => columnsByWs()[activeWorkspace()] ?? []);
+  const focusedColId = createMemo(() => {
+    const cols = activeColumns();
+    const saved = focusedColByWs()[activeWorkspace()];
+    if (saved && cols.some((c) => c.id === saved)) return saved;
+    return cols[0]?.id ?? "";
+  });
+  const focusedCol = createMemo(() => activeColumns().find((c) => c.id === focusedColId()) ?? null);
+
+  const validWorkflows = createMemo(() => workflows().filter((w) => w.valid));
+
+  // Global status counts across all open threads so you always see what's running or done!
+  const globalStatusCounts = createMemo(() => {
+    let running = 0;
+    let approval = 0;
+    let done = 0;
+    let firstRunning: RunRecord | null = null;
+    let firstApproval: RunRecord | null = null;
+    const seen = new Set<string>();
+    for (const r of runs()) {
+      if (seen.has(r.id) || r.archived) continue;
+      seen.add(r.id);
+      const liveStatus = detailsMap()[r.id]?.run.status ?? r.status;
+      if (liveStatus === "running") {
+        running += 1;
+        if (!firstRunning) firstRunning = r;
+      } else if (liveStatus === "waiting_approval") {
+        approval += 1;
+        if (!firstApproval) firstApproval = r;
+      } else if (liveStatus === "completed") {
+        done += 1;
+      }
+    }
+    return { running, approval, done, firstRunning, firstApproval };
+  });
+
+  const glideToColumn = (colId: string) => {
+    requestAnimationFrame(() => {
+      const el = colElementRefs.get(colId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      }
+    });
+  };
+
+  const focusColumn = (colId: string, ws = activeWorkspace()) => {
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
+      glideToColumn(colId);
+    }
+  };
+
+  const ensureWorkspaceRegistered = (ws: string) => {
+    if (!workspaces().includes(ws)) {
+      setWorkspaces((prev) => [...prev, ws]);
+    }
+    if (!columnsByWs()[ws]) {
+      setColumnsByWs((prev) => ({ ...prev, [ws]: [] }));
+    }
+  };
+
+  const createAndSwitchWorkspace = (rawName: string) => {
+    const clean = rawName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const name = clean || `ws-${workspaces().length + 1}`;
+    ensureWorkspaceRegistered(name);
+    setActiveWorkspace(name);
+    setWsMenuOpen(false);
+    setNewWsName("");
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    const existing = columnsByWs()[name] ?? [];
+    if (existing.length === 0) {
+      spawnDraftColumn("quick", name);
+    } else {
+      focusColumn(existing[existing.length - 1].id, name);
+    }
+  };
+
+  const ensureRunDetail = async (runId: string) => {
+    if (!runId || runId.startsWith("draft-")) return;
+    try {
+      const detail = await api.runDetail(runId);
+      setDetailsMap((prev) => ({ ...prev, [runId]: detail }));
+    } catch {
+      // Ignore transient misses
+    }
+  };
+
+  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd = ".") => {
+    ensureWorkspaceRegistered(ws);
+    try {
+      const info = await api.createTerminal({ cwd, cols: 90, rows: 30 });
+      const colId = makeColId();
+      setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const curId = focusedColByWs()[ws];
+        const curIdx = list.findIndex((c) => c.id === curId);
+        const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+        list.splice(insertAt, 0, {
+          id: colId,
+          runIds: [info.id],
+          activePane: 0,
+          width: "half",
+        });
+        return { ...prev, [ws]: list };
+      });
+      setActiveWorkspace(ws);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      setWsMenuOpen(false);
+      focusColumn(colId, ws);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to open terminal");
+    }
+  };
+
+  const spawnDraftColumn = (workflowName = "quick", ws = activeWorkspace()) => {
+    ensureWorkspaceRegistered(ws);
+    const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setDrafts((prev) => ({
+      ...prev,
+      [draftId]: {
+        workflow: workflowName,
+        provider: defaultProvider(),
+        model: "",
+        prompt: "",
+        cwd: ".",
+        launching: false,
+      },
+    }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [draftId],
+        activePane: 0,
+        width: "half",
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+    setTimeout(() => {
+      const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
+      el?.focus();
+    }, 40);
+  };
+
+  const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
+    const activeRuns = allRuns.filter((r) => !r.archived);
+    const activeIds = new Set(activeRuns.map((r) => r.id));
+
+    const wsSet = new Set(workspaces());
+    for (const r of activeRuns) wsSet.add(r.workspace || "main");
+    const wsList = Array.from(wsSet);
+    setWorkspaces(wsList);
+
+    setColumnsByWs((prev) => {
+      const next: Record<string, NiriColumn[]> = {};
+      for (const ws of wsList) {
+        // Keep drafts, live terminals, and non-archived runs in their persisted order/widths/stacks.
+        const cleanedCols: NiriColumn[] = [];
+        for (const col of prev[ws] ?? []) {
+          const keptIds = col.runIds.filter(
+            (id) => id.startsWith("draft-") || id.startsWith("term-") || activeIds.has(id),
+          );
+          if (keptIds.length > 0) {
+            cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
+          }
+        }
+        next[ws] = cleanedCols;
+      }
+      const placed = new Set<string>();
+      for (const ws of wsList) {
+        for (const col of next[ws]) {
+          for (const rid of col.runIds) placed.add(rid);
+        }
+      }
+      const ordered = [...activeRuns].reverse();
+      for (const r of ordered) {
+        if (placed.has(r.id)) continue;
+        const ws = r.workspace || "main";
+        next[ws] = [
+          ...(next[ws] ?? []),
+          { id: makeColId(), runIds: [r.id], activePane: 0, width: "half" },
+        ];
+        placed.add(r.id);
+      }
+      return next;
+    });
+  };
+
+  // Persist Niri layout (workspaces, column order, widths, vertical stacks, focus) to localStorage.
+  createEffect(
+    () => ({
+      workspaces: workspaces(),
+      activeWorkspace: activeWorkspace(),
+      columnsByWs: columnsByWs(),
+      focusedColByWs: focusedColByWs(),
+    }),
+    (state) => {
+      try {
+        const sanitizedCols: Record<string, NiriColumn[]> = {};
+        for (const [ws, cols] of Object.entries(state.columnsByWs)) {
+          const persisted = cols
+            .map((c) => ({
+              ...c,
+              runIds: c.runIds.filter((id) => !id.startsWith("draft-") && !id.startsWith("term-")),
+            }))
+            .filter((c) => c.runIds.length > 0);
+          sanitizedCols[ws] = persisted;
+        }
+        localStorage.setItem(
+          LAYOUT_STORAGE_KEY,
+          JSON.stringify({
+            workspaces: state.workspaces,
+            activeWorkspace: state.activeWorkspace,
+            columnsByWs: sanitizedCols,
+            focusedColByWs: state.focusedColByWs,
+          }),
+        );
+      } catch {
+        // Ignore storage quota / private mode errors
+      }
+    },
+  );
+
+  const loadBootstrap = async () => {
+    try {
+      const data = await api.bootstrap();
+      setProviders(data.providers);
+      setWorkflows(data.workflows);
+      setRuns(data.runs);
+      if (data.default_provider) setDefaultProvider(data.default_provider);
+      syncRunsIntoColumns(data.runs);
+
+      await Promise.all(data.runs.slice(0, 14).map((r) => ensureRunDetail(r.id)));
+
+      const mainCols = columnsByWs()[activeWorkspace()] ?? [];
+      if (mainCols.length > 0) {
+        focusColumn(focusedColByWs()[activeWorkspace()] ?? mainCols[mainCols.length - 1].id, activeWorkspace());
+      } else {
+        spawnDraftColumn("quick", activeWorkspace());
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to connect to duet server");
+    }
+  };
+
+  createEffect(
+    () => wsMenuOpen(),
+    (open) => {
+      if (open) setTimeout(() => wsInputRef?.focus(), 20);
+    },
+  );
+
+  // Mount: bootstrap + SSE + clock + global Niri shortcuts
+  createEffect(
+    () => true,
+    () => {
+      void loadBootstrap();
+      const clock = setInterval(() => setNowMs(Date.now()), 500);
+
+      const es = new EventSource("/api/stream");
+      es.addEventListener("ready", () => setConnected(true));
+      es.onerror = () => setConnected(false);
+
+      const pendingRuns = new Set<string>();
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      const scheduleRefresh = (runId: string) => {
+        pendingRuns.add(runId);
+        if (flushTimer) return;
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          const ids = Array.from(pendingRuns);
+          pendingRuns.clear();
+          void api
+            .runs()
+            .then((all) => {
+              setRuns(all);
+              syncRunsIntoColumns(all);
+            })
+            .catch(() => {});
+          for (const id of ids) void ensureRunDetail(id);
+        }, 65);
+      };
+
+      es.addEventListener("duet", (msg) => {
+        setConnected(true);
+        try {
+          const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
+          setDetailsMap((prev) => {
+            const cur = prev[ev.run_id];
+            if (!cur) return prev;
+            if (cur.events.some((e) => e.id === ev.id)) return prev;
+            const nextEvents = [...cur.events, ev];
+            const nextSteps =
+              ev.kind === "chunk" && ev.step_id
+                ? cur.steps.map((s) =>
+                    s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
+                  )
+                : cur.steps;
+            return { ...prev, [ev.run_id]: { ...cur, steps: nextSteps, events: nextEvents } };
+          });
+          if (ev.kind !== "chunk") scheduleRefresh(ev.run_id);
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          setModalMode("palette");
+          setModalOpen((v) => !v);
+          return;
+        }
+        if (e.key === "Escape") {
+          if (wsMenuOpen()) {
+            setWsMenuOpen(false);
+            return;
+          }
+          if (modalOpen()) {
+            setModalOpen(false);
+            return;
+          }
+          if (overviewMode()) {
+            setOverviewMode(false);
+            return;
+          }
+          if (zenFocusMode()) {
+            setZenFocusMode(false);
+            return;
+          }
+        }
+        if (!e.altKey || e.ctrlKey || e.metaKey) return;
+        const k = e.key.toLowerCase();
+        const cols = activeColumns();
+        const idx = cols.findIndex((c) => c.id === focusedColId());
+
+        if (k === "o") {
+          e.preventDefault();
+          setZenFocusMode(false);
+          setOverviewMode((v) => !v);
+        } else if (k === "f") {
+          e.preventDefault();
+          setOverviewMode(false);
+          if (focusedCol()) setZenFocusMode((v) => !v);
+        } else if (k === "n") {
+          e.preventDefault();
+          spawnDraftColumn("quick");
+        } else if (k === "t") {
+          e.preventDefault();
+          void spawnTerminalColumn();
+        } else if ((k === "h" || k === "arrowleft") && !e.shiftKey) {
+          e.preventDefault();
+          if (idx > 0) focusColumn(cols[idx - 1].id);
+        } else if ((k === "l" || k === "arrowright") && !e.shiftKey) {
+          e.preventDefault();
+          if (idx >= 0 && idx < cols.length - 1) focusColumn(cols[idx + 1].id);
+        } else if ((k === "h" || k === "arrowleft") && e.shiftKey) {
+          e.preventDefault();
+          if (idx > 0) moveColumn(cols[idx].id, -1);
+        } else if ((k === "l" || k === "arrowright") && e.shiftKey) {
+          e.preventDefault();
+          if (idx >= 0 && idx < cols.length - 1) moveColumn(cols[idx].id, 1);
+        } else if (k === "j" || k === "arrowdown") {
+          e.preventDefault();
+          switchWorkspaceByDelta(1);
+        } else if (k === "k" || k === "arrowup") {
+          e.preventDefault();
+          switchWorkspaceByDelta(-1);
+        } else if (k === "r") {
+          e.preventDefault();
+          if (idx >= 0) cycleColumnWidth(cols[idx].id);
+        } else if (k === "c") {
+          e.preventDefault();
+          if (idx >= 0) consumeRightColumn(cols[idx].id);
+        } else if (k === "e") {
+          e.preventDefault();
+          if (idx >= 0) {
+            const col = cols[idx];
+            const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
+            if (paneRunId) expelPane(col.id, paneRunId);
+          }
+        } else if (k === "w") {
+          e.preventDefault();
+          if (idx >= 0) {
+            const col = cols[idx];
+            const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
+            if (paneRunId) closePane(col.id, paneRunId);
+          }
+        }
+      };
+
+      window.addEventListener("keydown", onKeyDown);
+      return () => {
+        clearInterval(clock);
+        if (flushTimer) clearTimeout(flushTimer);
+        es.close();
+        window.removeEventListener("keydown", onKeyDown);
+      };
+    },
+  );
+
+  const switchWorkspaceByDelta = (delta: number) => {
+    const list = visibleWorkspaces();
+    const cur = list.indexOf(activeWorkspace());
+    const nextIdx = Math.max(0, Math.min(list.length - 1, cur + delta));
+    const targetWs = list[nextIdx];
+    ensureWorkspaceRegistered(targetWs);
+    setActiveWorkspace(targetWs);
+    const cols = columnsByWs()[targetWs] ?? [];
+    if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
+      glideToColumn(focusedColByWs()[targetWs] ?? cols[cols.length - 1].id);
+    }
+  };
+
+  const cycleColumnWidth = (colId: string, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) =>
+        c.id === colId ? { ...c, width: nextWidth(c.width) } : c,
+      ),
+    }));
+    glideToColumn(colId);
+  };
+
+  const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      const target = idx + delta;
+      if (idx < 0 || target < 0 || target >= list.length) return prev;
+      const [item] = list.splice(idx, 1);
+      list.splice(target, 0, item);
+      return { ...prev, [ws]: list };
+    });
+    glideToColumn(colId);
+  };
+
+  const dropColumnInto = (targetWs: string, beforeColId?: string) => {
+    const drag = dragging();
+    setDragging(null);
+    setDropTargetWs("");
+    setDropTargetCol("");
+    if (!drag) return;
+    if (drag.fromWs === targetWs && beforeColId === drag.colId) return;
+
+    ensureWorkspaceRegistered(targetWs);
+    let movedCol: NiriColumn | null = null;
+    setColumnsByWs((prev) => {
+      const next: Record<string, NiriColumn[]> = { ...prev };
+      const srcList = [...(next[drag.fromWs] ?? [])];
+      const srcIdx = srcList.findIndex((c) => c.id === drag.colId);
+      if (srcIdx < 0) return prev;
+      const [item] = srcList.splice(srcIdx, 1);
+      movedCol = item;
+      next[drag.fromWs] = srcList;
+
+      const dstList = drag.fromWs === targetWs ? srcList : [...(next[targetWs] ?? [])];
+      if (beforeColId) {
+        const dstIdx = dstList.findIndex((c) => c.id === beforeColId);
+        if (dstIdx >= 0) dstList.splice(dstIdx, 0, item);
+        else dstList.push(item);
+      } else {
+        dstList.push(item);
+      }
+      next[targetWs] = dstList;
+      return next;
+    });
+
+    if (movedCol && drag.fromWs !== targetWs) {
+      const col = movedCol as NiriColumn;
+      for (const rid of col.runIds) {
+        if (!rid.startsWith("draft-")) {
+          void api.moveWorkspace(rid, targetWs).catch(() => {});
+        }
+      }
+    }
+    setActiveWorkspace(targetWs);
+    setFocusedColByWs((prev) => ({ ...prev, [targetWs]: drag.colId }));
+  };
+
+  const consumeRightColumn = (colId: string, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      if (idx < 0 || idx >= list.length - 1) return prev;
+      const right = list[idx + 1];
+      const [moved, ...remaining] = right.runIds;
+      if (!moved) return prev;
+      list[idx] = { ...list[idx], runIds: [...list[idx].runIds, moved] };
+      if (remaining.length === 0) list.splice(idx + 1, 1);
+      else list[idx + 1] = { ...right, runIds: remaining, activePane: 0 };
+      return { ...prev, [ws]: list };
+    });
+  };
+
+  const expelPane = (colId: string, runId: string, ws = activeWorkspace()) => {
+    const newColId = makeColId();
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      if (idx < 0 || list[idx].runIds.length <= 1) return prev;
+      const remaining = list[idx].runIds.filter((id) => id !== runId);
+      list[idx] = { ...list[idx], runIds: remaining, activePane: 0 };
+      list.splice(idx + 1, 0, { id: newColId, runIds: [runId], activePane: 0, width: "half" });
+      return { ...prev, [ws]: list };
+    });
+    focusColumn(newColId, ws);
+  };
+
+  const closePane = (colId: string, runId: string, ws = activeWorkspace()) => {
+    if (runId.startsWith("draft-")) {
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    } else if (runId.startsWith("term-")) {
+      void api.closeTerminal(runId).catch(() => {});
+      setTerminalsMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    } else {
+      // Archive real threads cleanly on the backend so closing stays persisted across reloads
+      // while remaining searchable and reopenable in Cmd+K!
+      void api.archiveRun(runId).catch(() => {});
+      setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, archived: true } : r)));
+    }
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const idx = list.findIndex((c) => c.id === colId);
+      if (idx < 0) return prev;
+      const remaining = list[idx].runIds.filter((id) => id !== runId);
+      if (remaining.length === 0) {
+        list.splice(idx, 1);
+        const neighbor = list[Math.min(idx, list.length - 1)];
+        if (neighbor) setFocusedColByWs((f) => ({ ...f, [ws]: neighbor.id }));
+      } else {
+        list[idx] = { ...list[idx], runIds: remaining, activePane: 0 };
+      }
+      return { ...prev, [ws]: list };
+    });
+  };
+
+  const launchDraftInPlace = async (colId: string, draftId: string, ws: string) => {
+    const draft = drafts()[draftId];
+    if (!draft) return;
+    const prompt = draft.prompt.trim();
+    if (!prompt && draft.workflow === "quick") {
+      showError("Type a prompt or choose a workflow to launch.");
+      return;
+    }
+    setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
+    try {
+      const detail = await api.createRun({
+        workspace: ws,
+        workflow: draft.workflow,
+        prompt: prompt || `Run ${draft.workflow}`,
+        provider: draft.provider,
+        model: draft.model,
+        cwd: draft.cwd.trim() || ".",
+      });
+      setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
+      setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [ws]: (prev[ws] ?? []).map((c) =>
+          c.id === colId
+            ? { ...c, runIds: c.runIds.map((id) => (id === draftId ? detail.run.id : id)) }
+            : c,
+        ),
+      }));
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[draftId];
+        return next;
+      });
+      focusColumn(colId, ws);
+    } catch (err) {
+      setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: false } }));
+      showError(err instanceof Error ? err.message : "Failed to start thread");
+    }
+  };
+
+  const jumpToRun = (run: RunRecord) => {
+    const ws = run.workspace || "main";
+    ensureWorkspaceRegistered(ws);
+    if (run.archived) {
+      void api.unarchiveRun(run.id).catch(() => {});
+      setRuns((prev) => prev.map((r) => (r.id === run.id ? { ...r, archived: false } : r)));
+    }
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setWsMenuOpen(false);
+    void ensureRunDetail(run.id);
+    const cols = columnsByWs()[ws] ?? [];
+    const existing = cols.find((c) => c.runIds.includes(run.id));
+    if (existing) {
+      focusColumn(existing.id, ws);
+      return;
+    }
+    const newColId = makeColId();
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: [...(prev[ws] ?? []), { id: newColId, runIds: [run.id], activePane: 0, width: "half" }],
+    }));
+    focusColumn(newColId, ws);
+  };
+
+  const columnPrimaryStatus = (col: NiriColumn): string => {
+    let hasRunning = false;
+    let hasDone = false;
+    let hasShell = false;
+    for (const rid of col.runIds) {
+      if (rid.startsWith("draft-")) continue;
+      if (rid.startsWith("term-")) {
+        const t = terminalsMap()[rid];
+        if (t && !t.exited) hasShell = true;
+        continue;
+      }
+      const st = detailsMap()[rid]?.run.status ?? runs().find((r) => r.id === rid)?.status;
+      if (st === "waiting_approval") return "waiting_approval";
+      if (st === "running") hasRunning = true;
+      if (st === "completed") hasDone = true;
+      if (st === "failed" || st === "rejected") return st;
+    }
+    if (hasRunning) return "running";
+    if (hasDone) return "completed";
+    if (hasShell) return "completed";
+    return "draft";
+  };
+
+  const workspaceStatus = (ws: string): "running" | "warn" | "ok" | "idle" => {
+    const cols = columnsByWs()[ws] ?? [];
+    let hasRunning = false;
+    let hasDone = false;
+    for (const c of cols) {
+      const st = columnPrimaryStatus(c);
+      if (st === "waiting_approval") return "warn";
+      if (st === "running") hasRunning = true;
+      if (st === "completed") hasDone = true;
+    }
+    if (hasRunning) return "running";
+    if (hasDone) return "ok";
+    return "idle";
+  };
+
+  const renderColumnInner = (
+    col: NiriColumn,
+    ws: string,
+    colIndex: number,
+    totalCols: number,
+    isZen = false,
+  ) => {
+    const isFocusedCol = () => isZen || (activeWorkspace() === ws && focusedColId() === col.id);
+    return (
+      <For each={col.runIds} keyed={(id) => id}>
+        {(rid) => {
+          const isDraft = () => rid().startsWith("draft-");
+          const isTerm = () => rid().startsWith("term-");
+          return (
+            <Show
+              when={!isTerm()}
+              fallback={
+                <Show when={terminalsMap()[rid()]}>
+                  {(tinfo) => (
+                    <TerminalPane
+                      info={tinfo()}
+                      focused={isFocusedCol()}
+                      zenFocused={isZen}
+                      overviewMode={overviewMode()}
+                      columnWidth={col.width}
+                      isStacked={col.runIds.length > 1}
+                      canConsumeRight={colIndex < totalCols - 1}
+                      onFocus={() => focusColumn(col.id, ws)}
+                      onToggleZenFocus={() => {
+                        focusColumn(col.id, ws);
+                        setOverviewMode(false);
+                        setZenFocusMode((v) => !v);
+                      }}
+                      onCycleWidth={() => cycleColumnWidth(col.id, ws)}
+                      onConsumeRight={() => consumeRightColumn(col.id, ws)}
+                      onExpel={() => expelPane(col.id, rid(), ws)}
+                      onSpawnChatRight={() => {
+                        setZenFocusMode(false);
+                        spawnDraftColumn("quick", ws);
+                      }}
+                      onClosePane={() => {
+                        setZenFocusMode(false);
+                        closePane(col.id, rid(), ws);
+                      }}
+                      onExited={() =>
+                        setTerminalsMap((prev) =>
+                          prev[rid()] ? { ...prev, [rid()]: { ...prev[rid()], exited: true } } : prev,
+                        )
+                      }
+                    />
+                  )}
+                </Show>
+              }
+            >
+            <Show
+              when={!isDraft()}
+              fallback={
+                <Show when={drafts()[rid()]}>
+                  {(draft) => (
+                    <article
+                      class={`thread-pane draft-pane ${isFocusedCol() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
+                    >
+                      <header class="tp-header">
+                        <div class="tp-header-left">
+                          <span class="t-dot" />
+                          <span class="tp-title">New chat</span>
+                          <Show when={draft().workflow !== "quick"}>
+                            <span class="tp-tag">{draft().workflow}</span>
+                          </Show>
+                        </div>
+                        <Show when={!overviewMode()}>
+                          <div class="tp-actions">
+                            <button
+                              type="button"
+                              class={`icon-btn ${isZen ? "active" : ""}`}
+                              title="Toggle focus mode (Alt+F)"
+                              onClick={() => setZenFocusMode((v) => !v)}
+                            >
+                              {isZen ? "⤡" : "⤢"}
+                            </button>
+                            <Show when={!isZen}>
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                title="Cycle width (Alt+R)"
+                                onClick={() => cycleColumnWidth(col.id, ws)}
+                              >
+                                {col.width === "narrow"
+                                  ? "⅓"
+                                  : col.width === "wide"
+                                    ? "⅔"
+                                    : col.width === "full"
+                                      ? "1"
+                                      : "½"}
+                              </button>
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                title="Close column"
+                                onClick={() => closePane(col.id, rid(), ws)}
+                              >
+                                ×
+                              </button>
+                            </Show>
+                          </div>
+                        </Show>
+                      </header>
+
+                      {/* Calm, uncluttered empty chat canvas — just ready to talk! */}
+                      <div class="empty-chat-canvas">
+                        <div class="empty-chat-mark">
+                          <span class="brand-glyph lg">d</span>
+                          <div class="empty-chat-sub">/{ws}</div>
+                        </div>
+                      </div>
+
+                      <Show when={!overviewMode()}>
+                        <div class={isZen ? "zen-composer-wrap" : "strip-composer-wrap"}>
+                          <form
+                            class="tp-composer"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void launchDraftInPlace(col.id, rid(), ws);
+                            }}
+                          >
+                            <textarea
+                              data-draft-input={rid()}
+                              class="tp-input"
+                              rows={2}
+                              placeholder="Ask anything… (Enter to send)"
+                              value={draft().prompt}
+                              onInput={(e) =>
+                                setDrafts((p) => ({
+                                  ...p,
+                                  [rid()]: { ...draft(), prompt: e.currentTarget.value },
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !e.shiftKey) {
+                                  e.preventDefault();
+                                  void launchDraftInPlace(col.id, rid(), ws);
+                                }
+                              }}
+                            />
+                            <div class="tp-composer-foot">
+                              <select
+                                class="tp-provider-select"
+                                title="Provider"
+                                value={draft().provider}
+                                onChange={(e) =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: { ...draft(), provider: e.currentTarget.value, model: "" },
+                                  }))
+                                }
+                              >
+                                <For each={providers()} keyed={(p) => p.id}>
+                                  {(p) => (
+                                    <option value={p().id}>
+                                      {p().available ? "● " : "○ "}
+                                      {p().label}
+                                    </option>
+                                  )}
+                                </For>
+                              </select>
+
+                              <Show when={(MODEL_PRESETS[draft().provider] ?? [""]).length > 1}>
+                                <select
+                                  class="tp-provider-select"
+                                  title="Model"
+                                  value={draft().model}
+                                  onChange={(e) =>
+                                    setDrafts((p) => ({
+                                      ...p,
+                                      [rid()]: { ...draft(), model: e.currentTarget.value },
+                                    }))
+                                  }
+                                >
+                                  <For each={MODEL_PRESETS[draft().provider] ?? [""]}>
+                                    {(m) => <option value={m}>{m || "Default model"}</option>}
+                                  </For>
+                                </select>
+                              </Show>
+
+                              <select
+                                class="tp-provider-select"
+                                title="Workflow mode"
+                                value={draft().workflow}
+                                onChange={(e) =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: { ...draft(), workflow: e.currentTarget.value },
+                                  }))
+                                }
+                              >
+                                <option value="quick">Chat</option>
+                                <For each={validWorkflows()} keyed={(w) => w.workflow.name}>
+                                  {(w) => (
+                                    <option value={w().workflow.name}>
+                                      {w().workflow.name} ({w().workflow.steps.length})
+                                    </option>
+                                  )}
+                                </For>
+                              </select>
+
+                              <input
+                                class="cwd-mini"
+                                type="text"
+                                title="Working directory"
+                                value={draft().cwd}
+                                onInput={(e) =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: { ...draft(), cwd: e.currentTarget.value },
+                                  }))
+                                }
+                              />
+                              <div class="spacer" />
+                              <button
+                                type="submit"
+                                class="send-btn primary"
+                                disabled={
+                                  draft().launching ||
+                                  (!draft().prompt.trim() && draft().workflow === "quick")
+                                }
+                                title="Send (Enter)"
+                              >
+                                {draft().launching ? "…" : "↑"}
+                              </button>
+                            </div>
+                          </form>
+                        </div>
+                      </Show>
+                    </article>
+                  )}
+                </Show>
+              }
+            >
+              <Show
+                when={detailsMap()[rid()]}
+                fallback={
+                  <div class="thread-pane loading-pane">
+                    <span class="mini-spinner" />
+                  </div>
+                }
+              >
+                {(detail) => (
+                  <ThreadPane
+                    detail={detail()}
+                    providers={providers()}
+                    workflows={workflows()}
+                    focused={isFocusedCol()}
+                    zenFocused={isZen}
+                    overviewMode={overviewMode()}
+                    columnWidth={col.width}
+                    isStacked={col.runIds.length > 1}
+                    canConsumeRight={colIndex < totalCols - 1}
+                    nowMs={nowMs()}
+                    defaultProvider={defaultProvider()}
+                    onFocus={() => focusColumn(col.id, ws)}
+                    onToggleZenFocus={() => {
+                      focusColumn(col.id, ws);
+                      setOverviewMode(false);
+                      setZenFocusMode((v) => !v);
+                    }}
+                    onCycleWidth={() => cycleColumnWidth(col.id, ws)}
+                    onConsumeRight={() => consumeRightColumn(col.id, ws)}
+                    onExpel={() => expelPane(col.id, rid(), ws)}
+                    onSpawnRight={() => {
+                      setZenFocusMode(false);
+                      spawnDraftColumn("quick", ws);
+                    }}
+                    onClosePane={() => {
+                      setZenFocusMode(false);
+                      closePane(col.id, rid(), ws);
+                    }}
+                    onCancel={() => void api.cancelRun(rid()).then(() => ensureRunDetail(rid()))}
+                    onApprove={(stepId, note) =>
+                      void api
+                        .approveStep(rid(), stepId, note)
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                    onReject={(stepId, note) =>
+                      void api
+                        .rejectStep(rid(), stepId, note)
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                    onRetry={(stepId, note) =>
+                      void api
+                        .retryStep(rid(), stepId, note)
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                    onSteer={(note, prov, model) =>
+                      void api
+                        .steerRun(rid(), note, prov, model)
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                  />
+                )}
+              </Show>
+            </Show>
+            </Show>
+          );
+        }}
+      </For>
+    );
+  };
+
+  return (
+    <div class={`compositor-shell ${overviewMode() ? "in-overview" : ""}`}>
+      {/* Whisper-quiet 38px Top Chrome */}
+      <header class="chrome-bar">
+        <div class="chrome-left">
+          <div class="brand-lockup">
+            <span class="brand-glyph">d</span>
+            <span class="brand-name">duet</span>
+          </div>
+          <span class={connected() ? "t-dot ok" : "t-dot err"} title="Live Dyn SSE stream" />
+
+          {/* Interactive Workspace Switcher & Creator */}
+          <div class="ws-menu-anchor">
+            <button
+              type="button"
+              class={`ws-crumb-btn ${wsMenuOpen() ? "open" : ""}`}
+              onClick={() => setWsMenuOpen((v) => !v)}
+              title="Switch or create a workspace"
+            >
+              <span>/ {activeWorkspace()}</span>
+              <span class="ws-chevron">▾</span>
+            </button>
+
+            <Show when={wsMenuOpen()}>
+              <div class="ws-popover">
+                <div class="ws-popover-label">Workspaces</div>
+                <div class="ws-popover-list">
+                  <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+                    {(ws) => {
+                      const st = () => workspaceStatus(ws());
+                      const cnt = () => (columnsByWs()[ws()] ?? []).length;
+                      return (
+                        <button
+                          type="button"
+                          class={`ws-pop-item ${activeWorkspace() === ws() ? "active" : ""}`}
+                          onClick={() => {
+                            ensureWorkspaceRegistered(ws());
+                            setActiveWorkspace(ws());
+                            setWsMenuOpen(false);
+                            setOverviewMode(false);
+                            const cols = columnsByWs()[ws()] ?? [];
+                            if (cols.length > 0) {
+                              glideToColumn(focusedColByWs()[ws()] ?? cols[cols.length - 1].id);
+                            }
+                          }}
+                        >
+                          <span class={`t-dot ${st() === "idle" ? "" : st()}`} />
+                          <span class="ws-pop-name">{ws()}</span>
+                          <span class="spacer" />
+                          <span class="ws-pop-count">{cnt()}</span>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+
+                <form
+                  class="ws-create-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    createAndSwitchWorkspace(newWsName());
+                  }}
+                >
+                  <input
+                    ref={wsInputRef}
+                    class="ws-create-input"
+                    type="text"
+                    placeholder="New workspace name…"
+                    value={newWsName()}
+                    onInput={(e) => setNewWsName(e.currentTarget.value)}
+                  />
+                  <button type="submit" class="ws-create-btn">
+                    Create
+                  </button>
+                </form>
+              </div>
+            </Show>
+          </div>
+
+          {/* Ambient Live Status Summary across threads */}
+          <div class="chrome-status-strip">
+            <Show when={globalStatusCounts().running > 0}>
+              <button
+                type="button"
+                class="status-pill st-running clickable"
+                onClick={() => {
+                  const r = globalStatusCounts().firstRunning;
+                  if (r) jumpToRun(r);
+                }}
+              >
+                <span class="mini-spinner" />
+                <span>{globalStatusCounts().running} running</span>
+              </button>
+            </Show>
+            <Show when={globalStatusCounts().approval > 0}>
+              <button
+                type="button"
+                class="status-pill st-warn clickable"
+                onClick={() => {
+                  const r = globalStatusCounts().firstApproval;
+                  if (r) jumpToRun(r);
+                }}
+              >
+                <span class="t-dot warn" />
+                <span>{globalStatusCounts().approval} approval</span>
+              </button>
+            </Show>
+            <Show when={globalStatusCounts().done > 0}>
+              <span class="status-pill st-ok subtle">
+                <span>✓ {globalStatusCounts().done} done</span>
+              </span>
+            </Show>
+          </div>
+        </div>
+
+        <div class="chrome-right">
+          <Show when={zenFocusMode()}>
+            <button
+              type="button"
+              class="chrome-btn active"
+              onClick={() => setZenFocusMode(false)}
+              title="Back to horizontal Niri strip (Alt+F / Esc)"
+            >
+              ← Strip
+            </button>
+          </Show>
+          <Show when={!zenFocusMode() && !overviewMode() && focusedCol()}>
+            <button
+              type="button"
+              class="chrome-btn"
+              onClick={() => setZenFocusMode(true)}
+              title="Focus on current thread (Alt+F)"
+            >
+              ⤢ Focus
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => {
+              setZenFocusMode(false);
+              spawnDraftColumn("quick");
+            }}
+            title="New chat (Alt+N)"
+          >
+            + Chat
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => void spawnTerminalColumn()}
+            title="New terminal (Alt+T)"
+          >
+            &gt;_ Terminal
+          </button>
+          <button
+            type="button"
+            class={`chrome-btn ${overviewMode() ? "active" : ""}`}
+            onClick={() => {
+              setZenFocusMode(false);
+              setOverviewMode((v) => !v);
+            }}
+            title="Expanded-out Niri Overview (Alt+O)"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <rect
+                x="1.5"
+                y="2"
+                width="5.5"
+                height="5"
+                rx="1.4"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <rect
+                x="9"
+                y="2"
+                width="5.5"
+                height="5"
+                rx="1.4"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <rect
+                x="1.5"
+                y="9"
+                width="5.5"
+                height="5"
+                rx="1.4"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <rect
+                x="9"
+                y="9"
+                width="5.5"
+                height="5"
+                rx="1.4"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+            </svg>
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => {
+              setModalMode("palette");
+              setModalOpen(true);
+            }}
+            title="Command Palette & DCF Lab (⌘K)"
+          >
+            <span class="kbd">⌘K</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Niri Canvas */}
+      <main
+        class="niri-stage"
+        onMouseDown={() => {
+          if (wsMenuOpen()) setWsMenuOpen(false);
+        }}
+      >
+        {/* Far-left minimal Niri workspace pills + quick `+` workspace trigger */}
+        <nav class="ws-dots-rail" aria-label="Workspaces">
+          <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+            {(ws) => {
+              const st = () => workspaceStatus(ws());
+              const isActive = () => activeWorkspace() === ws();
+              const count = () => (columnsByWs()[ws()] ?? []).length;
+              return (
+                <button
+                  type="button"
+                  class={`ws-dot-btn ${isActive() ? "active" : ""} st-${st()}`}
+                  title={`${ws()} (${count()})`}
+                  onClick={() => {
+                    ensureWorkspaceRegistered(ws());
+                    setActiveWorkspace(ws());
+                    const cols = columnsByWs()[ws()] ?? [];
+                    if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
+                      glideToColumn(focusedColByWs()[ws()] ?? cols[0].id);
+                    }
+                  }}
+                >
+                  <span class="ws-dot-pill" />
+                  <span class="ws-dot-tip">
+                    {ws()} <small>{count()}</small>
+                  </span>
+                </button>
+              );
+            }}
+          </For>
+          <button
+            type="button"
+            class="ws-dot-add"
+            title="Create new workspace"
+            onClick={(e) => {
+              e.stopPropagation();
+              setWsMenuOpen(true);
+            }}
+          >
+            +
+          </button>
+        </nav>
+
+        {/* View 1: Frameless Niri Expanded-Out Overview */}
+        <Show
+          when={!overviewMode()}
+          fallback={
+            <div
+              class="niri-overview"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setOverviewMode(false);
+              }}
+            >
+              <div class="ov-workspaces">
+                <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+                  {(ws) => {
+                    const cols = () => columnsByWs()[ws()] ?? [];
+                    const isActiveWs = () => activeWorkspace() === ws();
+                    const isEmpty = () => cols().length === 0;
+                    return (
+                      <section
+                        class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""}`}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDropTargetWs(ws());
+                        }}
+                        onDragLeave={() => {
+                          if (dropTargetWs() === ws()) setDropTargetWs("");
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          dropColumnInto(ws());
+                        }}
+                      >
+                        <div class="ov-ribbon-meta">
+                          <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
+                            {ws()}
+                          </span>
+                        </div>
+
+                        <div class="ov-strip">
+                          <For
+                            each={cols()}
+                            keyed={(c) => c.id}
+                            fallback={
+                              <button
+                                type="button"
+                                class="ov-empty-frame"
+                                style={`width:${Math.round(580 * OVERVIEW_SCALE)}px; height:${Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE)}px;`}
+                                title={`Start a thread in ${ws()} or drop a column here`}
+                                onClick={() => spawnDraftColumn("quick", ws())}
+                              >
+                                +
+                              </button>
+                            }
+                          >
+                            {(col, i) => {
+                              const baseW = () => overviewBaseWidth(col().width);
+                              const scaledW = () => Math.round(baseW() * OVERVIEW_SCALE);
+                              const scaledH = Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE);
+                              const isFocused = () =>
+                                isActiveWs() && focusedColId() === col().id;
+                              const colSt = () => columnPrimaryStatus(col());
+                              const badge = () => statusMeta(colSt());
+                              return (
+                                <div
+                                  class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""}`}
+                                  style={`width:${scaledW()}px; height:${scaledH}px;`}
+                                  draggable="true"
+                                  onDragStart={() =>
+                                    setDragging({ colId: col().id, fromWs: ws() })
+                                  }
+                                  onDragEnd={() => {
+                                    setDragging(null);
+                                    setDropTargetWs("");
+                                    setDropTargetCol("");
+                                  }}
+                                  onDragOver={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setDropTargetWs(ws());
+                                    setDropTargetCol(col().id);
+                                  }}
+                                  onDrop={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    dropColumnInto(ws(), col().id);
+                                  }}
+                                  onClick={() => {
+                                    setActiveWorkspace(ws());
+                                    setOverviewMode(false);
+                                    focusColumn(col().id, ws());
+                                  }}
+                                >
+                                  <div
+                                    class="ov-window-inner"
+                                    style={`width:${baseW()}px; height:${OVERVIEW_BASE_HEIGHT}px; transform:scale(${OVERVIEW_SCALE});`}
+                                  >
+                                    {renderColumnInner(col(), ws(), i(), cols().length)}
+                                  </div>
+
+                                  {/* Crisp status badge visible even zoomed out */}
+                                  <span class={`ov-status-badge status-pill st-${badge().cls}`}>
+                                    <Show when={colSt() === "running"}>
+                                      <span class="mini-spinner" />
+                                    </Show>
+                                    <Show when={colSt() === "waiting_approval"}>
+                                      <span class="t-dot warn" />
+                                    </Show>
+                                    <Show when={badge().icon}>
+                                      <span>{badge().icon}</span>
+                                    </Show>
+                                    <span>{badge().label}</span>
+                                  </span>
+
+                                  <button
+                                    type="button"
+                                    class="ov-close-chip"
+                                    title="Close column"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const rid = col().runIds[0];
+                                      if (rid) closePane(col().id, rid, ws());
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              );
+                            }}
+                          </For>
+
+                          <Show when={!isEmpty()}>
+                            <button
+                              type="button"
+                              class="ov-add-slot"
+                              style={`height:${Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE)}px;`}
+                              title={`Open a new thread in ${ws()}`}
+                              onClick={() => spawnDraftColumn("quick", ws())}
+                            >
+                              +
+                            </button>
+                          </Show>
+                        </div>
+                      </section>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          }
+        >
+          {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Niri Strip */}
+          <Show
+            when={!zenFocusMode() || !focusedCol()}
+            fallback={
+              <div class="zen-stage">
+                <Show when={focusedCol()}>
+                  {(col) => (
+                    <div class="zen-column">
+                      {renderColumnInner(col(), activeWorkspace(), 0, 1, true)}
+                    </div>
+                  )}
+                </Show>
+              </div>
+            }
+          >
+            <div class="niri-strip">
+              <For
+                each={activeColumns()}
+                keyed={(c) => c.id}
+                fallback={
+                  <div class="strip-empty">
+                    <button
+                      type="button"
+                      class="send-btn primary"
+                      style="height: 36px; padding: 0 18px;"
+                      onClick={() => spawnDraftColumn("quick")}
+                    >
+                      + Start a Thread
+                    </button>
+                  </div>
+                }
+              >
+                {(col, idx) => {
+                  const isFocused = () => focusedColId() === col().id;
+                  return (
+                    <div
+                      ref={(el) => colElementRefs.set(col().id, el)}
+                      class={`niri-col w-${col().width} ${isFocused() ? "focused" : ""}`}
+                      onMouseDown={() => focusColumn(col().id, activeWorkspace())}
+                    >
+                      {renderColumnInner(
+                        col(),
+                        activeWorkspace(),
+                        idx(),
+                        activeColumns().length,
+                      )}
+                    </div>
+                  );
+                }}
+              </For>
+
+              <div class="niri-tail-group">
+                <button
+                  type="button"
+                  class="niri-tail-add"
+                  title="New chat (Alt+N)"
+                  onClick={() => spawnDraftColumn("quick")}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  class="niri-tail-add term"
+                  title="New terminal (Alt+T)"
+                  onClick={() => void spawnTerminalColumn()}
+                >
+                  &gt;_
+                </button>
+              </div>
+            </div>
+
+            {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
+            <Show when={activeColumns().length > 1}>
+              <div class="floating-minimap">
+                <For each={activeColumns()} keyed={(c) => c.id}>
+                  {(col) => {
+                    const firstId = () => col().runIds[0];
+                    const run = () =>
+                      detailsMap()[firstId()]?.run ?? runs().find((r) => r.id === firstId());
+                    const status = () => columnPrimaryStatus(col());
+                    const title = () => run()?.prompt || run()?.workflow_name || "New Thread";
+                    return (
+                      <button
+                        type="button"
+                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} st-${status()}`}
+                        title={`${title()} · ${statusMeta(status()).label}`}
+                        onClick={() => focusColumn(col().id)}
+                      />
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </Show>
+        </Show>
+      </main>
+
+      <CommandPalette
+        open={modalOpen()}
+        mode={modalMode()}
+        runs={runs()}
+        workflows={workflows()}
+        workspaces={visibleWorkspaces()}
+        onClose={() => setModalOpen(false)}
+        onSelectRun={jumpToRun}
+        onSpawnDraft={(wf) => {
+          setZenFocusMode(false);
+          spawnDraftColumn(wf ?? "quick");
+        }}
+        onSpawnTerminal={() => void spawnTerminalColumn()}
+        onSwitchWorkspace={(ws) => {
+          ensureWorkspaceRegistered(ws);
+          setActiveWorkspace(ws);
+          setOverviewMode(false);
+          setZenFocusMode(false);
+        }}
+        onToggleOverview={() => {
+          setZenFocusMode(false);
+          setOverviewMode((v) => !v);
+        }}
+        onCycleWidth={() => {
+          const id = focusedColId();
+          if (id) cycleColumnWidth(id);
+        }}
+        onOpenDcfLab={() => {
+          setModalMode("dcf");
+          setModalOpen(true);
+        }}
+      />
+
+      <Show when={errorToast()}>
+        <div class="toast">{errorToast()}</div>
+      </Show>
+    </div>
+  );
+}

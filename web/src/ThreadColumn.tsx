@@ -1,0 +1,537 @@
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { RichText } from "./markdown";
+import type {
+  ColumnWidthPreset,
+  EventRecord,
+  ProviderStatus,
+  RunDetailResponse,
+  WorkflowFileInfo,
+} from "./types";
+
+export const MODEL_PRESETS: Record<string, string[]> = {
+  claude: ["", "sonnet", "opus", "haiku"],
+  codex: ["", "gpt-5.4", "o3"],
+  gemini: ["", "gemini-2.5-pro", "gemini-2.5-flash"],
+};
+
+const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
+  narrow: "⅓",
+  half: "½",
+  wide: "⅔",
+  full: "1",
+};
+
+export function statusMeta(status: string): { label: string; cls: string; icon: string } {
+  if (status === "running") return { label: "Running", cls: "running", icon: "" };
+  if (status === "waiting_approval") return { label: "Approval", cls: "warn", icon: "" };
+  if (status === "completed") return { label: "Done", cls: "ok", icon: "✓" };
+  if (status === "failed") return { label: "Failed", cls: "err", icon: "✕" };
+  if (status === "rejected") return { label: "Rejected", cls: "err", icon: "✕" };
+  if (status === "cancelled") return { label: "Stopped", cls: "muted", icon: "■" };
+  return { label: "Draft", cls: "muted", icon: "" };
+}
+
+function statusDotClass(status: string): string {
+  if (status === "running") return "t-dot running";
+  if (status === "completed") return "t-dot ok";
+  if (status === "waiting_approval") return "t-dot warn";
+  if (status === "failed" || status === "rejected" || status === "cancelled") return "t-dot err";
+  return "t-dot";
+}
+
+function formatDuration(startMs: number, endMs: number, nowMs: number): string {
+  if (!startMs) return "";
+  const end = endMs > 0 ? endMs : nowMs;
+  const sec = Math.max(0, (end - startMs) / 1000);
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}m ${s}s`;
+}
+
+function StepActivityDisclosure(props: { events: EventRecord[] }) {
+  const [open, setOpen] = createSignal(false);
+  const summary = createMemo(() => {
+    const evs = props.events;
+    const tools = evs.filter((e) => e.kind === "tool").length;
+    const thoughts = evs.filter((e) => e.kind === "thought").length;
+    const parts: string[] = [];
+    if (tools > 0) parts.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
+    if (thoughts > 0) parts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
+    if (parts.length === 0) parts.push(`${evs.length} ${evs.length === 1 ? "event" : "events"}`);
+    return parts.join(" · ");
+  });
+
+  return (
+    <Show when={props.events.length > 0}>
+      <div class="activity-wrap">
+        <button type="button" class="activity-toggle" onClick={() => setOpen((v) => !v)}>
+          <span class={`caret ${open() ? "open" : ""}`}>▸</span>
+          <span>{summary()}</span>
+        </button>
+        <Show when={open()}>
+          <div class="activity-list">
+            <For each={props.events} keyed={(ev) => ev.id}>
+              {(ev) => (
+                <div class={`activity-row kind-${ev().kind}`}>
+                  <span class="activity-kind">{ev().kind}</span>
+                  <span class="activity-text">{ev().text}</span>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+export interface ThreadPaneProps {
+  detail: RunDetailResponse;
+  providers: ProviderStatus[];
+  workflows: WorkflowFileInfo[];
+  focused: boolean;
+  zenFocused: boolean;
+  overviewMode: boolean;
+  columnWidth: ColumnWidthPreset;
+  isStacked: boolean;
+  canConsumeRight: boolean;
+  nowMs: number;
+  defaultProvider: string;
+  onFocus: () => void;
+  onToggleZenFocus: () => void;
+  onCycleWidth: () => void;
+  onConsumeRight: () => void;
+  onExpel: () => void;
+  onSpawnRight: () => void;
+  onClosePane: () => void;
+  onCancel: () => void;
+  onApprove: (stepId: string, note: string) => void;
+  onReject: (stepId: string, note: string) => void;
+  onRetry: (stepId: string, note: string) => void;
+  onSteer: (note: string, provider: string, model: string) => void;
+}
+
+export function ThreadPane(props: ThreadPaneProps) {
+  const [composerText, setComposerText] = createSignal("");
+  const [composerProvider, setComposerProvider] = createSignal(
+    props.detail.steps[0]?.provider || props.defaultProvider,
+  );
+  const [composerModel, setComposerModel] = createSignal(props.detail.steps[0]?.model || "");
+  const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
+  const [focusedStepId, setFocusedStepId] = createSignal<string>("");
+  const [stickBottom, setStickBottom] = createSignal(true);
+  let streamRef: HTMLDivElement | undefined;
+
+  const run = () => props.detail.run;
+  const steps = () => props.detail.steps;
+  const events = () => props.detail.events;
+
+  const modelChoices = createMemo(() => MODEL_PRESETS[composerProvider()] ?? [""]);
+
+  // Smooth smart auto-scroll while streaming unless the user scrolled up to read earlier messages.
+  const streamSignature = createMemo(() => {
+    let total = 0;
+    for (const s of steps()) total += s.output.length + s.status.length;
+    return total + events().length;
+  });
+
+  createEffect(
+    () => streamSignature(),
+    () => {
+      if (!stickBottom() || !streamRef || props.overviewMode) return;
+      requestAnimationFrame(() => {
+        if (streamRef) streamRef.scrollTop = streamRef.scrollHeight;
+      });
+    },
+  );
+
+  const handleStreamScroll = () => {
+    if (!streamRef) return;
+    const dist = streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight;
+    setStickBottom(dist < 64);
+  };
+
+  const jumpToBottom = () => {
+    setStickBottom(true);
+    if (streamRef) {
+      streamRef.scrollTo({ top: streamRef.scrollHeight, behavior: "smooth" });
+    }
+  };
+
+  const isWorkflow = createMemo(() => steps().length > 1 || run().workflow_name !== "quick");
+  const stMeta = createMemo(() => statusMeta(run().status));
+
+  const eventsByStep = createMemo(() => {
+    const map = new Map<string, EventRecord[]>();
+    for (const ev of events()) {
+      if (ev.kind === "chunk" || !ev.step_id) continue;
+      if (ev.kind === "step_started" || ev.kind === "step_completed") continue;
+      const list = map.get(ev.step_id) ?? [];
+      list.push(ev);
+      map.set(ev.step_id, list);
+    }
+    return map;
+  });
+
+  const primaryTag = createMemo(() => {
+    if (run().workflow_name !== "quick") return run().workflow_name;
+    const first = steps()[0];
+    const id = first?.provider || props.defaultProvider;
+    return props.providers.find((p) => p.id === id)?.label ?? id;
+  });
+
+  const handleSend = () => {
+    const note = composerText().trim();
+    if (!note) return;
+    setStickBottom(true);
+    props.onSteer(note, composerProvider(), composerModel());
+    setComposerText("");
+  };
+
+  return (
+    <article
+      class={`thread-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""} status-border-${run().status}`}
+      onMouseDown={() => props.onFocus()}
+    >
+      {/* Clean single-line T3 header with explicit status badge + Focus Mode toggle */}
+      <header class="tp-header">
+        <div class="tp-header-left">
+          <span class={`status-pill st-${stMeta().cls}`}>
+            <Show when={run().status === "running"}>
+              <span class="mini-spinner" />
+            </Show>
+            <Show when={run().status === "waiting_approval"}>
+              <span class="t-dot warn" />
+            </Show>
+            <Show when={stMeta().icon}>
+              <span class="status-icon">{stMeta().icon}</span>
+            </Show>
+            <span>{stMeta().label}</span>
+            <Show when={run().status === "running" && run().created_at > 0}>
+              <span class="status-dur">
+                {formatDuration(run().created_at, run().finished_at, props.nowMs)}
+              </span>
+            </Show>
+          </span>
+
+          <span class="tp-title" title={run().prompt || run().workflow_name}>
+            {run().prompt || run().workflow_name}
+          </span>
+          <span class="tp-tag">{primaryTag()}</span>
+        </div>
+
+        <Show when={!props.overviewMode}>
+          <div class="tp-actions">
+            <Show when={run().status === "running" || run().status === "waiting_approval"}>
+              <button
+                type="button"
+                class="icon-btn danger"
+                title="Stop run"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onCancel();
+                }}
+              >
+                Stop
+              </button>
+            </Show>
+            <button
+              type="button"
+              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
+              title={props.zenFocused ? "Return to Niri strip (Alt+F)" : "Focus on this thread (Alt+F)"}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onToggleZenFocus();
+              }}
+            >
+              {props.zenFocused ? "⤡" : "⤢"}
+            </button>
+            <Show when={!props.zenFocused}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Cycle column width (Alt+R)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onCycleWidth();
+                }}
+              >
+                {WIDTH_LABELS[props.columnWidth]}
+              </button>
+              <Show when={props.isStacked}>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Expel pane (Alt+E)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onExpel();
+                  }}
+                >
+                  ↗
+                </button>
+              </Show>
+              <Show when={!props.isStacked && props.canConsumeRight}>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Stack right column (Alt+C)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onConsumeRight();
+                  }}
+                >
+                  ⇳
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="icon-btn"
+                title="New thread right (Alt+N)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onSpawnRight();
+                }}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Close column (Alt+W)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onClosePane();
+                }}
+              >
+                ×
+              </button>
+            </Show>
+          </div>
+        </Show>
+      </header>
+
+      {/* Whisper-quiet step strip (only shown on multi-step workflows) */}
+      <Show when={isWorkflow()}>
+        <div class="tp-dag-ribbon">
+          <div class={props.zenFocused ? "zen-inner-row" : "ribbon-inner-row"}>
+            <For each={steps()} keyed={(s) => s.step_id}>
+              {(step) => (
+                <button
+                  type="button"
+                  class={`dag-pill st-${step().status} ${focusedStepId() === step().step_id ? "active" : ""}`}
+                  onClick={() =>
+                    setFocusedStepId((prev) => (prev === step().step_id ? "" : step().step_id))
+                  }
+                >
+                  <span class={statusDotClass(step().status)} />
+                  <span>{step().title}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      {/* Calm Conversational Stream */}
+      <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
+        <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
+          <Show when={run().prompt}>
+            <div class="msg-user">
+              <div class="msg-user-bubble">{run().prompt}</div>
+            </div>
+          </Show>
+
+          <For
+            each={steps().filter((s) => !focusedStepId() || s.step_id === focusedStepId())}
+            keyed={(s) => s.step_id}
+          >
+            {(step) => {
+              const isSteer = () => step().step_id.startsWith("steer_");
+              const showStepHead = () => isWorkflow() || isSteer();
+              const stepEvs = () => eventsByStep().get(step().step_id) ?? [];
+              const noteValue = () => approvalNotes()[step().step_id] ?? "";
+              const setNote = (val: string) =>
+                setApprovalNotes((prev) => ({ ...prev, [step().step_id]: val }));
+
+              return (
+                <div class={`turn-block st-${step().status}`}>
+                  <Show when={isSteer()}>
+                    <div class="msg-user">
+                      <div class="msg-user-bubble">{step().prompt}</div>
+                    </div>
+                  </Show>
+
+                  <Show when={showStepHead()}>
+                    <div class="turn-head">
+                      <span class={statusDotClass(step().status)} />
+                      <span class="turn-title">{step().title}</span>
+                      <span class="turn-tag">
+                        {step().kind === "agent"
+                          ? step().provider || props.defaultProvider
+                          : step().kind}
+                      </span>
+                      <span class="spacer" />
+                      <Show when={step().started_at > 0}>
+                        <span class="turn-time">
+                          {formatDuration(step().started_at, step().finished_at, props.nowMs)}
+                        </span>
+                      </Show>
+                      <Show
+                        when={
+                          step().status === "failed" ||
+                          step().status === "rejected" ||
+                          step().status === "cancelled"
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => props.onRetry(step().step_id, "")}
+                        >
+                          Retry
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+
+                  <StepActivityDisclosure events={stepEvs()} />
+
+                  <Show when={step().status === "waiting_approval"}>
+                    <div class="gate-card">
+                      <div class="gate-copy">
+                        <strong>Approval needed</strong>
+                        <p>{step().prompt || "Review upstream output before continuing."}</p>
+                      </div>
+                      <div class="gate-controls">
+                        <input
+                          class="gate-input"
+                          type="text"
+                          placeholder="Optional guidance…"
+                          value={noteValue()}
+                          onInput={(e) => setNote(e.currentTarget.value)}
+                        />
+                        <button
+                          type="button"
+                          class="gate-btn approve"
+                          onClick={() => {
+                            props.onApprove(step().step_id, noteValue().trim());
+                            setNote("");
+                          }}
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          class="gate-btn reject"
+                          onClick={() => {
+                            props.onReject(step().step_id, noteValue().trim());
+                            setNote("");
+                          }}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+
+                  <Show when={step().error}>
+                    <div class="turn-error">{step().error}</div>
+                  </Show>
+
+                  <Show when={step().output}>
+                    <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
+                      <RichText text={step().output} mono={step().kind === "shell"} />
+                    </div>
+                  </Show>
+
+                  <Show when={!step().output && step().status === "running"}>
+                    <div class="turn-streaming">
+                      <span class="mini-spinner" />
+                      <span>Running…</span>
+                    </div>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </div>
+
+      {/* Jump-to-bottom pill when user scrolled up */}
+      <Show when={!stickBottom() && !props.overviewMode}>
+        <button type="button" class="jump-bottom-btn" onClick={jumpToBottom} title="Jump to latest">
+          ↓ Latest
+        </button>
+      </Show>
+
+      {/* Minimal T3 Floating Composer */}
+      <Show when={!props.overviewMode}>
+        <div class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}>
+          <form
+            class="tp-composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSend();
+            }}
+          >
+            <textarea
+              class="tp-input"
+              rows={1}
+              placeholder="Message or steer… (Enter to send)"
+              value={composerText()}
+              onInput={(e) => setComposerText(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
+            />
+            <div class="tp-composer-foot">
+              <select
+                class="tp-provider-select"
+                value={composerProvider()}
+                onChange={(e) => {
+                  setComposerProvider(e.currentTarget.value);
+                  setComposerModel("");
+                }}
+              >
+                <For each={props.providers} keyed={(p) => p.id}>
+                  {(p) => (
+                    <option value={p().id}>
+                      {p().available ? "● " : "○ "}
+                      {p().label}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <Show when={modelChoices().length > 1}>
+                <select
+                  class="tp-provider-select"
+                  title="Model override"
+                  value={composerModel()}
+                  onChange={(e) => setComposerModel(e.currentTarget.value)}
+                >
+                  <For each={modelChoices()}>
+                    {(m) => <option value={m}>{m || "Default model"}</option>}
+                  </For>
+                </select>
+              </Show>
+              <div class="spacer" />
+              <button
+                type="submit"
+                class="send-btn"
+                disabled={!composerText().trim()}
+                title="Send (Enter)"
+              >
+                ↑
+              </button>
+            </div>
+          </form>
+        </div>
+      </Show>
+    </article>
+  );
+}

@@ -1,0 +1,218 @@
+// DCF configuration & workflow loading plus live provider availability checks.
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+struct DcfResolveResult {
+  ok: bool,
+  json_text: []const u8,
+  error: []const u8,
+}
+
+// Runs `dcf json <file> --schema <schema> --resolve` and returns either the
+// resolved JSON document or exact `dcf` schema diagnostics.
+fn resolve_dcf_file(arena: *mem.Arena, file_path: []const u8, schema_path: []const u8) DcfResolveResult {
+  dcf_bin := process.find_executable(arena, "dcf") catch {
+    return DcfResolveResult{ ok: false, error: "dcf executable not found on PATH" }
+  }
+  argv: [6][]const u8 = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
+  env := inherit_environment(arena)
+  cap := process.capture(
+    arena,
+    dcf_bin,
+    argv[..],
+    process.Options{ environment: env, group: true },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 2 * mem.MiB, error_limit: 256 * mem.KiB },
+  ) catch err {
+    return DcfResolveResult{ ok: false, error: strings.format(arena, "failed to invoke dcf: {}", err) }
+  }
+  if cap.exit.code != 0 || cap.exit.signal != 0 {
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 {
+      msg = bytes.trim(cap.output)
+    }
+    if msg.len == 0 {
+      msg = "dcf validation failed"
+    }
+    return DcfResolveResult{ ok: false, error: strings.clone(arena, msg) }
+  }
+  return DcfResolveResult{ ok: true, json_text: cap.output }
+}
+
+fn load_config(arena: *mem.Arena, config_path: []const u8, schema_path: []const u8) DuetConfig!io.IoErr {
+  resolved := resolve_dcf_file(arena, config_path, schema_path)
+  if !resolved.ok {
+    fail .InvalidInput
+  }
+  cfg := json.unmarshal<DuetConfig>(arena, resolved.json_text) catch {
+    fail .InvalidInput
+  }
+  return cfg
+}
+
+fn load_workflow_file(arena: *mem.Arena, file_path: []const u8, schema_path: []const u8) WorkflowFileInfo {
+  resolved := resolve_dcf_file(arena, file_path, schema_path)
+  if !resolved.ok {
+    return WorkflowFileInfo{ file: strings.clone(arena, file_path), valid: false, error: resolved.error }
+  }
+  wf := json.unmarshal<WorkflowDef>(arena, resolved.json_text) catch {
+    return WorkflowFileInfo{
+      file: strings.clone(arena, file_path),
+      valid: false,
+      error: "failed to decode resolved DCF JSON into WorkflowDef",
+    }
+  }
+  return WorkflowFileInfo{ file: strings.clone(arena, file_path), valid: true, workflow: wf }
+}
+
+fn validate_workflow_source(arena: *mem.Arena, source: []const u8, schema_path: []const u8) ValidateWorkflowResponse {
+  fs.make_directory_all(".duet") catch {}
+  now := time.monotonic_ns()
+  tmp_path := strings.format(arena, ".duet/validate-{}.dcf", now)
+  fs.write_all(tmp_path, source) catch err {
+    return ValidateWorkflowResponse{ valid: false, error: strings.format(arena, "failed writing temp file: {}", err) }
+  }
+  defer fs.remove(tmp_path) catch {}
+  info := load_workflow_file(arena, tmp_path, schema_path)
+  return ValidateWorkflowResponse{
+    valid: info.valid,
+    error: info.error,
+    workflow: info.workflow,
+  }
+}
+
+fn list_workflows(arena: *mem.Arena, dir_path: []const u8, schema_path: []const u8) []WorkflowFileInfo {
+  entries := fs.list(arena, dir_path) catch {
+    empty: []WorkflowFileInfo
+    return empty
+  }
+  count: usize = 0
+  for entry in entries {
+    if bytes.ends_with(entry.name, ".dcf") && !bytes.ends_with(entry.name, ".schema.dcf") {
+      count += 1
+    }
+  }
+  if count == 0 {
+    empty: []WorkflowFileInfo
+    return empty
+  }
+  result := mem.push_array<WorkflowFileInfo>(arena, count)
+  idx: usize = 0
+  for entry in entries {
+    if bytes.ends_with(entry.name, ".dcf") && !bytes.ends_with(entry.name, ".schema.dcf") {
+      full_path := strings.format(arena, "{}/{}", dir_path, entry.name)
+      result[idx] = load_workflow_file(arena, full_path, schema_path)
+      idx += 1
+    }
+  }
+  return result
+}
+
+fn find_workflow_by_name(arena: *mem.Arena, dir_path: []const u8, schema_path: []const u8, name: []const u8) WorkflowDef!io.IoErr {
+  if fs.exists(name) {
+    direct := load_workflow_file(arena, name, schema_path)
+    if direct.valid { return direct.workflow }
+    fail .InvalidInput
+  }
+  all := list_workflows(arena, dir_path, schema_path)
+  for item in all {
+    if item.valid && bytes.equal(item.workflow.name, name) {
+      return item.workflow
+    }
+  }
+  fail .NotFound
+}
+
+fn find_provider(cfg: *const DuetConfig, id: []const u8) ProviderConfig!io.IoErr {
+  target := id
+  if target.len == 0 {
+    target = cfg.default_provider
+  }
+  for item in cfg.providers {
+    if bytes.equal(item.id, target) {
+      return item
+    }
+  }
+  fail .NotFound
+}
+
+fn probe_http_endpoint(arena: *mem.Arena, endpoint: []const u8) bool {
+  if endpoint.len == 0 { return false }
+  pool := http.ClientPool{ timeout_ns: 600 * time.Millisecond }
+  defer http.pool_close(&pool)
+  no_headers: []const http.Header
+  // Probe /v1/models or root host quickly to see if a local server is listening.
+  probe_url := endpoint
+  if bytes.ends_with(endpoint, "/v1/chat/completions") {
+    prefix := bytes.strip_suffix(endpoint, "/v1/chat/completions")
+    probe_url = strings.format(arena, "{}/v1/models", prefix)
+  }
+  resp := http.client_fetch(arena, &pool, probe_url, "GET", no_headers, "", 0) catch {
+    return false
+  }
+  return resp.status > 0 && resp.status < 500
+}
+
+fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus {
+  out := mem.push_array<ProviderStatus>(arena, cfg.providers.len)
+  for item, i in cfg.providers {
+    available := false
+    detail: []const u8 = ""
+    if bytes.equal(item.kind, "mock") {
+      available = true
+      detail = "Built-in zero-cost simulator"
+    } else if bytes.equal(item.kind, "claude-cli") || bytes.equal(item.kind, "codex-cli") || bytes.equal(item.kind, "gemini-cli") {
+      cmd := item.command
+      if cmd.len == 0 { cmd = item.id }
+      empty_buf: []u8
+      found_buf := process.find_executable(arena, cmd) catch {
+        break empty_buf
+      }
+      found: []const u8 = found_buf
+      if found.len > 0 {
+        available = true
+        detail = found
+      } else {
+        available = false
+        detail = strings.format(arena, "`{}` not found on PATH", cmd)
+      }
+    } else if bytes.equal(item.kind, "openai-http") {
+      if item.api_key_env.len > 0 {
+        key := process.environment_or(arena, item.api_key_env, "")
+        if key.len > 0 {
+          available = true
+          detail = strings.format(arena, "API key via ${}", item.api_key_env)
+        } else {
+          available = false
+          detail = strings.format(arena, "Set ${} to enable", item.api_key_env)
+        }
+      } else if probe_http_endpoint(arena, item.endpoint) {
+        available = true
+        detail = item.endpoint
+      } else {
+        available = false
+        detail = strings.format(arena, "Not listening at {}", item.endpoint)
+      }
+    } else {
+      detail = "Unknown provider kind"
+    }
+    out[i] = ProviderStatus{
+      id: item.id,
+      label: item.label,
+      kind: item.kind,
+      model: item.model,
+      command: item.command,
+      endpoint: item.endpoint,
+      available: available,
+      detail: detail,
+    }
+  }
+  return out
+}

@@ -1,0 +1,772 @@
+// Thread-safe SQLite store, live event pub/sub, and active child process registry.
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/sync"
+use "std/time"
+use "vendor/sqlite"
+
+const MaxActiveChildren: usize = 64
+
+struct ActiveChild {
+  active: bool,
+  run_id_buf: [64]u8,
+  run_id_len: usize,
+  step_id_buf: [64]u8,
+  step_id_len: usize,
+  child: *process.Child,
+}
+
+nocopy struct Engine {
+  arena: *mem.Arena,
+  config: DuetConfig,
+  config_path: []const u8,
+  providers_schema: []const u8,
+  workflow_schema: []const u8,
+  web_dir: []const u8,
+  db: sqlite.Database,
+  lock: sync.Mutex,
+  event_cond: sync.Condition,
+  last_event_id: i64,
+  run_seq: u64,
+  children: [MaxActiveChildren]ActiveChild,
+  term_lock: sync.Mutex,
+  term_cond: sync.Condition,
+  term_seq: u64,
+  terminals: [MaxTerminals]TerminalSlot,
+}
+
+fn unix_ms() i64 {
+  now := time.realtime_now()
+  return now.seconds * 1000 + now.nanoseconds / 1000000
+}
+
+fn init_engine(
+  arena: *mem.Arena,
+  config_path: []const u8,
+  providers_schema: []const u8,
+  workflow_schema: []const u8,
+  web_dir: []const u8,
+) *Engine!io.IoErr {
+  cfg := try load_config(arena, config_path, providers_schema)
+  slash := bytes.find_last_byte(cfg.database, '/') catch cfg.database.len
+  if slash < cfg.database.len && slash > 0 {
+    fs.make_directory_all(cfg.database[..slash]) catch {}
+  }
+  backing: [512]u8
+  db := try sqlite.open_with_options(cfg.database, backing[..], sqlite.OpenOptions{ caller_serialized: true })
+  errdefer sqlite.close(db)
+
+  schema_buf: [2048]u8
+  try sqlite.execute(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", schema_buf[..])
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS runs (
+      id TEXT PRIMARY KEY,
+      workspace TEXT NOT NULL DEFAULT 'main',
+      workflow_name TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      status TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      archived INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      finished_at INTEGER NOT NULL DEFAULT 0,
+      error TEXT NOT NULL DEFAULT ''
+    );`,
+    schema_buf[..],
+  )
+  // Safe migrations for existing databases.
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN workspace TEXT NOT NULL DEFAULT 'main';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN session_id TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS run_steps (
+      run_id TEXT NOT NULL,
+      step_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      needs_json TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      system_prompt TEXT NOT NULL,
+      command TEXT NOT NULL,
+      status TEXT NOT NULL,
+      approval_required INTEGER NOT NULL DEFAULT 0,
+      approved INTEGER NOT NULL DEFAULT 0,
+      retry_max INTEGER NOT NULL DEFAULT 0,
+      attempt INTEGER NOT NULL DEFAULT 0,
+      output TEXT NOT NULL DEFAULT '',
+      error TEXT NOT NULL DEFAULT '',
+      started_at INTEGER NOT NULL DEFAULT 0,
+      finished_at INTEGER NOT NULL DEFAULT 0,
+      seq INTEGER NOT NULL,
+      PRIMARY KEY (run_id, step_id)
+    );`,
+    schema_buf[..],
+  )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL,
+      step_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      text TEXT NOT NULL,
+      ts INTEGER NOT NULL
+    );`,
+    schema_buf[..],
+  )
+
+  eng := mem.push<Engine>(arena)
+  eng.* = Engine{
+    arena: arena,
+    config: cfg,
+    config_path: config_path,
+    providers_schema: providers_schema,
+    workflow_schema: workflow_schema,
+    web_dir: web_dir,
+    db: db,
+    lock: sync.mutex(),
+    event_cond: sync.condition(),
+    last_event_id: 0,
+    run_seq: 0,
+    term_lock: sync.mutex(),
+    term_cond: sync.condition(),
+    term_seq: 0,
+  }
+  eng.last_event_id = query_max_event_id(eng)
+  return eng
+}
+
+fn close_engine(eng: *Engine) {
+  sqlite.close(eng.db)
+}
+
+fn query_max_event_id(eng: *Engine) i64 {
+  prep := sqlite.prepare(eng.db, "SELECT COALESCE(MAX(id), 0) FROM events") catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  has := sqlite.first(&stmt) catch { return 0 }
+  if !has { return 0 }
+  return sqlite.integer(&stmt, 0)
+}
+
+fn next_run_id(eng: *Engine, arena: *mem.Arena) []const u8 {
+  sync.lock(&eng.lock)
+  eng.run_seq += 1
+  seq := eng.run_seq
+  sync.unlock(&eng.lock)
+  now := unix_ms()
+  return strings.format(arena, "run-{}-{}", now, seq)
+}
+
+fn copy_small(dst: []u8, src: []const u8) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  for i in 0..n {
+    dst[i] = src[i]
+  }
+  return n
+}
+
+fn register_child(eng: *Engine, run_id: []const u8, step_id: []const u8, child: *process.Child) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for *slot in eng.children[..] {
+    if !slot.active {
+      slot.active = true
+      slot.run_id_len = copy_small(slot.run_id_buf[..], run_id)
+      slot.step_id_len = copy_small(slot.step_id_buf[..], step_id)
+      slot.child = child
+      return
+    }
+  }
+}
+
+fn unregister_child(eng: *Engine, child: *process.Child) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for *slot in eng.children[..] {
+    if slot.active && slot.child == child {
+      slot.active = false
+      slot.child = nil
+      return
+    }
+  }
+}
+
+fn kill_run_children(eng: *Engine, run_id: []const u8) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for *slot in eng.children[..] {
+    if slot.active && bytes.equal(slot.run_id_buf[..slot.run_id_len], run_id) && slot.child != nil {
+      process.terminate_tree(slot.child) catch {
+        process.terminate(slot.child) catch {}
+      }
+    }
+  }
+}
+
+fn emit_event(eng: *Engine, run_id: []const u8, step_id: []const u8, kind: []const u8, text: []const u8) {
+  ts := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "INSERT INTO events(run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5)",
+  ) catch {
+    return
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, run_id, step_id, kind, text, ts) catch {
+    return
+  }
+  id := query_max_event_id(eng)
+  if id > eng.last_event_id {
+    eng.last_event_id = id
+  }
+  sync.condition_broadcast(&eng.event_cond)
+}
+
+fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  prep_run := try sqlite.prepare(
+    eng.db,
+    "INSERT INTO runs(id, workspace, workflow_name, prompt, status, cwd, created_at, updated_at, finished_at, error) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+  )
+  stmt_run := prep_run.statement
+  defer sqlite.finalize(&stmt_run)
+  ws := run.workspace
+  if ws.len == 0 { ws = "main" }
+  try sqlite.run(&stmt_run, run.id, ws, run.workflow_name, run.prompt, run.status, run.cwd, run.created_at, run.updated_at, run.finished_at, run.error)
+
+  prep_step := try sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
+  )
+  stmt_step := prep_step.statement
+  defer sqlite.finalize(&stmt_step)
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  for step in steps {
+    mem.arena_reset(scratch)
+    empty_json: []u8
+    needs_encoded := json.marshal<[][]const u8>(scratch, step.needs) catch {
+      break empty_json
+    }
+    needs_json: []const u8 = "[]"
+    if needs_encoded.len > 0 { needs_json = needs_encoded }
+    req_int: i64 = 0
+    if step.approval_required { req_int = 1 }
+    app_int: i64 = 0
+    if step.approved { app_int = 1 }
+    try sqlite.run(
+      &stmt_step,
+      step.run_id,
+      step.step_id,
+      step.title,
+      step.kind,
+      step.provider,
+      step.model,
+      needs_json,
+      step.prompt,
+      step.system,
+      step.command,
+      step.status,
+      req_int,
+      app_int,
+      #cast(i64, step.retry_max),
+      #cast(i64, step.attempt),
+      step.output,
+      step.error,
+      step.started_at,
+      step.finished_at,
+      step.seq,
+    )
+  }
+}
+
+fn update_run_status(eng: *Engine, run_id: []const u8, status: []const u8, err_text: []const u8, finished: bool) {
+  now := unix_ms()
+  fin: i64 = 0
+  if finished { fin = now }
+  sync.lock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET status = ?1, error = ?2, updated_at = ?3, finished_at = CASE WHEN ?4 > 0 THEN ?4 ELSE finished_at END WHERE id = ?5",
+  ) catch {
+    sync.unlock(&eng.lock)
+    return
+  }
+  stmt := prep.statement
+  sqlite.run(&stmt, status, err_text, now, fin, run_id) catch {}
+  sqlite.finalize(&stmt)
+  sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+}
+
+fn update_step_state(
+  eng: *Engine,
+  run_id: []const u8,
+  step_id: []const u8,
+  status: []const u8,
+  attempt: u32,
+  output: []const u8,
+  err_text: []const u8,
+  mark_start: bool,
+  mark_finish: bool,
+) {
+  now := unix_ms()
+  st: i64 = 0
+  if mark_start { st = now }
+  fi: i64 = 0
+  if mark_finish { fi = now }
+  sync.lock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    `UPDATE run_steps SET
+      status = ?1,
+      attempt = ?2,
+      output = ?3,
+      error = ?4,
+      started_at = CASE WHEN ?5 > 0 THEN ?5 ELSE started_at END,
+      finished_at = CASE WHEN ?6 > 0 THEN ?6 ELSE finished_at END
+     WHERE run_id = ?7 AND step_id = ?8`,
+  ) catch {
+    sync.unlock(&eng.lock)
+    return
+  }
+  stmt := prep.statement
+  sqlite.run(&stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
+  sqlite.finalize(&stmt)
+  sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+}
+
+fn approve_step_db(eng: *Engine, run_id: []const u8, step_id: []const u8, note: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  if note.len > 0 {
+    prep := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET approved = 1, status = 'pending', prompt = prompt || '\n\n[Approval Note]: ' || ?1 WHERE run_id = ?2 AND step_id = ?3 AND status = 'waiting_approval'",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, note, run_id, step_id) catch { return false }
+  } else {
+    prep := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET approved = 1, status = 'pending' WHERE run_id = ?1 AND step_id = ?2 AND status = 'waiting_approval'",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, run_id, step_id) catch { return false }
+  }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn reject_step_db(eng: *Engine, run_id: []const u8, step_id: []const u8, note: []const u8) bool {
+  reason := note
+  if reason.len == 0 { reason = "Rejected by user" }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE run_steps SET status = 'rejected', error = ?1, finished_at = ?2 WHERE run_id = ?3 AND step_id = ?4 AND status = 'waiting_approval'",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, reason, now, run_id, step_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn reset_step_for_retry(eng: *Engine, run_id: []const u8, step_id: []const u8, note: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  if note.len > 0 {
+    prep := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, prompt = prompt || '\n\n[Steering Note]: ' || ?1 WHERE run_id = ?2 AND step_id = ?3",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, note, run_id, step_id) catch { return false }
+  } else {
+    prep := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0 WHERE run_id = ?1 AND step_id = ?2",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, run_id, step_id) catch { return false }
+  }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn set_run_session_id(eng: *Engine, run_id: []const u8, session_id: []const u8) {
+  if session_id.len == 0 { return }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "UPDATE runs SET session_id = ?1 WHERE id = ?2") catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, session_id, run_id) catch {}
+}
+
+fn set_run_archived(eng: *Engine, run_id: []const u8, archived: bool) bool {
+  val: i64 = 0
+  if archived { val = 1 }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "UPDATE runs SET archived = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, val, now, run_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn append_steer_step(eng: *Engine, run_id: []const u8, note: []const u8, provider: []const u8, model: []const u8) []const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  // Count existing steps to compute next sequence and step id.
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch { return "" }
+  stmt_cnt := prep_cnt.statement
+  cnt: i64 = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    cnt = sqlite.integer(&stmt_cnt, 0)
+  }
+  sqlite.finalize(&stmt_cnt)
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  step_id := strings.format(scratch, "steer_{}", cnt + 1)
+  prov := provider
+  if prov.len == 0 { prov = eng.config.default_provider }
+
+  prep_ins := sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', 0, 0, ?6)`,
+  ) catch { return "" }
+  stmt_ins := prep_ins.statement
+  defer sqlite.finalize(&stmt_ins)
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, cnt) catch { return "" }
+
+  sync.condition_broadcast(&eng.event_cond)
+  return strings.clone(eng.arena, step_id)
+}
+
+fn move_run_workspace(eng: *Engine, run_id: []const u8, workspace: []const u8) bool {
+  ws := workspace
+  if ws.len == 0 { ws = "main" }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "UPDATE runs SET workspace = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, ws, now, run_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn delete_run_db(eng: *Engine, run_id: []const u8) bool {
+  kill_run_children(eng, run_id)
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  p1 := sqlite.prepare(eng.db, "DELETE FROM events WHERE run_id = ?1") catch { return false }
+  s1 := p1.statement
+  sqlite.run(&s1, run_id) catch {}
+  sqlite.finalize(&s1)
+
+  p2 := sqlite.prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1") catch { return false }
+  s2 := p2.statement
+  sqlite.run(&s2, run_id) catch {}
+  sqlite.finalize(&s2)
+
+  p3 := sqlite.prepare(eng.db, "DELETE FROM runs WHERE id = ?1") catch { return false }
+  s3 := p3.statement
+  sqlite.run(&s3, run_id) catch {}
+  sqlite.finalize(&s3)
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoErr {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := try sqlite.prepare(
+    eng.db,
+    "SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived, created_at, updated_at, finished_at, error FROM runs WHERE id = ?1",
+  )
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  has := try sqlite.first(&stmt, run_id)
+  if !has { fail .NotFound }
+  return RunRecord{
+    id: sqlite.text(arena, &stmt, 0),
+    workspace: sqlite.text(arena, &stmt, 1),
+    workflow_name: sqlite.text(arena, &stmt, 2),
+    prompt: sqlite.text(arena, &stmt, 3),
+    status: sqlite.text(arena, &stmt, 4),
+    cwd: sqlite.text(arena, &stmt, 5),
+    session_id: sqlite.text(arena, &stmt, 6),
+    archived: sqlite.integer(&stmt, 7) != 0,
+    created_at: sqlite.integer(&stmt, 8),
+    updated_at: sqlite.integer(&stmt, 9),
+    finished_at: sqlite.integer(&stmt, 10),
+    error: sqlite.text(arena, &stmt, 11),
+  }
+}
+
+fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM runs ORDER BY created_at DESC LIMIT ?1)") catch {
+    empty: []RunRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, limit) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []RunRecord
+    return empty
+  }
+  rows := mem.push_array<RunRecord>(arena, total)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived, created_at, updated_at, finished_at, error FROM runs ORDER BY created_at DESC LIMIT ?1",
+  ) catch {
+    empty: []RunRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, limit) catch {
+    empty: []RunRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    rows[idx] = RunRecord{
+      id: sqlite.text(arena, &stmt, 0),
+      workspace: sqlite.text(arena, &stmt, 1),
+      workflow_name: sqlite.text(arena, &stmt, 2),
+      prompt: sqlite.text(arena, &stmt, 3),
+      status: sqlite.text(arena, &stmt, 4),
+      cwd: sqlite.text(arena, &stmt, 5),
+      session_id: sqlite.text(arena, &stmt, 6),
+      archived: sqlite.integer(&stmt, 7) != 0,
+      created_at: sqlite.integer(&stmt, 8),
+      updated_at: sqlite.integer(&stmt, 9),
+      finished_at: sqlite.integer(&stmt, 10),
+      error: sqlite.text(arena, &stmt, 11),
+    }
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: []const u8) []StepRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+    empty: []StepRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []StepRecord
+    return empty
+  }
+  rows := mem.push_array<StepRecord>(arena, total)
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+            command, status, approval_required, approved, retry_max, attempt, output, error,
+            started_at, finished_at, seq
+     FROM run_steps WHERE run_id = ?1 ORDER BY seq ASC`,
+  ) catch {
+    empty: []StepRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch {
+    empty: []StepRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    needs_raw := sqlite.bytes(&stmt, 6)
+    empty_needs: [][]const u8
+    needs := json.unmarshal<[][]const u8>(arena, needs_raw) catch empty_needs
+    rows[idx] = StepRecord{
+      run_id: sqlite.text(arena, &stmt, 0),
+      step_id: sqlite.text(arena, &stmt, 1),
+      title: sqlite.text(arena, &stmt, 2),
+      kind: sqlite.text(arena, &stmt, 3),
+      provider: sqlite.text(arena, &stmt, 4),
+      model: sqlite.text(arena, &stmt, 5),
+      needs: needs,
+      prompt: sqlite.text(arena, &stmt, 7),
+      system: sqlite.text(arena, &stmt, 8),
+      command: sqlite.text(arena, &stmt, 9),
+      status: sqlite.text(arena, &stmt, 10),
+      approval_required: sqlite.integer(&stmt, 11) != 0,
+      approved: sqlite.integer(&stmt, 12) != 0,
+      retry_max: #cast(u32, sqlite.integer(&stmt, 13)),
+      attempt: #cast(u32, sqlite.integer(&stmt, 14)),
+      output: sqlite.text(arena, &stmt, 15),
+      error: sqlite.text(arena, &stmt, 16),
+      started_at: sqlite.integer(&stmt, 17),
+      finished_at: sqlite.integer(&stmt, 18),
+      seq: sqlite.integer(&stmt, 19),
+    }
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: []const u8, after_id: i64, limit: i64) []EventRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3)") catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, run_id, after_id, limit) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []EventRecord
+    return empty
+  }
+  rows := mem.push_array<EventRecord>(arena, total)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+  ) catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id, after_id, limit) catch {
+    empty: []EventRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    rows[idx] = EventRecord{
+      id: sqlite.integer(&stmt, 0),
+      run_id: sqlite.text(arena, &stmt, 1),
+      step_id: sqlite.text(arena, &stmt, 2),
+      kind: sqlite.text(arena, &stmt, 3),
+      text: sqlite.text(arena, &stmt, 4),
+      ts: sqlite.integer(&stmt, 5),
+    }
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) []EventRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2)") catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, after_id, limit) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []EventRecord
+    return empty
+  }
+  rows := mem.push_array<EventRecord>(arena, total)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+  ) catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, after_id, limit) catch {
+    empty: []EventRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    rows[idx] = EventRecord{
+      id: sqlite.integer(&stmt, 0),
+      run_id: sqlite.text(arena, &stmt, 1),
+      step_id: sqlite.text(arena, &stmt, 2),
+      kind: sqlite.text(arena, &stmt, 3),
+      text: sqlite.text(arena, &stmt, 4),
+      ts: sqlite.integer(&stmt, 5),
+    }
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn is_run_cancelled(eng: *Engine, run_id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT status FROM runs WHERE id = ?1") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt, run_id) catch false) { return false }
+  return bytes.equal(sqlite.bytes(&stmt, 0), "cancelled")
+}

@@ -1,0 +1,423 @@
+// Parallel DAG scheduler, prompt template interpolation, approval gates, retries,
+// cancellation, and live steering.
+
+use "core/bytes"
+use "core/io"
+use "heap/mem"
+use "heap/strings"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+// Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders.
+fn render_template(arena: *mem.Arena, template: []const u8, input: []const u8, steps: []const StepRecord) []const u8 {
+  current := strings.replace(arena, template, "{{input}}", input)
+  for step in steps {
+    token := strings.format(arena, "{{{{steps.{}.output}}}}", step.step_id)
+    if bytes.contains(current, token) {
+      current = strings.replace(arena, current, token, step.output)
+    }
+  }
+  return current
+}
+
+struct StepWorkerArgs {
+  eng: *Engine,
+  run_id: [64]u8,
+  run_id_len: usize,
+  step_id: [64]u8,
+  step_id_len: usize,
+  done_flag: *sync.Mutex,
+}
+
+struct DetachedRunArgs {
+  eng: *Engine,
+  run_id: [64]u8,
+  run_id_len: usize,
+}
+
+struct StepExecArgs {
+  eng: *Engine,
+  run_id: [64]u8,
+  run_id_len: usize,
+  step_id: [64]u8,
+  step_id_len: usize,
+  cwd: [512]u8,
+  cwd_len: usize,
+  worker_arena: *mem.Arena,
+}
+
+fn find_step_in_slice(steps: []const StepRecord, id: []const u8) *const StepRecord {
+  for *s in steps {
+    if bytes.equal(s.step_id, id) { return s }
+  }
+  return nil
+}
+
+fn all_needs_completed(step: *const StepRecord, steps: []const StepRecord) bool {
+  for need in step.needs {
+    dep := find_step_in_slice(steps, need)
+    if dep == nil { return false }
+    if !bytes.equal(dep.status, "completed") { return false }
+  }
+  return true
+}
+
+fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
+  for need in step.needs {
+    dep := find_step_in_slice(steps, need)
+    if dep == nil { return true }
+    if bytes.equal(dep.status, "failed") || bytes.equal(dep.status, "rejected") || bytes.equal(dep.status, "cancelled") || bytes.equal(dep.status, "skipped") {
+      return true
+    }
+  }
+  return false
+}
+
+fn step_worker_entry(args: *StepExecArgs) {
+  arena := args.worker_arena
+  defer mem.arena_release(arena)
+
+  eng := args.eng
+  run_id := args.run_id[..args.run_id_len]
+  step_id := args.step_id[..args.step_id_len]
+  cwd := args.cwd[..args.cwd_len]
+
+  run := get_run(eng, arena, run_id) catch { return }
+  steps := get_run_steps(eng, arena, run_id)
+  step_ptr := find_step_in_slice(steps, step_id)
+  if step_ptr == nil { return }
+  step := step_ptr.*
+
+  rendered_prompt := render_template(arena, step.prompt, run.prompt, steps)
+  rendered_command := render_template(arena, step.command, run.prompt, steps)
+  // Only inject prior text context manually if we don't have a native CLI session to resume
+  // (e.g., switching providers mid-thread, mock, or HTTP adapters).
+  has_native_resume := false
+  if run.session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
+    prov_check := find_provider(&eng.config, step.provider) catch {
+      break ProviderConfig{}
+    }
+    if bytes.equal(prov_check.kind, "claude-cli") || bytes.equal(prov_check.kind, "codex-cli") {
+      // Ensure the prior step used the same provider before resuming its native session.
+      if steps.len >= 2 && bytes.equal(steps[0].provider, step.provider) {
+        has_native_resume = true
+      }
+    }
+  }
+
+  if bytes.starts_with(step.step_id, "steer_") && !has_native_resume {
+    ctx := strings.make_builder(arena, 2048)
+    strings.push(&ctx, "Previous thread context:\n")
+    strings.push_format(&ctx, "Initial prompt: {}\n", run.prompt)
+    for prev in steps {
+      if bytes.equal(prev.step_id, step.step_id) { break }
+      if prev.output.len > 0 {
+        snippet := prev.output
+        if snippet.len > 1200 { snippet = snippet[..1200] }
+        strings.push_format(&ctx, "\n[{}]:\n{}\n", prev.title, snippet)
+      }
+    }
+    strings.push_format(&ctx, "\nFollow-up instruction:\n{}", rendered_prompt)
+    rendered_prompt = strings.bytes(&ctx)
+  }
+
+  max_attempts: u32 = step.retry_max + 1
+  attempt: u32 = step.attempt
+  for attempt < max_attempts {
+    attempt += 1
+    if is_run_cancelled(eng, run_id) {
+      update_step_state(eng, run_id, step_id, "cancelled", attempt, "", "Cancelled", false, true)
+      emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+      return
+    }
+    update_step_state(eng, run_id, step_id, "running", attempt, "", "", attempt == 1, false)
+    emit_event(
+      eng,
+      run_id,
+      step_id,
+      "step_started",
+      strings.format(arena, "Started {} (attempt {}/{})", step.title, attempt, max_attempts),
+    )
+
+    resume_id: []const u8 = ""
+    if has_native_resume { resume_id = run.session_id }
+    res := execute_step_adapter(arena, eng, run_id, resume_id, &step, rendered_prompt, rendered_command, cwd)
+    if res.ok {
+      update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
+      emit_event(eng, run_id, step_id, "step_completed", strings.format(arena, "Completed {}", step.title))
+      return
+    }
+    if is_run_cancelled(eng, run_id) {
+      update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
+      emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+      return
+    }
+    if attempt < max_attempts {
+      emit_event(
+        eng,
+        run_id,
+        step_id,
+        "info",
+        strings.format(arena, "Attempt {} failed ({}); retrying...", attempt, res.error),
+      )
+      time.sleep(400 * time.Millisecond)
+    } else {
+      update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
+      emit_event(eng, run_id, step_id, "step_failed", res.error)
+      return
+    }
+  }
+}
+
+// Drives a single run through its DAG until all steps finish, fail, or cancel.
+fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  emit_event(eng, run_id, "", "run_started", "Run started")
+
+  for {
+    mem.arena_reset(scratch)
+    run := get_run(eng, scratch, run_id) catch { return }
+    if bytes.equal(run.status, "cancelled") {
+      steps_cancel := get_run_steps(eng, scratch, run_id)
+      for s in steps_cancel {
+        if bytes.equal(s.status, "pending") || bytes.equal(s.status, "waiting_approval") {
+          update_step_state(eng, run_id, s.step_id, "cancelled", s.attempt, s.output, "Run cancelled", false, true)
+        }
+      }
+      emit_event(eng, run_id, "", "run_cancelled", "Run cancelled")
+      return
+    }
+
+    steps := get_run_steps(eng, scratch, run_id)
+    running_count: usize = 0
+    waiting_count: usize = 0
+    pending_count: usize = 0
+    failed_count: usize = 0
+    launched_any := false
+
+    for s in steps {
+      if bytes.equal(s.status, "running") {
+        running_count += 1
+      } else if bytes.equal(s.status, "waiting_approval") {
+        waiting_count += 1
+      } else if bytes.equal(s.status, "failed") || bytes.equal(s.status, "rejected") {
+        failed_count += 1
+      } else if bytes.equal(s.status, "pending") {
+        if any_need_blocked(&s, steps) {
+          update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
+          emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
+          launched_any = true
+        } else if all_needs_completed(&s, steps) {
+          // Gate step or approval-gated step pauses until user approves.
+          if bytes.equal(s.kind, "gate") {
+            if s.approved {
+              update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
+              emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
+              launched_any = true
+            } else {
+              update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", true, false)
+              emit_event(eng, run_id, s.step_id, "approval_needed", s.prompt)
+              waiting_count += 1
+              launched_any = true
+            }
+          } else if s.approval_required && !s.approved {
+            update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", false, false)
+            emit_event(
+              eng,
+              run_id,
+              s.step_id,
+              "approval_needed",
+              strings.format(scratch, "Waiting for approval to run {}", s.title),
+            )
+            waiting_count += 1
+            launched_any = true
+          } else {
+            // Mark running immediately before spawning so we never double-launch.
+            update_step_state(eng, run_id, s.step_id, "running", s.attempt, "", "", true, false)
+            worker_arena := mem.arena_alloc(0)
+            wargs := mem.push<StepExecArgs>(worker_arena)
+            wargs.* = StepExecArgs{
+              eng: eng,
+              run_id_len: copy_small(wargs.run_id[..], run_id),
+              step_id_len: copy_small(wargs.step_id[..], s.step_id),
+              cwd_len: copy_small(wargs.cwd[..], run.cwd),
+              worker_arena: worker_arena,
+            }
+            // Note: assign copy_small cleanly after struct literal.
+            wargs.run_id_len = copy_small(wargs.run_id[..], run_id)
+            wargs.step_id_len = copy_small(wargs.step_id[..], s.step_id)
+            wargs.cwd_len = copy_small(wargs.cwd[..], run.cwd)
+            _ = posix.spawn<StepExecArgs>(worker_arena, step_worker_entry, wargs, thread.SpawnOptions{}) catch err {
+              err_text := strings.format(scratch, "failed to spawn step thread: {}", err)
+              update_step_state(eng, run_id, s.step_id, "failed", s.attempt + 1, "", err_text, false, true)
+              emit_event(eng, run_id, s.step_id, "step_failed", err_text)
+              mem.arena_release(worker_arena)
+              continue
+            }
+            running_count += 1
+            launched_any = true
+          }
+        } else {
+          pending_count += 1
+        }
+      }
+    }
+
+    if launched_any {
+      continue
+    }
+
+    if running_count == 0 && waiting_count == 0 && pending_count == 0 {
+      if failed_count > 0 {
+        update_run_status(eng, run_id, "failed", "One or more steps failed", true)
+        emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
+      } else {
+        update_run_status(eng, run_id, "completed", "", true)
+        emit_event(eng, run_id, "", "run_completed", "Run completed")
+      }
+      return
+    }
+
+    if waiting_count > 0 && running_count == 0 {
+      if !bytes.equal(run.status, "waiting_approval") {
+        update_run_status(eng, run_id, "waiting_approval", "", false)
+      }
+    } else if !bytes.equal(run.status, "running") {
+      update_run_status(eng, run_id, "running", "", false)
+    }
+
+    // Sleep cleanly on condition variable until any step completes, approves, or cancels.
+    sync.lock(&eng.lock)
+    _ = sync.condition_wait_timeout(&eng.event_cond, &eng.lock, 250 * time.Millisecond) catch .TimedOut
+    sync.unlock(&eng.lock)
+  }
+}
+
+fn detached_run_entry(args: *DetachedRunArgs) {
+  run_id_copy: [64]u8
+  n := copy_small(run_id_copy[..], args.run_id[..args.run_id_len])
+  eng := args.eng
+  run_coordinator_loop(eng, run_id_copy[..n])
+}
+
+fn spawn_run_coordinator(eng: *Engine, run_id: []const u8) !io.IoErr {
+  coord_arena := mem.arena_alloc(0)
+  dargs := mem.push<DetachedRunArgs>(coord_arena)
+  dargs.* = DetachedRunArgs{ eng: eng }
+  dargs.run_id_len = copy_small(dargs.run_id[..], run_id)
+  _ = try posix.spawn<DetachedRunArgs>(coord_arena, detached_run_entry, dargs, thread.SpawnOptions{})
+}
+
+fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background: bool) []const u8!io.IoErr {
+  now := unix_ms()
+  run_id := next_run_id(eng, arena)
+
+  cwd := req.cwd
+  if cwd.len == 0 { cwd = "." }
+
+  wf_name: []const u8 = "quick"
+  steps: []StepRecord
+
+  if req.workflow.len > 0 && !bytes.equal(req.workflow, "quick") {
+    wf := try find_workflow_by_name(arena, eng.config.workflows_dir, eng.workflow_schema, req.workflow)
+    wf_name = wf.name
+    if req.cwd.len == 0 && wf.cwd.len > 0 {
+      cwd = wf.cwd
+    }
+    steps = mem.push_array<StepRecord>(arena, wf.steps.len)
+    for sdef, i in wf.steps {
+      prov := sdef.provider
+      if prov.len == 0 { prov = req.provider }
+      if prov.len == 0 { prov = eng.config.default_provider }
+      title := sdef.title
+      if title.len == 0 { title = sdef.id }
+      kind := sdef.kind
+      if kind.len == 0 { kind = "agent" }
+      model := sdef.model
+      if model.len == 0 { model = req.model }
+      steps[i] = StepRecord{
+        run_id: run_id,
+        step_id: sdef.id,
+        title: title,
+        kind: kind,
+        provider: prov,
+        model: model,
+        needs: sdef.needs,
+        prompt: sdef.prompt,
+        system: sdef.system,
+        command: sdef.command,
+        status: "pending",
+        approval_required: sdef.approval,
+        approved: false,
+        retry_max: sdef.retry,
+        attempt: 0,
+        seq: #cast(i64, i),
+      }
+    }
+  } else {
+    // Zero-config quick run: single agent step with chosen/default provider.
+    prov := req.provider
+    if prov.len == 0 { prov = eng.config.default_provider }
+    steps = mem.push_array<StepRecord>(arena, 1)
+    empty_needs: [][]const u8
+    steps[0] = StepRecord{
+      run_id: run_id,
+      step_id: "main",
+      title: "Agent",
+      kind: "agent",
+      provider: prov,
+      model: req.model,
+      needs: empty_needs,
+      prompt: "{{input}}",
+      status: "pending",
+      approval_required: false,
+      approved: true,
+      retry_max: 0,
+      attempt: 0,
+      seq: 0,
+    }
+  }
+
+  ws := req.workspace
+  if ws.len == 0 { ws = "main" }
+  run := RunRecord{
+    id: run_id,
+    workspace: ws,
+    workflow_name: wf_name,
+    prompt: req.prompt,
+    status: "running",
+    cwd: cwd,
+    created_at: now,
+    updated_at: now,
+  }
+  try insert_run(eng, run, steps)
+  emit_event(eng, run_id, "", "run_created", strings.format(arena, "Created {} run", wf_name))
+
+  if background {
+    try spawn_run_coordinator(eng, run_id)
+  } else {
+    run_coordinator_loop(eng, run_id)
+  }
+  return run_id
+}
+
+fn cancel_run(eng: *Engine, run_id: []const u8) {
+  update_run_status(eng, run_id, "cancelled", "Cancelled by user", true)
+  kill_run_children(eng, run_id)
+  emit_event(eng, run_id, "", "run_cancelled", "Cancellation requested")
+}
+
+fn resume_run_if_stopped(eng: *Engine, run_id: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := get_run(eng, arena, run_id) catch { return }
+  _ = set_run_archived(eng, run_id, false)
+  if bytes.equal(run.status, "completed") || bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") {
+    update_run_status(eng, run_id, "running", "", false)
+    spawn_run_coordinator(eng, run_id) catch {}
+  }
+}

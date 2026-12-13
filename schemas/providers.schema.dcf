@@ -1,0 +1,33 @@
+// Schema for duet provider configuration (duet.dcf).
+
+/// Provider ID used when a step or quick run omits `provider`.
+default_provider: string = claude
+
+/// Port for `duet serve`.
+port: u16 = 4321 min 1
+
+/// Path to the SQLite database file storing runs and events.
+database: string = ".duet/duet.sqlite3"
+
+/// Directory containing workflow `.dcf` files.
+workflows_dir: string = "workflows"
+
+/// Configured AI providers and local/subscription adapters.
+providers: [{
+  /// Unique provider identifier referenced by workflows and the UI.
+  id: string
+  /// Human-readable display label.
+  label: string
+  /// Adapter implementation kind.
+  kind: claude-cli | codex-cli | gemini-cli | openai-http | mock
+  /// Executable name or path for CLI-backed adapters.
+  command: string = ""
+  /// Base HTTP endpoint for OpenAI-compatible / Ollama adapters.
+  endpoint: string = ""
+  /// Optional default model name.
+  model: string = ""
+  /// Optional environment variable holding an API key.
+  api_key_env: string = ""
+  /// Extra CLI arguments appended before the prompt.
+  extra_args: [string] = []
+}]

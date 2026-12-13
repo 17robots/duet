@@ -1,0 +1,195 @@
+// Core data models for duet — shared by DCF config loading, SQLite storage,
+// the DAG runner, and the JSON/SSE HTTP API.
+
+struct ProviderConfig {
+  id: []const u8,
+  label: []const u8,
+  kind: []const u8,
+  command: []const u8,
+  endpoint: []const u8,
+  model: []const u8,
+  api_key_env: []const u8,
+  extra_args: [][]const u8,
+}
+
+struct DuetConfig {
+  default_provider: []const u8,
+  port: u16,
+  database: []const u8,
+  workflows_dir: []const u8,
+  providers: []ProviderConfig,
+}
+
+struct ProviderStatus {
+  id: []const u8,
+  label: []const u8,
+  kind: []const u8,
+  model: []const u8,
+  command: []const u8,
+  endpoint: []const u8,
+  available: bool,
+  detail: []const u8,
+}
+
+struct StepDef {
+  id: []const u8,
+  title: []const u8,
+  kind: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  needs: [][]const u8,
+  prompt: []const u8,
+  system: []const u8,
+  command: []const u8,
+  approval: bool,
+  retry: u32,
+}
+
+struct WorkflowDef {
+  name: []const u8,
+  description: []const u8,
+  cwd: []const u8,
+  steps: []StepDef,
+}
+
+struct WorkflowFileInfo {
+  file: []const u8,
+  valid: bool,
+  error: []const u8,
+  workflow: WorkflowDef,
+}
+
+struct RunRecord {
+  id: []const u8,
+  workspace: []const u8,
+  workflow_name: []const u8,
+  prompt: []const u8,
+  status: []const u8,
+  cwd: []const u8,
+  session_id: []const u8,
+  archived: bool,
+  created_at: i64,
+  updated_at: i64,
+  finished_at: i64,
+  error: []const u8,
+}
+
+struct StepRecord {
+  run_id: []const u8,
+  step_id: []const u8,
+  title: []const u8,
+  kind: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  needs: [][]const u8,
+  prompt: []const u8,
+  system: []const u8,
+  command: []const u8,
+  status: []const u8,
+  approval_required: bool,
+  approved: bool,
+  retry_max: u32,
+  attempt: u32,
+  output: []const u8,
+  error: []const u8,
+  started_at: i64,
+  finished_at: i64,
+  seq: i64,
+}
+
+struct EventRecord {
+  id: i64,
+  run_id: []const u8,
+  step_id: []const u8,
+  kind: []const u8,
+  text: []const u8,
+  ts: i64,
+}
+
+struct CreateRunRequest {
+  workspace: []const u8,
+  workflow: []const u8,
+  prompt: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  cwd: []const u8,
+}
+
+struct WorkspaceMoveRequest {
+  workspace: []const u8,
+}
+
+struct NoteRequest {
+  note: []const u8,
+  provider: []const u8,
+  model: []const u8,
+}
+
+struct ValidateWorkflowRequest {
+  source: []const u8,
+}
+
+struct ValidateWorkflowResponse {
+  valid: bool,
+  error: []const u8,
+  workflow: WorkflowDef,
+}
+
+struct RunDetailResponse {
+  run: RunRecord,
+  steps: []StepRecord,
+  events: []EventRecord,
+}
+
+struct BootstrapResponse {
+  default_provider: []const u8,
+  port: u16,
+  providers: []ProviderStatus,
+  workflows: []WorkflowFileInfo,
+  runs: []RunRecord,
+}
+
+struct ApiError {
+  error: []const u8,
+}
+
+struct ApiOk {
+  ok: bool,
+  run_id: []const u8,
+}
+
+struct StepOutputResult {
+  ok: bool,
+  output: []const u8,
+  error: []const u8,
+}
+
+struct CreateTerminalRequest {
+  cwd: []const u8,
+  cols: u16,
+  rows: u16,
+}
+
+struct TerminalInfo {
+  id: []const u8,
+  shell: []const u8,
+  cwd: []const u8,
+  exited: bool,
+}
+
+struct TerminalInputRequest {
+  data: []const u8,
+}
+
+struct TerminalResizeRequest {
+  cols: u16,
+  rows: u16,
+}
+
+struct TerminalChunkEvent {
+  data: []const u8,
+}
+
+struct TerminalExitEvent {
+  code: u32,
+}

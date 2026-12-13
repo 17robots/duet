@@ -1,0 +1,563 @@
+// Native Dyn HTTP REST API, live Server-Sent Events (/api/stream), and Solid 2.0
+// static asset server.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+const MaxStaticAssets: usize = 512
+
+struct ServerApp {
+  eng: *Engine,
+  router: http.Router<ServerApp>,
+  assets: http.Assets,
+  has_assets: bool,
+}
+
+fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  encoded := json.marshal<T>(arena, value) catch {
+    try http.json(response, 500, `{"error":"json encoding failed"}`)
+    return
+  }
+  try http.json(response, status, encoded)
+}
+
+fn send_api_error(response: *http.Response, status: u16, msg: []const u8) !io.IoErr {
+  try send_json_value<ApiError>(response, status, ApiError{ error: msg })
+}
+
+fn api_health(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  try http.json(response, 200, `{"ok":true,"service":"duet"}`)
+}
+
+fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  payload := BootstrapResponse{
+    default_provider: app.eng.config.default_provider,
+    port: app.eng.config.port,
+    providers: detect_providers(arena, &app.eng.config),
+    workflows: list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema),
+    runs: list_runs(app.eng, arena, 40),
+  }
+  try send_json_value<BootstrapResponse>(response, 200, payload)
+}
+
+fn api_providers(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  providers := detect_providers(arena, &app.eng.config)
+  try send_json_value<[]ProviderStatus>(response, 200, providers)
+}
+
+fn api_workflows(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  wfs := list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema)
+  try send_json_value<[]WorkflowFileInfo>(response, 200, wfs)
+}
+
+fn api_workflows_validate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ValidateWorkflowRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := validate_workflow_source(arena, req.source, app.eng.workflow_schema)
+  try send_json_value<ValidateWorkflowResponse>(response, 200, res)
+}
+
+fn api_runs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  runs := list_runs(app.eng, arena, 60)
+  try send_json_value<[]RunRecord>(response, 200, runs)
+}
+
+fn api_runs_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<CreateRunRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  if bytes.trim(req.prompt).len == 0 && bytes.trim(req.workflow).len == 0 {
+    try send_api_error(response, 400, "prompt or workflow is required")
+    return
+  }
+  run_id := start_run(app.eng, arena, req, true) catch err {
+    try send_api_error(response, 400, strings.format(arena, "failed to start run: {}", err))
+    return
+  }
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: run_id })
+    return
+  }
+  detail := RunDetailResponse{
+    run: run,
+    steps: get_run_steps(app.eng, arena, run_id),
+    events: get_run_events(app.eng, arena, run_id, 0, 200),
+  }
+  try send_json_value<RunDetailResponse>(response, 201, detail)
+}
+
+fn api_run_detail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  detail := RunDetailResponse{
+    run: run,
+    steps: get_run_steps(app.eng, arena, run_id),
+    events: get_run_events(app.eng, arena, run_id, 0, 2000),
+  }
+  try send_json_value<RunDetailResponse>(response, 200, detail)
+}
+
+fn api_run_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  run_id := try http.param(request, "id")
+  _ = delete_run_db(app.eng, run_id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_workspace(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<WorkspaceMoveRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  _ = move_run_workspace(app.eng, run_id, bytes.trim(req.workspace))
+  emit_event(app.eng, run_id, "", "workspace_moved", req.workspace)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_archive(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  run_id := try http.param(request, "id")
+  _ = set_run_archived(app.eng, run_id, true)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_unarchive(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  run_id := try http.param(request, "id")
+  _ = set_run_archived(app.eng, run_id, false)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_cancel(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  run_id := try http.param(request, "id")
+  cancel_run(app.eng, run_id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_steer(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := parse_note_request(arena, request.body)
+  note := bytes.trim(req.note)
+  if note.len == 0 {
+    try send_api_error(response, 400, "steering note is required")
+    return
+  }
+  step_id := append_steer_step(app.eng, run_id, note, req.provider, bytes.trim(req.model))
+  if step_id.len == 0 {
+    try send_api_error(response, 404, "failed to append steering step")
+    return
+  }
+  emit_event(app.eng, run_id, step_id, "steer", note)
+  resume_run_if_stopped(app.eng, run_id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_step_approve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  step_id := try http.param(request, "step")
+  req := parse_note_request(arena, request.body)
+  if !approve_step_db(app.eng, run_id, step_id, bytes.trim(req.note)) {
+    try send_api_error(response, 400, "step is not waiting for approval")
+    return
+  }
+  emit_event(app.eng, run_id, step_id, "approved", "Approved by user")
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_step_reject(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  step_id := try http.param(request, "step")
+  req := parse_note_request(arena, request.body)
+  if !reject_step_db(app.eng, run_id, step_id, bytes.trim(req.note)) {
+    try send_api_error(response, 400, "step is not waiting for approval")
+    return
+  }
+  emit_event(app.eng, run_id, step_id, "rejected", "Rejected by user")
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_step_retry(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  step_id := try http.param(request, "step")
+  req := parse_note_request(arena, request.body)
+  if !reset_step_for_retry(app.eng, run_id, step_id, bytes.trim(req.note)) {
+    try send_api_error(response, 400, "failed to reset step")
+    return
+  }
+  emit_event(app.eng, run_id, step_id, "info", "Step queued for retry")
+  resume_run_if_stopped(app.eng, run_id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+// Live Server-Sent Events stream: wakes immediately on Engine.event_cond and
+// streams every new EventRecord as JSON.
+fn api_terminals_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<CreateTerminalRequest>(arena, request.body) catch {
+    break CreateTerminalRequest{}
+  }
+  info := spawn_terminal_session(app.eng, arena, req) catch err {
+    try send_api_error(response, 500, strings.format(arena, "failed to spawn terminal: {}", err))
+    return
+  }
+  try send_json_value<TerminalInfo>(response, 201, info)
+}
+
+fn api_terminals_input(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  req := json.unmarshal<TerminalInputRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  write_terminal_input(app.eng, id, req.data) catch err {
+    try send_api_error(response, 400, strings.format(arena, "terminal write failed: {}", err))
+    return
+  }
+  try http.json(response, 200, `{"ok":true}`)
+}
+
+fn api_terminals_resize(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  req := json.unmarshal<TerminalResizeRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  resize_terminal_session(app.eng, id, req.cols, req.rows) catch {}
+  try http.json(response, 200, `{"ok":true}`)
+}
+
+fn api_terminals_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = close_terminal_session(app.eng, id)
+  try http.json(response, 200, `{"ok":true}`)
+}
+
+fn api_terminals_stream(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+
+  headers: [2]http.Header = [
+    http.Header{ name: "Cache-Control", value: "no-cache" },
+    http.Header{ name: "X-Accel-Buffering", value: "no" },
+  ]
+  body := try http.respond_stream(
+    response,
+    http.ResponseOptions{
+      status: 200,
+      content_type: "text/event-stream; charset=utf-8",
+      close_connection: true,
+      headers: headers[..],
+    },
+  )
+  writer := http.body_writer(&body)
+  init_buf: [128]u8
+  init_frame := try http.sse_event(init_buf[..], "ready", "", `{"ok":true}`)
+  try io.write(writer, init_frame)
+
+  chunk_buf := mem.push_bytes(arena, 8192)
+  frame_buf := mem.push_bytes(arena, 32 * mem.KiB)
+  loop_arena := mem.arena_alloc(0)
+  defer mem.arena_release(loop_arena)
+  cursor: u64 = 0
+
+  for {
+    mem.arena_reset(loop_arena)
+    sync.lock(&app.eng.term_lock)
+    idx := find_terminal_slot_locked(app.eng, id)
+    if idx < 0 {
+      sync.unlock(&app.eng.term_lock)
+      exit_frame := http.sse_event(frame_buf, "exit", "", `{"code":0}`) catch { return }
+      io.write(writer, exit_frame) catch {}
+      return
+    }
+    slot := &app.eng.terminals[#cast(usize, idx)]
+    n := read_terminal_range_locked(slot, cursor, chunk_buf)
+    if n > 0 {
+      if slot.total_written - cursor > TermRingSize {
+        cursor = slot.total_written - TermRingSize
+      }
+      cursor += n
+      sync.unlock(&app.eng.term_lock)
+      encoded := json.marshal<TerminalChunkEvent>(loop_arena, TerminalChunkEvent{ data: chunk_buf[..n] }) catch { continue }
+      frame := http.sse_event(frame_buf, "data", "", encoded) catch { continue }
+      io.write(writer, frame) catch { return }
+      continue
+    }
+    if slot.exited {
+      code := slot.exit_code
+      sync.unlock(&app.eng.term_lock)
+      empty_exit: []u8
+      encoded_buf := json.marshal<TerminalExitEvent>(loop_arena, TerminalExitEvent{ code: code }) catch {
+        break empty_exit
+      }
+      encoded: []const u8 = encoded_buf
+      if encoded.len == 0 { encoded = `{"code":0}` }
+      frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
+      io.write(writer, frame) catch {}
+      return
+    }
+    wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, 15 * time.Second) catch .TimedOut
+    sync.unlock(&app.eng.term_lock)
+    if wait_res == .TimedOut {
+      io.write(writer, ": ping\n\n") catch { return }
+    }
+  }
+}
+
+fn api_stream(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Support Last-Event-ID header or ?after=<id> query parameter for seamless reconnect.
+  cursor: i64 = 0
+  after_buf: [32]u8
+  after_text := http.query_or(request, "after", after_buf[..], "") catch ""
+  if after_text.len > 0 {
+    cursor = parse.value<i64>(after_text) catch 0
+  } else {
+    last_hdr := http.request_header(request, "Last-Event-ID") catch ""
+    if last_hdr.len > 0 {
+      cursor = parse.value<i64>(last_hdr) catch 0
+    } else {
+      sync.lock(&app.eng.lock)
+      cursor = app.eng.last_event_id
+      sync.unlock(&app.eng.lock)
+    }
+  }
+
+  headers: [2]http.Header = [
+    http.Header{ name: "Cache-Control", value: "no-cache" },
+    http.Header{ name: "X-Accel-Buffering", value: "no" },
+  ]
+  body := try http.respond_stream(
+    response,
+    http.ResponseOptions{
+      status: 200,
+      content_type: "text/event-stream; charset=utf-8",
+      close_connection: true,
+      headers: headers[..],
+    },
+  )
+  writer := http.body_writer(&body)
+
+  // Send initial connected frame so browser EventSource opens immediately.
+  init_buf: [256]u8
+  init_frame := try http.sse_event(init_buf[..], "ready", "", `{"connected":true}`)
+  try io.write(writer, init_frame)
+
+  frame_buf := mem.push_bytes(arena, 64 * mem.KiB)
+  loop_arena := mem.arena_alloc(0)
+  defer mem.arena_release(loop_arena)
+
+  for {
+    mem.arena_reset(loop_arena)
+    events := get_events_after(app.eng, loop_arena, cursor, 100)
+    if events.len > 0 {
+      for ev in events {
+        encoded := json.marshal<EventRecord>(loop_arena, ev) catch { continue }
+        id_text := strings.format_i64(loop_arena, ev.id)
+        frame := http.sse_event(frame_buf, "duet", id_text, encoded) catch { continue }
+        io.write(writer, frame) catch { return }
+        cursor = ev.id
+      }
+      continue
+    }
+
+    sync.lock(&app.eng.lock)
+    if app.eng.last_event_id <= cursor {
+      wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, 15 * time.Second) catch .TimedOut
+      sync.unlock(&app.eng.lock)
+      if wait_res == .TimedOut {
+        // SSE heartbeat comment keeps proxies and browsers alive.
+        io.write(writer, ": ping\n\n") catch { return }
+      }
+    } else {
+      sync.unlock(&app.eng.lock)
+    }
+  }
+}
+
+fn serve_static_fallback(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  if bytes.starts_with(request.path, "/api/") {
+    try send_api_error(response, 404, "API route not found")
+    return
+  }
+  if !app.has_assets {
+    try http.respond(
+      response,
+      `<!doctype html><html><body style="font-family:system-ui;background:#0b0e14;color:#e6edf3;padding:3rem"><h1>duet server is running</h1><p>Build the Solid 2.0 frontend with <code>just build-web</code> (or run <code>cd web && bun run dev</code>).</p></body></html>`,
+      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8" },
+    )
+    return
+  }
+  rel := bytes.strip_prefix(request.path, "/")
+  if rel.len == 0 { rel = "index.html" }
+  asset := http.find_asset(&app.assets, rel)
+  if asset == nil {
+    asset = http.find_asset(&app.assets, "index.html")
+  }
+  if asset == nil {
+    try http.text(response, 404, "not found\n")
+    return
+  }
+  cache: []const u8 = "no-cache"
+  if bytes.starts_with(asset.path, "assets/") {
+    cache = "public, max-age=31536000, immutable"
+  }
+  try http.serve_asset(response, request, asset, cache)
+}
+
+fn parse_note_request(arena: *mem.Arena, body: []const u8) NoteRequest {
+  return json.unmarshal<NoteRequest>(arena, body) catch {
+    return NoteRequest{}
+  }
+}
+
+fn handle_http_request(response: *http.Response, request: *const http.Request) !io.IoErr {
+  app := #cast(*ServerApp, request.context)
+  try http.dispatch(&app.router, response, request)
+}
+
+struct ConnArgs {
+  app: *ServerApp,
+  conn: net.Connection,
+  arena: *mem.Arena,
+}
+
+fn conn_worker_entry(args: *ConnArgs) {
+  arena := args.arena
+  defer mem.arena_release(arena)
+  conn := args.conn
+  defer net.connection_close(&conn)
+  storage := mem.push_bytes(arena, 64 * mem.KiB)
+  http.serve_stream(
+    net.connection_reader(&conn),
+    net.connection_writer(&conn),
+    storage,
+    handle_http_request,
+    args.app,
+  ) catch {}
+}
+
+fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  asset_storage := mem.push_array<http.Asset>(arena, MaxStaticAssets)
+  assets := http.Assets{}
+  has_assets := false
+  if eng.web_dir.len > 0 && fs.exists(eng.web_dir) {
+    loaded := http.load_directory(arena, eng.web_dir, asset_storage, 64 * mem.MiB) catch http.Assets{}
+    if loaded.count > 0 {
+      assets = loaded
+      has_assets = true
+    }
+  }
+
+  app := mem.push<ServerApp>(arena)
+  app.* = ServerApp{
+    eng: eng,
+    assets: assets,
+    has_assets: has_assets,
+  }
+
+  routes: [23]http.Route<ServerApp> = [
+    http.get<ServerApp>("/api/health", api_health),
+    http.get<ServerApp>("/api/bootstrap", api_bootstrap),
+    http.get<ServerApp>("/api/providers", api_providers),
+    http.get<ServerApp>("/api/workflows", api_workflows),
+    http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
+    http.get<ServerApp>("/api/runs", api_runs_list),
+    http.post<ServerApp>("/api/runs", api_runs_create),
+    http.get<ServerApp>("/api/runs/:id", api_run_detail),
+    http.delete<ServerApp>("/api/runs/:id", api_run_delete),
+    http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
+    http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),
+    http.post<ServerApp>("/api/runs/:id/workspace", api_run_workspace),
+    http.post<ServerApp>("/api/runs/:id/cancel", api_run_cancel),
+    http.post<ServerApp>("/api/runs/:id/steer", api_run_steer),
+    http.post<ServerApp>("/api/runs/:id/steps/:step/approve", api_step_approve),
+    http.post<ServerApp>("/api/runs/:id/steps/:step/reject", api_step_reject),
+    http.post<ServerApp>("/api/runs/:id/steps/:step/retry", api_step_retry),
+    http.get<ServerApp>("/api/stream", api_stream),
+    http.post<ServerApp>("/api/terminals", api_terminals_create),
+    http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
+    http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
+    http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),
+    http.delete<ServerApp>("/api/terminals/:id", api_terminals_delete),
+  ]
+  app.router = http.router<ServerApp>(routes[..], app)
+  app.router.fallback = serve_static_fallback
+
+  address := socket.ipv4(127, 0, 0, 1, port)
+  listener := try net.listen_tcp_ipv4(&address, 64)
+  defer net.listener_close(&listener)
+
+  console.println("duet listening on http://127.0.0.1:{}", port)
+  if has_assets {
+    console.println("serving Solid 2.0 UI from {} ({} assets)", eng.web_dir, assets.count)
+  } else {
+    console.println("UI bundle not found in {}; run `just build-web` or `cd web && bun run dev`", eng.web_dir)
+  }
+
+  for {
+    conn := net.listener_accept(&listener) catch { continue }
+    c_arena := mem.arena_alloc(0)
+    cargs := mem.push<ConnArgs>(c_arena)
+    cargs.* = ConnArgs{ app: app, conn: conn, arena: c_arena }
+    _ = posix.spawn<ConnArgs>(c_arena, conn_worker_entry, cargs, thread.SpawnOptions{}) catch {
+      net.connection_close(&conn)
+      mem.arena_release(c_arena)
+      continue
+    }
+  }
+}

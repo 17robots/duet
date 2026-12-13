@@ -1,0 +1,38 @@
+// Default duet provider registry & server settings.
+default_provider = claude
+port = 4321
+database = ".duet/duet.sqlite3"
+workflows_dir = workflows
+
+providers = [
+  {
+    id = claude
+    label = "Claude Code"
+    kind = claude-cli
+    command = claude
+  }
+  {
+    id = codex
+    label = "Codex CLI"
+    kind = codex-cli
+    command = codex
+  }
+  {
+    id = gemini
+    label = "Gemini CLI"
+    kind = gemini-cli
+    command = gemini
+  }
+  {
+    id = ollama
+    label = "Ollama (Local)"
+    kind = openai-http
+    endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+    model = "qwen2.5-coder:latest"
+  }
+  {
+    id = mock
+    label = "Mock Simulator"
+    kind = mock
+  }
+]

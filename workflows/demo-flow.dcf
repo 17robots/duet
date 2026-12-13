@@ -1,0 +1,38 @@
+name = demo-flow
+description = "Instant zero-cost multi-step demo (parallel fan-out, approval gate, shell check, synthesis)"
+
+steps = [
+  {
+    id = explore_a
+    title = "Explore Architecture"
+    provider = mock
+    prompt = "Draft architectural options for: {{input}}"
+  }
+  {
+    id = explore_b
+    title = "Explore Risks"
+    provider = mock
+    prompt = "List key edge cases and risks for: {{input}}"
+  }
+  {
+    id = verify_env
+    title = "Check Toolchain"
+    kind = shell
+    needs = [explore_a, explore_b]
+    command = "echo 'dyn:' $(dyn --version) && echo 'dcf:' $(dcf --version)"
+  }
+  {
+    id = approve_plan
+    title = "Approve Direction"
+    kind = gate
+    needs = [verify_env]
+    prompt = "Review the parallel notes and toolchain check before final synthesis."
+  }
+  {
+    id = finalize
+    title = "Synthesize Brief"
+    provider = mock
+    needs = [approve_plan]
+    prompt = "Combine architecture ({{steps.explore_a.output}}) and risks ({{steps.explore_b.output}}) for {{input}}"
+  }
+]

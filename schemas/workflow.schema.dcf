@@ -1,0 +1,36 @@
+// Schema for duet multi-agent workflow definitions (`workflows/*.dcf`).
+
+/// Short workflow identifier.
+name: string
+
+/// Human-readable summary shown in the UI and CLI.
+description: string = ""
+
+/// Optional default working directory (relative to launch cwd unless absolute).
+cwd: string = "."
+
+/// Ordered/DAG steps executed by the orchestrator.
+steps: [{
+  /// Unique step identifier within this workflow.
+  id: string
+  /// Display title in the live flow view.
+  title: string = ""
+  /// Step execution mode: AI agent, shell command/verification gate, or manual approval gate.
+  kind: agent | shell | gate = agent
+  /// Provider ID from `duet.dcf` (defaults to `default_provider`).
+  provider: string = ""
+  /// Optional model override for this step.
+  model: string = ""
+  /// Step IDs that must complete before this step starts. Steps with met dependencies run in parallel.
+  needs: [string] = []
+  /// Prompt template for `agent` steps (`{{input}}`, `{{steps.<id>.output}}`).
+  prompt: string = ""
+  /// Optional system prompt appended/passed to the provider.
+  system: string = ""
+  /// Shell command for `shell` steps (executed via `sh -c`).
+  command: string = ""
+  /// Pause and wait for explicit approval in the UI before executing this step.
+  approval: bool = false
+  /// Automatic retry attempts if the step fails.
+  retry: u32 = 0 max 5
+}]

@@ -1,0 +1,132 @@
+import type {
+  BootstrapResponse,
+  ProviderStatus,
+  RunDetailResponse,
+  RunRecord,
+  TerminalInfo,
+  ValidateWorkflowResponse,
+  WorkflowFileInfo,
+} from "./types";
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  bootstrap: () => jsonFetch<BootstrapResponse>("/api/bootstrap"),
+  providers: () => jsonFetch<ProviderStatus[]>("/api/providers"),
+  workflows: () => jsonFetch<WorkflowFileInfo[]>("/api/workflows"),
+  validateWorkflow: (source: string) =>
+    jsonFetch<ValidateWorkflowResponse>("/api/workflows/validate", {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    }),
+  runs: () => jsonFetch<RunRecord[]>("/api/runs"),
+  runDetail: (id: string) => jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`),
+  createRun: (payload: {
+    workspace?: string;
+    workflow: string;
+    prompt: string;
+    provider: string;
+    model?: string;
+    cwd?: string;
+  }) =>
+    jsonFetch<RunDetailResponse>("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        workspace: payload.workspace ?? "main",
+        workflow: payload.workflow,
+        prompt: payload.prompt,
+        provider: payload.provider,
+        model: payload.model ?? "",
+        cwd: payload.cwd ?? ".",
+      }),
+    }),
+  deleteRun: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  archiveRun: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/archive`, {
+      method: "POST",
+      body: "{}",
+    }),
+  unarchiveRun: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/unarchive`, {
+      method: "POST",
+      body: "{}",
+    }),
+  moveWorkspace: (id: string, workspace: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/workspace`, {
+      method: "POST",
+      body: JSON.stringify({ workspace }),
+    }),
+  cancelRun: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    }),
+  steerRun: (id: string, note: string, provider: string, model = "") =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ note, provider, model }),
+    }),
+  approveStep: (runId: string, stepId: string, note: string) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      },
+    ),
+  rejectStep: (runId: string, stepId: string, note: string) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/reject`,
+      {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      },
+    ),
+  retryStep: (runId: string, stepId: string, note: string) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/retry`,
+      {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      },
+    ),
+  createTerminal: (payload?: { cwd?: string; cols?: number; rows?: number }) =>
+    jsonFetch<TerminalInfo>("/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({
+        cwd: payload?.cwd ?? ".",
+        cols: payload?.cols ?? 90,
+        rows: payload?.rows ?? 30,
+      }),
+    }),
+  terminalInput: (id: string, data: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    }),
+  terminalResize: (id: string, cols: number, rows: number) =>
+    jsonFetch<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    }),
+  closeTerminal: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/terminals/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+};

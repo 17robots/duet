@@ -1,0 +1,37 @@
+use "core/bytes"
+use "heap/mem"
+use "std/testing"
+
+fn test_render_template() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  steps: [1]StepRecord = [
+    StepRecord{ step_id: "plan", output: "Step A then Step B" },
+  ]
+  rendered := render_template(
+    arena,
+    "Goal: {{input}} | Plan: {{steps.plan.output}}",
+    "ship duet",
+    steps[..],
+  )
+  testing.expect(bytes.equal(rendered, "Goal: ship duet | Plan: Step A then Step B"), "rendered template mismatch")
+}
+
+fn test_load_config_and_workflows() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  cfg := load_config(arena, "duet.dcf", "schemas/providers.schema.dcf") catch {
+    testing.expect(false, "failed to load duet.dcf")
+    return
+  }
+  testing.expect(bytes.equal(cfg.default_provider, "claude"), "default provider should be claude")
+  testing.expect(cfg.providers.len >= 4, "expected at least 4 providers")
+
+  wfs := list_workflows(arena, cfg.workflows_dir, "schemas/workflow.schema.dcf")
+  testing.expect(wfs.len >= 3, "expected at least 3 workflows")
+  for item in wfs {
+    testing.expect(item.valid, "workflow should validate against schema")
+  }
+}

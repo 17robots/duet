@@ -1,0 +1,232 @@
+// duet — fluid multi-agent orchestrator written in Dyn + DCF + Solid 2.0.
+//
+// Commands:
+//   duet serve [--port 4321] [--config duet.dcf]
+//   duet run <workflow|prompt> [--input "..."] [--provider claude] [--cwd .]
+//   duet providers [--config duet.dcf]
+//   duet workflows [--config duet.dcf]
+//   duet help
+
+use "core/bytes"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/process"
+use "std/time"
+
+fn print_usage() {
+  console.println("duet — fluid local multi-agent orchestrator (Dyn + DCF + Solid 2.0)")
+  console.println("")
+  console.println("Usage:")
+  console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist]")
+  console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
+  console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
+  console.println("  duet providers [--config duet.dcf]")
+  console.println("  duet workflows [--config duet.dcf]")
+  console.println("  duet help")
+}
+
+fn cmd_providers(eng: *Engine, arena: *mem.Arena) i32 {
+  items := detect_providers(arena, &eng.config)
+  console.println("Configured providers (default: {}):", eng.config.default_provider)
+  for item in items {
+    state: []const u8 = "unavailable"
+    if item.available { state = "ready" }
+    console.println("  {:<10} {:<12} {:<12} {}", item.id, item.kind, state, item.detail)
+  }
+  return 0
+}
+
+fn cmd_workflows(eng: *Engine, arena: *mem.Arena) i32 {
+  items := list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+  if items.len == 0 {
+    console.println("No .dcf workflows found in {}", eng.config.workflows_dir)
+    return 0
+  }
+  console.println("Workflows in {}:", eng.config.workflows_dir)
+  for item in items {
+    if item.valid {
+      console.println("  {:<22} ({} steps)  {}", item.workflow.name, item.workflow.steps.len, item.workflow.description)
+    } else {
+      console.println("  {:<22} INVALID: {}", item.file, item.error)
+    }
+  }
+  return 0
+}
+
+fn cmd_run(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
+  workflow: []const u8 = ""
+  prompt: []const u8 = ""
+  provider: []const u8 = ""
+  model: []const u8 = ""
+  cwd: []const u8 = "."
+
+  i: usize = 0
+  for i < args.len {
+    arg := args[i]
+    if (bytes.equal(arg, "--input") || bytes.equal(arg, "--prompt") || bytes.equal(arg, "-p")) && i + 1 < args.len {
+      prompt = args[i + 1]
+      i += 2
+    } else if bytes.equal(arg, "--provider") && i + 1 < args.len {
+      provider = args[i + 1]
+      i += 2
+    } else if bytes.equal(arg, "--model") && i + 1 < args.len {
+      model = args[i + 1]
+      i += 2
+    } else if bytes.equal(arg, "--cwd") && i + 1 < args.len {
+      cwd = args[i + 1]
+      i += 2
+    } else if bytes.equal(arg, "--workflow") && i + 1 < args.len {
+      workflow = args[i + 1]
+      i += 2
+    } else if workflow.len == 0 && !bytes.starts_with(arg, "-") {
+      workflow = arg
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+
+  // If the user passed a single positional string that isn't a workflow name,
+  // treat it as a zero-config quick prompt.
+  if workflow.len > 0 && prompt.len == 0 {
+    wf_found := true
+    _ = find_workflow_by_name(arena, eng.config.workflows_dir, eng.workflow_schema, workflow) catch {
+      wf_found = false
+      break WorkflowDef{}
+    }
+    if !wf_found {
+      prompt = workflow
+      workflow = "quick"
+    }
+  }
+
+  if workflow.len == 0 && prompt.len == 0 {
+    console.eprintln("duet run: provide a workflow name or --prompt TEXT")
+    return 2
+  }
+
+  req := CreateRunRequest{
+    workflow: workflow,
+    prompt: prompt,
+    provider: provider,
+    model: model,
+    cwd: cwd,
+  }
+  run_id := start_run(eng, arena, req, true) catch err {
+    console.eprintln("duet run: failed to start: {}", err)
+    return 1
+  }
+  console.println("Started {} ({})", run_id, workflow)
+
+  cursor: i64 = 0
+  loop_arena := mem.arena_alloc(0)
+  defer mem.arena_release(loop_arena)
+
+  for {
+    mem.arena_reset(loop_arena)
+    evs := get_run_events(eng, loop_arena, run_id, cursor, 100)
+    for ev in evs {
+      cursor = ev.id
+      if bytes.equal(ev.kind, "chunk") {
+        console.print("{}", ev.text)
+      } else if bytes.equal(ev.kind, "step_started") {
+        console.println("\n[{}] {}", ev.step_id, ev.text)
+      } else if bytes.equal(ev.kind, "tool") {
+        console.println("\n  -> {}", ev.text)
+      } else if bytes.equal(ev.kind, "approval_needed") {
+        console.println("\n[{}] Approval required (auto-approving in CLI mode): {}", ev.step_id, ev.text)
+        _ = approve_step_db(eng, run_id, ev.step_id, "")
+      } else if bytes.equal(ev.kind, "step_failed") || bytes.equal(ev.kind, "run_failed") {
+        console.eprintln("\n[error] {}", ev.text)
+      }
+    }
+    run := get_run(eng, loop_arena, run_id) catch { return 1 }
+    if bytes.equal(run.status, "completed") {
+      console.println("\n\nRun {} completed.", run_id)
+      return 0
+    }
+    if bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") {
+      console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
+      return 1
+    }
+    time.sleep(80 * time.Millisecond)
+  }
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  if program.args.len < 2 {
+    print_usage()
+    return 0
+  }
+
+  sub := program.args[1]
+  if bytes.equal(sub, "help") || bytes.equal(sub, "--help") || bytes.equal(sub, "-h") {
+    print_usage()
+    return 0
+  }
+
+  config_path: []const u8 = "duet.dcf"
+  web_dir: []const u8 = "web/dist"
+  port_override: u16 = 0
+
+  idx: usize = 2
+  for idx < program.args.len {
+    a := program.args[idx]
+    if bytes.equal(a, "--config") && idx + 1 < program.args.len {
+      config_path = program.args[idx + 1]
+      idx += 2
+    } else if bytes.equal(a, "--web") && idx + 1 < program.args.len {
+      web_dir = program.args[idx + 1]
+      idx += 2
+    } else if bytes.equal(a, "--port") && idx + 1 < program.args.len {
+      parsed := parse.value<u64>(program.args[idx + 1]) catch 0
+      if parsed > 0 && parsed <= 65535 {
+        port_override = #cast(u16, parsed)
+      }
+      idx += 2
+    } else {
+      idx += 1
+    }
+  }
+
+  eng := init_engine(
+    arena,
+    config_path,
+    "schemas/providers.schema.dcf",
+    "schemas/workflow.schema.dcf",
+    web_dir,
+  ) catch err {
+    console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
+    return 1
+  }
+  defer close_engine(eng)
+
+  if bytes.equal(sub, "providers") {
+    return cmd_providers(eng, arena)
+  }
+  if bytes.equal(sub, "workflows") {
+    return cmd_workflows(eng, arena)
+  }
+  if bytes.equal(sub, "run") {
+    return cmd_run(eng, arena, program.args[2..])
+  }
+  if bytes.equal(sub, "serve") {
+    port := eng.config.port
+    if port_override > 0 { port = port_override }
+    run_http_server(eng, port) catch err {
+      console.eprintln("duet serve: {}", err)
+      return 1
+    }
+    return 0
+  }
+
+  console.eprintln("duet: unknown command `{}`", sub)
+  print_usage()
+  return 2
+}

@@ -1,0 +1,26 @@
+name = plan-build-review
+description = "Plan the approach, implement it with Claude, then cross-review with Codex"
+
+steps = [
+  {
+    id = plan
+    title = "Plan"
+    provider = claude
+    prompt = "Create a concise, concrete implementation plan for the following request. Keep it actionable:\n\n{{input}}"
+  }
+  {
+    id = build
+    title = "Implement"
+    provider = claude
+    needs = [plan]
+    approval = true
+    prompt = "Execute this approved plan cleanly and summarize your changes:\n\nPlan:\n{{steps.plan.output}}\n\nOriginal request:\n{{input}}"
+  }
+  {
+    id = review
+    title = "Cross-Review"
+    provider = codex
+    needs = [build]
+    prompt = "Review the work below for bugs, edge cases, and simplifications.\n\nOriginal request:\n{{input}}\n\nImplementation summary:\n{{steps.build.output}}"
+  }
+]

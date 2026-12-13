@@ -1,0 +1,329 @@
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
+import hljs from "highlight.js";
+
+marked.setOptions({
+  gfm: true,
+  breaks: true,
+});
+
+type Segment =
+  | { kind: "markdown"; text: string }
+  | { kind: "code"; lang: string; text: string; closed: boolean };
+
+/**
+ * Splits text into markdown prose segments and fenced code/diagram blocks so
+ * Mermaid diagrams, SVG previews, and syntax-highlighted code blocks can mount
+ * as reactive Solid components without clobbering state during live streaming.
+ */
+function splitSegments(source: string): Segment[] {
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const out: Segment[] = [];
+  let prose: string[] = [];
+  let i = 0;
+
+  const flushProse = () => {
+    const joined = prose.join("\n").trim();
+    if (joined.length > 0) {
+      out.push({ kind: "markdown", text: joined });
+    }
+    prose = [];
+  };
+
+  while (i < lines.length) {
+    const openMatch = lines[i].match(/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)\s*$/);
+    if (openMatch) {
+      flushProse();
+      const fenceChar = openMatch[2][0];
+      const fenceLen = openMatch[2].length;
+      const lang = (openMatch[3] || "").toLowerCase();
+      const codeLines: string[] = [];
+      let closed = false;
+      i += 1;
+      while (i < lines.length) {
+        const closeMatch = lines[i].match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      out.push({ kind: "code", lang, text: codeLines.join("\n"), closed });
+      continue;
+    }
+    prose.push(lines[i]);
+    i += 1;
+  }
+  flushProse();
+  return out;
+}
+
+function renderProseHtml(md: string): string {
+  const raw = marked.parse(md, { async: false }) as string;
+  return DOMPurify.sanitize(raw, {
+    ADD_ATTR: ["target", "rel", "type", "checked", "disabled"],
+  });
+}
+
+let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
+let mermaidSeq = 0;
+
+function getMermaid() {
+  if (!mermaidLoader) {
+    mermaidLoader = import("mermaid").then((mod) => {
+      const m = mod.default;
+      m.initialize({
+        startOnLoad: false,
+        theme: "dark",
+        securityLevel: "strict",
+        fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        themeVariables: {
+          darkMode: true,
+          background: "#0c0e13",
+          primaryColor: "#1a2232",
+          primaryTextColor: "#eceef2",
+          primaryBorderColor: "#4f6b8a",
+          secondaryColor: "#181d2b",
+          secondaryTextColor: "#dbe7f5",
+          tertiaryColor: "#141822",
+          lineColor: "#7dd3fc",
+          textColor: "#eceef2",
+          mainBkg: "#161c28",
+          nodeBorder: "#4e6b8a",
+          clusterBkg: "#111520",
+          clusterBorder: "#334155",
+          edgeLabelBackground: "#111318",
+          actorBkg: "#161c28",
+          actorBorder: "#7dd3fc",
+          actorTextColor: "#eceef2",
+          signalColor: "#94a3b8",
+          signalTextColor: "#eceef2",
+        },
+      });
+      return m;
+    });
+  }
+  return mermaidLoader;
+}
+
+function MermaidDiagram(props: { code: string; closed: boolean }) {
+  const [svg, setSvg] = createSignal("");
+  const [error, setError] = createSignal("");
+  const [view, setView] = createSignal<"diagram" | "source">("diagram");
+  const [copied, setCopied] = createSignal(false);
+
+  createEffect(
+    () => ({ code: props.code.trim(), closed: props.closed }),
+    ({ code, closed }) => {
+      if (!code || !closed) return;
+      let cancelled = false;
+      const renderId = `duet-mmd-${++mermaidSeq}`;
+      void getMermaid()
+        .then((m) => m.render(renderId, code))
+        .then((res) => {
+          if (cancelled) return;
+          const clean = DOMPurify.sanitize(res.svg, {
+            USE_PROFILES: { svg: true, svgFilters: true },
+            ADD_TAGS: ["foreignObject"],
+          });
+          setSvg(clean);
+          setError("");
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          // Clean up any stray error element mermaid may have appended
+          document.getElementById(`d${renderId}`)?.remove();
+          setError(err instanceof Error ? err.message : "Invalid Mermaid syntax");
+        });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    });
+  };
+
+  return (
+    <div class="md-diagram-card">
+      <div class="md-code-bar">
+        <span class="md-lang-tag">mermaid</span>
+        <div class="md-bar-actions">
+          <button
+            type="button"
+            class={`md-tab-btn ${view() === "diagram" ? "active" : ""}`}
+            onClick={() => setView("diagram")}
+          >
+            Diagram
+          </button>
+          <button
+            type="button"
+            class={`md-tab-btn ${view() === "source" ? "active" : ""}`}
+            onClick={() => setView("source")}
+          >
+            Source
+          </button>
+          <button type="button" class="md-copy-btn" onClick={copy}>
+            {copied() ? "Copied" : "Copy"}
+          </button>
+        </div>
+      </div>
+
+      <Show
+        when={view() === "diagram"}
+        fallback={
+          <pre class="md-code-pre">
+            <code>{props.code}</code>
+          </pre>
+        }
+      >
+        <Show
+          when={svg()}
+          fallback={
+            <div class="md-diagram-placeholder">
+              <Show when={error()} fallback={<span>Rendering diagram…</span>}>
+                <div class="turn-error">{error()}</div>
+              </Show>
+            </div>
+          }
+        >
+          <div class="md-diagram-svg" innerHTML={svg()} />
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
+function SvgPreview(props: { code: string }) {
+  const [view, setView] = createSignal<"preview" | "source">("preview");
+  const [copied, setCopied] = createSignal(false);
+  const safeSvg = createMemo(() =>
+    DOMPurify.sanitize(props.code, { USE_PROFILES: { svg: true, svgFilters: true } }),
+  );
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    });
+  };
+  return (
+    <div class="md-diagram-card">
+      <div class="md-code-bar">
+        <span class="md-lang-tag">svg</span>
+        <div class="md-bar-actions">
+          <button
+            type="button"
+            class={`md-tab-btn ${view() === "preview" ? "active" : ""}`}
+            onClick={() => setView("preview")}
+          >
+            Preview
+          </button>
+          <button
+            type="button"
+            class={`md-tab-btn ${view() === "source" ? "active" : ""}`}
+            onClick={() => setView("source")}
+          >
+            Source
+          </button>
+          <button type="button" class="md-copy-btn" onClick={copy}>
+            {copied() ? "Copied" : "Copy"}
+          </button>
+        </div>
+      </div>
+      <Show
+        when={view() === "preview"}
+        fallback={
+          <pre class="md-code-pre">
+            <code>{props.code}</code>
+          </pre>
+        }
+      >
+        <div class="md-diagram-svg" innerHTML={safeSvg()} />
+      </Show>
+    </div>
+  );
+}
+
+function CodeBlock(props: { lang: string; text: string }) {
+  const [copied, setCopied] = createSignal(false);
+
+  const highlightedHtml = createMemo(() => {
+    try {
+      if (props.lang && hljs.getLanguage(props.lang)) {
+        return hljs.highlight(props.text, { language: props.lang, ignoreIllegals: true }).value;
+      }
+      if (props.text.length < 12000) {
+        return hljs.highlightAuto(props.text).value;
+      }
+    } catch {
+      // Fallback to plain escaped text
+    }
+    return "";
+  });
+
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    });
+  };
+
+  return (
+    <div class="md-code-wrap">
+      <div class="md-code-bar">
+        <span class="md-lang-tag">{props.lang || "code"}</span>
+        <button type="button" class="md-copy-btn" onClick={copy}>
+          {copied() ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <Show
+        when={highlightedHtml()}
+        fallback={
+          <pre class="md-code-pre">
+            <code>{props.text}</code>
+          </pre>
+        }
+      >
+        <pre class="md-code-pre">
+          <code class="hljs" innerHTML={highlightedHtml()} />
+        </pre>
+      </Show>
+    </div>
+  );
+}
+
+export function RichText(props: { text: string; mono?: boolean }) {
+  if (props.mono) {
+    return (
+      <pre class="md-shell-pre">
+        <code>{props.text}</code>
+      </pre>
+    );
+  }
+  const segments = createMemo(() => splitSegments(props.text));
+  return (
+    <div class="md-prose">
+      <For each={segments()}>
+        {(seg) => {
+          if (seg.kind === "code") {
+            if (seg.lang === "mermaid") {
+              return <MermaidDiagram code={seg.text} closed={seg.closed} />;
+            }
+            if (seg.lang === "svg" && seg.closed) {
+              return <SvgPreview code={seg.text} />;
+            }
+            return <CodeBlock lang={seg.lang} text={seg.text} />;
+          }
+          return <div class="md-html" innerHTML={renderProseHtml(seg.text)} />;
+        }}
+      </For>
+    </div>
+  );
+}

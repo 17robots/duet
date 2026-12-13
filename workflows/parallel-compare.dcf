@@ -1,0 +1,24 @@
+name = parallel-compare
+description = "Fan out a task to Claude and Codex in parallel, then synthesize the best answer"
+
+steps = [
+  {
+    id = claude_take
+    title = "Claude Take"
+    provider = claude
+    prompt = "{{input}}"
+  }
+  {
+    id = codex_take
+    title = "Codex Take"
+    provider = codex
+    prompt = "{{input}}"
+  }
+  {
+    id = synthesize
+    title = "Synthesize"
+    provider = claude
+    needs = [claude_take, codex_take]
+    prompt = "Compare these two independent responses and synthesize the sharpest, most accurate final answer.\n\nQuestion:\n{{input}}\n\n--- Claude ---\n{{steps.claude_take.output}}\n\n--- Codex ---\n{{steps.codex_take.output}}"
+  }
+]
