@@ -38,6 +38,7 @@ import { PreviewPane } from "./PreviewPane";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
 import {
+  ALL_WIDTH_PRESETS,
   type AppearancePrefs,
   THEMES,
   applyAppearance,
@@ -87,9 +88,13 @@ function loadSavedLayout(): SavedLayout | null {
   }
 }
 
-function nextWidth(current: ColumnWidthPreset): ColumnWidthPreset {
-  const idx = WIDTH_CYCLE.indexOf(current);
-  return WIDTH_CYCLE[(idx + 1) % WIDTH_CYCLE.length];
+function nextWidthFromPresets(
+  current: ColumnWidthPreset,
+  presets: ColumnWidthPreset[],
+): ColumnWidthPreset {
+  const list = presets.length > 0 ? presets : WIDTH_CYCLE;
+  const idx = list.indexOf(current);
+  return list[(idx + 1) % list.length];
 }
 
 function makeColId(): string {
@@ -188,8 +193,9 @@ export function App() {
   const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
 
-  // Sleek "+ New" split dropdown menu
+  // Sleek "+ New" split dropdown menu & Niri Layout menu
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
+  const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
 
   // Per-draft inline folder editor toggle & @ / tag trigger
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
@@ -342,8 +348,18 @@ export function App() {
   const glideToColumn = (colId: string) => {
     requestAnimationFrame(() => {
       const el = colElementRefs.get(colId);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      if (!el) return;
+      const mode = appearance().centerFocused;
+      if (mode === "never") {
+        const rect = el.getBoundingClientRect();
+        if (rect.left >= 0 && rect.right <= window.innerWidth) return;
+        el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+      } else {
+        el.scrollIntoView({
+          behavior: "smooth",
+          inline: mode === "always" ? "center" : "nearest",
+          block: "nearest",
+        });
       }
     });
   };
@@ -429,7 +445,7 @@ export function App() {
           id: colId,
           runIds: [info.id],
           activePane: 0,
-          width: "half",
+          width: appearance().defaultToolWidth,
         });
         return { ...prev, [ws]: list };
       });
@@ -479,7 +495,7 @@ export function App() {
         id: colId,
         runIds: [paneId],
         activePane: 0,
-        width: "wide",
+        width: appearance().defaultToolWidth,
       });
       return { ...prev, [ws]: list };
     });
@@ -505,7 +521,7 @@ export function App() {
         id: colId,
         runIds: [paneId],
         activePane: 0,
-        width: "wide",
+        width: appearance().defaultToolWidth,
       });
       return { ...prev, [ws]: list };
     });
@@ -530,7 +546,7 @@ export function App() {
         id: colId,
         runIds: [paneId],
         activePane: 0,
-        width: "wide",
+        width: appearance().defaultToolWidth,
       });
       return { ...prev, [ws]: list };
     });
@@ -576,7 +592,7 @@ export function App() {
         id: colId,
         runIds: [draftId],
         activePane: 0,
-        width: sideOf ? "narrow" : "half",
+        width: sideOf ? "narrow" : appearance().defaultChatWidth,
       });
       return { ...prev, [ws]: list };
     });
@@ -747,7 +763,7 @@ export function App() {
             id: makeColId(),
             runIds: [r.id],
             activePane: 0,
-            width: r.thread_kind === "side" ? "narrow" : "half",
+            width: r.thread_kind === "side" ? "narrow" : appearance().defaultChatWidth,
           },
         ];
         placed.add(r.id);
@@ -1104,6 +1120,10 @@ export function App() {
             setSettingsOpen(false);
             return;
           }
+          if (layoutMenuOpen()) {
+            setLayoutMenuOpen(false);
+            return;
+          }
           if (newMenuOpen()) {
             setNewMenuOpen(false);
             return;
@@ -1305,13 +1325,53 @@ export function App() {
   };
 
   const cycleColumnWidth = (colId: string, ws = activeWorkspace()) => {
+    const presets = appearance().presetWidths;
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) =>
-        c.id === colId ? { ...c, width: nextWidth(c.width) } : c,
+        c.id === colId ? { ...c, width: nextWidthFromPresets(c.width, presets) } : c,
       ),
     }));
     glideToColumn(colId);
+  };
+
+  const setColumnWidth = (colId: string, width: ColumnWidthPreset, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, width } : c)),
+    }));
+    glideToColumn(colId);
+  };
+
+  const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
+    setColumnsByWs((prev) => {
+      const next: Record<string, NiriColumn[]> = {};
+      for (const [ws, cols] of Object.entries(prev)) {
+        next[ws] = cols.map((c) => {
+          const first = c.runIds[0] || "";
+          const isTool =
+            first.startsWith("term-") ||
+            first.startsWith("files-") ||
+            first.startsWith("diff-") ||
+            first.startsWith("preview-");
+          const isSide = Boolean(sideMeta()[first]);
+          if (isTool || isSide) return c;
+          return { ...c, width };
+        });
+      }
+      return next;
+    });
+    const cur = focusedColId();
+    if (cur) glideToColumn(cur);
+  };
+
+  const applyWorkspaceColumnsWidth = (width: ColumnWidthPreset, ws = activeWorkspace()) => {
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => ({ ...c, width })),
+    }));
+    const cur = focusedColId();
+    if (cur) glideToColumn(cur);
   };
 
   const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
@@ -1393,7 +1453,12 @@ export function App() {
       if (idx < 0 || list[idx].runIds.length <= 1) return prev;
       const remaining = list[idx].runIds.filter((id) => id !== runId);
       list[idx] = { ...list[idx], runIds: remaining, activePane: 0 };
-      list.splice(idx + 1, 0, { id: newColId, runIds: [runId], activePane: 0, width: "half" });
+      list.splice(idx + 1, 0, {
+        id: newColId,
+        runIds: [runId],
+        activePane: 0,
+        width: appearance().defaultChatWidth,
+      });
       return { ...prev, [ws]: list };
     });
     focusColumn(newColId, ws);
@@ -1618,7 +1683,7 @@ export function App() {
           id: newColId,
           runIds: [detail.run.id],
           activePane: 0,
-          width: "half",
+          width: appearance().defaultChatWidth,
         });
         return { ...prev, [ws]: list };
       });
@@ -1719,7 +1784,10 @@ export function App() {
     const newColId = makeColId();
     setColumnsByWs((prev) => ({
       ...prev,
-      [ws]: [...(prev[ws] ?? []), { id: newColId, runIds: [run.id], activePane: 0, width: "half" }],
+      [ws]: [
+        ...(prev[ws] ?? []),
+        { id: newColId, runIds: [run.id], activePane: 0, width: appearance().defaultChatWidth },
+      ],
     }));
     focusColumn(newColId, ws);
   };
@@ -2364,7 +2432,7 @@ export function App() {
                           id: newColId,
                           runIds: [subRunId],
                           activePane: 0,
-                          width: "half",
+                          width: appearance().defaultChatWidth,
                         });
                         return { ...prev, [ws()]: list };
                       });
@@ -2832,6 +2900,112 @@ export function App() {
             </Show>
           </div>
 
+          {/* Niri Column Layout Switcher (toggle focused width or preset layouts) */}
+          <Show when={focusedCol()}>
+            {(col) => {
+              const curMeta = () =>
+                ALL_WIDTH_PRESETS.find((w) => w.id === col().width) ?? ALL_WIDTH_PRESETS[0];
+              return (
+                <div class="menu-anchor">
+                  <button
+                    type="button"
+                    class={`chrome-btn layout-pill-btn ${layoutMenuOpen() ? "active" : ""}`}
+                    title={`Column layout: ${curMeta().label} (${curMeta().pct}) · click to switch or Alt+R to cycle`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setNewMenuOpen(false);
+                      setWsMenuOpen(false);
+                      setLayoutMenuOpen((v) => !v);
+                    }}
+                  >
+                    <span class="layout-sym">{curMeta().short}</span>
+                    <span>{curMeta().pct}</span>
+                  </button>
+                  <Show when={layoutMenuOpen()}>
+                    <div
+                      class="glass-menu layout-popover"
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <div class="ws-menu-head">
+                        <span class="menu-section-label">Column Layout</span>
+                        <span class="ws-head-hint">{formatChord(keybinds().cycleWidth)}</span>
+                      </div>
+                      <div class="menu-list">
+                        {ALL_WIDTH_PRESETS.map((w) => {
+                          const active = () => col().width === w.id;
+                          const inCycle = () => appearance().presetWidths.includes(w.id);
+                          return (
+                            <button
+                              type="button"
+                              class={`menu-row ${active() ? "active" : ""}`}
+                              onClick={() => {
+                                setColumnWidth(col().id, w.id);
+                                setLayoutMenuOpen(false);
+                              }}
+                            >
+                              <span class="layout-menu-sym">{w.short}</span>
+                              <span class="menu-row-label">{w.label}</span>
+                              <span class="menu-row-path">{w.pct}</span>
+                              <span class="spacer" />
+                              <Show when={active()}>
+                                <IconCheck size={12} />
+                              </Show>
+                              <Show when={!active() && !inCycle()}>
+                                <span class="tp-tag">off</span>
+                              </Show>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div class="menu-divider" />
+                      <div class="menu-section-label">Workspace Strip</div>
+                      <div class="menu-list">
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            applyWorkspaceColumnsWidth("full");
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">1</span>
+                          <span class="menu-row-label">All Full Screen</span>
+                          <span class="spacer" />
+                          <span class="menu-row-path">100%</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            applyWorkspaceColumnsWidth("half");
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">½</span>
+                          <span class="menu-row-label">Split Side-by-Side</span>
+                          <span class="spacer" />
+                          <span class="menu-row-path">50 / 50</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setLayoutMenuOpen(false);
+                            setSettingsTab("appearance");
+                            setSettingsOpen(true);
+                          }}
+                        >
+                          <IconSettings size={12} class="menu-ico" />
+                          <span class="menu-row-label">Configure Niri defaults…</span>
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              );
+            }}
+          </Show>
+
           <button
             type="button"
             class={`chrome-btn icon-only ${overviewMode() ? "active" : ""}`}
@@ -2879,6 +3053,7 @@ export function App() {
             setWsCreateOpen(false);
           }
           if (newMenuOpen()) setNewMenuOpen(false);
+          if (layoutMenuOpen()) setLayoutMenuOpen(false);
           if (settledDrawerOpen()) setSettledDrawerOpen(false);
         }}
       >
@@ -3527,6 +3702,10 @@ export function App() {
           void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
         }
         onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
+        onApplyWidthToOpenChats={(w) => {
+          applyWidthToOpenChats(w);
+          showToast(`Resized open chats to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`);
+        }}
         onSettingsChanged={(s) => {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");

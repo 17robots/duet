@@ -615,7 +615,36 @@ select {
   width: clamp(700px, 68vw, 960px);
 }
 .niri-col.w-full {
-  width: calc(100vw - 68px);
+  width: calc(100vw - 46px);
+}
+
+/* Full-screen chats get a calm, centered T3-style reading column while tool panes stay edge-to-edge */
+.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .stream-inner-col,
+.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .strip-composer-wrap,
+.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .ribbon-inner-row {
+  max-width: 860px;
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* Niri column gaps setting (`data-gaps`) */
+[data-gaps="compact"] .niri-strip {
+  gap: 6px;
+  padding: 6px 8px 10px 30px;
+}
+[data-gaps="compact"] .niri-col.w-full {
+  width: calc(100vw - 38px);
+}
+[data-gaps="none"] .niri-strip {
+  gap: 0px;
+  padding: 0px 0px 0px 26px;
+}
+[data-gaps="none"] .niri-col.w-full {
+  width: calc(100vw - 26px);
+}
+[data-gaps="none"] .thread-pane {
+  border-radius: 0;
 }
 
 .niri-tail-group {
@@ -5340,6 +5369,7 @@ select {
 }
 
 .settings-section-card {
+  flex-shrink: 0;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.06);
   background: rgba(255, 255, 255, 0.018);
@@ -5573,6 +5603,7 @@ kbd {
    APPEARANCE THEME PICKER CARDS
    ============================================================ */
 .theme-grid {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 9px;
@@ -7141,4 +7172,89 @@ kbd {
   border-color: rgba(15, 23, 42, 0.12);
   color: var(--text);
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+}
+
+/* Niri Column Layout Switcher & Settings Preset Toggles */
+.layout-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.layout-sym {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.layout-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 224px;
+  z-index: 65;
+}
+
+.layout-menu-sym {
+  width: 18px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.layout-popover .menu-row.active .layout-menu-sym {
+  color: var(--accent);
+}
+
+.preset-width-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.preset-w-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: all 120ms var(--ease);
+}
+
+.preset-w-btn:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--text-soft);
+}
+
+.preset-w-btn.active {
+  border-color: rgba(125, 211, 252, 0.35);
+  background: rgba(125, 211, 252, 0.12);
+  color: var(--text);
+}
+
+.preset-w-btn .pw-sym {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+[data-theme="paper"] .preset-w-btn {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: rgba(15, 23, 42, 0.025);
+}
+
+[data-theme="paper"] .preset-w-btn.active {
+  border-color: rgba(2, 132, 199, 0.35);
+  background: rgba(2, 132, 199, 0.1);
 }

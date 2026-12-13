@@ -17,6 +17,7 @@ import {
 } from "./icons";
 import {
   ACCENTS,
+  ALL_WIDTH_PRESETS,
   type AppearancePrefs,
   THEMES,
 } from "./themes";
@@ -29,6 +30,7 @@ import {
 } from "./keybinds";
 import type {
   AppSettings,
+  ColumnWidthPreset,
   ConfigResponse,
   ConnectionKind,
   ConnectionRecord,
@@ -95,6 +97,7 @@ export interface SettingsModalProps {
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
   onOpenSshTerminal: (target: string, remotePath: string) => void;
   onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
+  onApplyWidthToOpenChats?: (width: ColumnWidthPreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
 }
 
@@ -498,8 +501,8 @@ export function SettingsModal(props: SettingsModalProps) {
       sub: "Default agent behavior, reasoning effort, interaction mode, and notifications.",
     },
     appearance: {
-      title: "Appearance & Motion",
-      sub: "Switch themes instantaneously, customize accent color, font scale, and Niri animations.",
+      title: "Layout & Theme",
+      sub: "Configure Niri initial column widths, Alt+R layout cycle presets, themes, and motion.",
     },
     projects: {
       title: "Workspaces & Projects",
@@ -571,7 +574,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 onClick={() => setTab("appearance")}
               >
                 <IconSparkles size={13} />
-                <span>Appearance</span>
+                <span>Layout &amp; Theme</span>
               </button>
               <button
                 type="button"
@@ -877,9 +880,163 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 1.5: Appearance & Motion */}
+              {/* Tab 1.5: Niri Layout & Theme */}
               <Show when={tab() === "appearance"}>
                 <div class="settings-scroll">
+                  <div class="menu-section-label">Niri Column Layout</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Chat Width</strong>
+                        <div class="settings-prov-detail">
+                          Initial width for new chats, forks, and restored threads (<code>default-column-width</code>).
+                        </div>
+                      </div>
+                      <div style="display:flex; align-items:center; gap:6px;">
+                        <div class="segmented-group">
+                          {ALL_WIDTH_PRESETS.map((w) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${props.appearance.defaultChatWidth === w.id ? "active" : ""}`}
+                              title={`${w.label} (${w.pct})`}
+                              onClick={() =>
+                                props.onUpdateAppearance({ defaultChatWidth: w.id })
+                              }
+                            >
+                              {w.label}
+                            </button>
+                          ))}
+                        </div>
+                        <Show when={props.onApplyWidthToOpenChats}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            title="Resize all currently open chat columns to this width"
+                            onClick={() =>
+                              props.onApplyWidthToOpenChats?.(props.appearance.defaultChatWidth)
+                            }
+                          >
+                            Apply
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Tool Width</strong>
+                        <div class="settings-prov-detail">
+                          Initial width for side-by-side Terminals, Files, Diff/PR, and Preview panes.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {ALL_WIDTH_PRESETS.map((w) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.defaultToolWidth === w.id ? "active" : ""}`}
+                            title={`${w.label} (${w.pct})`}
+                            onClick={() =>
+                              props.onUpdateAppearance({ defaultToolWidth: w.id })
+                            }
+                          >
+                            {w.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Toggleable Column Presets</strong>
+                        <div class="settings-prov-detail">
+                          Widths cycled when pressing <code>Alt+R</code> or clicking a column width badge (<code>preset-column-widths</code>).
+                        </div>
+                      </div>
+                      <div class="preset-width-pills">
+                        {ALL_WIDTH_PRESETS.map((w) => {
+                          const enabled = () => props.appearance.presetWidths.includes(w.id);
+                          return (
+                            <button
+                              type="button"
+                              class={`preset-w-btn ${enabled() ? "active" : ""}`}
+                              onClick={() => {
+                                const cur = props.appearance.presetWidths;
+                                if (cur.includes(w.id)) {
+                                  if (cur.length <= 1) return; // keep at least 1 preset
+                                  props.onUpdateAppearance({
+                                    presetWidths: cur.filter((x) => x !== w.id),
+                                  });
+                                } else {
+                                  const ordered = ALL_WIDTH_PRESETS.map((x) => x.id).filter(
+                                    (id) => id === w.id || cur.includes(id),
+                                  );
+                                  props.onUpdateAppearance({ presetWidths: ordered });
+                                }
+                              }}
+                            >
+                              <span class="pw-sym">{w.short}</span>
+                              <span>{w.pct}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Center Focused Column</strong>
+                        <div class="settings-prov-detail">
+                          How Niri glides horizontally when focusing columns (<code>center-focused-column</code>).
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "always", label: "Always" },
+                            { id: "on-overflow", label: "Overflow" },
+                            { id: "never", label: "Never" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.centerFocused === opt.id ? "active" : ""}`}
+                            onClick={() =>
+                              props.onUpdateAppearance({ centerFocused: opt.id })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Column Gaps</strong>
+                        <div class="settings-prov-detail">
+                          Spacing between tiled columns on the horizontal strip.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "none", label: "None" },
+                            { id: "compact", label: "Compact" },
+                            { id: "default", label: "Default" },
+                          ] as const
+                        ).map((g) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.columnGaps === g.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ columnGaps: g.id })}
+                          >
+                            {g.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
                   <div class="menu-section-label">Color Theme</div>
                   <div class="theme-grid">
                     <For each={THEMES} keyed={(t) => t.id}>

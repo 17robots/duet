@@ -72,11 +72,35 @@ export const ACCENTS: Array<{ id: AccentId; label: string; color: string }> = [
   { id: "rose", label: "Rose", color: "#fb7185" },
 ];
 
+import type { ColumnWidthPreset } from "./types";
+
+export type CenterFocusedMode = "always" | "on-overflow" | "never";
+export type ColumnGapsMode = "none" | "compact" | "default";
+
+export const ALL_WIDTH_PRESETS: Array<{
+  id: ColumnWidthPreset;
+  short: string;
+  label: string;
+  pct: string;
+}> = [
+  { id: "full", short: "1", label: "Full", pct: "100%" },
+  { id: "wide", short: "⅔", label: "Wide", pct: "66%" },
+  { id: "half", short: "½", label: "Half", pct: "50%" },
+  { id: "narrow", short: "⅓", label: "Narrow", pct: "33%" },
+];
+
+const VALID_WIDTHS = new Set<ColumnWidthPreset>(["narrow", "half", "wide", "full"]);
+
 export interface AppearancePrefs {
   theme: ThemeId;
   accent: AccentId;
   motion: MotionPref;
   fontScale: FontScale;
+  defaultChatWidth: ColumnWidthPreset;
+  defaultToolWidth: ColumnWidthPreset;
+  presetWidths: ColumnWidthPreset[];
+  centerFocused: CenterFocusedMode;
+  columnGaps: ColumnGapsMode;
 }
 
 const STORAGE_KEY = "duet.appearance.v1";
@@ -97,11 +121,37 @@ export function loadAppearance(): AppearancePrefs {
         parsed.fontScale === "compact" || parsed.fontScale === "comfortable"
           ? parsed.fontScale
           : "default";
+      const validChatW: ColumnWidthPreset =
+        parsed.defaultChatWidth && VALID_WIDTHS.has(parsed.defaultChatWidth)
+          ? parsed.defaultChatWidth
+          : "full";
+      const validToolW: ColumnWidthPreset =
+        parsed.defaultToolWidth && VALID_WIDTHS.has(parsed.defaultToolWidth)
+          ? parsed.defaultToolWidth
+          : "half";
+      const rawPresets = Array.isArray(parsed.presetWidths)
+        ? parsed.presetWidths.filter((w): w is ColumnWidthPreset => VALID_WIDTHS.has(w))
+        : [];
+      const validPresets: ColumnWidthPreset[] =
+        rawPresets.length > 0 ? rawPresets : ["full", "wide", "half", "narrow"];
+      const validCenter: CenterFocusedMode =
+        parsed.centerFocused === "never" || parsed.centerFocused === "on-overflow"
+          ? parsed.centerFocused
+          : "always";
+      const validGaps: ColumnGapsMode =
+        parsed.columnGaps === "none" || parsed.columnGaps === "compact"
+          ? parsed.columnGaps
+          : "default";
       return {
         theme: validTheme,
         accent: validAccent,
         motion: validMotion,
         fontScale: validFont,
+        defaultChatWidth: validChatW,
+        defaultToolWidth: validToolW,
+        presetWidths: validPresets,
+        centerFocused: validCenter,
+        columnGaps: validGaps,
       };
     }
   } catch {}
@@ -110,6 +160,11 @@ export function loadAppearance(): AppearancePrefs {
     accent: "default",
     motion: "smooth",
     fontScale: "default",
+    defaultChatWidth: "full",
+    defaultToolWidth: "half",
+    presetWidths: ["full", "wide", "half", "narrow"],
+    centerFocused: "always",
+    columnGaps: "default",
   };
 }
 
@@ -126,4 +181,5 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   root.setAttribute("data-accent", prefs.accent);
   root.setAttribute("data-motion", prefs.motion);
   root.setAttribute("data-font-scale", prefs.fontScale);
+  root.setAttribute("data-gaps", prefs.columnGaps);
 }
