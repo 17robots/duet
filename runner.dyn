@@ -48,6 +48,21 @@ struct StepExecArgs {
   worker_arena: *mem.Arena,
 }
 
+fn should_mark_run_failed(steps: []const StepRecord) bool {
+  if steps.len == 0 { return false }
+  last := steps[steps.len - 1]
+  if bytes.starts_with(last.step_id, "steer_") {
+    if bytes.equal(last.status, "completed") { return false }
+    if bytes.equal(last.status, "failed") || bytes.equal(last.status, "rejected") { return true }
+  }
+  for s in steps {
+    if bytes.equal(s.status, "failed") || bytes.equal(s.status, "rejected") {
+      return true
+    }
+  }
+  return false
+}
+
 fn find_step_in_slice(steps: []const StepRecord, id: []const u8) *const StepRecord {
   for *s in steps {
     if bytes.equal(s.step_id, id) { return s }
@@ -228,7 +243,6 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     waiting_count: usize = 0
     rate_limited_count: usize = 0
     pending_count: usize = 0
-    failed_count: usize = 0
     launched_any := false
 
     for s in steps {
@@ -238,8 +252,6 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         waiting_count += 1
       } else if bytes.equal(s.status, "rate_limited") {
         rate_limited_count += 1
-      } else if bytes.equal(s.status, "failed") || bytes.equal(s.status, "rejected") {
-        failed_count += 1
       } else if bytes.equal(s.status, "pending") {
         if any_need_blocked(&s, steps) {
           update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
@@ -311,7 +323,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     }
 
     if running_count == 0 && waiting_count == 0 && pending_count == 0 {
-      if failed_count > 0 {
+      if should_mark_run_failed(steps) {
         update_run_status(eng, run_id, "failed", "One or more steps failed", true)
         emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
         has_end := true

@@ -98,3 +98,23 @@ Fix button alignment`,
   decoded := decode_base64(arena, "data:application/json;base64,eyJzZXJ2aWNlIjoiZHVldCIsIm9rIjp0cnVlfQ==")
   testing.expect(bytes.equal(decoded, `{"service":"duet","ok":true}`), "base64 decode mismatch")
 }
+
+fn test_run_failed_recovery_on_steer() {
+  recovered: [2]StepRecord = [
+    StepRecord{ step_id: "main", status: "failed" },
+    StepRecord{ step_id: "steer_2", status: "completed" },
+  ]
+  testing.expect(!should_mark_run_failed(recovered[..]), "completed follow-up should clear failed run status")
+
+  still_failed: [2]StepRecord = [
+    StepRecord{ step_id: "main", status: "completed" },
+    StepRecord{ step_id: "steer_2", status: "failed" },
+  ]
+  testing.expect(should_mark_run_failed(still_failed[..]), "failed follow-up should mark run failed")
+
+  dag_partial_fail: [2]StepRecord = [
+    StepRecord{ step_id: "lint", status: "failed" },
+    StepRecord{ step_id: "test", status: "completed" },
+  ]
+  testing.expect(should_mark_run_failed(dag_partial_fail[..]), "DAG workflow with a failed step should remain failed")
+}

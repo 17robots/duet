@@ -228,6 +228,20 @@ fn init_engine(
     "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
     schema_buf[..],
   ) catch {}
+  // Reconcile any previously failed runs whose latest follow-up message succeeded.
+  sqlite.execute(
+    db,
+    `UPDATE runs SET status = 'completed', error = ''
+     WHERE status = 'failed'
+       AND EXISTS (
+         SELECT 1 FROM run_steps s
+         WHERE s.run_id = runs.id
+           AND s.seq = (SELECT MAX(s2.seq) FROM run_steps s2 WHERE s2.run_id = runs.id)
+           AND s.step_id LIKE 'steer_%'
+           AND s.status = 'completed'
+       );`,
+    schema_buf[..],
+  ) catch {}
 
   eng := mem.push<Engine>(arena)
   eng.* = Engine{
@@ -1942,7 +1956,7 @@ fn compact_run_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8) CompactRu
   sqlite.run(&s_ins, run_id, prov, model, summary, now) catch {}
   sqlite.finalize(&s_ins)
 
-  p_upd := sqlite.prepare(eng.db, "UPDATE runs SET session_id = '', updated_at = ?1 WHERE id = ?2") catch {
+  p_upd := sqlite.prepare(eng.db, "UPDATE runs SET session_id = '', status = CASE WHEN status = 'failed' THEN 'completed' ELSE status END, error = CASE WHEN status = 'failed' THEN '' ELSE error END, updated_at = ?1 WHERE id = ?2") catch {
     sync.unlock(&eng.lock)
     fail .InvalidInput
   }
