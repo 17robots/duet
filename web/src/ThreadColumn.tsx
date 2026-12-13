@@ -99,7 +99,7 @@ function StepActivityDisclosure(props: { events: EventRecord[] }) {
   );
 }
 
-function TurnDiffDisclosure(props: { diff: string; onRewind: () => void }) {
+function TurnDiffDisclosure(props: { diff: string; opId?: string; onRewind: (opId?: string) => void }) {
   const [open, setOpen] = createSignal(false);
   const stats = createMemo(() => {
     let adds = 0;
@@ -127,10 +127,14 @@ function TurnDiffDisclosure(props: { diff: string; onRewind: () => void }) {
           <button
             type="button"
             class="mini-btn"
-            title="Discard working-tree edits back to HEAD"
-            onClick={() => props.onRewind()}
+            title={
+              props.opId
+                ? `Restore jj operation ${props.opId}`
+                : "Discard working-tree edits back to HEAD"
+            }
+            onClick={() => props.onRewind(props.opId)}
           >
-            ↺ Rewind
+            {props.opId ? `↺ jj op ${props.opId.slice(0, 6)}` : "↺ Rewind"}
           </button>
         </div>
         <Show when={open()}>
@@ -203,7 +207,7 @@ export interface ThreadPaneProps {
     model: string;
     useWorktree: boolean;
   }) => void;
-  onRewind: () => void;
+  onRewind: (opId?: string) => void;
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onClosePane: () => void;
   onCancel: () => void;
@@ -712,7 +716,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().diff_snapshot}>
                     <TurnDiffDisclosure
                       diff={step().diff_snapshot!}
-                      onRewind={() => props.onRewind()}
+                      opId={step().op_id}
+                      onRewind={(opId) => props.onRewind(opId)}
                     />
                   </Show>
 

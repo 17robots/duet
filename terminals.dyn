@@ -174,13 +174,26 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   env[ec] = "COLORTERM=truecolor"
   ec += 1
 
-  argv: [1][]const u8 = [shell]
+  spawn_bin := shell
+  label_shell := shell
   opts := pty.Options{
     environment: env[..ec],
     directory: cwd,
     size: pty.Size{ columns: cols, rows: rows },
   }
-  term := try pty.spawn(term_arena, shell, argv[..], opts)
+  term: *pty.Terminal = nil
+  if req.ssh_target.len > 0 {
+    empty_s: []u8
+    ssh_exe := process.find_executable(term_arena, "ssh") catch { break empty_s }
+    if ssh_exe.len == 0 { fail .NotFound }
+    spawn_bin = ssh_exe
+    label_shell = strings.format(term_arena, "ssh {}", req.ssh_target)
+    ssh_argv: [3][]const u8 = [ssh_exe, "-t", req.ssh_target]
+    term = try pty.spawn(term_arena, spawn_bin, ssh_argv[..], opts)
+  } else {
+    argv: [1][]const u8 = [shell]
+    term = try pty.spawn(term_arena, spawn_bin, argv[..], opts)
+  }
   errdefer pty.close(term)
 
   id_text := strings.format(arena, "term-{}", seq)
@@ -192,7 +205,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   slot.exited = false
   slot.exit_code = 0
   slot.id_len = copy_small(slot.id_buf[..], id_text)
-  slot.shell_len = copy_small(slot.shell_buf[..], shell)
+  slot.shell_len = copy_small(slot.shell_buf[..], label_shell)
   slot.cwd_len = copy_small(slot.cwd_buf[..], cwd)
   slot.term = term
   slot.arena = term_arena
@@ -205,7 +218,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
 
   return TerminalInfo{
     id: id_text,
-    shell: strings.clone(arena, shell),
+    shell: strings.clone(arena, label_shell),
     cwd: strings.clone(arena, cwd),
     exited: false,
   }

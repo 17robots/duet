@@ -1,11 +1,17 @@
 import type {
+  AppSettings,
   BootstrapResponse,
   CommandInfo,
   CommandReadResponse,
   ConfigResponse,
+  ConnectionRecord,
+  ConnectionsListResponse,
+  ConnectionTestResponse,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
+  JjActionResponse,
+  JjStatusResponse,
   LabLanguageInfo,
   LabRunResponse,
   PrDetailResponse,
@@ -102,10 +108,10 @@ export const api = {
         effort: payload.effort ?? "",
       }),
     }),
-  rewindRun: (id: string) =>
+  rewindRun: (id: string, op_id = "") =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/rewind`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify({ op_id }),
     }),
   deleteRun: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, {
@@ -160,13 +166,14 @@ export const api = {
         body: JSON.stringify({ note }),
       },
     ),
-  createTerminal: (payload?: { cwd?: string; cols?: number; rows?: number }) =>
+  createTerminal: (payload?: { cwd?: string; cols?: number; rows?: number; ssh_target?: string }) =>
     jsonFetch<TerminalInfo>("/api/terminals", {
       method: "POST",
       body: JSON.stringify({
         cwd: payload?.cwd ?? ".",
         cols: payload?.cols ?? 90,
         rows: payload?.rows ?? 30,
+        ssh_target: payload?.ssh_target ?? "",
       }),
     }),
   terminalInput: (id: string, data: string) =>
@@ -262,5 +269,69 @@ export const api = {
   scheduleDelete: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  jjStatus: (dir = ".", rev = "@") =>
+    jsonFetch<JjStatusResponse>(
+      `/api/jj/status?dir=${encodeURIComponent(dir)}&rev=${encodeURIComponent(rev)}`,
+    ),
+  jjAction: (payload: { cwd: string; action: string; rev?: string; message?: string }) =>
+    jsonFetch<JjActionResponse>("/api/jj/action", {
+      method: "POST",
+      body: JSON.stringify({
+        cwd: payload.cwd,
+        action: payload.action,
+        rev: payload.rev ?? "@",
+        message: payload.message ?? "",
+      }),
+    }),
+  connectionsList: () => jsonFetch<ConnectionsListResponse>("/api/connections"),
+  connectionSave: (payload: {
+    id?: string;
+    kind: string;
+    name: string;
+    enabled?: boolean;
+    endpoint?: string;
+    command?: string;
+    args?: string;
+    model?: string;
+    api_key_env?: string;
+    target?: string;
+    scope?: string;
+  }) =>
+    jsonFetch<ConnectionRecord>("/api/connections", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id ?? "",
+        kind: payload.kind,
+        name: payload.name,
+        enabled: payload.enabled ?? true,
+        endpoint: payload.endpoint ?? "",
+        command: payload.command ?? "",
+        args: payload.args ?? "",
+        model: payload.model ?? "",
+        api_key_env: payload.api_key_env ?? "",
+        target: payload.target ?? "",
+        scope: payload.scope ?? "global",
+      }),
+    }),
+  connectionToggle: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/connections/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: "{}",
+    }),
+  connectionTest: (id: string) =>
+    jsonFetch<ConnectionTestResponse>(`/api/connections/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: "{}",
+    }),
+  connectionDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/connections/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  settingsGet: () => jsonFetch<AppSettings>("/api/settings"),
+  settingsSave: (payload: AppSettings) =>
+    jsonFetch<AppSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 };

@@ -1595,6 +1595,8 @@ select {
   color: var(--text);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -4112,4 +4114,261 @@ select {
 .mini-btn.danger-text {
   color: var(--err);
   border-color: rgba(251, 113, 133, 0.35);
+}
+
+/* ============================================================
+   7-SECTION SETTINGS, CONNECTIONS HUB & JUJUTSU (jj) GRAPH
+   ============================================================ */
+.nav-count {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(125, 211, 252, 0.14);
+  color: var(--accent);
+}
+
+.settings-section-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+
+.settings-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.settings-opt-row:last-child {
+  border-bottom: none;
+}
+
+.settings-opt-row strong {
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.settings-select {
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #12151e;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.segmented-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.28);
+  flex-shrink: 0;
+}
+
+.seg-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 120ms var(--ease);
+}
+
+.seg-btn:hover {
+  color: var(--text);
+}
+
+.seg-btn.active {
+  background: rgba(125, 211, 252, 0.16);
+  color: var(--accent);
+  font-weight: 560;
+}
+
+.vcs-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.vcs-tools-grid .settings-prov-card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.vcs-tools-grid .settings-prov-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.conn-add-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  background: rgba(14, 18, 28, 0.85);
+}
+
+.conn-add-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.conn-add-head strong {
+  font-size: 13px;
+}
+
+.conn-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.conn-form-row2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.conn-add-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.t-dot.err {
+  background: var(--err);
+  box-shadow: 0 0 8px rgba(251, 113, 133, 0.45);
+}
+
+/* Jujutsu (jj) Change Graph inside DiffPane */
+.jj-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.jj-describe-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(125, 211, 252, 0.04);
+}
+
+.jj-graph-list {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.jj-change-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms var(--ease);
+}
+
+.jj-change-row:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.jj-change-row.active {
+  background: rgba(125, 211, 252, 0.1);
+}
+
+.jj-node {
+  width: 16px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.jj-node.wc {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.jj-node.err {
+  color: var(--err);
+  font-weight: 700;
+}
+
+.jj-cid {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #c084fc;
+  flex-shrink: 0;
+}
+
+.jj-bm {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(125, 211, 252, 0.14);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.jj-desc {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-soft);
+}
+
+.jj-desc.empty {
+  color: var(--text-dim);
+  font-style: italic;
 }

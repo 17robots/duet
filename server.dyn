@@ -50,7 +50,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
   payload := BootstrapResponse{
     default_provider: app.eng.config.default_provider,
     port: app.eng.config.port,
-    providers: detect_providers(arena, &app.eng.config),
+    providers: detect_all_providers(app.eng, arena),
     workflows: list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema),
     runs: list_runs(app.eng, arena, 40),
   }
@@ -60,7 +60,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
 fn api_providers(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  providers := detect_providers(arena, &app.eng.config)
+  providers := detect_all_providers(app.eng, arena)
   try send_json_value<[]ProviderStatus>(response, 200, providers)
 }
 
@@ -131,7 +131,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
   app.eng.config = new_cfg
   sync.unlock(&app.eng.lock)
 
-  providers := detect_providers(arena, &app.eng.config)
+  providers := detect_all_providers(app.eng, arena)
   try send_json_value<SaveConfigResponse>(response, 200, SaveConfigResponse{
     ok: true,
     default_provider: app.eng.config.default_provider,
@@ -374,13 +374,116 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
     try send_api_error(response, 404, "run not found")
     return
   }
-  ok := rewind_git_worktree(arena, run.cwd)
+  req := json.unmarshal<RewindRequest>(arena, request.body) catch {
+    break RewindRequest{}
+  }
+  ok := rewind_vcs_workspace(arena, run.cwd, bytes.trim(req.op_id))
   if !ok {
-    try send_api_error(response, 400, "git rewind failed or not a git repository")
+    try send_api_error(response, 400, "rewind failed or not inside a jj/git repository")
     return
   }
-  emit_event(app.eng, run_id, "", "info", "Rewound working tree changes to HEAD")
+  msg: []const u8 = "Rewound working tree changes"
+  if req.op_id.len > 0 {
+    msg = strings.format(arena, "Restored jj operation {}", req.op_id)
+  }
+  emit_event(app.eng, run_id, "", "info", msg)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_jj_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  rev_buf: [128]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  rev := http.query_or(request, "rev", rev_buf[..], "@") catch "@"
+  res := get_jj_status(arena, dir, rev)
+  try send_json_value<JjStatusResponse>(response, 200, res)
+}
+
+fn api_jj_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<JjActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_jj_action(arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<JjActionResponse>(response, status, res)
+}
+
+fn api_connections_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  payload := ConnectionsListResponse{
+    connections: list_connections(app.eng, arena),
+    tools: detect_vcs_tools(arena),
+  }
+  try send_json_value<ConnectionsListResponse>(response, 200, payload)
+}
+
+fn api_connections_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<UpsertConnectionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  if bytes.trim(req.name).len == 0 {
+    try send_api_error(response, 400, "connection name is required")
+    return
+  }
+  rec := upsert_connection_db(app.eng, arena, &req) catch {
+    try send_api_error(response, 500, "failed saving connection")
+    return
+  }
+  try send_json_value<ConnectionRecord>(response, 201, rec)
+}
+
+fn api_connections_toggle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = toggle_connection_db(app.eng, id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+}
+
+fn api_connections_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  conn := get_connection(app.eng, arena, id) catch {
+    try send_api_error(response, 404, "connection not found")
+    return
+  }
+  res := probe_connection_live(arena, &conn)
+  update_connection_status_db(app.eng, id, res.status, res.detail)
+  try send_json_value<ConnectionTestResponse>(response, 200, res)
+}
+
+fn api_connections_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = delete_connection_db(app.eng, id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+}
+
+fn api_settings_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  s := load_app_settings(app.eng, arena)
+  try send_json_value<AppSettings>(response, 200, s)
+}
+
+fn api_settings_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<AppSettings>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  save_app_settings(app.eng, &req)
+  saved := load_app_settings(app.eng, arena)
+  try send_json_value<AppSettings>(response, 200, saved)
 }
 
 fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -833,12 +936,21 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [45]http.Route<ServerApp> = [
+  routes: [54]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
     http.get<ServerApp>("/api/config", api_config_get),
     http.post<ServerApp>("/api/config", api_config_save),
+    http.get<ServerApp>("/api/settings", api_settings_get),
+    http.put<ServerApp>("/api/settings", api_settings_save),
+    http.get<ServerApp>("/api/connections", api_connections_list),
+    http.post<ServerApp>("/api/connections", api_connections_upsert),
+    http.post<ServerApp>("/api/connections/:id/toggle", api_connections_toggle),
+    http.post<ServerApp>("/api/connections/:id/test", api_connections_test),
+    http.delete<ServerApp>("/api/connections/:id", api_connections_delete),
+    http.get<ServerApp>("/api/jj/status", api_jj_status),
+    http.post<ServerApp>("/api/jj/action", api_jj_action),
     http.get<ServerApp>("/api/workflows", api_workflows),
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
     http.get<ServerApp>("/api/lab/languages", api_lab_languages),

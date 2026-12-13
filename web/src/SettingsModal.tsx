@@ -1,6 +1,14 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import { IconFileCode, IconFolder, IconKeyboard, IconSliders, IconSparkles } from "./icons";
+import {
+  IconBranch,
+  IconFileCode,
+  IconFolder,
+  IconGlobe,
+  IconKeyboard,
+  IconSettings,
+  IconSliders,
+} from "./icons";
 import {
   KEYBIND_DEFS,
   type KeybindActionId,
@@ -8,7 +16,24 @@ import {
   eventToChord,
   formatChord,
 } from "./keybinds";
-import type { ConfigResponse, ProviderStatus, ScheduleRecord } from "./types";
+import type {
+  AppSettings,
+  ConfigResponse,
+  ConnectionKind,
+  ConnectionRecord,
+  ProviderStatus,
+  ScheduleRecord,
+  VcsToolsStatus,
+} from "./types";
+
+export type SettingsTabId =
+  | "general"
+  | "projects"
+  | "vcs"
+  | "connections"
+  | "schedules"
+  | "keys"
+  | "config";
 
 const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
   "Workspaces",
@@ -18,7 +43,7 @@ const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
 
 export interface SettingsModalProps {
   open: boolean;
-  initialTab?: "projects" | "providers" | "schedules" | "config" | "keys";
+  initialTab?: SettingsTabId;
   providers: ProviderStatus[];
   defaultProvider: string;
   workspaces: string[];
@@ -33,25 +58,86 @@ export interface SettingsModalProps {
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
+  onOpenSshTerminal: (target: string, remotePath: string) => void;
+  onSettingsChanged?: (settings: AppSettings) => void;
 }
 
 export function SettingsModal(props: SettingsModalProps) {
-  const [tab, setTab] = createSignal<"projects" | "providers" | "schedules" | "config" | "keys">("projects");
+  const [tab, setTab] = createSignal<SettingsTabId>("general");
   const [cfg, setCfg] = createSignal<ConfigResponse | null>(null);
   const [cfgSource, setCfgSource] = createSignal("");
   const [saving, setSaving] = createSignal(false);
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+
+  // Workspaces form
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
+
+  // Keybinds recorder
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
+
+  // Schedules
   const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
   const [schName, setSchName] = createSignal("");
   const [schPrompt, setSchPrompt] = createSignal("");
   const [schMins, setSchMins] = createSignal(60);
 
+  // App Settings (General + VCS)
+  const [appSettings, setAppSettings] = createSignal<AppSettings>({
+    vcs_preferred: "auto",
+    vcs_base_ref: "",
+    vcs_auto_cleanup: true,
+    default_effort: "",
+    default_mode: "default",
+    auto_minimize_sides: false,
+    notify_enabled: false,
+  });
+
+  // Connections & VCS tools
+  const [connections, setConnections] = createSignal<ConnectionRecord[]>([]);
+  const [tools, setTools] = createSignal<VcsToolsStatus>({
+    jj_available: false,
+    jj_version: "",
+    git_available: false,
+    git_version: "",
+    gh_available: false,
+    gh_version: "",
+    ssh_available: false,
+    tailscale_available: false,
+  });
+  const [connFilter, setConnFilter] = createSignal<"all" | ConnectionKind>("all");
+  const [addingConn, setAddingConn] = createSignal(false);
+  const [testingId, setTestingId] = createSignal("");
+
+  // Add Connection Form Fields
+  const [cKind, setCKind] = createSignal<ConnectionKind>("provider");
+  const [cName, setCName] = createSignal("");
+  const [cEndpoint, setCEndpoint] = createSignal("");
+  const [cCommand, setCCommand] = createSignal("");
+  const [cArgs, setCArgs] = createSignal("");
+  const [cModel, setCModel] = createSignal("");
+  const [cApiKeyEnv, setCApiKeyEnv] = createSignal("");
+  const [cTarget, setCTarget] = createSignal("");
+  const [cScope, setCScope] = createSignal("global");
+
   const loadSchedules = async () => {
     try {
       setSchedules(await api.schedulesList());
+    } catch {}
+  };
+
+  const loadConnections = async () => {
+    try {
+      const res = await api.connectionsList();
+      setConnections(res.connections);
+      setTools(res.tools);
+    } catch {}
+  };
+
+  const loadAppSettings = async () => {
+    try {
+      const s = await api.settingsGet();
+      setAppSettings(s);
     } catch {}
   };
 
@@ -60,9 +146,30 @@ export function SettingsModal(props: SettingsModalProps) {
       const data = await api.configGet();
       setCfg(data);
       setCfgSource(data.source);
-    } catch {
-      // Ignore transient error
+    } catch {}
+  };
+
+  const persistAppSettings = async (patch: Partial<AppSettings>) => {
+    const next = { ...appSettings(), ...patch };
+    setAppSettings(next);
+    try {
+      const saved = await api.settingsSave(next);
+      setAppSettings(saved);
+      props.onSettingsChanged?.(saved);
+      setSaveMsg({ ok: true, text: "Settings saved." });
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed saving settings",
+      });
     }
+  };
+
+  const refreshProvidersList = async () => {
+    try {
+      const provs = await api.providers();
+      props.onConfigReloaded(props.defaultProvider, provs);
+    } catch {}
   };
 
   createEffect(
@@ -72,7 +179,10 @@ export function SettingsModal(props: SettingsModalProps) {
         if (props.initialTab) setTab(props.initialTab);
         setSaveMsg(null);
         setRecordingId(null);
+        setAddingConn(false);
         void loadConfig();
+        void loadAppSettings();
+        void loadConnections();
         void loadSchedules();
       } else {
         setRecordingId(null);
@@ -133,6 +243,101 @@ export function SettingsModal(props: SettingsModalProps) {
     await saveConfigSource(updated);
   };
 
+  const submitConnection = async () => {
+    if (!cName().trim()) return;
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      await api.connectionSave({
+        kind: cKind(),
+        name: cName().trim(),
+        enabled: true,
+        endpoint: cEndpoint().trim(),
+        command: cCommand().trim(),
+        args: cArgs().trim(),
+        model: cModel().trim(),
+        api_key_env: cApiKeyEnv().trim(),
+        target: cTarget().trim(),
+        scope: cScope().trim() || "global",
+      });
+      setCName("");
+      setCEndpoint("");
+      setCCommand("");
+      setCArgs("");
+      setCModel("");
+      setCApiKeyEnv("");
+      setCTarget("");
+      setAddingConn(false);
+      await loadConnections();
+      if (cKind() === "provider") await refreshProvidersList();
+      setSaveMsg({ ok: true, text: "Connection saved." });
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed saving connection",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const testConnection = async (id: string) => {
+    setTestingId(id);
+    setSaveMsg(null);
+    try {
+      const res = await api.connectionTest(id);
+      await loadConnections();
+      setSaveMsg({
+        ok: res.ok,
+        text: `${res.ok ? "Connected" : "Test failed"}: ${res.detail}`,
+      });
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Connection test failed",
+      });
+    } finally {
+      setTestingId("");
+    }
+  };
+
+  const filteredConnections = createMemo(() => {
+    const f = connFilter();
+    if (f === "all") return connections();
+    return connections().filter((c) => c.kind === f);
+  });
+
+  const tabMeta: Record<SettingsTabId, { title: string; sub: string }> = {
+    general: {
+      title: "General",
+      sub: "Default agent behavior, reasoning effort, interaction mode, and notifications.",
+    },
+    projects: {
+      title: "Workspaces & Projects",
+      sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
+    },
+    vcs: {
+      title: "Version Control (jj & Git)",
+      sub: "Configure Jujutsu (jj) and Git isolation workspaces, base revisions, and safe op-restore rewind.",
+    },
+    connections: {
+      title: "Connections",
+      sub: "Manage AI Providers, MCP servers, Remote SSH / duet peers, and Webhooks with live health checks.",
+    },
+    schedules: {
+      title: "Scheduled Runs",
+      sub: "Recurring background agent runs persisted in SQLite.",
+    },
+    keys: {
+      title: "Keybinds",
+      sub: "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces.",
+    },
+    config: {
+      title: "Advanced · duet.dcf",
+      sub: "Validated via schemas/providers.schema.dcf with zero-restart hot reload.",
+    },
+  };
+
   return (
     <Show when={props.open}>
       <div
@@ -143,9 +348,17 @@ export function SettingsModal(props: SettingsModalProps) {
       >
         <div class="modal-card settings-card glass-dialog">
           <div class="settings-layout">
-            {/* Sleek left nav rail */}
+            {/* Clean 7-section T3 Code-style left nav rail */}
             <aside class="settings-nav">
               <div class="settings-nav-title">Settings</div>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "general" ? "active" : ""}`}
+                onClick={() => setTab("general")}
+              >
+                <IconSettings size={13} />
+                <span>General</span>
+              </button>
               <button
                 type="button"
                 class={`settings-nav-btn ${tab() === "projects" ? "active" : ""}`}
@@ -156,11 +369,28 @@ export function SettingsModal(props: SettingsModalProps) {
               </button>
               <button
                 type="button"
-                class={`settings-nav-btn ${tab() === "providers" ? "active" : ""}`}
-                onClick={() => setTab("providers")}
+                class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("vcs");
+                  void loadConnections();
+                }}
               >
-                <IconSparkles size={13} />
-                <span>Providers</span>
+                <IconBranch size={13} />
+                <span>VCS · jj &amp; Git</span>
+              </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "connections" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("connections");
+                  void loadConnections();
+                }}
+              >
+                <IconGlobe size={13} />
+                <span>Connections</span>
+                <Show when={connections().length > 0}>
+                  <span class="nav-count">{connections().length}</span>
+                </Show>
               </button>
               <button
                 type="button"
@@ -175,23 +405,25 @@ export function SettingsModal(props: SettingsModalProps) {
               </button>
               <button
                 type="button"
-                class={`settings-nav-btn ${tab() === "config" ? "active" : ""}`}
-                onClick={() => setTab("config")}
-              >
-                <IconFileCode size={13} />
-                <span>duet.dcf</span>
-              </button>
-              <button
-                type="button"
                 class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
                 onClick={() => setTab("keys")}
               >
                 <IconKeyboard size={13} />
                 <span>Keybinds</span>
               </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "config" ? "active" : ""}`}
+                onClick={() => setTab("config")}
+              >
+                <IconFileCode size={13} />
+                <span>duet.dcf</span>
+              </button>
               <div class="spacer" />
               <div class="settings-foot-meta">
-                <span>{cfg()?.path || "duet.dcf"}</span>
+                <span title={cfg()?.path || "duet.dcf"}>
+                  {(cfg()?.path || "duet.dcf").split("/").pop()}
+                </span>
                 <span>:{cfg()?.port || 4321}</span>
               </div>
             </aside>
@@ -200,30 +432,19 @@ export function SettingsModal(props: SettingsModalProps) {
             <section class="settings-body">
               <div class="settings-head">
                 <div>
-                  <div class="modal-title">
-                    {tab() === "projects"
-                      ? "Workspaces & Projects"
-                      : tab() === "providers"
-                        ? "Providers & Models"
-                        : tab() === "schedules"
-                          ? "Scheduled Runs & Alerts"
-                          : tab() === "config"
-                            ? "Typed DCF Config"
-                            : "Keybinds"}
-                  </div>
-                  <div class="modal-sub">
-                    {tab() === "projects"
-                      ? "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs."
-                      : tab() === "providers"
-                        ? "Detected local CLIs and OpenAI-compatible HTTP endpoints."
-                        : tab() === "schedules"
-                          ? "Recurring background agent runs persisted in SQLite + desktop notifications."
-                          : tab() === "config"
-                            ? "Validated via schemas/providers.schema.dcf with zero-restart hot reload."
-                            : "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces."}
-                  </div>
+                  <div class="modal-title">{tabMeta[tab()].title}</div>
+                  <div class="modal-sub">{tabMeta[tab()].sub}</div>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
+                  <Show when={tab() === "connections"}>
+                    <button
+                      type="button"
+                      class="primary-btn"
+                      onClick={() => setAddingConn((v) => !v)}
+                    >
+                      {addingConn() ? "Cancel" : "+ Add Connection"}
+                    </button>
+                  </Show>
                   <Show when={tab() === "keys"}>
                     <button
                       type="button"
@@ -245,7 +466,117 @@ export function SettingsModal(props: SettingsModalProps) {
                 )}
               </Show>
 
-              {/* Tab 1: Workspaces & Project Roots + Reordering */}
+              {/* Tab 1: General */}
+              <Show when={tab() === "general"}>
+                <div class="settings-scroll">
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Provider</strong>
+                        <div class="settings-prov-detail">
+                          Used automatically for new threads and scheduled runs.
+                        </div>
+                      </div>
+                      <select
+                        class="settings-select"
+                        value={props.defaultProvider}
+                        onChange={(e) => void setDefaultProviderInConfig(e.currentTarget.value)}
+                      >
+                        <For each={props.providers}>
+                          {(p) => <option value={p.id}>{p.label}</option>}
+                        </For>
+                      </select>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Interaction Mode</strong>
+                        <div class="settings-prov-detail">
+                          Plan runs read-only; Auto skips confirmation prompts.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(["default", "plan", "auto"] as const).map((m) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${appSettings().default_mode === m ? "active" : ""}`}
+                            onClick={() => void persistAppSettings({ default_mode: m })}
+                          >
+                            {m === "default" ? "Default" : m === "plan" ? "Plan" : "Auto"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Reasoning Effort</strong>
+                        <div class="settings-prov-detail">
+                          Mapped to Claude <code>--effort</code> and Codex reasoning config.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {[
+                          { id: "", label: "Auto" },
+                          { id: "low", label: "Low" },
+                          { id: "medium", label: "Med" },
+                          { id: "high", label: "High" },
+                        ].map((ef) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${appSettings().default_effort === ef.id ? "active" : ""}`}
+                            onClick={() => void persistAppSettings({ default_effort: ef.id })}
+                          >
+                            {ef.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Desktop Notifications</strong>
+                        <div class="settings-prov-detail">
+                          Alert when a background thread completes or pauses at an approval gate.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`mini-btn ${props.notifyEnabled ? "active-pill" : ""}`}
+                        onClick={() => {
+                          const next = !props.notifyEnabled;
+                          props.onToggleNotify(next);
+                          void persistAppSettings({ notify_enabled: next });
+                        }}
+                      >
+                        {props.notifyEnabled ? "Enabled" : "Disabled"}
+                      </button>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-minimize Side Chats after Fold</strong>
+                        <div class="settings-prov-detail">
+                          Automatically tuck a Side Chat into the bottom-right dock once folded back.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`mini-btn ${appSettings().auto_minimize_sides ? "active-pill" : ""}`}
+                        onClick={() =>
+                          void persistAppSettings({
+                            auto_minimize_sides: !appSettings().auto_minimize_sides,
+                          })
+                        }
+                      >
+                        {appSettings().auto_minimize_sides ? "Enabled" : "Disabled"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </Show>
+
+              {/* Tab 2: Workspaces & Project Roots */}
               <Show when={tab() === "projects"}>
                 <div class="settings-scroll">
                   <div class="settings-list">
@@ -318,63 +649,471 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 2: Providers & Models */}
-              <Show when={tab() === "providers"}>
+              {/* Tab 3: VCS (Jujutsu jj & Git) */}
+              <Show when={tab() === "vcs"}>
                 <div class="settings-scroll">
-                  <div class="settings-prov-grid">
-                    <For each={props.providers} keyed={(p) => p.id}>
-                      {(p) => {
-                        const isDef = () => p().id === props.defaultProvider;
-                        return (
-                          <div class={`settings-prov-card ${isDef() ? "active" : ""}`}>
-                            <div class="settings-prov-top">
-                              <span class={p().available ? "t-dot ok" : "t-dot"} />
-                              <strong>{p().label}</strong>
-                              <span class="tp-tag">{p().kind}</span>
-                              <div class="spacer" />
-                              <Show
-                                when={!isDef()}
-                                fallback={<span class="status-pill st-ok">Default</span>}
-                              >
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  disabled={saving()}
-                                  onClick={() => void setDefaultProviderInConfig(p().id)}
-                                >
-                                  Set default
-                                </button>
-                              </Show>
-                            </div>
-                            <div class="settings-prov-detail">{p().detail}</div>
-                          </div>
-                        );
-                      }}
-                    </For>
+                  <div class="vcs-tools-grid">
+                    <div class={`settings-prov-card ${tools().jj_available ? "active" : ""}`}>
+                      <div class="settings-prov-top">
+                        <span class={tools().jj_available ? "t-dot ok" : "t-dot"} />
+                        <strong>Jujutsu (jj)</strong>
+                        <span class="spacer" />
+                        <span class="tp-tag">
+                          {tools().jj_available ? "Detected" : "Not found"}
+                        </span>
+                      </div>
+                      <div class="settings-prov-detail">
+                        {tools().jj_version || "Install jj for native workspaces & op-restore rewind."}
+                      </div>
+                    </div>
+                    <div class={`settings-prov-card ${tools().git_available ? "active" : ""}`}>
+                      <div class="settings-prov-top">
+                        <span class={tools().git_available ? "t-dot ok" : "t-dot"} />
+                        <strong>Git</strong>
+                        <span class="spacer" />
+                        <span class="tp-tag">
+                          {tools().git_available ? "Detected" : "Not found"}
+                        </span>
+                      </div>
+                      <div class="settings-prov-detail">
+                        {tools().git_version || "git not detected on PATH."}
+                      </div>
+                    </div>
+                    <div class={`settings-prov-card ${tools().gh_available ? "active" : ""}`}>
+                      <div class="settings-prov-top">
+                        <span class={tools().gh_available ? "t-dot ok" : "t-dot"} />
+                        <strong>GitHub CLI (gh)</strong>
+                        <span class="spacer" />
+                        <span class="tp-tag">
+                          {tools().gh_available ? "Detected" : "Optional"}
+                        </span>
+                      </div>
+                      <div class="settings-prov-detail">
+                        {tools().gh_version || "Install gh to browse & review Pull Requests in Alt+D."}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Preferred VCS Backend</strong>
+                        <div class="settings-prov-detail">
+                          Auto prefers <code>jj workspace add</code> &amp; <code>jj op restore</code> whenever <code>.jj/</code> is present, falling back to Git worktrees.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {[
+                          { id: "auto", label: "Auto (.jj first)" },
+                          { id: "jj", label: "Jujutsu (jj)" },
+                          { id: "git", label: "Git only" },
+                        ].map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${appSettings().vcs_preferred === opt.id ? "active" : ""}`}
+                            onClick={() => void persistAppSettings({ vcs_preferred: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Default Base Revision / Branch</strong>
+                        <div class="settings-prov-detail">
+                          Optional base ref passed to <code>jj workspace add -r</code> (e.g. <code>trunk()</code> or <code>main</code>). Leave blank to branch from <code>@</code>.
+                        </div>
+                      </div>
+                      <div style="display:flex; gap:6px; align-items:center;">
+                        <input
+                          class="settings-path-input small"
+                          type="text"
+                          placeholder="trunk() / main"
+                          value={appSettings().vcs_base_ref}
+                          onInput={(e) =>
+                            setAppSettings((s) => ({ ...s, vcs_base_ref: e.currentTarget.value }))
+                          }
+                          onBlur={() =>
+                            void persistAppSettings({ vcs_base_ref: appSettings().vcs_base_ref })
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Rewind Strategy</strong>
+                        <div class="settings-prov-detail">
+                          In <code>jj</code> repos, every agent step records the pre-turn operation ID so <code>↺ Rewind</code> safely restores exact repo state via <code>jj op restore</code>.
+                        </div>
+                      </div>
+                      <span class="status-pill st-ok">jj op restore · git checkout</span>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-cleanup Isolated Workspaces</strong>
+                        <div class="settings-prov-detail">
+                          Prompt or clean up temporary <code>.duet/workspaces</code> when archiving threads.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`mini-btn ${appSettings().vcs_auto_cleanup ? "active-pill" : ""}`}
+                        onClick={() =>
+                          void persistAppSettings({
+                            vcs_auto_cleanup: !appSettings().vcs_auto_cleanup,
+                          })
+                        }
+                      >
+                        {appSettings().vcs_auto_cleanup ? "Enabled" : "Disabled"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </Show>
 
-              {/* Tab 2.5: Scheduled Runs & Desktop Notifications */}
-              <Show when={tab() === "schedules"}>
+              {/* Tab 4: Unified Connections Hub (Providers, MCP Servers, Remote SSH/Peers, Webhooks) */}
+              <Show when={tab() === "connections"}>
                 <div class="settings-scroll">
-                  <div class="settings-prov-card">
-                    <div class="settings-prov-top">
-                      <strong>Desktop Notifications</strong>
-                      <span class="spacer" />
+                  {/* Filter pills */}
+                  <div class="conn-filter-bar">
+                    {(
+                      [
+                        { id: "all", label: "All" },
+                        { id: "provider", label: "Providers" },
+                        { id: "mcp", label: "MCP Servers" },
+                        { id: "remote", label: "Remote Machines" },
+                        { id: "webhook", label: "Webhooks" },
+                      ] as const
+                    ).map((pill) => (
                       <button
                         type="button"
-                        class={`mini-btn ${props.notifyEnabled ? "active-pill" : ""}`}
-                        onClick={() => props.onToggleNotify(!props.notifyEnabled)}
+                        class={`seg-btn ${connFilter() === pill.id ? "active" : ""}`}
+                        onClick={() => setConnFilter(pill.id)}
                       >
-                        {props.notifyEnabled ? "Enabled" : "Disabled"}
+                        {pill.label}
                       </button>
-                    </div>
-                    <div class="settings-prov-detail">
-                      Notify when a background thread completes or pauses at an approval gate.
-                    </div>
+                    ))}
+                    <span class="spacer" />
+                    <Show when={tools().tailscale_available}>
+                      <span class="tp-tag wt-tag">Tailscale ready</span>
+                    </Show>
+                    <Show when={tools().ssh_available}>
+                      <span class="tp-tag">SSH ready</span>
+                    </Show>
                   </div>
 
+                  {/* Inline Add Connection Drawer */}
+                  <Show when={addingConn()}>
+                    <form
+                      class="conn-add-card"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitConnection();
+                      }}
+                    >
+                      <div class="conn-add-head">
+                        <strong>New Connection</strong>
+                        <div class="segmented-group">
+                          {(
+                            [
+                              { id: "provider", label: "Provider" },
+                              { id: "mcp", label: "MCP Server" },
+                              { id: "remote", label: "Remote SSH / Peer" },
+                              { id: "webhook", label: "Webhook" },
+                            ] as const
+                          ).map((k) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${cKind() === k.id ? "active" : ""}`}
+                              onClick={() => setCKind(k.id)}
+                            >
+                              {k.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div class="conn-form-grid">
+                        <input
+                          class="settings-path-input"
+                          type="text"
+                          placeholder={
+                            cKind() === "provider"
+                              ? "Name (e.g. OpenRouter, LM Studio)"
+                              : cKind() === "mcp"
+                                ? "MCP name (e.g. trackr, postgres, github)"
+                                : cKind() === "remote"
+                                  ? "Machine name (e.g. GPU Box, Prod VPS)"
+                                  : "Webhook name (e.g. Discord alerts)"
+                          }
+                          value={cName()}
+                          onInput={(e) => setCName(e.currentTarget.value)}
+                        />
+
+                        <Show when={cKind() === "provider"}>
+                          <input
+                            class="settings-path-input"
+                            type="text"
+                            placeholder="HTTP Endpoint (e.g. https://openrouter.ai/api/v1/chat/completions)"
+                            value={cEndpoint()}
+                            onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                          />
+                          <div class="conn-form-row2">
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Default model (e.g. anthropic/claude-sonnet-4)"
+                              value={cModel()}
+                              onInput={(e) => setCModel(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="API key env var (e.g. OPENROUTER_API_KEY)"
+                              value={cApiKeyEnv()}
+                              onInput={(e) => setCApiKeyEnv(e.currentTarget.value)}
+                            />
+                          </div>
+                          <input
+                            class="settings-path-input"
+                            type="text"
+                            placeholder="Or local CLI command (optional, e.g. claude / codex)"
+                            value={cCommand()}
+                            onInput={(e) => setCCommand(e.currentTarget.value)}
+                          />
+                        </Show>
+
+                        <Show when={cKind() === "mcp"}>
+                          <div class="conn-form-row2">
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="stdio command (e.g. npx, uvx, bunx)"
+                              value={cCommand()}
+                              onInput={(e) => setCCommand(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Args (e.g. -y @modelcontextprotocol/server-github)"
+                              value={cArgs()}
+                              onInput={(e) => setCArgs(e.currentTarget.value)}
+                            />
+                          </div>
+                          <div class="conn-form-row2">
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Or HTTP/SSE MCP URL (optional)"
+                              value={cEndpoint()}
+                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Scope (global or workspace name)"
+                              value={cScope()}
+                              onInput={(e) => setCScope(e.currentTarget.value)}
+                            />
+                          </div>
+                        </Show>
+
+                        <Show when={cKind() === "remote"}>
+                          <div class="conn-form-row2">
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="SSH target (e.g. mdray@gpu-box.ts.net)"
+                              value={cTarget()}
+                              onInput={(e) => setCTarget(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Or remote duet URL (e.g. http://100.x.y.z:4321)"
+                              value={cEndpoint()}
+                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                            />
+                          </div>
+                          <input
+                            class="settings-path-input"
+                            type="text"
+                            placeholder="Default remote repo path (e.g. ~/projects/app)"
+                            value={cScope()}
+                            onInput={(e) => setCScope(e.currentTarget.value)}
+                          />
+                        </Show>
+
+                        <Show when={cKind() === "webhook"}>
+                          <div class="conn-form-row2">
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Webhook URL (https://...)"
+                              value={cEndpoint()}
+                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input"
+                              type="text"
+                              placeholder="Events (completed,failed,approval)"
+                              value={cScope()}
+                              onInput={(e) => setCScope(e.currentTarget.value)}
+                            />
+                          </div>
+                        </Show>
+                      </div>
+
+                      <div class="conn-add-foot">
+                        <span class="settings-prov-detail">
+                          API keys are referenced by env var name — never stored plaintext in <code>duet.dcf</code>.
+                        </span>
+                        <button type="submit" class="primary-btn" disabled={saving()}>
+                          Save Connection
+                        </button>
+                      </div>
+                    </form>
+                  </Show>
+
+                  {/* Saved Connections List */}
+                  <Show when={filteredConnections().length > 0}>
+                    <div class="menu-section-label">Configured Connections</div>
+                    <div class="settings-prov-grid">
+                      <For each={filteredConnections()} keyed={(c) => c.id}>
+                        {(conn) => (
+                          <div class={`settings-prov-card ${conn().enabled ? "active" : ""}`}>
+                            <div class="settings-prov-top">
+                              <span
+                                class={
+                                  conn().status === "error"
+                                    ? "t-dot err"
+                                    : conn().enabled
+                                      ? "t-dot ok"
+                                      : "t-dot"
+                                }
+                              />
+                              <strong>{conn().name}</strong>
+                              <span class="tp-tag">{conn().kind}</span>
+                              <Show when={conn().model}>
+                                <span class="tp-tag">{conn().model}</span>
+                              </Show>
+                              <Show when={conn().scope && conn().scope !== "global"}>
+                                <span class="tp-tag">{conn().scope}</span>
+                              </Show>
+                              <span class="spacer" />
+                              <Show when={conn().kind === "remote" && conn().target}>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  title="Open interactive SSH terminal column"
+                                  onClick={() => {
+                                    props.onOpenSshTerminal(conn().target, conn().scope || ".");
+                                    props.onClose();
+                                  }}
+                                >
+                                  SSH ↗
+                                </button>
+                              </Show>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                disabled={testingId() === conn().id}
+                                onClick={() => void testConnection(conn().id)}
+                              >
+                                {testingId() === conn().id ? "Testing…" : "Test"}
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() =>
+                                  void api.connectionToggle(conn().id).then(async () => {
+                                    await loadConnections();
+                                    if (conn().kind === "provider") await refreshProvidersList();
+                                  })
+                                }
+                              >
+                                {conn().enabled ? "Pause" : "Enable"}
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn danger-text"
+                                onClick={() =>
+                                  void api.connectionDelete(conn().id).then(async () => {
+                                    await loadConnections();
+                                    if (conn().kind === "provider") await refreshProvidersList();
+                                  })
+                                }
+                              >
+                                Delete
+                              </button>
+                            </div>
+                            <div class="settings-prov-detail">
+                              {conn().target
+                                ? `ssh ${conn().target}`
+                                : conn().command
+                                  ? `${conn().command} ${conn().args}`.trim()
+                                  : conn().endpoint}
+                              {conn().api_key_env ? ` · $${conn().api_key_env}` : ""}
+                              {conn().detail ? ` — ${conn().detail}` : ""}
+                            </div>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
+                  {/* Built-in duet.dcf Providers */}
+                  <Show when={connFilter() === "all" || connFilter() === "provider"}>
+                    <div class="menu-section-label" style="margin-top: 6px;">
+                      Built-in Providers (duet.dcf)
+                    </div>
+                    <div class="settings-prov-grid">
+                      <For
+                        each={props.providers.filter(
+                          (p) => !connections().some((c) => c.id === p.id),
+                        )}
+                        keyed={(p) => p.id}
+                      >
+                        {(p) => {
+                          const isDef = () => p().id === props.defaultProvider;
+                          return (
+                            <div class={`settings-prov-card ${isDef() ? "active" : ""}`}>
+                              <div class="settings-prov-top">
+                                <span class={p().available ? "t-dot ok" : "t-dot"} />
+                                <strong>{p().label}</strong>
+                                <span class="tp-tag">{p().kind}</span>
+                                <div class="spacer" />
+                                <Show
+                                  when={!isDef()}
+                                  fallback={<span class="status-pill st-ok">Default</span>}
+                                >
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    disabled={saving()}
+                                    onClick={() => void setDefaultProviderInConfig(p().id)}
+                                  >
+                                    Set default
+                                  </button>
+                                </Show>
+                              </div>
+                              <div class="settings-prov-detail">{p().detail}</div>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+
+              {/* Tab 5: Scheduled Runs */}
+              <Show when={tab() === "schedules"}>
+                <div class="settings-scroll">
                   <form
                     class="settings-sched-form"
                     onSubmit={(e) => {
@@ -471,38 +1210,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 3: Raw duet.dcf editor */}
-              <Show when={tab() === "config"}>
-                <div class="settings-config-wrap">
-                  <textarea
-                    class="dcf-editor settings-dcf-editor"
-                    spellcheck={false}
-                    value={cfgSource()}
-                    onInput={(e) => setCfgSource(e.currentTarget.value)}
-                  />
-                  <div class="settings-config-foot">
-                    <span class="tp-tag">schemas/providers.schema.dcf</span>
-                    <div class="spacer" />
-                    <button
-                      type="button"
-                      class="chrome-btn"
-                      onClick={() => void loadConfig()}
-                    >
-                      Revert
-                    </button>
-                    <button
-                      type="button"
-                      class="primary-btn"
-                      disabled={saving()}
-                      onClick={() => void saveConfigSource(cfgSource())}
-                    >
-                      {saving() ? "Validating…" : "Validate & Save"}
-                    </button>
-                  </div>
-                </div>
-              </Show>
-
-              {/* Tab 4: Interactive Keybind Recorder */}
+              {/* Tab 6: Interactive Keybind Recorder */}
               <Show when={tab() === "keys"}>
                 <div class="settings-scroll">
                   <For each={KEYBIND_GROUPS}>
@@ -534,6 +1242,37 @@ export function SettingsModal(props: SettingsModalProps) {
                       </div>
                     )}
                   </For>
+                </div>
+              </Show>
+
+              {/* Tab 7: Raw duet.dcf editor */}
+              <Show when={tab() === "config"}>
+                <div class="settings-config-wrap">
+                  <textarea
+                    class="dcf-editor settings-dcf-editor"
+                    spellcheck={false}
+                    value={cfgSource()}
+                    onInput={(e) => setCfgSource(e.currentTarget.value)}
+                  />
+                  <div class="settings-config-foot">
+                    <span class="tp-tag">schemas/providers.schema.dcf</span>
+                    <div class="spacer" />
+                    <button
+                      type="button"
+                      class="chrome-btn"
+                      onClick={() => void loadConfig()}
+                    >
+                      Revert
+                    </button>
+                    <button
+                      type="button"
+                      class="primary-btn"
+                      disabled={saving()}
+                      onClick={() => void saveConfigSource(cfgSource())}
+                    >
+                      {saving() ? "Validating…" : "Validate & Save"}
+                    </button>
+                  </div>
                 </div>
               </Show>
             </section>

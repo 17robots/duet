@@ -141,6 +141,11 @@ fn step_worker_entry(args: *StepExecArgs) {
       strings.format(arena, "Started {} (attempt {}/{})", step.title, attempt, max_attempts),
     )
 
+    pre_op := capture_jj_op_id(arena, cwd)
+    if pre_op.len > 0 {
+      set_step_op_id(eng, run_id, step_id, pre_op)
+    }
+
     resume_id: []const u8 = ""
     if has_native_resume { resume_id = run.session_id }
     res := execute_step_adapter(
@@ -157,7 +162,7 @@ fn step_worker_entry(args: *StepExecArgs) {
     )
     if res.ok {
       update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
-      diff_snap := capture_git_diff_snapshot(arena, cwd)
+      diff_snap := capture_vcs_diff_snapshot(arena, cwd)
       if diff_snap.len > 0 {
         set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
       }
@@ -409,11 +414,17 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
 
   wt_path: []const u8 = ""
   wt_branch: []const u8 = ""
+  vcs_kind: []const u8 = ""
+  app_set := load_app_settings(eng, arena)
+  if detect_jj_root(arena, cwd).len > 0 && !bytes.equal(app_set.vcs_preferred, "git") {
+    vcs_kind = "jj"
+  }
   if req.use_worktree {
-    wt := create_git_worktree(arena, cwd, run_id)
+    wt := create_isolated_workspace(arena, cwd, run_id, app_set.vcs_preferred, app_set.vcs_base_ref)
     if wt.ok {
       wt_path = wt.path
       wt_branch = wt.branch
+      vcs_kind = wt.vcs
       cwd = wt.path
     }
   }
@@ -430,6 +441,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     role: req.role,
     worktree_path: wt_path,
     worktree_branch: wt_branch,
+    vcs_kind: vcs_kind,
     effort: req.effort,
     interaction_mode: imode,
     created_at: now,

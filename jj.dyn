@@ -1,0 +1,640 @@
+// Jujutsu (jj) VCS integration, VCS tool detection, unified isolated workspaces
+// (jj workspace add / git worktree add), jj op restore rewind, and live
+// connection health checks (Providers, MCP servers, Remote SSH / duet peers, Webhooks).
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+fn run_jj_raw(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) process.Captured!io.IoErr {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  empty_b: []u8
+  jj_bin := process.find_executable(arena, "jj") catch { break empty_b }
+  if jj_bin.len == 0 { fail .NotFound }
+  argv := mem.push_array<[]const u8>(arena, args.len + 3)
+  argv[0] = jj_bin
+  argv[1] = "--no-pager"
+  argv[2] = "--color=never"
+  for a, i in args {
+    argv[i + 3] = a
+  }
+  return try run_lab_cmd(arena, jj_bin, argv[..], dir)
+}
+
+fn run_jj_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []const u8 {
+  cap := run_jj_raw(arena, cwd, args) catch { return "" }
+  if cap.exit.code != 0 { return "" }
+  return cap.output
+}
+
+fn first_line_trimmed(s: []const u8) []const u8 {
+  trimmed := bytes.trim(s)
+  nl := bytes.find_byte(trimmed, '\n') catch trimmed.len
+  return bytes.trim(trimmed[..nl])
+}
+
+fn detect_tool_version(arena: *mem.Arena, bin_name: []const u8) []const u8 {
+  empty_b: []u8
+  bin := process.find_executable(arena, bin_name) catch { break empty_b }
+  if bin.len == 0 { return "" }
+  argv: [2][]const u8 = [bin, "--version"]
+  cap := run_lab_cmd(arena, bin, argv[..], ".") catch { return "installed" }
+  line := first_line_trimmed(cap.output)
+  if line.len == 0 { return "installed" }
+  return line
+}
+
+fn detect_vcs_tools(arena: *mem.Arena) VcsToolsStatus {
+  jj_v := detect_tool_version(arena, "jj")
+  git_v := detect_tool_version(arena, "git")
+  gh_v := detect_tool_version(arena, "gh")
+  empty_b: []u8
+  ssh_bin := process.find_executable(arena, "ssh") catch { break empty_b }
+  ts_bin := process.find_executable(arena, "tailscale") catch { break empty_b }
+  return VcsToolsStatus{
+    jj_available: jj_v.len > 0,
+    jj_version: jj_v,
+    git_available: git_v.len > 0,
+    git_version: git_v,
+    gh_available: gh_v.len > 0,
+    gh_version: gh_v,
+    ssh_available: ssh_bin.len > 0,
+    tailscale_available: ts_bin.len > 0,
+  }
+}
+
+fn detect_jj_root(arena: *mem.Arena, cwd: []const u8) []const u8 {
+  args: [1][]const u8 = ["root"]
+  return bytes.trim(run_jj_capture(arena, cwd, args[..]))
+}
+
+fn capture_jj_op_id(arena: *mem.Arena, cwd: []const u8) []const u8 {
+  args: [7][]const u8 = ["op", "log", "--no-graph", "--limit", "1", "-T", `id.short(12) ++ "\n"`]
+  return first_line_trimmed(run_jj_capture(arena, cwd, args[..]))
+}
+
+fn create_jj_workspace(arena: *mem.Arena, repo_dir: []const u8, run_id: []const u8, base_ref: []const u8) WorktreeInfo {
+  root := detect_jj_root(arena, repo_dir)
+  if root.len == 0 {
+    return WorktreeInfo{ ok: false, vcs: "jj", error: "not inside a jj repository" }
+  }
+  ws_base := strings.format(arena, "{}/.duet/workspaces", root)
+  fs.make_directory_all(ws_base) catch {}
+
+  short := run_id
+  if short.len > 14 { short = short[short.len - 10..] }
+  ws_name := strings.format(arena, "duet-{}", short)
+  ws_path := strings.format(arena, "{}/{}", ws_base, run_id)
+
+  if base_ref.len > 0 {
+    args: [7][]const u8 = ["workspace", "add", ws_path, "--name", ws_name, "-r", base_ref]
+    cap := run_jj_raw(arena, root, args[..]) catch err {
+      return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
+    }
+    if cap.exit.code != 0 {
+      msg := bytes.trim(cap.errors)
+      if msg.len == 0 { msg = bytes.trim(cap.output) }
+      return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
+    }
+    return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
+  }
+
+  args: [5][]const u8 = ["workspace", "add", ws_path, "--name", ws_name]
+  cap := run_jj_raw(arena, root, args[..]) catch err {
+    return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 { msg = bytes.trim(cap.output) }
+    return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
+  }
+  return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
+}
+
+// Unified isolation creator: prefers jj workspace when .jj is present (unless vcs_preferred == "git"),
+// otherwise falls back to git worktree.
+fn create_isolated_workspace(
+  arena: *mem.Arena,
+  repo_dir: []const u8,
+  run_id: []const u8,
+  vcs_preferred: []const u8,
+  base_ref: []const u8,
+) WorktreeInfo {
+  if !bytes.equal(vcs_preferred, "git") {
+    root := detect_jj_root(arena, repo_dir)
+    if root.len > 0 {
+      return create_jj_workspace(arena, root, run_id, base_ref)
+    }
+    if bytes.equal(vcs_preferred, "jj") {
+      return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
+    }
+  }
+  wt := create_git_worktree(arena, repo_dir, run_id)
+  return WorktreeInfo{
+    ok: wt.ok,
+    vcs: "git",
+    path: wt.path,
+    branch: wt.branch,
+    error: wt.error,
+  }
+}
+
+fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
+  root := detect_jj_root(arena, cwd)
+  if root.len > 0 {
+    args: [2][]const u8 = ["diff", "--git"]
+    d := run_jj_capture(arena, cwd, args[..])
+    if d.len > 32768 {
+      return strings.format(arena, "{}\n... (diff truncated)", d[..32768])
+    }
+    return d
+  }
+  return capture_git_diff_snapshot(arena, cwd)
+}
+
+fn rewind_vcs_workspace(arena: *mem.Arena, cwd: []const u8, op_id: []const u8) bool {
+  root := detect_jj_root(arena, cwd)
+  if root.len > 0 {
+    if op_id.len > 0 {
+      args: [3][]const u8 = ["op", "restore", op_id]
+      cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
+      return cap.exit.code == 0
+    }
+    args: [1][]const u8 = ["restore"]
+    cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
+    return cap.exit.code == 0
+  }
+  return rewind_git_worktree(arena, cwd)
+}
+
+fn next_tab_field(line: []const u8, pos: *usize) []const u8 {
+  if pos.* >= line.len { return "" }
+  rest := line[pos.*..]
+  tab := bytes.find_byte(rest, '\t') catch rest.len
+  out := rest[..tab]
+  if tab < rest.len {
+    pos.* += tab + 1
+  } else {
+    pos.* = line.len
+  }
+  return out
+}
+
+fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  jj_v := detect_tool_version(arena, "jj")
+  git_v := detect_tool_version(arena, "git")
+  git_args: [2][]const u8 = ["rev-parse", "--is-inside-work-tree"]
+  is_git := bytes.equal(bytes.trim(run_git_capture(arena, dir, git_args[..])), "true")
+
+  root := detect_jj_root(arena, dir)
+  if root.len == 0 {
+    empty_c: []JjChangeInfo
+    empty_w: []JjWorkspaceInfo
+    return JjStatusResponse{
+      is_jj: false,
+      is_git: is_git,
+      jj_version: jj_v,
+      git_version: git_v,
+      changes: empty_c,
+      workspaces: empty_w,
+    }
+  }
+
+  op_id := capture_jj_op_id(arena, dir)
+
+  // Parse change list via tab-delimited jj template
+  log_tmpl := `change_id.short(8) ++ "\t" ++ commit_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ empty ++ "\t" ++ conflict ++ "\t" ++ current_working_copy ++ "\t" ++ author.name() ++ "\t" ++ committer.timestamp().ago() ++ "\t" ++ description.first_line() ++ "\n"`
+  log_args: [6][]const u8 = ["log", "--no-graph", "--limit", "25", "-T", log_tmpl]
+  log_out := run_jj_capture(arena, dir, log_args[..])
+
+  changes_buf := mem.push_array<JjChangeInfo>(arena, 32)
+  change_cnt: usize = 0
+  cur_change_id: []const u8 = ""
+
+  p: usize = 0
+  for p < log_out.len && change_cnt < 32 {
+    nl := bytes.find_byte(log_out[p..], '\n') catch (log_out.len - p)
+    line := log_out[p..p + nl]
+    p += nl
+    if p < log_out.len && log_out[p] == '\n' { p += 1 }
+    if line.len == 0 { continue }
+
+    fpos: usize = 0
+    cid := next_tab_field(line, &fpos)
+    commit := next_tab_field(line, &fpos)
+    bm := next_tab_field(line, &fpos)
+    empty_s := next_tab_field(line, &fpos)
+    conflict_s := next_tab_field(line, &fpos)
+    wc_s := next_tab_field(line, &fpos)
+    author := next_tab_field(line, &fpos)
+    when := next_tab_field(line, &fpos)
+    desc := ""
+    if fpos < line.len { desc = bytes.trim(line[fpos..]) }
+    is_wc := bytes.equal(wc_s, "true")
+    if is_wc { cur_change_id = cid }
+
+    changes_buf[change_cnt] = JjChangeInfo{
+      change_id: cid,
+      commit_id: commit,
+      bookmarks: bytes.trim(bm),
+      description: desc,
+      empty: bytes.equal(empty_s, "true"),
+      conflict: bytes.equal(conflict_s, "true"),
+      working_copy: is_wc,
+      author: author,
+      when: when,
+    }
+    change_cnt += 1
+  }
+
+  // Parse jj workspaces
+  ws_tmpl := `name ++ "\t" ++ target.change_id().short(8) ++ "\t" ++ target.description().first_line() ++ "\n"`
+  ws_args: [4][]const u8 = ["workspace", "list", "-T", ws_tmpl]
+  ws_out := run_jj_capture(arena, dir, ws_args[..])
+  ws_buf := mem.push_array<JjWorkspaceInfo>(arena, 32)
+  ws_cnt: usize = 0
+  wp: usize = 0
+  for wp < ws_out.len && ws_cnt < 32 {
+    nl := bytes.find_byte(ws_out[wp..], '\n') catch (ws_out.len - wp)
+    line := ws_out[wp..wp + nl]
+    wp += nl
+    if wp < ws_out.len && ws_out[wp] == '\n' { wp += 1 }
+    if line.len == 0 { continue }
+    fpos: usize = 0
+    wname := next_tab_field(line, &fpos)
+    wcid := next_tab_field(line, &fpos)
+    wdesc := ""
+    if fpos < line.len { wdesc = bytes.trim(line[fpos..]) }
+    ws_buf[ws_cnt] = JjWorkspaceInfo{ name: wname, change_id: wcid, description: wdesc }
+    ws_cnt += 1
+  }
+
+  target_rev := rev
+  if target_rev.len == 0 { target_rev = "@" }
+  diff_args: [4][]const u8 = ["diff", "--git", "-r", target_rev]
+  diff := run_jj_capture(arena, dir, diff_args[..])
+  if diff.len > 65536 {
+    diff = strings.format(arena, "{}\n... (diff truncated)", diff[..65536])
+  }
+
+  return JjStatusResponse{
+    is_jj: true,
+    is_git: is_git,
+    root: root,
+    jj_version: jj_v,
+    git_version: git_v,
+    current_change_id: cur_change_id,
+    op_id: op_id,
+    diff_rev: target_rev,
+    diff: diff,
+    changes: changes_buf[..change_cnt],
+    workspaces: ws_buf[..ws_cnt],
+  }
+}
+
+fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionResponse {
+  dir := req.cwd
+  if dir.len == 0 { dir = "." }
+  if bytes.equal(req.action, "new") {
+    if req.rev.len > 0 {
+      args: [2][]const u8 = ["new", req.rev]
+      cap := run_jj_raw(arena, dir, args[..]) catch err {
+        return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
+      }
+      return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    }
+    args: [1][]const u8 = ["new"]
+    cap := run_jj_raw(arena, dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
+    }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+  }
+  if bytes.equal(req.action, "describe") {
+    rev := req.rev
+    if rev.len == 0 { rev = "@" }
+    args: [5][]const u8 = ["describe", "-r", rev, "-m", req.message]
+    cap := run_jj_raw(arena, dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format(arena, "jj describe failed: {}", err) }
+    }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+  }
+  if bytes.equal(req.action, "squash") {
+    args: [1][]const u8 = ["squash"]
+    cap := run_jj_raw(arena, dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format(arena, "jj squash failed: {}", err) }
+    }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+  }
+  if bytes.equal(req.action, "undo") {
+    args: [1][]const u8 = ["undo"]
+    cap := run_jj_raw(arena, dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format(arena, "jj undo failed: {}", err) }
+    }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+  }
+  if bytes.equal(req.action, "git_push") {
+    args: [2][]const u8 = ["git", "push"]
+    cap := run_jj_raw(arena, dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format(arena, "jj git push failed: {}", err) }
+    }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+  }
+  return JjActionResponse{ ok: false, error: "unknown jj action" }
+}
+
+// ============================================================
+// LIVE CONNECTION HEALTH TESTER & MCP CONFIG WRITER
+// ============================================================
+fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) ConnectionTestResponse {
+  t0 := unix_ms()
+
+  if bytes.equal(conn.kind, "provider") {
+    if conn.command.len > 0 {
+      ver := detect_tool_version(arena, conn.command)
+      dt := unix_ms() - t0
+      if ver.len > 0 {
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: ver, latency_ms: dt }
+      }
+      return ConnectionTestResponse{
+        ok: false,
+        status: "error",
+        detail: strings.format(arena, "command '{}' not found on PATH", conn.command),
+        latency_ms: dt,
+      }
+    }
+    if conn.endpoint.len > 0 {
+      // Probe base or /models URL
+      probe_url := conn.endpoint
+      if bytes.ends_with(probe_url, "/chat/completions") {
+        probe_url = strings.format(arena, "{}/models", probe_url[..probe_url.len - "/chat/completions".len])
+      }
+      hdrs: [1]http.Header
+      hdr_cnt: usize = 0
+      if conn.api_key_env.len > 0 {
+        key := process.environment_or(arena, conn.api_key_env, "")
+        if key.len > 0 {
+          hdrs[0] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", key) }
+          hdr_cnt = 1
+        }
+      }
+      pool := http.ClientPool{ timeout_ns: 5 * time.Second }
+      defer http.pool_close(&pool)
+      resp := http.client_fetch(arena, &pool, probe_url, "GET", hdrs[..hdr_cnt], "", 2) catch err {
+        dt := unix_ms() - t0
+        return ConnectionTestResponse{
+          ok: false,
+          status: "error",
+          detail: strings.format(arena, "unreachable: {}", err),
+          latency_ms: dt,
+        }
+      }
+      dt := unix_ms() - t0
+      if resp.status >= 200 && resp.status < 400 {
+        return ConnectionTestResponse{
+          ok: true,
+          status: "connected",
+          detail: strings.format(arena, "HTTP {} ({}ms)", resp.status, dt),
+          latency_ms: dt,
+        }
+      }
+      return ConnectionTestResponse{
+        ok: false,
+        status: "error",
+        detail: strings.format(arena, "HTTP {} from {}", resp.status, probe_url),
+        latency_ms: dt,
+      }
+    }
+    return ConnectionTestResponse{ ok: false, status: "error", detail: "no command or endpoint configured", latency_ms: 0 }
+  }
+
+  if bytes.equal(conn.kind, "mcp") {
+    if conn.command.len > 0 {
+      empty_b: []u8
+      found := process.find_executable(arena, conn.command) catch { break empty_b }
+      dt := unix_ms() - t0
+      if found.len > 0 {
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "stdio binary: {}", found), latency_ms: dt }
+      }
+      return ConnectionTestResponse{
+        ok: false,
+        status: "error",
+        detail: strings.format(arena, "MCP command '{}' not on PATH", conn.command),
+        latency_ms: dt,
+      }
+    }
+    if conn.endpoint.len > 0 {
+      pool := http.ClientPool{ timeout_ns: 5 * time.Second }
+      defer http.pool_close(&pool)
+      empty_h: []http.Header
+      resp := http.client_fetch(arena, &pool, conn.endpoint, "GET", empty_h, "", 2) catch err {
+        dt := unix_ms() - t0
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "HTTP MCP unreachable: {}", err), latency_ms: dt }
+      }
+      dt := unix_ms() - t0
+      st: []const u8 = "error"
+      if resp.status < 500 { st = "connected" }
+      return ConnectionTestResponse{
+        ok: resp.status < 500,
+        status: st,
+        detail: strings.format(arena, "HTTP {} ({}ms)", resp.status, dt),
+        latency_ms: dt,
+      }
+    }
+    return ConnectionTestResponse{ ok: false, status: "error", detail: "configure stdio command or HTTP URL", latency_ms: 0 }
+  }
+
+  if bytes.equal(conn.kind, "remote") {
+    if conn.target.len > 0 {
+      empty_b: []u8
+      ssh_bin := process.find_executable(arena, "ssh") catch { break empty_b }
+      if ssh_bin.len == 0 {
+        return ConnectionTestResponse{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
+      }
+      argv: [7][]const u8 = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", conn.target, "true"]
+      cap := run_lab_cmd(arena, ssh_bin, argv[..], ".") catch err {
+        dt := unix_ms() - t0
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "ssh error: {}", err), latency_ms: dt }
+      }
+      dt := unix_ms() - t0
+      if cap.exit.code == 0 {
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "SSH OK ({}ms)", dt), latency_ms: dt }
+      }
+      msg := first_line_trimmed(cap.errors)
+      if msg.len == 0 { msg = "SSH auth/connect failed" }
+      return ConnectionTestResponse{ ok: false, status: "error", detail: msg, latency_ms: dt }
+    }
+    if conn.endpoint.len > 0 {
+      health_url := conn.endpoint
+      if !bytes.ends_with(health_url, "/api/health") {
+        if bytes.ends_with(health_url, "/") {
+          health_url = strings.format(arena, "{}api/health", health_url)
+        } else {
+          health_url = strings.format(arena, "{}/api/health", health_url)
+        }
+      }
+      pool := http.ClientPool{ timeout_ns: 4 * time.Second }
+      defer http.pool_close(&pool)
+      empty_h: []http.Header
+      resp := http.client_fetch(arena, &pool, health_url, "GET", empty_h, "", 2) catch err {
+        dt := unix_ms() - t0
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "peer unreachable: {}", err), latency_ms: dt }
+      }
+      dt := unix_ms() - t0
+      if resp.status >= 200 && resp.status < 300 {
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "duet peer online ({}ms)", dt), latency_ms: dt }
+      }
+      return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "HTTP {}", resp.status), latency_ms: dt }
+    }
+    return ConnectionTestResponse{ ok: false, status: "error", detail: "no SSH target or peer URL", latency_ms: 0 }
+  }
+
+  // Webhook check
+  if bytes.starts_with(conn.endpoint, "http://") || bytes.starts_with(conn.endpoint, "https://") {
+    return ConnectionTestResponse{ ok: true, status: "ready", detail: "webhook URL valid", latency_ms: unix_ms() - t0 }
+  }
+  return ConnectionTestResponse{ ok: false, status: "error", detail: "webhook URL must start with http:// or https://", latency_ms: 0 }
+}
+
+fn marshal_json_str(arena: *mem.Arena, s: []const u8, fallback: []const u8) []const u8 {
+  empty_b: []u8
+  res := json.marshal<[]const u8>(arena, s) catch { break empty_b }
+  if res.len == 0 { return fallback }
+  return res
+}
+
+// Writes enabled MCP connections to `.duet/mcp-runtime.json` so CLI agents (e.g. Claude `--mcp-config`)
+// automatically inherit user-configured MCP servers.
+fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
+  conns := list_connections(eng, arena)
+  mcp_count: usize = 0
+  for c in conns {
+    if c.enabled && bytes.equal(c.kind, "mcp") { mcp_count += 1 }
+  }
+  if mcp_count == 0 { return "" }
+
+  fs.make_directory_all(".duet") catch {}
+  b := strings.make_builder(arena, 1024)
+  strings.push(&b, `{"mcpServers":{`)
+  first := true
+  for c in conns {
+    if !c.enabled || !bytes.equal(c.kind, "mcp") { continue }
+    if !first { strings.push(&b, ",") }
+    first = false
+    name_json := marshal_json_str(arena, c.name, `"mcp"`)
+    strings.push(&b, name_json)
+    strings.push(&b, ":")
+    if c.command.len > 0 {
+      cmd_json := marshal_json_str(arena, c.command, `""`)
+      strings.push(&b, `{"command":`)
+      strings.push(&b, cmd_json)
+      strings.push(&b, `,"args":[`)
+      if c.args.len > 0 {
+        // Split whitespace args cleanly
+        ap: usize = 0
+        afirst := true
+        for ap < c.args.len {
+          for ap < c.args.len && (c.args[ap] == ' ' || c.args[ap] == '\t') { ap += 1 }
+          if ap >= c.args.len { break }
+          start := ap
+          for ap < c.args.len && c.args[ap] != ' ' && c.args[ap] != '\t' { ap += 1 }
+          tok := c.args[start..ap]
+          if !afirst { strings.push(&b, ",") }
+          afirst = false
+          tok_json := marshal_json_str(arena, tok, `""`)
+          strings.push(&b, tok_json)
+        }
+      }
+      strings.push(&b, `]}`)
+    } else {
+      url_json := marshal_json_str(arena, c.endpoint, `""`)
+      strings.push(&b, `{"type":"http","url":`)
+      strings.push(&b, url_json)
+      strings.push(&b, `}`)
+    }
+  }
+  strings.push(&b, `}}`)
+  path := ".duet/mcp-runtime.json"
+  fs.write_all(path, strings.bytes(&b)) catch { return "" }
+  return path
+}
+
+fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: []const u8) ProviderConfig!io.IoErr {
+  has_cfg := true
+  found := find_provider(&eng.config, id) catch {
+    has_cfg = false
+    break ProviderConfig{}
+  }
+  if has_cfg { return found }
+  conns := list_connections(eng, arena)
+  for c in conns {
+    if !c.enabled || !bytes.equal(c.kind, "provider") { continue }
+    if bytes.equal(c.id, id) || bytes.equal(c.name, id) {
+      pkind: []const u8 = "openai-http"
+      if c.command.len > 0 {
+        if bytes.contains(c.command, "claude") { pkind = "claude-cli" }
+        else if bytes.contains(c.command, "codex") { pkind = "codex-cli" }
+        else if bytes.contains(c.command, "gemini") { pkind = "gemini-cli" }
+      }
+      empty_args: [][]const u8
+      return ProviderConfig{
+        id: c.id,
+        label: c.name,
+        kind: pkind,
+        command: c.command,
+        endpoint: c.endpoint,
+        model: c.model,
+        api_key_env: c.api_key_env,
+        extra_args: empty_args,
+      }
+    }
+  }
+  fail .NotFound
+}
+
+fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
+  base := detect_providers(arena, &eng.config)
+  conns := list_connections(eng, arena)
+  extra_cnt: usize = 0
+  for c in conns {
+    if c.enabled && bytes.equal(c.kind, "provider") { extra_cnt += 1 }
+  }
+  if extra_cnt == 0 { return base }
+  out := mem.push_array<ProviderStatus>(arena, base.len + extra_cnt)
+  idx: usize = 0
+  for b in base {
+    out[idx] = b
+    idx += 1
+  }
+  for c in conns {
+    if !c.enabled || !bytes.equal(c.kind, "provider") { continue }
+    pkind: []const u8 = "openai-http"
+    if c.command.len > 0 { pkind = "custom-cli" }
+    avail := true
+    det := c.detail
+    if det.len == 0 {
+      if c.endpoint.len > 0 { det = c.endpoint } else { det = c.command }
+    }
+    if bytes.equal(c.status, "error") { avail = false }
+    out[idx] = ProviderStatus{
+      id: c.id,
+      label: c.name,
+      kind: pkind,
+      model: c.model,
+      command: c.command,
+      endpoint: c.endpoint,
+      available: avail,
+      detail: det,
+    }
+    idx += 1
+  }
+  return out[..idx]
+}

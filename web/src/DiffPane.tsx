@@ -4,6 +4,7 @@ import { RichText } from "./markdown";
 import type {
   ColumnWidthPreset,
   GitOverviewResponse,
+  JjStatusResponse,
   PrDetailResponse,
   PrListResponse,
 } from "./types";
@@ -60,13 +61,33 @@ export interface DiffPaneProps {
 }
 
 export function DiffPane(props: DiffPaneProps) {
-  const [tab, setTab] = createSignal<"diff" | "prs">("diff");
+  const [tab, setTab] = createSignal<"jj" | "diff" | "prs">("diff");
+  const [jj, setJj] = createSignal<JjStatusResponse | null>(null);
+  const [selectedRev, setSelectedRev] = createSignal("@");
+  const [describeOpen, setDescribeOpen] = createSignal(false);
+  const [describeMsg, setDescribeMsg] = createSignal("");
+  const [jjFeedback, setJjFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [git, setGit] = createSignal<GitOverviewResponse | null>(null);
   const [selectedFile, setSelectedFile] = createSignal("");
   const [fileDiff, setFileDiff] = createSignal("");
   const [prs, setPrs] = createSignal<PrListResponse | null>(null);
   const [selectedPr, setSelectedPr] = createSignal<PrDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(false);
+
+  const loadJj = async (rev = selectedRev(), autoSwitch = false) => {
+    setLoading(true);
+    try {
+      const st = await api.jjStatus(props.dir, rev);
+      setJj(st);
+      if (autoSwitch && st.is_jj) {
+        setTab("jj");
+      }
+    } catch {
+      setJj(null);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const loadGit = async () => {
     setLoading(true);
@@ -121,14 +142,45 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
+  const runJjQuickAction = async (action: string, message = "") => {
+    setJjFeedback(null);
+    try {
+      const res = await api.jjAction({
+        cwd: props.dir,
+        action,
+        rev: selectedRev(),
+        message,
+      });
+      setJjFeedback({
+        ok: res.ok,
+        text: res.ok ? res.output || `jj ${action} completed` : res.error || `jj ${action} failed`,
+      });
+      if (res.ok) {
+        setDescribeOpen(false);
+        setDescribeMsg("");
+        await loadJj("@", false);
+        setSelectedRev("@");
+      }
+    } catch (err) {
+      setJjFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : `jj ${action} failed`,
+      });
+    }
+  };
+
   createEffect(
     () => props.dir,
     () => {
+      setSelectedRev("@");
+      setJjFeedback(null);
+      void loadJj("@", true);
       void loadGit();
     },
   );
 
   const activeDiffText = () => {
+    if (tab() === "jj") return jj()?.diff ?? "";
     if (selectedFile()) return fileDiff();
     return git()?.diff ?? "";
   };
@@ -142,6 +194,12 @@ export function DiffPane(props: DiffPaneProps) {
       return;
     }
     const diff = activeDiffText().slice(0, 8000);
+    if (tab() === "jj") {
+      props.onSpawnChatWithPrompt(
+        `Review jj change \`${selectedRev()}\` (op \`${jj()?.op_id || ""}\`) for bugs, edge cases, and improvements:\n\n\`\`\`diff\n${diff}\n\`\`\``,
+      );
+      return;
+    }
     props.onSpawnChatWithPrompt(
       `Review these git changes on branch \`${git()?.branch || "HEAD"}\` for bugs, edge cases, and improvements:\n\n\`\`\`diff\n${diff}\n\`\`\``,
     );
@@ -154,15 +212,24 @@ export function DiffPane(props: DiffPaneProps) {
     >
       <header class="tp-header">
         <div class="tp-header-left">
-          <span class="status-pill st-ok">Git / PR</span>
-          <span class="tp-title">
-            {tab() === "prs" && selectedPr()
-              ? `#${selectedPr()!.number} ${selectedPr()!.title}`
-              : git()?.branch
-                ? `Branch · ${git()!.branch}`
-                : "Repository Diff"}
+          <span class={`status-pill ${tab() === "jj" ? "st-running" : "st-ok"}`}>
+            {tab() === "jj" ? "jj" : "Git / PR"}
           </span>
-          <Show when={git()?.changed.length}>
+          <span class="tp-title">
+            {tab() === "jj"
+              ? jj()?.current_change_id
+                ? `Change · ${jj()!.current_change_id}`
+                : "Jujutsu Changes"
+              : tab() === "prs" && selectedPr()
+                ? `#${selectedPr()!.number} ${selectedPr()!.title}`
+                : git()?.branch
+                  ? `Branch · ${git()!.branch}`
+                  : "Repository Diff"}
+          </span>
+          <Show when={tab() === "jj" && jj()?.op_id}>
+            <span class="tp-tag wt-tag">op {jj()!.op_id}</span>
+          </Show>
+          <Show when={tab() === "diff" && git()?.changed.length}>
             <span class="tp-tag">{git()!.changed.length} changed</span>
           </Show>
         </div>
@@ -186,7 +253,8 @@ export function DiffPane(props: DiffPaneProps) {
               title="Refresh"
               onClick={(e) => {
                 e.stopPropagation();
-                if (tab() === "diff") void loadGit();
+                if (tab() === "jj") void loadJj(selectedRev(), false);
+                else if (tab() === "diff") void loadGit();
                 else void loadPrs();
               }}
             >
@@ -257,8 +325,20 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </header>
 
-      {/* Sub-tabs: Diff & Commits | Pull Requests */}
+      {/* Sub-tabs: jj Changes | Git Diff | Pull Requests */}
       <div class="diff-tabs">
+        <Show when={jj()?.is_jj}>
+          <button
+            type="button"
+            class={`diff-tab ${tab() === "jj" ? "active" : ""}`}
+            onClick={() => {
+              setTab("jj");
+              void loadJj(selectedRev(), false);
+            }}
+          >
+            jj Changes
+          </button>
+        </Show>
         <button
           type="button"
           class={`diff-tab ${tab() === "diff" ? "active" : ""}`}
@@ -267,7 +347,7 @@ export function DiffPane(props: DiffPaneProps) {
             if (!git()) void loadGit();
           }}
         >
-          Changes &amp; Commits
+          Git Diff
         </button>
         <button
           type="button"
@@ -280,6 +360,9 @@ export function DiffPane(props: DiffPaneProps) {
           Pull Requests
         </button>
         <div class="spacer" />
+        <Show when={tab() === "jj"}>
+          <span class="tp-tag">rev {selectedRev()}</span>
+        </Show>
         <Show when={tab() === "diff" && git()?.diff_label}>
           <span class="tp-tag">{selectedFile() || git()!.diff_label}</span>
         </Show>
@@ -293,6 +376,157 @@ export function DiffPane(props: DiffPaneProps) {
           </button>
         </Show>
       </div>
+
+      {/* Tab 0: Jujutsu (jj) Change Graph, Workspaces & Actions */}
+      <Show when={tab() === "jj"}>
+        <Show
+          when={jj()?.is_jj}
+          fallback={
+            <div class="files-empty">
+              {loading() ? "Loading jj status…" : "Not a Jujutsu (.jj) repository."}
+            </div>
+          }
+        >
+          <div class="diff-body">
+            {/* Quick jj action bar */}
+            <div class="jj-action-bar">
+              <button
+                type="button"
+                class="mini-btn"
+                title="Create a new empty change on top of @"
+                onClick={() => void runJjQuickAction("new")}
+              >
+                + jj new
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${describeOpen() ? "active-pill" : ""}`}
+                title="Describe the selected change"
+                onClick={() => setDescribeOpen((v) => !v)}
+              >
+                Describe
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                title="Squash @ into parent change"
+                onClick={() => void runJjQuickAction("squash")}
+              >
+                Squash
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                title="Undo last jj operation"
+                onClick={() => void runJjQuickAction("undo")}
+              >
+                ↺ Undo
+              </button>
+              <Show when={jj()?.is_git}>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Push bookmarks via jj git push"
+                  onClick={() => void runJjQuickAction("git_push")}
+                >
+                  Push
+                </button>
+              </Show>
+              <span class="spacer" />
+              <Show when={(jj()?.workspaces.length ?? 0) > 1}>
+                <span class="tp-tag">{jj()!.workspaces.length} workspaces</span>
+              </Show>
+            </div>
+
+            <Show when={describeOpen()}>
+              <form
+                class="jj-describe-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!describeMsg().trim()) return;
+                  void runJjQuickAction("describe", describeMsg().trim());
+                }}
+              >
+                <input
+                  class="settings-path-input"
+                  type="text"
+                  placeholder={`Describe ${selectedRev()}…`}
+                  value={describeMsg()}
+                  onInput={(e) => setDescribeMsg(e.currentTarget.value)}
+                />
+                <button type="submit" class="primary-btn">
+                  Save
+                </button>
+              </form>
+            </Show>
+
+            <Show when={jjFeedback()}>
+              {(fb) => (
+                <div class={fb().ok ? "dcf-ok-box" : "turn-error"} style="margin: 0 12px;">
+                  {fb().text}
+                </div>
+              )}
+            </Show>
+
+            {/* Change Graph */}
+            <div class="jj-graph-list">
+              <For each={jj()?.changes ?? []} keyed={(c) => c.change_id + c.commit_id}>
+                {(ch) => {
+                  const isSel = () =>
+                    selectedRev() === ch().change_id ||
+                    (selectedRev() === "@" && ch().working_copy);
+                  return (
+                    <button
+                      type="button"
+                      class={`jj-change-row ${isSel() ? "active" : ""} ${ch().working_copy ? "wc" : ""}`}
+                      onClick={() => {
+                        const rev = ch().working_copy ? "@" : ch().change_id;
+                        setSelectedRev(rev);
+                        void loadJj(rev, false);
+                      }}
+                    >
+                      <span class={`jj-node ${ch().working_copy ? "wc" : ch().conflict ? "err" : ""}`}>
+                        {ch().working_copy ? "@" : ch().conflict ? "×" : "○"}
+                      </span>
+                      <span class="jj-cid">{ch().change_id}</span>
+                      <Show when={ch().bookmarks}>
+                        <span class="jj-bm">{ch().bookmarks}</span>
+                      </Show>
+                      <span class={`jj-desc ${!ch().description ? "empty" : ""}`}>
+                        {ch().description || "(no description set)"}
+                      </span>
+                      <Show when={ch().empty}>
+                        <span class="tp-tag">empty</span>
+                      </Show>
+                      <Show when={ch().conflict}>
+                        <span class="status-pill st-err">conflict</span>
+                      </Show>
+                      <span class="commit-when">{ch().when}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+
+            <UnifiedDiffView diff={jj()?.diff ?? ""} />
+
+            <Show when={(jj()?.workspaces.length ?? 0) > 0}>
+              <div class="commits-strip">
+                <div class="commits-label">jj Workspaces ({jj()!.workspaces.length})</div>
+                <For each={jj()!.workspaces} keyed={(w) => w.name}>
+                  {(w) => (
+                    <div class="commit-row">
+                      <span class="commit-hash">{w().name}</span>
+                      <span class="jj-cid">{w().change_id}</span>
+                      <span class="commit-subj">{w().description || "(working copy)"}</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
+        </Show>
+      </Show>
 
       {/* Tab 1: Local Git Diff + Changed Files + Recent Commits */}
       <Show when={tab() === "diff"}>
@@ -399,7 +633,7 @@ export function DiffPane(props: DiffPaneProps) {
                     <div class="pr-empty-note">
                       <strong>Pull Requests unavailable in this directory</strong>
                       <p>{res().error}</p>
-                      <span>Local git diffs and commits work in the Changes &amp; Commits tab.</span>
+                      <span>Local diffs and commits work in the jj / Git Diff tabs.</span>
                     </div>
                   }
                 >

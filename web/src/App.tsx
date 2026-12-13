@@ -34,7 +34,7 @@ import {
 } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
-import { SettingsModal } from "./SettingsModal";
+import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
@@ -180,7 +180,9 @@ export function App() {
 
   // Settings Modal + Customizable Keybinds
   const [settingsOpen, setSettingsOpen] = createSignal(false);
-  const [settingsTab, setSettingsTab] = createSignal<"projects" | "providers" | "config" | "keys">("projects");
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("general");
+  const [defaultEffortSetting, setDefaultEffortSetting] = createSignal("");
+  const [defaultModeSetting, setDefaultModeSetting] = createSignal("default");
   const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
 
   const updateKeybind = (action: KeybindActionId, chord: string) => {
@@ -334,11 +336,11 @@ export function App() {
     }
   };
 
-  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd?: string) => {
+  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd?: string, sshTarget = "") => {
     ensureWorkspaceRegistered(ws);
     const dir = cwd ?? workspaceDirOf(ws);
     try {
-      const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30 });
+      const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30, ssh_target: sshTarget });
       const colId = makeColId();
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
       setColumnsByWs((prev) => {
@@ -457,8 +459,8 @@ export function App() {
         workflow: workflowName,
         provider: defaultProvider(),
         model: "",
-        effort: "",
-        mode: "default",
+        effort: defaultEffortSetting(),
+        mode: defaultModeSetting(),
         useWorktree: false,
         prompt: prefillPrompt,
         tags: [],
@@ -798,6 +800,13 @@ export function App() {
       setRuns(data.runs);
       if (data.default_provider) setDefaultProvider(data.default_provider);
       syncRunsIntoColumns(data.runs);
+      void api
+        .settingsGet()
+        .then((s) => {
+          setDefaultEffortSetting(s.default_effort || "");
+          setDefaultModeSetting(s.default_mode || "default");
+        })
+        .catch(() => {});
 
       await Promise.all(data.runs.slice(0, 14).map((r) => ensureRunDetail(r.id)));
 
@@ -1945,9 +1954,9 @@ export function App() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
-                    onRewind={() =>
+                    onRewind={(opId) =>
                       void api
-                        .rewindRun(rid())
+                        .rewindRun(rid(), opId ?? "")
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
@@ -2864,6 +2873,13 @@ export function App() {
         onConfigReloaded={(defProv, provs) => {
           setDefaultProvider(defProv);
           setProviders(provs);
+        }}
+        onOpenSshTerminal={(target, remotePath) =>
+          void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
+        }
+        onSettingsChanged={(s) => {
+          setDefaultEffortSetting(s.default_effort || "");
+          setDefaultModeSetting(s.default_mode || "default");
         }}
       />
 

@@ -445,6 +445,11 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--append-system-prompt")
     push_arg(args_storage[..], &argc, step.system)
   }
+  mcp_path := write_runtime_mcp_config(eng, arena)
+  if mcp_path.len > 0 {
+    push_arg(args_storage[..], &argc, "--mcp-config")
+    push_arg(args_storage[..], &argc, mcp_path)
+  }
   for extra in prov.extra_args {
     if argc + 2 < args_storage.len {
       push_arg(args_storage[..], &argc, extra)
@@ -796,7 +801,7 @@ fn execute_step_adapter(
   if bytes.equal(step.kind, "shell") {
     return run_shell_step(arena, eng, run_id, step, rendered_command, cwd)
   }
-  prov := find_provider(&eng.config, step.provider) catch {
+  prov := find_provider_any(eng, arena, step.provider) catch {
     return StepOutputResult{
       ok: false,
       error: strings.format(arena, "unknown provider `{}`", step.provider),

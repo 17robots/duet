@@ -51,6 +51,7 @@ export interface RunRecord {
   role?: string;
   worktree_path?: string;
   worktree_branch?: string;
+  vcs_kind?: string;
   effort?: string;
   interaction_mode?: string;
   created_at: number;
@@ -77,6 +78,7 @@ export interface StepRecord {
   attempt: number;
   output: string;
   diff_snapshot?: string;
+  op_id?: string;
   error: string;
   started_at: number;
   finished_at: number;
@@ -278,6 +280,98 @@ export interface ScheduleRecord {
   last_run_at: number;
   next_run_at: number;
   created_at: number;
+}
+
+export interface JjChangeInfo {
+  change_id: string;
+  commit_id: string;
+  bookmarks: string;
+  description: string;
+  empty: boolean;
+  conflict: boolean;
+  working_copy: boolean;
+  author: string;
+  when: string;
+}
+
+export interface JjWorkspaceInfo {
+  name: string;
+  change_id: string;
+  description: string;
+}
+
+export interface JjStatusResponse {
+  is_jj: boolean;
+  is_git: boolean;
+  root: string;
+  jj_version: string;
+  git_version: string;
+  current_change_id: string;
+  op_id: string;
+  diff_rev: string;
+  diff: string;
+  changes: JjChangeInfo[];
+  workspaces: JjWorkspaceInfo[];
+  error: string;
+}
+
+export interface JjActionResponse {
+  ok: boolean;
+  output: string;
+  error: string;
+}
+
+export interface VcsToolsStatus {
+  jj_available: boolean;
+  jj_version: string;
+  git_available: boolean;
+  git_version: string;
+  gh_available: boolean;
+  gh_version: string;
+  ssh_available: boolean;
+  tailscale_available: boolean;
+}
+
+export type ConnectionKind = "provider" | "mcp" | "remote" | "webhook";
+
+export interface ConnectionRecord {
+  id: string;
+  kind: ConnectionKind | string;
+  name: string;
+  enabled: boolean;
+  endpoint: string;
+  command: string;
+  args: string;
+  model: string;
+  api_key_env: string;
+  target: string;
+  scope: string;
+  status: string;
+  detail: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectionsListResponse {
+  connections: ConnectionRecord[];
+  tools: VcsToolsStatus;
+}
+
+export interface ConnectionTestResponse {
+  ok: boolean;
+  status: string;
+  detail: string;
+  latency_ms: number;
+}
+
+export interface AppSettings {
+  vcs_preferred: "auto" | "jj" | "git" | string;
+  vcs_base_ref: string;
+  vcs_auto_cleanup: boolean;
+  default_effort: string;
+  default_mode: string;
+  auto_minimize_sides: boolean;
+  notify_enabled: boolean;
 }
 
 export interface NiriColumn {
