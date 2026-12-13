@@ -2,33 +2,39 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconCheck, IconChevronDown, IconSparkles } from "./icons";
 import type { ProviderStatus, WorkflowFileInfo } from "./types";
 
-export const MODEL_OPTIONS: Record<string, Array<{ id: string; label: string; hint?: string }>> = {
+export interface ModelChoice {
+  id: string;
+  label: string;
+  hint?: string;
+}
+
+export const MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   claude: [
-    { id: "", label: "Default", hint: "CLI default" },
-    { id: "sonnet", label: "Sonnet", hint: "Balanced" },
-    { id: "opus", label: "Opus", hint: "Deep" },
-    { id: "haiku", label: "Haiku", hint: "Fast" },
+    { id: "sonnet", label: "Claude Sonnet", hint: "Balanced" },
+    { id: "opus", label: "Claude Opus", hint: "Deep" },
+    { id: "haiku", label: "Claude Haiku", hint: "Fast" },
+    { id: "", label: "Claude Default", hint: "CLI default" },
   ],
   codex: [
-    { id: "", label: "Default", hint: "CLI default" },
     { id: "gpt-5.4", label: "GPT-5.4", hint: "Flagship" },
     { id: "o3", label: "o3", hint: "Reasoning" },
+    { id: "", label: "Codex Default", hint: "CLI default" },
   ],
   gemini: [
-    { id: "", label: "Default", hint: "CLI default" },
-    { id: "gemini-2.5-pro", label: "2.5 Pro", hint: "Deep" },
-    { id: "gemini-2.5-flash", label: "2.5 Flash", hint: "Fast" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", hint: "Deep" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", hint: "Fast" },
+    { id: "", label: "Gemini Default", hint: "CLI default" },
   ],
   ollama: [
-    { id: "", label: "Config Default", hint: "duet.dcf" },
     { id: "qwen2.5-coder:latest", label: "Qwen 2.5 Coder", hint: "Local" },
     { id: "llama3.2:latest", label: "Llama 3.2", hint: "Local" },
+    { id: "", label: "Ollama Default", hint: "duet.dcf" },
   ],
+  mock: [{ id: "", label: "Mock Simulator", hint: "Zero-cost" }],
 };
 
-function shortProvStatus(p: ProviderStatus): string {
-  if (p.kind === "mock") return "Simulator";
-  if (p.available) return "Ready";
+function provStatusTag(p: ProviderStatus): string {
+  if (p.available) return "";
   if (p.kind === "openai-http") return "Offline";
   return "Not installed";
 }
@@ -42,34 +48,66 @@ export interface ModelPickerProps {
 
 export function ModelPicker(props: ModelPickerProps) {
   const [open, setOpen] = createSignal(false);
-  const [customOpen, setCustomOpen] = createSignal(false);
-  const [customModel, setCustomModel] = createSignal("");
+  const [query, setQuery] = createSignal("");
   let rootRef: HTMLDivElement | undefined;
+  let searchRef: HTMLInputElement | undefined;
 
   const activeProv = createMemo(
     () => props.providers.find((p) => p.id === props.provider) ?? null,
   );
 
-  const modelsForActive = createMemo(() => MODEL_OPTIONS[props.provider] ?? []);
-
   const displayLabel = createMemo(() => {
     const p = activeProv();
-    const provName = p?.label ?? props.provider;
+    const models = MODEL_OPTIONS[props.provider] ?? [];
     if (props.model) {
-      const preset = modelsForActive().find((m) => m.id === props.model);
-      return `${provName} · ${preset ? preset.label : props.model}`;
+      const match = models.find((m) => m.id === props.model);
+      return match ? match.label : props.model;
     }
-    return provName;
+    return p?.label ?? props.provider;
+  });
+
+  // Sort ready providers first (keeping simulator at the very end), group all models under each provider.
+  const groupedProviders = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    const sorted = [...props.providers].sort((a, b) => {
+      const rank = (p: ProviderStatus) => {
+        if (p.kind === "mock") return 3;
+        if (p.available) return 0;
+        return 2;
+      };
+      return rank(a) - rank(b);
+    });
+
+    const groups: Array<{ prov: ProviderStatus; models: ModelChoice[] }> = [];
+    for (const prov of sorted) {
+      const baseModels = MODEL_OPTIONS[prov.id] ?? [
+        { id: "", label: prov.label, hint: prov.kind },
+      ];
+      const filtered = !q
+        ? baseModels
+        : baseModels.filter(
+            (m) =>
+              m.label.toLowerCase().includes(q) ||
+              m.id.toLowerCase().includes(q) ||
+              (m.hint ?? "").toLowerCase().includes(q) ||
+              prov.label.toLowerCase().includes(q) ||
+              prov.id.toLowerCase().includes(q),
+          );
+      if (filtered.length > 0) {
+        groups.push({ prov, models: filtered });
+      }
+    }
+    return groups;
   });
 
   createEffect(
     () => open(),
     (isOpen) => {
       if (!isOpen) {
-        setCustomOpen(false);
+        setQuery("");
         return;
       }
-      setCustomModel(props.model);
+      setTimeout(() => searchRef?.focus(), 20);
       const onDocClick = (e: MouseEvent) => {
         if (rootRef && !rootRef.contains(e.target as Node)) {
           setOpen(false);
@@ -93,7 +131,7 @@ export function ModelPicker(props: ModelPickerProps) {
         type="button"
         class={`composer-pill ${open() ? "open" : ""}`}
         onClick={() => setOpen((v) => !v)}
-        title="Switch provider or model"
+        title="Switch model or provider"
       >
         <span class={activeProv()?.available ? "t-dot ok" : "t-dot"} />
         <span class="mp-trigger-label">{displayLabel()}</span>
@@ -101,110 +139,93 @@ export function ModelPicker(props: ModelPickerProps) {
       </button>
 
       <Show when={open()}>
-        <div class="glass-menu mp-popover">
-          <div class="menu-section-label">Provider</div>
-          <div class="menu-list">
-            <For each={props.providers} keyed={(p) => p.id}>
-              {(p) => {
-                const isSel = () => p().id === props.provider;
-                return (
-                  <button
-                    type="button"
-                    class={`menu-row ${isSel() ? "active" : ""} ${p().available ? "" : "dim"}`}
-                    title={p().detail}
-                    onClick={() => {
-                      props.onChange(p().id, "");
-                      setCustomModel("");
-                      if (!MODEL_OPTIONS[p().id]) setOpen(false);
-                    }}
-                  >
-                    <span class={p().available ? "t-dot ok" : "t-dot"} />
-                    <span class="menu-row-label">{p().label}</span>
-                    <span class="spacer" />
-                    <span class="menu-row-meta">{shortProvStatus(p())}</span>
-                    <span class="menu-check-slot">
-                      <Show when={isSel()}>
-                        <IconCheck size={12} />
-                      </Show>
-                    </span>
-                  </button>
-                );
+        <div class="glass-menu mp-popover grouped">
+          <div class="mp-search-wrap">
+            <input
+              ref={searchRef}
+              class="mp-search-input"
+              type="text"
+              placeholder="Search models or type custom slug…"
+              value={query()}
+              onInput={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const first = groupedProviders()[0];
+                  if (first && first.models[0]) {
+                    props.onChange(first.prov.id, first.models[0].id);
+                    setOpen(false);
+                  } else if (query().trim()) {
+                    props.onChange(props.provider, query().trim());
+                    setOpen(false);
+                  }
+                }
               }}
-            </For>
+            />
           </div>
 
-          <Show when={modelsForActive().length > 0}>
-            <div class="menu-divider" />
-            <div class="menu-section-label">Model</div>
-            <div class="menu-list">
-              <For each={modelsForActive()}>
-                {(m) => {
-                  const isSel = () => props.model === m.id;
-                  return (
-                    <button
-                      type="button"
-                      class={`menu-row ${isSel() ? "active" : ""}`}
-                      onClick={() => {
-                        props.onChange(props.provider, m.id);
-                        setOpen(false);
+          <div class="mp-groups-scroll">
+            <For each={groupedProviders()}>
+              {(group, gIdx) => (
+                <div class={`mp-group ${group.prov.available ? "" : "dim"}`}>
+                  <Show when={gIdx() > 0}>
+                    <div class="menu-divider" />
+                  </Show>
+                  <div class="mp-group-head" title={group.prov.detail}>
+                    <span class={group.prov.available ? "t-dot ok" : "t-dot"} />
+                    <span class="mp-group-title">{group.prov.label}</span>
+                    <span class="spacer" />
+                    <Show when={provStatusTag(group.prov)}>
+                      <span class="mp-group-status">{provStatusTag(group.prov)}</span>
+                    </Show>
+                  </div>
+                  <div class="menu-list">
+                    <For each={group.models}>
+                      {(m) => {
+                        const isSel = () =>
+                          props.provider === group.prov.id && props.model === m.id;
+                        return (
+                          <button
+                            type="button"
+                            class={`menu-row mp-item ${isSel() ? "active" : ""}`}
+                            onClick={() => {
+                              props.onChange(group.prov.id, m.id);
+                              setOpen(false);
+                            }}
+                          >
+                            <span class="menu-row-label">{m.label}</span>
+                            <span class="spacer" />
+                            <Show when={m.hint}>
+                              <span class="menu-row-meta">{m.hint}</span>
+                            </Show>
+                            <Show when={isSel()}>
+                              <span class="menu-check-slot">
+                                <IconCheck size={12} />
+                              </span>
+                            </Show>
+                          </button>
+                        );
                       }}
-                    >
-                      <span class="menu-row-label">{m.label}</span>
-                      <span class="spacer" />
-                      <Show when={m.hint}>
-                        <span class="menu-row-meta">{m.hint}</span>
-                      </Show>
-                      <span class="menu-check-slot">
-                        <Show when={isSel()}>
-                          <IconCheck size={12} />
-                        </Show>
-                      </span>
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
+                    </For>
+                  </div>
+                </div>
+              )}
+            </For>
 
-            <Show
-              when={customOpen()}
-              fallback={
-                <button
-                  type="button"
-                  class="menu-subtle-action"
-                  onClick={() => setCustomOpen(true)}
-                >
-                  + Custom model slug…
-                </button>
-              }
-            >
-              <div class="mp-custom-row">
-                <input
-                  class="mp-custom-input"
-                  type="text"
-                  placeholder="e.g. claude-opus-4-6"
-                  value={customModel()}
-                  onInput={(e) => setCustomModel(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      props.onChange(props.provider, customModel().trim());
-                      setOpen(false);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onClick={() => {
-                    props.onChange(props.provider, customModel().trim());
-                    setOpen(false);
-                  }}
-                >
-                  Use
-                </button>
-              </div>
+            <Show when={query().trim().length > 0}>
+              <div class="menu-divider" />
+              <button
+                type="button"
+                class="menu-subtle-action"
+                onClick={() => {
+                  props.onChange(props.provider, query().trim());
+                  setOpen(false);
+                }}
+              >
+                Use custom model “{query().trim()}” on {activeProv()?.label ?? props.provider}
+              </button>
             </Show>
-          </Show>
+          </div>
         </div>
       </Show>
     </div>
@@ -268,11 +289,11 @@ export function ModePicker(props: ModePickerProps) {
               <span class="menu-row-label">Chat</span>
               <span class="spacer" />
               <span class="menu-row-meta">Single agent</span>
-              <span class="menu-check-slot">
-                <Show when={props.workflow === "quick"}>
+              <Show when={props.workflow === "quick"}>
+                <span class="menu-check-slot">
                   <IconCheck size={12} />
-                </Show>
-              </span>
+                </span>
+              </Show>
             </button>
           </div>
 
@@ -296,11 +317,11 @@ export function ModePicker(props: ModePickerProps) {
                       <span class="menu-row-label">{w().workflow.name}</span>
                       <span class="spacer" />
                       <span class="menu-row-meta">{w().workflow.steps.length} steps</span>
-                      <span class="menu-check-slot">
-                        <Show when={isSel()}>
+                      <Show when={isSel()}>
+                        <span class="menu-check-slot">
                           <IconCheck size={12} />
-                        </Show>
-                      </span>
+                        </span>
+                      </Show>
                     </button>
                   );
                 }}

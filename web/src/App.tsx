@@ -1417,17 +1417,21 @@ export function App() {
                 setNewMenuOpen(false);
                 setWsMenuOpen((v) => !v);
               }}
-              title="Switch or create a workspace"
+              title="Switch or create a workspace (Alt+J / Alt+K)"
             >
-              <span>/ {activeWorkspace()}</span>
+              <span class="ws-slash">/</span>
+              <span class="ws-crumb-name">{activeWorkspace()}</span>
               <IconChevronDown size={11} class="pill-caret" />
             </button>
 
             <Show when={wsMenuOpen()}>
               <div class="glass-menu ws-popover">
-                <div class="menu-section-label">Workspaces</div>
+                <div class="ws-menu-head">
+                  <span class="menu-section-label">Workspaces</span>
+                  <span class="ws-head-hint">Alt+J/K</span>
+                </div>
                 <div class="menu-list">
-                  <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+                  <For each={workspaces()} keyed={(ws) => ws}>
                     {(ws) => {
                       const st = () => workspaceStatus(ws());
                       const cnt = () => (columnsByWs()[ws()] ?? []).length;
@@ -1436,7 +1440,7 @@ export function App() {
                       return (
                         <button
                           type="button"
-                          class={`menu-row ${isCur() ? "active" : ""}`}
+                          class={`menu-row ws-row ${isCur() ? "active" : ""}`}
                           onClick={() => {
                             ensureWorkspaceRegistered(ws());
                             setActiveWorkspace(ws());
@@ -1449,7 +1453,17 @@ export function App() {
                             }
                           }}
                         >
-                          <span class={`t-dot ${st() === "idle" ? "" : st()}`} />
+                          <span
+                            class={`ws-row-dot ${
+                              st() === "running"
+                                ? "running"
+                                : st() === "warn"
+                                  ? "warn"
+                                  : isCur()
+                                    ? "active"
+                                    : ""
+                            }`}
+                          />
                           <span class="menu-row-stack">
                             <span class="menu-row-label">{ws()}</span>
                             <Show when={dir() && dir() !== "."}>
@@ -1457,12 +1471,14 @@ export function App() {
                             </Show>
                           </span>
                           <span class="spacer" />
-                          <span class="menu-row-meta">{cnt()}</span>
-                          <span class="menu-check-slot">
-                            <Show when={isCur()}>
+                          <Show when={cnt() > 0}>
+                            <span class="ws-count-pill">{cnt()}</span>
+                          </Show>
+                          <Show when={isCur()}>
+                            <span class="menu-check-slot">
                               <IconCheck size={12} />
-                            </Show>
-                          </span>
+                            </span>
+                          </Show>
                         </button>
                       );
                     }}
@@ -1474,14 +1490,27 @@ export function App() {
                 <Show
                   when={wsCreateOpen()}
                   fallback={
-                    <button
-                      type="button"
-                      class="menu-subtle-action"
-                      onClick={() => setWsCreateOpen(true)}
-                    >
-                      <IconPlus size={12} />
-                      <span>New workspace…</span>
-                    </button>
+                    <div class="ws-menu-footer">
+                      <button
+                        type="button"
+                        class="menu-subtle-action"
+                        onClick={() => setWsCreateOpen(true)}
+                      >
+                        <IconPlus size={12} />
+                        <span>New workspace</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="ws-manage-btn"
+                        title="Configure workspace folders in Settings"
+                        onClick={() => {
+                          setWsMenuOpen(false);
+                          setSettingsOpen(true);
+                        }}
+                      >
+                        <IconSettings size={12} />
+                      </button>
+                    </div>
                   }
                 >
                   <form
