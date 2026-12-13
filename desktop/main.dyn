@@ -1,0 +1,311 @@
+// duet-desktop: native GTK 3 + WebKitGTK 4.1 desktop app for duet (matching Trackr).
+//
+// Usage:
+//   duet-desktop                connect to running duet or start local server on :4321
+//   duet-desktop --port PORT    use a specific local port
+//   duet-desktop --dir FOLDER   use a specific duet workspace directory (with duet.dcf)
+//   duet-desktop --url URL      open an existing/remote duet server directly
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net/socket"
+use "std/process"
+use "std/time"
+
+const DefaultPort: u16 = 4321
+
+told: []const u8 = ""
+
+fn tell(message: []const u8) {
+  console.eprintln("duet-desktop: {}", message)
+  told = message
+}
+
+struct LocalServer {
+  running: bool,
+  child: *process.Child,
+  url: []const u8,
+}
+
+fn usage() i32 {
+  console.println("usage: duet-desktop [--port 4321] [--dir FOLDER]")
+  console.println("       duet-desktop --url URL")
+  return 2
+}
+
+fn main() i32 {
+  program := process.start()
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  args := program.args[1..]
+
+  url: []const u8 = ""
+  dir_override: []const u8 = ""
+  port: u16 = DefaultPort
+
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--help") || bytes.equal(a, "-h") { return usage() }
+    if bytes.equal(a, "--url") {
+      if i + 1 >= args.len { return usage() }
+      url = args[i + 1]
+      i += 2
+      continue
+    }
+    if bytes.equal(a, "--dir") {
+      if i + 1 >= args.len { return usage() }
+      dir_override = args[i + 1]
+      i += 2
+      continue
+    }
+    if bytes.equal(a, "--port") {
+      if i + 1 >= args.len { return usage() }
+      parsed := parse.value<u64>(args[i + 1]) catch 0
+      if parsed == 0 || parsed > 65535 { return usage() }
+      port = #cast(u16, parsed)
+      i += 2
+      continue
+    }
+    i += 1
+  }
+
+  server: LocalServer
+  problem: []const u8 = ""
+  if url.len == 0 {
+    // If a duet server (e.g. systemd duet.service or manual `duet serve`) is already listening,
+    // attach straight to it with zero startup latency!
+    if accepts_connections(port) {
+      url = strings.format(arena, "http://127.0.0.1:{}", port)
+    } else {
+      self_arg: []const u8 = ""
+      if program.args.len > 0 { self_arg = program.args[0] }
+      server = start_local_server(arena, self_arg, dir_override, port) catch err {
+        if told.len == 0 {
+          tell(strings.format(arena, "could not start local duet server: {}", err))
+        }
+        problem = told
+        break LocalServer{}
+      }
+      url = server.url
+    }
+  }
+
+  code := platform_run_window(arena, url, problem, &server)
+  if server.running {
+    stop_local_server(&server)
+  }
+  if problem.len > 0 { return 1 }
+  return code
+}
+
+fn trimmed_slashes(path: []const u8) []const u8 {
+  n := path.len
+  for n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\') { n -= 1 }
+  return path[..n]
+}
+
+fn directory_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' || path[i] == '\\' { return path[..i] }
+  }
+  return ""
+}
+
+fn is_duet_home(arena: *mem.Arena, dir: []const u8) bool {
+  if dir.len == 0 { return false }
+  clean := trimmed_slashes(dir)
+  return fs.exists(strings.format(arena, "{}/duet.dcf", clean)) &&
+    fs.exists(strings.format(arena, "{}/schemas/providers.schema.dcf", clean))
+}
+
+fn resolve_duet_home(arena: *mem.Arena, exe_dir: []const u8, override_dir: []const u8) []const u8 {
+  if override_dir.len > 0 && is_duet_home(arena, override_dir) {
+    return trimmed_slashes(override_dir)
+  }
+  env_home := process.environment_or(arena, "DUET_HOME", "")
+  if env_home.len > 0 && is_duet_home(arena, env_home) {
+    return trimmed_slashes(env_home)
+  }
+  // If launched from build/duet-desktop, parent directory is the duet repo root.
+  parent := directory_of(exe_dir)
+  if is_duet_home(arena, parent) { return parent }
+  if is_duet_home(arena, exe_dir) { return exe_dir }
+
+  home := trimmed_slashes(process.environment_or(arena, "HOME", ""))
+  if home.len > 0 {
+    xdg := strings.format(arena, "{}/.local/share/duet", home)
+    if is_duet_home(arena, xdg) { return xdg }
+    // Also check a recorded root path file written by `just install-desktop`.
+    root_hint_path := strings.format(arena, "{}/.local/share/duet/root", home)
+    empty_b: []u8
+    raw_hint := fs.read_all(arena, root_hint_path, 4096) catch { break empty_b }
+    hint := bytes.trim(raw_hint)
+    if hint.len > 0 && is_duet_home(arena, hint) { return trimmed_slashes(hint) }
+  }
+
+  cwd: []const u8 = process.current_directory(arena) catch ""
+  if is_duet_home(arena, cwd) { return trimmed_slashes(cwd) }
+  return ""
+}
+
+fn resolve_duet_binary(arena: *mem.Arena, exe_dir: []const u8, duet_home: []const u8) []const u8 {
+  env_bin := process.environment_or(arena, "DUET_BIN", "")
+  if env_bin.len > 0 && fs.exists(env_bin) { return env_bin }
+
+  sib := strings.format(arena, "{}/duet", trimmed_slashes(exe_dir))
+  if fs.exists(sib) { return sib }
+
+  if duet_home.len > 0 {
+    built := strings.format(arena, "{}/build/duet", trimmed_slashes(duet_home))
+    if fs.exists(built) { return built }
+  }
+
+  empty_b: []u8
+  found := process.find_executable(arena, "duet") catch { break empty_b }
+  return found
+}
+
+fn inherit_all_env(arena: *mem.Arena) [][]const u8 {
+  empty_b: []u8
+  raw := fs.read_all(arena, "/proc/self/environ", 256 * mem.KiB) catch { break empty_b }
+  if raw.len == 0 {
+    empty_env: [][]const u8
+    return empty_env
+  }
+  count: usize = 0
+  start: usize = 0
+  for i in 0..raw.len {
+    if raw[i] == 0 {
+      entry := raw[start..i]
+      if entry.len > 0 && bytes.contains(entry, "=") && !bytes.starts_with(entry, "=") {
+        count += 1
+      }
+      start = i + 1
+    }
+  }
+  out := mem.push_array<[]const u8>(arena, count)
+  idx: usize = 0
+  start = 0
+  for i in 0..raw.len {
+    if raw[i] == 0 {
+      entry := raw[start..i]
+      if entry.len > 0 && bytes.contains(entry, "=") && !bytes.starts_with(entry, "=") {
+        out[idx] = entry
+        idx += 1
+      }
+      start = i + 1
+    }
+  }
+  return out[..idx]
+}
+
+fn start_local_server(
+  arena: *mem.Arena,
+  argv0: []const u8,
+  dir_override: []const u8,
+  port: u16,
+) LocalServer!io.IoErr {
+  self_exe := platform_self_exe(arena, argv0)
+  exe_dir := directory_of(self_exe)
+  duet_home := resolve_duet_home(arena, exe_dir, dir_override)
+  if duet_home.len == 0 {
+    tell("could not locate duet.dcf and schemas/. Run `just install-desktop` inside your duet repo or pass --dir FOLDER.")
+    fail .NotFound
+  }
+  duet_bin := resolve_duet_binary(arena, exe_dir, duet_home)
+  if duet_bin.len == 0 {
+    tell("could not locate the `duet` server binary next to duet-desktop or on PATH.")
+    fail .NotFound
+  }
+
+  argv: [4][]const u8 = [
+    duet_bin,
+    "serve",
+    "--port",
+    strings.format(arena, "{}", port),
+  ]
+  env := inherit_all_env(arena)
+  console.println("duet-desktop: starting {} in {} on port {}", duet_bin, duet_home, port)
+  child := try process.spawn(
+    arena,
+    duet_bin,
+    argv[..],
+    process.Options{
+      directory: duet_home,
+      environment: env,
+      group: true,
+    },
+  )
+  try wait_until_listening(arena, child, port)
+  return LocalServer{
+    running: true,
+    child: child,
+    url: strings.format(arena, "http://127.0.0.1:{}", port),
+  }
+}
+
+fn stop_local_server(server: *LocalServer) {
+  process.terminate_tree(server.child) catch {}
+  _ = process.wait(server.child, false) catch process.Exit{}
+  process.close(server.child)
+}
+
+fn server_has_exited(server: *LocalServer) bool {
+  if !server.running { return false }
+  status := process.wait(server.child, true) catch process.Exit{ finished: true }
+  if status.finished {
+    console.eprintln("duet-desktop: local duet server stopped (exit {}, signal {})", status.code, status.signal)
+    return true
+  }
+  return false
+}
+
+fn wait_until_listening(arena: *mem.Arena, child: *process.Child, port: u16) !io.IoErr {
+  for _ in 0..300 {
+    status := try process.wait(child, true)
+    if status.finished {
+      tell(strings.format(arena, "duet serve exited (code {}, signal {})", status.code, status.signal))
+      fail .Unsupported
+    }
+    if accepts_connections(port) { return }
+    time.sleep(50 * time.Millisecond)
+  }
+  tell(strings.format(arena, "timed out waiting for duet server on port {}", port))
+  fail .WouldBlock
+}
+
+fn accepts_connections(port: u16) bool {
+  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
+  defer socket.close(fd)
+  address := socket.ipv4(127, 0, 0, 1, port)
+  socket.connect_ipv4(fd, &address) catch { return false }
+  return true
+}
+
+fn problem_page(arena: *mem.Arena, problem: []const u8) []const u8 {
+  text := strings.make_builder(arena, problem.len + 64)
+  for ch in problem {
+    if ch == '&' {
+      strings.push(&text, "&amp;")
+    } else if ch == '<' {
+      strings.push(&text, "&lt;")
+    } else if ch == '>' {
+      strings.push(&text, "&gt;")
+    } else {
+      strings.push_byte(&text, ch)
+    }
+  }
+  return strings.format(
+    arena,
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:560px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0}}</style></head><body><main><h1>duet could not start</h1><p>{}</p></main></body></html>",
+    strings.bytes(&text),
+  )
+}

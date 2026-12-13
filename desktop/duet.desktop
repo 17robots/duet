@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=duet
+Comment=Fluid Niri-style multi-agent orchestrator
+Exec=duet-desktop
+Icon=duet
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=duet
