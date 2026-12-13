@@ -183,6 +183,141 @@ export async function buildTaggedPrompt(
   return `${blocks.join("\n\n")}\n\n${rawPrompt}`;
 }
 
+export type ParsedAttachment =
+  | { kind: "file"; path: string; label: string }
+  | { kind: "skill"; name: string; label: string }
+  | { kind: "command"; name: string; label: string }
+  | { kind: "image"; name: string; path: string; url: string }
+  | { kind: "attachment"; name: string; size: string; path: string; url: string }
+  | { kind: "paste"; lines: number; label: string; content: string };
+
+export interface ParsedUserMessage {
+  text: string;
+  attachments: ParsedAttachment[];
+}
+
+function uploadUrlFromPath(p: string): string {
+  const m = p.match(/\.duet\/uploads\/([^/\s\]]+)$/);
+  return m ? `/api/uploads/${encodeURIComponent(m[1])}` : "";
+}
+
+/**
+ * Separates injected prompt context wrappers (<side_chat>, <file>, <skill>,
+ * <command>, <pasted_snippet>, [Attached image/file ...]) from the exact text
+ * the user typed so sent chat bubbles only display what the user actually wrote.
+ */
+export function parseUserMessage(raw: string): ParsedUserMessage {
+  let rest = (raw || "").trimStart();
+  const attachments: ParsedAttachment[] = [];
+
+  while (rest.length > 0) {
+    // 1. Hidden side-chat parent context wrapper
+    const sideMatch = rest.match(/^<side_chat\b[^>]*>[\s\S]*?<\/side_chat>\s*/i);
+    if (sideMatch) {
+      rest = rest.slice(sideMatch[0].length);
+      continue;
+    }
+
+    // 2. Attached image marker: [Attached image "name" saved at: path]
+    const imgMatch = rest.match(/^\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]\s*/);
+    if (imgMatch) {
+      const name = imgMatch[1];
+      const p = imgMatch[2].trim();
+      attachments.push({ kind: "image", name, path: p, url: uploadUrlFromPath(p) });
+      rest = rest.slice(imgMatch[0].length);
+      continue;
+    }
+
+    // 3. Attached file marker: [Attached file "name" (12KB) saved at: path]
+    const attMatch = rest.match(/^\[Attached file "([^"]+)" \(([^)]+)\) saved at:\s*([^\]]+)\]\s*/);
+    if (attMatch) {
+      const name = attMatch[1];
+      const size = attMatch[2];
+      const p = attMatch[3].trim();
+      attachments.push({ kind: "attachment", name, size, path: p, url: uploadUrlFromPath(p) });
+      rest = rest.slice(attMatch[0].length);
+      continue;
+    }
+
+    // 4. Injected <file path="...">...</file> or <file path="..." />
+    const fileMatch =
+      rest.match(/^<file\s+path="([^"]+)"\s*\/>\s*/) ||
+      rest.match(/^<file\s+path="([^"]+)"[^>]*>[\s\S]*?<\/file>\s*/);
+    if (fileMatch) {
+      const p = fileMatch[1];
+      const label = p.split("/").pop() || p;
+      attachments.push({ kind: "file", path: p, label });
+      rest = rest.slice(fileMatch[0].length);
+      continue;
+    }
+
+    // 5. Injected <skill name="..." ...>...</skill> or self-closing
+    const skillMatch =
+      rest.match(/^<skill\s+name="([^"]+)"[^>]*\/>\s*/) ||
+      rest.match(/^<skill\s+name="([^"]+)"[^>]*>[\s\S]*?<\/skill>\s*/);
+    if (skillMatch) {
+      const name = skillMatch[1];
+      attachments.push({ kind: "skill", name, label: `/${name}` });
+      rest = rest.slice(skillMatch[0].length);
+      continue;
+    }
+
+    // 6. Injected <command name="..." ...>...</command> or self-closing
+    const cmdMatch =
+      rest.match(/^<command\s+name="([^"]+)"[^>]*\/>\s*/) ||
+      rest.match(/^<command\s+name="([^"]+)"[^>]*>[\s\S]*?<\/command>\s*/);
+    if (cmdMatch) {
+      const name = cmdMatch[1];
+      attachments.push({ kind: "command", name, label: `/${name}` });
+      rest = rest.slice(cmdMatch[0].length);
+      continue;
+    }
+
+    // 7. Injected <pasted_snippet lines="N">...</pasted_snippet>
+    const pasteMatch = rest.match(/^<pasted_snippet\s+lines="(\d+)"[^>]*>\n?([\s\S]*?)\n?<\/pasted_snippet>\s*/);
+    if (pasteMatch) {
+      const lines = Number.parseInt(pasteMatch[1], 10) || 1;
+      const content = pasteMatch[2] ?? "";
+      attachments.push({ kind: "paste", lines, label: `Pasted · ${lines} lines`, content });
+      rest = rest.slice(pasteMatch[0].length);
+      continue;
+    }
+
+    break;
+  }
+
+  return {
+    text: rest.trim(),
+    attachments,
+  };
+}
+
+export function cleanPromptText(raw: string, fallback = ""): string {
+  const parsed = parseUserMessage(raw);
+  if (parsed.text) return parsed.text;
+  if (parsed.attachments.length > 0) {
+    const first = parsed.attachments[0];
+    if (first.kind === "image") return first.name;
+    if (first.kind === "attachment") return first.name;
+    if (first.kind === "paste") return first.label;
+    return first.label;
+  }
+  return fallback;
+}
+
+export function tagsToParsedAttachments(tags: ContextTag[]): ParsedAttachment[] {
+  return tags.map((t): ParsedAttachment => {
+    if (t.kind === "file") return { kind: "file", path: t.path, label: t.label };
+    if (t.kind === "skill") return { kind: "skill", name: t.name, label: `/${t.name}` };
+    if (t.kind === "command") return { kind: "command", name: t.name, label: `/${t.name}` };
+    if (t.kind === "image") return { kind: "image", name: t.name, path: t.path, url: t.url };
+    if (t.kind === "attachment") {
+      return { kind: "attachment", name: t.name, size: formatByteSize(t.size), path: t.path, url: t.url };
+    }
+    return { kind: "paste", lines: t.lines, label: t.label, content: t.content };
+  });
+}
+
 interface MentionTrigger {
   mode: "all" | "slash";
   query: string;

@@ -32,6 +32,7 @@ import {
   type ContextTag,
   MentionComposer,
   buildTaggedPrompt,
+  cleanPromptText,
 } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
@@ -705,12 +706,16 @@ export function App() {
     }
     const detail = detailsMap()[resolvedParentId];
     const runRec = detail?.run ?? runs().find((r) => r.id === resolvedParentId);
-    const title = (runRec?.prompt || runRec?.workflow_name || "Parent thread").slice(0, 72);
+    const title = (
+      (runRec?.title || "").trim() ||
+      cleanPromptText(runRec?.prompt || "", runRec?.workflow_name || "Parent thread")
+    ).slice(0, 72);
     const latestStep = detail?.steps
       ? [...detail.steps].reverse().find((s) => s.output.trim().length > 0)
       : null;
     const excerptParts: string[] = [];
-    if (runRec?.prompt) excerptParts.push(`Parent prompt: ${runRec.prompt.slice(0, 800)}`);
+    const cleanParentPrompt = cleanPromptText(runRec?.prompt || "");
+    if (cleanParentPrompt) excerptParts.push(`Parent prompt: ${cleanParentPrompt.slice(0, 800)}`);
     if (turnContext) {
       excerptParts.push(`Selected turn excerpt:\n${turnContext.slice(0, 3200)}`);
     } else if (latestStep?.output) {
@@ -793,7 +798,10 @@ export function App() {
           const parent = allRuns.find((p) => p.id === r.parent_run_id);
           next[r.id] = {
             parentRunId: r.parent_run_id,
-            parentTitle: (parent?.prompt || parent?.workflow_name || "Parent thread").slice(0, 64),
+            parentTitle: (
+              (parent?.title || "").trim() ||
+              cleanPromptText(parent?.prompt || "", parent?.workflow_name || "Parent thread")
+            ).slice(0, 64),
           };
           changed = true;
         }
@@ -912,7 +920,7 @@ export function App() {
       const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
       out.push({
         id: r.id,
-        title: (r.prompt || "Side chat").replace(/^<side_chat[\s\S]*?<\/side_chat>\s*/i, "").slice(0, 56) || "Side chat",
+        title: cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
         status: liveSt,
         minimized: minSet.has(r.id),
       });
@@ -940,7 +948,7 @@ export function App() {
       if (r.thread_kind !== "side" && !meta) continue;
       out.push({
         id: r.id,
-        title: (r.prompt || "Side chat").replace(/^<side_chat[\s\S]*?<\/side_chat>\s*/i, "").slice(0, 56) || "Side chat",
+        title: cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
         parentTitle: meta?.parentTitle || "Thread",
         status: detailsMap()[r.id]?.run.status ?? r.status,
         minimized: minSet.has(r.id),
@@ -1164,7 +1172,7 @@ export function App() {
                       ? "duet · Usage reset — resumed"
                       : "duet · Thread done";
               new Notification(title, {
-                body: (rec?.prompt || ev.text || "Run updated").slice(0, 100),
+                body: (cleanPromptText(rec?.prompt || "") || ev.text || "Run updated").slice(0, 100),
               });
             }
           }
@@ -1596,18 +1604,15 @@ export function App() {
     const draft = drafts()[draftId];
     if (!draft) return;
     const prompt = draft.prompt.trim();
-    if (!prompt && draft.workflow === "quick") {
+    if (!prompt && draft.workflow === "quick" && draft.tags.length === 0) {
       showError("Type a prompt or choose a workflow to launch.");
       return;
     }
     setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
     try {
       const cwd = draft.cwd.trim() || ".";
-      let finalPrompt = await buildTaggedPrompt(
-        prompt || `Run ${draft.workflow}`,
-        draft.tags,
-        cwd,
-      );
+      const basePrompt = prompt || (draft.workflow === "quick" ? "" : `Run ${draft.workflow}`);
+      let finalPrompt = await buildTaggedPrompt(basePrompt, draft.tags, cwd);
       if (draft.sideOf?.parentContext) {
         finalPrompt = `<side_chat parent="${draft.sideOf.parentTitle}">\n${draft.sideOf.parentContext}\n</side_chat>\n\n${finalPrompt}`;
       }
@@ -1686,7 +1691,10 @@ export function App() {
     });
     await refreshRunsAndUsage();
     const runObj = runs().find((r) => r.id === runId);
-    const label = (runObj?.title || runObj?.prompt || "Thread").slice(0, 36);
+    const label = (
+      (runObj?.title || "").trim() ||
+      cleanPromptText(runObj?.prompt || "", "Thread")
+    ).slice(0, 36);
     showToast(`Settled "${label}"`, {
       undoLabel: "Undo",
       onUndo: () => {
@@ -2399,7 +2407,9 @@ export function App() {
                                 class="send-btn primary"
                                 disabled={
                                   draft().launching ||
-                                  (!draft().prompt.trim() && draft().workflow === "quick")
+                                  (!draft().prompt.trim() &&
+                                    draft().workflow === "quick" &&
+                                    draft().tags.length === 0)
                                 }
                                 title="Send (Enter)"
                               >
@@ -3426,7 +3436,10 @@ export function App() {
                       if (id?.startsWith("diff-")) return "PR & Diff";
                       if (id?.startsWith("preview-")) return "Preview";
                       if (id?.startsWith("term-")) return "Terminal";
-                      return run()?.prompt || run()?.workflow_name || "New Thread";
+                      return (
+                        (run()?.title || "").trim() ||
+                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                      );
                     };
                     return (
                       <button
@@ -3499,7 +3512,9 @@ export function App() {
                       }
                     >
                       {(r) => {
-                        const title = () => (r().title || "").trim() || r().prompt || r().workflow_name;
+                        const title = () =>
+                          (r().title || "").trim() ||
+                          cleanPromptText(r().prompt, r().workflow_name || "Thread");
                         return (
                           <div class="settled-row">
                             <button

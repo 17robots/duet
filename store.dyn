@@ -338,16 +338,35 @@ fn emit_event(eng: *Engine, run_id: []const u8, step_id: []const u8, kind: []con
 
 fn derive_auto_title(arena: *mem.Arena, prompt: []const u8, workflow_name: []const u8) []const u8 {
   raw := bytes.trim(prompt)
-  // Strip leading XML context wrapper tags like <side_chat ...>...</side_chat> or <attached_files ...>
-  for bytes.starts_with(raw, "<") {
-    gt := bytes.find_byte(raw, '>') catch raw.len
-    if gt >= raw.len { break }
-    close_end := bytes.find(raw, "</") catch raw.len
-    if close_end < raw.len {
-      after_close := bytes.find_byte(raw[close_end..], '>') catch raw.len
-      if close_end + after_close < raw.len {
-        raw = bytes.trim(raw[close_end + after_close + 1..])
+  // Strip leading injected context wrappers (<side_chat>, <file>, <skill>, <command>,
+  // <pasted_snippet>, and [Attached image/file ...]) so auto-titles only use user text.
+  for raw.len > 0 {
+    if bytes.starts_with(raw, "[Attached image ") || bytes.starts_with(raw, "[Attached file ") {
+      rb := bytes.find_byte(raw, ']') catch raw.len
+      if rb < raw.len {
+        raw = bytes.trim(raw[rb + 1..])
         continue
+      }
+    }
+    if bytes.starts_with(raw, "<side_chat") ||
+      bytes.starts_with(raw, "<file ") ||
+      bytes.starts_with(raw, "<skill ") ||
+      bytes.starts_with(raw, "<command ") ||
+      bytes.starts_with(raw, "<pasted_snippet")
+    {
+      gt := bytes.find_byte(raw, '>') catch raw.len
+      if gt >= raw.len { break }
+      if gt > 0 && raw[gt - 1] == '/' {
+        raw = bytes.trim(raw[gt + 1..])
+        continue
+      }
+      close_end := bytes.find(raw, "</") catch raw.len
+      if close_end < raw.len {
+        after_close := bytes.find_byte(raw[close_end..], '>') catch raw.len
+        if close_end + after_close < raw.len {
+          raw = bytes.trim(raw[close_end + after_close + 1..])
+          continue
+        }
       }
     }
     break

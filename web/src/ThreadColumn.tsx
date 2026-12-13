@@ -6,9 +6,13 @@ import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
+  type ParsedAttachment,
   MentionComposer,
   buildTaggedPrompt,
+  cleanPromptText,
+  parseUserMessage,
   recordPromptHistory,
+  tagsToParsedAttachments,
 } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { SubagentCard } from "./SubagentCard";
@@ -230,6 +234,146 @@ export interface ThreadPaneProps {
   onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
 }
 
+function UserMessageBubble(props: {
+  raw?: string;
+  text?: string;
+  attachments?: ParsedAttachment[];
+  onOpenFile?: (path: string, line: number) => void;
+  onOpenImage?: (src: string, alt?: string) => void;
+}) {
+  const [expandedPasteIdx, setExpandedPasteIdx] = createSignal<number | null>(null);
+  const parsed = createMemo(() => {
+    if (props.raw !== undefined) {
+      return parseUserMessage(props.raw);
+    }
+    return {
+      text: (props.text ?? "").trim(),
+      attachments: props.attachments ?? [],
+    };
+  });
+
+  return (
+    <Show when={parsed().text.length > 0 || parsed().attachments.length > 0}>
+      <div class="msg-user">
+        <Show when={parsed().attachments.length > 0}>
+          <div class="msg-user-attachments">
+            <For each={parsed().attachments}>
+              {(att, idx) => (
+                <>
+                  <Show when={att.kind === "image"}>
+                    {(() => {
+                      const img = att as Extract<ParsedAttachment, { kind: "image" }>;
+                      return (
+                        <button
+                          type="button"
+                          class="msg-att-chip msg-att-image"
+                          title={img.name}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (img.url) props.onOpenImage?.(img.url, img.name);
+                          }}
+                        >
+                          <Show when={img.url}>
+                            <img class="msg-att-thumb" src={img.url} alt={img.name} />
+                          </Show>
+                          <span class="msg-att-name">{img.name}</span>
+                        </button>
+                      );
+                    })()}
+                  </Show>
+                  <Show when={att.kind === "file"}>
+                    {(() => {
+                      const f = att as Extract<ParsedAttachment, { kind: "file" }>;
+                      return (
+                        <button
+                          type="button"
+                          class="msg-att-chip msg-att-file"
+                          title={`Open ${f.path}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onOpenFile?.(f.path, 0);
+                          }}
+                        >
+                          <span class="msg-att-sym">@</span>
+                          <span class="msg-att-name">{f.label}</span>
+                        </button>
+                      );
+                    })()}
+                  </Show>
+                  <Show when={att.kind === "skill" || att.kind === "command"}>
+                    {(() => {
+                      const item = att as Extract<ParsedAttachment, { kind: "skill" | "command" }>;
+                      return (
+                        <span class="msg-att-chip msg-att-cmd" title={item.label}>
+                          <span class="msg-att-name">{item.label}</span>
+                        </span>
+                      );
+                    })()}
+                  </Show>
+                  <Show when={att.kind === "attachment"}>
+                    {(() => {
+                      const a = att as Extract<ParsedAttachment, { kind: "attachment" }>;
+                      return (
+                        <span class="msg-att-chip msg-att-file" title={`${a.name} (${a.size})`}>
+                          <IconPaperclip size={11} />
+                          <span class="msg-att-name">{a.name}</span>
+                          <span class="msg-att-meta">{a.size}</span>
+                        </span>
+                      );
+                    })()}
+                  </Show>
+                  <Show when={att.kind === "paste"}>
+                    {(() => {
+                      const p = att as Extract<ParsedAttachment, { kind: "paste" }>;
+                      const open = () => expandedPasteIdx() === idx();
+                      return (
+                        <button
+                          type="button"
+                          class={`msg-att-chip msg-att-paste ${open() ? "open" : ""}`}
+                          title="Click to inspect pasted snippet"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedPasteIdx(open() ? null : idx());
+                          }}
+                        >
+                          <span class="msg-att-name">{p.label}</span>
+                        </button>
+                      );
+                    })()}
+                  </Show>
+                </>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={expandedPasteIdx() !== null}>
+          {(() => {
+            const p = () => {
+              const i = expandedPasteIdx();
+              const item = i !== null ? parsed().attachments[i] : undefined;
+              return item && item.kind === "paste" ? item : null;
+            };
+            return (
+              <Show when={p()}>
+                {(paste) => (
+                  <pre class="msg-paste-preview">
+                    <code>{paste().content}</code>
+                  </pre>
+                )}
+              </Show>
+            );
+          })()}
+        </Show>
+
+        <Show when={parsed().text.length > 0}>
+          <div class="msg-user-bubble">{parsed().text}</div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 export function ThreadPane(props: ThreadPaneProps) {
   const draftStorageKey = () => `duet.thread.draft.${props.detail.run.id}`;
   const loadSavedDraft = () => {
@@ -243,7 +387,10 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
   const [attachPulse, setAttachPulse] = createSignal(0);
   const [voiceInterim, setVoiceInterim] = createSignal("");
-  const [optimisticMsg, setOptimisticMsg] = createSignal("");
+  const [optimisticMsg, setOptimisticMsg] = createSignal<{
+    text: string;
+    attachments: ParsedAttachment[];
+  } | null>(null);
   const [tagPulse, setTagPulse] = createSignal<{ mode: "all" | "slash"; seq: number }>({
     mode: "all",
     seq: 0,
@@ -262,7 +409,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   createEffect(
     () => props.detail.steps.length,
     () => {
-      if (optimisticMsg()) setOptimisticMsg("");
+      if (optimisticMsg()) setOptimisticMsg(null);
     },
   );
   const [composerProvider, setComposerProvider] = createSignal(
@@ -444,7 +591,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const r = run();
     const t = (r.title || "").trim();
     if (t) return t;
-    return r.prompt || r.workflow_name || "Thread";
+    return cleanPromptText(r.prompt, r.workflow_name || "Thread");
   });
 
   const openSettlePopover = async () => {
@@ -537,7 +684,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     } catch {}
     const cwd = run().cwd || ".";
     if (run().status !== "running") {
-      setOptimisticMsg(note || `${tags.length} attached item${tags.length === 1 ? "" : "s"}`);
+      setOptimisticMsg({
+        text: note,
+        attachments: tagsToParsedAttachments(tags),
+      });
     }
     void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
       if (run().status === "running") {
@@ -1242,9 +1392,11 @@ export function ThreadPane(props: ThreadPaneProps) {
       <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
         <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
           <Show when={run().prompt}>
-            <div class="msg-user">
-              <div class="msg-user-bubble">{run().prompt}</div>
-            </div>
+            <UserMessageBubble
+              raw={run().prompt}
+              onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+              onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+            />
           </Show>
 
           <For
@@ -1253,7 +1405,14 @@ export function ThreadPane(props: ThreadPaneProps) {
           >
             {(step) => {
               const isSteer = () => step().step_id.startsWith("steer_");
-              const showStepHead = () => isWorkflow() || isSteer();
+              const showStepHead = () =>
+                isWorkflow() ||
+                step().status === "failed" ||
+                step().status === "rejected" ||
+                step().status === "cancelled" ||
+                (isSteer() &&
+                  Boolean(step().provider) &&
+                  step().provider !== (steps()[0]?.provider || props.defaultProvider));
               const stepEvs = () => eventsByStep().get(step().step_id) ?? [];
               const noteValue = () => approvalNotes()[step().step_id] ?? "";
               const setNote = (val: string) =>
@@ -1262,9 +1421,11 @@ export function ThreadPane(props: ThreadPaneProps) {
               return (
                 <div class={`turn-block st-${step().status}`}>
                   <Show when={isSteer()}>
-                    <div class="msg-user">
-                      <div class="msg-user-bubble">{step().prompt}</div>
-                    </div>
+                    <UserMessageBubble
+                      raw={step().prompt}
+                      onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+                      onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+                    />
                   </Show>
 
                   <Show when={showStepHead()}>
@@ -1437,19 +1598,24 @@ export function ThreadPane(props: ThreadPaneProps) {
 
           {/* Instant Optimistic User Message + Thinking Shimmer (zero perceived send lag) */}
           <Show when={optimisticMsg()}>
-            <div class="turn-block optimistic-turn">
-              <div class="msg-user">
-                <div class="msg-user-bubble">{optimisticMsg()}</div>
+            {(opt) => (
+              <div class="turn-block optimistic-turn">
+                <UserMessageBubble
+                  text={opt().text}
+                  attachments={opt().attachments}
+                  onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+                  onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
+                />
+                <div class="optimistic-think">
+                  <span class="t3-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span class="t3-shimmer-text">Sending…</span>
+                </div>
               </div>
-              <div class="optimistic-think">
-                <span class="t3-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                <span class="t3-shimmer-text">Sending…</span>
-              </div>
-            </div>
+            )}
           </Show>
 
           {/* Rate-Limit / Usage Exhaustion Auto-Resume Banner */}

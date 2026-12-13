@@ -76,6 +76,19 @@ fn test_auto_title_and_search_snippet() {
   t1 := derive_auto_title(arena, "<side_chat>ctx</side_chat>\nRefactor auth middleware\nmore details", "quick")
   testing.expect(bytes.equal(t1, "Refactor auth middleware"), "should strip side_chat wrapper and take first line")
 
+  t2 := derive_auto_title(
+    arena,
+    `[Attached image "ui.png" saved at: /tmp/u.png]
+
+<file path="a.ts">
+const x = 1
+</file>
+
+Fix button alignment`,
+    "quick",
+  )
+  testing.expect(bytes.equal(t2, "Fix button alignment"), "should strip attachments and file blocks from auto-title")
+
   snip := make_snippet(arena, "Added settle flow and SQLite search across transcripts cleanly.", "sqlite")
   testing.expect(bytes.contains(snip, "SQLite"), "snippet should contain matched term")
 
