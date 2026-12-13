@@ -42,13 +42,22 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
   }
 
   if args.frameless {
-    browsers: [6][]const u8 = ["chromium", "chromium-browser", "google-chrome", "brave", "brave-browser", "vivaldi"]
+    browsers: [8][]const u8 = [
+      "helium-browser",
+      "google-chrome-stable",
+      "google-chrome",
+      "chromium",
+      "chromium-browser",
+      "brave",
+      "brave-browser",
+      "vivaldi",
+    ]
     for name in browsers {
       empty_b: []u8
       exe := process.find_executable(arena, name) catch { break empty_b }
       if exe.len == 0 { continue }
       app_flag := strings.format(arena, "--app={}", url)
-      argv: [2][]const u8 = [exe, app_flag]
+      argv: [4][]const u8 = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
       _ = process.spawn(
         arena,
         exe,
