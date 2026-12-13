@@ -482,6 +482,146 @@ export function App() {
     }
   };
 
+  const removeWorkspace = (ws: string) => {
+    const curList = workspaces();
+    if (curList.length <= 1) {
+      showError("Keep at least one workspace.");
+      return;
+    }
+    const idx = curList.indexOf(ws);
+    if (idx < 0) return;
+
+    const prevCols = columnsByWs()[ws] ?? [];
+    const prevDir = workspaceDirs()[ws];
+    const prevPreset = workspacePresets()[ws];
+    const prevActive = activeWorkspace();
+
+    const activeRunIds: string[] = [];
+    for (const r of runs()) {
+      if (!r.archived && (r.workspace || "main") === ws) {
+        activeRunIds.push(r.id);
+      }
+    }
+    for (const col of prevCols) {
+      for (const id of col.runIds) {
+        if (id.startsWith("draft-")) {
+          setDrafts((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        } else if (id.startsWith("term-")) {
+          void api.closeTerminal(id).catch(() => {});
+          setTerminalsMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        } else if (id.startsWith("files-")) {
+          setFilesPanesMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        } else if (id.startsWith("diff-")) {
+          setDiffPanesMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        } else if (id.startsWith("preview-")) {
+          setPreviewPanesMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        } else if (!activeRunIds.includes(id)) {
+          activeRunIds.push(id);
+        }
+      }
+    }
+
+    // Archive any active threads in this workspace so nothing is ever lost
+    for (const rid of activeRunIds) {
+      void api.archiveRun(rid).catch(() => {});
+    }
+    if (activeRunIds.length > 0) {
+      const archivedSet = new Set(activeRunIds);
+      setRuns((prev) => prev.map((r) => (archivedSet.has(r.id) ? { ...r, archived: true } : r)));
+    }
+
+    const nextList = curList.filter((w) => w !== ws);
+    setWorkspaces(nextList);
+    setColumnsByWs((prev) => {
+      const next = { ...prev };
+      delete next[ws];
+      return next;
+    });
+    setWorkspaceDirs((prev) => {
+      const next = { ...prev };
+      delete next[ws];
+      return next;
+    });
+    setFocusedColByWs((prev) => {
+      const next = { ...prev };
+      delete next[ws];
+      return next;
+    });
+    if (prevPreset) {
+      const nextPresets = { ...workspacePresets() };
+      delete nextPresets[ws];
+      setWorkspacePresets(nextPresets);
+      void api
+        .settingsGet()
+        .then((s) => api.settingsSave({ ...s, workspace_presets_json: JSON.stringify(nextPresets) }))
+        .catch(() => {});
+    }
+
+    if (prevActive === ws) {
+      const fallbackWs = nextList[Math.min(idx, nextList.length - 1)] ?? nextList[0];
+      setActiveWorkspace(fallbackWs);
+      const cols = columnsByWs()[fallbackWs] ?? [];
+      if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
+        glideToColumn(focusedColByWs()[fallbackWs] ?? cols[cols.length - 1].id);
+      }
+    }
+
+    const note =
+      activeRunIds.length > 0
+        ? `Removed /${ws} (${activeRunIds.length} thread${activeRunIds.length === 1 ? "" : "s"} moved to Settled)`
+        : `Removed workspace /${ws}`;
+    showToast(note, {
+      undoLabel: "Undo",
+      onUndo: () => {
+        setWorkspaces((prev) => {
+          if (prev.includes(ws)) return prev;
+          const restored = [...prev];
+          restored.splice(Math.min(idx, restored.length), 0, ws);
+          return restored;
+        });
+        if (prevDir !== undefined) {
+          setWorkspaceDirs((prev) => ({ ...prev, [ws]: prevDir }));
+        }
+        if (prevPreset) {
+          const restoredPresets = { ...workspacePresets(), [ws]: prevPreset };
+          setWorkspacePresets(restoredPresets);
+          void api
+            .settingsGet()
+            .then((s) =>
+              api.settingsSave({ ...s, workspace_presets_json: JSON.stringify(restoredPresets) }),
+            )
+            .catch(() => {});
+        }
+        if (activeRunIds.length > 0) {
+          void Promise.all(activeRunIds.map((rid) => api.unarchiveRun(rid).catch(() => {}))).then(
+            () => void refreshRunsAndUsage(),
+          );
+        }
+        setActiveWorkspace(ws);
+      },
+    });
+  };
+
   const isVirtualPaneId = (id: string) =>
     id.startsWith("draft-") ||
     id.startsWith("term-") ||
@@ -2709,6 +2849,19 @@ export function App() {
                             >
                               ↓
                             </button>
+                            <Show when={workspaces().length > 1}>
+                              <button
+                                type="button"
+                                class="ws-ord-btn danger"
+                                title={`Remove /${ws()}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeWorkspace(ws());
+                                }}
+                              >
+                                ×
+                              </button>
+                            </Show>
                           </div>
                           <Show when={isCur()}>
                             <span class="menu-check-slot">
@@ -2738,9 +2891,10 @@ export function App() {
                       <button
                         type="button"
                         class="ws-manage-btn"
-                        title="Configure workspace folders in Settings"
+                        title="Configure workspaces in Settings"
                         onClick={() => {
                           setWsMenuOpen(false);
+                          setSettingsTab("projects");
                           setSettingsOpen(true);
                         }}
                       >
@@ -3785,6 +3939,7 @@ export function App() {
           setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
         }
         onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
+        onRemoveWorkspace={(ws) => removeWorkspace(ws)}
         onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
         onUpdateKeybind={(action, chord) => updateKeybind(action, chord)}
         onResetKeybinds={() => resetKeybinds()}

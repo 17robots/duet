@@ -91,6 +91,7 @@ export interface SettingsModalProps {
   onClose: () => void;
   onSetWorkspaceDir: (ws: string, dir: string) => void;
   onCreateWorkspace: (name: string, dir: string) => void;
+  onRemoveWorkspace?: (ws: string) => void;
   onMoveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
   onResetKeybinds: () => void;
@@ -108,9 +109,11 @@ export function SettingsModal(props: SettingsModalProps) {
   const [saving, setSaving] = createSignal(false);
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
-  // Workspaces form
+  // Workspaces form & per-row preset disclosure
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
+  const [wsAddOpen, setWsAddOpen] = createSignal(false);
+  const [expandedWsPreset, setExpandedWsPreset] = createSignal<string | null>(null);
 
   // Keybinds recorder
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
@@ -1190,111 +1193,189 @@ export function SettingsModal(props: SettingsModalProps) {
               {/* Tab 2: Workspaces, Project Roots & Auto-Launch Presets */}
               <Show when={tab() === "projects"}>
                 <div class="settings-scroll">
-                  <div class="settings-list">
-                    <For each={props.workspaces} keyed={(ws) => ws}>
-                      {(ws, i) => {
-                        const preset = () => parsedPresets()[ws()] ?? { dev_cmd: "", preview_url: "" };
-                        return (
-                          <div class="settings-ws-card">
-                            <div class="settings-ws-row">
-                              <div class="ws-order-controls">
-                                <button
-                                  type="button"
-                                  class="ws-ord-btn"
-                                  disabled={i() === 0}
-                                  title="Move workspace up"
-                                  onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
-                                >
-                                  ↑
-                                </button>
-                                <button
-                                  type="button"
-                                  class="ws-ord-btn"
-                                  disabled={i() === props.workspaces.length - 1}
-                                  title="Move workspace down"
-                                  onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
-                                >
-                                  ↓
-                                </button>
+                  <div class="settings-section-card ws-slim-card">
+                    <div class="ws-slim-head">
+                      <div class="ws-slim-head-left">
+                        <span class="settings-card-label">Workspaces</span>
+                        <span class="ws-slim-count">{props.workspaces.length}</span>
+                      </div>
+                      <button
+                        type="button"
+                        class={`ws-add-pill ${wsAddOpen() ? "active" : ""}`}
+                        onClick={() => setWsAddOpen((v) => !v)}
+                      >
+                        <IconPlus size={11} />
+                        <span>Add</span>
+                      </button>
+                    </div>
+
+                    <Show when={wsAddOpen()}>
+                      <form
+                        class="ws-slim-add-row"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!newWsName().trim()) return;
+                          props.onCreateWorkspace(newWsName().trim(), newWsDir().trim() || ".");
+                          setNewWsName("");
+                          setNewWsDir("");
+                          setWsAddOpen(false);
+                        }}
+                      >
+                        <input
+                          class="ws-slim-input name"
+                          type="text"
+                          placeholder="name (e.g. dyn)"
+                          autofocus
+                          value={newWsName()}
+                          onInput={(e) => setNewWsName(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setWsAddOpen(false);
+                          }}
+                        />
+                        <input
+                          class="ws-slim-input path"
+                          type="text"
+                          placeholder="Project directory (e.g. /home/mdray/17robots/dyn)"
+                          value={newWsDir()}
+                          onInput={(e) => setNewWsDir(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setWsAddOpen(false);
+                          }}
+                        />
+                        <button type="submit" class="ws-slim-save-btn">
+                          Add
+                        </button>
+                        <button
+                          type="button"
+                          class="ws-icon-btn"
+                          title="Cancel"
+                          onClick={() => setWsAddOpen(false)}
+                        >
+                          ×
+                        </button>
+                      </form>
+                    </Show>
+
+                    <div class="ws-slim-rows">
+                      <For each={props.workspaces} keyed={(ws) => ws}>
+                        {(ws, i) => {
+                          const preset = () => parsedPresets()[ws()] ?? { dev_cmd: "", preview_url: "" };
+                          const hasPreset = () => Boolean(preset().dev_cmd.trim() || preset().preview_url.trim());
+                          const isExpanded = () => expandedWsPreset() === ws();
+                          return (
+                            <div class={`ws-slim-item ${isExpanded() ? "expanded" : ""}`}>
+                              <div class="ws-slim-row">
+                                <div class="ws-slim-order">
+                                  <button
+                                    type="button"
+                                    class="ws-ord-btn"
+                                    disabled={i() === 0}
+                                    title="Move up"
+                                    onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="ws-ord-btn"
+                                    disabled={i() === props.workspaces.length - 1}
+                                    title="Move down"
+                                    onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
+                                  >
+                                    ↓
+                                  </button>
+                                </div>
+
+                                <span class="ws-slim-name">
+                                  <span class="ws-slim-slash">/</span>
+                                  <span>{ws()}</span>
+                                </span>
+
+                                <input
+                                  class="ws-slim-path"
+                                  type="text"
+                                  placeholder=". (server root)"
+                                  title="Project root directory"
+                                  value={props.workspaceDirs[ws()] ?? "."}
+                                  onInput={(e) =>
+                                    props.onSetWorkspaceDir(ws(), e.currentTarget.value)
+                                  }
+                                />
+
+                                <div class="ws-slim-actions">
+                                  <Show when={props.onLaunchWorkspacePreset && hasPreset()}>
+                                    <button
+                                      type="button"
+                                      class="ws-icon-btn accent"
+                                      title="Launch dev terminal & preview"
+                                      onClick={() => {
+                                        props.onLaunchWorkspacePreset?.(ws(), preset());
+                                        props.onClose();
+                                      }}
+                                    >
+                                      ▶
+                                    </button>
+                                  </Show>
+                                  <button
+                                    type="button"
+                                    class={`ws-preset-pill ${hasPreset() ? "configured" : ""} ${isExpanded() ? "active" : ""}`}
+                                    title="Configure startup dev command & preview URL"
+                                    onClick={() =>
+                                      setExpandedWsPreset(isExpanded() ? null : ws())
+                                    }
+                                  >
+                                    <Show when={hasPreset()}>
+                                      <span class="ws-preset-dot" />
+                                    </Show>
+                                    <span>Dev</span>
+                                  </button>
+                                  <Show when={props.onRemoveWorkspace && props.workspaces.length > 1}>
+                                    <button
+                                      type="button"
+                                      class="ws-icon-btn danger ws-del-btn"
+                                      title={`Remove /${ws()} (active threads move to Settled)`}
+                                      onClick={() => props.onRemoveWorkspace?.(ws())}
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
                               </div>
-                              <span class="settings-ws-name">/ {ws()}</span>
-                              <input
-                                class="settings-path-input slim"
-                                type="text"
-                                placeholder=". (server root)"
-                                value={props.workspaceDirs[ws()] ?? "."}
-                                onInput={(e) =>
-                                  props.onSetWorkspaceDir(ws(), e.currentTarget.value)
-                                }
-                              />
-                              <Show when={props.onLaunchWorkspacePreset && (preset().dev_cmd || preset().preview_url)}>
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  title="Launch dev terminal & preview columns for this workspace"
-                                  onClick={() => {
-                                    props.onLaunchWorkspacePreset?.(ws(), preset());
-                                    props.onClose();
-                                  }}
-                                >
-                                  ▶ Launch
-                                </button>
+
+                              <Show when={isExpanded()}>
+                                <div class="ws-slim-preset-drawer">
+                                  <label class="ws-preset-field">
+                                    <span>Dev cmd</span>
+                                    <input
+                                      class="ws-slim-input"
+                                      type="text"
+                                      placeholder="e.g. bun run dev"
+                                      value={preset().dev_cmd}
+                                      onChange={(e) =>
+                                        updateWorkspacePreset(ws(), { dev_cmd: e.currentTarget.value })
+                                      }
+                                    />
+                                  </label>
+                                  <label class="ws-preset-field">
+                                    <span>Preview URL</span>
+                                    <input
+                                      class="ws-slim-input"
+                                      type="text"
+                                      placeholder="e.g. http://localhost:5173"
+                                      value={preset().preview_url}
+                                      onChange={(e) =>
+                                        updateWorkspacePreset(ws(), { preview_url: e.currentTarget.value })
+                                      }
+                                    />
+                                  </label>
+                                </div>
                               </Show>
                             </div>
-                            <div class="settings-ws-preset-row">
-                              <input
-                                class="settings-path-input slim"
-                                type="text"
-                                placeholder="Startup dev cmd (e.g. bun run dev)"
-                                value={preset().dev_cmd}
-                                onChange={(e) =>
-                                  updateWorkspacePreset(ws(), { dev_cmd: e.currentTarget.value })
-                                }
-                              />
-                              <input
-                                class="settings-path-input slim"
-                                type="text"
-                                placeholder="Preview URL (e.g. http://localhost:5173)"
-                                value={preset().preview_url}
-                                onChange={(e) =>
-                                  updateWorkspacePreset(ws(), { preview_url: e.currentTarget.value })
-                                }
-                              />
-                            </div>
-                          </div>
-                        );
-                      }}
-                    </For>
+                          );
+                        }}
+                      </For>
+                    </div>
                   </div>
-
-                  <form
-                    class="settings-add-ws"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!newWsName().trim()) return;
-                      props.onCreateWorkspace(newWsName().trim(), newWsDir().trim() || ".");
-                      setNewWsName("");
-                      setNewWsDir("");
-                    }}
-                  >
-                    <input
-                      class="settings-path-input small"
-                      type="text"
-                      placeholder="Name (e.g. dyn)"
-                      value={newWsName()}
-                      onInput={(e) => setNewWsName(e.currentTarget.value)}
-                    />
-                    <input
-                      class="settings-path-input"
-                      type="text"
-                      placeholder="Project directory (e.g. /home/mdray/17robots/dyn)"
-                      value={newWsDir()}
-                      onInput={(e) => setNewWsDir(e.currentTarget.value)}
-                    />
-                    <button type="submit" class="primary-btn">
-                      Add
-                    </button>
-                  </form>
                 </div>
               </Show>
 
