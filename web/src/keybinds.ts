@@ -21,6 +21,7 @@ export type KeybindActionId =
   | "consumeRight"
   | "expelPane"
   | "closePane"
+  | "reopenClosed"
   | "newChat"
   | "stackNewChat"
   | "sideChat"
@@ -34,6 +35,7 @@ export type KeybindActionId =
   | "toggleFocus"
   | "toggleOverview"
   | "openPalette"
+  | "showShortcuts"
   | "openSettings";
 
 export interface KeybindMeta {
@@ -69,6 +71,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
   { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
   { id: "closePane", group: "Columns", label: "Close / archive focused window", defaultChord: "Alt+W" },
+  { id: "reopenClosed", group: "Columns", label: "Reopen last closed thread or draft", defaultChord: "Alt+Shift+T" },
 
   // Open & Views
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
@@ -84,6 +87,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
   { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },
+  { id: "showShortcuts", group: "Open & Views", label: "Keyboard Shortcuts Cheatsheet", defaultChord: "Alt+/" },
   { id: "openSettings", group: "Open & Views", label: "Open Settings", defaultChord: "Alt+," },
 ];
 

@@ -19,6 +19,7 @@ import {
   IconTerminal,
 } from "./icons";
 import {
+  KEYBIND_DEFS,
   type KeybindActionId,
   type KeybindMap,
   defaultKeybinds,
@@ -68,6 +69,66 @@ const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
 const HOME_WS = "home";
 const BASE_WORKSPACES = [HOME_WS, "main", "review"];
 const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
+const DRAFTS_STORAGE_KEY = "duet.niri.drafts.v1";
+const WS_MODEL_PREFS_KEY = "duet.ws.modelPrefs.v1";
+
+interface WsModelPref {
+  provider: string;
+  model: string;
+  effort: string;
+  mode: string;
+}
+
+interface ClosedPaneEntry {
+  kind: "run" | "draft";
+  id: string;
+  title: string;
+  ws: string;
+  colIndex: number;
+  width: ColumnWidthPreset;
+  draft?: DraftState;
+}
+
+function loadSavedDrafts(): Record<string, DraftState> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, DraftState>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, DraftState> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.startsWith("draft-") && v && typeof v === "object") {
+        out[k] = {
+          workflow: v.workflow || "quick",
+          provider: v.provider || "",
+          model: v.model || "",
+          effort: v.effort || "",
+          mode: v.mode || "default",
+          useWorktree: Boolean(v.useWorktree),
+          prompt: typeof v.prompt === "string" ? v.prompt : "",
+          tags: Array.isArray(v.tags) ? v.tags : [],
+          cwd: typeof v.cwd === "string" ? v.cwd : "",
+          launching: false,
+          sideOf: v.sideOf,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function loadWsModelPrefs(): Record<string, WsModelPref> {
+  try {
+    const raw = localStorage.getItem(WS_MODEL_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, WsModelPref>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function ensureHomeAtTop(list: string[]): string[] {
   const rest = list.filter((w) => w && w !== HOME_WS);
@@ -199,6 +260,15 @@ export function App() {
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
+  const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
+  const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
+  const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
+  const [wsModelPrefs, setWsModelPrefs] = createSignal<Record<string, WsModelPref>>(
+    loadWsModelPrefs(),
+  );
+  const [stripDragColId, setStripDragColId] = createSignal<string | null>(null);
+  const [stripDropTargetId, setStripDropTargetId] = createSignal<string | null>(null);
+  const [draftProjMenuId, setDraftProjMenuId] = createSignal<string | null>(null);
 
   const openProjectCreator = (initialTab: "open" | "create" = "open") => {
     setWsMenuOpen(false);
@@ -206,10 +276,69 @@ export function App() {
     setProjectCreatorTab(initialTab);
     setProjectCreatorOpen(true);
   };
+
+  const isRunUnread = (runId: string) => unreadRunIds().includes(runId);
+
+  const markRunUnread = (runId: string) => {
+    if (!runId || isVirtualPaneId(runId)) return;
+    setUnreadRunIds((prev) => (prev.includes(runId) ? prev : [...prev, runId]));
+  };
+
+  const markRunRead = (runId: string) => {
+    if (!runId) return;
+    setUnreadRunIds((prev) => (prev.includes(runId) ? prev.filter((x) => x !== runId) : prev));
+  };
+
+  const colHasUnread = (col: NiriColumn) => {
+    const u = unreadRunIds();
+    if (u.length === 0) return false;
+    return col.runIds.some((id) => u.includes(id));
+  };
+
+  const wsUnreadCount = (ws: string) => {
+    const u = unreadRunIds();
+    if (u.length === 0) return 0;
+    const uSet = new Set(u);
+    let n = 0;
+    for (const r of runs()) {
+      if (!r.archived && r.thread_kind !== "subagent" && (r.workspace || "main") === ws && uSet.has(r.id)) {
+        n += 1;
+      }
+    }
+    return n;
+  };
+
+  const wsDefaultModelPref = (ws: string): WsModelPref => {
+    const saved = wsModelPrefs()[ws];
+    return {
+      provider: saved?.provider || defaultProvider(),
+      model: saved?.model ?? "",
+      effort: saved?.effort ?? defaultEffortSetting(),
+      mode: saved?.mode || defaultModeSetting(),
+    };
+  };
+
+  const rememberWsModelPref = (ws: string, patch: Partial<WsModelPref>) => {
+    setWsModelPrefs((prev) => {
+      const cur = prev[ws] ?? {
+        provider: defaultProvider(),
+        model: "",
+        effort: defaultEffortSetting(),
+        mode: defaultModeSetting(),
+      };
+      const next = { ...prev, [ws]: { ...cur, ...patch } };
+      try {
+        localStorage.setItem(WS_MODEL_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
     localStorage.getItem("duet.notify") === "1",
   );
-  const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
+  const [drafts, setDrafts] = createSignal<Record<string, DraftState>>(loadSavedDrafts());
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
   const [filesPanesMap, setFilesPanesMap] = createSignal<
     Record<string, { dir: string; path?: string; line?: number }>
@@ -479,6 +608,11 @@ export function App() {
 
   const focusColumn = (colId: string, ws = activeWorkspace()) => {
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId);
+    if (col && !col.collapsed) {
+      const activeId = col.runIds[col.activePane] ?? col.runIds[0];
+      if (activeId) markRunRead(activeId);
+    }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
     }
@@ -486,14 +620,17 @@ export function App() {
 
   const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace()) => {
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    let targetRunId = "";
     setColumnsByWs((prev) => ({
       ...prev,
-      [ws]: (prev[ws] ?? []).map((c) =>
-        c.id === colId
-          ? { ...c, activePane: Math.max(0, Math.min(paneIdx, c.runIds.length - 1)) }
-          : c,
-      ),
+      [ws]: (prev[ws] ?? []).map((c) => {
+        if (c.id !== colId) return c;
+        const clamped = Math.max(0, Math.min(paneIdx, c.runIds.length - 1));
+        if (!c.collapsed) targetRunId = c.runIds[clamped] ?? "";
+        return { ...c, activePane: clamped };
+      }),
     }));
+    if (targetRunId) markRunRead(targetRunId);
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
     }
@@ -859,14 +996,15 @@ export function App() {
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
+    const pref = wsDefaultModelPref(ws);
     setDrafts((prev) => ({
       ...prev,
       [draftId]: {
         workflow: workflowName,
-        provider: defaultProvider(),
-        model: "",
-        effort: defaultEffortSetting(),
-        mode: defaultModeSetting(),
+        provider: pref.provider,
+        model: pref.model,
+        effort: pref.effort,
+        mode: pref.mode,
         useWorktree: false,
         prompt: prefillPrompt,
         tags: [],
@@ -906,12 +1044,13 @@ export function App() {
     const curCols = columnsByWs()[ws] ?? [];
     const targetCol = curCols.find((c) => c.id === targetColId) ?? curCols[0];
 
+    const pref = wsDefaultModelPref(ws);
     const makeDraftEntry = (): DraftState => ({
       workflow: "quick",
-      provider: defaultProvider(),
-      model: "",
-      effort: defaultEffortSetting(),
-      mode: defaultModeSetting(),
+      provider: pref.provider,
+      model: pref.model,
+      effort: pref.effort,
+      mode: pref.mode,
       useWorktree: false,
       prompt: "",
       tags: [],
@@ -1364,20 +1503,23 @@ export function App() {
     return out;
   });
 
-  // Cross-workspace "Needs Attention" queue (Alt+U): waiting_approval -> rate_limited -> failed -> completed
+  // Cross-workspace "Needs Attention" queue (Alt+U):
+  // waiting_approval -> rate_limited -> failed -> unread completed -> completed
   const attentionRuns = createMemo(() => {
-    const priority = (st: string): number => {
+    const unreadSet = new Set(unreadRunIds());
+    const priority = (id: string, st: string): number => {
       if (st === "waiting_approval") return 0;
       if (st === "rate_limited") return 1;
       if (st === "failed") return 2;
-      if (st === "completed") return 3;
+      if (st === "completed" && unreadSet.has(id)) return 3;
+      if (st === "completed") return 4;
       return 99;
     };
     const items: Array<{ run: RunRecord; status: string; prio: number }> = [];
     for (const r of runs()) {
       if (r.archived || r.thread_kind === "subagent") continue;
       const st = detailsMap()[r.id]?.run.status ?? r.status;
-      const p = priority(st);
+      const p = priority(r.id, st);
       if (p < 99) items.push({ run: r, status: st, prio: p });
     }
     items.sort((a, b) => a.prio - b.prio || (b.run.updated_at || 0) - (a.run.updated_at || 0));
@@ -1385,7 +1527,7 @@ export function App() {
   });
 
   const urgentAttentionCount = createMemo(
-    () => attentionRuns().filter((item) => item.prio <= 2).length,
+    () => attentionRuns().filter((item) => item.prio <= 3).length,
   );
 
   const jumpToNextAttention = () => {
@@ -1406,10 +1548,13 @@ export function App() {
 
   // Quick Spin-Up launcher (Alt+X): fire off a new chat into any workspace row
   const openQuickLaunch = (targetWs = activeWorkspace()) => {
+    const pref = wsDefaultModelPref(targetWs);
     setQuickLaunchWs(targetWs);
     setQuickLaunchBackground(targetWs !== activeWorkspace());
-    setQuickLaunchEffort(defaultEffortSetting());
-    setQuickLaunchMode(defaultModeSetting());
+    setQuickLaunchProvider(pref.provider);
+    setQuickLaunchModel(pref.model);
+    setQuickLaunchEffort(pref.effort);
+    setQuickLaunchMode(pref.mode);
     setQuickLaunchOpen(true);
     requestAnimationFrame(() => {
       const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
@@ -1423,8 +1568,13 @@ export function App() {
   };
 
   const selectQuickLaunchWs = (ws: string) => {
+    const pref = wsDefaultModelPref(ws);
     setQuickLaunchWs(ws);
     setQuickLaunchBackground(ws !== activeWorkspace());
+    setQuickLaunchProvider(pref.provider);
+    setQuickLaunchModel(pref.model);
+    setQuickLaunchEffort(pref.effort);
+    setQuickLaunchMode(pref.mode);
   };
 
   const submitQuickLaunch = async (keepOpen = false) => {
@@ -1439,6 +1589,12 @@ export function App() {
       const fullPrompt = await buildTaggedPrompt(raw, tags, targetDir);
       ensureWorkspaceRegistered(targetWs);
       const prov = quickLaunchProvider() || defaultProvider();
+      rememberWsModelPref(targetWs, {
+        provider: prov,
+        model: quickLaunchModel(),
+        effort: quickLaunchEffort() || defaultEffortSetting(),
+        mode: quickLaunchMode() || defaultModeSetting(),
+      });
       const res = await api.createRun({
         workspace: targetWs,
         workflow: "quick",
@@ -1495,16 +1651,17 @@ export function App() {
     if (!text || homeQuickSending()) return;
     setHomeQuickSending(true);
     try {
+      const pref = wsDefaultModelPref(HOME_WS);
       const res = await api.createRun({
         workspace: HOME_WS,
         workflow: "quick",
         prompt: text,
-        provider: defaultProvider(),
-        model: "",
+        provider: pref.provider,
+        model: pref.model,
         cwd: ".",
         thread_kind: "main",
-        effort: defaultEffortSetting(),
-        mode: defaultModeSetting(),
+        effort: pref.effort,
+        mode: pref.mode,
       });
       setHomeQuickPrompt("");
       setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
@@ -1537,18 +1694,26 @@ export function App() {
       sideMeta: sideMeta(),
       minimizedSideIds: minimizedSideIds(),
       minimizedThreadIds: minimizedThreadIds(),
+      drafts: drafts(),
     }),
     (state) => {
       if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
       layoutPersistTimer = setTimeout(() => {
         layoutPersistTimer = null;
         try {
+          const draftMap = state.drafts;
+          const persistedDrafts: Record<string, DraftState> = {};
+          for (const [id, d] of Object.entries(draftMap)) {
+            persistedDrafts[id] = { ...d, launching: false };
+          }
+          localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(persistedDrafts));
+
           const sanitizedCols: Record<string, NiriColumn[]> = {};
           for (const [ws, cols] of Object.entries(state.columnsByWs)) {
             const persisted = cols
               .map((c) => ({
                 ...c,
-                runIds: c.runIds.filter((id) => !isVirtualPaneId(id)),
+                runIds: c.runIds.filter((id) => !isVirtualPaneId(id) || Boolean(persistedDrafts[id])),
               }))
               .filter((c) => c.runIds.length > 0);
             sanitizedCols[ws] = persisted;
@@ -1562,8 +1727,8 @@ export function App() {
               focusedColByWs: state.focusedColByWs,
               workspaceDirs: state.workspaceDirs,
               sideMeta: state.sideMeta,
-              minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
-              minimizedThreadIds: state.minimizedThreadIds.filter((id) => !id.startsWith("draft-")),
+              minimizedSideIds: state.minimizedSideIds,
+              minimizedThreadIds: state.minimizedThreadIds,
             }),
           );
         } catch {
@@ -1696,6 +1861,26 @@ export function App() {
             const rec = runs().find((r) => r.id === ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
 
+            // Mark unread when a thread finishes or needs attention while not focused/visible
+            if (
+              ev.run_id &&
+              (ev.kind === "run_completed" ||
+                ev.kind === "run_failed" ||
+                ev.kind === "approval_needed" ||
+                ev.kind === "rate_limited")
+            ) {
+              const curC = focusedCol();
+              const curPaneId =
+                curC && !curC.collapsed
+                  ? curC.runIds[curC.activePane] ?? curC.runIds[0]
+                  : "";
+              const isViewingNow =
+                !document.hidden && !overviewMode() && curPaneId === ev.run_id;
+              if (!isViewingNow && rec?.thread_kind !== "subagent") {
+                markRunUnread(ev.run_id);
+              }
+            }
+
             // Gentle glass completion/attention chimes (Web Audio API)
             if (soundEnabled()) {
               if (ev.kind === "run_completed") playDoneChime();
@@ -1758,6 +1943,10 @@ export function App() {
         if (e.key === "Escape") {
           if (lightboxImage()) {
             setLightboxImage(null);
+            return;
+          }
+          if (shortcutsOpen()) {
+            setShortcutsOpen(false);
             return;
           }
           if (projectCreatorOpen()) {
@@ -1831,7 +2020,13 @@ export function App() {
         const cols = activeColumns();
         const idx = cols.findIndex((c) => c.id === focusedColId());
 
-        if (matchChord(e, kb.quickLaunch)) {
+        if (matchChord(e, kb.showShortcuts)) {
+          e.preventDefault();
+          setShortcutsOpen((v) => !v);
+        } else if (matchChord(e, kb.reopenClosed)) {
+          e.preventDefault();
+          reopenLastClosed();
+        } else if (matchChord(e, kb.quickLaunch)) {
           e.preventDefault();
           toggleQuickLaunch();
         } else if (matchChord(e, kb.jumpAttention)) {
@@ -1967,12 +2162,22 @@ export function App() {
         }
       };
 
+      const onWindowFocus = () => {
+        const curC = focusedCol();
+        if (curC && !curC.collapsed) {
+          const activeId = curC.runIds[curC.activePane] ?? curC.runIds[0];
+          if (activeId) markRunRead(activeId);
+        }
+      };
+
       window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
         if (flushTimer) clearTimeout(flushTimer);
         es.close();
         window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("focus", onWindowFocus);
       };
     },
   );
@@ -2277,8 +2482,161 @@ export function App() {
     focusColumn(newColId, ws);
   };
 
+  const reopenLastClosed = () => {
+    const stack = closedHistory();
+    if (stack.length === 0) {
+      showToast("Nothing recently closed to reopen.");
+      return;
+    }
+    const [entry, ...rest] = stack;
+    setClosedHistory(rest);
+    ensureWorkspaceRegistered(entry.ws);
+    if (entry.kind === "draft" && entry.draft) {
+      setDrafts((prev) => ({ ...prev, [entry.id]: entry.draft! }));
+    } else if (entry.kind === "run") {
+      void api.unarchiveRun(entry.id).catch(() => {});
+      setRuns((prev) => prev.map((r) => (r.id === entry.id ? { ...r, archived: false } : r)));
+      void ensureRunDetail(entry.id);
+    }
+    const newColId = makeColId();
+    setColumnsByWs((prev) => {
+      const list = [...(prev[entry.ws] ?? [])];
+      if (list.some((c) => c.runIds.includes(entry.id))) return prev;
+      const insertAt = Math.min(Math.max(0, entry.colIndex), list.length);
+      list.splice(insertAt, 0, {
+        id: newColId,
+        runIds: [entry.id],
+        activePane: 0,
+        width: entry.width,
+      });
+      return { ...prev, [entry.ws]: list };
+    });
+    setActiveWorkspace(entry.ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    focusColumn(newColId, entry.ws);
+  };
+
+  const moveRunToWorkspaceAction = (
+    runId: string,
+    colId: string,
+    fromWs: string,
+    targetWs: string,
+  ) => {
+    if (fromWs === targetWs) return;
+    ensureWorkspaceRegistered(targetWs);
+    void api.moveWorkspace(runId, targetWs).catch(() => {});
+    setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, workspace: targetWs } : r)));
+    setDetailsMap((prev) => {
+      const cur = prev[runId];
+      if (!cur) return prev;
+      return { ...prev, [runId]: { ...cur, run: { ...cur.run, workspace: targetWs } } };
+    });
+    let movedWidth: ColumnWidthPreset = appearance().defaultChatWidth;
+    setColumnsByWs((prev) => {
+      const src = [...(prev[fromWs] ?? [])];
+      const nextSrc: NiriColumn[] = [];
+      for (const c of src) {
+        if (c.id === colId && c.runIds.includes(runId)) {
+          movedWidth = c.width;
+          const rem = c.runIds.filter((id) => id !== runId);
+          if (rem.length > 0) {
+            nextSrc.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+          }
+        } else {
+          nextSrc.push(c);
+        }
+      }
+      const dst = [...(prev[targetWs] ?? [])];
+      if (!dst.some((c) => c.runIds.includes(runId))) {
+        dst.push({ id: makeColId(), runIds: [runId], activePane: 0, width: movedWidth });
+      }
+      return { ...prev, [fromWs]: nextSrc, [targetWs]: dst };
+    });
+    const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+    showToast(`Moved thread to ${label}`, {
+      undoLabel: "Open",
+      onUndo: () => goToWorkspace(targetWs),
+    });
+  };
+
+  const retargetDraftWorkspace = (
+    draftId: string,
+    colId: string,
+    fromWs: string,
+    targetWs: string,
+  ) => {
+    if (fromWs === targetWs) return;
+    ensureWorkspaceRegistered(targetWs);
+    const nextDir = workspaceDirOf(targetWs);
+    setDrafts((prev) => {
+      const d = prev[draftId];
+      if (!d) return prev;
+      return {
+        ...prev,
+        [draftId]: {
+          ...d,
+          cwd: nextDir,
+          useWorktree: targetWs === HOME_WS ? false : d.useWorktree,
+        },
+      };
+    });
+    const newColId = makeColId();
+    setColumnsByWs((prev) => {
+      const src = [...(prev[fromWs] ?? [])];
+      const nextSrc: NiriColumn[] = [];
+      let w: ColumnWidthPreset = appearance().defaultChatWidth;
+      for (const c of src) {
+        if (c.id === colId && c.runIds.includes(draftId)) {
+          w = c.width;
+          const rem = c.runIds.filter((id) => id !== draftId);
+          if (rem.length > 0) {
+            nextSrc.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+          }
+        } else {
+          nextSrc.push(c);
+        }
+      }
+      const dst = [...(prev[targetWs] ?? []), { id: newColId, runIds: [draftId], activePane: 0, width: w }];
+      return { ...prev, [fromWs]: nextSrc, [targetWs]: dst };
+    });
+    setActiveWorkspace(targetWs);
+    focusColumn(newColId, targetWs);
+  };
+
+  const reorderColumnByDrop = (fromColId: string, toColId: string, ws = activeWorkspace()) => {
+    if (!fromColId || !toColId || fromColId === toColId) return;
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const fromIdx = list.findIndex((c) => c.id === fromColId);
+      const toIdx = list.findIndex((c) => c.id === toColId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return { ...prev, [ws]: list };
+    });
+    focusColumn(fromColId, ws);
+  };
+
   const closePane = (colId: string, runId: string, ws = activeWorkspace()) => {
+    const wsCols = columnsByWs()[ws] ?? [];
+    const colIdx = Math.max(0, wsCols.findIndex((c) => c.id === colId));
+    const colWidth = wsCols[colIdx]?.width ?? appearance().defaultChatWidth;
+    let closedEntry: ClosedPaneEntry | null = null;
+
     if (runId.startsWith("draft-")) {
+      const d = drafts()[runId];
+      if (d && (d.prompt.trim().length > 0 || d.tags.length > 0)) {
+        closedEntry = {
+          kind: "draft",
+          id: runId,
+          title: d.prompt.trim().slice(0, 40) || "Draft",
+          ws,
+          colIndex: colIdx,
+          width: colWidth,
+          draft: { ...d, launching: false },
+        };
+      }
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[runId];
@@ -2310,6 +2668,19 @@ export function App() {
         return next;
       });
     } else {
+      const rec = detailsMap()[runId]?.run ?? runs().find((r) => r.id === runId);
+      const tLabel =
+        (rec?.title || "").trim() ||
+        cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread").slice(0, 42);
+      closedEntry = {
+        kind: "run",
+        id: runId,
+        title: tLabel || "Thread",
+        ws,
+        colIndex: colIdx,
+        width: colWidth,
+      };
+      markRunRead(runId);
       // Archive real threads cleanly on the backend so closing stays persisted across reloads
       // while remaining searchable and reopenable in Cmd+K!
       void api.archiveRun(runId).catch(() => {});
@@ -2329,6 +2700,13 @@ export function App() {
       }
       return { ...prev, [ws]: list };
     });
+    if (closedEntry) {
+      setClosedHistory((prev) => [closedEntry!, ...prev].slice(0, 15));
+      showToast(`Closed "${closedEntry.title}"`, {
+        undoLabel: "Undo",
+        onUndo: () => reopenLastClosed(),
+      });
+    }
   };
 
   const launchDraftInPlace = async (colId: string, draftId: string, ws: string) => {
@@ -2719,7 +3097,7 @@ export function App() {
                   const info = () => paneSummary(rid());
                   const active = () => activeIdx() === idx();
                   return (
-                    <div class={`niri-tab-pill ${active() ? "active" : ""}`}>
+                    <div class={`niri-tab-pill ${active() ? "active" : ""} ${isRunUnread(rid()) ? "unread" : ""}`}>
                       <button
                         type="button"
                         class="niri-tab-hit"
@@ -2957,8 +3335,27 @@ export function App() {
                             <article
                               class={`thread-pane draft-pane ${draft().sideOf ? "side-pane" : ""} ${isFocusedPane() ? "focused" : ""} ${isZen ? "zen-pane" : ""}`}
                             >
-                      <header class="tp-header">
+                      <header class={`tp-header ${draftProjMenuId() === rid() ? "has-menu" : ""}`}>
                         <div class="tp-header-left">
+                          <Show when={!overviewMode() && !isZen}>
+                            <span
+                              class="tp-drag-grip"
+                              draggable="true"
+                              title="Drag column left or right to reorder"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onDragStart={(e) => {
+                                setStripDragColId(col().id);
+                                e.dataTransfer?.setData("text/plain", col().id);
+                                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                              }}
+                              onDragEnd={() => {
+                                setStripDragColId(null);
+                                setStripDropTargetId(null);
+                              }}
+                            >
+                              ⋮⋮
+                            </span>
+                          </Show>
                           <Show
                             when={draft().sideOf}
                             fallback={
@@ -2994,37 +3391,76 @@ export function App() {
                               </>
                             )}
                           </Show>
-                          <Show
-                            when={!isHomeWorkspace(ws())}
-                            fallback={
-                              <span class="tp-tag proj-tag home" title="Home · no project bound">
-                                ⌂ Home
-                              </span>
-                            }
-                          >
-                            {(() => {
-                              const rawDir = () => (draft().cwd || workspaceDirOf(ws()) || "").replace(/\/+$/, "");
-                              const baseName = () => {
-                                const d = rawDir();
-                                if (!d || d === ".") return ws();
-                                return d.split("/").filter(Boolean).pop() || ws();
-                              };
-                              return (
+                          {(() => {
+                            const isHome = () => isHomeWorkspace(ws());
+                            const rawDir = () => (draft().cwd || workspaceDirOf(ws()) || "").replace(/\/+$/, "");
+                            const baseName = () => {
+                              if (isHome()) return "Home";
+                              const d = rawDir();
+                              if (!d || d === ".") return ws();
+                              return d.split("/").filter(Boolean).pop() || ws();
+                            };
+                            const otherWs = () => workspaces().filter((w) => w !== ws());
+                            return (
+                              <div class="menu-anchor">
                                 <button
                                   type="button"
-                                  class="tp-tag proj-tag"
-                                  title={rawDir() && rawDir() !== "." ? `Project: ${rawDir()} (/${ws()})` : `Workspace /${ws()}`}
+                                  class={`tp-tag proj-tag ${isHome() ? "home" : ""} ${draftProjMenuId() === rid() ? "active" : ""}`}
+                                  title={isHome() ? "Home · click to move draft to a project" : `Project: ${rawDir() || `/${ws()}`} — click for Files or Move`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    spawnFilesColumn(ws(), rawDir() || ".");
+                                    setDraftProjMenuId((cur) => (cur === rid() ? null : rid()));
                                   }}
                                 >
-                                  <IconFolder size={11} />
+                                  <Show when={!isHome()} fallback={<span>⌂</span>}>
+                                    <IconFolder size={11} />
+                                  </Show>
                                   <span>{baseName()}</span>
                                 </button>
-                              );
-                            })()}
-                          </Show>
+                                <Show when={draftProjMenuId() === rid()}>
+                                  <div
+                                    class="glass-menu proj-move-popover"
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                  >
+                                    <Show when={!isHome()}>
+                                      <button
+                                        type="button"
+                                        class="menu-row"
+                                        onClick={() => {
+                                          setDraftProjMenuId(null);
+                                          spawnFilesColumn(ws(), rawDir() || ".");
+                                        }}
+                                      >
+                                        <IconFolder size={12} />
+                                        <span class="menu-row-label">Open Files</span>
+                                      </button>
+                                      <div class="menu-divider" />
+                                    </Show>
+                                    <div class="menu-section-label">Move Draft to Row</div>
+                                    <div class="menu-list">
+                                      <For each={otherWs()} keyed={(w) => w}>
+                                        {(targetWs) => (
+                                          <button
+                                            type="button"
+                                            class="menu-row"
+                                            onClick={() => {
+                                              setDraftProjMenuId(null);
+                                              retargetDraftWorkspace(rid(), col().id, ws(), targetWs());
+                                            }}
+                                          >
+                                            <span class="menu-glyph">{targetWs() === HOME_WS ? "⌂" : "/"}</span>
+                                            <span class="menu-row-label">
+                                              {targetWs() === HOME_WS ? "Home" : targetWs()}
+                                            </span>
+                                          </button>
+                                        )}
+                                      </For>
+                                    </div>
+                                  </div>
+                                </Show>
+                              </div>
+                            );
+                          })()}
                           <Show when={draft().workflow !== "quick"}>
                             <span class="tp-tag">{draft().workflow}</span>
                           </Show>
@@ -3165,12 +3601,13 @@ export function App() {
                                 providers={providers()}
                                 provider={draft().provider}
                                 model={draft().model}
-                                onChange={(prov, mod) =>
+                                onChange={(prov, mod) => {
+                                  rememberWsModelPref(ws(), { provider: prov, model: mod });
                                   setDrafts((p) => ({
                                     ...p,
                                     [rid()]: { ...p[rid()], provider: prov, model: mod },
-                                  }))
-                                }
+                                  }));
+                                }}
                               />
 
                               <ModePicker
@@ -3187,12 +3624,13 @@ export function App() {
                               <EffortModePicker
                                 mode={draft().mode}
                                 effort={draft().effort}
-                                onChange={(m, ef) =>
+                                onChange={(m, ef) => {
+                                  rememberWsModelPref(ws(), { mode: m, effort: ef });
                                   setDrafts((p) => ({
                                     ...p,
                                     [rid()]: { ...p[rid()], mode: m, effort: ef },
-                                  }))
-                                }
+                                  }));
+                                }}
                               />
 
                               <Show when={!isHomeWorkspace(ws())}>
@@ -3389,6 +3827,24 @@ export function App() {
                       spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "")
                     }
                     projectFree={isHomeWorkspace(ws())}
+                    unread={isRunUnread(rid())}
+                    workspaces={workspaces()}
+                    onMoveToWorkspace={(targetWs) =>
+                      moveRunToWorkspaceAction(rid(), col().id, ws(), targetWs)
+                    }
+                    onDragColumnStart={
+                      !isZen
+                        ? (e) => {
+                            setStripDragColId(col().id);
+                            e.dataTransfer?.setData("text/plain", col().id);
+                            if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                          }
+                        : undefined
+                    }
+                    onDragColumnEnd={() => {
+                      setStripDragColId(null);
+                      setStripDropTargetId(null);
+                    }}
                     onCollapseColumn={!isZen ? () => toggleCollapseColumn(col().id, ws()) : undefined}
                     onMinimizeToDock={!isZen ? () => minimizeThreadToDock(rid(), ws()) : undefined}
                     onMinimizeSideChat={
@@ -3504,12 +3960,18 @@ export function App() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
-                    onSteer={(note, prov, model, eff, mode) =>
+                    onSteer={(note, prov, model, eff, mode) => {
+                      rememberWsModelPref(ws(), {
+                        provider: prov,
+                        model,
+                        effort: eff ?? "",
+                        mode: mode ?? "",
+                      });
                       void api
                         .steerRun(rid(), note, prov, model, eff ?? "", mode ?? "")
                         .then(() => ensureRunDetail(rid()))
-                        .catch((err) => showError(err.message))
-                    }
+                        .catch((err) => showError(err.message));
+                    }}
                   />
                 )}
               </Show>
@@ -4251,6 +4713,7 @@ export function App() {
           if (settledDrawerOpen()) setSettledDrawerOpen(false);
           if (minimizedDockOpen()) setMinimizedDockOpen(false);
           if (sideDockOpen()) setSideDockOpen(false);
+          if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
         {/* Far-left minimal Niri workspace rail with Home pin + hover Quick-Peek */}
@@ -4266,11 +4729,12 @@ export function App() {
               const st = () => workspaceStatus(ws());
               const isActive = () => activeWorkspace() === ws();
               const count = () => (columnsByWs()[ws()] ?? []).length;
+              const hasUnread = () => wsUnreadCount(ws()) > 0;
               return (
                 <>
                   <button
                     type="button"
-                    class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} st-${st()}`}
+                    class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} st-${st()}`}
                     title={isHome() ? `Home (${count()}) · Alt+0` : `/${ws()} (${count()})`}
                     onClick={() => goToWorkspace(ws())}
                   >
@@ -4351,6 +4815,9 @@ export function App() {
                       </Show>
                       <Show when={attnCount() > 0}>
                         <span class="ws-peek-badge warn">{attnCount()}!</span>
+                      </Show>
+                      <Show when={wsUnreadCount(ws()) > 0}>
+                        <span class="ws-peek-badge unread">•{wsUnreadCount(ws())}</span>
                       </Show>
                       <Show when={count() > 0}>
                         <span class="ws-peek-count">{count()}</span>
@@ -4708,16 +5175,48 @@ export function App() {
                     return paneSummary(activeId);
                   };
                   const spineStatus = () => columnPrimaryStatus(col());
+                  const hasUnread = () => colHasUnread(col());
+                  const isDragging = () => stripDragColId() === col().id;
+                  const isDropTarget = () =>
+                    stripDropTargetId() === col().id && stripDragColId() !== col().id;
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
-                      class={`niri-col ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""}`}
+                      class={`niri-col ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""}`}
                       onMouseDown={() => focusColumn(col().id, activeWorkspace())}
+                      onDragOver={(e) => {
+                        if (!stripDragColId() || stripDragColId() === col().id) return;
+                        e.preventDefault();
+                        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                        if (stripDropTargetId() !== col().id) setStripDropTargetId(col().id);
+                      }}
+                      onDragLeave={() => {
+                        if (stripDropTargetId() === col().id) setStripDropTargetId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
+                        setStripDragColId(null);
+                        setStripDropTargetId(null);
+                        if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
+                      }}
                     >
                       <Show
                         when={!isCollapsed()}
                         fallback={
-                          <div class={`niri-spine st-${spineStatus()}`}>
+                          <div
+                            class={`niri-spine st-${spineStatus()} ${hasUnread() ? "unread" : ""}`}
+                            draggable="true"
+                            onDragStart={(e) => {
+                              setStripDragColId(col().id);
+                              e.dataTransfer?.setData("text/plain", col().id);
+                              if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                            }}
+                            onDragEnd={() => {
+                              setStripDragColId(null);
+                              setStripDropTargetId(null);
+                            }}
+                          >
                             <button
                               type="button"
                               class="niri-spine-hit"
@@ -4813,9 +5312,29 @@ export function App() {
                     return (
                       <button
                         type="button"
-                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} st-${status()}`}
-                        title={`${title()} · ${statusMeta(status()).label}`}
+                        draggable="true"
+                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
+                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
                         onClick={() => focusColumn(col().id)}
+                        onDragStart={(e) => {
+                          setStripDragColId(col().id);
+                          e.dataTransfer?.setData("text/plain", col().id);
+                        }}
+                        onDragOver={(e) => {
+                          if (!stripDragColId() || stripDragColId() === col().id) return;
+                          e.preventDefault();
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
+                          setStripDragColId(null);
+                          setStripDropTargetId(null);
+                          if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
+                        }}
+                        onDragEnd={() => {
+                          setStripDragColId(null);
+                          setStripDropTargetId(null);
+                        }}
                       />
                     );
                   }}
@@ -5322,6 +5841,8 @@ export function App() {
         }}
         onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
         onOpenProjectCreator={() => openProjectCreator("open")}
+        onReopenClosed={() => reopenLastClosed()}
+        onShowShortcuts={() => setShortcutsOpen(true)}
         onJumpAttention={() => jumpToNextAttention()}
         onSpawnDraft={(wf, prefill) => {
           setZenFocusMode(false);
@@ -5357,6 +5878,69 @@ export function App() {
           setSettledDrawerOpen(true);
         }}
       />
+
+      {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}
+      <Show when={shortcutsOpen()}>
+        <div
+          class="ql-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShortcutsOpen(false);
+          }}
+        >
+          <div
+            class="ql-modal shortcuts-modal"
+            role="dialog"
+            aria-label="Keyboard Shortcuts Cheatsheet"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div class="proj-modal-head">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <strong style="font-size:13.5px;color:var(--text);">Keyboard Shortcuts</strong>
+                <span class="ql-tab-hint">Alt+0 Home · Alt+1–9 Projects · Alt+. Stop</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => {
+                    setShortcutsOpen(false);
+                    setSettingsTab("keys");
+                    setSettingsOpen(true);
+                  }}
+                >
+                  Customize…
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Close (Esc)"
+                  onClick={() => setShortcutsOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+
+            <div class="shortcuts-grid">
+              {(["Workspaces", "Columns", "Open & Views"] as const).map((grp) => (
+                <div class="shortcuts-col">
+                  <div class="shortcuts-col-title">{grp}</div>
+                  <div class="shortcuts-list">
+                    <For each={KEYBIND_DEFS.filter((d) => d.group === grp)}>
+                      {(def) => (
+                        <div class="shortcuts-row">
+                          <span class="shortcuts-label">{def.label}</span>
+                          <kbd class="kbd">{formatChord(keybinds()[def.id] ?? def.defaultChord)}</kbd>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </Show>
 
       <ProjectCreatorModal
         open={projectCreatorOpen()}

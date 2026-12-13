@@ -203,6 +203,11 @@ export interface ThreadPaneProps {
   onSpawnRight: () => void;
   onSpawnSideChat: (prefill?: string, turnContext?: string) => void;
   projectFree?: boolean;
+  unread?: boolean;
+  workspaces?: string[];
+  onMoveToWorkspace?: (targetWs: string) => void;
+  onDragColumnStart?: (e: DragEvent) => void;
+  onDragColumnEnd?: () => void;
   onCollapseColumn?: () => void;
   onMinimizeToDock?: () => void;
   onMinimizeSideChat?: () => void;
@@ -427,6 +432,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
+  const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [delegateOpen, setDelegateOpen] = createSignal(false);
   const [delRole, setDelRole] = createSignal("Reviewer");
   const [delPrompt, setDelPrompt] = createSignal("");
@@ -721,11 +727,29 @@ export function ThreadPane(props: ThreadPaneProps) {
   return (
     <article
       class={`thread-pane ${props.sideOf ? "side-pane" : ""} ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""} status-border-${run().status}`}
-      onMouseDown={() => props.onFocus()}
+      onMouseDown={() => {
+        if (projMenuOpen()) setProjMenuOpen(false);
+        props.onFocus();
+      }}
     >
       {/* Clean single-line T3 header with explicit status badge + Side Chat & Focus controls */}
-      <header class={`tp-header ${sideMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+      <header class={`tp-header ${sideMenuOpen() || projMenuOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
+          <Show when={!props.overviewMode && !props.zenFocused && props.onDragColumnStart}>
+            <span
+              class="tp-drag-grip"
+              draggable="true"
+              title="Drag column left or right to reorder"
+              onMouseDown={(e) => e.stopPropagation()}
+              onDragStart={(e) => props.onDragColumnStart?.(e)}
+              onDragEnd={() => props.onDragColumnEnd?.()}
+            >
+              ⋮⋮
+            </span>
+          </Show>
+          <Show when={props.unread}>
+            <span class="tp-unread-dot" title="Unread reply" />
+          </Show>
           <Show when={props.sideOf}>
             {(s) => (
               <button
@@ -819,43 +843,92 @@ export function ThreadPane(props: ThreadPaneProps) {
               {displayTitle()}
             </span>
           </Show>
-          <Show
-            when={!props.projectFree && run().workspace !== "home"}
-            fallback={
-              <span class="tp-tag proj-tag home" title="Home · no project bound">
-                ⌂ Home
-              </span>
-            }
-          >
-            {(() => {
-              const rawDir = () => (run().cwd || "").replace(/\/+$/, "");
-              const baseName = () => {
-                const d = rawDir();
-                if (!d || d === ".") return run().workspace || "main";
-                const seg = d.split("/").filter(Boolean).pop();
-                return seg || run().workspace || "main";
-              };
-              const fullTip = () => {
-                const d = rawDir();
-                const ws = run().workspace || "main";
-                return d && d !== "." ? `Project: ${d} (/${ws}) — click to open Files` : `Workspace /${ws} — click to open Files`;
-              };
-              return (
+          {(() => {
+            const isHome = () => Boolean(props.projectFree || run().workspace === "home");
+            const rawDir = () => (run().cwd || "").replace(/\/+$/, "");
+            const baseName = () => {
+              if (isHome()) return "Home";
+              const d = rawDir();
+              if (!d || d === ".") return run().workspace || "main";
+              const seg = d.split("/").filter(Boolean).pop();
+              return seg || run().workspace || "main";
+            };
+            const curWs = () => run().workspace || "main";
+            const otherWorkspaces = () => (props.workspaces ?? []).filter((w) => w !== curWs());
+            const fullTip = () => {
+              if (isHome()) return "Home · no project bound — click to move to a project";
+              const d = rawDir();
+              return d && d !== "."
+                ? `Project: ${d} (/${curWs()}) — click for Files or Move`
+                : `Workspace /${curWs()} — click for Files or Move`;
+            };
+            return (
+              <div class="menu-anchor">
                 <button
                   type="button"
-                  class="tp-tag proj-tag"
+                  class={`tp-tag proj-tag ${isHome() ? "home" : ""} ${projMenuOpen() ? "active" : ""}`}
                   title={fullTip()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    props.onOpenProjectFiles?.(rawDir() || ".");
+                    setSideMenuOpen(false);
+                    setSettleOpen(false);
+                    setMoreMenuOpen(false);
+                    setProjMenuOpen((v) => !v);
                   }}
                 >
-                  <IconFolder size={11} />
+                  <Show when={!isHome()} fallback={<span>⌂</span>}>
+                    <IconFolder size={11} />
+                  </Show>
                   <span>{baseName()}</span>
                 </button>
-              );
-            })()}
-          </Show>
+                <Show when={projMenuOpen()}>
+                  <div
+                    class="glass-menu proj-move-popover"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <Show when={!isHome() && props.onOpenProjectFiles}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setProjMenuOpen(false);
+                          props.onOpenProjectFiles?.(rawDir() || ".");
+                        }}
+                      >
+                        <IconFolder size={12} />
+                        <span class="menu-row-label">Open Files</span>
+                      </button>
+                      <Show when={otherWorkspaces().length > 0 && props.onMoveToWorkspace}>
+                        <div class="menu-divider" />
+                      </Show>
+                    </Show>
+                    <Show when={otherWorkspaces().length > 0 && props.onMoveToWorkspace}>
+                      <div class="menu-section-label">Move Thread to Row</div>
+                      <div class="menu-list">
+                        <For each={otherWorkspaces()} keyed={(w) => w}>
+                          {(targetWs) => (
+                            <button
+                              type="button"
+                              class="menu-row"
+                              onClick={() => {
+                                setProjMenuOpen(false);
+                                props.onMoveToWorkspace?.(targetWs());
+                              }}
+                            >
+                              <span class="menu-glyph">{targetWs() === "home" ? "⌂" : "/"}</span>
+                              <span class="menu-row-label">
+                                {targetWs() === "home" ? "Home" : targetWs()}
+                              </span>
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
+              </div>
+            );
+          })()}
           <span class="tp-tag prov-tag">
             <ProviderIcon
               provider={steps()[0]?.provider || props.defaultProvider}

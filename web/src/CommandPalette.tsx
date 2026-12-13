@@ -141,6 +141,8 @@ export interface CommandPaletteProps {
   onMinimizeToDock?: () => void;
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
+  onReopenClosed?: () => void;
+  onShowShortcuts?: () => void;
   onJumpAttention?: () => void;
 }
 
@@ -444,6 +446,36 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onMinimizeToDock?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onReopenClosed
+        ? [
+            {
+              id: "act-reopen-closed",
+              group: "Actions",
+              title: "Reopen Last Closed Thread or Draft",
+              sub: "Undo the most recent Alt+W close and pop it back into its strip",
+              shortcut: "Alt+Shift+T",
+              run: () => {
+                props.onClose();
+                props.onReopenClosed?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onShowShortcuts
+        ? [
+            {
+              id: "act-shortcuts-cheatsheet",
+              group: "Actions",
+              title: "Show Keyboard Shortcuts Cheatsheet",
+              sub: "Quick 3-column reference of all live Niri & thread chords",
+              shortcut: "Alt+/",
+              run: () => {
+                props.onClose();
+                props.onShowShortcuts?.();
               },
             },
           ]
