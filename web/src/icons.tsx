@@ -213,6 +213,15 @@ export function IconRefresh(p: IconProps) {
   );
 }
 
+export function IconSmartphone(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.6" />
+      <path d="M7.25 11.75h1.5" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

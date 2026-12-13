@@ -1,0 +1,38 @@
+{
+  "expo": {
+    "name": "Duet",
+    "slug": "duet-mobile",
+    "version": "0.1.0",
+    "scheme": "duet",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0b0d12",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.duet.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Scan QR codes from duet Desktop to securely pair your phone.",
+        "NSLocalNetworkUsageDescription": "Connect to duet Desktop over local Wi-Fi or Tailscale."
+      }
+    },
+    "android": {
+      "package": "com.duet.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#0b0d12"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.INTERNET"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Duet to scan pairing QR codes from your desktop."
+        }
+      ],
+      "expo-secure-store"
+    ]
+  }
+}

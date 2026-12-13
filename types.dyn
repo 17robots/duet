@@ -909,3 +909,66 @@ struct ImportFileResponse {
   skipped_mcps: usize,
   error: []const u8,
 }
+
+// ============================================================
+// DUET CONNECT — TAILSCALE PAIRING, DEVICE AUTH & LIVE SYNC
+// ============================================================
+struct PairedDeviceRecord {
+  id: []const u8,
+  name: []const u8,
+  platform: []const u8,
+  last_ip: []const u8,
+  created_at: i64,
+  last_seen_at: i64,
+}
+
+struct ActivePairingCode {
+  code: []const u8,
+  expires_at: i64,
+  qr_payload: []const u8,
+  deep_link: []const u8,
+}
+
+struct ConnectStatusResponse {
+  host_name: []const u8,
+  port: u16,
+  bind_mode: []const u8,
+  tailscale_online: bool,
+  tailscale_ip: []const u8,
+  tailscale_dns: []const u8,
+  lan_ip: []const u8,
+  public_url: []const u8,
+  primary_url: []const u8,
+  urls: [][]const u8,
+  pairing: ActivePairingCode,
+  devices: []PairedDeviceRecord,
+}
+
+struct ClaimPairingRequest {
+  code: []const u8,
+  device_name: []const u8,
+  platform: []const u8,
+}
+
+struct ClaimPairingResponse {
+  ok: bool,
+  device_id: []const u8,
+  token: []const u8,
+  host_name: []const u8,
+  primary_url: []const u8,
+  urls: [][]const u8,
+  error: []const u8,
+}
+
+struct SetPublicUrlRequest {
+  public_url: []const u8,
+}
+
+struct SyncStatePayload {
+  version: i64,
+  workspaces_json: []const u8,
+  workspace_dirs_json: []const u8,
+  active_workspace: []const u8,
+  read_cursors_json: []const u8,
+  updated_at: i64,
+}

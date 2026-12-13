@@ -142,6 +142,7 @@ export interface CommandPaletteProps {
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
   onOpenImport?: () => void;
+  onOpenConnect?: () => void;
   onReopenClosed?: () => void;
   onShowShortcuts?: () => void;
   onJumpAttention?: () => void;
@@ -431,6 +432,20 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onOpenImport?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenConnect
+        ? [
+            {
+              id: "act-connect-phone",
+              group: "Actions",
+              title: "Duet Connect — Pair Phone & Live Sync…",
+              sub: "Show Tailscale / LAN QR code, one-time pairing code & paired mobile devices",
+              run: () => {
+                props.onClose();
+                props.onOpenConnect?.();
               },
             },
           ]

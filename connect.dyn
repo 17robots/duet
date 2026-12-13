@@ -1,0 +1,351 @@
+// Duet Connect — Tailscale & LAN auto-discovery, crypto-random QR pairing codes,
+// bearer token device auth, and cross-device live sync.
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+extern fn connect_getpeername "getpeername"(fd: i32, addr: *u8, addrlen: *u32) i32
+
+struct PeerInfo {
+  is_loopback: bool,
+  ip: []const u8,
+}
+
+// Inspects the kernel TCP peer address of an accepted socket descriptor.
+// On Linux x86_64/arm64, sockaddr_in is:
+//   [0..2] sin_family (AF_INET = 2)
+//   [2..4] sin_port
+//   [4..8] sin_addr (4 IPv4 octets in network byte order)
+fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
+  buf: [128]u8
+  alen: u32 = 128
+  rc := connect_getpeername(#cast(i32, fd), &buf[0], &alen)
+  if rc != 0 {
+    return PeerInfo{ is_loopback: false, ip: "unknown" }
+  }
+  fam: u16 = #cast(u16, buf[0]) | (#cast(u16, buf[1]) << 8)
+  if fam == 2 && alen >= 8 {
+    a := buf[4]
+    b := buf[5]
+    c_oct := buf[6]
+    d := buf[7]
+    ip := strings.format(arena, "{}.{}.{}.{}", a, b, c_oct, d)
+    return PeerInfo{
+      is_loopback: a == 127,
+      ip: ip,
+    }
+  }
+  // AF_INET6 (10 on Linux): ::1 loopback is 15 zero bytes + 1 at offset 8..24
+  if fam == 10 && alen >= 24 {
+    is_v6_lo := true
+    for i in 0..15 {
+      if buf[8 + i] != 0 { is_v6_lo = false }
+    }
+    if is_v6_lo && buf[23] == 1 {
+      return PeerInfo{ is_loopback: true, ip: "::1" }
+    }
+    // IPv4-mapped IPv6 ::ffff:127.x.x.x
+    if buf[18] == 0xff && buf[19] == 0xff && buf[20] == 127 {
+      ip := strings.format(arena, "{}.{}.{}.{}", buf[20], buf[21], buf[22], buf[23])
+      return PeerInfo{ is_loopback: true, ip: ip }
+    }
+    return PeerInfo{ is_loopback: false, ip: "ipv6" }
+  }
+  return PeerInfo{ is_loopback: false, ip: "unknown" }
+}
+
+fn read_random_bytes(dest: []u8) {
+  f := fs.open("/dev/urandom") catch {
+    // Fallback entropy if /dev/urandom is somehow unavailable
+    seed: u64 = #cast(u64, time.monotonic_ns()) ^ #cast(u64, unix_ms())
+    for i in 0..dest.len {
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      dest[i] = (seed >> 33) & 0xff
+    }
+    return
+  }
+  defer fs.close(&f)
+  got: usize = 0
+  for got < dest.len {
+    n := fs.read(&f, dest[got..]) catch { break }
+    if n == 0 { break }
+    got += n
+  }
+}
+
+fn generate_random_hex(arena: *mem.Arena, num_bytes: usize) []const u8 {
+  raw := mem.push_bytes(arena, num_bytes)
+  read_random_bytes(raw)
+  hex_chars := "0123456789abcdef"
+  out := mem.push_bytes(arena, num_bytes * 2)
+  for i in 0..num_bytes {
+    b := raw[i]
+    out[i * 2] = hex_chars[(b >> 4) & 0x0f]
+    out[i * 2 + 1] = hex_chars[b & 0x0f]
+  }
+  return out
+}
+
+// Human-friendly 8-char code ("A7K9-M3P2") without visually ambiguous O/0/I/1/L.
+fn generate_pairing_code(arena: *mem.Arena) []const u8 {
+  alphabet := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+  raw: [8]u8
+  read_random_bytes(raw[..])
+  out := mem.push_bytes(arena, 9)
+  for i in 0..4 {
+    out[i] = alphabet[#cast(usize, raw[i]) % alphabet.len]
+  }
+  out[4] = '-'
+  for i in 0..4 {
+    out[5 + i] = alphabet[#cast(usize, raw[4 + i]) % alphabet.len]
+  }
+  return out
+}
+
+struct ConnectNetworkInfo {
+  host_name: []const u8,
+  tailscale_online: bool,
+  tailscale_ip: []const u8,
+  tailscale_dns: []const u8,
+  lan_ip: []const u8,
+}
+
+fn read_hostname(arena: *mem.Arena) []const u8 {
+  raw: []const u8 = fs.read_all(arena, "/etc/hostname", 256) catch ""
+  trimmed := bytes.trim(raw)
+  if trimmed.len > 0 { return trimmed }
+  return "duet-host"
+}
+
+fn detect_lan_ip(arena: *mem.Arena) []const u8 {
+  empty_b: []u8
+  ip_bin := process.find_executable(arena, "ip") catch { break empty_b }
+  if ip_bin.len == 0 { return "" }
+  argv: [5][]const u8 = [ip_bin, "-4", "-o", "addr", "show"]
+  cap := run_lab_cmd(arena, ip_bin, argv[..], ".") catch { return "" }
+  if cap.exit.code != 0 { return "" }
+
+  pos: usize = 0
+  for pos < cap.output.len {
+    nl := bytes.find_byte(cap.output[pos..], '\n') catch (cap.output.len - pos)
+    line := bytes.trim(cap.output[pos..pos + nl])
+    pos = pos + nl + 1
+    if line.len == 0 { continue }
+    if bytes.contains(line, " lo ") ||
+      bytes.contains(line, " tailscale") ||
+      bytes.contains(line, " docker") ||
+      bytes.contains(line, " br-") ||
+      bytes.contains(line, " virbr")
+    {
+      continue
+    }
+    inet_idx := bytes.find(line, "inet ") catch line.len
+    if inet_idx >= line.len { continue }
+    rest := bytes.trim(line[inet_idx + 5..])
+    slash := bytes.find_byte(rest, '/') catch rest.len
+    cand := bytes.trim(rest[..slash])
+    if cand.len >= 7 && !bytes.starts_with(cand, "127.") && !bytes.starts_with(cand, "169.254.") {
+      return strings.clone(arena, cand)
+    }
+  }
+  return ""
+}
+
+fn detect_connect_network(arena: *mem.Arena) ConnectNetworkInfo {
+  info := ConnectNetworkInfo{
+    host_name: read_hostname(arena),
+    lan_ip: detect_lan_ip(arena),
+  }
+
+  empty_b: []u8
+  ts_bin := process.find_executable(arena, "tailscale") catch { break empty_b }
+  if ts_bin.len > 0 {
+    argv: [3][]const u8 = [ts_bin, "status", "--json"]
+    cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+      return info
+    }
+    if cap.exit.code == 0 && cap.output.len > 0 {
+      root := json.parse(arena, cap.output) catch nil
+      if root != nil && json.is_object(root) {
+        self_node := json.object_get(root, "Self")
+        if json.is_object(self_node) {
+          hn := json_str(self_node, "HostName")
+          if hn.len > 0 { info.host_name = strings.clone(arena, hn) }
+          dns := json_str(self_node, "DNSName")
+          if dns.len > 0 {
+            // Strip trailing dot from FQDN ("arch-desktop.tail.ts.net.")
+            if dns[dns.len - 1] == '.' { dns = dns[..dns.len - 1] }
+            info.tailscale_dns = strings.clone(arena, dns)
+          }
+          on := json.object_get(self_node, "Online")
+          if json.is_bool(on) { info.tailscale_online = on.boolean }
+          ips := json.object_get(self_node, "TailscaleIPs")
+          if json.is_array(ips) && json.count(ips) > 0 {
+            for i in 0..json.count(ips) {
+              ip_val := json.at(ips, i)
+              if json.is_string(ip_val) && bytes.contains(ip_val.text, ".") {
+                info.tailscale_ip = strings.clone(arena, ip_val.text)
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return info
+}
+
+struct QrPairPayload {
+  v: i64,
+  app: []const u8,
+  name: []const u8,
+  code: []const u8,
+  urls: [][]const u8,
+}
+
+fn build_connect_urls(
+  arena: *mem.Arena,
+  net_info: *const ConnectNetworkInfo,
+  port: u16,
+  public_url: []const u8,
+) [][]const u8 {
+  out := mem.push_array<[]const u8>(arena, 5)
+  cnt: usize = 0
+  clean_pub := trim_trailing_slash(bytes.trim(public_url))
+  if clean_pub.len > 0 {
+    out[cnt] = strings.clone(arena, clean_pub)
+    cnt += 1
+  }
+  if net_info.tailscale_ip.len > 0 {
+    out[cnt] = strings.format(arena, "http://{}:{}", net_info.tailscale_ip, port)
+    cnt += 1
+  }
+  if net_info.tailscale_dns.len > 0 {
+    out[cnt] = strings.format(arena, "http://{}:{}", net_info.tailscale_dns, port)
+    cnt += 1
+  }
+  if net_info.lan_ip.len > 0 {
+    out[cnt] = strings.format(arena, "http://{}:{}", net_info.lan_ip, port)
+    cnt += 1
+  }
+  if cnt == 0 {
+    out[cnt] = strings.format(arena, "http://127.0.0.1:{}", port)
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn build_active_pairing(
+  arena: *mem.Arena,
+  host_name: []const u8,
+  urls: [][]const u8,
+  code: []const u8,
+  expires_at: i64,
+) ActivePairingCode {
+  if code.len == 0 { return ActivePairingCode{} }
+  qr_obj := QrPairPayload{
+    v: 1,
+    app: "duet",
+    name: host_name,
+    code: code,
+    urls: urls,
+  }
+  empty_b: []u8
+  qr_json := json.marshal<QrPairPayload>(arena, qr_obj) catch { break empty_b }
+  primary: []const u8 = ""
+  if urls.len > 0 { primary = urls[0] }
+  deep_link := strings.format(arena, "duet://pair?code={}&url={}&name={}", code, primary, host_name)
+  return ActivePairingCode{
+    code: code,
+    expires_at: expires_at,
+    qr_payload: qr_json,
+    deep_link: deep_link,
+  }
+}
+
+fn build_connect_status(eng: *Engine, arena: *mem.Arena, port: u16, bind_all: bool) ConnectStatusResponse {
+  net_info := detect_connect_network(arena)
+  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+  urls := build_connect_urls(arena, &net_info, port, public_url)
+  primary: []const u8 = ""
+  if urls.len > 0 { primary = urls[0] }
+
+  exp: i64 = 0
+  code := latest_active_pairing_code_db(eng, arena, &exp)
+  pairing := build_active_pairing(arena, net_info.host_name, urls, code, exp)
+  devices := list_paired_devices_db(eng, arena)
+
+  bind_mode: []const u8 = "localhost"
+  if bind_all { bind_mode = "network" }
+
+  return ConnectStatusResponse{
+    host_name: net_info.host_name,
+    port: port,
+    bind_mode: bind_mode,
+    tailscale_online: net_info.tailscale_online,
+    tailscale_ip: net_info.tailscale_ip,
+    tailscale_dns: net_info.tailscale_dns,
+    lan_ip: net_info.lan_ip,
+    public_url: public_url,
+    primary_url: primary,
+    urls: urls,
+    pairing: pairing,
+    devices: devices,
+  }
+}
+
+fn generate_new_pairing(eng: *Engine, arena: *mem.Arena, port: u16) ActivePairingCode {
+  net_info := detect_connect_network(arena)
+  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+  urls := build_connect_urls(arena, &net_info, port, public_url)
+  code := generate_pairing_code(arena)
+  exp := create_pairing_code_db(eng, code, 10 * 60 * 1000)
+  return build_active_pairing(arena, net_info.host_name, urls, code, exp)
+}
+
+fn claim_pairing(
+  eng: *Engine,
+  arena: *mem.Arena,
+  port: u16,
+  req: *const ClaimPairingRequest,
+  peer_ip: []const u8,
+) ClaimPairingResponse {
+  code := bytes.trim(req.code)
+  if code.len == 0 {
+    return ClaimPairingResponse{ ok: false, error: "Pairing code is required" }
+  }
+  dev_name := bytes.trim(req.device_name)
+  if dev_name.len == 0 { dev_name = "Phone" }
+  platform := bytes.trim(req.platform)
+  if platform.len == 0 { platform = "mobile" }
+
+  dev_id := strings.format(arena, "dev-{}", generate_random_hex(arena, 8))
+  token := generate_random_hex(arena, 32)
+  if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
+    return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
+  }
+
+  net_info := detect_connect_network(arena)
+  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+  urls := build_connect_urls(arena, &net_info, port, public_url)
+  primary: []const u8 = ""
+  if urls.len > 0 { primary = urls[0] }
+
+  emit_event(eng, "", "", "device_paired", strings.format(arena, "{} ({})", dev_name, platform))
+
+  return ClaimPairingResponse{
+    ok: true,
+    device_id: dev_id,
+    token: token,
+    host_name: net_info.host_name,
+    primary_url: primary,
+    urls: urls,
+  }
+}

@@ -24,6 +24,13 @@ struct ServerApp {
   router: http.Router<ServerApp>,
   assets: http.Assets,
   has_assets: bool,
+  port: u16,
+  bind_all: bool,
+}
+
+struct ConnContext {
+  app: *ServerApp,
+  peer: PeerInfo,
 }
 
 fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
@@ -33,7 +40,18 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
     try http.json(response, 500, `{"error":"json encoding failed"}`)
     return
   }
-  try http.json(response, status, encoded)
+  cors_headers: [1]http.Header = [
+    http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+  ]
+  try http.respond(
+    response,
+    encoded,
+    http.ResponseOptions{
+      status: status,
+      content_type: "application/json; charset=utf-8",
+      headers: cors_headers[..],
+    },
+  )
 }
 
 fn send_api_error(response: *http.Response, status: u16, msg: []const u8) !io.IoErr {
@@ -651,6 +669,76 @@ fn api_import_file(response: *http.Response, request: *const http.Request, app: 
   status: u16 = 200
   if !res.ok { status = 400 }
   try send_json_value<ImportFileResponse>(response, status, res)
+}
+
+fn api_connect_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := build_connect_status(app.eng, arena, app.port, app.bind_all)
+  try send_json_value<ConnectStatusResponse>(response, 200, res)
+}
+
+fn api_connect_pair(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  pairing := generate_new_pairing(app.eng, arena, app.port)
+  try send_json_value<ActivePairingCode>(response, 200, pairing)
+}
+
+fn api_connect_claim(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ctx := #cast(*ConnContext, request.context)
+  req := json.unmarshal<ClaimPairingRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid pairing claim JSON")
+    return
+  }
+  res := claim_pairing(app.eng, arena, app.port, &req, ctx.peer.ip)
+  status: u16 = 200
+  if !res.ok { status = 401 }
+  try send_json_value<ClaimPairingResponse>(response, status, res)
+}
+
+fn api_connect_device_revoke(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = revoke_paired_device_db(app.eng, id)
+  emit_event(app.eng, "", "", "device_revoked", id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true })
+}
+
+fn api_connect_public_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<SetPublicUrlRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON")
+    return
+  }
+  set_kv_setting_db(app.eng, "connect_public_url", trim_trailing_slash(bytes.trim(req.public_url)))
+  res := build_connect_status(app.eng, arena, app.port, app.bind_all)
+  try send_json_value<ConnectStatusResponse>(response, 200, res)
+}
+
+fn api_sync_state_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  state := get_sync_state_db(app.eng, arena)
+  try send_json_value<SyncStatePayload>(response, 200, state)
+}
+
+fn api_sync_state_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<SyncStatePayload>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid sync state JSON")
+    return
+  }
+  saved := save_sync_state_db(app.eng, &req)
+  encoded := json.marshal<SyncStatePayload>(arena, saved) catch {
+    try send_json_value<SyncStatePayload>(response, 200, saved)
+    return
+  }
+  emit_event(app.eng, "", "", "sync_state", encoded)
+  try send_json_value<SyncStatePayload>(response, 200, saved)
 }
 
 fn parse_i64_decimal(s: []const u8) i64 {
@@ -1505,8 +1593,54 @@ fn parse_note_request(arena: *mem.Arena, body: []const u8) NoteRequest {
   }
 }
 
+fn extract_request_device_token(request: *const http.Request, qbuf: []u8) []const u8 {
+  auth := http.request_header(request, "Authorization") catch ""
+  if bytes.starts_with(auth, "Bearer ") || bytes.starts_with(auth, "bearer ") {
+    return bytes.trim(auth[7..])
+  }
+  hdr := http.request_header(request, "X-Duet-Token") catch ""
+  if hdr.len > 0 { return bytes.trim(hdr) }
+  qtok := http.query_or(request, "token", qbuf, "") catch ""
+  if qtok.len > 0 { return bytes.trim(qtok) }
+  ck := http.cookie(request, "duet_token") catch ""
+  if ck.len > 0 { return bytes.trim(ck) }
+  return ""
+}
+
 fn handle_http_request(response: *http.Response, request: *const http.Request) !io.IoErr {
-  app := #cast(*ServerApp, request.context)
+  ctx := #cast(*ConnContext, request.context)
+  app := ctx.app
+
+  // CORS preflight for native/Expo/mobile web clients
+  if bytes.equal(request.method, "OPTIONS") {
+    cors_headers: [4]http.Header = [
+      http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+      http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
+      http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token" },
+      http.Header{ name: "Access-Control-Max-Age", value: "86400" },
+    ]
+    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: cors_headers[..] })
+    return
+  }
+
+  // Enforce paired-device auth on every non-loopback /api/* request
+  if !ctx.peer.is_loopback && bytes.starts_with(request.path, "/api/") {
+    is_public := bytes.equal(request.path, "/api/health") || bytes.equal(request.path, "/api/connect/claim")
+    if !is_public {
+      // Only local desktop may mint new pairing codes
+      if bytes.equal(request.path, "/api/connect/pair") {
+        try send_api_error(response, 403, "Pairing codes can only be generated from localhost")
+        return
+      }
+      qbuf: [256]u8
+      tok := extract_request_device_token(request, qbuf[..])
+      if !verify_device_token_db(app.eng, tok, ctx.peer.ip) {
+        try send_api_error(response, 401, "Device authentication required — pair this device in duet Connect")
+        return
+      }
+    }
+  }
+
   try http.dispatch(&app.router, response, request)
 }
 
@@ -1521,13 +1655,18 @@ fn conn_worker_entry(args: *ConnArgs) {
   defer mem.arena_release(arena)
   conn := args.conn
   defer net.connection_close(&conn)
+  peer := inspect_peer_socket(arena, conn.descriptor)
+  ctx := ConnContext{
+    app: args.app,
+    peer: peer,
+  }
   storage := mem.push_bytes(arena, 64 * mem.KiB)
   http.serve_stream(
     net.connection_reader(&conn),
     net.connection_writer(&conn),
     storage,
     handle_http_request,
-    args.app,
+    &ctx,
   ) catch {}
 }
 
@@ -1551,12 +1690,21 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     eng: eng,
     assets: assets,
     has_assets: has_assets,
+    port: port,
+    bind_all: true,
   }
 
-  routes: [81]http.Route<ServerApp> = [
+  routes: [88]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
+    http.get<ServerApp>("/api/connect/status", api_connect_status),
+    http.post<ServerApp>("/api/connect/pair", api_connect_pair),
+    http.post<ServerApp>("/api/connect/claim", api_connect_claim),
+    http.delete<ServerApp>("/api/connect/devices/:id", api_connect_device_revoke),
+    http.post<ServerApp>("/api/connect/public-url", api_connect_public_url),
+    http.get<ServerApp>("/api/sync/state", api_sync_state_get),
+    http.put<ServerApp>("/api/sync/state", api_sync_state_save),
     http.get<ServerApp>("/api/import/scan", api_import_scan),
     http.post<ServerApp>("/api/import/apply", api_import_apply),
     http.post<ServerApp>("/api/import/file", api_import_file),
@@ -1640,11 +1788,13 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   app.router.fallback = serve_static_fallback
   start_scheduler_loop(eng)
 
-  address := socket.ipv4(127, 0, 0, 1, port)
+  // Bind on all interfaces (0.0.0.0) so Tailscale & LAN paired devices can connect;
+  // non-loopback /api/* requests strictly require a paired device Bearer token.
+  address := socket.ipv4(0, 0, 0, 0, port)
   listener := try net.listen_tcp_ipv4(&address, 64)
   defer net.listener_close(&listener)
 
-  console.println("duet listening on http://127.0.0.1:{}", port)
+  console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
   if has_assets {
     console.println("serving Solid 2.0 UI from {} ({} assets)", eng.web_dir, assets.count)
   } else {

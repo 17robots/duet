@@ -72,3 +72,10 @@ install-service port="4321": build
 
 dev-web:
   cd web && bun run dev
+
+# Start the native iOS & Android Expo phone app (scan QR with Expo Go)
+mobile:
+  cd mobile && bun run start
+
+check-mobile:
+  cd mobile && bun run typecheck

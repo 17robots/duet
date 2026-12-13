@@ -213,6 +213,43 @@ fn init_engine(
     );`,
     schema_buf[..],
   )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS paired_devices (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT 'mobile',
+      token TEXT NOT NULL UNIQUE,
+      last_ip TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      revoked INTEGER NOT NULL DEFAULT 0
+    );`,
+    schema_buf[..],
+  )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS pairing_codes (
+      code TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0
+    );`,
+    schema_buf[..],
+  )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS sync_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL DEFAULT 1,
+      workspaces_json TEXT NOT NULL DEFAULT '[]',
+      workspace_dirs_json TEXT NOT NULL DEFAULT '{}',
+      active_workspace TEXT NOT NULL DEFAULT 'home',
+      read_cursors_json TEXT NOT NULL DEFAULT '{}',
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );`,
+    schema_buf[..],
+  )
   // Startup crash recovery: mark any orphaned running runs/steps from a previous server exit as interrupted.
   sqlite.execute(
     db,
@@ -2208,5 +2245,314 @@ fn insert_imported_run_db(
     stmt := prep.statement
     defer sqlite.finalize(&stmt)
     try sqlite.run(&stmt, run.session_id, external_ref, run.id)
+  }
+}
+
+// ============================================================
+// CONNECT: PAIRED DEVICES, PAIRING CODES & CROSS-DEVICE SYNC
+// ============================================================
+fn get_kv_setting_db(eng: *Engine, arena: *mem.Arena, key: []const u8) []const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1") catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, key) catch { return "" }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.text(arena, &stmt, 0)
+  }
+  return ""
+}
+
+fn set_kv_setting_db(eng: *Engine, key: []const u8, val: []const u8) {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    `INSERT INTO app_settings(key, value, updated_at) VALUES(?1, ?2, ?3)
+     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, key, val, now) catch {}
+}
+
+fn create_pairing_code_db(eng: *Engine, code: []const u8, ttl_ms: i64) i64 {
+  now := unix_ms()
+  exp := now + ttl_ms
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  // Expire older unused codes cleanly
+  del_ok := true
+  p_del := sqlite.prepare(eng.db, "DELETE FROM pairing_codes WHERE expires_at < ?1 OR used = 1") catch {
+    del_ok = false
+    break sqlite.Prepared{}
+  }
+  if del_ok {
+    s_del := p_del.statement
+    sqlite.run(&s_del, now) catch {}
+    sqlite.finalize(&s_del)
+  }
+  prep := sqlite.prepare(
+    eng.db,
+    "INSERT OR REPLACE INTO pairing_codes(code, created_at, expires_at, used) VALUES(?1, ?2, ?3, 0)",
+  ) catch { return exp }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, code, now, exp) catch {}
+  return exp
+}
+
+fn latest_active_pairing_code_db(eng: *Engine, arena: *mem.Arena, out_expires: *i64) []const u8 {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT code, expires_at FROM pairing_codes WHERE used = 0 AND expires_at > ?1 ORDER BY created_at DESC LIMIT 1",
+  ) catch { return "" }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, now) catch { return "" }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    c := sqlite.text(arena, &stmt, 0)
+    out_expires.* = sqlite.integer(&stmt, 1)
+    return c
+  }
+  return ""
+}
+
+fn claim_pairing_code_db(
+  eng: *Engine,
+  code: []const u8,
+  device_id: []const u8,
+  device_name: []const u8,
+  platform: []const u8,
+  token: []const u8,
+  peer_ip: []const u8,
+) bool {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT code FROM pairing_codes WHERE upper(code) = upper(?1) AND used = 0 AND expires_at > ?2 LIMIT 1",
+  ) catch { return false }
+  stmt := prep.statement
+  sqlite.query(&stmt, code, now) catch {
+    sqlite.finalize(&stmt)
+    return false
+  }
+  found := sqlite.next(&stmt) catch false
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  if !found { return false }
+
+  p_upd := sqlite.prepare(eng.db, "UPDATE pairing_codes SET used = 1 WHERE upper(code) = upper(?1)") catch {
+    return false
+  }
+  s_upd := p_upd.statement
+  sqlite.run(&s_upd, code) catch {}
+  sqlite.finalize(&s_upd)
+
+  p_ins := sqlite.prepare(
+    eng.db,
+    `INSERT INTO paired_devices(id, name, platform, token, last_ip, created_at, last_seen_at, revoked)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)`,
+  ) catch { return false }
+  s_ins := p_ins.statement
+  defer sqlite.finalize(&s_ins)
+  sqlite.run(&s_ins, device_id, device_name, platform, token, peer_ip, now, now) catch {
+    return false
+  }
+  return true
+}
+
+fn verify_device_token_db(eng: *Engine, token: []const u8, peer_ip: []const u8) bool {
+  if token.len < 16 { return false }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id FROM paired_devices WHERE token = ?1 AND revoked = 0 LIMIT 1",
+  ) catch { return false }
+  stmt := prep.statement
+  sqlite.query(&stmt, token) catch {
+    sqlite.finalize(&stmt)
+    return false
+  }
+  valid := sqlite.next(&stmt) catch false
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  if !valid { return false }
+
+  // Touch last_seen_at + last_ip
+  p_touch := sqlite.prepare(
+    eng.db,
+    "UPDATE paired_devices SET last_seen_at = ?1, last_ip = ?2 WHERE token = ?3",
+  ) catch { return true }
+  s_touch := p_touch.statement
+  sqlite.run(&s_touch, now, peer_ip, token) catch {}
+  sqlite.finalize(&s_touch)
+  return true
+}
+
+fn list_paired_devices_db(eng: *Engine, arena: *mem.Arena) []PairedDeviceRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<PairedDeviceRecord>(arena, 64)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT id, name, platform, last_ip, created_at, last_seen_at
+     FROM paired_devices
+     WHERE revoked = 0
+     ORDER BY last_seen_at DESC
+     LIMIT 64`,
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = PairedDeviceRecord{
+      id: sqlite.text(arena, &stmt, 0),
+      name: sqlite.text(arena, &stmt, 1),
+      platform: sqlite.text(arena, &stmt, 2),
+      last_ip: sqlite.text(arena, &stmt, 3),
+      created_at: sqlite.integer(&stmt, 4),
+      last_seen_at: sqlite.integer(&stmt, 5),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn revoke_paired_device_db(eng: *Engine, id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "UPDATE paired_devices SET revoked = 1 WHERE id = ?1") catch {
+    return false
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id) catch { return false }
+  return true
+}
+
+fn get_sync_state_db(eng: *Engine, arena: *mem.Arena) SyncStatePayload {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT version, workspaces_json, workspace_dirs_json, active_workspace, read_cursors_json, updated_at FROM sync_state WHERE id = 1 LIMIT 1",
+  ) catch {
+    return SyncStatePayload{
+      version: 0,
+      workspaces_json: "[]",
+      workspace_dirs_json: "{}",
+      active_workspace: "home",
+      read_cursors_json: "{}",
+    }
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch {
+    return SyncStatePayload{
+      version: 0,
+      workspaces_json: "[]",
+      workspace_dirs_json: "{}",
+      active_workspace: "home",
+      read_cursors_json: "{}",
+    }
+  }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return SyncStatePayload{
+      version: sqlite.integer(&stmt, 0),
+      workspaces_json: sqlite.text(arena, &stmt, 1),
+      workspace_dirs_json: sqlite.text(arena, &stmt, 2),
+      active_workspace: sqlite.text(arena, &stmt, 3),
+      read_cursors_json: sqlite.text(arena, &stmt, 4),
+      updated_at: sqlite.integer(&stmt, 5),
+    }
+  }
+  return SyncStatePayload{
+    version: 0,
+    workspaces_json: "[]",
+    workspace_dirs_json: "{}",
+    active_workspace: "home",
+    read_cursors_json: "{}",
+  }
+}
+
+fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStatePayload {
+  now := unix_ms()
+  ws_json := payload.workspaces_json
+  if ws_json.len == 0 { ws_json = "[]" }
+  dirs_json := payload.workspace_dirs_json
+  if dirs_json.len == 0 { dirs_json = "{}" }
+  active_ws := payload.active_workspace
+  if active_ws.len == 0 { active_ws = "home" }
+  read_json := payload.read_cursors_json
+  if read_json.len == 0 { read_json = "{}" }
+
+  next_ver: i64 = 1
+  sync.lock(&eng.lock)
+  cur_ok := true
+  p_cur := sqlite.prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch {
+    cur_ok = false
+    break sqlite.Prepared{}
+  }
+  if cur_ok {
+    s_cur := p_cur.statement
+    sqlite.query(&s_cur) catch {}
+    if sqlite.next(&s_cur) catch false {
+      next_ver = sqlite.integer(&s_cur, 0) + 1
+    }
+    sqlite.done(&s_cur)
+    sqlite.finalize(&s_cur)
+  }
+  prep := sqlite.prepare(
+    eng.db,
+    `INSERT INTO sync_state(id, version, workspaces_json, workspace_dirs_json, active_workspace, read_cursors_json, updated_at)
+     VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(id) DO UPDATE SET
+       version=excluded.version,
+       workspaces_json=excluded.workspaces_json,
+       workspace_dirs_json=excluded.workspace_dirs_json,
+       active_workspace=excluded.active_workspace,
+       read_cursors_json=excluded.read_cursors_json,
+       updated_at=excluded.updated_at`,
+  ) catch {
+    sync.unlock(&eng.lock)
+    return SyncStatePayload{
+      version: next_ver,
+      workspaces_json: ws_json,
+      workspace_dirs_json: dirs_json,
+      active_workspace: active_ws,
+      read_cursors_json: read_json,
+      updated_at: now,
+    }
+  }
+  stmt := prep.statement
+  sqlite.run(&stmt, next_ver, ws_json, dirs_json, active_ws, read_json, now) catch {}
+  sqlite.finalize(&stmt)
+  sync.unlock(&eng.lock)
+
+  return SyncStatePayload{
+    version: next_ver,
+    workspaces_json: ws_json,
+    workspace_dirs_json: dirs_json,
+    active_workspace: active_ws,
+    read_cursors_json: read_json,
+    updated_at: now,
   }
 }

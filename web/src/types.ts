@@ -647,3 +647,43 @@ export interface ImportFileResponse {
   skipped_mcps: number;
   error: string;
 }
+
+export interface PairedDeviceRecord {
+  id: string;
+  name: string;
+  platform: string;
+  last_ip: string;
+  created_at: number;
+  last_seen_at: number;
+}
+
+export interface ActivePairingCode {
+  code: string;
+  expires_at: number;
+  qr_payload: string;
+  deep_link: string;
+}
+
+export interface ConnectStatusResponse {
+  host_name: string;
+  port: number;
+  bind_mode: string;
+  tailscale_online: boolean;
+  tailscale_ip: string;
+  tailscale_dns: string;
+  lan_ip: string;
+  public_url: string;
+  primary_url: string;
+  urls: string[];
+  pairing: ActivePairingCode;
+  devices: PairedDeviceRecord[];
+}
+
+export interface SyncStatePayload {
+  version: number;
+  workspaces_json: string;
+  workspace_dirs_json: string;
+  active_workspace: string;
+  read_cursors_json: string;
+  updated_at: number;
+}

@@ -9954,3 +9954,227 @@ kbd {
   font-size: 11.5px;
   color: var(--text-muted);
 }
+
+
+/* ============================================================
+   Duet Connect — Phone Pairing & Live Sync Modal
+   ============================================================ */
+.connect-modal {
+  width: min(740px, calc(100vw - 32px));
+  max-height: min(650px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: var(--bg-elevated, #12141a);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62);
+  overflow: hidden;
+  color: var(--text);
+}
+
+.connect-ts-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(74, 222, 128, 0.28);
+  background: rgba(74, 222, 128, 0.09);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #86efac;
+}
+
+.connect-body {
+  display: grid;
+  grid-template-columns: 230px 1fr;
+  gap: 18px;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+@media (max-width: 640px) {
+  .connect-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.connect-qr-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.connect-qr-frame {
+  width: 210px;
+  height: 210px;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.connect-qr-svg {
+  width: 100%;
+  height: 100%;
+}
+
+.connect-qr-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.connect-qr-placeholder {
+  color: #475569;
+  font-size: 12px;
+}
+
+.connect-code-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(0, 0, 0, 0.2);
+  text-align: center;
+}
+
+.connect-code-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.connect-code-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.connect-code-val {
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text);
+}
+
+.connect-code-hint {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
+.connect-info-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.connect-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.connect-sec-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.connect-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.connect-ep-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(0, 0, 0, 0.2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-soft);
+  overflow: hidden;
+}
+
+.connect-ep-row code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connect-url-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.connect-devices-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(0, 0, 0, 0.16);
+  max-height: 185px;
+  overflow-y: auto;
+}
+
+.connect-dev-empty {
+  padding: 14px 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.connect-dev-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.connect-dev-row:last-child {
+  border-bottom: none;
+}
+
+.connect-dev-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.connect-dev-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.connect-dev-meta {
+  font-size: 10.5px;
+  font-family: var(--mono);
+  color: var(--text-muted);
+}

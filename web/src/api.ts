@@ -1,10 +1,12 @@
 import type {
+  ActivePairingCode,
   AppSettings,
   BootstrapResponse,
   CommandInfo,
   CommandReadResponse,
   CompactRunResponse,
   ConfigResponse,
+  ConnectStatusResponse,
   ConnectionRecord,
   ConnectionsListResponse,
   ConnectionTestResponse,
@@ -38,6 +40,7 @@ import type {
   SettleRunResponse,
   SkillInfo,
   SkillReadResponse,
+  SyncStatePayload,
   TerminalInfo,
   UploadResponse,
   UsageSummaryResponse,
@@ -534,5 +537,26 @@ export const api = {
         cwd: payload.cwd ?? ".",
         provider: payload.provider ?? "",
       }),
+    }),
+  connectStatus: () => jsonFetch<ConnectStatusResponse>("/api/connect/status"),
+  connectPair: () =>
+    jsonFetch<ActivePairingCode>("/api/connect/pair", {
+      method: "POST",
+      body: "{}",
+    }),
+  connectRevokeDevice: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/connect/devices/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  connectSetPublicUrl: (public_url: string) =>
+    jsonFetch<ConnectStatusResponse>("/api/connect/public-url", {
+      method: "POST",
+      body: JSON.stringify({ public_url }),
+    }),
+  syncStateGet: () => jsonFetch<SyncStatePayload>("/api/sync/state"),
+  syncStateSave: (payload: Omit<SyncStatePayload, "updated_at">) =>
+    jsonFetch<SyncStatePayload>("/api/sync/state", {
+      method: "PUT",
+      body: JSON.stringify({ ...payload, updated_at: 0 }),
     }),
 };

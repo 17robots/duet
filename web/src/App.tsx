@@ -16,6 +16,7 @@ import {
   IconPaperclip,
   IconPlus,
   IconSettings,
+  IconSmartphone,
   IconTerminal,
   ProviderIcon,
 } from "./icons";
@@ -38,6 +39,7 @@ import {
 } from "./MentionMenu";
 import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
+import { ConnectModal } from "./ConnectModal";
 import { ImportModal, type ImportCategory, type ImportInitialSource } from "./ImportModal";
 import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
@@ -272,6 +274,7 @@ export function App() {
   const [importModalCategory, setImportModalCategory] = createSignal<ImportCategory | undefined>(
     undefined,
   );
+  const [connectModalOpen, setConnectModalOpen] = createSignal(false);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
@@ -281,6 +284,87 @@ export function App() {
   const [stripDragColId, setStripDragColId] = createSignal<string | null>(null);
   const [stripDropTargetId, setStripDropTargetId] = createSignal<string | null>(null);
   const [draftProjMenuId, setDraftProjMenuId] = createSignal<string | null>(null);
+
+  // Cross-device sync with /api/sync/state (shared between Desktop and Duet Mobile)
+  let lastSyncedSig = "";
+  let syncSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncBootstrapped = false;
+
+  const applyRemoteSyncState = (rawJson: string) => {
+    try {
+      const payload = JSON.parse(rawJson) as {
+        workspaces_json?: string;
+        workspace_dirs_json?: string;
+      };
+      const remoteWs = payload.workspaces_json ? (JSON.parse(payload.workspaces_json) as string[]) : [];
+      const remoteDirs = payload.workspace_dirs_json
+        ? (JSON.parse(payload.workspace_dirs_json) as Record<string, string>)
+        : {};
+      if (Array.isArray(remoteWs) && remoteWs.length > 0) {
+        const mergedWs = ensureHomeAtTop([...workspaces(), ...remoteWs]);
+        const mergedDirs = { ...remoteDirs, ...workspaceDirs() };
+        lastSyncedSig = JSON.stringify({ ws: mergedWs, dirs: mergedDirs });
+        setWorkspaces(mergedWs);
+        setWorkspaceDirs(mergedDirs);
+      }
+    } catch {
+      // ignore malformed sync frames
+    }
+  };
+
+  createEffect(
+    () => ({ ws: workspaces(), dirs: workspaceDirs() }),
+    ({ ws, dirs }) => {
+      const sig = JSON.stringify({ ws, dirs });
+      if (!syncBootstrapped) return;
+      if (sig === lastSyncedSig) return;
+      lastSyncedSig = sig;
+      if (syncSaveTimer) clearTimeout(syncSaveTimer);
+      syncSaveTimer = setTimeout(() => {
+        syncSaveTimer = null;
+        void api
+          .syncStateSave({
+            version: 0,
+            workspaces_json: JSON.stringify(ws),
+            workspace_dirs_json: JSON.stringify(dirs),
+            active_workspace: activeWorkspace(),
+            read_cursors_json: "{}",
+          })
+          .catch(() => {});
+      }, 400);
+    },
+  );
+
+  // One-time initial cross-device sync bootstrap
+  createEffect(
+    () => true,
+    () => {
+      void api
+        .syncStateGet()
+        .then((remote) => {
+          if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
+            applyRemoteSyncState(JSON.stringify(remote));
+          }
+          syncBootstrapped = true;
+          const ws = workspaces();
+          const dirs = workspaceDirs();
+          const sig = JSON.stringify({ ws, dirs });
+          lastSyncedSig = sig;
+          void api
+            .syncStateSave({
+              version: remote.version,
+              workspaces_json: JSON.stringify(ws),
+              workspace_dirs_json: JSON.stringify(dirs),
+              active_workspace: activeWorkspace(),
+              read_cursors_json: "{}",
+            })
+            .catch(() => {});
+        })
+        .catch(() => {
+          syncBootstrapped = true;
+        });
+    },
+  );
 
   const openProjectCreator = (initialTab: "open" | "create" = "open") => {
     setWsMenuOpen(false);
@@ -2103,6 +2187,17 @@ export function App() {
           const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
           if (ev.kind === "config_reloaded") {
             void api.providers().then((p) => setProviders(p)).catch(() => {});
+            return;
+          }
+          if (ev.kind === "sync_state") {
+            applyRemoteSyncState(ev.text);
+            return;
+          }
+          if (ev.kind === "device_paired") {
+            showToast(`Paired device: ${ev.text || "Phone"}`);
+            return;
+          }
+          if (ev.kind === "device_revoked") {
             return;
           }
           setDetailsMap((prev) => {
@@ -4965,6 +5060,17 @@ export function App() {
           </button>
           <button
             type="button"
+            class={`chrome-btn icon-only ${connectModalOpen() ? "active" : ""}`}
+            onClick={() => {
+              setNewMenuOpen(false);
+              setConnectModalOpen((v) => !v);
+            }}
+            title="Duet Connect — Pair Phone & Live Sync"
+          >
+            <IconSmartphone size={14} />
+          </button>
+          <button
+            type="button"
             class={`chrome-btn icon-only ${settingsOpen() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
@@ -6199,6 +6305,7 @@ export function App() {
         onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
         onOpenProjectCreator={() => openProjectCreator("open")}
         onOpenImport={() => openImportModal()}
+        onOpenConnect={() => setConnectModalOpen(true)}
         onReopenClosed={() => reopenLastClosed()}
         onShowShortcuts={() => setShortcutsOpen(true)}
         onJumpAttention={() => jumpToNextAttention()}
@@ -6325,6 +6432,12 @@ export function App() {
         onMcpsImported={(count) => {
           showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
         }}
+      />
+
+      <ConnectModal
+        open={connectModalOpen()}
+        onClose={() => setConnectModalOpen(false)}
+        onToast={(msg) => showToast(msg)}
       />
 
       <SettingsModal

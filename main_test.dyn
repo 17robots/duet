@@ -143,3 +143,29 @@ fn test_import_parsers() {
   )
   testing.expect(bytes.equal(res_sid, "sess-abc-123"), "T3 resume cursor should prefer resume field")
 }
+
+fn test_connect_pairing_helpers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  code := generate_pairing_code(arena)
+  testing.expect(code.len == 9 && code[4] == '-', "pairing code should have XXXX-XXXX format")
+
+  tok := generate_random_hex(arena, 32)
+  testing.expect(tok.len == 64, "32 random bytes should encode to 64 hex chars")
+
+  net_info := ConnectNetworkInfo{
+    host_name: "arch-desktop",
+    tailscale_online: true,
+    tailscale_ip: "100.117.224.103",
+    tailscale_dns: "arch-desktop.tail.ts.net",
+    lan_ip: "172.16.1.113",
+  }
+  urls := build_connect_urls(arena, &net_info, 4321, "")
+  testing.expect(urls.len == 3, "should build tailscale IP, MagicDNS, and LAN URLs")
+  testing.expect(bytes.equal(urls[0], "http://100.117.224.103:4321"), "Tailscale IP should be prioritized first")
+
+  pairing := build_active_pairing(arena, "arch-desktop", urls, code, 1800000000000)
+  testing.expect(bytes.contains(pairing.qr_payload, code), "QR payload should include pairing code")
+  testing.expect(bytes.contains(pairing.qr_payload, "100.117.224.103:4321"), "QR payload should include Tailscale URL")
+}
