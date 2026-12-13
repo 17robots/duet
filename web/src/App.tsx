@@ -2926,11 +2926,10 @@ export function App() {
                                 setZenFocusMode(false);
                                 closePane(col().id, rid(), ws());
                               }}
-                              onExited={() =>
-                                setTerminalsMap((prev) =>
-                                  prev[rid()] ? { ...prev, [rid()]: { ...prev[rid()], exited: true } } : prev,
-                                )
-                              }
+                              onExited={() => {
+                                setZenFocusMode(false);
+                                closePane(col().id, rid(), ws());
+                              }}
                             />
                           )}
                         </Show>
