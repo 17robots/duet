@@ -7,21 +7,31 @@
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#0b0d12",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0b0d12"
+    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.duet.mobile",
       "infoPlist": {
         "NSCameraUsageDescription": "Scan QR codes from duet Desktop to securely pair your phone.",
+        "NSMicrophoneUsageDescription": "Record voice prompts to send to your duet agents.",
+        "NSPhotoLibraryUsageDescription": "Attach screenshots and images to duet threads.",
         "NSLocalNetworkUsageDescription": "Connect to duet Desktop over local Wi-Fi or Tailscale."
       }
     },
     "android": {
       "package": "com.duet.mobile",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0b0d12"
       },
       "permissions": [
         "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
         "android.permission.INTERNET"
       ]
     },
@@ -30,6 +40,18 @@
         "expo-camera",
         {
           "cameraPermission": "Allow Duet to scan pairing QR codes from your desktop."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Duet to attach screenshots and photos to threads."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#6ea8fe"
         }
       ],
       "expo-secure-store"

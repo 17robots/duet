@@ -8,6 +8,8 @@ use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/thread"
+use "std/thread/posix"
 use "std/time"
 
 extern fn connect_getpeername "getpeername"(fd: i32, addr: *u8, addrlen: *u32) i32
@@ -347,5 +349,327 @@ fn claim_pairing(
     host_name: net_info.host_name,
     primary_url: primary,
     urls: urls,
+  }
+}
+
+// ============================================================
+// EXPO PUSH NOTIFICATIONS (ASYNC, NON-BLOCKING)
+// ============================================================
+struct ExpoPushMessage {
+  to: []const u8,
+  title: []const u8,
+  body: []const u8,
+  sound: []const u8,
+}
+
+struct PushWorkerArgs {
+  arena: *mem.Arena,
+  payload_json: []const u8,
+}
+
+fn push_worker_entry(args: *PushWorkerArgs) {
+  arena := args.arena
+  defer mem.arena_release(arena)
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return }
+  argv: [11][]const u8 = [
+    curl,
+    "-sS",
+    "--max-time",
+    "6",
+    "-X",
+    "POST",
+    "-H",
+    "Content-Type: application/json",
+    "-d",
+    args.payload_json,
+    "https://exp.host/--/api/v2/push/send",
+  ]
+  _ = run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+}
+
+fn fire_mobile_push(eng: *Engine, event_kind: []const u8, run: *const RunRecord) {
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  tokens := list_active_push_tokens_db(eng, scratch)
+  if tokens.len == 0 { return }
+
+  title: []const u8 = "duet"
+  if bytes.equal(event_kind, "completed") {
+    title = "duet · Thread finished"
+  } else if bytes.equal(event_kind, "failed") {
+    title = "duet · Thread failed"
+  } else if bytes.equal(event_kind, "approval") {
+    title = "duet · Approval needed"
+  } else if bytes.equal(event_kind, "rate_limited") {
+    title = "duet · Rate limited"
+  }
+
+  label := run.title
+  if label.len == 0 { label = run.workflow_name }
+  if label.len == 0 { label = "Thread" }
+  ws := run.workspace
+  if ws.len == 0 { ws = "home" }
+  body_txt := strings.format(scratch, "/{}: {}", ws, label)
+
+  msgs := mem.push_array<ExpoPushMessage>(scratch, tokens.len)
+  for tok, i in tokens {
+    msgs[i] = ExpoPushMessage{
+      to: tok,
+      title: title,
+      body: body_txt,
+      sound: "default",
+    }
+  }
+  empty_b: []u8
+  encoded := json.marshal<[]ExpoPushMessage>(scratch, msgs) catch { break empty_b }
+  if encoded.len == 0 { return }
+
+  w_arena := mem.arena_alloc(0)
+  wargs := mem.push<PushWorkerArgs>(w_arena)
+  wargs.* = PushWorkerArgs{
+    arena: w_arena,
+    payload_json: strings.clone(w_arena, encoded),
+  }
+  _ = posix.spawn<PushWorkerArgs>(w_arena, push_worker_entry, wargs, thread.SpawnOptions{}) catch {
+    mem.arena_release(w_arena)
+    return
+  }
+}
+
+// ============================================================
+// ONE-CLICK TAILSCALE SERVE / FUNNEL HTTPS
+// ============================================================
+fn toggle_tailscale_serve(
+  eng: *Engine,
+  arena: *mem.Arena,
+  port: u16,
+  bind_all: bool,
+  mode: []const u8,
+) TailscaleServeResponse {
+  empty_b: []u8
+  ts_bin := process.find_executable(arena, "tailscale") catch { break empty_b }
+  if ts_bin.len == 0 {
+    return TailscaleServeResponse{
+      ok: false,
+      mode: mode,
+      error: "tailscale CLI not found on PATH",
+      status: build_connect_status(eng, arena, port, bind_all),
+    }
+  }
+  net_info := detect_connect_network(arena)
+  target := strings.format(arena, "http://127.0.0.1:{}", port)
+
+  if bytes.equal(mode, "off") {
+    argv: [3][]const u8 = [ts_bin, "serve", "reset"]
+    cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+      return TailscaleServeResponse{
+        ok: false,
+        mode: mode,
+        error: "Failed running `tailscale serve reset`",
+        status: build_connect_status(eng, arena, port, bind_all),
+      }
+    }
+    set_kv_setting_db(eng, "connect_public_url", "")
+    return TailscaleServeResponse{
+      ok: cap.exit.code == 0,
+      mode: "off",
+      url: "",
+      output: bytes.trim(cap.output),
+      error: bytes.trim(cap.errors),
+      status: build_connect_status(eng, arena, port, bind_all),
+    }
+  }
+
+  subcmd: []const u8 = "serve"
+  if bytes.equal(mode, "funnel") { subcmd = "funnel" }
+  argv: [5][]const u8 = [ts_bin, subcmd, "--bg", "--https=443", target]
+  cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+    return TailscaleServeResponse{
+      ok: false,
+      mode: subcmd,
+      error: strings.format(arena, "Failed running `tailscale {}`", subcmd),
+      status: build_connect_status(eng, arena, port, bind_all),
+    }
+  }
+  if cap.exit.code != 0 {
+    err_msg := bytes.trim(cap.errors)
+    if err_msg.len == 0 { err_msg = bytes.trim(cap.output) }
+    if err_msg.len == 0 { err_msg = "Tailscale serve returned non-zero exit code" }
+    return TailscaleServeResponse{
+      ok: false,
+      mode: subcmd,
+      output: bytes.trim(cap.output),
+      error: err_msg,
+      status: build_connect_status(eng, arena, port, bind_all),
+    }
+  }
+
+  https_url: []const u8 = ""
+  if net_info.tailscale_dns.len > 0 {
+    https_url = strings.format(arena, "https://{}", net_info.tailscale_dns)
+    set_kv_setting_db(eng, "connect_public_url", https_url)
+  }
+  return TailscaleServeResponse{
+    ok: true,
+    mode: subcmd,
+    url: https_url,
+    output: bytes.trim(cap.output),
+    status: build_connect_status(eng, arena, port, bind_all),
+  }
+}
+
+// ============================================================
+// DESKTOP-TO-DESKTOP / VPS LINKED HOSTS
+// ============================================================
+fn pair_remote_duet_host(
+  eng: *Engine,
+  arena: *mem.Arena,
+  req: *const PairRemoteHostRequest,
+) PairRemoteHostResponse {
+  url := trim_trailing_slash(bytes.trim(req.url))
+  code := bytes.trim(req.code)
+  if url.len == 0 || code.len == 0 {
+    return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
+  }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 {
+    return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" }
+  }
+  my_name := read_hostname(arena)
+  claim_body := json.marshal<ClaimPairingRequest>(arena, ClaimPairingRequest{
+    code: code,
+    device_name: my_name,
+    platform: "desktop",
+  }) catch { break empty_b }
+
+  endpoint := strings.format(arena, "{}/api/connect/claim", url)
+  argv: [11][]const u8 = [
+    curl,
+    "-sS",
+    "--max-time",
+    "8",
+    "-X",
+    "POST",
+    "-H",
+    "Content-Type: application/json",
+    "-d",
+    claim_body,
+    endpoint,
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch {
+    return PairRemoteHostResponse{ ok: false, error: "Could not reach remote duet host" }
+  }
+  if cap.exit.code != 0 || cap.output.len == 0 {
+    return PairRemoteHostResponse{ ok: false, error: "Connection to remote duet host failed" }
+  }
+  claimed := json.unmarshal<ClaimPairingResponse>(arena, cap.output) catch {
+    return PairRemoteHostResponse{ ok: false, error: "Invalid response from remote duet host" }
+  }
+  if !claimed.ok || claimed.token.len == 0 {
+    err := claimed.error
+    if err.len == 0 { err = "Remote pairing code rejected" }
+    return PairRemoteHostResponse{ ok: false, error: err }
+  }
+
+  host_name := bytes.trim(req.name)
+  if host_name.len == 0 { host_name = claimed.host_name }
+  if host_name.len == 0 { host_name = url }
+  host_id := strings.format(arena, "remote-{}", generate_random_hex(arena, 6))
+  if !upsert_linked_host_db(eng, host_id, host_name, url, claimed.token) {
+    return PairRemoteHostResponse{ ok: false, error: "Failed saving linked host" }
+  }
+
+  // Also register in Connections (kind=remote) so Handoff works seamlessly
+  conn_req := UpsertConnectionRequest{
+    kind: "remote",
+    name: host_name,
+    enabled: true,
+    endpoint: url,
+    scope: "global",
+  }
+  _ = upsert_connection_db(eng, arena, &conn_req) catch {
+    break ConnectionRecord{}
+  }
+
+  return PairRemoteHostResponse{
+    ok: true,
+    host: LinkedRemoteHost{
+      id: host_id,
+      name: host_name,
+      url: url,
+      created_at: unix_ms(),
+    },
+  }
+}
+
+fn launch_on_remote_host(
+  eng: *Engine,
+  arena: *mem.Arena,
+  host_id: []const u8,
+  req: *const RemoteLaunchRequest,
+) RemoteLaunchResponse {
+  url: []const u8 = ""
+  tok := get_linked_host_token_db(eng, arena, host_id, &url)
+  if tok.len == 0 || url.len == 0 {
+    return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
+  }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 {
+    return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" }
+  }
+  ws := bytes.trim(req.workspace)
+  if ws.len == 0 { ws = "home" }
+  body := json.marshal<CreateRunRequest>(arena, CreateRunRequest{
+    workspace: ws,
+    workflow: "quick",
+    prompt: req.prompt,
+    provider: req.provider,
+    model: req.model,
+    cwd: ".",
+    thread_kind: "main",
+    mode: "default",
+  }) catch { break empty_b }
+
+  endpoint := strings.format(arena, "{}/api/runs", url)
+  auth_hdr := strings.format(arena, "Authorization: Bearer {}", tok)
+  argv: [13][]const u8 = [
+    curl,
+    "-sS",
+    "--max-time",
+    "10",
+    "-X",
+    "POST",
+    "-H",
+    "Content-Type: application/json",
+    "-H",
+    auth_hdr,
+    "-d",
+    body,
+    endpoint,
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch {
+    return RemoteLaunchResponse{ ok: false, error: "Failed connecting to remote host" }
+  }
+  if cap.exit.code != 0 || cap.output.len == 0 {
+    return RemoteLaunchResponse{ ok: false, error: "Remote launch request failed" }
+  }
+  root := json.parse(arena, cap.output) catch nil
+  if root == nil || !json.is_object(root) {
+    return RemoteLaunchResponse{ ok: false, error: "Unexpected response from remote host" }
+  }
+  err_str := json_str(root, "error")
+  if err_str.len > 0 {
+    return RemoteLaunchResponse{ ok: false, error: err_str }
+  }
+  run_obj := json.object_get(root, "run")
+  rid := json_str(run_obj, "id")
+  return RemoteLaunchResponse{
+    ok: rid.len > 0,
+    remote_run_id: rid,
+    remote_url: url,
   }
 }

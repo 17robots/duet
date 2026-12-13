@@ -166,13 +166,18 @@ fn step_worker_entry(args: *StepExecArgs) {
 
     resume_id: []const u8 = ""
     if has_native_resume { resume_id = run.session_id }
+    eff_mode := run.interaction_mode
+    // Once the user approves the execution step of a Plan-mode thread, unlock edits!
+    if bytes.equal(eff_mode, "plan") && bytes.equal(step.step_id, "execute") {
+      eff_mode = "default"
+    }
     res := execute_step_adapter(
       arena,
       eng,
       run_id,
       resume_id,
       run.effort,
-      run.interaction_mode,
+      eff_mode,
       &step,
       rendered_prompt,
       rendered_command,
@@ -193,6 +198,7 @@ fn step_worker_entry(args: *StepExecArgs) {
       emit_event(eng, run_id, step_id, "rate_limited", res.error)
       run_after := get_run(eng, arena, run_id) catch { return }
       fire_webhooks(eng, "rate_limited", &run_after)
+      fire_mobile_push(eng, "rate_limited", &run_after)
       return
     }
     if is_run_cancelled(eng, run_id) {
@@ -331,7 +337,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
           has_end = false
           break RunRecord{}
         }
-        if has_end { fire_webhooks(eng, "failed", &r_end) }
+        if has_end {
+          fire_webhooks(eng, "failed", &r_end)
+          fire_mobile_push(eng, "failed", &r_end)
+        }
       } else {
         update_run_status(eng, run_id, "completed", "", true)
         emit_event(eng, run_id, "", "run_completed", "Run completed")
@@ -340,7 +349,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
           has_end = false
           break RunRecord{}
         }
-        if has_end { fire_webhooks(eng, "completed", &r_end) }
+        if has_end {
+          fire_webhooks(eng, "completed", &r_end)
+          fire_mobile_push(eng, "completed", &r_end)
+        }
       }
       if run.parent_run_id.len > 0 {
         emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
@@ -356,7 +368,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
           has_ap = false
           break RunRecord{}
         }
-        if has_ap { fire_webhooks(eng, "approval", &r_ap) }
+        if has_ap {
+          fire_webhooks(eng, "approval", &r_ap)
+          fire_mobile_push(eng, "approval", &r_ap)
+        }
       }
     } else if !bytes.equal(run.status, "running") {
       update_run_status(eng, run_id, "running", "", false)
@@ -431,26 +446,65 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
       }
     }
   } else {
-    // Zero-config quick run: single agent step with chosen/default provider.
+    // Zero-config quick run: single agent step, or 2-step Plan -> Approval -> Execute when mode == "plan".
     prov := req.provider
     if prov.len == 0 { prov = eng.config.default_provider }
-    steps = mem.push_array<StepRecord>(arena, 1)
     empty_needs: [][]const u8
-    steps[0] = StepRecord{
-      run_id: run_id,
-      step_id: "main",
-      title: "Agent",
-      kind: "agent",
-      provider: prov,
-      model: req.model,
-      needs: empty_needs,
-      prompt: "{{input}}",
-      status: "pending",
-      approval_required: false,
-      approved: true,
-      retry_max: 0,
-      attempt: 0,
-      seq: 0,
+    if bytes.equal(req.mode, "plan") {
+      steps = mem.push_array<StepRecord>(arena, 2)
+      steps[0] = StepRecord{
+        run_id: run_id,
+        step_id: "plan",
+        title: "Proposed Plan",
+        kind: "agent",
+        provider: prov,
+        model: req.model,
+        needs: empty_needs,
+        prompt: "{{input}}",
+        system: "Produce a crisp, actionable implementation plan first without editing files. The user will review and approve before implementation.",
+        status: "pending",
+        approval_required: false,
+        approved: true,
+        retry_max: 0,
+        attempt: 0,
+        seq: 0,
+      }
+      exec_needs := mem.push_array<[]const u8>(arena, 1)
+      exec_needs[0] = "plan"
+      steps[1] = StepRecord{
+        run_id: run_id,
+        step_id: "execute",
+        title: "Execute Plan",
+        kind: "agent",
+        provider: prov,
+        model: req.model,
+        needs: exec_needs,
+        prompt: "The user approved your plan. Now implement the approved plan cleanly and verify all changes.\n\nOriginal request:\n{{input}}\n\nApproved plan:\n{{steps.plan.output}}",
+        status: "pending",
+        approval_required: true,
+        approved: false,
+        retry_max: 0,
+        attempt: 0,
+        seq: 1,
+      }
+    } else {
+      steps = mem.push_array<StepRecord>(arena, 1)
+      steps[0] = StepRecord{
+        run_id: run_id,
+        step_id: "main",
+        title: "Agent",
+        kind: "agent",
+        provider: prov,
+        model: req.model,
+        needs: empty_needs,
+        prompt: "{{input}}",
+        status: "pending",
+        approval_required: false,
+        approved: true,
+        retry_max: 0,
+        attempt: 0,
+        seq: 0,
+      }
     }
   }
 

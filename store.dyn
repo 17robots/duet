@@ -220,10 +220,23 @@ fn init_engine(
       name TEXT NOT NULL,
       platform TEXT NOT NULL DEFAULT 'mobile',
       token TEXT NOT NULL UNIQUE,
+      push_token TEXT NOT NULL DEFAULT '',
       last_ip TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       last_seen_at INTEGER NOT NULL,
       revoked INTEGER NOT NULL DEFAULT 0
+    );`,
+    schema_buf[..],
+  )
+  sqlite.execute(db, "ALTER TABLE paired_devices ADD COLUMN push_token TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS linked_hosts (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      token TEXT NOT NULL,
+      created_at INTEGER NOT NULL
     );`,
     schema_buf[..],
   )
@@ -2555,4 +2568,108 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
     read_cursors_json: read_json,
     updated_at: now,
   }
+}
+
+fn save_device_push_token_db(eng: *Engine, bearer_token: []const u8, push_token: []const u8) bool {
+  if bearer_token.len < 16 || push_token.len == 0 { return false }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE paired_devices SET push_token = ?1 WHERE token = ?2 AND revoked = 0",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, push_token, bearer_token) catch { return false }
+  return true
+}
+
+fn list_active_push_tokens_db(eng: *Engine, arena: *mem.Arena) [][]const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<[]const u8>(arena, 32)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT DISTINCT push_token FROM paired_devices WHERE revoked = 0 AND push_token != '' LIMIT 32",
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    tok := sqlite.text(arena, &stmt, 0)
+    if tok.len > 0 {
+      buf[cnt] = tok
+      cnt += 1
+    }
+  }
+  return buf[..cnt]
+}
+
+fn upsert_linked_host_db(eng: *Engine, id: []const u8, name: []const u8, url: []const u8, token: []const u8) bool {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    `INSERT INTO linked_hosts(id, name, url, token, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, token=excluded.token`,
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id, name, url, token, now) catch { return false }
+  return true
+}
+
+fn list_linked_hosts_db(eng: *Engine, arena: *mem.Arena) []LinkedRemoteHost {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<LinkedRemoteHost>(arena, 32)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, name, url, created_at FROM linked_hosts ORDER BY created_at DESC LIMIT 32",
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = LinkedRemoteHost{
+      id: sqlite.text(arena, &stmt, 0),
+      name: sqlite.text(arena, &stmt, 1),
+      url: sqlite.text(arena, &stmt, 2),
+      created_at: sqlite.integer(&stmt, 3),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn get_linked_host_token_db(eng: *Engine, arena: *mem.Arena, id: []const u8, out_url: *[]const u8) []const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT url, token FROM linked_hosts WHERE id = ?1 LIMIT 1") catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, id) catch { return "" }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    out_url.* = sqlite.text(arena, &stmt, 0)
+    return sqlite.text(arena, &stmt, 1)
+  }
+  return ""
+}
+
+fn delete_linked_host_db(eng: *Engine, id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "DELETE FROM linked_hosts WHERE id = ?1") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id) catch { return false }
+  return true
 }

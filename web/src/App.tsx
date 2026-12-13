@@ -3607,7 +3607,26 @@ export function App() {
                               onExpel={() => expelPane(col().id, rid(), ws())}
                               onSpawnChatWithPrompt={(prompt) => {
                                 setZenFocusMode(false);
-                                spawnDraftColumn("quick", ws(), prompt);
+                                // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
+                                const wsCols = columnsByWs()[ws()] ?? [];
+                                const targetRunId = wsCols
+                                  .flatMap((c) => c.runIds)
+                                  .find((id) => !isVirtualPaneId(id));
+                                if (targetRunId) {
+                                  void api
+                                    .steerRun(
+                                      targetRunId,
+                                      prompt,
+                                      wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                    )
+                                    .then(() => {
+                                      showToast("Sent diff review comment to active thread");
+                                      void ensureRunDetail(targetRunId);
+                                    })
+                                    .catch(() => spawnDraftColumn("quick", ws(), prompt));
+                                } else {
+                                  spawnDraftColumn("quick", ws(), prompt);
+                                }
                               }}
                               onClosePane={() => {
                                 setZenFocusMode(false);
@@ -3642,7 +3661,26 @@ export function App() {
                               onExpel={() => expelPane(col().id, rid(), ws())}
                               onSpawnChatWithPrompt={(prompt) => {
                                 setZenFocusMode(false);
-                                spawnDraftColumn("quick", ws(), prompt);
+                                // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
+                                const wsCols = columnsByWs()[ws()] ?? [];
+                                const targetRunId = wsCols
+                                  .flatMap((c) => c.runIds)
+                                  .find((id) => !isVirtualPaneId(id));
+                                if (targetRunId) {
+                                  void api
+                                    .steerRun(
+                                      targetRunId,
+                                      prompt,
+                                      wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                    )
+                                    .then(() => {
+                                      showToast("Sent diff review comment to active thread");
+                                      void ensureRunDetail(targetRunId);
+                                    })
+                                    .catch(() => spawnDraftColumn("quick", ws(), prompt));
+                                } else {
+                                  spawnDraftColumn("quick", ws(), prompt);
+                                }
                               }}
                               onClosePane={() => {
                                 setZenFocusMode(false);

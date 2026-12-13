@@ -25,10 +25,13 @@ import type {
   JjStatusResponse,
   LabLanguageInfo,
   LabRunResponse,
+  LinkedRemoteHost,
+  PairRemoteHostResponse,
   PrDetailResponse,
   PrListResponse,
   ProviderMutationResponse,
   ProviderStatus,
+  RemoteLaunchResponse,
   RunDetailResponse,
   RunExportResponse,
   RunRecord,
@@ -41,6 +44,7 @@ import type {
   SkillInfo,
   SkillReadResponse,
   SyncStatePayload,
+  TailscaleServeResponse,
   TerminalInfo,
   UploadResponse,
   UsageSummaryResponse,
@@ -552,6 +556,34 @@ export const api = {
     jsonFetch<ConnectStatusResponse>("/api/connect/public-url", {
       method: "POST",
       body: JSON.stringify({ public_url }),
+    }),
+  connectTailscaleServe: (mode: "serve" | "funnel" | "off") =>
+    jsonFetch<TailscaleServeResponse>("/api/connect/tailscale-serve", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  connectRemotesList: () => jsonFetch<LinkedRemoteHost[]>("/api/connect/remotes"),
+  connectRemotesPair: (payload: { url: string; code: string; name?: string }) =>
+    jsonFetch<PairRemoteHostResponse>("/api/connect/remotes/pair", {
+      method: "POST",
+      body: JSON.stringify({ url: payload.url, code: payload.code, name: payload.name ?? "" }),
+    }),
+  connectRemotesDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/connect/remotes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  connectRemotesLaunch: (
+    id: string,
+    payload: { workspace?: string; prompt: string; provider?: string; model?: string },
+  ) =>
+    jsonFetch<RemoteLaunchResponse>(`/api/connect/remotes/${encodeURIComponent(id)}/launch`, {
+      method: "POST",
+      body: JSON.stringify({
+        workspace: payload.workspace ?? "home",
+        prompt: payload.prompt,
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+      }),
     }),
   syncStateGet: () => jsonFetch<SyncStatePayload>("/api/sync/state"),
   syncStateSave: (payload: Omit<SyncStatePayload, "updated_at">) =>

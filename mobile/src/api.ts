@@ -1,10 +1,15 @@
 import type {
   BootstrapResponse,
   EventRecord,
+  GitOverviewResponse,
   PairedHost,
+  PrListResponse,
   RunDetailResponse,
   RunRecord,
   SyncStatePayload,
+  TerminalInfo,
+  UploadResponse,
+  VoiceTranscribeResponse,
 } from "./types";
 
 async function hostFetch<T>(
@@ -42,6 +47,7 @@ export const duetApi = {
       model?: string;
       cwd?: string;
       effort?: string;
+      mode?: string;
     },
   ) =>
     hostFetch<RunDetailResponse>(host, "/api/runs", {
@@ -58,7 +64,7 @@ export const duetApi = {
         role: "",
         use_worktree: false,
         effort: payload.effort ?? "",
-        mode: "default",
+        mode: payload.mode ?? "default",
       }),
     }),
   steerRun: (
@@ -104,7 +110,131 @@ export const duetApi = {
       `/api/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/retry`,
       { method: "POST", body: "{}" },
     ),
+  rewindRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/rewind`, {
+      method: "POST",
+      body: JSON.stringify({ op_id: "" }),
+    }),
+  registerPushToken: (host: PairedHost, push_token: string) =>
+    hostFetch<{ ok: boolean }>(host, "/api/connect/push-token", {
+      method: "POST",
+      body: JSON.stringify({ push_token }),
+    }),
+  uploadImage: (host: PairedHost, name: string, data_base64: string) =>
+    hostFetch<UploadResponse>(host, "/api/uploads", {
+      method: "POST",
+      body: JSON.stringify({ name, data_base64 }),
+    }),
+  transcribeVoice: (host: PairedHost, mime_type: string, data_base64: string) =>
+    hostFetch<VoiceTranscribeResponse>(host, "/api/voice/transcribe", {
+      method: "POST",
+      body: JSON.stringify({ mime_type, data_base64 }),
+    }),
+  gitOverview: (host: PairedHost, dir = ".") =>
+    hostFetch<GitOverviewResponse>(host, `/api/git/overview?dir=${encodeURIComponent(dir)}`),
+  gitFileDiff: (host: PairedHost, dir: string, path: string) =>
+    hostFetch<{ diff: string }>(
+      host,
+      `/api/git/diff?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(path)}`,
+    ),
+  vcsCommit: (host: PairedHost, cwd: string, message: string) =>
+    hostFetch<{ ok: boolean; output: string; error: string }>(host, "/api/vcs/commit", {
+      method: "POST",
+      body: JSON.stringify({ cwd, message }),
+    }),
+  prsList: (host: PairedHost, dir = ".") =>
+    hostFetch<PrListResponse>(host, `/api/prs?dir=${encodeURIComponent(dir)}`),
+  createTerminal: (host: PairedHost, cwd = ".") =>
+    hostFetch<TerminalInfo>(host, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd, cols: 80, rows: 24, ssh_target: "" }),
+    }),
+  terminalInput: (host: PairedHost, id: string, data: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    }),
+  deleteTerminal: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };
+
+export function subscribeTerminalStream(
+  host: PairedHost,
+  termId: string,
+  handlers: {
+    onChunk: (data: string) => void;
+    onExit: (code: number) => void;
+  },
+): () => void {
+  let closed = false;
+  const req = new XMLHttpRequest();
+  let offset = 0;
+  let buffer = "";
+
+  const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(
+    termId,
+  )}/stream?token=${encodeURIComponent(host.token)}`;
+  req.open("GET", url, true);
+  req.setRequestHeader("Authorization", `Bearer ${host.token}`);
+  req.setRequestHeader("Accept", "text/event-stream");
+
+  const flush = () => {
+    const text = req.responseText || "";
+    if (text.length <= offset) return;
+    buffer += text.slice(offset);
+    offset = text.length;
+
+    let sep = buffer.indexOf("\n\n");
+    while (sep >= 0) {
+      const block = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      sep = buffer.indexOf("\n\n");
+
+      let evName = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of block.split("\n")) {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) evName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      if (dataLines.length === 0) continue;
+      try {
+        const parsed = JSON.parse(dataLines.join("\n"));
+        if (evName === "chunk" && typeof parsed.data === "string") {
+          handlers.onChunk(parsed.data);
+        } else if (evName === "exit") {
+          handlers.onExit(Number(parsed.code ?? 0));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  req.onprogress = () => {
+    if (!closed) flush();
+  };
+  req.onreadystatechange = () => {
+    if (!closed && (req.readyState === 3 || req.readyState === 4)) flush();
+  };
+  try {
+    req.send();
+  } catch {
+    // ignore
+  }
+
+  return () => {
+    closed = true;
+    try {
+      req.abort();
+    } catch {
+      // ignore
+    }
+  };
+}
 
 /**
  * Native React Native SSE subscriber using incremental XMLHttpRequest progress.

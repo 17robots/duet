@@ -16,7 +16,10 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, subscribeDuetStream } from "./api";
 import { ConnectScreen } from "./ConnectScreen";
+import { DiffScreen } from "./DiffScreen";
 import { loadPairedHosts, pickReachableUrl, savePairedHosts } from "./hosts";
+import { notifyLocalEvent, registerPushForHost } from "./notifications";
+import { TerminalScreen } from "./TerminalScreen";
 import { COLORS } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
 import type {
@@ -26,7 +29,7 @@ import type {
   RunRecord,
 } from "./types";
 
-type TabId = "inbox" | "projects" | "connect";
+type TabId = "inbox" | "projects" | "diff" | "terminal" | "connect";
 
 function formatAgo(ms: number): string {
   if (!ms || ms <= 0) return "";
@@ -63,6 +66,7 @@ function DuetMobileInner() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeWs, setComposeWs] = useState("home");
   const [composeProvider, setComposeProvider] = useState("");
+  const [composeMode, setComposeMode] = useState<"default" | "plan" | "auto">("default");
   const [composePrompt, setComposePrompt] = useState("");
   const [composeSending, setComposeSending] = useState(false);
 
@@ -137,13 +141,14 @@ function DuetMobileInner() {
     [activeHost],
   );
 
-  // Bootstrap + Live SSE stream whenever activeHost changes
+  // Bootstrap + Push Registration + Live SSE stream whenever activeHost changes
   useEffect(() => {
     if (!activeHost) {
       setConnected(false);
       return;
     }
     void fetchHostData(activeHost);
+    void registerPushForHost(activeHost);
 
     const unsubscribe = subscribeDuetStream(activeHost, {
       onStatus: (ok) => setConnected(ok),
@@ -185,6 +190,19 @@ function DuetMobileInner() {
             ev.kind === "command" ||
             ev.kind === "log";
           if (!isDelta) {
+            if (
+              ev.kind === "run_completed" ||
+              ev.kind === "approval_needed" ||
+              ev.kind === "run_failed"
+            ) {
+              const title =
+                ev.kind === "approval_needed"
+                  ? "duet · Approval Needed"
+                  : ev.kind === "run_failed"
+                    ? "duet · Thread Failed"
+                    : "duet · Thread Complete";
+              void notifyLocalEvent(title, ev.text || "Tap to view in duet");
+            }
             void duetApi
               .runs(activeHost)
               .then((list) =>
@@ -246,6 +264,7 @@ function DuetMobileInner() {
         prompt: composePrompt.trim(),
         provider: composeProvider || defaultProvider,
         cwd,
+        mode: composeMode,
       });
       setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
       setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
@@ -522,7 +541,26 @@ function DuetMobileInner() {
             </ScrollView>
           ) : null}
 
-          {/* Tab 3: Connect & Devices */}
+          {/* Tab 3: Diff & Git/jj Review */}
+          {tab === "diff" && activeHost ? (
+            <DiffScreen
+              host={activeHost}
+              workspaces={allWorkspaces}
+              workspaceDirs={workspaceDirs}
+              initialWorkspace={selectedWsFilter || undefined}
+            />
+          ) : null}
+
+          {/* Tab 4: Live Desktop Terminal */}
+          {tab === "terminal" && activeHost ? (
+            <TerminalScreen
+              host={activeHost}
+              workspaces={allWorkspaces}
+              workspaceDirs={workspaceDirs}
+            />
+          ) : null}
+
+          {/* Tab 5: Connect & Devices */}
           {tab === "connect" ? (
             <ConnectScreen
               hosts={hosts}
@@ -546,7 +584,7 @@ function DuetMobileInner() {
           ) : null}
 
           {/* Floating Compose Button */}
-          {activeHost && tab !== "connect" ? (
+          {activeHost && (tab === "inbox" || tab === "projects") ? (
             <Pressable
               style={styles.fab}
               onPress={() => {
@@ -565,6 +603,8 @@ function DuetMobileInner() {
               [
                 { id: "inbox", label: "Inbox" },
                 { id: "projects", label: "Projects" },
+                { id: "diff", label: "Diff" },
+                { id: "terminal", label: "Shell" },
                 { id: "connect", label: "Connect" },
               ] as const
             ).map((t) => (
@@ -633,6 +673,27 @@ function DuetMobileInner() {
                   );
                 })}
             </ScrollView>
+
+            <Text style={styles.sheetLabel}>Mode</Text>
+            <View style={{ flexDirection: "row", gap: 7 }}>
+              {(
+                [
+                  { id: "default", label: "Default" },
+                  { id: "plan", label: "Plan + Approve" },
+                  { id: "auto", label: "Auto" },
+                ] as const
+              ).map((m) => (
+                <Pressable
+                  key={m.id}
+                  style={[styles.chip, composeMode === m.id && styles.chipActive]}
+                  onPress={() => setComposeMode(m.id)}
+                >
+                  <Text style={[styles.chipTxt, composeMode === m.id && styles.chipTxtActive]}>
+                    {m.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
 
             <TextInput
               style={styles.sheetInput}

@@ -10178,3 +10178,32 @@ kbd {
   font-family: var(--mono);
   color: var(--text-muted);
 }
+
+.connect-ts-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.connect-remote-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.connect-remote-item {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.connect-remote-item:last-child {
+  border-bottom: none;
+}
+
+.connect-remote-launch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 10px;
+}

@@ -718,6 +718,72 @@ fn api_connect_public_url(response: *http.Response, request: *const http.Request
   try send_json_value<ConnectStatusResponse>(response, 200, res)
 }
 
+fn api_connect_push_token(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RegisterPushTokenRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid push token JSON")
+    return
+  }
+  qbuf: [256]u8
+  bearer := extract_request_device_token(request, qbuf[..])
+  ok := save_device_push_token_db(app.eng, bearer, bytes.trim(req.push_token))
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok })
+}
+
+fn api_connect_tailscale_serve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<TailscaleServeRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid tailscale serve request")
+    return
+  }
+  res := toggle_tailscale_serve(app.eng, arena, app.port, app.bind_all, bytes.trim(req.mode))
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<TailscaleServeResponse>(response, status, res)
+}
+
+fn api_connect_remotes_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  hosts := list_linked_hosts_db(app.eng, arena)
+  try send_json_value<[]LinkedRemoteHost>(response, 200, hosts)
+}
+
+fn api_connect_remotes_pair(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<PairRemoteHostRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid remote pair JSON")
+    return
+  }
+  res := pair_remote_duet_host(app.eng, arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<PairRemoteHostResponse>(response, status, res)
+}
+
+fn api_connect_remotes_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = delete_linked_host_db(app.eng, id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true })
+}
+
+fn api_connect_remotes_launch(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  req := json.unmarshal<RemoteLaunchRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid remote launch JSON")
+    return
+  }
+  res := launch_on_remote_host(app.eng, arena, id, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<RemoteLaunchResponse>(response, status, res)
+}
+
 fn api_sync_state_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1627,9 +1693,9 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   if !ctx.peer.is_loopback && bytes.starts_with(request.path, "/api/") {
     is_public := bytes.equal(request.path, "/api/health") || bytes.equal(request.path, "/api/connect/claim")
     if !is_public {
-      // Only local desktop may mint new pairing codes
-      if bytes.equal(request.path, "/api/connect/pair") {
-        try send_api_error(response, 403, "Pairing codes can only be generated from localhost")
+      // Only local desktop may mint new pairing codes or toggle host Tailscale serve
+      if bytes.equal(request.path, "/api/connect/pair") || bytes.equal(request.path, "/api/connect/tailscale-serve") {
+        try send_api_error(response, 403, "This action can only be run from localhost")
         return
       }
       qbuf: [256]u8
@@ -1694,7 +1760,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [88]http.Route<ServerApp> = [
+  routes: [94]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1703,6 +1769,12 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/connect/claim", api_connect_claim),
     http.delete<ServerApp>("/api/connect/devices/:id", api_connect_device_revoke),
     http.post<ServerApp>("/api/connect/public-url", api_connect_public_url),
+    http.post<ServerApp>("/api/connect/push-token", api_connect_push_token),
+    http.post<ServerApp>("/api/connect/tailscale-serve", api_connect_tailscale_serve),
+    http.get<ServerApp>("/api/connect/remotes", api_connect_remotes_list),
+    http.post<ServerApp>("/api/connect/remotes/pair", api_connect_remotes_pair),
+    http.delete<ServerApp>("/api/connect/remotes/:id", api_connect_remotes_delete),
+    http.post<ServerApp>("/api/connect/remotes/:id/launch", api_connect_remotes_launch),
     http.get<ServerApp>("/api/sync/state", api_sync_state_get),
     http.put<ServerApp>("/api/sync/state", api_sync_state_save),
     http.get<ServerApp>("/api/import/scan", api_import_scan),

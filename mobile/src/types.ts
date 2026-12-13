@@ -108,3 +108,47 @@ export interface ClaimPairingResponse {
   urls: string[];
   error: string;
 }
+
+export interface GitOverviewResponse {
+  is_repo: boolean;
+  branch: string;
+  diff_label: string;
+  diff: string;
+  changed: Array<{ status: string; path: string }>;
+  commits: Array<{ hash: string; subject: string; when: string; author: string }>;
+}
+
+export interface PrListResponse {
+  available: boolean;
+  error: string;
+  prs: Array<{
+    number: number;
+    title: string;
+    state: string;
+    author: string;
+    branch: string;
+    url: string;
+    updated_at: string;
+  }>;
+}
+
+export interface TerminalInfo {
+  id: string;
+  shell: string;
+  cwd: string;
+  exited: boolean;
+}
+
+export interface UploadResponse {
+  ok: boolean;
+  name: string;
+  path: string;
+  url: string;
+}
+
+export interface VoiceTranscribeResponse {
+  ok: boolean;
+  text: string;
+  engine: string;
+  error: string;
+}

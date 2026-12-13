@@ -687,3 +687,32 @@ export interface SyncStatePayload {
   read_cursors_json: string;
   updated_at: number;
 }
+
+export interface TailscaleServeResponse {
+  ok: boolean;
+  mode: string;
+  url: string;
+  output: string;
+  error: string;
+  status: ConnectStatusResponse;
+}
+
+export interface LinkedRemoteHost {
+  id: string;
+  name: string;
+  url: string;
+  created_at: number;
+}
+
+export interface PairRemoteHostResponse {
+  ok: boolean;
+  host: LinkedRemoteHost;
+  error: string;
+}
+
+export interface RemoteLaunchResponse {
+  ok: boolean;
+  remote_run_id: string;
+  remote_url: string;
+  error: string;
+}

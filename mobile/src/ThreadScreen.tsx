@@ -1,4 +1,7 @@
+import { Audio } from "expo-av";
+import * as FileSystem from "expo-file-system";
 import * as Haptics from "expo-haptics";
+import * as ImagePicker from "expo-image-picker";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -30,6 +33,9 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
   const [selectedProvider, setSelectedProvider] = useState("");
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [actionErr, setActionErr] = useState("");
+  const [attachedPrefix, setAttachedPrefix] = useState<string[]>([]);
+  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [transcribing, setTranscribing] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
 
   const run = detail.run;
@@ -54,7 +60,8 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
   }, [detail.steps.length, detail.events.length]);
 
   const sendReply = async () => {
-    const note = replyText.trim();
+    const body = replyText.trim();
+    const note = [...attachedPrefix, body].filter(Boolean).join("\n\n").trim();
     if (!note || sending) return;
     setSending(true);
     setActionErr("");
@@ -65,11 +72,96 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
         provider: selectedProvider || detail.steps[detail.steps.length - 1]?.provider || "",
       });
       setReplyText("");
+      setAttachedPrefix([]);
       onRefresh();
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : "Failed sending message");
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleAttachPhoto = async () => {
+    setActionErr("");
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        setActionErr("Photo library permission denied.");
+        return;
+      }
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        base64: true,
+        quality: 0.8,
+      });
+      if (picked.canceled || !picked.assets?.[0]?.base64) return;
+      const asset = picked.assets[0];
+      const fname = asset.fileName || `photo-${Date.now()}.jpg`;
+      const uploaded = await duetApi.uploadImage(host, fname, asset.base64!);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setAttachedPrefix((prev) => [
+        ...prev,
+        `[Attached image "${uploaded.name}" saved at: ${uploaded.path}]`,
+      ]);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Photo upload failed");
+    }
+  };
+
+  const handleToggleVoice = async () => {
+    setActionErr("");
+    if (recording) {
+      setTranscribing(true);
+      try {
+        await recording.stopAndUnloadAsync();
+        const uri = recording.getURI();
+        setRecording(null);
+        if (!uri) return;
+        const b64 = await FileSystem.readAsStringAsync(uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
+        if (res.ok && res.text?.trim()) {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          setReplyText((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
+        } else {
+          setActionErr(res.error || "No speech transcribed");
+        }
+      } catch (err) {
+        setActionErr(err instanceof Error ? err.message : "Voice transcription failed");
+      } finally {
+        setTranscribing(false);
+      }
+      return;
+    }
+
+    try {
+      const perm = await Audio.requestPermissionsAsync();
+      if (!perm.granted) {
+        setActionErr("Microphone permission denied.");
+        return;
+      }
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: true,
+        playsInSilentModeIOS: true,
+      });
+      const rec = new Audio.Recording();
+      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
+      await rec.startAsync();
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      setRecording(rec);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Could not start recording");
+    }
+  };
+
+  const handleRewind = async () => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      await duetApi.rewindRun(host, run.id);
+      onRefresh();
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Rewind failed");
     }
   };
 
@@ -140,9 +232,14 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
             <Text style={styles.stopTxt}>Stop</Text>
           </Pressable>
         ) : (
-          <Pressable style={styles.settleBtn} onPress={() => void handleSettle()}>
-            <Text style={styles.settleTxt}>{run.settled_at ? "Settled" : "Settle"}</Text>
-          </Pressable>
+          <View style={styles.headRightBtns}>
+            <Pressable style={styles.settleBtn} onPress={() => void handleRewind()}>
+              <Text style={styles.settleTxt}>↶</Text>
+            </Pressable>
+            <Pressable style={styles.settleBtn} onPress={() => void handleSettle()}>
+              <Text style={styles.settleTxt}>{run.settled_at ? "Settled" : "Settle"}</Text>
+            </Pressable>
+          </View>
         )}
       </View>
 
@@ -313,18 +410,51 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
             })}
           </ScrollView>
         ) : null}
+        {attachedPrefix.length > 0 ? (
+          <View style={styles.attachRow}>
+            <Text style={styles.attachTxt}>
+              📷 {attachedPrefix.length} image{attachedPrefix.length === 1 ? "" : "s"} attached
+            </Text>
+            <Pressable onPress={() => setAttachedPrefix([])}>
+              <Text style={styles.attachClear}>Clear</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <View style={styles.composerRow}>
+          <Pressable style={styles.mediaBtn} onPress={() => void handleAttachPhoto()}>
+            <Text style={styles.mediaBtnTxt}>📷</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.mediaBtn, recording && styles.mediaBtnRec]}
+            disabled={transcribing}
+            onPress={() => void handleToggleVoice()}
+          >
+            {transcribing ? (
+              <ActivityIndicator size="small" color={COLORS.accent} />
+            ) : (
+              <Text style={styles.mediaBtnTxt}>{recording ? "■" : "🎤"}</Text>
+            )}
+          </Pressable>
           <TextInput
             style={styles.composerInput}
-            placeholder={isRunning ? "Steer running thread…" : "Reply or continue thread…"}
+            placeholder={
+              recording
+                ? "Listening… tap ■ to transcribe"
+                : isRunning
+                  ? "Steer running thread…"
+                  : "Reply or continue thread…"
+            }
             placeholderTextColor={COLORS.textDim}
             multiline
             value={replyText}
             onChangeText={setReplyText}
           />
           <Pressable
-            style={[styles.sendBtn, (!replyText.trim() || sending) && styles.sendBtnDisabled]}
-            disabled={!replyText.trim() || sending}
+            style={[
+              styles.sendBtn,
+              ((!replyText.trim() && attachedPrefix.length === 0) || sending) && styles.sendBtnDisabled,
+            ]}
+            disabled={(!replyText.trim() && attachedPrefix.length === 0) || sending}
             onPress={() => void sendReply()}
           >
             {sending ? (
@@ -504,4 +634,31 @@ const styles = StyleSheet.create({
   },
   sendBtnDisabled: { opacity: 0.4 },
   sendBtnTxt: { color: "#07101f", fontSize: 20, fontWeight: "800" },
+  headRightBtns: { flexDirection: "row", gap: 6, alignItems: "center" },
+  mediaBtn: {
+    width: 38,
+    height: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.bgInput,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  mediaBtnRec: {
+    borderColor: "rgba(248,113,113,0.5)",
+    backgroundColor: COLORS.errBg,
+  },
+  mediaBtnTxt: { fontSize: 15, color: COLORS.text },
+  attachRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: COLORS.accentBg,
+  },
+  attachTxt: { color: COLORS.accent, fontSize: 12, fontWeight: "600" },
+  attachClear: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600" },
 });

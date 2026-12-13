@@ -592,7 +592,7 @@ fn run_claude_adapter(
   model := step.model
   if model.len == 0 { model = prov.model }
 
-  args_storage: [32][]const u8
+  args_storage: [64][]const u8
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "-p")
@@ -636,6 +636,37 @@ fn run_claude_adapter(
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Claude)
 }
 
+fn sanitize_mcp_key(arena: *mem.Arena, raw: []const u8) []const u8 {
+  b := strings.make_builder(arena, raw.len)
+  for ch in raw {
+    if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '_')
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn format_codex_mcp_args(arena: *mem.Arena, raw_args: []const u8) []const u8 {
+  b := strings.make_builder(arena, 128)
+  strings.push_byte(&b, '[')
+  pos: usize = 0
+  first := true
+  for pos < raw_args.len {
+    for pos < raw_args.len && (raw_args[pos] == ' ' || raw_args[pos] == '\t') { pos += 1 }
+    if pos >= raw_args.len { break }
+    start := pos
+    for pos < raw_args.len && raw_args[pos] != ' ' && raw_args[pos] != '\t' { pos += 1 }
+    tok := raw_args[start..pos]
+    if !first { strings.push_byte(&b, ',') }
+    first = false
+    strings.push(&b, marshal_json_str(arena, tok, `""`))
+  }
+  strings.push_byte(&b, ']')
+  return strings.bytes(&b)
+}
+
 fn run_codex_adapter(
   arena: *mem.Arena,
   eng: *Engine,
@@ -661,7 +692,7 @@ fn run_codex_adapter(
     full_prompt = strings.format(arena, "{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [32][]const u8
+  args_storage: [64][]const u8
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "exec")
@@ -688,6 +719,26 @@ fn run_codex_adapter(
   if !resuming && cwd.len > 0 && !bytes.equal(cwd, ".") {
     push_arg(args_storage[..], &argc, "-C")
     push_arg(args_storage[..], &argc, cwd)
+  }
+  // Inject enabled duet MCP servers into Codex CLI via `-c mcp_servers.<name>.*`
+  conns := list_connections(eng, arena)
+  for mc in conns {
+    if !mc.enabled || !bytes.equal(mc.kind, "mcp") || mc.name.len == 0 { continue }
+    if argc + 8 >= args_storage.len { break }
+    safe := sanitize_mcp_key(arena, mc.name)
+    if safe.len == 0 { continue }
+    if mc.command.len > 0 {
+      push_arg(args_storage[..], &argc, "-c")
+      push_arg(args_storage[..], &argc, strings.format(arena, "mcp_servers.{}.command={}", safe, marshal_json_str(arena, mc.command, `""`)))
+      if mc.args.len > 0 {
+        arr := format_codex_mcp_args(arena, mc.args)
+        push_arg(args_storage[..], &argc, "-c")
+        push_arg(args_storage[..], &argc, strings.format(arena, "mcp_servers.{}.args={}", safe, arr))
+      }
+    } else if mc.endpoint.len > 0 {
+      push_arg(args_storage[..], &argc, "-c")
+      push_arg(args_storage[..], &argc, strings.format(arena, "mcp_servers.{}.url={}", safe, marshal_json_str(arena, mc.endpoint, `""`)))
+    }
   }
   for extra in prov.extra_args {
     if argc + 3 < args_storage.len {
@@ -723,7 +774,7 @@ fn run_gemini_adapter(
     full_prompt = strings.format(arena, "{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [32][]const u8
+  args_storage: [64][]const u8
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "-p")
