@@ -139,7 +139,7 @@ export interface CommandPaletteProps {
   onGoHome?: () => void;
   onToggleCollapse?: () => void;
   onMinimizeToDock?: () => void;
-  onToggleScratchpad?: () => void;
+  onQuickLaunch?: () => void;
   onJumpAttention?: () => void;
 }
 
@@ -388,17 +388,17 @@ export function CommandPalette(props: CommandPaletteProps) {
             },
           ]
         : []),
-      ...(props.onToggleScratchpad
+      ...(props.onQuickLaunch
         ? [
             {
-              id: "act-scratchpad",
+              id: "act-quick-launch",
               group: "Actions",
-              title: "Toggle Floating Scratchpad",
-              sub: "Quick overlay chat & terminal over any workspace",
-              shortcut: "Alt+`",
+              title: "Quick Spin-Up Chat",
+              sub: "Pick any row and spin up a new chat without leaving where you are",
+              shortcut: "Alt+X",
               run: () => {
                 props.onClose();
-                props.onToggleScratchpad?.();
+                props.onQuickLaunch?.();
               },
             },
           ]

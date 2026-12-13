@@ -82,7 +82,6 @@ interface SavedLayout {
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
   minimizedSideIds?: string[];
   minimizedThreadIds?: string[];
-  scratchpadRunId?: string | null;
 }
 
 function loadSavedLayout(): SavedLayout | null {
@@ -182,17 +181,17 @@ export function App() {
   const [sideDockOpen, setSideDockOpen] = createSignal(false);
   const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
 
-  // Floating Scratchpad (Alt+`) — overlays any workspace without disturbing tiled columns
-  const [scratchpadOpen, setScratchpadOpen] = createSignal(false);
-  const [scratchpadTab, setScratchpadTab] = createSignal<"chat" | "term">("chat");
-  const [scratchpadRunId, setScratchpadRunId] = createSignal<string | null>(
-    savedLayout?.scratchpadRunId ?? null,
-  );
-  const [scratchpadTermId, setScratchpadTermId] = createSignal<string | null>(null);
-  const [scratchpadPrompt, setScratchpadPrompt] = createSignal("");
-  const [scratchpadModel, setScratchpadModel] = createSignal("");
-  const [scratchpadProvider, setScratchpadProvider] = createSignal("");
-  const [scratchpadSending, setScratchpadSending] = createSignal(false);
+  // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
+  const [quickLaunchOpen, setQuickLaunchOpen] = createSignal(false);
+  const [quickLaunchWs, setQuickLaunchWs] = createSignal<string>(HOME_WS);
+  const [quickLaunchPrompt, setQuickLaunchPrompt] = createSignal("");
+  const [quickLaunchTags, setQuickLaunchTags] = createSignal<ContextTag[]>([]);
+  const [quickLaunchProvider, setQuickLaunchProvider] = createSignal("");
+  const [quickLaunchModel, setQuickLaunchModel] = createSignal("");
+  const [quickLaunchEffort, setQuickLaunchEffort] = createSignal("");
+  const [quickLaunchMode, setQuickLaunchMode] = createSignal("");
+  const [quickLaunchBackground, setQuickLaunchBackground] = createSignal(false);
+  const [quickLaunchSending, setQuickLaunchSending] = createSignal(false);
   const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
@@ -1067,8 +1066,6 @@ export function App() {
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
     const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
-    const spRun = scratchpadRunId();
-    if (spRun) minSet.add(spRun);
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
     const activeIds = new Set(activeRuns.map((r) => r.id));
 
@@ -1394,92 +1391,93 @@ export function App() {
     const nextItem = list[(curIdx + 1) % list.length];
     if (!nextItem) return;
     setLastAttentionRunId(nextItem.run.id);
-    if (scratchpadRunId() === nextItem.run.id) {
-      setScratchpadTab("chat");
-      setScratchpadOpen(true);
-      return;
-    }
     jumpToRun(nextItem.run);
   };
 
-  // Floating Scratchpad (Alt+`): persistent overlay chat + terminal over any workspace
-  const ensureScratchpadTerminal = async () => {
-    const existing = scratchpadTermId();
-    if (existing && terminalsMap()[existing] && !terminalsMap()[existing].exited) return;
-    const dir = workspaceDirOf(activeWorkspace()) || ".";
-    try {
-      const info = await api.createTerminal({ cwd: dir, cols: 88, rows: 24, ssh_target: "" });
-      setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
-      setScratchpadTermId(info.id);
-    } catch (err) {
-      showError(err instanceof Error ? err.message : "Failed to start scratchpad terminal");
-    }
+  // Quick Spin-Up launcher (Alt+X): fire off a new chat into any workspace row
+  const openQuickLaunch = (targetWs = activeWorkspace()) => {
+    setQuickLaunchWs(targetWs);
+    setQuickLaunchBackground(targetWs !== activeWorkspace());
+    setQuickLaunchEffort(defaultEffortSetting());
+    setQuickLaunchMode(defaultModeSetting());
+    setQuickLaunchOpen(true);
+    requestAnimationFrame(() => {
+      const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
+      el?.focus();
+    });
   };
 
-  const toggleScratchpad = () => {
-    const next = !scratchpadOpen();
-    setScratchpadOpen(next);
-    if (next) {
-      const rid = scratchpadRunId();
-      if (rid) void ensureRunDetail(rid);
-      if (scratchpadTab() === "term") {
-        void ensureScratchpadTerminal();
-      } else if (!rid) {
+  const toggleQuickLaunch = () => {
+    if (quickLaunchOpen()) setQuickLaunchOpen(false);
+    else openQuickLaunch(activeWorkspace());
+  };
+
+  const selectQuickLaunchWs = (ws: string) => {
+    setQuickLaunchWs(ws);
+    setQuickLaunchBackground(ws !== activeWorkspace());
+  };
+
+  const submitQuickLaunch = async (keepOpen = false) => {
+    const raw = quickLaunchPrompt().trim();
+    const tags = quickLaunchTags();
+    if ((!raw && tags.length === 0) || quickLaunchSending()) return;
+    setQuickLaunchSending(true);
+    const targetWs = quickLaunchWs();
+    const targetDir = workspaceDirOf(targetWs) || ".";
+    const inBg = quickLaunchBackground();
+    try {
+      const fullPrompt = await buildTaggedPrompt(raw, tags, targetDir);
+      ensureWorkspaceRegistered(targetWs);
+      const prov = quickLaunchProvider() || defaultProvider();
+      const res = await api.createRun({
+        workspace: targetWs,
+        workflow: "quick",
+        prompt: fullPrompt,
+        provider: prov,
+        model: quickLaunchModel(),
+        cwd: targetDir,
+        thread_kind: "main",
+        effort: quickLaunchEffort() || defaultEffortSetting(),
+        mode: quickLaunchMode() || defaultModeSetting(),
+      });
+      setQuickLaunchPrompt("");
+      setQuickLaunchTags([]);
+      setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
+      const newColId = makeColId();
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [targetWs]: [
+          ...(prev[targetWs] ?? []),
+          { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
+        ],
+      }));
+      if (!keepOpen) setQuickLaunchOpen(false);
+      if (inBg && targetWs !== activeWorkspace()) {
+        showToast(
+          `Spun up in ${targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`}`,
+          {
+            undoLabel: "Open",
+            onUndo: () => jumpToRun(res.run),
+          },
+        );
+      } else {
+        setActiveWorkspace(targetWs);
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        focusColumn(newColId, targetWs);
+      }
+      await refreshRunsAndUsage();
+      if (keepOpen) {
         requestAnimationFrame(() => {
-          const el = document.querySelector("[data-scratchpad-input]") as HTMLTextAreaElement | null;
+          const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
           el?.focus();
         });
       }
-    }
-  };
-
-  const sendScratchpadPrompt = async () => {
-    const text = scratchpadPrompt().trim();
-    if (!text || scratchpadSending()) return;
-    setScratchpadSending(true);
-    try {
-      const prov = scratchpadProvider() || defaultProvider();
-      const res = await api.createRun({
-        workspace: HOME_WS,
-        workflow: "quick",
-        prompt: text,
-        provider: prov,
-        model: scratchpadModel(),
-        cwd: ".",
-        thread_kind: "main",
-        effort: defaultEffortSetting(),
-        mode: defaultModeSetting(),
-      });
-      setScratchpadPrompt("");
-      setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
-      setScratchpadRunId(res.run.id);
-      await refreshRunsAndUsage();
     } catch (err) {
-      showError(err instanceof Error ? err.message : "Failed to start scratchpad chat");
+      showError(err instanceof Error ? err.message : "Failed to spin up chat");
     } finally {
-      setScratchpadSending(false);
+      setQuickLaunchSending(false);
     }
-  };
-
-  const popOutScratchpadChat = () => {
-    const rid = scratchpadRunId();
-    if (!rid) return;
-    const targetWs = activeWorkspace();
-    setScratchpadRunId(null);
-    setScratchpadOpen(false);
-    ensureWorkspaceRegistered(targetWs);
-    void api.moveWorkspace(rid, targetWs).catch(() => {});
-    setRuns((prev) => prev.map((r) => (r.id === rid ? { ...r, workspace: targetWs } : r)));
-    const newColId = makeColId();
-    setColumnsByWs((prev) => ({
-      ...prev,
-      [targetWs]: [
-        ...(prev[targetWs] ?? []),
-        { id: newColId, runIds: [rid], activePane: 0, width: appearance().defaultChatWidth },
-      ],
-    }));
-    focusColumn(newColId, targetWs);
-    showToast(`Moved Scratchpad chat into ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`);
   };
 
   const launchHomeQuickChat = async () => {
@@ -1529,7 +1527,6 @@ export function App() {
       sideMeta: sideMeta(),
       minimizedSideIds: minimizedSideIds(),
       minimizedThreadIds: minimizedThreadIds(),
-      scratchpadRunId: scratchpadRunId(),
     }),
     (state) => {
       if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
@@ -1557,7 +1554,6 @@ export function App() {
               sideMeta: state.sideMeta,
               minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
               minimizedThreadIds: state.minimizedThreadIds.filter((id) => !id.startsWith("draft-")),
-              scratchpadRunId: state.scratchpadRunId,
             }),
           );
         } catch {
@@ -1754,8 +1750,8 @@ export function App() {
             setLightboxImage(null);
             return;
           }
-          if (scratchpadOpen()) {
-            setScratchpadOpen(false);
+          if (quickLaunchOpen()) {
+            setQuickLaunchOpen(false);
             return;
           }
           if (minimizedDockOpen()) {
@@ -1821,9 +1817,9 @@ export function App() {
         const cols = activeColumns();
         const idx = cols.findIndex((c) => c.id === focusedColId());
 
-        if (matchChord(e, kb.toggleScratchpad)) {
+        if (matchChord(e, kb.quickLaunch)) {
           e.preventDefault();
-          toggleScratchpad();
+          toggleQuickLaunch();
         } else if (matchChord(e, kb.jumpAttention)) {
           e.preventDefault();
           jumpToNextAttention();
@@ -3826,6 +3822,19 @@ export function App() {
                     class="menu-row"
                     onClick={() => {
                       setNewMenuOpen(false);
+                      openQuickLaunch(activeWorkspace());
+                    }}
+                  >
+                    <span class="layout-menu-sym">⚡</span>
+                    <span class="menu-row-label">Quick Spin-Up (Any Row)</span>
+                    <span class="spacer" />
+                    <span class="kbd">{formatChord(keybinds().quickLaunch)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
                       spawnSideChatForRun();
                     }}
                   >
@@ -4143,18 +4152,6 @@ export function App() {
             }}
           </Show>
 
-          <button
-            type="button"
-            class={`chrome-btn scratchpad-trigger ${scratchpadOpen() ? "active" : ""}`}
-            onClick={() => {
-              setNewMenuOpen(false);
-              toggleScratchpad();
-            }}
-            title={`Toggle Floating Scratchpad (${formatChord(keybinds().toggleScratchpad)})`}
-          >
-            <span class={`scratch-dot ${scratchpadRunId() || scratchpadTermId() ? "live" : ""}`} />
-            <span>Scratch</span>
-          </button>
           <button
             type="button"
             class={`chrome-btn icon-only ${overviewMode() ? "active" : ""}`}
@@ -4611,9 +4608,9 @@ export function App() {
                             <button
                               type="button"
                               class="home-lp-link"
-                              onClick={() => toggleScratchpad()}
+                              onClick={() => openQuickLaunch(HOME_WS)}
                             >
-                              Scratchpad ({formatChord(keybinds().toggleScratchpad)})
+                              Quick spin-up ({formatChord(keybinds().quickLaunch)})
                             </button>
                           </div>
                           <div class="home-lp-ws-chips">
@@ -5129,283 +5126,121 @@ export function App() {
         </Show>
       </main>
 
-      {/* Floating Scratchpad Overlay (Alt+`) — stays alive across workspace switches */}
-      <Show when={scratchpadOpen()}>
-        <aside
-          class="scratchpad-overlay"
-          aria-label="Floating Scratchpad"
-          onMouseDown={(e) => e.stopPropagation()}
+      {/* Quick Spin-Up Bar (Alt+X) — pick any row and fire off a chat without leaving your spot */}
+      <Show when={quickLaunchOpen()}>
+        <div
+          class="ql-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setQuickLaunchOpen(false);
+          }}
         >
-          <header class="scratchpad-head">
-            <div class="scratchpad-title-grp">
-              <span class="scratch-dot live" />
-              <span class="scratchpad-label">Scratchpad</span>
-              <div class="segmented-group compact">
-                <button
-                  type="button"
-                  class={`seg-btn ${scratchpadTab() === "chat" ? "active" : ""}`}
-                  onClick={() => setScratchpadTab("chat")}
-                >
-                  Chat
-                </button>
-                <button
-                  type="button"
-                  class={`seg-btn ${scratchpadTab() === "term" ? "active" : ""}`}
-                  onClick={() => {
-                    setScratchpadTab("term");
-                    void ensureScratchpadTerminal();
-                  }}
-                >
-                  Terminal
-                </button>
-              </div>
-            </div>
-            <div class="scratchpad-actions">
-              <Show when={scratchpadTab() === "chat" && scratchpadRunId()}>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  title="Move this scratchpad chat into your current workspace strip"
-                  onClick={() => popOutScratchpadChat()}
-                >
-                  ↗ Pop out
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  title="Start a fresh scratchpad chat"
-                  onClick={() => setScratchpadRunId(null)}
-                >
-                  + New
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title={`Hide Scratchpad (${formatChord(keybinds().toggleScratchpad)} or Esc)`}
-                onClick={() => setScratchpadOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-          </header>
-
-          <div class="scratchpad-body">
-            <Show
-              when={scratchpadTab() === "chat"}
-              fallback={
-                <Show
-                  when={scratchpadTermId() ? terminalsMap()[scratchpadTermId()!] : undefined}
-                  fallback={
-                    <div class="scratchpad-empty">
+          <div
+            class="ql-modal"
+            role="dialog"
+            aria-label="Quick Spin-Up Chat"
+            onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                const list = workspaces();
+                const i = list.indexOf(quickLaunchWs());
+                const nextWs = list[(i + 1) % list.length] ?? HOME_WS;
+                selectQuickLaunchWs(nextWs);
+              }
+            }}
+          >
+            <div class="ql-head">
+              <div class="ql-ws-pills" role="tablist" aria-label="Target workspace row">
+                <For each={workspaces()} keyed={(w) => w}>
+                  {(wsName) => {
+                    const isHome = () => isHomeWorkspace(wsName());
+                    const selected = () => quickLaunchWs() === wsName();
+                    return (
                       <button
                         type="button"
-                        class="send-btn primary"
-                        onClick={() => void ensureScratchpadTerminal()}
+                        role="tab"
+                        aria-selected={selected() ? "true" : "false"}
+                        class={`ql-ws-pill ${selected() ? "active" : ""}`}
+                        onClick={() => selectQuickLaunchWs(wsName())}
                       >
-                        Start Scratchpad Terminal
+                        {isHome() ? "⌂ Home" : `/${wsName()}`}
                       </button>
-                    </div>
-                  }
-                >
-                  {(termInfo) => (
-                    <TerminalPane
-                      info={termInfo()}
-                      focused={true}
-                      zenFocused={false}
-                      overviewMode={false}
-                      columnWidth="half"
-                      isStacked={false}
-                      canConsumeRight={false}
-                      onFocus={() => {}}
-                      onToggleZenFocus={() => setScratchpadOpen(false)}
-                      onCycleWidth={() => {}}
-                      onConsumeRight={() => {}}
-                      onExpel={() => {}}
-                      onSpawnChatRight={() => setScratchpadTab("chat")}
-                      onClosePane={() => {
-                        const tid = termInfo().id;
-                        void api.closeTerminal(tid).catch(() => {});
-                        setScratchpadTermId(null);
-                      }}
-                      onExited={() => {
-                        const tid = termInfo().id;
-                        setTerminalsMap((prev) =>
-                          prev[tid] ? { ...prev, [tid]: { ...prev[tid], exited: true } } : prev,
-                        );
-                      }}
-                    />
-                  )}
-                </Show>
-              }
+                    );
+                  }}
+                </For>
+              </div>
+              <span class="ql-tab-hint">Tab · Esc</span>
+            </div>
+
+            <form
+              class="tp-composer ql-composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitQuickLaunch(false);
+              }}
             >
-              <Show
-                when={scratchpadRunId() ? detailsMap()[scratchpadRunId()!] : undefined}
-                fallback={
-                  <div class="scratchpad-compose-wrap">
-                    <div class="scratchpad-empty-hero">
-                      <span class="home-lp-glyph sm">⌘</span>
-                      <p>
-                        Quick floating chat over any workspace. Press{" "}
-                        <kbd>{formatChord(keybinds().toggleScratchpad)}</kbd> to tuck it away without
-                        stopping replies.
-                      </p>
-                    </div>
-                    <form
-                      class="tp-composer scratchpad-composer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void sendScratchpadPrompt();
-                      }}
-                    >
-                      <textarea
-                        data-scratchpad-input=""
-                        class="composer-input"
-                        rows={3}
-                        placeholder="Quick question, note, or one-off task…"
-                        value={scratchpadPrompt()}
-                        onInput={(e) => setScratchpadPrompt(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            void sendScratchpadPrompt();
-                          }
-                        }}
-                      />
-                      <div class="tp-composer-foot">
-                        <ModelPicker
-                          providers={providers()}
-                          provider={scratchpadProvider() || defaultProvider()}
-                          model={scratchpadModel()}
-                          onChange={(prov, mod) => {
-                            setScratchpadProvider(prov);
-                            setScratchpadModel(mod);
-                          }}
-                        />
-                        <span class="spacer" />
-                        <button
-                          type="submit"
-                          class="send-btn primary"
-                          disabled={!scratchpadPrompt().trim() || scratchpadSending()}
-                        >
-                          {scratchpadSending() ? "…" : "Send ↵"}
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                }
-              >
-                {(spDetail) => (
-                  <ThreadPane
-                    detail={spDetail()}
-                    providers={providers()}
-                    workflows={validWorkflows()}
-                    focused={true}
-                    zenFocused={false}
-                    overviewMode={false}
-                    columnWidth="half"
-                    isStacked={false}
-                    canConsumeRight={false}
-                    nowMs={nowMs()}
-                    defaultProvider={defaultProvider()}
-                    projectFree={true}
-                    remoteConnections={remoteConnections()}
-                    queuedMessages={queuedByRun()[spDetail().run.id] ?? []}
-                    usageSummary={usageSummary()}
-                    soundEnabled={soundEnabled()}
-                    onRefreshUsage={() => void refreshRunsAndUsage()}
-                    onPreviewImage={(url, name) => setLightboxImage({ url, name })}
-                    onNotify={(msg) => showToast(msg)}
-                    onFocus={() => {}}
-                    onToggleZenFocus={() => popOutScratchpadChat()}
-                    onCycleWidth={() => {}}
-                    onConsumeRight={() => {}}
-                    onExpel={() => popOutScratchpadChat()}
-                    onSpawnRight={() => popOutScratchpadChat()}
-                    onSpawnSideChat={(prefill, turnCtx) =>
-                      spawnSideChatForRun(spDetail().run.id, prefill ?? "", HOME_WS, turnCtx ?? "")
-                    }
-                    onOpenSubagentColumn={(subId) => {
-                      const r = runs().find((x) => x.id === subId);
-                      if (r) jumpToRun(r);
-                    }}
-                    onCancelSubagent={(subId) =>
-                      void api.cancelRun(subId).then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onDelegateSubagent={(payload) =>
-                      void api
-                        .delegateRun(spDetail().run.id, {
-                          role: payload.role,
-                          prompt: payload.prompt,
-                          provider: payload.provider,
-                          model: payload.model,
-                          use_worktree: false,
-                        })
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                        .catch((err) => showError(err.message))
-                    }
-                    onRewind={(opId) =>
-                      void api
-                        .rewindRun(spDetail().run.id, opId ?? "")
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onResumeRun={(prov, mod) =>
-                      void api
-                        .resumeRun(spDetail().run.id, prov ?? "", mod ?? "")
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onSettleRun={async (payload) => {
-                      const rid = spDetail().run.id;
-                      setScratchpadRunId(null);
-                      await api.settleRun(rid, {
-                        note: payload.note,
-                        cleanup_worktree: payload.cleanupWorktree,
-                        commit_message: payload.commitMessage,
-                      });
-                      await refreshRunsAndUsage();
-                    }}
-                    onUpdateMeta={(patch) => updateRunMetaAction(spDetail().run.id, patch)}
-                    onForkRun={(stepId) => void forkRunAction(spDetail().run.id, stepId ?? "", HOME_WS)}
-                    onCompactRun={() => void compactRunAction(spDetail().run.id)}
-                    onExportRun={() => void exportRunAction(spDetail().run.id)}
-                    onHandoffRun={(connId) => void handoffRunAction(spDetail().run.id, connId, HOME_WS)}
-                    onQueueMessage={(txt) => enqueueMessage(spDetail().run.id, txt)}
-                    onRemoveQueued={(i) => removeQueuedMessage(spDetail().run.id, i)}
-                    onSendQueuedNow={(i) => sendQueuedMessageNow(spDetail().run.id, i)}
-                    onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, spDetail().run.id, HOME_WS)}
-                    onClosePane={() => setScratchpadOpen(false)}
-                    onCancel={() =>
-                      void api
-                        .cancelRun(spDetail().run.id)
-                        .then(() => Promise.all([ensureRunDetail(spDetail().run.id), refreshRunsAndUsage()]))
-                    }
-                    onApprove={(stepId, note) =>
-                      void api
-                        .approveStep(spDetail().run.id, stepId, note)
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onReject={(stepId, note) =>
-                      void api
-                        .rejectStep(spDetail().run.id, stepId, note)
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onRetry={(stepId, note) =>
-                      void api
-                        .retryStep(spDetail().run.id, stepId, note)
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                    }
-                    onSteer={(note, prov, model, eff, mode) =>
-                      void api
-                        .steerRun(spDetail().run.id, note, prov, model, eff ?? "", mode ?? "")
-                        .then(() => ensureRunDetail(spDetail().run.id))
-                        .catch((err) => showError(err.message))
-                    }
-                  />
-                )}
-              </Show>
-            </Show>
+              <MentionComposer
+                dir={workspaceDirOf(quickLaunchWs()) || "."}
+                dataAttr="quick-launch"
+                rows={3}
+                placeholder={`Spin up a chat in ${isHomeWorkspace(quickLaunchWs()) ? "⌂ Home" : `/${quickLaunchWs()}`}… / for commands, @ for files`}
+                value={quickLaunchPrompt()}
+                tags={quickLaunchTags()}
+                onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                onValueChange={(val) => setQuickLaunchPrompt(val)}
+                onTagsChange={(nextTags) => setQuickLaunchTags(nextTags)}
+                onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, undefined, quickLaunchWs())}
+                onSubmit={() => void submitQuickLaunch(false)}
+              />
+              <div class="tp-composer-foot">
+                <ModelPicker
+                  providers={providers()}
+                  provider={quickLaunchProvider() || defaultProvider()}
+                  model={quickLaunchModel()}
+                  onChange={(prov, mod) => {
+                    setQuickLaunchProvider(prov);
+                    setQuickLaunchModel(mod);
+                  }}
+                />
+                <EffortModePicker
+                  mode={quickLaunchMode() || defaultModeSetting()}
+                  effort={quickLaunchEffort() || defaultEffortSetting()}
+                  onChange={(m, ef) => {
+                    setQuickLaunchMode(m);
+                    setQuickLaunchEffort(ef);
+                  }}
+                />
+                <Show when={quickLaunchWs() !== activeWorkspace()}>
+                  <button
+                    type="button"
+                    class={`composer-pill quiet ${quickLaunchBackground() ? "tinted" : ""}`}
+                    title="Toggle staying on your current row vs jumping to the new chat"
+                    onClick={() => setQuickLaunchBackground((v) => !v)}
+                  >
+                    {quickLaunchBackground() ? "Stay here" : "Jump to row"}
+                  </button>
+                </Show>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={(!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) || quickLaunchSending()}
+                  title="Spin up and keep bar open for another"
+                  onClick={() => void submitQuickLaunch(true)}
+                >
+                  + Another
+                </button>
+                <button
+                  type="submit"
+                  class="send-btn primary"
+                  disabled={(!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) || quickLaunchSending()}
+                >
+                  {quickLaunchSending() ? "…" : "Spin up ↵"}
+                </button>
+              </div>
+            </form>
           </div>
-        </aside>
+        </div>
       </Show>
 
       <CommandPalette
@@ -5428,7 +5263,7 @@ export function App() {
             if (pid) minimizeThreadToDock(pid);
           }
         }}
-        onToggleScratchpad={() => toggleScratchpad()}
+        onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
         onJumpAttention={() => jumpToNextAttention()}
         onSpawnDraft={(wf, prefill) => {
           setZenFocusMode(false);

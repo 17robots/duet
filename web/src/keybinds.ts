@@ -24,7 +24,7 @@ export type KeybindActionId =
   | "newChat"
   | "stackNewChat"
   | "sideChat"
-  | "toggleScratchpad"
+  | "quickLaunch"
   | "jumpAttention"
   | "newTerminal"
   | "openFiles"
@@ -74,7 +74,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
   { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
-  { id: "toggleScratchpad", group: "Open & Views", label: "Toggle floating Scratchpad", defaultChord: "Alt+`" },
+  { id: "quickLaunch", group: "Open & Views", label: "Quick spin-up chat into any row", defaultChord: "Alt+X" },
   { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
