@@ -103,26 +103,34 @@ interface DirCache {
 }
 
 const dirCache = new Map<string, DirCache>();
+const dirInFlight = new Map<string, Promise<DirCache>>();
 
 async function loadDirContext(dir: string): Promise<DirCache> {
   const key = dir || ".";
   const existing = dirCache.get(key);
-  if (existing && Date.now() - existing.ts < 20_000) {
+  if (existing && Date.now() - existing.ts < 60_000) {
     return existing;
   }
-  const [files, skills, commands] = await Promise.all([
+  const inflight = dirInFlight.get(key);
+  if (inflight) return inflight;
+
+  const p = Promise.all([
     api.filesTree(key).catch(() => [] as FileTreeEntry[]),
     api.skillsList(key).catch(() => [] as SkillInfo[]),
     api.commandsList(key).catch(() => [] as CommandInfo[]),
-  ]);
-  const entry: DirCache = {
-    files: files.filter((f) => !f.is_dir),
-    skills: [...skills].sort((a, b) => a.name.localeCompare(b.name)),
-    commands: [...commands].sort((a, b) => a.name.localeCompare(b.name)),
-    ts: Date.now(),
-  };
-  dirCache.set(key, entry);
-  return entry;
+  ]).then(([files, skills, commands]) => {
+    const entry: DirCache = {
+      files: files.filter((f) => !f.is_dir),
+      skills: [...skills].sort((a, b) => a.name.localeCompare(b.name)),
+      commands: [...commands].sort((a, b) => a.name.localeCompare(b.name)),
+      ts: Date.now(),
+    };
+    dirCache.set(key, entry);
+    dirInFlight.delete(key);
+    return entry;
+  });
+  dirInFlight.set(key, p);
+  return p;
 }
 
 /**
@@ -378,15 +386,23 @@ export function MentionComposer(props: MentionComposerProps) {
   // Smooth auto-growing textarea (up to 184px ~8 lines)
   const syncHeight = () => {
     if (!taRef) return;
-    taRef.style.height = "auto";
     const minH = (props.rows ?? 2) <= 1 ? 30 : 48;
+    if (!props.value) {
+      taRef.style.height = `${minH}px`;
+      return;
+    }
+    taRef.style.height = "auto";
     const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
     taRef.style.height = `${nextH}px`;
   };
 
   createEffect(
     () => props.value,
-    () => {
+    (val) => {
+      if (!val && taRef) {
+        taRef.style.height = `${(props.rows ?? 2) <= 1 ? 30 : 48}px`;
+        return;
+      }
       requestAnimationFrame(syncHeight);
     },
   );
@@ -407,9 +423,18 @@ export function MentionComposer(props: MentionComposerProps) {
     });
   };
 
+  // Lazy-load directory files/skills/commands only when @ or / is actually triggered
+  // (hydrates synchronously from cache if already warm — zero mount-time network churn!)
   createEffect(
     () => props.dir,
-    () => ensureLoaded(),
+    (dir) => {
+      const cached = dirCache.get(dir || ".");
+      if (cached) {
+        setFiles(cached.files);
+        setSkills(cached.skills);
+        setCommands(cached.commands);
+      }
+    },
   );
 
   // Allow external `@` or `/` footer button to open the popover cleanly

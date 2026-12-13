@@ -295,13 +295,23 @@ export function SettingsModal(props: SettingsModalProps) {
         setRecordingId(null);
         setAddingConn(false);
         setAddMenuOpen(false);
-        void loadConfig();
+        // Lightweight settings fetch only; heavy tabs (Connections discovery, Schedules) lazy-load on visit
         void loadAppSettings();
-        void loadConnections();
-        void loadDiscovery(false);
-        void loadSchedules();
       } else {
         setRecordingId(null);
+      }
+    },
+  );
+
+  createEffect(
+    () => ({ open: props.open, t: tab() }),
+    ({ open, t }) => {
+      if (!open) return;
+      if (t === "connections") {
+        void loadConnections();
+        if (discoveredTools().length === 0) void loadDiscovery(false);
+      } else if (t === "schedules") {
+        void loadSchedules();
       }
     },
   );

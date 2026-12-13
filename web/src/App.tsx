@@ -831,38 +831,65 @@ export function App() {
     setZenFocusMode(false);
     setWsMenuOpen(false);
     focusColumn(colId, ws);
-    setTimeout(() => {
+    requestAnimationFrame(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
       el?.focus();
-    }, 40);
+    });
   };
 
   /** Stack a new chat directly underneath the focused window in the same column (Alt+Shift+N). */
   const spawnStackedDraftBelow = (colId?: string, ws = activeWorkspace()) => {
+    ensureWorkspaceRegistered(ws);
     const targetColId = colId ?? focusedColId();
     const curCols = columnsByWs()[ws] ?? [];
-    const targetCol = curCols.find((c) => c.id === targetColId);
+    const targetCol = curCols.find((c) => c.id === targetColId) ?? curCols[0];
+
+    const makeDraftEntry = (): DraftState => ({
+      workflow: "quick",
+      provider: defaultProvider(),
+      model: "",
+      effort: defaultEffortSetting(),
+      mode: defaultModeSetting(),
+      useWorktree: false,
+      prompt: "",
+      tags: [],
+      cwd: workspaceDirOf(ws),
+      launching: false,
+    });
+
+    // If workspace has zero open columns yet, open a crisp 2-chat vertical split in one shot!
     if (!targetCol) {
-      spawnDraftColumn("quick", ws);
+      const topId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const botId = `draft-${Date.now() + 1}-${Math.random().toString(36).slice(2, 6)}`;
+      const newColId = makeColId();
+      setDrafts((prev) => ({ ...prev, [topId]: makeDraftEntry(), [botId]: makeDraftEntry() }));
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [ws]: [
+          ...(prev[ws] ?? []),
+          {
+            id: newColId,
+            runIds: [topId, botId],
+            activePane: 1,
+            width: appearance().defaultChatWidth,
+          },
+        ],
+      }));
+      setFocusedColByWs((prev) => ({ ...prev, [ws]: newColId }));
+      setActiveWorkspace(ws);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      setWsMenuOpen(false);
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-draft-input="${botId}"]`) as HTMLTextAreaElement | null;
+        el?.focus();
+      });
       return;
     }
+
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setDrafts((prev) => ({
-      ...prev,
-      [draftId]: {
-        workflow: "quick",
-        provider: defaultProvider(),
-        model: "",
-        effort: defaultEffortSetting(),
-        mode: defaultModeSetting(),
-        useWorktree: false,
-        prompt: "",
-        tags: [],
-        cwd: workspaceDirOf(ws),
-        launching: false,
-      },
-    }));
     const insertIdx = Math.min(targetCol.runIds.length, (targetCol.activePane ?? 0) + 1);
+    setDrafts((prev) => ({ ...prev, [draftId]: makeDraftEntry() }));
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) => {
@@ -872,15 +899,15 @@ export function App() {
         return { ...c, runIds: nextIds, activePane: insertIdx };
       }),
     }));
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: targetCol.id }));
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
     setWsMenuOpen(false);
-    focusPane(targetCol.id, insertIdx, ws);
-    setTimeout(() => {
+    requestAnimationFrame(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
       el?.focus();
-    }, 40);
+    });
   };
 
   const spawnSideChatForRun = (
@@ -1171,7 +1198,8 @@ export function App() {
 
   const minimizedSideChats = createMemo(() => allWorkspaceSideChats().filter((s) => s.minimized));
 
-  // Persist Niri layout (workspaces, column order, widths, vertical stacks, focus) to localStorage.
+  // Debounced Niri layout persistence so focusing/spawning/gliding never blocks a paint frame.
+  let layoutPersistTimer: ReturnType<typeof setTimeout> | null = null;
   createEffect(
     () => ({
       workspaces: workspaces(),
@@ -1183,32 +1211,36 @@ export function App() {
       minimizedSideIds: minimizedSideIds(),
     }),
     (state) => {
-      try {
-        const sanitizedCols: Record<string, NiriColumn[]> = {};
-        for (const [ws, cols] of Object.entries(state.columnsByWs)) {
-          const persisted = cols
-            .map((c) => ({
-              ...c,
-              runIds: c.runIds.filter((id) => !isVirtualPaneId(id)),
-            }))
-            .filter((c) => c.runIds.length > 0);
-          sanitizedCols[ws] = persisted;
+      if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
+      layoutPersistTimer = setTimeout(() => {
+        layoutPersistTimer = null;
+        try {
+          const sanitizedCols: Record<string, NiriColumn[]> = {};
+          for (const [ws, cols] of Object.entries(state.columnsByWs)) {
+            const persisted = cols
+              .map((c) => ({
+                ...c,
+                runIds: c.runIds.filter((id) => !isVirtualPaneId(id)),
+              }))
+              .filter((c) => c.runIds.length > 0);
+            sanitizedCols[ws] = persisted;
+          }
+          localStorage.setItem(
+            LAYOUT_STORAGE_KEY,
+            JSON.stringify({
+              workspaces: state.workspaces,
+              activeWorkspace: state.activeWorkspace,
+              columnsByWs: sanitizedCols,
+              focusedColByWs: state.focusedColByWs,
+              workspaceDirs: state.workspaceDirs,
+              sideMeta: state.sideMeta,
+              minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
+            }),
+          );
+        } catch {
+          // Ignore storage quota / private mode errors
         }
-        localStorage.setItem(
-          LAYOUT_STORAGE_KEY,
-          JSON.stringify({
-            workspaces: state.workspaces,
-            activeWorkspace: state.activeWorkspace,
-            columnsByWs: sanitizedCols,
-            focusedColByWs: state.focusedColByWs,
-            workspaceDirs: state.workspaceDirs,
-            sideMeta: state.sideMeta,
-            minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
-          }),
-        );
-      } catch {
-        // Ignore storage quota / private mode errors
-      }
+      }, 280);
     },
   );
 
@@ -1271,7 +1303,11 @@ export function App() {
     () => true,
     () => {
       void loadBootstrap();
-      const clock = setInterval(() => setNowMs(Date.now()), 500);
+      // Only tick the live duration clock when at least one run is actively running or counting down
+      const clock = setInterval(() => {
+        const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
+        if (active) setNowMs(Date.now());
+      }, 500);
 
       const es = new EventSource("/api/stream");
       es.addEventListener("ready", () => setConnected(true));
