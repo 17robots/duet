@@ -100,6 +100,28 @@ fn discover_binary(arena: *mem.Arena, name: []const u8) []const u8 {
   return ""
 }
 
+// Finds Antigravity CLI (`agy` or `antigravity`) on PATH, common user dirs, or T3 Code's bundled antigravity-acp versions.
+fn discover_antigravity_binary(arena: *mem.Arena) []const u8 {
+  p1 := discover_binary(arena, "agy")
+  if p1.len > 0 { return p1 }
+  p2 := discover_binary(arena, "antigravity")
+  if p2.len > 0 { return p2 }
+
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    archs: [3][]const u8 = ["linux-x64", "darwin-arm64", "darwin-x64"]
+    for arch in archs {
+      vdir := strings.format(arena, "{}/.t3/tools/antigravity-acp/{}/versions", home, arch)
+      entries := fs.list(arena, vdir) catch { continue }
+      for e in entries {
+        cand := strings.format(arena, "{}/{}/antigravity", vdir, e.name)
+        if fs.exists(cand) { return cand }
+      }
+    }
+  }
+  return ""
+}
+
 struct AuthProbe {
   status: []const u8,
   detail: []const u8,
@@ -139,6 +161,18 @@ fn check_tool_auth(arena: *mem.Arena, id: []const u8, found: bool, bin_path: []c
       return AuthProbe{ status: "api_key", detail: "Using $GEMINI_API_KEY" }
     }
     return AuthProbe{ status: "not_logged_in", detail: "Run `gemini` to sign in or set GEMINI_API_KEY" }
+  }
+
+  if bytes.equal(id, "antigravity") {
+    if home.len > 0 && (fs.exists(strings.format(arena, "{}/.gemini/antigravity-cli/jetski_state.pbtxt", home)) ||
+      fs.exists(strings.format(arena, "{}/.gemini/antigravity-cli/settings.json", home)) ||
+      fs.exists(strings.format(arena, "{}/.t3/userdata/providers/antigravity", home))) {
+      return AuthProbe{ status: "logged_in", detail: "Antigravity Google session detected" }
+    }
+    if process.environment_or(arena, "AGY_ADC_AUTH", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `agy login` to authenticate" }
   }
 
   if bytes.equal(id, "opencode") {
@@ -236,11 +270,12 @@ struct ToolCatalogItem {
   mise_name: []const u8,
 }
 
-fn catalog_items() [11]ToolCatalogItem {
+fn catalog_items() [12]ToolCatalogItem {
   return [
     ToolCatalogItem{ id: "claude", name: "Claude Code", category: "agent", binary: "claude", npm_pkg: "@anthropic-ai/claude-code", gh_repo: "", mise_name: "claude-code" },
     ToolCatalogItem{ id: "codex", name: "Codex CLI", category: "agent", binary: "codex", npm_pkg: "@openai/codex", gh_repo: "", mise_name: "codex" },
     ToolCatalogItem{ id: "gemini", name: "Gemini CLI", category: "agent", binary: "gemini", npm_pkg: "@google/gemini-cli", gh_repo: "", mise_name: "gemini" },
+    ToolCatalogItem{ id: "antigravity", name: "Antigravity", category: "agent", binary: "agy", npm_pkg: "", gh_repo: "", mise_name: "" },
     ToolCatalogItem{ id: "opencode", name: "OpenCode", category: "agent", binary: "opencode", npm_pkg: "opencode-ai", gh_repo: "", mise_name: "opencode" },
     ToolCatalogItem{ id: "pi", name: "Pi Agent", category: "agent", binary: "pi", npm_pkg: "@mariozechner/pi-coding-agent", gh_repo: "", mise_name: "pi" },
     ToolCatalogItem{ id: "ollama", name: "Ollama", category: "agent", binary: "ollama", npm_pkg: "", gh_repo: "ollama/ollama", mise_name: "ollama" },
@@ -270,7 +305,12 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
   out := mem.push_array<DiscoveredTool>(arena, cat.len)
 
   for item, i in cat {
-    path := discover_binary(arena, item.binary)
+    path: []const u8 = ""
+    if bytes.equal(item.id, "antigravity") {
+      path = discover_antigravity_binary(arena)
+    } else {
+      path = discover_binary(arena, item.binary)
+    }
     found := path.len > 0
     ver_raw: []const u8 = ""
     ver: []const u8 = ""

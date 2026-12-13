@@ -160,45 +160,159 @@ fn probe_http_endpoint(arena: *mem.Arena, endpoint: []const u8) bool {
   return resp.status > 0 && resp.status < 500
 }
 
+fn dcf_quote(arena: *mem.Arena, s: []const u8) []const u8 {
+  b := strings.make_builder(arena, s.len + 4)
+  strings.push_byte(&b, '"')
+  for i in 0..s.len {
+    c := s[i]
+    if c == '"' {
+      strings.push(&b, `\"`)
+    } else if c == '\\' {
+      strings.push(&b, `\\`)
+    } else if c == '\n' {
+      strings.push(&b, `\n`)
+    } else if c == '\r' {
+      strings.push(&b, `\r`)
+    } else if c == '\t' {
+      strings.push(&b, `\t`)
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  strings.push_byte(&b, '"')
+  return strings.bytes(&b)
+}
+
+fn serialize_duet_config(arena: *mem.Arena, cfg: *const DuetConfig) []const u8 {
+  b := strings.make_builder(arena, 2048)
+  strings.push(&b, "// duet provider registry & server settings.\n")
+  strings.push_format(&b, "default_provider = {}\n", dcf_quote(arena, cfg.default_provider))
+  strings.push_format(&b, "port = {}\n", cfg.port)
+  strings.push_format(&b, "database = {}\n", dcf_quote(arena, cfg.database))
+  strings.push_format(&b, "workflows_dir = {}\n\n", dcf_quote(arena, cfg.workflows_dir))
+  strings.push(&b, "providers = [\n")
+  for p in cfg.providers {
+    strings.push(&b, "  {\n")
+    strings.push_format(&b, "    id = {}\n", dcf_quote(arena, p.id))
+    strings.push_format(&b, "    label = {}\n", dcf_quote(arena, p.label))
+    strings.push_format(&b, "    kind = {}\n", p.kind)
+    if p.command.len > 0 {
+      strings.push_format(&b, "    command = {}\n", dcf_quote(arena, p.command))
+    }
+    if p.endpoint.len > 0 {
+      strings.push_format(&b, "    endpoint = {}\n", dcf_quote(arena, p.endpoint))
+    }
+    if p.model.len > 0 {
+      strings.push_format(&b, "    model = {}\n", dcf_quote(arena, p.model))
+    }
+    if p.api_key_env.len > 0 {
+      strings.push_format(&b, "    api_key_env = {}\n", dcf_quote(arena, p.api_key_env))
+    }
+    if p.extra_args.len > 0 {
+      strings.push(&b, "    extra_args = [")
+      for arg, j in p.extra_args {
+        if j > 0 { strings.push(&b, ", ") }
+        strings.push(&b, dcf_quote(arena, arg))
+      }
+      strings.push(&b, "]\n")
+    }
+    strings.push(&b, "  }\n")
+  }
+  strings.push(&b, "]\n")
+  return strings.bytes(&b)
+}
+
+fn resolve_cli_provider_bin(arena: *mem.Arena, kind: []const u8, cmd_in: []const u8, fallback_id: []const u8) []const u8 {
+  cmd := cmd_in
+  if cmd.len == 0 { cmd = fallback_id }
+  if bytes.contains(cmd, "/") && fs.exists(cmd) {
+    return cmd
+  }
+  if bytes.equal(kind, "antigravity-cli") && (bytes.equal(cmd, "agy") || bytes.equal(cmd, "antigravity")) {
+    return discover_antigravity_binary(arena)
+  }
+  return discover_binary(arena, cmd)
+}
+
+fn provider_login_cmd(arena: *mem.Arena, kind: []const u8, bin_path: []const u8, cmd_in: []const u8) []const u8 {
+  exe := bin_path
+  if exe.len == 0 { exe = cmd_in }
+  if bytes.equal(kind, "claude-cli") {
+    if exe.len == 0 { exe = "claude" }
+    return strings.format(arena, "{} auth login", exe)
+  }
+  if bytes.equal(kind, "codex-cli") {
+    if exe.len == 0 { exe = "codex" }
+    return strings.format(arena, "{} login", exe)
+  }
+  if bytes.equal(kind, "gemini-cli") {
+    if exe.len == 0 { exe = "gemini" }
+    return exe
+  }
+  if bytes.equal(kind, "antigravity-cli") {
+    if exe.len == 0 { exe = "agy" }
+    return strings.format(arena, "{} login", exe)
+  }
+  return ""
+}
+
 fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus {
   out := mem.push_array<ProviderStatus>(arena, cfg.providers.len)
   for item, i in cfg.providers {
     available := false
     detail: []const u8 = ""
+    auth_status: []const u8 = ""
+    login_cmd: []const u8 = ""
     if bytes.equal(item.kind, "mock") {
       available = true
+      auth_status = "local"
       detail = "Built-in zero-cost simulator"
-    } else if bytes.equal(item.kind, "claude-cli") || bytes.equal(item.kind, "codex-cli") || bytes.equal(item.kind, "gemini-cli") {
-      cmd := item.command
-      if cmd.len == 0 { cmd = item.id }
-      empty_buf: []u8
-      found_buf := process.find_executable(arena, cmd) catch {
-        break empty_buf
-      }
-      found: []const u8 = found_buf
+    } else if bytes.equal(item.kind, "claude-cli") ||
+      bytes.equal(item.kind, "codex-cli") ||
+      bytes.equal(item.kind, "gemini-cli") ||
+      bytes.equal(item.kind, "antigravity-cli")
+    {
+      found := resolve_cli_provider_bin(arena, item.kind, item.command, item.id)
+      login_cmd = provider_login_cmd(arena, item.kind, found, item.command)
+      probe_id := item.id
+      if bytes.equal(item.kind, "claude-cli") { probe_id = "claude" }
+      else if bytes.equal(item.kind, "codex-cli") { probe_id = "codex" }
+      else if bytes.equal(item.kind, "gemini-cli") { probe_id = "gemini" }
+      else if bytes.equal(item.kind, "antigravity-cli") { probe_id = "antigravity" }
+      probe := check_tool_auth(arena, probe_id, found.len > 0, found)
+      auth_status = probe.status
       if found.len > 0 {
         available = true
         detail = found
       } else {
         available = false
-        detail = strings.format(arena, "`{}` not found on PATH", cmd)
+        cmd_disp := item.command
+        if cmd_disp.len == 0 { cmd_disp = item.id }
+        detail = strings.format(arena, "`{}` not found on PATH", cmd_disp)
       }
     } else if bytes.equal(item.kind, "openai-http") {
       if item.api_key_env.len > 0 {
         key := process.environment_or(arena, item.api_key_env, "")
         if key.len > 0 {
           available = true
+          auth_status = "api_key"
           detail = strings.format(arena, "API key via ${}", item.api_key_env)
         } else {
           available = false
+          auth_status = "not_logged_in"
           detail = strings.format(arena, "Set ${} to enable", item.api_key_env)
         }
       } else if probe_http_endpoint(arena, item.endpoint) {
         available = true
+        auth_status = "local"
         detail = item.endpoint
       } else {
         available = false
+        auth_status = "not_logged_in"
         detail = strings.format(arena, "Not listening at {}", item.endpoint)
+        if bytes.contains(item.endpoint, "11434") {
+          login_cmd = "ollama serve"
+        }
       }
     } else {
       detail = "Unknown provider kind"
@@ -210,8 +324,11 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
       model: item.model,
       command: item.command,
       endpoint: item.endpoint,
+      api_key_env: item.api_key_env,
       available: available,
       detail: detail,
+      auth_status: auth_status,
+      login_cmd: login_cmd,
     }
   }
   return out

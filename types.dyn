@@ -27,8 +27,29 @@ struct ProviderStatus {
   model: []const u8,
   command: []const u8,
   endpoint: []const u8,
+  api_key_env: []const u8,
   available: bool,
   detail: []const u8,
+  auth_status: []const u8,
+  login_cmd: []const u8,
+}
+
+struct UpsertProviderRequest {
+  id: []const u8,
+  label: []const u8,
+  kind: []const u8,
+  command: []const u8,
+  endpoint: []const u8,
+  model: []const u8,
+  api_key_env: []const u8,
+  extra_args: [][]const u8,
+}
+
+struct ProviderMutationResponse {
+  ok: bool,
+  error: []const u8,
+  default_provider: []const u8,
+  providers: []ProviderStatus,
 }
 
 struct StepDef {

@@ -583,6 +583,7 @@ fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: []const u8) ProviderCo
         if bytes.contains(c.command, "claude") { pkind = "claude-cli" }
         else if bytes.contains(c.command, "codex") { pkind = "codex-cli" }
         else if bytes.contains(c.command, "gemini") { pkind = "gemini-cli" }
+        else if bytes.contains(c.command, "agy") || bytes.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
       }
       empty_args: [][]const u8
       return ProviderConfig{
@@ -624,6 +625,8 @@ fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
       if c.endpoint.len > 0 { det = c.endpoint } else { det = c.command }
     }
     if bytes.equal(c.status, "error") { avail = false }
+    auth_st: []const u8 = "not_logged_in"
+    if avail { auth_st = "ready" }
     out[idx] = ProviderStatus{
       id: c.id,
       label: c.name,
@@ -631,8 +634,11 @@ fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
       model: c.model,
       command: c.command,
       endpoint: c.endpoint,
+      api_key_env: c.api_key_env,
       available: avail,
       detail: det,
+      auth_status: auth_st,
+      login_cmd: provider_login_cmd(arena, pkind, "", c.command),
     }
     idx += 1
   }

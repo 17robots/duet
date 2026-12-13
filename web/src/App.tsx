@@ -4399,6 +4399,9 @@ export function App() {
         onOpenSshTerminal={(target, remotePath) =>
           void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
         }
+        onRunTerminalCommand={(cmd) =>
+          void spawnTerminalColumn(activeWorkspace(), workspaceDirOf(activeWorkspace()), "", cmd)
+        }
         onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
         onApplyWidthToOpenChats={(w) => {
           applyWidthToOpenChats(w);

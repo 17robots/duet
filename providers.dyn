@@ -260,6 +260,77 @@ fn handle_gemini_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
   }
 }
 
+// Parses one NDJSON line from Antigravity CLI (`agy -p ... --output-format stream-json`).
+fn handle_antigravity_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line: []const u8, out: *strings.Builder) {
+  trimmed := bytes.trim(line)
+  if trimmed.len == 0 { return }
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  root := json.parse(scratch, trimmed) catch {
+    strings.push(out, trimmed)
+    strings.push(out, "\n")
+    emit_event(eng, run_id, step_id, "chunk", trimmed)
+    return
+  }
+  cid := json_str(root, "conversation_id")
+  if cid.len == 0 { cid = json_str(root, "session_id") }
+  if cid.len > 0 {
+    set_run_session_id(eng, run_id, cid)
+  }
+  kind := json_str(root, "type")
+  if bytes.equal(kind, "thinking") || bytes.equal(kind, "thought") {
+    th := json_str(root, "thinking")
+    if th.len == 0 { th = json_str(root, "text") }
+    if th.len == 0 { th = json_str(root, "content") }
+    if th.len > 0 { emit_event(eng, run_id, step_id, "thought", th) }
+    return
+  }
+  if bytes.equal(kind, "tool_use") || bytes.equal(kind, "tool_call") {
+    name := json_str(root, "tool_name")
+    if name.len == 0 { name = json_str(root, "name") }
+    if name.len > 0 {
+      emit_event(eng, run_id, step_id, "tool", name)
+    }
+    return
+  }
+  if bytes.equal(kind, "assistant") || bytes.equal(kind, "message") || bytes.equal(kind, "content_block_delta") || bytes.equal(kind, "delta") {
+    delta := json.object_get(root, "delta")
+    d_think := json_str(delta, "thinking")
+    if d_think.len > 0 {
+      emit_event(eng, run_id, step_id, "thought", d_think)
+      return
+    }
+    text := json_str(delta, "text")
+    if text.len == 0 { text = json_str(root, "content") }
+    if text.len == 0 { text = json_str(root, "text") }
+    if text.len > 0 {
+      strings.push(out, text)
+      emit_event(eng, run_id, step_id, "chunk", text)
+      return
+    }
+  }
+  if bytes.equal(kind, "result") || bytes.equal(kind, "final") {
+    res := json_str(root, "response")
+    if res.len == 0 { res = json_str(root, "result") }
+    if res.len > 0 && strings.len(out) == 0 {
+      strings.push(out, res)
+      emit_event(eng, run_id, step_id, "chunk", res)
+    }
+    return
+  }
+  // Fallback for Claude-compatible stream_event / generic text frames
+  if bytes.equal(kind, "stream_event") {
+    handle_claude_line(eng, run_id, step_id, trimmed, out)
+    return
+  }
+  fallback := json_str(root, "text")
+  if fallback.len == 0 { fallback = json_str(root, "response") }
+  if fallback.len > 0 {
+    strings.push(out, fallback)
+    emit_event(eng, run_id, step_id, "chunk", fallback)
+  }
+}
+
 fn handle_plain_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line: []const u8, out: *strings.Builder) {
   strings.push(out, line)
   strings.push(out, "\n")
@@ -321,6 +392,7 @@ enum StreamParser {
   Claude,
   Codex,
   Gemini,
+  Antigravity,
   Plain,
 }
 
@@ -401,6 +473,7 @@ fn run_streaming_process(
           .Claude => handle_claude_line(eng, run_id, step_id, line, &out)
           .Codex => handle_codex_line(eng, run_id, step_id, line, &out)
           .Gemini => handle_gemini_line(eng, run_id, step_id, line, &out)
+          .Antigravity => handle_antigravity_line(eng, run_id, step_id, line, &out)
           .Plain => handle_plain_line(eng, run_id, step_id, line, &out)
         }
         strings.clear(&line_buf)
@@ -417,6 +490,7 @@ fn run_streaming_process(
       .Claude => handle_claude_line(eng, run_id, step_id, tail, &out)
       .Codex => handle_codex_line(eng, run_id, step_id, tail, &out)
       .Gemini => handle_gemini_line(eng, run_id, step_id, tail, &out)
+      .Antigravity => handle_antigravity_line(eng, run_id, step_id, tail, &out)
       .Plain => handle_plain_line(eng, run_id, step_id, tail, &out)
     }
   }
@@ -621,6 +695,64 @@ fn run_gemini_adapter(
     }
   }
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Gemini)
+}
+
+fn run_antigravity_adapter(
+  arena: *mem.Arena,
+  eng: *Engine,
+  run_id: []const u8,
+  session_id: []const u8,
+  effort: []const u8,
+  mode: []const u8,
+  step: *const StepRecord,
+  prov: *const ProviderConfig,
+  prompt: []const u8,
+  cwd: []const u8,
+) StepOutputResult {
+  exe := resolve_cli_provider_bin(arena, "antigravity-cli", prov.command, "agy")
+  if exe.len == 0 {
+    return StepOutputResult{ ok: false, error: "Antigravity CLI (`agy` / `antigravity`) not found" }
+  }
+  model := step.model
+  if model.len == 0 { model = prov.model }
+
+  full_prompt := prompt
+  if step.system.len > 0 {
+    full_prompt = strings.format(arena, "{}\n\n{}", step.system, prompt)
+  }
+
+  args_storage: [36][]const u8
+  argc: usize = 0
+  push_arg(args_storage[..], &argc, exe)
+  push_arg(args_storage[..], &argc, "--print")
+  push_arg(args_storage[..], &argc, "--output-format")
+  push_arg(args_storage[..], &argc, "stream-json")
+  if session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
+    push_arg(args_storage[..], &argc, "--conversation")
+    push_arg(args_storage[..], &argc, session_id)
+  }
+  if model.len > 0 {
+    push_arg(args_storage[..], &argc, "--model")
+    push_arg(args_storage[..], &argc, model)
+  }
+  if effort.len > 0 {
+    push_arg(args_storage[..], &argc, "--effort")
+    push_arg(args_storage[..], &argc, effort)
+  }
+  if bytes.equal(mode, "plan") {
+    push_arg(args_storage[..], &argc, "--mode")
+    push_arg(args_storage[..], &argc, "plan")
+  } else if bytes.equal(mode, "auto") {
+    push_arg(args_storage[..], &argc, "--mode")
+    push_arg(args_storage[..], &argc, "auto")
+  }
+  for extra in prov.extra_args {
+    if argc + 2 < args_storage.len {
+      push_arg(args_storage[..], &argc, extra)
+    }
+  }
+  push_arg(args_storage[..], &argc, full_prompt)
+  return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Antigravity)
 }
 
 fn run_openai_http_adapter(
@@ -936,6 +1068,8 @@ fn execute_step_adapter(
     out_res = run_codex_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
   } else if bytes.equal(prov.kind, "gemini-cli") {
     out_res = run_gemini_adapter(arena, eng, run_id, step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "antigravity-cli") {
+    out_res = run_antigravity_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
   } else if bytes.equal(prov.kind, "openai-http") {
     out_res = run_openai_http_adapter(arena, eng, run_id, step, &prov, rendered_prompt)
   }

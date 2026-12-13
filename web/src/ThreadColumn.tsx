@@ -33,6 +33,7 @@ export const MODEL_PRESETS: Record<string, string[]> = {
   claude: ["", "sonnet", "opus", "haiku"],
   codex: ["", "gpt-5.4", "o3"],
   gemini: ["", "gemini-2.5-pro", "gemini-2.5-flash"],
+  antigravity: ["", "gemini-4-neon", "gemini-4-argon", "gemini-2.5-pro", "claude-sonnet-4-6", "claude-opus-4-6"],
 };
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {

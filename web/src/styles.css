@@ -4623,6 +4623,59 @@ button.msg-att-chip:hover,
   gap: 7px;
 }
 
+.conn-form-row3 {
+  display: grid;
+  grid-template-columns: 1.1fr 0.9fr 1fr;
+  gap: 7px;
+}
+
+.settings-select.slim {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+.prov-edit-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.16);
+  animation: trayExpand 95ms var(--ease-snap) both;
+}
+
+.prov-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.conn-act-btn.active {
+  background: rgba(125, 211, 252, 0.14);
+  border-color: rgba(125, 211, 252, 0.3);
+  color: var(--accent);
+}
+
+button.conn-badge.clickable {
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: filter var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+button.conn-badge.clickable:hover {
+  filter: brightness(1.15);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+[data-theme="paper"] .prov-edit-drawer {
+  background: rgba(15, 23, 42, 0.03);
+  border-top-color: rgba(15, 23, 42, 0.1);
+}
+
 .conn-add-foot {
   display: flex;
   align-items: center;

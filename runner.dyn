@@ -99,7 +99,10 @@ fn step_worker_entry(args: *StepExecArgs) {
     prov_check := find_provider(&eng.config, step.provider) catch {
       break ProviderConfig{}
     }
-    if bytes.equal(prov_check.kind, "claude-cli") || bytes.equal(prov_check.kind, "codex-cli") {
+    if bytes.equal(prov_check.kind, "claude-cli") ||
+      bytes.equal(prov_check.kind, "codex-cli") ||
+      bytes.equal(prov_check.kind, "antigravity-cli")
+    {
       // Ensure the prior step used the same provider before resuming its native session.
       if steps.len >= 2 && bytes.equal(steps[0].provider, step.provider) {
         has_native_resume = true

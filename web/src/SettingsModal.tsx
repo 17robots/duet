@@ -31,7 +31,6 @@ import {
 import type {
   AppSettings,
   ColumnWidthPreset,
-  ConfigResponse,
   ConnectionKind,
   ConnectionRecord,
   DiscoveredTool,
@@ -97,6 +96,7 @@ export interface SettingsModalProps {
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
   onOpenSshTerminal: (target: string, remotePath: string) => void;
+  onRunTerminalCommand?: (cmd: string) => void;
   onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
   onApplyWidthToOpenChats?: (width: ColumnWidthPreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
@@ -104,8 +104,6 @@ export interface SettingsModalProps {
 
 export function SettingsModal(props: SettingsModalProps) {
   const [tab, setTab] = createSignal<SettingsTabId>("general");
-  const [cfg, setCfg] = createSignal<ConfigResponse | null>(null);
-  const [cfgSource, setCfgSource] = createSignal("");
   const [saving, setSaving] = createSignal(false);
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
@@ -175,8 +173,10 @@ export function SettingsModal(props: SettingsModalProps) {
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
   const [updatingToolId, setUpdatingToolId] = createSignal("");
 
-  // Add Connection Form Fields
+  // Add / Edit Connection Form Fields
+  const [editingConnId, setEditingConnId] = createSignal("");
   const [cKind, setCKind] = createSignal<ConnectionKind>("provider");
+  const [cProviderKind, setCProviderKind] = createSignal("openai-http");
   const [cName, setCName] = createSignal("");
   const [cEndpoint, setCEndpoint] = createSignal("");
   const [cCommand, setCCommand] = createSignal("");
@@ -185,6 +185,15 @@ export function SettingsModal(props: SettingsModalProps) {
   const [cApiKeyEnv, setCApiKeyEnv] = createSignal("");
   const [cTarget, setCTarget] = createSignal("");
   const [cScope, setCScope] = createSignal("global");
+
+  // Inline Edit Provider (duet.dcf) Form Fields
+  const [editingProvId, setEditingProvId] = createSignal<string | null>(null);
+  const [epLabel, setEpLabel] = createSignal("");
+  const [epKind, setEpKind] = createSignal("claude-cli");
+  const [epCommand, setEpCommand] = createSignal("");
+  const [epEndpoint, setEpEndpoint] = createSignal("");
+  const [epModel, setEpModel] = createSignal("");
+  const [epApiKeyEnv, setEpApiKeyEnv] = createSignal("");
 
   const loadSchedules = async () => {
     try {
@@ -252,14 +261,6 @@ export function SettingsModal(props: SettingsModalProps) {
     try {
       const s = await api.settingsGet();
       setAppSettings(s);
-    } catch {}
-  };
-
-  const loadConfig = async () => {
-    try {
-      const data = await api.configGet();
-      setCfg(data);
-      setCfgSource(data.source);
     } catch {}
   };
 
@@ -338,22 +339,66 @@ export function SettingsModal(props: SettingsModalProps) {
     },
   );
 
-  const saveConfigSource = async (source: string) => {
+  const startEditProvider = (p: ProviderStatus) => {
+    if (editingProvId() === p.id) {
+      setEditingProvId(null);
+      return;
+    }
+    setEditingProvId(p.id);
+    setEpLabel(p.label || p.id);
+    setEpKind(p.kind || "openai-http");
+    setEpCommand(p.command || "");
+    setEpEndpoint(p.endpoint || "");
+    setEpModel(p.model || "");
+    setEpApiKeyEnv(p.api_key_env || "");
+  };
+
+  const saveEditedProvider = async (id: string) => {
     setSaving(true);
     setSaveMsg(null);
     try {
-      const res = await api.configSave(source);
+      const res = await api.providerUpsert({
+        id,
+        label: epLabel().trim() || id,
+        kind: epKind(),
+        command: epCommand().trim(),
+        endpoint: epEndpoint().trim(),
+        model: epModel().trim(),
+        api_key_env: epApiKeyEnv().trim(),
+      });
       if (res.ok) {
-        setCfgSource(source);
-        setSaveMsg({ ok: true, text: "Validated with dcf & hot-reloaded." });
+        setEditingProvId(null);
         props.onConfigReloaded(res.default_provider, res.providers);
+        setSaveMsg({ ok: true, text: `Updated ${epLabel().trim() || id} in duet.dcf.` });
       } else {
-        setSaveMsg({ ok: false, text: res.error || "Config validation failed" });
+        setSaveMsg({ ok: false, text: res.error || "Failed updating provider" });
       }
     } catch (err) {
       setSaveMsg({
         ok: false,
-        text: err instanceof Error ? err.message : "Failed to save config",
+        text: err instanceof Error ? err.message : "Failed updating provider",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteBuiltinProvider = async (id: string, label: string) => {
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const res = await api.providerDelete(id);
+      if (res.ok) {
+        if (editingProvId() === id) setEditingProvId(null);
+        props.onConfigReloaded(res.default_provider, res.providers);
+        setSaveMsg({ ok: true, text: `Removed ${label} from duet.dcf.` });
+      } else {
+        setSaveMsg({ ok: false, text: res.error || "Failed removing provider" });
+      }
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed removing provider",
       });
     } finally {
       setSaving(false);
@@ -361,12 +406,70 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const setDefaultProviderInConfig = async (provId: string) => {
-    const src = cfgSource();
-    if (!src) return;
-    const updated = /^default_provider\s*=.*$/m.test(src)
-      ? src.replace(/^default_provider\s*=.*$/m, `default_provider = ${provId}`)
-      : `default_provider = ${provId}\n${src}`;
-    await saveConfigSource(updated);
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const res = await api.providerSetDefault(provId);
+      if (res.ok) {
+        props.onConfigReloaded(res.default_provider, res.providers);
+        setSaveMsg({ ok: true, text: `Default provider set to ${provId}.` });
+      } else {
+        setSaveMsg({ ok: false, text: res.error || "Failed setting default provider" });
+      }
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed setting default provider",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const launchProviderAuth = (cmd: string) => {
+    if (!cmd.trim() || !props.onRunTerminalCommand) return;
+    props.onRunTerminalCommand(cmd.trim());
+    props.onClose();
+  };
+
+  const detectedLoginCmd = (dt: DiscoveredTool): string => {
+    const bin = dt.path || dt.binary || dt.id;
+    if (dt.id === "claude") return `${bin} auth login`;
+    if (dt.id === "codex") return `${bin} login`;
+    if (dt.id === "antigravity") return `${bin} login`;
+    if (dt.id === "gemini") return bin;
+    if (dt.id === "opencode") return `${bin} auth login`;
+    if (dt.id === "gh") return `${bin} auth login`;
+    if (dt.id === "ollama") return `${bin} serve`;
+    return "";
+  };
+
+  const resetConnForm = () => {
+    setEditingConnId("");
+    setCName("");
+    setCEndpoint("");
+    setCCommand("");
+    setCArgs("");
+    setCModel("");
+    setCApiKeyEnv("");
+    setCTarget("");
+    setCProviderKind("openai-http");
+    setCScope("global");
+  };
+
+  const startEditConnection = (conn: ConnectionRecord) => {
+    setEditingConnId(conn.id);
+    setCKind((conn.kind as ConnectionKind) || "provider");
+    setCName(conn.name);
+    setCEndpoint(conn.endpoint || "");
+    setCCommand(conn.command || "");
+    setCArgs(conn.args || "");
+    setCModel(conn.model || "");
+    setCApiKeyEnv(conn.api_key_env || "");
+    setCTarget(conn.target || "");
+    setCScope(conn.scope || "global");
+    setAddMenuOpen(false);
+    setAddingConn(true);
   };
 
   const submitConnection = async () => {
@@ -374,7 +477,35 @@ export function SettingsModal(props: SettingsModalProps) {
     setSaving(true);
     setSaveMsg(null);
     try {
+      // New AI Providers save directly into duet.dcf so they get full adapter kinds, default selection & hot-reload
+      if (cKind() === "provider" && !editingConnId()) {
+        const slug = cName()
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const res = await api.providerUpsert({
+          id: slug || `provider-${Date.now()}`,
+          label: cName().trim(),
+          kind: cProviderKind(),
+          command: cCommand().trim(),
+          endpoint: cEndpoint().trim(),
+          model: cModel().trim(),
+          api_key_env: cApiKeyEnv().trim(),
+        });
+        if (!res.ok) {
+          setSaveMsg({ ok: false, text: res.error || "Failed saving provider" });
+          return;
+        }
+        resetConnForm();
+        setAddingConn(false);
+        props.onConfigReloaded(res.default_provider, res.providers);
+        setSaveMsg({ ok: true, text: "Provider added to duet.dcf." });
+        return;
+      }
+
       await api.connectionSave({
+        id: editingConnId() || undefined,
         kind: cKind(),
         name: cName().trim(),
         enabled: true,
@@ -386,17 +517,11 @@ export function SettingsModal(props: SettingsModalProps) {
         target: cTarget().trim(),
         scope: cScope().trim() || "global",
       });
-      setCName("");
-      setCEndpoint("");
-      setCCommand("");
-      setCArgs("");
-      setCModel("");
-      setCApiKeyEnv("");
-      setCTarget("");
+      resetConnForm();
       setAddingConn(false);
       await loadConnections();
       if (cKind() === "provider") await refreshProvidersList();
-      setSaveMsg({ ok: true, text: "Connection saved." });
+      setSaveMsg({ ok: true, text: editingConnId() ? "Connection updated." : "Connection saved." });
     } catch (err) {
       setSaveMsg({
         ok: false,
@@ -460,14 +585,24 @@ export function SettingsModal(props: SettingsModalProps) {
   });
 
   const openAddForm = (kind: ConnectionKind) => {
+    resetConnForm();
     setCKind(kind);
     setAddMenuOpen(false);
     setAddingConn(true);
   };
 
   const applyConnPreset = (preset: string) => {
-    if (preset === "openrouter") {
+    if (preset === "antigravity") {
       setCKind("provider");
+      setCProviderKind("antigravity-cli");
+      setCName("Antigravity");
+      setCCommand("agy");
+      setCModel("gemini-4-neon");
+      setCEndpoint("");
+      setCApiKeyEnv("");
+    } else if (preset === "openrouter") {
+      setCKind("provider");
+      setCProviderKind("openai-http");
       setCName("OpenRouter");
       setCEndpoint("https://openrouter.ai/api/v1/chat/completions");
       setCModel("anthropic/claude-sonnet-4");
@@ -475,6 +610,7 @@ export function SettingsModal(props: SettingsModalProps) {
       setCCommand("");
     } else if (preset === "ollama") {
       setCKind("provider");
+      setCProviderKind("openai-http");
       setCName("Ollama Local");
       setCEndpoint("http://127.0.0.1:11434/v1/chat/completions");
       setCModel("qwen2.5-coder:32b");
@@ -648,7 +784,7 @@ export function SettingsModal(props: SettingsModalProps) {
               <button
                 type="button"
                 class="settings-nav-btn open-config-btn"
-                title={`Open ${cfg()?.path || "duet.dcf"} in your text editor`}
+                title="Open duet.dcf in your text editor"
                 onClick={() => void openConfigInEditor()}
               >
                 <IconFileCode size={13} />
@@ -666,6 +802,17 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
                   <Show when={tab() === "connections"}>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      title="Re-probe provider availability and auth status"
+                      onClick={() => {
+                        void refreshProvidersList();
+                        void loadDiscovery(false);
+                      }}
+                    >
+                      Refresh
+                    </button>
                     <button
                       type="button"
                       class="mini-btn"
@@ -1598,6 +1745,13 @@ export function SettingsModal(props: SettingsModalProps) {
                             <button
                               type="button"
                               class="preset-chip"
+                              onClick={() => applyConnPreset("antigravity")}
+                            >
+                              Antigravity
+                            </button>
+                            <button
+                              type="button"
+                              class="preset-chip"
                               onClick={() => applyConnPreset("openrouter")}
                             >
                               OpenRouter
@@ -1649,45 +1803,61 @@ export function SettingsModal(props: SettingsModalProps) {
 
                       <div class="conn-form-grid">
                         <Show when={cKind() === "provider"}>
-                          <div class="conn-form-row2">
+                          <div class="conn-form-row3">
                             <input
                               class="settings-path-input slim"
                               type="text"
-                              placeholder="Name (e.g. OpenRouter, LM Studio)"
+                              placeholder="Name (e.g. Antigravity, OpenRouter)"
                               value={cName()}
                               onInput={(e) => setCName(e.currentTarget.value)}
                             />
+                            <select
+                              class="settings-select slim"
+                              value={cProviderKind()}
+                              onChange={(e) => setCProviderKind(e.currentTarget.value)}
+                            >
+                              <option value="antigravity-cli">antigravity-cli</option>
+                              <option value="claude-cli">claude-cli</option>
+                              <option value="codex-cli">codex-cli</option>
+                              <option value="gemini-cli">gemini-cli</option>
+                              <option value="openai-http">openai-http</option>
+                              <option value="mock">mock</option>
+                            </select>
                             <input
                               class="settings-path-input slim"
                               type="text"
-                              placeholder="Default model (e.g. claude-sonnet-4)"
+                              placeholder="Default model (optional)"
                               value={cModel()}
                               onInput={(e) => setCModel(e.currentTarget.value)}
                             />
                           </div>
                           <div class="conn-form-row2">
+                            <Show
+                              when={cProviderKind() === "openai-http"}
+                              fallback={
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  placeholder="CLI binary or full path (e.g. agy, claude, codex)"
+                                  value={cCommand()}
+                                  onInput={(e) => setCCommand(e.currentTarget.value)}
+                                />
+                              }
+                            >
+                              <input
+                                class="settings-path-input slim"
+                                type="text"
+                                placeholder="Endpoint URL (e.g. https://openrouter.ai/api/v1/chat/completions)"
+                                value={cEndpoint()}
+                                onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                              />
+                            </Show>
                             <input
                               class="settings-path-input slim"
                               type="text"
-                              placeholder="Endpoint URL (or leave blank for local CLI)"
-                              value={cEndpoint()}
-                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
-                            />
-                            <input
-                              class="settings-path-input slim"
-                              type="text"
-                              placeholder="API key env (e.g. OPENROUTER_API_KEY) or CLI cmd"
-                              value={cApiKeyEnv() || cCommand()}
-                              onInput={(e) => {
-                                const val = e.currentTarget.value;
-                                if (val.includes("_") || val === val.toUpperCase()) {
-                                  setCApiKeyEnv(val);
-                                  setCCommand("");
-                                } else {
-                                  setCCommand(val);
-                                  setCApiKeyEnv("");
-                                }
-                              }}
+                              placeholder="API key env var (e.g. OPENROUTER_API_KEY)"
+                              value={cApiKeyEnv()}
+                              onInput={(e) => setCApiKeyEnv(e.currentTarget.value)}
                             />
                           </div>
                         </Show>
@@ -1874,6 +2044,13 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="conn-act-btn"
+                                      onClick={() => startEditConnection(conn())}
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn"
                                       disabled={testingId() === conn().id}
                                       onClick={() => void testConnection(conn().id)}
                                     >
@@ -1951,40 +2128,194 @@ export function SettingsModal(props: SettingsModalProps) {
                     </div>
                   </Show>
 
-                  {/* Built-in Providers (duet.dcf) — Slim Single-Row List */}
+                  {/* Providers (duet.dcf) — Editable, Reauth-ready, Slim Hairline List */}
                   <Show when={(connFilter() === "all" || connFilter() === "provider") && builtinProviders().length > 0}>
                     <div class="conn-group">
                       <div class="conn-group-head">
                         <span>Providers</span>
-                        <span class="conn-group-meta">duet.dcf</span>
+                        <span class="conn-group-meta">duet.dcf · {builtinProviders().length}</span>
                       </div>
                       <div class="conn-list-card">
                         <For each={builtinProviders()} keyed={(p) => p.id}>
                           {(p) => {
                             const isDef = () => p().id === props.defaultProvider;
+                            const isEditing = () => editingProvId() === p().id;
+                            const needsAuth = () =>
+                              p().auth_status === "not_logged_in" && Boolean(p().login_cmd);
                             return (
-                              <div class={`conn-row ${isDef() ? "is-default" : ""}`}>
-                                <span class={p().available ? "t-dot ok" : "t-dot"} />
-                                <strong class="conn-name">{p().label}</strong>
-                                <span class="conn-pill">{p().kind}</span>
-                                <span class="conn-meta" title={p().detail}>
-                                  {p().detail}
-                                </span>
-                                <div class="conn-actions">
-                                  <Show
-                                    when={!isDef()}
-                                    fallback={<span class="conn-badge ok">Default</span>}
-                                  >
+                              <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                                <div class={`conn-row ${isDef() ? "is-default" : ""}`}>
+                                  <span
+                                    class={
+                                      !p().available
+                                        ? "t-dot"
+                                        : needsAuth()
+                                          ? "t-dot warn"
+                                          : "t-dot ok"
+                                    }
+                                  />
+                                  <strong class="conn-name">{p().label}</strong>
+                                  <span class="conn-pill">{p().kind}</span>
+                                  <Show when={p().model}>
+                                    <span class="conn-pill mono">{p().model}</span>
+                                  </Show>
+                                  <span class="conn-meta" title={p().detail}>
+                                    {p().detail}
+                                  </span>
+                                  <div class="conn-actions">
+                                    <Show when={p().login_cmd && props.onRunTerminalCommand && (p().available || p().kind === "openai-http")}>
+                                      <button
+                                        type="button"
+                                        class={`conn-act-btn ${needsAuth() ? "accent" : "quiet"}`}
+                                        title={`Run \`${p().login_cmd}\` in an interactive terminal`}
+                                        onClick={() => launchProviderAuth(p().login_cmd!)}
+                                      >
+                                        {p().kind === "openai-http"
+                                          ? "Start"
+                                          : needsAuth()
+                                            ? "Sign in"
+                                            : "Reauth"}
+                                      </button>
+                                    </Show>
                                     <button
                                       type="button"
-                                      class="conn-act-btn quiet"
-                                      disabled={saving()}
-                                      onClick={() => void setDefaultProviderInConfig(p().id)}
+                                      class={`conn-act-btn ${isEditing() ? "active" : ""}`}
+                                      onClick={() => startEditProvider(p())}
                                     >
-                                      Set default
+                                      {isEditing() ? "Done" : "Edit"}
                                     </button>
-                                  </Show>
+                                    <Show
+                                      when={!isDef()}
+                                      fallback={<span class="conn-badge ok">Default</span>}
+                                    >
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn quiet"
+                                        disabled={saving()}
+                                        onClick={() => void setDefaultProviderInConfig(p().id)}
+                                      >
+                                        Default
+                                      </button>
+                                    </Show>
+                                    <Show when={builtinProviders().length > 1}>
+                                      <button
+                                        type="button"
+                                        class="conn-del-btn"
+                                        title={`Remove ${p().label}`}
+                                        disabled={saving()}
+                                        onClick={() => void deleteBuiltinProvider(p().id, p().label)}
+                                      >
+                                        ×
+                                      </button>
+                                    </Show>
+                                  </div>
                                 </div>
+
+                                <Show when={isEditing()}>
+                                  <form
+                                    class="prov-edit-drawer"
+                                    onSubmit={(e) => {
+                                      e.preventDefault();
+                                      void saveEditedProvider(p().id);
+                                    }}
+                                  >
+                                    <div class="conn-form-row3">
+                                      <label class="ws-preset-field">
+                                        <span>Label</span>
+                                        <input
+                                          class="ws-slim-input"
+                                          type="text"
+                                          value={epLabel()}
+                                          onInput={(e) => setEpLabel(e.currentTarget.value)}
+                                        />
+                                      </label>
+                                      <label class="ws-preset-field">
+                                        <span>Adapter</span>
+                                        <select
+                                          class="settings-select slim"
+                                          value={epKind()}
+                                          onChange={(e) => setEpKind(e.currentTarget.value)}
+                                        >
+                                          <option value="antigravity-cli">antigravity-cli</option>
+                                          <option value="claude-cli">claude-cli</option>
+                                          <option value="codex-cli">codex-cli</option>
+                                          <option value="gemini-cli">gemini-cli</option>
+                                          <option value="openai-http">openai-http</option>
+                                          <option value="mock">mock</option>
+                                        </select>
+                                      </label>
+                                      <label class="ws-preset-field">
+                                        <span>Default Model</span>
+                                        <input
+                                          class="ws-slim-input"
+                                          type="text"
+                                          placeholder="CLI / provider default"
+                                          value={epModel()}
+                                          onInput={(e) => setEpModel(e.currentTarget.value)}
+                                        />
+                                      </label>
+                                    </div>
+                                    <div class="conn-form-row2">
+                                      <Show
+                                        when={epKind() === "openai-http"}
+                                        fallback={
+                                          <label class="ws-preset-field">
+                                            <span>Command / Path</span>
+                                            <input
+                                              class="ws-slim-input"
+                                              type="text"
+                                              placeholder="e.g. agy, claude, /usr/local/bin/..."
+                                              value={epCommand()}
+                                              onInput={(e) => setEpCommand(e.currentTarget.value)}
+                                            />
+                                          </label>
+                                        }
+                                      >
+                                        <label class="ws-preset-field">
+                                          <span>Endpoint URL</span>
+                                          <input
+                                            class="ws-slim-input"
+                                            type="text"
+                                            placeholder="http://127.0.0.1:11434/v1/chat/completions"
+                                            value={epEndpoint()}
+                                            onInput={(e) => setEpEndpoint(e.currentTarget.value)}
+                                          />
+                                        </label>
+                                      </Show>
+                                      <label class="ws-preset-field">
+                                        <span>API Key Env Var</span>
+                                        <input
+                                          class="ws-slim-input"
+                                          type="text"
+                                          placeholder="Optional (e.g. ANTHROPIC_API_KEY)"
+                                          value={epApiKeyEnv()}
+                                          onInput={(e) => setEpApiKeyEnv(e.currentTarget.value)}
+                                        />
+                                      </label>
+                                    </div>
+                                    <div class="prov-edit-foot">
+                                      <span class="conn-sec-note">
+                                        ID: <code>{p().id}</code> · saved &amp; validated in <code>duet.dcf</code>
+                                      </span>
+                                      <div style="display:flex; gap:6px; align-items:center;">
+                                        <button
+                                          type="button"
+                                          class="mini-btn"
+                                          onClick={() => setEditingProvId(null)}
+                                        >
+                                          Cancel
+                                        </button>
+                                        <button
+                                          type="submit"
+                                          class="ws-slim-save-btn"
+                                          disabled={saving()}
+                                        >
+                                          Save
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </form>
+                                </Show>
                               </div>
                             );
                           }}
@@ -2043,7 +2374,19 @@ export function SettingsModal(props: SettingsModalProps) {
                                         : `↑ v${dt().latest_version}`}
                                     </button>
                                   </Show>
-                                  <span class={`conn-badge ${authCls()}`}>{authText()}</span>
+                                  <Show
+                                    when={detectedLoginCmd(dt()) && props.onRunTerminalCommand}
+                                    fallback={<span class={`conn-badge ${authCls()}`}>{authText()}</span>}
+                                  >
+                                    <button
+                                      type="button"
+                                      class={`conn-badge clickable ${authCls()}`}
+                                      title={`Click to run \`${detectedLoginCmd(dt())}\` in a terminal`}
+                                      onClick={() => launchProviderAuth(detectedLoginCmd(dt()))}
+                                    >
+                                      {dt().auth_status === "not_logged_in" ? "Sign in ↗" : `${authText()} · Reauth`}
+                                    </button>
+                                  </Show>
                                 </div>
                               </div>
                             );

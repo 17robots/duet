@@ -19,6 +19,7 @@ import type {
   LabRunResponse,
   PrDetailResponse,
   PrListResponse,
+  ProviderMutationResponse,
   ProviderStatus,
   RunDetailResponse,
   RunExportResponse,
@@ -60,6 +61,38 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   bootstrap: () => jsonFetch<BootstrapResponse>("/api/bootstrap"),
   providers: () => jsonFetch<ProviderStatus[]>("/api/providers"),
+  providerUpsert: (payload: {
+    id: string;
+    label: string;
+    kind: string;
+    command?: string;
+    endpoint?: string;
+    model?: string;
+    api_key_env?: string;
+    extra_args?: string[];
+  }) =>
+    jsonFetch<ProviderMutationResponse>("/api/providers/upsert", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id,
+        label: payload.label,
+        kind: payload.kind,
+        command: payload.command ?? "",
+        endpoint: payload.endpoint ?? "",
+        model: payload.model ?? "",
+        api_key_env: payload.api_key_env ?? "",
+        extra_args: payload.extra_args ?? [],
+      }),
+    }),
+  providerDelete: (id: string) =>
+    jsonFetch<ProviderMutationResponse>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  providerSetDefault: (id: string) =>
+    jsonFetch<ProviderMutationResponse>(`/api/providers/${encodeURIComponent(id)}/default`, {
+      method: "POST",
+      body: "{}",
+    }),
   workflows: () => jsonFetch<WorkflowFileInfo[]>("/api/workflows"),
   validateWorkflow: (source: string) =>
     jsonFetch<ValidateWorkflowResponse>("/api/workflows/validate", {

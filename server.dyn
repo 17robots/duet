@@ -139,6 +139,183 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
   })
 }
 
+fn apply_config_mutation(eng: *Engine, arena: *mem.Arena, next_cfg: *const DuetConfig) ProviderMutationResponse {
+  source := serialize_duet_config(arena, next_cfg)
+  fs.make_directory_all(".duet") catch {}
+  now := time.monotonic_ns()
+  tmp_path := strings.format(arena, ".duet/config-mut-{}.dcf", now)
+  fs.write_all(tmp_path, source) catch err {
+    return ProviderMutationResponse{
+      ok: false,
+      error: strings.format(arena, "failed writing temp config: {}", err),
+    }
+  }
+  defer fs.remove(tmp_path) catch {}
+
+  resolved := resolve_dcf_file(arena, tmp_path, eng.providers_schema)
+  if !resolved.ok {
+    return ProviderMutationResponse{ ok: false, error: resolved.error }
+  }
+
+  sync.lock(&eng.lock)
+  decoded := json.unmarshal<DuetConfig>(eng.arena, resolved.json_text) catch {
+    sync.unlock(&eng.lock)
+    return ProviderMutationResponse{ ok: false, error: "failed decoding resolved DCF config" }
+  }
+  fs.write_all(eng.config_path, source) catch err {
+    sync.unlock(&eng.lock)
+    return ProviderMutationResponse{ ok: false, error: strings.format(arena, "failed writing config: {}", err) }
+  }
+  eng.config = decoded
+  sync.unlock(&eng.lock)
+
+  emit_event(eng, "", "", "config_reloaded", "providers updated")
+  return ProviderMutationResponse{
+    ok: true,
+    default_provider: eng.config.default_provider,
+    providers: detect_all_providers(eng, arena),
+  }
+}
+
+fn api_provider_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<UpsertProviderRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  id := bytes.trim(req.id)
+  if id.len == 0 {
+    try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      ok: false,
+      error: "provider id is required",
+    })
+    return
+  }
+  label := bytes.trim(req.label)
+  if label.len == 0 { label = id }
+  kind := bytes.trim(req.kind)
+  if kind.len == 0 { kind = "openai-http" }
+
+  cur := app.eng.config
+  found_idx: isize = -1
+  for p, i in cur.providers {
+    if bytes.equal(p.id, id) {
+      found_idx = #cast(isize, i)
+      break
+    }
+  }
+
+  new_count := cur.providers.len
+  if found_idx < 0 { new_count += 1 }
+  next_provs := mem.push_array<ProviderConfig>(arena, new_count)
+  for p, i in cur.providers {
+    next_provs[i] = p
+  }
+  entry := ProviderConfig{
+    id: id,
+    label: label,
+    kind: kind,
+    command: bytes.trim(req.command),
+    endpoint: bytes.trim(req.endpoint),
+    model: bytes.trim(req.model),
+    api_key_env: bytes.trim(req.api_key_env),
+    extra_args: req.extra_args,
+  }
+  if found_idx >= 0 {
+    next_provs[#cast(usize, found_idx)] = entry
+  } else {
+    next_provs[cur.providers.len] = entry
+  }
+  next_cfg := DuetConfig{
+    default_provider: cur.default_provider,
+    port: cur.port,
+    database: cur.database,
+    workflows_dir: cur.workflows_dir,
+    providers: next_provs,
+  }
+  res := apply_config_mutation(app.eng, arena, &next_cfg)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ProviderMutationResponse>(response, status, res)
+}
+
+fn api_provider_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := http.param(request, "id") catch ""
+  cur := app.eng.config
+  if cur.providers.len <= 1 {
+    try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      ok: false,
+      error: "cannot remove the last remaining provider",
+    })
+    return
+  }
+  kept := mem.push_array<ProviderConfig>(arena, cur.providers.len)
+  n: usize = 0
+  for p in cur.providers {
+    if !bytes.equal(p.id, id) {
+      kept[n] = p
+      n += 1
+    }
+  }
+  if n == cur.providers.len {
+    try send_json_value<ProviderMutationResponse>(response, 404, ProviderMutationResponse{
+      ok: false,
+      error: "provider not found in duet.dcf",
+    })
+    return
+  }
+  next_def := cur.default_provider
+  if bytes.equal(next_def, id) && n > 0 {
+    next_def = kept[0].id
+  }
+  next_cfg := DuetConfig{
+    default_provider: next_def,
+    port: cur.port,
+    database: cur.database,
+    workflows_dir: cur.workflows_dir,
+    providers: kept[..n],
+  }
+  res := apply_config_mutation(app.eng, arena, &next_cfg)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ProviderMutationResponse>(response, status, res)
+}
+
+fn api_provider_set_default(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := http.param(request, "id") catch ""
+  cur := app.eng.config
+  exists := false
+  for p in cur.providers {
+    if bytes.equal(p.id, id) {
+      exists = true
+      break
+    }
+  }
+  if !exists {
+    try send_json_value<ProviderMutationResponse>(response, 404, ProviderMutationResponse{
+      ok: false,
+      error: "provider not found",
+    })
+    return
+  }
+  next_cfg := DuetConfig{
+    default_provider: id,
+    port: cur.port,
+    database: cur.database,
+    workflows_dir: cur.workflows_dir,
+    providers: cur.providers,
+  }
+  res := apply_config_mutation(app.eng, arena, &next_cfg)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ProviderMutationResponse>(response, status, res)
+}
+
 fn api_config_open(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1257,11 +1434,14 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [73]http.Route<ServerApp> = [
+  routes: [76]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
     http.get<ServerApp>("/api/providers", api_providers),
+    http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
+    http.delete<ServerApp>("/api/providers/:id", api_provider_delete),
+    http.post<ServerApp>("/api/providers/:id/default", api_provider_set_default),
     http.get<ServerApp>("/api/discovery", api_discovery_get),
     http.post<ServerApp>("/api/discovery/check-updates", api_discovery_check_updates),
     http.post<ServerApp>("/api/discovery/update", api_discovery_update),

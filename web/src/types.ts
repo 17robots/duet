@@ -5,8 +5,18 @@ export interface ProviderStatus {
   model: string;
   command: string;
   endpoint: string;
+  api_key_env?: string;
   available: boolean;
   detail: string;
+  auth_status?: string;
+  login_cmd?: string;
+}
+
+export interface ProviderMutationResponse {
+  ok: boolean;
+  error: string;
+  default_provider: string;
+  providers: ProviderStatus[];
 }
 
 export interface StepDef {

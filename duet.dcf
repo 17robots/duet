@@ -24,6 +24,12 @@ providers = [
     command = gemini
   }
   {
+    id = antigravity
+    label = "Antigravity"
+    kind = antigravity-cli
+    command = agy
+  }
+  {
     id = ollama
     label = "Ollama (Local)"
     kind = openai-http

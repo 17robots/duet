@@ -25,6 +25,14 @@ export const MODEL_OPTIONS: Record<string, ModelChoice[]> = {
     { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", hint: "Fast" },
     { id: "", label: "Gemini Default", hint: "CLI default" },
   ],
+  antigravity: [
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", hint: "Flagship" },
+    { id: "gemini-4-argon", label: "Gemini 4 Argon", hint: "Fast" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", hint: "Deep" },
+    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", hint: "Balanced" },
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6", hint: "Deep" },
+    { id: "", label: "Antigravity Default", hint: "CLI default" },
+  ],
   ollama: [
     { id: "qwen2.5-coder:latest", label: "Qwen 2.5 Coder", hint: "Local" },
     { id: "llama3.2:latest", label: "Llama 3.2", hint: "Local" },
