@@ -2,13 +2,17 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import {
   IconBranch,
+  IconChevronDown,
   IconFileCode,
+  IconFlask,
   IconFolder,
   IconGlobe,
   IconKeyboard,
+  IconPlus,
   IconSettings,
   IconSliders,
   IconSparkles,
+  IconTerminal,
 } from "./icons";
 import {
   ACCENTS,
@@ -48,14 +52,19 @@ const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
   "Open & Views",
 ];
 
-function ToggleSwitch(props: { checked: boolean; label: string; onChange: () => void }) {
+function ToggleSwitch(props: {
+  checked: boolean;
+  label: string;
+  size?: "sm" | "md";
+  onChange: () => void;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={props.checked ? "true" : "false"}
       aria-label={props.label}
-      class={`toggle-switch ${props.checked ? "on" : ""}`}
+      class={`toggle-switch ${props.checked ? "on" : ""} ${props.size === "sm" ? "sm" : ""}`}
       onClick={() => props.onChange()}
     >
       <span class="toggle-thumb" />
@@ -131,6 +140,8 @@ export function SettingsModal(props: SettingsModalProps) {
   });
   const [connFilter, setConnFilter] = createSignal<"all" | "detected" | ConnectionKind>("all");
   const [addingConn, setAddingConn] = createSignal(false);
+  const [addMenuOpen, setAddMenuOpen] = createSignal(false);
+  const [showSystemClis, setShowSystemClis] = createSignal(false);
   const [testingId, setTestingId] = createSignal("");
   const [discoveredTools, setDiscoveredTools] = createSignal<DiscoveredTool[]>([]);
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
@@ -255,6 +266,7 @@ export function SettingsModal(props: SettingsModalProps) {
         setSaveMsg(null);
         setRecordingId(null);
         setAddingConn(false);
+        setAddMenuOpen(false);
         void loadConfig();
         void loadAppSettings();
         void loadConnections();
@@ -384,6 +396,80 @@ export function SettingsModal(props: SettingsModalProps) {
     return connections().filter((c) => c.kind === f);
   });
 
+  const builtinProviders = createMemo(() =>
+    props.providers.filter((p) => !connections().some((c) => c.id === p.id)),
+  );
+
+  const detectedAgents = createMemo(() =>
+    discoveredTools().filter((t) => t.category === "agent" && t.found),
+  );
+  const missingAgents = createMemo(() =>
+    discoveredTools().filter((t) => t.category === "agent" && !t.found),
+  );
+  const detectedSystemClis = createMemo(() =>
+    discoveredTools().filter((t) => t.category !== "agent" && t.found),
+  );
+
+  const connCounts = createMemo(() => {
+    const all = connections();
+    return {
+      provider: builtinProviders().length + all.filter((c) => c.kind === "provider").length,
+      mcp: all.filter((c) => c.kind === "mcp").length,
+      remote: all.filter((c) => c.kind === "remote").length,
+      webhook: all.filter((c) => c.kind === "webhook").length,
+      detected: detectedAgents().length + detectedSystemClis().length,
+    };
+  });
+
+  const openAddForm = (kind: ConnectionKind) => {
+    setCKind(kind);
+    setAddMenuOpen(false);
+    setAddingConn(true);
+  };
+
+  const applyConnPreset = (preset: string) => {
+    if (preset === "openrouter") {
+      setCKind("provider");
+      setCName("OpenRouter");
+      setCEndpoint("https://openrouter.ai/api/v1/chat/completions");
+      setCModel("anthropic/claude-sonnet-4");
+      setCApiKeyEnv("OPENROUTER_API_KEY");
+      setCCommand("");
+    } else if (preset === "ollama") {
+      setCKind("provider");
+      setCName("Ollama Local");
+      setCEndpoint("http://127.0.0.1:11434/v1/chat/completions");
+      setCModel("qwen2.5-coder:32b");
+      setCApiKeyEnv("");
+      setCCommand("");
+    } else if (preset === "github-mcp") {
+      setCKind("mcp");
+      setCName("github");
+      setCCommand("npx");
+      setCArgs("-y @modelcontextprotocol/server-github");
+      setCEndpoint("");
+      setCScope("global");
+    } else if (preset === "fs-mcp") {
+      setCKind("mcp");
+      setCName("filesystem");
+      setCCommand("npx");
+      setCArgs("-y @modelcontextprotocol/server-filesystem .");
+      setCEndpoint("");
+      setCScope("global");
+    } else if (preset === "ssh-host") {
+      setCKind("remote");
+      setCName("GPU Box");
+      setCTarget("user@gpu-box.ts.net");
+      setCEndpoint("");
+      setCScope("~/projects");
+    } else if (preset === "discord-wh") {
+      setCKind("webhook");
+      setCName("Discord Alerts");
+      setCEndpoint("https://discord.com/api/webhooks/...");
+      setCScope("completed,failed,approval");
+    }
+  };
+
   const tabMeta: Record<SettingsTabId, { title: string; sub: string }> = {
     general: {
       title: "General",
@@ -403,7 +489,7 @@ export function SettingsModal(props: SettingsModalProps) {
     },
     connections: {
       title: "Connections",
-      sub: "Manage AI Providers, MCP servers, Remote SSH / duet peers, and Webhooks with live health checks.",
+      sub: "Providers, MCP servers, remote hosts, webhooks, and detected CLIs.",
     },
     schedules: {
       title: "Scheduled Runs",
@@ -548,15 +634,76 @@ export function SettingsModal(props: SettingsModalProps) {
                       disabled={checkingUpdates()}
                       onClick={() => void loadDiscovery(true)}
                     >
-                      {checkingUpdates() ? "Checking…" : "Check Updates"}
+                      {checkingUpdates() ? "Checking…" : "Updates"}
                     </button>
-                    <button
-                      type="button"
-                      class="primary-btn"
-                      onClick={() => setAddingConn((v) => !v)}
-                    >
-                      {addingConn() ? "Cancel" : "+ Add Connection"}
-                    </button>
+                    <div class="conn-add-wrap">
+                      <button
+                        type="button"
+                        class={addingConn() ? "mini-btn" : "primary-btn conn-add-trigger"}
+                        onClick={() => {
+                          if (addingConn()) {
+                            setAddingConn(false);
+                            setAddMenuOpen(false);
+                          } else {
+                            setAddMenuOpen((v) => !v);
+                          }
+                        }}
+                      >
+                        <Show when={!addingConn()} fallback={<span>Close</span>}>
+                          <IconPlus size={12} />
+                          <span>Add</span>
+                          <IconChevronDown size={11} />
+                        </Show>
+                      </button>
+                      <Show when={addMenuOpen()}>
+                        <div class="glass-menu conn-add-menu">
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => openAddForm("provider")}
+                          >
+                            <IconSparkles size={13} class="conn-menu-ico" />
+                            <span class="menu-row-main">
+                              <span class="menu-row-title">AI Provider</span>
+                              <span class="menu-row-sub">OpenRouter, Ollama, or custom API</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => openAddForm("mcp")}
+                          >
+                            <IconFlask size={13} class="conn-menu-ico" />
+                            <span class="menu-row-main">
+                              <span class="menu-row-title">MCP Server</span>
+                              <span class="menu-row-sub">stdio command or HTTP/SSE tools</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => openAddForm("remote")}
+                          >
+                            <IconTerminal size={13} class="conn-menu-ico" />
+                            <span class="menu-row-main">
+                              <span class="menu-row-title">Remote SSH / Peer</span>
+                              <span class="menu-row-sub">SSH host or Tailscale duet node</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => openAddForm("webhook")}
+                          >
+                            <IconGlobe size={13} class="conn-menu-ico" />
+                            <span class="menu-row-main">
+                              <span class="menu-row-title">Webhook</span>
+                              <span class="menu-row-sub">HTTP alerts on run events</span>
+                            </span>
+                          </button>
+                        </div>
+                      </Show>
+                    </div>
                   </Show>
                   <Show when={tab() === "keys"}>
                     <button
@@ -1042,20 +1189,25 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 4: Unified Connections Hub (Providers, MCP Servers, Remote SSH/Peers, Webhooks) */}
+              {/* Tab 4: Unified Connections Hub (Slim Hairline Lists + Quick Add Menu) */}
               <Show when={tab() === "connections"}>
-                <div class="settings-scroll">
-                  {/* Compact single-row segmented filter bar */}
+                <div
+                  class="settings-scroll conn-scroll"
+                  onMouseDown={() => {
+                    if (addMenuOpen()) setAddMenuOpen(false);
+                  }}
+                >
+                  {/* Compact single-row filter bar with counts & quiet transport indicators */}
                   <div class="conn-filter-bar">
                     <div class="segmented-group">
                       {(
                         [
-                          { id: "all", label: "All" },
-                          { id: "detected", label: "Discovered" },
-                          { id: "provider", label: "Providers" },
-                          { id: "mcp", label: "MCP" },
-                          { id: "remote", label: "Remote" },
-                          { id: "webhook", label: "Webhooks" },
+                          { id: "all", label: "All", count: 0 },
+                          { id: "provider", label: "Providers", count: connCounts().provider },
+                          { id: "mcp", label: "MCP", count: connCounts().mcp },
+                          { id: "remote", label: "Remote", count: connCounts().remote },
+                          { id: "webhook", label: "Webhooks", count: connCounts().webhook },
+                          { id: "detected", label: "CLIs", count: connCounts().detected },
                         ] as const
                       ).map((pill) => (
                         <button
@@ -1063,102 +1215,46 @@ export function SettingsModal(props: SettingsModalProps) {
                           class={`seg-btn ${connFilter() === pill.id ? "active" : ""}`}
                           onClick={() => setConnFilter(pill.id)}
                         >
-                          {pill.label}
+                          <span>{pill.label}</span>
+                          <Show when={pill.count > 0}>
+                            <span class="seg-count">{pill.count}</span>
+                          </Show>
                         </button>
                       ))}
                     </div>
                     <span class="spacer" />
-                    <Show when={tools().tailscale_available}>
-                      <span class="tp-tag wt-tag">Tailscale</span>
-                    </Show>
-                    <Show when={tools().ssh_available}>
-                      <span class="tp-tag">SSH</span>
-                    </Show>
+                    <div class="conn-net-flags">
+                      <Show when={tools().tailscale_available}>
+                        <span class="conn-net-flag ok" title="Tailscale mesh available">
+                          <span class="t-dot ok" />
+                          Tailscale
+                        </span>
+                      </Show>
+                      <Show when={tools().ssh_available}>
+                        <span class="conn-net-flag" title="OpenSSH client detected">
+                          <span class="t-dot ok" />
+                          SSH
+                        </span>
+                      </Show>
+                    </div>
                   </div>
 
-                  {/* Auto-Discovered Binaries, Login Status & Updates */}
-                  <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
-                    <div class="menu-section-label">
-                      Auto-Discovered Binaries · Auth &amp; Updates
-                    </div>
-                    <div class="discovery-grid">
-                      <For
-                        each={discoveredTools().filter((t) => t.found || t.category === "agent")}
-                        keyed={(t) => t.id}
-                      >
-                        {(dt) => {
-                          const authCls = () => {
-                            const st = dt().auth_status;
-                            if (st === "logged_in" || st === "api_key" || st === "local") return "st-ok";
-                            if (st === "not_logged_in") return "st-warn";
-                            return "st-muted";
-                          };
-                          const authText = () => {
-                            const st = dt().auth_status;
-                            if (st === "logged_in") return "Logged in";
-                            if (st === "api_key") return "API key";
-                            if (st === "local") return "Local";
-                            if (st === "not_logged_in") return "Sign in";
-                            return "Not installed";
-                          };
-                          return (
-                            <div class={`discovery-card ${dt().found ? "found" : "missing"}`}>
-                              <div class="discovery-top">
-                                <span class={dt().found ? "t-dot ok" : "t-dot"} />
-                                <strong>{dt().name}</strong>
-                                <Show when={dt().version}>
-                                  <span class="tp-tag">v{dt().version}</span>
-                                </Show>
-                                <span class="spacer" />
-                                <span class={`status-pill ${authCls()}`}>{authText()}</span>
-                              </div>
-                              <div class="discovery-sub" title={dt().path || dt().auth_detail}>
-                                {dt().auth_detail}
-                                <Show when={dt().path}>
-                                  {" · "}
-                                  <span class="discovery-path">{dt().path}</span>
-                                </Show>
-                              </div>
-                              <Show when={dt().update_available}>
-                                <div class="discovery-update-row">
-                                  <span class="tp-tag wt-tag">
-                                    Update: v{dt().version} → v{dt().latest_version}
-                                  </span>
-                                  <span class="spacer" />
-                                  <button
-                                    type="button"
-                                    class="mini-btn active-pill"
-                                    disabled={updatingToolId() === dt().id}
-                                    onClick={() => void updateDiscoveredTool(dt().id)}
-                                  >
-                                    {updatingToolId() === dt().id ? "Updating…" : "Update"}
-                                  </button>
-                                </div>
-                              </Show>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </Show>
-
-                  {/* Inline Add Connection Drawer */}
+                  {/* Compact Inline Add Connection Composer with Quick Presets */}
                   <Show when={addingConn()}>
                     <form
-                      class="conn-add-card"
+                      class="conn-add-card compact"
                       onSubmit={(e) => {
                         e.preventDefault();
                         void submitConnection();
                       }}
                     >
                       <div class="conn-add-head">
-                        <strong>New Connection</strong>
                         <div class="segmented-group">
                           {(
                             [
                               { id: "provider", label: "Provider" },
-                              { id: "mcp", label: "MCP Server" },
-                              { id: "remote", label: "Remote SSH / Peer" },
+                              { id: "mcp", label: "MCP" },
+                              { id: "remote", label: "Remote" },
                               { id: "webhook", label: "Webhook" },
                             ] as const
                           ).map((k) => (
@@ -1171,89 +1267,145 @@ export function SettingsModal(props: SettingsModalProps) {
                             </button>
                           ))}
                         </div>
+                        <div class="conn-presets">
+                          <Show when={cKind() === "provider"}>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("openrouter")}
+                            >
+                              OpenRouter
+                            </button>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("ollama")}
+                            >
+                              Ollama
+                            </button>
+                          </Show>
+                          <Show when={cKind() === "mcp"}>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("github-mcp")}
+                            >
+                              GitHub
+                            </button>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("fs-mcp")}
+                            >
+                              Filesystem
+                            </button>
+                          </Show>
+                          <Show when={cKind() === "remote"}>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("ssh-host")}
+                            >
+                              Tailscale SSH
+                            </button>
+                          </Show>
+                          <Show when={cKind() === "webhook"}>
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => applyConnPreset("discord-wh")}
+                            >
+                              Discord
+                            </button>
+                          </Show>
+                        </div>
                       </div>
 
                       <div class="conn-form-grid">
-                        <input
-                          class="settings-path-input"
-                          type="text"
-                          placeholder={
-                            cKind() === "provider"
-                              ? "Name (e.g. OpenRouter, LM Studio)"
-                              : cKind() === "mcp"
-                                ? "MCP name (e.g. trackr, postgres, github)"
-                                : cKind() === "remote"
-                                  ? "Machine name (e.g. GPU Box, Prod VPS)"
-                                  : "Webhook name (e.g. Discord alerts)"
-                          }
-                          value={cName()}
-                          onInput={(e) => setCName(e.currentTarget.value)}
-                        />
-
                         <Show when={cKind() === "provider"}>
-                          <input
-                            class="settings-path-input"
-                            type="text"
-                            placeholder="HTTP Endpoint (e.g. https://openrouter.ai/api/v1/chat/completions)"
-                            value={cEndpoint()}
-                            onInput={(e) => setCEndpoint(e.currentTarget.value)}
-                          />
                           <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Default model (e.g. anthropic/claude-sonnet-4)"
+                              placeholder="Name (e.g. OpenRouter, LM Studio)"
+                              value={cName()}
+                              onInput={(e) => setCName(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input slim"
+                              type="text"
+                              placeholder="Default model (e.g. claude-sonnet-4)"
                               value={cModel()}
                               onInput={(e) => setCModel(e.currentTarget.value)}
                             />
+                          </div>
+                          <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="API key env var (e.g. OPENROUTER_API_KEY)"
-                              value={cApiKeyEnv()}
-                              onInput={(e) => setCApiKeyEnv(e.currentTarget.value)}
+                              placeholder="Endpoint URL (or leave blank for local CLI)"
+                              value={cEndpoint()}
+                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                            />
+                            <input
+                              class="settings-path-input slim"
+                              type="text"
+                              placeholder="API key env (e.g. OPENROUTER_API_KEY) or CLI cmd"
+                              value={cApiKeyEnv() || cCommand()}
+                              onInput={(e) => {
+                                const val = e.currentTarget.value;
+                                if (val.includes("_") || val === val.toUpperCase()) {
+                                  setCApiKeyEnv(val);
+                                  setCCommand("");
+                                } else {
+                                  setCCommand(val);
+                                  setCApiKeyEnv("");
+                                }
+                              }}
                             />
                           </div>
-                          <input
-                            class="settings-path-input"
-                            type="text"
-                            placeholder="Or local CLI command (optional, e.g. claude / codex)"
-                            value={cCommand()}
-                            onInput={(e) => setCCommand(e.currentTarget.value)}
-                          />
                         </Show>
 
                         <Show when={cKind() === "mcp"}>
                           <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="stdio command (e.g. npx, uvx, bunx)"
-                              value={cCommand()}
-                              onInput={(e) => setCCommand(e.currentTarget.value)}
+                              placeholder="Server name (e.g. github, postgres)"
+                              value={cName()}
+                              onInput={(e) => setCName(e.currentTarget.value)}
                             />
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Args (e.g. -y @modelcontextprotocol/server-github)"
-                              value={cArgs()}
-                              onInput={(e) => setCArgs(e.currentTarget.value)}
+                              placeholder="Scope (global or workspace)"
+                              value={cScope()}
+                              onInput={(e) => setCScope(e.currentTarget.value)}
                             />
                           </div>
                           <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Or HTTP/SSE MCP URL (optional)"
-                              value={cEndpoint()}
-                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                              placeholder="stdio command (e.g. npx, uvx) or HTTP URL"
+                              value={cCommand() || cEndpoint()}
+                              onInput={(e) => {
+                                const val = e.currentTarget.value;
+                                if (val.startsWith("http://") || val.startsWith("https://")) {
+                                  setCEndpoint(val);
+                                  setCCommand("");
+                                } else {
+                                  setCCommand(val);
+                                  setCEndpoint("");
+                                }
+                              }}
                             />
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Scope (global or workspace name)"
-                              value={cScope()}
-                              onInput={(e) => setCScope(e.currentTarget.value)}
+                              placeholder="Args (e.g. -y @modelcontextprotocol/server-github)"
+                              value={cArgs()}
+                              onInput={(e) => setCArgs(e.currentTarget.value)}
                             />
                           </div>
                         </Show>
@@ -1261,22 +1413,31 @@ export function SettingsModal(props: SettingsModalProps) {
                         <Show when={cKind() === "remote"}>
                           <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="SSH target (e.g. mdray@gpu-box.ts.net)"
-                              value={cTarget()}
-                              onInput={(e) => setCTarget(e.currentTarget.value)}
+                              placeholder="Host label (e.g. GPU Box, Prod VPS)"
+                              value={cName()}
+                              onInput={(e) => setCName(e.currentTarget.value)}
                             />
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Or remote duet URL (e.g. http://100.x.y.z:4321)"
-                              value={cEndpoint()}
-                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                              placeholder="SSH target (user@host) or duet URL"
+                              value={cTarget() || cEndpoint()}
+                              onInput={(e) => {
+                                const val = e.currentTarget.value;
+                                if (val.startsWith("http://") || val.startsWith("https://")) {
+                                  setCEndpoint(val);
+                                  setCTarget("");
+                                } else {
+                                  setCTarget(val);
+                                  setCEndpoint("");
+                                }
+                              }}
                             />
                           </div>
                           <input
-                            class="settings-path-input"
+                            class="settings-path-input slim"
                             type="text"
                             placeholder="Default remote repo path (e.g. ~/projects/app)"
                             value={cScope()}
@@ -1287,162 +1448,370 @@ export function SettingsModal(props: SettingsModalProps) {
                         <Show when={cKind() === "webhook"}>
                           <div class="conn-form-row2">
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
-                              placeholder="Webhook URL (https://...)"
-                              value={cEndpoint()}
-                              onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                              placeholder="Webhook name (e.g. Discord alerts)"
+                              value={cName()}
+                              onInput={(e) => setCName(e.currentTarget.value)}
                             />
                             <input
-                              class="settings-path-input"
+                              class="settings-path-input slim"
                               type="text"
                               placeholder="Events (completed,failed,approval)"
                               value={cScope()}
                               onInput={(e) => setCScope(e.currentTarget.value)}
                             />
                           </div>
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="Webhook URL (https://...)"
+                            value={cEndpoint()}
+                            onInput={(e) => setCEndpoint(e.currentTarget.value)}
+                          />
                         </Show>
                       </div>
 
                       <div class="conn-add-foot">
-                        <span class="settings-prov-detail">
-                          API keys are referenced by env var name — never stored plaintext in <code>duet.dcf</code>.
+                        <span class="conn-sec-note">
+                          Keys stay in env vars — never written plaintext to <code>duet.dcf</code>.
                         </span>
-                        <button type="submit" class="primary-btn" disabled={saving()}>
-                          Save Connection
-                        </button>
+                        <div style="display:flex; gap:6px; align-items:center;">
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => setAddingConn(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button type="submit" class="primary-btn" disabled={saving()}>
+                            Save
+                          </button>
+                        </div>
                       </div>
                     </form>
                   </Show>
 
-                  {/* Saved Connections List */}
+                  {/* Configured Connections (Slim Single-Row Hairline List) */}
                   <Show when={filteredConnections().length > 0}>
-                    <div class="menu-section-label">Configured Connections</div>
-                    <div class="settings-prov-grid">
-                      <For each={filteredConnections()} keyed={(c) => c.id}>
-                        {(conn) => (
-                          <div class={`settings-prov-card ${conn().enabled ? "active" : ""}`}>
-                            <div class="settings-prov-top">
-                              <span
-                                class={
-                                  conn().status === "error"
-                                    ? "t-dot err"
-                                    : conn().enabled
-                                      ? "t-dot ok"
-                                      : "t-dot"
-                                }
-                              />
-                              <strong>{conn().name}</strong>
-                              <span class="tp-tag">{conn().kind}</span>
-                              <Show when={conn().model}>
-                                <span class="tp-tag">{conn().model}</span>
-                              </Show>
-                              <Show when={conn().scope && conn().scope !== "global"}>
-                                <span class="tp-tag">{conn().scope}</span>
-                              </Show>
-                              <span class="spacer" />
-                              <Show when={conn().kind === "remote" && conn().target}>
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  title="Open interactive SSH terminal column"
-                                  onClick={() => {
-                                    props.onOpenSshTerminal(conn().target, conn().scope || ".");
-                                    props.onClose();
-                                  }}
-                                >
-                                  SSH ↗
-                                </button>
-                              </Show>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                disabled={testingId() === conn().id}
-                                onClick={() => void testConnection(conn().id)}
-                              >
-                                {testingId() === conn().id ? "Testing…" : "Test"}
-                              </button>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                onClick={() =>
-                                  void api.connectionToggle(conn().id).then(async () => {
-                                    await loadConnections();
-                                    if (conn().kind === "provider") await refreshProvidersList();
-                                  })
-                                }
-                              >
-                                {conn().enabled ? "Pause" : "Enable"}
-                              </button>
-                              <button
-                                type="button"
-                                class="mini-btn danger-text"
-                                onClick={() =>
-                                  void api.connectionDelete(conn().id).then(async () => {
-                                    await loadConnections();
-                                    if (conn().kind === "provider") await refreshProvidersList();
-                                  })
-                                }
-                              >
-                                Delete
-                              </button>
-                            </div>
-                            <div class="settings-prov-detail">
-                              {conn().target
+                    <div class="conn-group">
+                      <div class="conn-group-head">
+                        <span>Configured</span>
+                        <span class="conn-group-meta">{filteredConnections().length}</span>
+                      </div>
+                      <div class="conn-list-card">
+                        <For each={filteredConnections()} keyed={(c) => c.id}>
+                          {(conn) => {
+                            const summary = () => {
+                              const base = conn().target
                                 ? `ssh ${conn().target}`
                                 : conn().command
                                   ? `${conn().command} ${conn().args}`.trim()
-                                  : conn().endpoint}
-                              {conn().api_key_env ? ` · $${conn().api_key_env}` : ""}
-                              {conn().detail ? ` — ${conn().detail}` : ""}
-                            </div>
-                          </div>
-                        )}
-                      </For>
+                                  : conn().endpoint;
+                              const env = conn().api_key_env ? ` · $${conn().api_key_env}` : "";
+                              return `${base}${env}`;
+                            };
+                            return (
+                              <div class={`conn-row-wrap ${conn().enabled ? "" : "muted"}`}>
+                                <div class="conn-row">
+                                  <span
+                                    class={
+                                      conn().status === "error"
+                                        ? "t-dot err"
+                                        : conn().enabled
+                                          ? "t-dot ok"
+                                          : "t-dot"
+                                    }
+                                  />
+                                  <strong class="conn-name">{conn().name}</strong>
+                                  <span class="conn-pill">{conn().kind}</span>
+                                  <Show when={conn().model}>
+                                    <span class="conn-pill mono">{conn().model}</span>
+                                  </Show>
+                                  <span class="conn-meta" title={summary()}>
+                                    {summary()}
+                                  </span>
+                                  <div class="conn-actions">
+                                    <Show when={conn().kind === "remote" && conn().target}>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        title="Open interactive SSH terminal column"
+                                        onClick={() => {
+                                          props.onOpenSshTerminal(conn().target, conn().scope || ".");
+                                          props.onClose();
+                                        }}
+                                      >
+                                        SSH ↗
+                                      </button>
+                                    </Show>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn"
+                                      disabled={testingId() === conn().id}
+                                      onClick={() => void testConnection(conn().id)}
+                                    >
+                                      {testingId() === conn().id ? "…" : "Test"}
+                                    </button>
+                                    <ToggleSwitch
+                                      size="sm"
+                                      checked={conn().enabled}
+                                      label={`Toggle ${conn().name}`}
+                                      onChange={() =>
+                                        void api.connectionToggle(conn().id).then(async () => {
+                                          await loadConnections();
+                                          if (conn().kind === "provider") await refreshProvidersList();
+                                        })
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title={`Delete ${conn().name}`}
+                                      onClick={() =>
+                                        void api.connectionDelete(conn().id).then(async () => {
+                                          await loadConnections();
+                                          if (conn().kind === "provider") await refreshProvidersList();
+                                        })
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+                                <Show when={conn().detail}>
+                                  <div class={`conn-sub-note ${conn().status === "error" ? "err" : ""}`}>
+                                    {conn().detail}
+                                  </div>
+                                </Show>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
                     </div>
                   </Show>
 
-                  {/* Built-in duet.dcf Providers */}
-                  <Show when={connFilter() === "all" || connFilter() === "provider"}>
-                    <div class="menu-section-label" style="margin-top: 6px;">
-                      Built-in Providers (duet.dcf)
-                    </div>
-                    <div class="settings-prov-grid">
-                      <For
-                        each={props.providers.filter(
-                          (p) => !connections().some((c) => c.id === p.id),
-                        )}
-                        keyed={(p) => p.id}
+                  {/* Category-specific Slim Empty State */}
+                  <Show
+                    when={
+                      !addingConn() &&
+                      (connFilter() === "mcp" ||
+                        connFilter() === "remote" ||
+                        connFilter() === "webhook") &&
+                      filteredConnections().length === 0
+                    }
+                  >
+                    <div class="conn-empty-row">
+                      <span>
+                        {connFilter() === "mcp"
+                          ? "No MCP tool servers configured yet."
+                          : connFilter() === "remote"
+                            ? "No remote SSH hosts or Tailscale duet peers linked yet."
+                            : "No outgoing webhooks configured yet."}
+                      </span>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => openAddForm(connFilter() as ConnectionKind)}
                       >
-                        {(p) => {
-                          const isDef = () => p().id === props.defaultProvider;
-                          return (
-                            <div class={`settings-prov-card ${isDef() ? "active" : ""}`}>
-                              <div class="settings-prov-top">
-                                <span class={p().available ? "t-dot ok" : "t-dot"} />
-                                <strong>{p().label}</strong>
-                                <span class="tp-tag">{p().kind}</span>
-                                <div class="spacer" />
-                                <Show
-                                  when={!isDef()}
-                                  fallback={<span class="status-pill st-ok">Default</span>}
-                                >
-                                  <button
-                                    type="button"
-                                    class="mini-btn"
-                                    disabled={saving()}
-                                    onClick={() => void setDefaultProviderInConfig(p().id)}
-                                  >
-                                    Set default
-                                  </button>
-                                </Show>
-                              </div>
-                              <div class="settings-prov-detail">{p().detail}</div>
-                            </div>
-                          );
-                        }}
-                      </For>
+                        + Add{" "}
+                        {connFilter() === "mcp"
+                          ? "MCP Server"
+                          : connFilter() === "remote"
+                            ? "Remote Host"
+                            : "Webhook"}
+                      </button>
                     </div>
+                  </Show>
+
+                  {/* Built-in Providers (duet.dcf) — Slim Single-Row List */}
+                  <Show when={(connFilter() === "all" || connFilter() === "provider") && builtinProviders().length > 0}>
+                    <div class="conn-group">
+                      <div class="conn-group-head">
+                        <span>Providers</span>
+                        <span class="conn-group-meta">duet.dcf</span>
+                      </div>
+                      <div class="conn-list-card">
+                        <For each={builtinProviders()} keyed={(p) => p.id}>
+                          {(p) => {
+                            const isDef = () => p().id === props.defaultProvider;
+                            return (
+                              <div class={`conn-row ${isDef() ? "is-default" : ""}`}>
+                                <span class={p().available ? "t-dot ok" : "t-dot"} />
+                                <strong class="conn-name">{p().label}</strong>
+                                <span class="conn-pill">{p().kind}</span>
+                                <span class="conn-meta" title={p().detail}>
+                                  {p().detail}
+                                </span>
+                                <div class="conn-actions">
+                                  <Show
+                                    when={!isDef()}
+                                    fallback={<span class="conn-badge ok">Default</span>}
+                                  >
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={saving()}
+                                      onClick={() => void setDefaultProviderInConfig(p().id)}
+                                    >
+                                      Set default
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+
+                  {/* Auto-Discovered Agents & System CLIs — Ultra-Slim Grouped Rows */}
+                  <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
+                    <div class="conn-group">
+                      <div class="conn-group-head">
+                        <span>Detected Agents</span>
+                        <span class="conn-group-meta">
+                          {detectedAgents().length} ready
+                        </span>
+                      </div>
+                      <div class="conn-list-card">
+                        <For each={detectedAgents()} keyed={(t) => t.id}>
+                          {(dt) => {
+                            const authCls = () => {
+                              const st = dt().auth_status;
+                              if (st === "logged_in" || st === "api_key" || st === "local") return "ok";
+                              if (st === "not_logged_in") return "warn";
+                              return "muted";
+                            };
+                            const authText = () => {
+                              const st = dt().auth_status;
+                              if (st === "logged_in") return "Logged in";
+                              if (st === "api_key") return "API key";
+                              if (st === "local") return "Local";
+                              if (st === "not_logged_in") return "Sign in";
+                              return "Missing";
+                            };
+                            return (
+                              <div
+                                class="conn-row"
+                                title={[dt().auth_detail, dt().path].filter(Boolean).join(" · ")}
+                              >
+                                <span class="t-dot ok" />
+                                <strong class="conn-name">{dt().name}</strong>
+                                <Show when={dt().version}>
+                                  <span class="conn-ver">v{dt().version}</span>
+                                </Show>
+                                <span class="conn-meta">{dt().auth_detail}</span>
+                                <div class="conn-actions">
+                                  <Show when={dt().update_available}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn accent"
+                                      disabled={updatingToolId() === dt().id}
+                                      onClick={() => void updateDiscoveredTool(dt().id)}
+                                    >
+                                      {updatingToolId() === dt().id
+                                        ? "Updating…"
+                                        : `↑ v${dt().latest_version}`}
+                                    </button>
+                                  </Show>
+                                  <span class={`conn-badge ${authCls()}`}>{authText()}</span>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        </For>
+                        <Show when={missingAgents().length > 0}>
+                          <div class="conn-missing-foot">
+                            <span>Not installed:</span>
+                            <span class="conn-missing-list">
+                              {missingAgents()
+                                .map((t) => t.name)
+                                .join(" · ")}
+                            </span>
+                          </div>
+                        </Show>
+                      </div>
+                    </div>
+
+                    {/* System & Dev CLIs — collapsed to 1 slim row in 'All', expanded in 'CLIs' */}
+                    <Show when={detectedSystemClis().length > 0}>
+                      <div class="conn-group">
+                        <Show
+                          when={connFilter() === "detected" || showSystemClis()}
+                          fallback={
+                            <button
+                              type="button"
+                              class="conn-collapse-row"
+                              onClick={() => setShowSystemClis(true)}
+                            >
+                              <span class="t-dot ok" />
+                              <strong class="conn-name">System &amp; Dev CLIs</strong>
+                              <span class="conn-meta">
+                                {detectedSystemClis()
+                                  .map((t) => t.binary || t.name)
+                                  .join(" · ")}
+                              </span>
+                              <span class="conn-badge muted">
+                                {detectedSystemClis().length} ready
+                              </span>
+                              <IconChevronDown size={12} class="conn-chev" />
+                            </button>
+                          }
+                        >
+                          <div class="conn-group-head">
+                            <span>System &amp; Dev CLIs</span>
+                            <Show when={connFilter() === "all"}>
+                              <button
+                                type="button"
+                                class="conn-text-btn"
+                                onClick={() => setShowSystemClis(false)}
+                              >
+                                Hide
+                              </button>
+                            </Show>
+                          </div>
+                          <div class="conn-list-card">
+                            <For each={detectedSystemClis()} keyed={(t) => t.id}>
+                              {(dt) => (
+                                <div
+                                  class="conn-row"
+                                  title={[dt().auth_detail, dt().path].filter(Boolean).join(" · ")}
+                                >
+                                  <span class="t-dot ok" />
+                                  <strong class="conn-name">{dt().name}</strong>
+                                  <Show when={dt().version}>
+                                    <span class="conn-ver">v{dt().version}</span>
+                                  </Show>
+                                  <span class="conn-meta mono">{dt().path || dt().auth_detail}</span>
+                                  <div class="conn-actions">
+                                    <Show when={dt().update_available}>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn accent"
+                                        disabled={updatingToolId() === dt().id}
+                                        onClick={() => void updateDiscoveredTool(dt().id)}
+                                      >
+                                        {updatingToolId() === dt().id
+                                          ? "Updating…"
+                                          : `↑ v${dt().latest_version}`}
+                                      </button>
+                                    </Show>
+                                    <span
+                                      class={`conn-badge ${dt().auth_status === "logged_in" ? "ok" : "muted"}`}
+                                    >
+                                      {dt().auth_status === "logged_in" ? "Logged in" : "Local"}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
                   </Show>
                 </div>
               </Show>
