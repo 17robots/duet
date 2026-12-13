@@ -1296,6 +1296,74 @@ export function App() {
     });
   };
 
+  const launchSecondOpinion = async (
+    parentRunId: string,
+    ws: string,
+    stepOutput: string,
+    stepPrompt: string,
+    currentProvider: string,
+  ) => {
+    const others = providers().filter((p) => p.available && p.id !== currentProvider);
+    const chosen = others[0];
+    if (!chosen) {
+      showError("Configure a second available provider to request a cross-model second opinion.");
+      return;
+    }
+    const parentRec = detailsMap()[parentRunId]?.run ?? runs().find((r) => r.id === parentRunId);
+    const parentTitle = (
+      (parentRec?.title || "").trim() ||
+      cleanPromptText(parentRec?.prompt || "", "Parent thread")
+    ).slice(0, 72);
+    const cwd = parentRec?.cwd || workspaceDirOf(ws) || ".";
+    const reviewPrompt = [
+      `Give a concise, critical second opinion on another model's response (${currentProvider || "agent"}).`,
+      "Focus on subtle bugs, edge cases, missing verification, or a cleaner design. Be direct and concrete.",
+      "",
+      "Original request:",
+      stepPrompt.slice(0, 2000),
+      "",
+      "Response to critique:",
+      stepOutput.slice(0, 4500),
+    ].join("\n");
+
+    try {
+      const created = await api.createRun({
+        workspace: ws,
+        workflow: "quick",
+        prompt: reviewPrompt,
+        provider: chosen.id,
+        cwd,
+        parent_run_id: parentRunId,
+        thread_kind: "side",
+        role: `Second Opinion (${chosen.label})`,
+      });
+      const sideId = created.run.id;
+      setSideMeta((prev) => ({
+        ...prev,
+        [sideId]: { parentRunId, parentTitle },
+      }));
+      setDetailsMap((prev) => ({ ...prev, [sideId]: created }));
+      setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== sideId)]);
+      const colId = makeColId();
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const pIdx = list.findIndex((c) => c.runIds.includes(parentRunId));
+        const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
+        list.splice(insertAt, 0, {
+          id: colId,
+          runIds: [sideId],
+          activePane: 0,
+          width: "narrow",
+        });
+        return { ...prev, [ws]: list };
+      });
+      focusColumn(colId, ws);
+      showToast(`Asked ${chosen.label} for a second opinion`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed launching second opinion");
+    }
+  };
+
   const spawnSideChatForRun = (
     parentRunId?: string,
     prefill = "",
@@ -4235,6 +4303,9 @@ export function App() {
                     }}
                     onSpawnSideChat={(prefill, turnCtx) =>
                       spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "")
+                    }
+                    onSecondOpinion={(out, prm, prov) =>
+                      void launchSecondOpinion(rid(), ws(), out, prm, prov)
                     }
                     projectFree={isHomeWorkspace(ws())}
                     unread={isRunUnread(rid())}

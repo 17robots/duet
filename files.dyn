@@ -1119,3 +1119,109 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
     vcs: actual_vcs,
   }
 }
+
+fn inspect_project_context(arena: *mem.Arena, raw_cwd: []const u8) ProjectContextResponse {
+  cwd := trim_trailing_slash(bytes.trim(raw_cwd))
+  if cwd.len == 0 { cwd = "." }
+
+  candidates: [5][]const u8 = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", "CONVENTIONS.md"]
+  rules := mem.push_array<[]const u8>(arena, 5)
+  rcnt: usize = 0
+  for name in candidates {
+    full := strings.format(arena, "{}/{}", cwd, name)
+    if fs.exists(full) {
+      rules[rcnt] = name
+      rcnt += 1
+    }
+  }
+
+  vcmd: []const u8 = ""
+  vlabel: []const u8 = ""
+  if fs.exists(strings.format(arena, "{}/deck.dcf", cwd)) {
+    vcmd = "deck run check && deck run test"
+    vlabel = "deck check + test"
+  } else if fs.exists(strings.format(arena, "{}/justfile", cwd)) {
+    vcmd = "just check && just test"
+    vlabel = "just check + test"
+  } else if fs.exists(strings.format(arena, "{}/dyn.dcf", cwd)) {
+    vcmd = "dyn check . && dyn test ."
+    vlabel = "dyn check + test"
+  } else if fs.exists(strings.format(arena, "{}/Cargo.toml", cwd)) {
+    vcmd = "cargo test"
+    vlabel = "cargo test"
+  } else if fs.exists(strings.format(arena, "{}/go.mod", cwd)) {
+    vcmd = "go test ./..."
+    vlabel = "go test"
+  } else if fs.exists(strings.format(arena, "{}/package.json", cwd)) {
+    if fs.exists(strings.format(arena, "{}/bun.lock", cwd)) || fs.exists(strings.format(arena, "{}/bun.lockb", cwd)) {
+      vcmd = "bun run typecheck"
+      vlabel = "bun typecheck"
+    } else {
+      vcmd = "npm test"
+      vlabel = "npm test"
+    }
+  } else if fs.exists(strings.format(arena, "{}/pyproject.toml", cwd)) || fs.exists(strings.format(arena, "{}/pytest.ini", cwd)) {
+    vcmd = "pytest"
+    vlabel = "pytest"
+  }
+
+  return ProjectContextResponse{
+    cwd: cwd,
+    rules_files: rules[..rcnt],
+    verify_cmd: vcmd,
+    verify_label: vlabel,
+  }
+}
+
+fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) ProjectVerifyResponse {
+  cwd := trim_trailing_slash(bytes.trim(req.cwd))
+  if cwd.len == 0 { cwd = "." }
+  cmd := bytes.trim(req.command)
+  if cmd.len == 0 {
+    ctx := inspect_project_context(arena, cwd)
+    cmd = ctx.verify_cmd
+  }
+  if cmd.len == 0 {
+    return ProjectVerifyResponse{
+      ok: false,
+      command: "",
+      exit_code: 1,
+      output: "No verify/test command detected for this folder.",
+    }
+  }
+
+  start_ms := unix_ms()
+  empty_b: []u8
+  bash_found := process.find_executable(arena, "bash") catch { break empty_b }
+  bash_bin: []const u8 = bash_found
+  if bash_bin.len == 0 { bash_bin = "/bin/sh" }
+  argv: [3][]const u8 = [bash_bin, "-c", cmd]
+  cap := run_lab_cmd(arena, bash_bin, argv[..], cwd) catch err {
+    return ProjectVerifyResponse{
+      ok: false,
+      command: cmd,
+      exit_code: 1,
+      duration_ms: unix_ms() - start_ms,
+      output: strings.format(arena, "Failed running verify command: {}", err),
+    }
+  }
+  dur := unix_ms() - start_ms
+  b := strings.make_builder(arena, cap.output.len + cap.errors.len + 16)
+  if cap.output.len > 0 { strings.push(&b, cap.output) }
+  if cap.errors.len > 0 {
+    if strings.len(&b) > 0 { strings.push(&b, "\n") }
+    strings.push(&b, cap.errors)
+  }
+  combined := bytes.trim(strings.bytes(&b))
+  // Keep payload crisp (tail last 12 KiB if huge)
+  if combined.len > 12288 {
+    combined = combined[combined.len - 12288..]
+  }
+  return ProjectVerifyResponse{
+    ok: cap.exit.code == 0,
+    command: cmd,
+    exit_code: cap.exit.code,
+    duration_ms: dur,
+    output: combined,
+  }
+}

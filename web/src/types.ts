@@ -716,3 +716,18 @@ export interface RemoteLaunchResponse {
   remote_url: string;
   error: string;
 }
+
+export interface ProjectContextResponse {
+  cwd: string;
+  rules_files: string[];
+  verify_cmd: string;
+  verify_label: string;
+}
+
+export interface ProjectVerifyResponse {
+  ok: boolean;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  output: string;
+}

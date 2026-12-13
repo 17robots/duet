@@ -1022,3 +1022,23 @@ struct RemoteLaunchResponse {
   remote_url: []const u8,
   error: []const u8,
 }
+
+struct ProjectContextResponse {
+  cwd: []const u8,
+  rules_files: [][]const u8,
+  verify_cmd: []const u8,
+  verify_label: []const u8,
+}
+
+struct ProjectVerifyRequest {
+  cwd: []const u8,
+  command: []const u8,
+}
+
+struct ProjectVerifyResponse {
+  ok: bool,
+  command: []const u8,
+  exit_code: u32,
+  duration_ms: i64,
+  output: []const u8,
+}

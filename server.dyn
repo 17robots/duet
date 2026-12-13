@@ -441,6 +441,26 @@ fn api_projects_create(response: *http.Response, request: *const http.Request, a
   try send_json_value<CreateProjectResponse>(response, status, res)
 }
 
+fn api_projects_context(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dbuf: [512]u8
+  dir := http.query_or(request, "dir", dbuf[..], ".") catch "."
+  res := inspect_project_context(arena, dir)
+  try send_json_value<ProjectContextResponse>(response, 200, res)
+}
+
+fn api_projects_verify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ProjectVerifyRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid verify request JSON")
+    return
+  }
+  res := run_project_verify(arena, &req)
+  try send_json_value<ProjectVerifyResponse>(response, 200, res)
+}
+
 fn api_git_overview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1760,7 +1780,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [94]http.Route<ServerApp> = [
+  routes: [96]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1810,6 +1830,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/files/read", api_files_read),
     http.get<ServerApp>("/api/projects/discover", api_projects_discover),
     http.post<ServerApp>("/api/projects/create", api_projects_create),
+    http.get<ServerApp>("/api/projects/context", api_projects_context),
+    http.post<ServerApp>("/api/projects/verify", api_projects_verify),
     http.get<ServerApp>("/api/skills", api_skills_list),
     http.get<ServerApp>("/api/skills/read", api_skills_read),
     http.get<ServerApp>("/api/commands", api_commands_list),

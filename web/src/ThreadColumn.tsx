@@ -22,6 +22,8 @@ import type {
   ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
+  ProjectContextResponse,
+  ProjectVerifyResponse,
   ProviderStatus,
   RunDetailResponse,
   SettleInfoResponse,
@@ -361,6 +363,7 @@ export interface ThreadPaneProps {
   onReject: (stepId: string, note: string) => void;
   onRetry: (stepId: string, note: string) => void;
   onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
+  onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
 }
 
 function UserMessageBubble(props: {
@@ -812,6 +815,65 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [switchProv, setSwitchProv] = createSignal("");
+  const [projCtx, setProjCtx] = createSignal<ProjectContextResponse | null>(null);
+  const [verifyBusy, setVerifyBusy] = createSignal(false);
+  const [verifyResult, setVerifyResult] = createSignal<ProjectVerifyResponse | null>(null);
+  const [verifyExpanded, setVerifyExpanded] = createSignal(false);
+
+  createEffect(
+    () => (props.projectFree ? "" : run().cwd || "."),
+    (dir) => {
+      if (!dir) {
+        setProjCtx(null);
+        return;
+      }
+      void api
+        .projectsContext(dir)
+        .then((ctx) => setProjCtx(ctx))
+        .catch(() => setProjCtx(null));
+    },
+  );
+
+  const runVerifyCheck = async () => {
+    const dir = run().cwd || ".";
+    const cmd = projCtx()?.verify_cmd || "";
+    if (!cmd || verifyBusy()) return;
+    setVerifyBusy(true);
+    setVerifyExpanded(false);
+    try {
+      const res = await api.projectsVerify(dir, cmd);
+      setVerifyResult(res);
+      if (!res.ok) setVerifyExpanded(true);
+    } catch (err) {
+      setVerifyResult({
+        ok: false,
+        command: cmd,
+        exit_code: 1,
+        duration_ms: 0,
+        output: err instanceof Error ? err.message : "Verification failed",
+      });
+      setVerifyExpanded(true);
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const sendVerifyFailureToAgent = () => {
+    const res = verifyResult();
+    if (!res || res.ok) return;
+    const prompt = `The verification check \`${res.command}\` failed (exit ${res.exit_code}). Please diagnose and fix the failure:\n\n\`\`\`\n${res.output.slice(-6000)}\n\`\`\``;
+    setVerifyResult(null);
+    props.onSteer(prompt, composerProvider(), composerModel(), composerEffort(), composerMode());
+  };
+
+  const contextBudget = createMemo(() => {
+    const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
+    const maxCtx = prov.includes("gemini") || prov.includes("antigravity") ? 1_000_000 : 200_000;
+    const used = threadUsage().inTok;
+    const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
+    const level: "ok" | "warn" | "err" = pct >= 82 ? "err" : pct >= 65 ? "warn" : "ok";
+    return { used, maxCtx, pct, level };
+  });
 
   const threadUsage = createMemo(() => {
     const r = run();
@@ -2186,6 +2248,22 @@ export function ThreadPane(props: ThreadPaneProps) {
                           >
                             <span>⑂ Fork here</span>
                           </button>
+                          <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
+                            <button
+                              type="button"
+                              class="turn-act-btn"
+                              title={`Ask ${otherAvailableProviders()[0]?.label || "another model"} to critique this turn in a side chat`}
+                              onClick={() =>
+                                props.onSecondOpinion?.(
+                                  step().output,
+                                  step().prompt,
+                                  step().provider || composerProvider(),
+                                )
+                              }
+                            >
+                              <span>⚖ Second opinion</span>
+                            </button>
+                          </Show>
                         </div>
                       </Show>
                     </div>
@@ -2424,6 +2502,50 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
+          <Show when={verifyResult()}>
+            {(vr) => (
+              <div class={`verify-card ${vr().ok ? "ok" : "fail"}`}>
+                <div class="verify-card-head">
+                  <span class={`verify-badge ${vr().ok ? "ok" : "fail"}`}>
+                    {vr().ok ? "✓ Verified" : `✗ Failed (exit ${vr().exit_code})`}
+                  </span>
+                  <code class="verify-cmd">{vr().command}</code>
+                  <span class="verify-dur">{(vr().duration_ms / 1000).toFixed(1)}s</span>
+                  <span class="spacer" />
+                  <Show when={vr().output}>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => setVerifyExpanded((v) => !v)}
+                    >
+                      {verifyExpanded() ? "Hide" : "Output"}
+                    </button>
+                  </Show>
+                  <Show when={!vr().ok}>
+                    <button
+                      type="button"
+                      class="mini-btn verify-fix-btn"
+                      onClick={sendVerifyFailureToAgent}
+                    >
+                      Fix with Agent →
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    title="Dismiss"
+                    onClick={() => setVerifyResult(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <Show when={verifyExpanded() && vr().output}>
+                  <pre class="verify-output">{vr().output}</pre>
+                </Show>
+              </div>
+            )}
+          </Show>
+
           <form
             class="tp-composer"
             onSubmit={(e) => {
@@ -2528,13 +2650,38 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onStatusChange={(st) => setVoiceInterim(st.interim)}
                 onError={(msg) => props.onNotify?.(msg)}
               />
+              <Show when={!props.projectFree && projCtx()?.verify_cmd}>
+                <button
+                  type="button"
+                  class={`composer-pill verify-pill ${verifyBusy() ? "busy" : ""}`}
+                  disabled={verifyBusy()}
+                  title={`Run ${projCtx()?.verify_cmd}`}
+                  onClick={() => void runVerifyCheck()}
+                >
+                  <IconCheck size={11} />
+                  <span>{verifyBusy() ? "Checking…" : "Verify"}</span>
+                </button>
+              </Show>
+              <Show when={!props.projectFree && (projCtx()?.rules_files?.length ?? 0) > 0}>
+                <button
+                  type="button"
+                  class="composer-pill quiet rules-pill"
+                  title={`Active project rules: ${projCtx()?.rules_files?.join(", ")} — click to view`}
+                  onClick={() => {
+                    const first = projCtx()?.rules_files?.[0];
+                    if (first) props.onOpenFileRef?.(first, 0);
+                  }}
+                >
+                  <span>{projCtx()?.rules_files?.[0]}</span>
+                </button>
+              </Show>
               <div class="spacer" />
               <Show when={usageLabel() || steps().length > 0}>
                 <div class="menu-anchor">
                   <button
                     type="button"
-                    class={`usage-pill clickable ${threadUsageOpen() ? "open" : ""}`}
-                    title="Inspect this thread's token usage & spend breakdown"
+                    class={`usage-pill clickable ctx-${contextBudget().level} ${threadUsageOpen() ? "open" : ""}`}
+                    title="Inspect context budget, token usage & spend breakdown"
                     onClick={(e) => {
                       e.stopPropagation();
                       const next = !threadUsageOpen();
@@ -2542,7 +2689,17 @@ export function ThreadPane(props: ThreadPaneProps) {
                       if (next) props.onRefreshUsage?.();
                     }}
                   >
-                    {usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
+                    <Show when={contextBudget().pct > 0}>
+                      <span class="ctx-mini-bar" aria-hidden="true">
+                        <span
+                          class={`ctx-mini-fill ${contextBudget().level}`}
+                          style={{ width: `${Math.max(8, contextBudget().pct)}%` }}
+                        />
+                      </span>
+                    </Show>
+                    <span>
+                      {usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
+                    </span>
                   </button>
                   <Show when={threadUsageOpen()}>
                     <div
@@ -2572,18 +2729,31 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <Show when={threadUsage().totalTok > 0}>
                         <div class="usage-bar-row">
                           <div class="usage-bar-top">
-                            <span>Input / Output split</span>
-                            <span class="usage-bar-num">
-                              {threadUsage().inPct}% / {100 - threadUsage().inPct}%
+                            <span>Context budget (~{fmtTok(contextBudget().maxCtx)})</span>
+                            <span class={`usage-bar-num ctx-txt-${contextBudget().level}`}>
+                              {contextBudget().pct}%
                             </span>
                           </div>
                           <div class="usage-bar-track">
                             <div
-                              class="usage-bar-fill"
-                              style={{ width: `${Math.max(4, threadUsage().inPct)}%` }}
+                              class={`usage-bar-fill ctx-fill-${contextBudget().level}`}
+                              style={{ width: `${Math.max(4, contextBudget().pct)}%` }}
                             />
                           </div>
                         </div>
+                        <Show when={contextBudget().pct >= 50}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            style="width:100%;justify-content:center;"
+                            onClick={() => {
+                              setThreadUsageOpen(false);
+                              props.onCompactRun();
+                            }}
+                          >
+                            Compact context now
+                          </button>
+                        </Show>
                       </Show>
                       <div class="usage-ws-line">
                         <span>Provider</span>

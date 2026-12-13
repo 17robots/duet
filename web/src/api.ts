@@ -29,6 +29,8 @@ import type {
   PairRemoteHostResponse,
   PrDetailResponse,
   PrListResponse,
+  ProjectContextResponse,
+  ProjectVerifyResponse,
   ProviderMutationResponse,
   ProviderStatus,
   RemoteLaunchResponse,
@@ -500,6 +502,13 @@ export const api = {
     jsonFetch<CreateProjectResponse>("/api/projects/create", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  projectsContext: (dir = ".") =>
+    jsonFetch<ProjectContextResponse>(`/api/projects/context?dir=${encodeURIComponent(dir)}`),
+  projectsVerify: (cwd: string, command = "") =>
+    jsonFetch<ProjectVerifyResponse>("/api/projects/verify", {
+      method: "POST",
+      body: JSON.stringify({ cwd, command }),
     }),
   importScan: () => jsonFetch<ImportScanResponse>("/api/import/scan"),
   importApply: (payload: {
