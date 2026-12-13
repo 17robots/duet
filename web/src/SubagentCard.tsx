@@ -1,6 +1,6 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
-import { IconChevronDown, IconSparkles } from "./icons";
+import { IconChevronDown, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
 import type { SubagentSummary } from "./types";
 
@@ -98,7 +98,14 @@ export function SubagentCard(props: SubagentCardProps) {
           <span class="subagent-ico">
             <Show
               when={run().status === "running"}
-              fallback={<IconSparkles size={12} />}
+              fallback={
+                <ProviderIcon
+                  provider={steps()[0]?.provider}
+                  model={steps()[0]?.model}
+                  preferModel={Boolean(steps()[0]?.model)}
+                  size={13}
+                />
+              }
             >
               <span class="mini-spinner" />
             </Show>

@@ -8614,3 +8614,101 @@ kbd {
   border-color: rgba(2, 132, 199, 0.35);
   color: #0f172a;
 }
+
+/* Company / Provider Brand Icons */
+.prov-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.prov-ico svg {
+  display: block;
+}
+
+.prov-ico.brand-anthropic {
+  color: #e07b53;
+}
+
+.prov-ico.brand-openai {
+  color: #10a37f;
+}
+
+.prov-ico.brand-google {
+  color: #60a5fa;
+}
+
+.prov-ico.brand-antigravity {
+  color: #38bdf8;
+}
+
+.prov-ico.brand-ollama {
+  color: #e2e8f0;
+}
+
+.prov-ico.brand-cursor {
+  color: #f1f5f9;
+}
+
+.prov-ico.brand-openrouter {
+  color: #a78bfa;
+}
+
+.prov-ico.brand-xai {
+  color: #e2e8f0;
+}
+
+.prov-ico.brand-deepseek {
+  color: #60a5fa;
+}
+
+.prov-ico.brand-mistral {
+  color: #fb923c;
+}
+
+.prov-ico.brand-mock,
+.prov-ico.brand-generic {
+  color: var(--text-dim);
+}
+
+.mp-item-ico {
+  opacity: 0.92;
+}
+
+.turn-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+[data-theme="paper"] .prov-ico.brand-anthropic {
+  color: #c25934;
+}
+
+[data-theme="paper"] .prov-ico.brand-openai {
+  color: #0d8a6a;
+}
+
+[data-theme="paper"] .prov-ico.brand-google {
+  color: #2563eb;
+}
+
+[data-theme="paper"] .prov-ico.brand-antigravity {
+  color: #0284c7;
+}
+
+[data-theme="paper"] .prov-ico.brand-ollama,
+[data-theme="paper"] .prov-ico.brand-cursor,
+[data-theme="paper"] .prov-ico.brand-xai {
+  color: #1e293b;
+}
+
+[data-theme="paper"] .prov-ico.brand-openrouter {
+  color: #7c3aed;
+}
+
+[data-theme="paper"] .prov-ico.brand-mistral {
+  color: #ea580c;
+}

@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconCheck, IconChevronDown, IconSparkles } from "./icons";
+import { IconCheck, IconChevronDown, IconSparkles, ProviderIcon } from "./icons";
 import type { ProviderStatus, WorkflowFileInfo } from "./types";
 
 export interface ModelChoice {
@@ -141,7 +141,13 @@ export function ModelPicker(props: ModelPickerProps) {
         onClick={() => setOpen((v) => !v)}
         title="Switch model or provider"
       >
-        <span class={activeProv()?.available ? "t-dot ok" : "t-dot"} />
+        <ProviderIcon
+          provider={props.provider}
+          kind={activeProv()?.kind}
+          model={props.model}
+          preferModel={Boolean(props.model)}
+          size={13}
+        />
         <span class="mp-trigger-label">{displayLabel()}</span>
         <IconChevronDown size={11} class="pill-caret" />
       </button>
@@ -180,10 +186,17 @@ export function ModelPicker(props: ModelPickerProps) {
                     <div class="menu-divider" />
                   </Show>
                   <div class="mp-group-head" title={group.prov.detail}>
-                    <span class={group.prov.available ? "t-dot ok" : "t-dot"} />
+                    <ProviderIcon
+                      provider={group.prov.id}
+                      kind={group.prov.kind}
+                      size={13}
+                    />
                     <span class="mp-group-title">{group.prov.label}</span>
                     <span class="spacer" />
-                    <Show when={provStatusTag(group.prov)}>
+                    <Show
+                      when={provStatusTag(group.prov)}
+                      fallback={<span class="t-dot ok" title="Ready" />}
+                    >
                       <span class="mp-group-status">{provStatusTag(group.prov)}</span>
                     </Show>
                   </div>
@@ -201,6 +214,14 @@ export function ModelPicker(props: ModelPickerProps) {
                               setOpen(false);
                             }}
                           >
+                            <ProviderIcon
+                              provider={group.prov.id}
+                              kind={group.prov.kind}
+                              model={m.id}
+                              preferModel={Boolean(m.id)}
+                              size={13}
+                              class="mp-item-ico"
+                            />
                             <span class="menu-row-label">{m.label}</span>
                             <span class="spacer" />
                             <Show when={m.hint}>

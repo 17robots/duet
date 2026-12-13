@@ -193,3 +193,188 @@ export function IconCommand(p: IconProps) {
     </svg>
   );
 }
+
+export type ProviderBrand =
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "antigravity"
+  | "ollama"
+  | "cursor"
+  | "openrouter"
+  | "xai"
+  | "deepseek"
+  | "mistral"
+  | "mock"
+  | "generic";
+
+export function detectProviderBrand(
+  provider?: string,
+  kind?: string,
+  model?: string,
+  preferModel = false,
+): ProviderBrand {
+  const m = (model ?? "").toLowerCase();
+  const p = (provider ?? "").toLowerCase();
+  const k = (kind ?? "").toLowerCase();
+
+  const fromModel = (): ProviderBrand | null => {
+    if (!m) return null;
+    if (m.includes("claude") || m === "sonnet" || m === "opus" || m === "haiku") return "anthropic";
+    if (m.startsWith("gpt") || /^o[134](-|$)/.test(m) || m.includes("codex") || m.includes("openai")) return "openai";
+    if (m.includes("gemini")) return "google";
+    if (m.includes("grok")) return "xai";
+    if (m.includes("deepseek")) return "deepseek";
+    if (m.includes("mistral") || m.includes("codestral") || m.includes("mixtral")) return "mistral";
+    if (m.includes("qwen") || m.includes("llama")) return "ollama";
+    return null;
+  };
+
+  if (preferModel) {
+    const mb = fromModel();
+    if (mb) return mb;
+  }
+
+  if (p.includes("antigravity") || p === "agy" || k === "antigravity-cli") return "antigravity";
+  if (p.includes("claude") || p.includes("anthropic") || k === "claude-cli") return "anthropic";
+  if (p.includes("codex") || p.includes("openai") || k === "codex-cli") return "openai";
+  if (p.includes("gemini") || p.includes("google") || k === "gemini-cli") return "google";
+  if (p.includes("ollama") || p.includes("local")) return "ollama";
+  if (p.includes("cursor")) return "cursor";
+  if (p.includes("openrouter")) return "openrouter";
+  if (p.includes("xai") || p.includes("grok")) return "xai";
+  if (p.includes("deepseek")) return "deepseek";
+  if (p.includes("mistral")) return "mistral";
+  if (p.includes("mock") || k === "mock") return "mock";
+
+  return fromModel() ?? "generic";
+}
+
+export interface ProviderIconProps {
+  provider?: string;
+  kind?: string;
+  model?: string;
+  /** When true, derive the icon from model family first (e.g. Claude vs Gemini inside Antigravity). */
+  preferModel?: boolean;
+  size?: number;
+  class?: string;
+}
+
+export function ProviderIcon(p: ProviderIconProps) {
+  const size = () => p.size ?? 14;
+  const brand = () => detectProviderBrand(p.provider, p.kind, p.model, p.preferModel);
+  const cls = () => `prov-ico brand-${brand()}${p.class ? ` ${p.class}` : ""}`;
+
+  return (
+    <span class={cls()} style={`width:${size()}px;height:${size()}px;`} aria-hidden="true">
+      {(() => {
+        const b = brand();
+        const s = size();
+        if (b === "anthropic") {
+          // Anthropic / Claude iconic 12-ray sunburst mark
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <path d="M12 2.6v5.2M12 16.2v5.2M2.6 12h5.2M16.2 12h5.2M5.35 5.35l3.7 3.7M14.95 14.95l3.7 3.7M18.65 5.35l-3.7 3.7M9.05 14.95l-3.7 3.7" />
+              <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+            </svg>
+          );
+        }
+        if (b === "openai") {
+          // OpenAI / Codex geometric hexagonal blossom knot
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3.2a4.1 4.1 0 0 1 3.7 2.3l2.6 1.5a4.1 4.1 0 0 1 1.5 5.5 4.1 4.1 0 0 1-1.5 5.5l-2.6 1.5a4.1 4.1 0 0 1-7.4 0l-2.6-1.5a4.1 4.1 0 0 1-1.5-5.5 4.1 4.1 0 0 1 1.5-5.5l2.6-1.5A4.1 4.1 0 0 1 12 3.2Z" />
+              <polygon points="12,8.4 15.1,10.2 15.1,13.8 12,15.6 8.9,13.8 8.9,10.2" />
+              <path d="M12 8.4V4.5M15.1 10.2l3.3-1.9M15.1 13.8l3.3 1.9M12 15.6v3.9M8.9 13.8l-3.3 1.9M8.9 10.2L5.6 8.3" />
+            </svg>
+          );
+        }
+        if (b === "google") {
+          // Google Gemini 4-point sparkle star
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 2C12.7 7.6 16.4 11.3 22 12c-5.6.7-9.3 4.4-10 10-.7-5.6-4.4-9.3-10-10 5.6-.7 9.3-4.4 10-10Z" />
+            </svg>
+          );
+        }
+        if (b === "antigravity") {
+          // Antigravity levitation apex + orbital lift arc
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 18.5L12 4.5l6.5 14" />
+              <path d="M7.8 14.5c2.7-1.6 5.7-1.6 8.4 0" />
+              <circle cx="12" cy="18.2" r="1.4" fill="currentColor" stroke="none" />
+            </svg>
+          );
+        }
+        if (b === "ollama") {
+          // Ollama minimal llama head silhouette
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8.5 9.2V4.8c0-1 .8-1.6 1.6-1.3.7.2 1.2 1 1.2 2v2.3h1.4V5.5c0-1 .5-1.8 1.2-2 .8-.3 1.6.3 1.6 1.3v4.4c1.6.9 2.5 2.5 2.5 4.4 0 3.2-2.6 5.6-6 5.6s-6-2.4-6-5.6c0-1.9.9-3.5 2.5-4.4Z" />
+              <circle cx="10" cy="13.2" r="0.9" fill="currentColor" stroke="none" />
+              <circle cx="14" cy="13.2" r="0.9" fill="currentColor" stroke="none" />
+              <path d="M11 16c.6.5 1.4.5 2 0" />
+            </svg>
+          );
+        }
+        if (b === "cursor") {
+          // Cursor isometric 3D cube prism
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5" />
+              <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
+            </svg>
+          );
+        }
+        if (b === "openrouter") {
+          // OpenRouter branching paths mark
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="5" cy="12" r="2" />
+              <circle cx="19" cy="6.5" r="2" />
+              <circle cx="19" cy="17.5" r="2" />
+              <path d="M7 12h4.2c1.8 0 2.4-5.5 4.8-5.5H17M7 12h4.2c1.8 0 2.4 5.5 4.8 5.5H17" />
+            </svg>
+          );
+        }
+        if (b === "xai") {
+          // xAI / Grok diagonal geometric slash-X
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M4.5 19.5L19.5 4.5M6 5.5l5 6.5M13 12l5 6.5" />
+            </svg>
+          );
+        }
+        if (b === "deepseek") {
+          // DeepSeek sleek wave/whale fin mark
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 13.5c1.5-4.5 5.2-7.2 9.4-6.8 2.6.2 4.6 1.7 5.8 3.8 1-1.3 1.4-2.5 1.3-3.5 1.1 1.6 1.2 4.1-.3 6.2-1.8 2.6-5.2 4.3-9 4.3-3.6 0-6.2-1.6-7.2-4Z" />
+              <circle cx="10.2" cy="12" r="0.9" fill="currentColor" stroke="none" />
+            </svg>
+          );
+        }
+        if (b === "mistral") {
+          // Mistral iconic geometric M blocks
+          return (
+            <svg width={s} height={s} viewBox="0 0 24 24" fill="currentColor">
+              <rect x="3" y="4" width="3.5" height="3.5" rx="0.5" />
+              <rect x="17.5" y="4" width="3.5" height="3.5" rx="0.5" />
+              <rect x="3" y="8.2" width="7" height="3.5" rx="0.5" />
+              <rect x="14" y="8.2" width="7" height="3.5" rx="0.5" />
+              <rect x="3" y="12.4" width="18" height="3.5" rx="0.5" />
+              <rect x="3" y="16.6" width="3.5" height="3.5" rx="0.5" />
+              <rect x="10.25" y="16.6" width="3.5" height="3.5" rx="0.5" />
+              <rect x="17.5" y="16.6" width="3.5" height="3.5" rx="0.5" />
+            </svg>
+          );
+        }
+        if (b === "mock") {
+          return <IconFlask size={s} />;
+        }
+        return <IconSparkles size={s} />;
+      })()}
+    </span>
+  );
+}

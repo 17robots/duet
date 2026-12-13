@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconPaperclip, IconSparkles } from "./icons";
+import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
@@ -1494,9 +1494,19 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class={statusDotClass(step().status)} />
                       <span class="turn-title">{step().title}</span>
                       <span class="turn-tag">
-                        {step().kind === "agent"
-                          ? step().provider || props.defaultProvider
-                          : step().kind}
+                        <Show when={step().kind === "agent"}>
+                          <ProviderIcon
+                            provider={step().provider || props.defaultProvider}
+                            model={step().model}
+                            preferModel={Boolean(step().model)}
+                            size={12}
+                          />
+                        </Show>
+                        <span>
+                          {step().kind === "agent"
+                            ? step().provider || props.defaultProvider
+                            : step().kind}
+                        </span>
                       </span>
                       <span class="spacer" />
                       <Show when={step().started_at > 0}>

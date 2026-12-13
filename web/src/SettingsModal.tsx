@@ -14,6 +14,7 @@ import {
   IconSliders,
   IconSparkles,
   IconTerminal,
+  ProviderIcon,
 } from "./icons";
 import {
   ACCENTS,
@@ -2033,6 +2034,13 @@ export function SettingsModal(props: SettingsModalProps) {
                                           : "t-dot"
                                     }
                                   />
+                                  <Show when={conn().kind === "provider"}>
+                                    <ProviderIcon
+                                      provider={conn().name}
+                                      model={conn().model}
+                                      size={14}
+                                    />
+                                  </Show>
                                   <strong class="conn-name">{conn().name}</strong>
                                   <span class="conn-pill">{conn().kind}</span>
                                   <Show when={conn().model}>
@@ -2167,6 +2175,12 @@ export function SettingsModal(props: SettingsModalProps) {
                                           ? "t-dot warn"
                                           : "t-dot ok"
                                     }
+                                  />
+                                  <ProviderIcon
+                                    provider={p().id}
+                                    kind={p().kind}
+                                    model={p().model}
+                                    size={15}
                                   />
                                   <strong class="conn-name">{p().label}</strong>
                                   <span class="conn-pill">{p().kind}</span>
