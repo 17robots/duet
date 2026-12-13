@@ -214,6 +214,20 @@ export interface SaveConfigResponse {
   providers: ProviderStatus[];
 }
 
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
+export interface SkillReadResponse {
+  name: string;
+  description: string;
+  source: string;
+  content: string;
+}
+
 export interface NiriColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), drafts (`draft-*`), terminals (`term-*`), files (`files-*`), diffs (`diff-*`), or previews (`preview-*`). */

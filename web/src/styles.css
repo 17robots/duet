@@ -1617,6 +1617,7 @@ select {
   background: rgba(255, 255, 255, 0.04);
   font-size: 11px;
   color: var(--text-soft);
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1769,7 +1770,7 @@ select {
   backdrop-filter: blur(10px);
   display: grid;
   place-items: center;
-  z-index: 50;
+  z-index: 80;
   padding: 20px;
 }
 
@@ -3315,13 +3316,70 @@ select {
 
 .settings-ws-row {
   display: grid;
-  grid-template-columns: 110px 1fr;
+  grid-template-columns: auto 105px 1fr;
   align-items: center;
-  gap: 10px;
-  padding: 8px 11px;
+  gap: 8px;
+  padding: 7px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.02);
+}
+
+.ws-order-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ws-ord-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ws-ord-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.ws-ord-btn:disabled {
+  opacity: 0.22;
+  cursor: default;
+}
+
+.ws-row-hit {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ws-row-reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 110ms var(--ease);
+}
+
+.ws-row:hover .ws-row-reorder {
+  opacity: 1;
 }
 
 .settings-ws-name {
@@ -3427,10 +3485,152 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.02);
   border: 1px solid rgba(255, 255, 255, 0.045);
   font-size: 12px;
   color: var(--text-soft);
+}
+
+.key-row.recording {
+  border-color: rgba(125, 211, 252, 0.45);
+  background: rgba(125, 211, 252, 0.06);
+}
+
+.keybind-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.keybind-btn {
+  min-width: 72px;
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 120ms var(--ease);
+}
+
+.keybind-btn:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+  color: var(--text);
+}
+
+.keybind-btn.custom {
+  border-color: rgba(125, 211, 252, 0.38);
+  color: var(--accent);
+}
+
+.keybind-btn.recording {
+  border-color: var(--accent);
+  background: rgba(125, 211, 252, 0.16);
+  color: var(--accent);
+}
+
+/* ============================================================
+   CHAT @FILE & /SKILL TAGGING POPOVER & CONTEXT CHIPS
+   ============================================================ */
+.mention-composer-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ctx-tag-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px 0 7px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-soft);
+}
+
+.ctx-chip.file {
+  border-color: rgba(125, 211, 252, 0.28);
+  background: rgba(125, 211, 252, 0.08);
+  color: #bae6fd;
+}
+
+.ctx-chip.skill {
+  border-color: rgba(192, 132, 252, 0.34);
+  background: rgba(192, 132, 252, 0.1);
+  color: #e9d5ff;
+}
+
+.ctx-chip-label {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ctx-chip-x:hover {
+  opacity: 1;
+}
+
+.mention-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 12px);
+  max-width: 380px;
+  z-index: 40;
+}
+
+.mention-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mention-ico {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mention-ico.file {
+  background: rgba(125, 211, 252, 0.1);
+  color: var(--accent);
+}
+
+.mention-ico.skill {
+  background: rgba(192, 132, 252, 0.12);
+  color: #d8b4fe;
 }

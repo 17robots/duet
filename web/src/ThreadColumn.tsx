@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { RichText } from "./markdown";
+import { type ContextTag, MentionComposer, buildTaggedPrompt } from "./MentionMenu";
 import { ModelPicker } from "./ModelPicker";
 import type {
   ColumnWidthPreset,
@@ -119,6 +120,8 @@ export interface ThreadPaneProps {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const [composerText, setComposerText] = createSignal("");
+  const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
+  const [tagPulse, setTagPulse] = createSignal(0);
   const [composerProvider, setComposerProvider] = createSignal(
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
@@ -188,10 +191,15 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const handleSend = () => {
     const note = composerText().trim();
-    if (!note) return;
+    const tags = composerTags();
+    if (!note && tags.length === 0) return;
     setStickBottom(true);
-    props.onSteer(note, composerProvider(), composerModel());
     setComposerText("");
+    setComposerTags([]);
+    const cwd = run().cwd || ".";
+    void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
+      props.onSteer(finalText, composerProvider(), composerModel());
+    });
   };
 
   return (
@@ -481,18 +489,16 @@ export function ThreadPane(props: ThreadPaneProps) {
               handleSend();
             }}
           >
-            <textarea
-              class="tp-input"
+            <MentionComposer
+              dir={run().cwd || "."}
               rows={1}
-              placeholder="Message or steer… (Enter to send)"
+              placeholder="Message or steer… @ for files, / for skills"
               value={composerText()}
-              onInput={(e) => setComposerText(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
+              tags={composerTags()}
+              forceOpenSignal={tagPulse()}
+              onValueChange={(val) => setComposerText(val)}
+              onTagsChange={(nextTags) => setComposerTags(nextTags)}
+              onSubmit={handleSend}
             />
             <div class="tp-composer-foot">
               <ModelPicker
@@ -504,11 +510,19 @@ export function ThreadPane(props: ThreadPaneProps) {
                   setComposerModel(mod);
                 }}
               />
+              <button
+                type="button"
+                class="composer-pill quiet mono"
+                title="Tag a file (@) or skill (/)"
+                onClick={() => setTagPulse((n) => n + 1)}
+              >
+                @
+              </button>
               <div class="spacer" />
               <button
                 type="submit"
                 class="send-btn"
-                disabled={!composerText().trim()}
+                disabled={!composerText().trim() && composerTags().length === 0}
                 title="Send (Enter)"
               >
                 ↑

@@ -300,3 +300,115 @@ fn get_github_pr_detail(arena: *mem.Arena, cwd: []const u8, number: []const u8) 
     diff: dcap.output,
   }
 }
+
+fn strip_quotes(val: []const u8) []const u8 {
+  t := bytes.trim(val)
+  if t.len >= 2 {
+    if (t[0] == '"' && t[t.len - 1] == '"') || (t[0] == '\'' && t[t.len - 1] == '\'') {
+      return t[1..t.len - 1]
+    }
+  }
+  return t
+}
+
+fn parse_skill_frontmatter(raw: []const u8, fallback_name: []const u8) SkillInfo {
+  name := fallback_name
+  desc: []const u8 = ""
+  if !bytes.starts_with(raw, "---") {
+    return SkillInfo{ name: name, description: desc }
+  }
+  // Scan lines inside frontmatter block.
+  pos: usize = 0
+  seen_open := false
+  for pos < raw.len {
+    nl := bytes.find_byte(raw[pos..], '\n') catch raw.len - pos
+    line := bytes.trim(raw[pos..pos + nl])
+    pos = pos + nl + 1
+    if bytes.equal(line, "---") {
+      if !seen_open {
+        seen_open = true
+        continue
+      }
+      break
+    }
+    if !seen_open { continue }
+    if bytes.starts_with(line, "name:") {
+      v := strip_quotes(line[5..])
+      if v.len > 0 { name = v }
+    } else if bytes.starts_with(line, "description:") {
+      v := strip_quotes(line[12..])
+      if v.len > 0 { desc = v }
+    }
+  }
+  return SkillInfo{ name: name, description: desc }
+}
+
+fn skill_already_present(items: []SkillInfo, count: usize, name: []const u8) bool {
+  for i in 0..count {
+    if bytes.equal(items[i].name, name) { return true }
+  }
+  return false
+}
+
+fn scan_skills_dir(
+  arena: *mem.Arena,
+  base_dir: []const u8,
+  source_label: []const u8,
+  out: []SkillInfo,
+  count: *usize,
+) {
+  entries := fs.list(arena, base_dir) catch { return }
+  for entry in entries {
+    if count.* >= out.len { return }
+    if entry.name.len == 0 || entry.name[0] == '.' { continue }
+    skill_md := strings.format(arena, "{}/{}/SKILL.md", base_dir, entry.name)
+    if !fs.exists(skill_md) { continue }
+    raw := fs.read_all(arena, skill_md, 128 * mem.KiB) catch { continue }
+    parsed := parse_skill_frontmatter(raw, entry.name)
+    if skill_already_present(out, count.*, parsed.name) { continue }
+    out[count.*] = SkillInfo{
+      name: strings.clone(arena, parsed.name),
+      description: strings.clone(arena, parsed.description),
+      source: source_label,
+      path: skill_md,
+    }
+    count.* += 1
+  }
+}
+
+fn list_skills(arena: *mem.Arena, cwd: []const u8) []SkillInfo {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  buf := mem.push_array<SkillInfo>(arena, 200)
+  count: usize = 0
+
+  // Project-local skills first (highest precedence).
+  scan_skills_dir(arena, strings.format(arena, "{}/.agents/skills", dir), "project", buf, &count)
+  scan_skills_dir(arena, strings.format(arena, "{}/.claude/skills", dir), "project", buf, &count)
+  scan_skills_dir(arena, strings.format(arena, "{}/skills", dir), "project", buf, &count)
+
+  // User-global skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills).
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    scan_skills_dir(arena, strings.format(arena, "{}/.agents/skills", home), "user", buf, &count)
+    scan_skills_dir(arena, strings.format(arena, "{}/.claude/skills", home), "claude", buf, &count)
+    scan_skills_dir(arena, strings.format(arena, "{}/.codex/skills", home), "codex", buf, &count)
+  }
+  return buf[..count]
+}
+
+fn read_skill_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) SkillReadResponse!io.IoErr {
+  skills := list_skills(arena, cwd)
+  for s in skills {
+    if bytes.equal(s.name, name) {
+      raw := try fs.read_all(arena, s.path, 256 * mem.KiB)
+      return SkillReadResponse{
+        name: s.name,
+        description: s.description,
+        source: s.source,
+        content: raw,
+      }
+    }
+  }
+  fail .NotFound
+}

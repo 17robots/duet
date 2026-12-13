@@ -1,36 +1,35 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconFileCode, IconFolder, IconKeyboard, IconSparkles } from "./icons";
+import {
+  KEYBIND_DEFS,
+  type KeybindActionId,
+  type KeybindMap,
+  eventToChord,
+  formatChord,
+} from "./keybinds";
 import type { ConfigResponse, ProviderStatus } from "./types";
 
-const SHORTCUTS: Array<{ keys: string; desc: string }> = [
-  { keys: "Alt+H / L", desc: "Glide focus left / right" },
-  { keys: "Alt+Shift+H / L", desc: "Reorder focused column" },
-  { keys: "Alt+K / J", desc: "Switch workspace up / down" },
-  { keys: "Alt+N", desc: "New Chat column" },
-  { keys: "Alt+T", desc: "New PTY Terminal" },
-  { keys: "Alt+P", desc: "Open Files Viewer" },
-  { keys: "Alt+D", desc: "Open PR & Git Diff" },
-  { keys: "Alt+V", desc: "Open Live Dev Preview" },
-  { keys: "Alt+B", desc: "Open Polyglot Code Lab" },
-  { keys: "Alt+F", desc: "Toggle Focus Mode" },
-  { keys: "Alt+O", desc: "Toggle Niri Overview" },
-  { keys: "Alt+R", desc: "Cycle column width" },
-  { keys: "Alt+C / E", desc: "Stack / expel column" },
-  { keys: "Alt+W", desc: "Close focused pane" },
-  { keys: "Alt+,", desc: "Open Settings" },
-  { keys: "⌘K", desc: "Command Palette" },
+const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
+  "Workspaces",
+  "Columns",
+  "Open & Views",
 ];
 
 export interface SettingsModalProps {
   open: boolean;
+  initialTab?: "projects" | "providers" | "config" | "keys";
   providers: ProviderStatus[];
   defaultProvider: string;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
+  keybinds: KeybindMap;
   onClose: () => void;
   onSetWorkspaceDir: (ws: string, dir: string) => void;
   onCreateWorkspace: (name: string, dir: string) => void;
+  onMoveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
+  onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
+  onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
 }
 
@@ -42,6 +41,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
+  const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
 
   const loadConfig = async () => {
     try {
@@ -57,9 +57,35 @@ export function SettingsModal(props: SettingsModalProps) {
     () => props.open,
     (isOpen) => {
       if (isOpen) {
+        if (props.initialTab) setTab(props.initialTab);
         setSaveMsg(null);
+        setRecordingId(null);
         void loadConfig();
+      } else {
+        setRecordingId(null);
       }
+    },
+  );
+
+  // Capture key chord when recording a custom keybind
+  createEffect(
+    () => recordingId(),
+    (actionId) => {
+      if (!actionId) return;
+      const onCapture = (e: KeyboardEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          setRecordingId(null);
+          return;
+        }
+        const chord = eventToChord(e);
+        if (!chord) return;
+        props.onUpdateKeybind(actionId, chord);
+        setRecordingId(null);
+      };
+      window.addEventListener("keydown", onCapture, true);
+      return () => window.removeEventListener("keydown", onCapture, true);
     },
   );
 
@@ -137,7 +163,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 onClick={() => setTab("keys")}
               >
                 <IconKeyboard size={13} />
-                <span>Shortcuts</span>
+                <span>Keybinds</span>
               </button>
               <div class="spacer" />
               <div class="settings-foot-meta">
@@ -157,21 +183,32 @@ export function SettingsModal(props: SettingsModalProps) {
                         ? "Providers & Models"
                         : tab() === "config"
                           ? "Typed DCF Config"
-                          : "Keybindings"}
+                          : "Keybinds"}
                   </div>
                   <div class="modal-sub">
                     {tab() === "projects"
-                      ? "Bind each workspace to a project root for Chats, Terminals, Files, and Diffs."
+                      ? "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs."
                       : tab() === "providers"
                         ? "Detected local CLIs and OpenAI-compatible HTTP endpoints."
                         : tab() === "config"
                           ? "Validated via schemas/providers.schema.dcf with zero-restart hot reload."
-                          : "Keyboard-first navigation styled after niri."}
+                          : "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces."}
                   </div>
                 </div>
-                <button type="button" class="icon-btn" onClick={() => props.onClose()}>
-                  Esc
-                </button>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  <Show when={tab() === "keys"}>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => props.onResetKeybinds()}
+                    >
+                      Reset defaults
+                    </button>
+                  </Show>
+                  <button type="button" class="icon-btn" onClick={() => props.onClose()}>
+                    Esc
+                  </button>
+                </div>
               </div>
 
               <Show when={saveMsg()}>
@@ -180,13 +217,33 @@ export function SettingsModal(props: SettingsModalProps) {
                 )}
               </Show>
 
-              {/* Tab 1: Workspaces & Project Roots */}
+              {/* Tab 1: Workspaces & Project Roots + Reordering */}
               <Show when={tab() === "projects"}>
                 <div class="settings-scroll">
                   <div class="settings-list">
                     <For each={props.workspaces} keyed={(ws) => ws}>
-                      {(ws) => (
+                      {(ws, i) => (
                         <div class="settings-ws-row">
+                          <div class="ws-order-controls">
+                            <button
+                              type="button"
+                              class="ws-ord-btn"
+                              disabled={i() === 0}
+                              title="Move workspace up"
+                              onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              class="ws-ord-btn"
+                              disabled={i() === props.workspaces.length - 1}
+                              title="Move workspace down"
+                              onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
+                            >
+                              ↓
+                            </button>
+                          </div>
                           <span class="settings-ws-name">/ {ws()}</span>
                           <input
                             class="settings-path-input"
@@ -301,17 +358,38 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 4: Shortcuts */}
+              {/* Tab 4: Interactive Keybind Recorder */}
               <Show when={tab() === "keys"}>
                 <div class="settings-scroll">
-                  <div class="keys-grid">
-                    {SHORTCUTS.map((s) => (
-                      <div class="key-row">
-                        <span class="key-desc">{s.desc}</span>
-                        <span class="kbd">{s.keys}</span>
+                  <For each={KEYBIND_GROUPS}>
+                    {(group) => (
+                      <div class="keybind-group">
+                        <div class="menu-section-label">{group}</div>
+                        <div class="keys-grid">
+                          <For each={KEYBIND_DEFS.filter((d) => d.group === group)}>
+                            {(def) => {
+                              const isRec = () => recordingId() === def.id;
+                              const chord = () => props.keybinds[def.id] ?? def.defaultChord;
+                              const isCustom = () => chord() !== def.defaultChord;
+                              return (
+                                <div class={`key-row ${isRec() ? "recording" : ""}`}>
+                                  <span class="key-desc">{def.label}</span>
+                                  <button
+                                    type="button"
+                                    class={`keybind-btn ${isRec() ? "recording" : ""} ${isCustom() ? "custom" : ""}`}
+                                    title="Click and press a new key combination"
+                                    onClick={() => setRecordingId(isRec() ? null : def.id)}
+                                  >
+                                    {isRec() ? "Press keys…" : formatChord(chord())}
+                                  </button>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </div>
                       </div>
-                    ))}
-                  </div>
+                    )}
+                  </For>
                 </div>
               </Show>
             </section>

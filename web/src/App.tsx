@@ -16,6 +16,16 @@ import {
   IconSettings,
   IconTerminal,
 } from "./icons";
+import {
+  type KeybindActionId,
+  type KeybindMap,
+  defaultKeybinds,
+  formatChord,
+  loadKeybinds,
+  matchChord,
+  saveKeybinds,
+} from "./keybinds";
+import { type ContextTag, MentionComposer, buildTaggedPrompt } from "./MentionMenu";
 import { ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal } from "./SettingsModal";
@@ -80,6 +90,7 @@ interface DraftState {
   provider: string;
   model: string;
   prompt: string;
+  tags: ContextTag[];
   cwd: string;
   launching: boolean;
 }
@@ -135,11 +146,28 @@ export function App() {
   // Sleek "+ New" split dropdown menu
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
 
-  // Per-draft inline folder editor toggle
+  // Per-draft inline folder editor toggle & @ tag trigger
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
+  const [draftTagPulse, setDraftTagPulse] = createSignal<Record<string, number>>({});
 
-  // Settings Modal
+  // Settings Modal + Customizable Keybinds
   const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [settingsTab, setSettingsTab] = createSignal<"projects" | "providers" | "config" | "keys">("projects");
+  const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
+
+  const updateKeybind = (action: KeybindActionId, chord: string) => {
+    setKeybinds((prev) => {
+      const next = { ...prev, [action]: chord };
+      saveKeybinds(next);
+      return next;
+    });
+  };
+
+  const resetKeybinds = () => {
+    const def = defaultKeybinds();
+    setKeybinds(def);
+    saveKeybinds(def);
+  };
 
   // Drag-and-Drop in Overview
   const [dragging, setDragging] = createSignal<DragPayload | null>(null);
@@ -396,6 +424,7 @@ export function App() {
         provider: defaultProvider(),
         model: "",
         prompt: prefillPrompt,
+        tags: [],
         cwd: workspaceDirOf(ws),
         launching: false,
       },
@@ -586,7 +615,8 @@ export function App() {
       });
 
       const onKeyDown = (e: KeyboardEvent) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        const kb = keybinds();
+        if (matchChord(e, kb.openPalette)) {
           e.preventDefault();
           setModalMode("palette");
           setModalOpen((v) => !v);
@@ -619,73 +649,105 @@ export function App() {
             return;
           }
         }
-        if (!e.altKey || e.ctrlKey || e.metaKey) return;
-        const k = e.key.toLowerCase();
+
+        // Ignore global shortcuts when Settings is open (so keybind recording / editing stays clean)
+        if (settingsOpen()) return;
+
+        // Alt+1..9 quick jump to workspace by index
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+          const list = visibleWorkspaces();
+          const targetIdx = Number(e.key) - 1;
+          if (targetIdx < list.length) {
+            e.preventDefault();
+            const targetWs = list[targetIdx];
+            ensureWorkspaceRegistered(targetWs);
+            setActiveWorkspace(targetWs);
+            const tCols = columnsByWs()[targetWs] ?? [];
+            if (tCols.length > 0 && !overviewMode() && !zenFocusMode()) {
+              glideToColumn(focusedColByWs()[targetWs] ?? tCols[tCols.length - 1].id);
+            }
+          }
+          return;
+        }
+
         const cols = activeColumns();
         const idx = cols.findIndex((c) => c.id === focusedColId());
 
-        if (k === "o") {
+        if (matchChord(e, kb.toggleOverview)) {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
-        } else if (k === "f") {
+        } else if (matchChord(e, kb.toggleFocus)) {
           e.preventDefault();
           setOverviewMode(false);
           if (focusedCol()) setZenFocusMode((v) => !v);
-        } else if (k === "n") {
+        } else if (matchChord(e, kb.newChat)) {
           e.preventDefault();
           spawnDraftColumn("quick");
-        } else if (k === "t") {
+        } else if (matchChord(e, kb.newTerminal)) {
           e.preventDefault();
           void spawnTerminalColumn();
-        } else if (k === "p") {
+        } else if (matchChord(e, kb.openFiles)) {
           e.preventDefault();
           spawnFilesColumn();
-        } else if (k === "d") {
+        } else if (matchChord(e, kb.openDiff)) {
           e.preventDefault();
           spawnDiffColumn();
-        } else if (k === "v") {
+        } else if (matchChord(e, kb.openPreview)) {
           e.preventDefault();
           spawnPreviewColumn();
-        } else if (k === ",") {
+        } else if (matchChord(e, kb.openSettings)) {
           e.preventDefault();
+          setSettingsTab("projects");
           setSettingsOpen((v) => !v);
-        } else if (k === "b") {
+        } else if (matchChord(e, kb.openLab)) {
           e.preventDefault();
           setModalMode("lab");
           setModalOpen((v) => !v);
-        } else if ((k === "h" || k === "arrowleft") && !e.shiftKey) {
+        } else if (matchChord(e, kb.moveColWsDown)) {
           e.preventDefault();
-          if (idx > 0) focusColumn(cols[idx - 1].id);
-        } else if ((k === "l" || k === "arrowright") && !e.shiftKey) {
+          moveFocusedColumnAcrossWorkspace(1);
+        } else if (matchChord(e, kb.moveColWsUp)) {
           e.preventDefault();
-          if (idx >= 0 && idx < cols.length - 1) focusColumn(cols[idx + 1].id);
-        } else if ((k === "h" || k === "arrowleft") && e.shiftKey) {
+          moveFocusedColumnAcrossWorkspace(-1);
+        } else if (matchChord(e, kb.moveWsDown)) {
           e.preventDefault();
-          if (idx > 0) moveColumn(cols[idx].id, -1);
-        } else if ((k === "l" || k === "arrowright") && e.shiftKey) {
+          moveWorkspaceOrder(activeWorkspace(), 1);
+        } else if (matchChord(e, kb.moveWsUp)) {
           e.preventDefault();
-          if (idx >= 0 && idx < cols.length - 1) moveColumn(cols[idx].id, 1);
-        } else if (k === "j" || k === "arrowdown") {
+          moveWorkspaceOrder(activeWorkspace(), -1);
+        } else if (matchChord(e, kb.wsDown) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown")) {
           e.preventDefault();
           switchWorkspaceByDelta(1);
-        } else if (k === "k" || k === "arrowup") {
+        } else if (matchChord(e, kb.wsUp) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp")) {
           e.preventDefault();
           switchWorkspaceByDelta(-1);
-        } else if (k === "r") {
+        } else if (matchChord(e, kb.moveColLeft) || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
+          e.preventDefault();
+          if (idx > 0) moveColumn(cols[idx].id, -1);
+        } else if (matchChord(e, kb.moveColRight) || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
+          e.preventDefault();
+          if (idx >= 0 && idx < cols.length - 1) moveColumn(cols[idx].id, 1);
+        } else if (matchChord(e, kb.focusLeft) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
+          e.preventDefault();
+          if (idx > 0) focusColumn(cols[idx - 1].id);
+        } else if (matchChord(e, kb.focusRight) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
+          e.preventDefault();
+          if (idx >= 0 && idx < cols.length - 1) focusColumn(cols[idx + 1].id);
+        } else if (matchChord(e, kb.cycleWidth)) {
           e.preventDefault();
           if (idx >= 0) cycleColumnWidth(cols[idx].id);
-        } else if (k === "c") {
+        } else if (matchChord(e, kb.consumeRight)) {
           e.preventDefault();
           if (idx >= 0) consumeRightColumn(cols[idx].id);
-        } else if (k === "e") {
+        } else if (matchChord(e, kb.expelPane)) {
           e.preventDefault();
           if (idx >= 0) {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) expelPane(col.id, paneRunId);
           }
-        } else if (k === "w") {
+        } else if (matchChord(e, kb.closePane)) {
           e.preventDefault();
           if (idx >= 0) {
             const col = cols[idx];
@@ -715,6 +777,50 @@ export function App() {
     const cols = columnsByWs()[targetWs] ?? [];
     if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
       glideToColumn(focusedColByWs()[targetWs] ?? cols[cols.length - 1].id);
+    }
+  };
+
+  const moveWorkspaceOrder = (ws: string, delta: -1 | 1) => {
+    setWorkspaces((prev) => {
+      const idx = prev.indexOf(ws);
+      const target = idx + delta;
+      if (idx < 0 || target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
+
+  const moveFocusedColumnAcrossWorkspace = (delta: -1 | 1) => {
+    const col = focusedCol();
+    if (!col) return;
+    const fromWs = activeWorkspace();
+    const list = visibleWorkspaces();
+    const curIdx = list.indexOf(fromWs);
+    const targetIdx = curIdx + delta;
+    if (targetIdx < 0 || targetIdx >= list.length) return;
+    const targetWs = list[targetIdx];
+    ensureWorkspaceRegistered(targetWs);
+
+    setColumnsByWs((prev) => {
+      const src = [...(prev[fromWs] ?? [])];
+      const idx = src.findIndex((c) => c.id === col.id);
+      if (idx < 0) return prev;
+      const [moved] = src.splice(idx, 1);
+      const dst = [...(prev[targetWs] ?? []), moved];
+      return { ...prev, [fromWs]: src, [targetWs]: dst };
+    });
+
+    for (const rid of col.runIds) {
+      if (!isVirtualPaneId(rid)) {
+        void api.moveWorkspace(rid, targetWs).catch(() => {});
+      }
+    }
+    setActiveWorkspace(targetWs);
+    setFocusedColByWs((prev) => ({ ...prev, [targetWs]: col.id }));
+    if (!overviewMode() && !zenFocusMode()) {
+      glideToColumn(col.id);
     }
   };
 
@@ -877,13 +983,19 @@ export function App() {
     }
     setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
     try {
+      const cwd = draft.cwd.trim() || ".";
+      const finalPrompt = await buildTaggedPrompt(
+        prompt || `Run ${draft.workflow}`,
+        draft.tags,
+        cwd,
+      );
       const detail = await api.createRun({
         workspace: ws,
         workflow: draft.workflow,
-        prompt: prompt || `Run ${draft.workflow}`,
+        prompt: finalPrompt,
         provider: draft.provider,
         model: draft.model,
-        cwd: draft.cwd.trim() || ".",
+        cwd,
       });
       setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
       setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
@@ -1217,24 +1329,27 @@ export function App() {
                               void launchDraftInPlace(col().id, rid(), ws());
                             }}
                           >
-                            <textarea
-                              data-draft-input={rid()}
-                              class="tp-input"
+                            <MentionComposer
+                              dir={draft().cwd}
+                              dataAttr={rid()}
                               rows={2}
-                              placeholder="Ask anything… (Enter to send)"
+                              placeholder="Ask anything… type @ for files or / for skills"
                               value={draft().prompt}
-                              onInput={(e) =>
+                              tags={draft().tags}
+                              forceOpenSignal={draftTagPulse()[rid()] ?? 0}
+                              onValueChange={(val) =>
                                 setDrafts((p) => ({
                                   ...p,
-                                  [rid()]: { ...draft(), prompt: e.currentTarget.value },
+                                  [rid()]: { ...p[rid()], prompt: val },
                                 }))
                               }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !e.shiftKey) {
-                                  e.preventDefault();
-                                  void launchDraftInPlace(col().id, rid(), ws());
-                                }
-                              }}
+                              onTagsChange={(nextTags) =>
+                                setDrafts((p) => ({
+                                  ...p,
+                                  [rid()]: { ...p[rid()], tags: nextTags },
+                                }))
+                              }
+                              onSubmit={() => void launchDraftInPlace(col().id, rid(), ws())}
                             />
                             <div class="tp-composer-foot">
                               <ModelPicker
@@ -1259,6 +1374,20 @@ export function App() {
                                   }))
                                 }
                               />
+
+                              <button
+                                type="button"
+                                class="composer-pill quiet mono"
+                                title="Tag a file (@) or skill (/)"
+                                onClick={() =>
+                                  setDraftTagPulse((prev) => ({
+                                    ...prev,
+                                    [rid()]: (prev[rid()] ?? 0) + 1,
+                                  }))
+                                }
+                              >
+                                @
+                              </button>
 
                               <Show
                                 when={editingCwdDraft() === rid()}
@@ -1428,58 +1557,88 @@ export function App() {
               <div class="glass-menu ws-popover">
                 <div class="ws-menu-head">
                   <span class="menu-section-label">Workspaces</span>
-                  <span class="ws-head-hint">Alt+J/K</span>
+                  <span class="ws-head-hint">
+                    {formatChord(keybinds().wsDown)} / {formatChord(keybinds().wsUp)}
+                  </span>
                 </div>
                 <div class="menu-list">
                   <For each={workspaces()} keyed={(ws) => ws}>
-                    {(ws) => {
+                    {(ws, idx) => {
                       const st = () => workspaceStatus(ws());
                       const cnt = () => (columnsByWs()[ws()] ?? []).length;
                       const dir = () => workspaceDirs()[ws()] || "";
                       const isCur = () => activeWorkspace() === ws();
                       return (
-                        <button
-                          type="button"
-                          class={`menu-row ws-row ${isCur() ? "active" : ""}`}
-                          onClick={() => {
-                            ensureWorkspaceRegistered(ws());
-                            setActiveWorkspace(ws());
-                            setWsMenuOpen(false);
-                            setWsCreateOpen(false);
-                            setOverviewMode(false);
-                            const cols = columnsByWs()[ws()] ?? [];
-                            if (cols.length > 0) {
-                              glideToColumn(focusedColByWs()[ws()] ?? cols[cols.length - 1].id);
-                            }
-                          }}
-                        >
-                          <span
-                            class={`ws-row-dot ${
-                              st() === "running"
-                                ? "running"
-                                : st() === "warn"
-                                  ? "warn"
-                                  : isCur()
-                                    ? "active"
-                                    : ""
-                            }`}
-                          />
-                          <span class="menu-row-stack">
-                            <span class="menu-row-label">{ws()}</span>
-                            <Show when={dir() && dir() !== "."}>
-                              <span class="menu-row-path">{dir()}</span>
+                        <div class={`menu-row ws-row ${isCur() ? "active" : ""}`}>
+                          <button
+                            type="button"
+                            class="ws-row-hit"
+                            onClick={() => {
+                              ensureWorkspaceRegistered(ws());
+                              setActiveWorkspace(ws());
+                              setWsMenuOpen(false);
+                              setWsCreateOpen(false);
+                              setOverviewMode(false);
+                              const cols = columnsByWs()[ws()] ?? [];
+                              if (cols.length > 0) {
+                                glideToColumn(focusedColByWs()[ws()] ?? cols[cols.length - 1].id);
+                              }
+                            }}
+                          >
+                            <span
+                              class={`ws-row-dot ${
+                                st() === "running"
+                                  ? "running"
+                                  : st() === "warn"
+                                    ? "warn"
+                                    : isCur()
+                                      ? "active"
+                                      : ""
+                              }`}
+                            />
+                            <span class="menu-row-stack">
+                              <span class="menu-row-label">{ws()}</span>
+                              <Show when={dir() && dir() !== "."}>
+                                <span class="menu-row-path">{dir()}</span>
+                              </Show>
+                            </span>
+                            <span class="spacer" />
+                            <Show when={cnt() > 0}>
+                              <span class="ws-count-pill">{cnt()}</span>
                             </Show>
-                          </span>
-                          <span class="spacer" />
-                          <Show when={cnt() > 0}>
-                            <span class="ws-count-pill">{cnt()}</span>
-                          </Show>
+                          </button>
+                          <div class="ws-row-reorder">
+                            <button
+                              type="button"
+                              class="ws-ord-btn"
+                              disabled={idx() === 0}
+                              title={`Move up (${formatChord(keybinds().moveWsUp)})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                moveWorkspaceOrder(ws(), -1);
+                              }}
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              class="ws-ord-btn"
+                              disabled={idx() === workspaces().length - 1}
+                              title={`Move down (${formatChord(keybinds().moveWsDown)})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                moveWorkspaceOrder(ws(), 1);
+                              }}
+                            >
+                              ↓
+                            </button>
+                          </div>
                           <Show when={isCur()}>
                             <span class="menu-check-slot">
                               <IconCheck size={12} />
                             </span>
                           </Show>
-                        </button>
+                        </div>
                       );
                     }}
                   </For>
@@ -2103,15 +2262,20 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen()}
+        initialTab={settingsTab()}
         providers={providers()}
         defaultProvider={defaultProvider()}
-        workspaces={visibleWorkspaces()}
+        workspaces={workspaces()}
         workspaceDirs={workspaceDirs()}
+        keybinds={keybinds()}
         onClose={() => setSettingsOpen(false)}
         onSetWorkspaceDir={(ws, dir) =>
           setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
         }
         onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
+        onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
+        onUpdateKeybind={(action, chord) => updateKeybind(action, chord)}
+        onResetKeybinds={() => resetKeybinds()}
         onConfigReloaded={(defProv, provs) => {
           setDefaultProvider(defProv);
           setProviders(provs);

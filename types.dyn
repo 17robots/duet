@@ -309,3 +309,17 @@ struct SaveConfigResponse {
   default_provider: []const u8,
   providers: []ProviderStatus,
 }
+
+struct SkillInfo {
+  name: []const u8,
+  description: []const u8,
+  source: []const u8,
+  path: []const u8,
+}
+
+struct SkillReadResponse {
+  name: []const u8,
+  description: []const u8,
+  source: []const u8,
+  content: []const u8,
+}

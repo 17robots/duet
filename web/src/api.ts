@@ -12,6 +12,8 @@ import type {
   RunDetailResponse,
   RunRecord,
   SaveConfigResponse,
+  SkillInfo,
+  SkillReadResponse,
   TerminalInfo,
   ValidateWorkflowResponse,
   WorkflowFileInfo,
@@ -168,4 +170,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source }),
     }),
+  skillsList: (dir = ".") =>
+    jsonFetch<SkillInfo[]>(`/api/skills?dir=${encodeURIComponent(dir)}`),
+  skillRead: (name: string, dir = ".") =>
+    jsonFetch<SkillReadResponse>(
+      `/api/skills/read?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
+    ),
 };

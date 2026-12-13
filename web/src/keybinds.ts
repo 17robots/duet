@@ -1,0 +1,178 @@
+export type KeybindActionId =
+  | "wsDown"
+  | "wsUp"
+  | "moveWsDown"
+  | "moveWsUp"
+  | "moveColWsDown"
+  | "moveColWsUp"
+  | "focusLeft"
+  | "focusRight"
+  | "moveColLeft"
+  | "moveColRight"
+  | "cycleWidth"
+  | "consumeRight"
+  | "expelPane"
+  | "closePane"
+  | "newChat"
+  | "newTerminal"
+  | "openFiles"
+  | "openDiff"
+  | "openPreview"
+  | "openLab"
+  | "toggleFocus"
+  | "toggleOverview"
+  | "openPalette"
+  | "openSettings";
+
+export interface KeybindMeta {
+  id: KeybindActionId;
+  group: "Workspaces" | "Columns" | "Open & Views";
+  label: string;
+  defaultChord: string;
+}
+
+export const KEYBIND_DEFS: KeybindMeta[] = [
+  // Workspaces
+  { id: "wsDown", group: "Workspaces", label: "Jump workspace down", defaultChord: "Alt+J" },
+  { id: "wsUp", group: "Workspaces", label: "Jump workspace up", defaultChord: "Alt+K" },
+  { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
+  { id: "moveWsUp", group: "Workspaces", label: "Reorder workspace up", defaultChord: "Alt+Shift+K" },
+  { id: "moveColWsDown", group: "Workspaces", label: "Move column to workspace below", defaultChord: "Ctrl+Alt+J" },
+  { id: "moveColWsUp", group: "Workspaces", label: "Move column to workspace above", defaultChord: "Ctrl+Alt+K" },
+
+  // Columns
+  { id: "focusLeft", group: "Columns", label: "Focus column left", defaultChord: "Alt+H" },
+  { id: "focusRight", group: "Columns", label: "Focus column right", defaultChord: "Alt+L" },
+  { id: "moveColLeft", group: "Columns", label: "Reorder column left", defaultChord: "Alt+Shift+H" },
+  { id: "moveColRight", group: "Columns", label: "Reorder column right", defaultChord: "Alt+Shift+L" },
+  { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
+  { id: "consumeRight", group: "Columns", label: "Stack right column into focused", defaultChord: "Alt+C" },
+  { id: "expelPane", group: "Columns", label: "Expel pane into own column", defaultChord: "Alt+E" },
+  { id: "closePane", group: "Columns", label: "Close / archive focused pane", defaultChord: "Alt+W" },
+
+  // Open & Views
+  { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
+  { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
+  { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
+  { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
+  { id: "openPreview", group: "Open & Views", label: "Open Dev Preview", defaultChord: "Alt+V" },
+  { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+B" },
+  { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
+  { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
+  { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },
+  { id: "openSettings", group: "Open & Views", label: "Open Settings", defaultChord: "Alt+," },
+];
+
+export type KeybindMap = Record<KeybindActionId, string>;
+
+const KEYBINDS_STORAGE_KEY = "duet.keybinds.v1";
+
+export function defaultKeybinds(): KeybindMap {
+  const out = {} as KeybindMap;
+  for (const def of KEYBIND_DEFS) {
+    out[def.id] = def.defaultChord;
+  }
+  return out;
+}
+
+export function loadKeybinds(): KeybindMap {
+  const base = defaultKeybinds();
+  try {
+    const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw) as Partial<KeybindMap>;
+    for (const def of KEYBIND_DEFS) {
+      if (typeof parsed[def.id] === "string" && parsed[def.id]!.trim()) {
+        base[def.id] = parsed[def.id]!.trim();
+      }
+    }
+  } catch {
+    // Ignore invalid storage
+  }
+  return base;
+}
+
+export function saveKeybinds(map: KeybindMap): void {
+  try {
+    localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function normalizeKeyName(key: string): string {
+  if (key === " ") return "Space";
+  if (key === "ArrowUp") return "Up";
+  if (key === "ArrowDown") return "Down";
+  if (key === "ArrowLeft") return "Left";
+  if (key === "ArrowRight") return "Right";
+  if (key.length === 1) return key.toUpperCase();
+  return key;
+}
+
+const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS"]);
+
+/** Converts a KeyboardEvent into a canonical chord string like "Alt+Shift+J" or null for bare modifiers. */
+export function eventToChord(e: KeyboardEvent): string | null {
+  if (MODIFIER_KEYS.has(e.key)) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.metaKey) parts.push("Meta");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  // Require at least one modifier (or function key) so normal typing never gets hijacked.
+  const k = normalizeKeyName(e.key);
+  if (parts.length === 0 && !/^F\d+$/.test(k)) return null;
+  parts.push(k);
+  return parts.join("+");
+}
+
+export function matchChord(e: KeyboardEvent, chord: string): boolean {
+  if (!chord) return false;
+  const tokens = chord.split("+").map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  let wantMod = false;
+  let wantCtrl = false;
+  let wantMeta = false;
+  let wantAlt = false;
+  let wantShift = false;
+  let keyToken = "";
+
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === "mod") wantMod = true;
+    else if (low === "ctrl" || low === "control") wantCtrl = true;
+    else if (low === "meta" || low === "cmd" || low === "super") wantMeta = true;
+    else if (low === "alt" || low === "opt") wantAlt = true;
+    else if (low === "shift") wantShift = true;
+    else keyToken = tok;
+  }
+
+  if (!keyToken) return false;
+  if (wantMod) {
+    if (!e.metaKey && !e.ctrlKey) return false;
+  } else {
+    if (e.ctrlKey !== wantCtrl) return false;
+    if (e.metaKey !== wantMeta) return false;
+  }
+  if (e.altKey !== wantAlt) return false;
+  if (e.shiftKey !== wantShift) return false;
+
+  const actualKey = normalizeKeyName(e.key);
+  if (actualKey.toLowerCase() === keyToken.toLowerCase()) return true;
+  // Also match physical KeyA..KeyZ when Shift/Alt alters characters on some layouts
+  if (keyToken.length === 1 && e.code === `Key${keyToken.toUpperCase()}`) return true;
+  if (keyToken === "," && e.code === "Comma") return true;
+  if (keyToken === "." && e.code === "Period") return true;
+  return false;
+}
+
+export function formatChord(chord: string): string {
+  return chord
+    .replace(/\bMod\b/g, "⌘/Ctrl")
+    .replace(/\bUp\b/g, "↑")
+    .replace(/\bDown\b/g, "↓")
+    .replace(/\bLeft\b/g, "←")
+    .replace(/\bRight\b/g, "→");
+}
