@@ -4643,10 +4643,23 @@ select {
 
 @keyframes thinkShimmer {
   0% {
-    background-position: 180% 0;
+    background-position: 100% 0;
   }
   100% {
-    background-position: -180% 0;
+    background-position: 0% 0;
+  }
+}
+
+@keyframes waveDot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.28;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.1);
   }
 }
 
@@ -4674,16 +4687,76 @@ select {
 
 .shimmer-text {
   background: linear-gradient(
-    90deg,
-    var(--text-soft) 0%,
-    var(--accent) 45%,
-    var(--text-soft) 90%
+    105deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 36%,
+    #ffffff 50%,
+    var(--accent) 55%,
+    var(--text-muted) 68%,
+    var(--text-muted) 100%
   );
-  background-size: 220% 100%;
+  background-size: 280% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: thinkShimmer 2.4s linear infinite;
+  animation: thinkShimmer 1.85s ease-in-out infinite;
+}
+
+.shimmer-text-soft {
+  background: linear-gradient(
+    105deg,
+    var(--text-dim) 0%,
+    var(--text-muted) 38%,
+    var(--text) 50%,
+    var(--text-muted) 62%,
+    var(--text-dim) 100%
+  );
+  background-size: 280% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thinkShimmer 2.1s ease-in-out infinite;
+}
+
+[data-theme="paper"] .shimmer-text {
+  background: linear-gradient(
+    105deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 36%,
+    #0f172a 50%,
+    var(--accent) 56%,
+    var(--text-muted) 68%,
+    var(--text-muted) 100%
+  );
+  background-size: 280% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.wave-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 12px;
+  padding-right: 1px;
+  flex-shrink: 0;
+}
+
+.wave-dots span {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: waveDot 1.25s ease-in-out infinite;
+}
+
+.wave-dots span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.wave-dots span:nth-child(3) {
+  animation-delay: 0.32s;
 }
 
 [data-motion="reduced"] *,

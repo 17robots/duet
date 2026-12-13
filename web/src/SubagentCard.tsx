@@ -149,8 +149,12 @@ export function SubagentCard(props: SubagentCardProps) {
             fallback={
               <div class="turn-streaming" style="padding: 4px 0;">
                 <Show when={run().status === "running"} fallback={<span>{run().error || "No output yet."}</span>}>
-                  <span class="mini-spinner" />
-                  <span>Subagent working…</span>
+                  <span class="wave-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span class="shimmer-text">Subagent thinking…</span>
                 </Show>
               </div>
             }

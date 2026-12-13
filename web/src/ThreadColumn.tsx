@@ -690,13 +690,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                       onRewind={(opId) => props.onRewind(opId)}
                     />
                   </Show>
-
-                  <Show when={!step().output && step().status === "running"}>
-                    <div class="turn-streaming">
-                      <span class="mini-spinner" />
-                      <span>Running…</span>
-                    </div>
-                  </Show>
                 </div>
               );
             }}

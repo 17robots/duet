@@ -102,10 +102,10 @@ export function ActivityWindow(props: ActivityWindowProps) {
     if (props.running) {
       if (last?.category === "command") {
         const clean = last.text.replace(/^\$\s*/, "");
-        return `Running ${clean.length > 42 ? `${clean.slice(0, 42)}…` : clean}`;
+        return `Running ${clean.length > 44 ? `${clean.slice(0, 44)}…` : clean}`;
       }
       if (last?.category === "tool") {
-        return last.text.length > 46 ? `${last.text.slice(0, 46)}…` : last.text;
+        return last.text.length > 48 ? `${last.text.slice(0, 48)}…` : last.text;
       }
       return "Thinking…";
     }
@@ -157,16 +157,23 @@ export function ActivityWindow(props: ActivityWindowProps) {
   };
 
   return (
-    <Show when={items().length > 0}>
+    <Show when={items().length > 0 || props.running}>
       <div class={`t3-think ${expanded() ? "open" : ""} ${props.running ? "live" : ""} ${props.compact ? "compact" : ""}`}>
-        {/* Whisper-quiet inline T3 Code disclosure line */}
+        {/* Whisper-quiet inline T3 Code disclosure line with wave shimmer while active */}
         <button
           type="button"
           class="t3-think-trigger"
-          onClick={() => toggleOpen()}
+          disabled={items().length === 0}
+          onClick={() => {
+            if (items().length > 0) toggleOpen();
+          }}
         >
           <Show when={props.running}>
-            <span class="mini-spinner" />
+            <span class="wave-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
           </Show>
           <span class={`t3-think-label ${props.running ? "shimmer-text" : ""}`}>
             {activeHeadline()}
@@ -174,13 +181,15 @@ export function ActivityWindow(props: ActivityWindowProps) {
           <Show when={props.running && elapsed()}>
             <span class="t3-think-dur">{elapsed()}</span>
           </Show>
-          <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
-            <IconChevronDown size={11} />
-          </span>
+          <Show when={items().length > 0}>
+            <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
+              <IconChevronDown size={11} />
+            </span>
+          </Show>
         </button>
 
         {/* Live compact scrolling peek while actively thinking/running (when not manually expanded) */}
-        <Show when={props.running && !expanded()}>
+        <Show when={props.running && !expanded() && items().length > 0}>
           <div
             ref={(el) => {
               livePeekRef = el;
@@ -190,14 +199,19 @@ export function ActivityWindow(props: ActivityWindowProps) {
             title="Click to expand full thinking & commands log"
           >
             <For each={items().slice(-4)} keyed={(it) => it.key}>
-              {(item) => (
-                <div class={`t3-peek-line kind-${item().category}`}>
-                  <Show when={item().category === "command"}>
-                    <span class="t3-peek-glyph">$</span>
-                  </Show>
-                  <span>{item().text.replace(/^\$\s*/, "")}</span>
-                </div>
-              )}
+              {(item, idx) => {
+                const isLatest = () => idx() === Math.min(items().length, 4) - 1;
+                return (
+                  <div class={`t3-peek-line kind-${item().category} ${isLatest() ? "latest" : ""}`}>
+                    <Show when={item().category === "command"}>
+                      <span class="t3-peek-glyph">$</span>
+                    </Show>
+                    <span class={isLatest() ? "shimmer-text-soft" : ""}>
+                      {item().text.replace(/^\$\s*/, "")}
+                    </span>
+                  </div>
+                );
+              }}
             </For>
           </div>
         </Show>
