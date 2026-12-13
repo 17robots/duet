@@ -28,6 +28,9 @@ export function statusMeta(status: string): { label: string; cls: string; icon: 
   if (status === "failed") return { label: "Failed", cls: "err", icon: "✕" };
   if (status === "rejected") return { label: "Rejected", cls: "err", icon: "✕" };
   if (status === "cancelled") return { label: "Stopped", cls: "muted", icon: "■" };
+  if (status === "files") return { label: "Files", cls: "muted", icon: "" };
+  if (status === "diff") return { label: "Git / PR", cls: "ok", icon: "" };
+  if (status === "shell") return { label: "Shell", cls: "ok", icon: "" };
   return { label: "Draft", cls: "muted", icon: "" };
 }
 

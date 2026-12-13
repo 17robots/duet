@@ -33,8 +33,11 @@ just serve
   - Vertical stacking inside columns (`Alt+C` consume / `Alt+E` expel), width cycling (`Alt+R`: `⅓ / ½ / ⅔ / 1`), persistent layout (`localStorage`), and clean thread archiving/reopening via `⌘K`.
 - **Native Dyn PTY Terminal Columns (`terminals.dyn`, `web/src/TerminalPane.tsx`)**
   - Press `Alt+T` or `>_ Terminal` to open a real interactive shell (`std/process/pty` + `xterm.js`) right beside or stacked under any agent chat.
-- **Rich Markdown & Live Diagrams (`web/src/markdown.tsx`)**
-  - Full GFM (headings, tables, task lists, blockquotes, links), syntax-highlighted code blocks (`highlight.js`), live dark-themed **Mermaid diagrams** (`Diagram / Source / Copy`), and sanitized **SVG previews**.
+- **Rich Markdown, Live Diagrams & Inline Code Run (`web/src/markdown.tsx`, `lab.dyn`)**
+  - Full GFM (headings, tables, task lists, blockquotes, links), syntax-highlighted code blocks (`highlight.js`), live dark-themed **Mermaid diagrams** (`Diagram / Source / Copy`), sanitized **SVG previews**, and inline **`▶ Run`** buttons on runnable code blocks (Dyn, DCF, TypeScript/Bun, Python, Rust, Go, C, Zig, Lua, Bash) powered by the polyglot **Code Lab** (`Alt+B`).
+- **Files Viewer & PR / Git Diff Columns (`files.dyn`, `web/src/FilesPane.tsx`, `web/src/DiffPane.tsx`)**
+  - Press `Alt+P` (`Files`) to browse the project tree, view syntax-highlighted files with line numbers, run runnable files inline, or click `Ask` to send a file to a chat.
+  - Press `Alt+D` (`PR / Diff`) to inspect live working-tree / commit unified diffs, recent commits, and GitHub Pull Requests (`gh`), with a one-click `Review` button to hand diffs to an agent.
 - **Typed DCF Workflows & Native Session Resume (`config.dyn`, `providers.dyn`, `runner.dyn`)**
   - Parallel DAG execution with `{{input}}` and `{{steps.<id>.output}}` templates, inline approval gates, retries, cancellation (`process.terminate_tree`), per-turn model overrides, and native `--resume` / `codex exec resume` session continuity persisted in SQLite.
 
@@ -47,9 +50,12 @@ just serve
 | Switch vertical workspace up / down | `Alt+K` / `Alt+J` (or `Alt+↑` / `Alt+↓`) |
 | Open new chat column right | `Alt+N` |
 | Open native PTY terminal column right | `Alt+T` |
+| Open Files Viewer column right | `Alt+P` |
+| Open PR & Git Diff column right | `Alt+D` |
+| Open Polyglot Code Lab | `Alt+B` |
 | Toggle single-thread Focus Mode | `Alt+F` (`Esc` to exit) |
 | Toggle expanded-out Niri Overview | `Alt+O` (`Esc` to exit) |
 | Cycle column width (`⅓` · `½` · `⅔` · `1`) | `Alt+R` |
 | Stack right column into current / expel pane | `Alt+C` / `Alt+E` |
 | Archive / close focused pane | `Alt+W` |
-| Command Palette & DCF Lab | `Cmd/Ctrl+K` |
+| Command Palette | `Cmd/Ctrl+K` |

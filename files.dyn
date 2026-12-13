@@ -1,0 +1,302 @@
+// Safe project file tree/reader, Git status/diff/log inspector, and GitHub PR viewer.
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+fn is_ignored_name(name: []const u8) bool {
+  return bytes.equal(name, ".git") ||
+    bytes.equal(name, ".jj") ||
+    bytes.equal(name, ".duet") ||
+    bytes.equal(name, "node_modules") ||
+    bytes.equal(name, "dist") ||
+    bytes.equal(name, "build") ||
+    bytes.equal(name, "target") ||
+    bytes.equal(name, "__pycache__")
+}
+
+fn is_safe_rel_path(path: []const u8) bool {
+  if path.len == 0 { return false }
+  if path[0] == '/' || path[0] == '\\' { return false }
+  if bytes.contains(path, "..") { return false }
+  return true
+}
+
+fn collect_tree_recursive(
+  arena: *mem.Arena,
+  root: []const u8,
+  rel_prefix: []const u8,
+  depth: usize,
+  out: []FileTreeEntry,
+  count: *usize,
+) {
+  if depth > 4 || count.* >= out.len { return }
+  dir_path := root
+  if rel_prefix.len > 0 {
+    dir_path = strings.format(arena, "{}/{}", root, rel_prefix)
+  }
+  entries := fs.list(arena, dir_path) catch { return }
+
+  // Directories first, then files.
+  for pass in 0..2 {
+    for entry in entries {
+      if is_ignored_name(entry.name) { continue }
+      is_dir := entry.kind == .Directory
+      if pass == 0 && !is_dir { continue }
+      if pass == 1 && is_dir { continue }
+      if count.* >= out.len { return }
+
+      rel := entry.name
+      if rel_prefix.len > 0 {
+        rel = strings.format(arena, "{}/{}", rel_prefix, entry.name)
+      }
+      out[count.*] = FileTreeEntry{
+        path: rel,
+        name: entry.name,
+        is_dir: is_dir,
+        depth: depth,
+      }
+      count.* += 1
+      if is_dir {
+        collect_tree_recursive(arena, root, rel, depth + 1, out, count)
+      }
+    }
+  }
+}
+
+fn list_project_files(arena: *mem.Arena, root: []const u8) []FileTreeEntry {
+  base := root
+  if base.len == 0 { base = "." }
+  buf := mem.push_array<FileTreeEntry>(arena, 400)
+  count: usize = 0
+  collect_tree_recursive(arena, base, "", 0, buf, &count)
+  return buf[..count]
+}
+
+fn read_project_file(arena: *mem.Arena, root: []const u8, rel_path: []const u8) FileReadResponse!io.IoErr {
+  if !is_safe_rel_path(rel_path) { fail .InvalidInput }
+  base := root
+  if base.len == 0 { base = "." }
+  full := strings.format(arena, "{}/{}", base, rel_path)
+  raw := try fs.read_all(arena, full, 512 * mem.KiB)
+  // Detect binary files cleanly (NUL byte in first 512 bytes).
+  check_len := raw.len
+  if check_len > 512 { check_len = 512 }
+  for i in 0..check_len {
+    if raw[i] == 0 {
+      return FileReadResponse{
+        path: rel_path,
+        size: raw.len,
+        binary: true,
+        content: "",
+      }
+    }
+  }
+  return FileReadResponse{
+    path: rel_path,
+    size: raw.len,
+    binary: false,
+    content: raw,
+  }
+}
+
+fn run_git_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []const u8 {
+  empty_b: []u8
+  git_b := process.find_executable(arena, "git") catch { break empty_b }
+  if git_b.len == 0 { return "" }
+  argv := mem.push_array<[]const u8>(arena, args.len + 1)
+  argv[0] = git_b
+  for a, i in args {
+    argv[i + 1] = a
+  }
+  cap := run_lab_cmd(arena, git_b, argv, cwd) catch { return "" }
+  if cap.exit.code != 0 { return "" }
+  return cap.output
+}
+
+fn get_git_overview(arena: *mem.Arena, cwd: []const u8) GitOverviewResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+
+  branch_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
+  branch := bytes.trim(run_git_capture(arena, dir, branch_args[..]))
+  if branch.len == 0 {
+    return GitOverviewResponse{ is_repo: false, branch: "", diff: "" }
+  }
+
+  status_args: [2][]const u8 = ["status", "--porcelain=v1"]
+  status_raw := run_git_capture(arena, dir, status_args[..])
+  changed_buf := mem.push_array<GitChangedFile>(arena, 200)
+  changed_cnt: usize = 0
+  for line in bytes.lines(status_raw) {
+    if line.len < 4 || changed_cnt >= changed_buf.len { continue }
+    code := bytes.trim(line[..2])
+    path := bytes.trim(line[3..])
+    if path.len == 0 { continue }
+    changed_buf[changed_cnt] = GitChangedFile{ status: code, path: path }
+    changed_cnt += 1
+  }
+
+  // Working tree diff (staged + unstaged against HEAD); if clean, show last commit patch!
+  diff_args: [2][]const u8 = ["diff", "HEAD"]
+  diff_text := run_git_capture(arena, dir, diff_args[..])
+  diff_label: []const u8 = "Working tree vs HEAD"
+  if bytes.trim(diff_text).len == 0 {
+    last_args: [4][]const u8 = ["show", "--stat", "--patch", "HEAD"]
+    diff_text = run_git_capture(arena, dir, last_args[..])
+    diff_label = "Latest commit (HEAD)"
+  }
+
+  log_args: [4][]const u8 = ["log", "-n", "12", "--format=%h\t%s\t%cr\t%an"]
+  log_raw := run_git_capture(arena, dir, log_args[..])
+  commit_buf := mem.push_array<GitCommitInfo>(arena, 20)
+  commit_cnt: usize = 0
+  for line in bytes.lines(log_raw) {
+    if line.len == 0 || commit_cnt >= commit_buf.len { continue }
+    parts := strings.split(arena, line, "\t")
+    if parts.len >= 4 {
+      commit_buf[commit_cnt] = GitCommitInfo{
+        hash: parts[0],
+        subject: parts[1],
+        when: parts[2],
+        author: parts[3],
+      }
+      commit_cnt += 1
+    }
+  }
+
+  return GitOverviewResponse{
+    is_repo: true,
+    branch: branch,
+    diff_label: diff_label,
+    diff: diff_text,
+    changed: changed_buf[..changed_cnt],
+    commits: commit_buf[..commit_cnt],
+  }
+}
+
+fn get_git_file_diff(arena: *mem.Arena, cwd: []const u8, path: []const u8) []const u8 {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  if !is_safe_rel_path(path) { return "" }
+  args: [4][]const u8 = ["diff", "HEAD", "--", path]
+  diff := run_git_capture(arena, dir, args[..])
+  if bytes.trim(diff).len > 0 { return diff }
+  show_args: [4][]const u8 = ["show", "HEAD", "--", path]
+  return run_git_capture(arena, dir, show_args[..])
+}
+
+fn list_github_prs(arena: *mem.Arena, cwd: []const u8) PrListResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  empty_b: []u8
+  gh_b := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh_b.len == 0 {
+    return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
+  }
+  argv: [8][]const u8 = [
+    gh_b,
+    "pr",
+    "list",
+    "--limit",
+    "20",
+    "--json",
+    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft",
+    "--state",
+  ]
+  // Pass --state open as 9th arg cleanly.
+  argv9: [9][]const u8 = [
+    gh_b,
+    "pr",
+    "list",
+    "--limit",
+    "20",
+    "--state",
+    "open",
+    "--json",
+    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft",
+  ]
+  _ = argv
+  cap := run_lab_cmd(arena, gh_b, argv9[..], dir) catch err {
+    return PrListResponse{ available: false, error: strings.format(arena, "gh failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
+    return PrListResponse{ available: true, error: msg }
+  }
+  root := json.parse(arena, cap.output) catch {
+    return PrListResponse{ available: true, error: "Failed to parse gh pr list JSON" }
+  }
+  if !json.is_array(root) {
+    return PrListResponse{ available: true }
+  }
+  n := json.count(root)
+  items := mem.push_array<PrSummary>(arena, n)
+  for i in 0..n {
+    item := json.at(root, i)
+    author_obj := json.object_get(item, "author")
+    num_val := json.object_get(item, "number")
+    draft_val := json.object_get(item, "isDraft")
+    items[i] = PrSummary{
+      number: num_val.text,
+      title: json_str(item, "title"),
+      state: json_str(item, "state"),
+      author: json_str(author_obj, "login"),
+      head_ref: json_str(item, "headRefName"),
+      base_ref: json_str(item, "baseRefName"),
+      url: json_str(item, "url"),
+      updated_at: json_str(item, "updatedAt"),
+      is_draft: json.is_bool(draft_val) && draft_val.boolean,
+    }
+  }
+  return PrListResponse{ available: true, prs: items }
+}
+
+fn get_github_pr_detail(arena: *mem.Arena, cwd: []const u8, number: []const u8) PrDetailResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  empty_b: []u8
+  gh_b := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh_b.len == 0 {
+    return PrDetailResponse{ error: "`gh` CLI not found on PATH" }
+  }
+  view_argv: [5][]const u8 = [gh_b, "pr", "view", number, "--json"]
+  _ = view_argv
+  view_argv6: [6][]const u8 = [
+    gh_b,
+    "pr",
+    "view",
+    number,
+    "--json",
+    "number,title,body,state,headRefName,baseRefName,url,additions,deletions,changedFiles,author",
+  ]
+  vcap := run_lab_cmd(arena, gh_b, view_argv6[..], dir) catch err {
+    return PrDetailResponse{ error: strings.format(arena, "gh pr view failed: {}", err) }
+  }
+  if vcap.exit.code != 0 {
+    return PrDetailResponse{ error: bytes.trim(vcap.errors) }
+  }
+  root := json.parse(arena, vcap.output) catch {
+    return PrDetailResponse{ error: "Failed to parse gh pr view JSON" }
+  }
+  author_obj := json.object_get(root, "author")
+  diff_argv: [4][]const u8 = [gh_b, "pr", "diff", number]
+  dcap := run_lab_cmd(arena, gh_b, diff_argv[..], dir) catch process.Captured{}
+  return PrDetailResponse{
+    number: json.object_get(root, "number").text,
+    title: json_str(root, "title"),
+    body: json_str(root, "body"),
+    state: json_str(root, "state"),
+    author: json_str(author_obj, "login"),
+    head_ref: json_str(root, "headRefName"),
+    base_ref: json_str(root, "baseRefName"),
+    url: json_str(root, "url"),
+    diff: dcap.output,
+  }
+}

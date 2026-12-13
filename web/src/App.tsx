@@ -1,6 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { CommandPalette } from "./CommandPalette";
+import { DiffPane } from "./DiffPane";
+import { FilesPane } from "./FilesPane";
 import { TerminalPane } from "./TerminalPane";
 import { MODEL_PRESETS, ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
@@ -95,6 +97,8 @@ export function App() {
   );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
+  const [filesPanesMap, setFilesPanesMap] = createSignal<Record<string, { dir: string }>>({});
+  const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
 
   // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
@@ -219,8 +223,14 @@ export function App() {
     }
   };
 
+  const isVirtualPaneId = (id: string) =>
+    id.startsWith("draft-") ||
+    id.startsWith("term-") ||
+    id.startsWith("files-") ||
+    id.startsWith("diff-");
+
   const ensureRunDetail = async (runId: string) => {
-    if (!runId || runId.startsWith("draft-")) return;
+    if (!runId || isVirtualPaneId(runId)) return;
     try {
       const detail = await api.runDetail(runId);
       setDetailsMap((prev) => ({ ...prev, [runId]: detail }));
@@ -256,6 +266,56 @@ export function App() {
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to open terminal");
     }
+  };
+
+  const spawnFilesColumn = (ws = activeWorkspace(), dir = ".") => {
+    ensureWorkspaceRegistered(ws);
+    const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setFilesPanesMap((prev) => ({ ...prev, [paneId]: { dir } }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: "wide",
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+  };
+
+  const spawnDiffColumn = (ws = activeWorkspace(), dir = ".") => {
+    ensureWorkspaceRegistered(ws);
+    const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir } }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: "wide",
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
   };
 
   const spawnDraftColumn = (workflowName = "quick", ws = activeWorkspace(), prefillPrompt = "") => {
@@ -308,12 +368,10 @@ export function App() {
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = {};
       for (const ws of wsList) {
-        // Keep drafts, live terminals, and non-archived runs in their persisted order/widths/stacks.
+        // Keep drafts, terminals, files/diff views, and non-archived runs in their persisted order/widths/stacks.
         const cleanedCols: NiriColumn[] = [];
         for (const col of prev[ws] ?? []) {
-          const keptIds = col.runIds.filter(
-            (id) => id.startsWith("draft-") || id.startsWith("term-") || activeIds.has(id),
-          );
+          const keptIds = col.runIds.filter((id) => isVirtualPaneId(id) || activeIds.has(id));
           if (keptIds.length > 0) {
             cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
           }
@@ -355,7 +413,7 @@ export function App() {
           const persisted = cols
             .map((c) => ({
               ...c,
-              runIds: c.runIds.filter((id) => !id.startsWith("draft-") && !id.startsWith("term-")),
+              runIds: c.runIds.filter((id) => !isVirtualPaneId(id)),
             }))
             .filter((c) => c.runIds.length > 0);
           sanitizedCols[ws] = persisted;
@@ -502,6 +560,12 @@ export function App() {
         } else if (k === "t") {
           e.preventDefault();
           void spawnTerminalColumn();
+        } else if (k === "p") {
+          e.preventDefault();
+          spawnFilesColumn();
+        } else if (k === "d") {
+          e.preventDefault();
+          spawnDiffColumn();
         } else if (k === "b") {
           e.preventDefault();
           setModalMode("lab");
@@ -627,7 +691,7 @@ export function App() {
     if (movedCol && drag.fromWs !== targetWs) {
       const col = movedCol as NiriColumn;
       for (const rid of col.runIds) {
-        if (!rid.startsWith("draft-")) {
+        if (!isVirtualPaneId(rid)) {
           void api.moveWorkspace(rid, targetWs).catch(() => {});
         }
       }
@@ -675,6 +739,18 @@ export function App() {
     } else if (runId.startsWith("term-")) {
       void api.closeTerminal(runId).catch(() => {});
       setTerminalsMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    } else if (runId.startsWith("files-")) {
+      setFilesPanesMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    } else if (runId.startsWith("diff-")) {
+      setDiffPanesMap((prev) => {
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -770,11 +846,21 @@ export function App() {
     let hasRunning = false;
     let hasDone = false;
     let hasShell = false;
+    let hasDiff = false;
+    let hasFiles = false;
     for (const rid of col.runIds) {
       if (rid.startsWith("draft-")) continue;
       if (rid.startsWith("term-")) {
         const t = terminalsMap()[rid];
         if (t && !t.exited) hasShell = true;
+        continue;
+      }
+      if (rid.startsWith("files-")) {
+        hasFiles = true;
+        continue;
+      }
+      if (rid.startsWith("diff-")) {
+        hasDiff = true;
         continue;
       }
       const st = detailsMap()[rid]?.run.status ?? runs().find((r) => r.id === rid)?.status;
@@ -785,7 +871,9 @@ export function App() {
     }
     if (hasRunning) return "running";
     if (hasDone) return "completed";
-    if (hasShell) return "completed";
+    if (hasShell) return "shell";
+    if (hasDiff) return "diff";
+    if (hasFiles) return "files";
     return "draft";
   };
 
@@ -805,19 +893,91 @@ export function App() {
   };
 
   const renderColumnInner = (
-    col: NiriColumn,
-    ws: string,
-    colIndex: number,
-    totalCols: number,
+    col: () => NiriColumn,
+    ws: () => string,
+    colIndex: () => number,
+    totalCols: () => number,
     isZen = false,
   ) => {
-    const isFocusedCol = () => isZen || (activeWorkspace() === ws && focusedColId() === col.id);
+    const isFocusedCol = () => isZen || (activeWorkspace() === ws() && focusedColId() === col().id);
     return (
-      <For each={col.runIds} keyed={(id) => id}>
+      <For each={col().runIds} keyed={(id) => id}>
         {(rid) => {
           const isDraft = () => rid().startsWith("draft-");
           const isTerm = () => rid().startsWith("term-");
+          const isFiles = () => rid().startsWith("files-");
+          const isDiff = () => rid().startsWith("diff-");
           return (
+            <Show
+              when={!isFiles()}
+              fallback={
+                <Show when={filesPanesMap()[rid()]}>
+                  {(finfo) => (
+                    <FilesPane
+                      dir={finfo().dir}
+                      focused={isFocusedCol()}
+                      zenFocused={isZen}
+                      overviewMode={overviewMode()}
+                      columnWidth={col().width}
+                      isStacked={col().runIds.length > 1}
+                      canConsumeRight={colIndex() < totalCols() - 1}
+                      onFocus={() => focusColumn(col().id, ws())}
+                      onToggleZenFocus={() => {
+                        focusColumn(col().id, ws());
+                        setOverviewMode(false);
+                        setZenFocusMode((v) => !v);
+                      }}
+                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                      onExpel={() => expelPane(col().id, rid(), ws())}
+                      onSpawnChatWithPrompt={(prompt) => {
+                        setZenFocusMode(false);
+                        spawnDraftColumn("quick", ws(), prompt);
+                      }}
+                      onClosePane={() => {
+                        setZenFocusMode(false);
+                        closePane(col().id, rid(), ws());
+                      }}
+                    />
+                  )}
+                </Show>
+              }
+            >
+            <Show
+              when={!isDiff()}
+              fallback={
+                <Show when={diffPanesMap()[rid()]}>
+                  {(dinfo) => (
+                    <DiffPane
+                      dir={dinfo().dir}
+                      focused={isFocusedCol()}
+                      zenFocused={isZen}
+                      overviewMode={overviewMode()}
+                      columnWidth={col().width}
+                      isStacked={col().runIds.length > 1}
+                      canConsumeRight={colIndex() < totalCols() - 1}
+                      onFocus={() => focusColumn(col().id, ws())}
+                      onToggleZenFocus={() => {
+                        focusColumn(col().id, ws());
+                        setOverviewMode(false);
+                        setZenFocusMode((v) => !v);
+                      }}
+                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                      onExpel={() => expelPane(col().id, rid(), ws())}
+                      onSpawnChatWithPrompt={(prompt) => {
+                        setZenFocusMode(false);
+                        spawnDraftColumn("quick", ws(), prompt);
+                      }}
+                      onClosePane={() => {
+                        setZenFocusMode(false);
+                        closePane(col().id, rid(), ws());
+                      }}
+                    />
+                  )}
+                </Show>
+              }
+            >
             <Show
               when={!isTerm()}
               fallback={
@@ -828,25 +988,25 @@ export function App() {
                       focused={isFocusedCol()}
                       zenFocused={isZen}
                       overviewMode={overviewMode()}
-                      columnWidth={col.width}
-                      isStacked={col.runIds.length > 1}
-                      canConsumeRight={colIndex < totalCols - 1}
-                      onFocus={() => focusColumn(col.id, ws)}
+                      columnWidth={col().width}
+                      isStacked={col().runIds.length > 1}
+                      canConsumeRight={colIndex() < totalCols() - 1}
+                      onFocus={() => focusColumn(col().id, ws())}
                       onToggleZenFocus={() => {
-                        focusColumn(col.id, ws);
+                        focusColumn(col().id, ws());
                         setOverviewMode(false);
                         setZenFocusMode((v) => !v);
                       }}
-                      onCycleWidth={() => cycleColumnWidth(col.id, ws)}
-                      onConsumeRight={() => consumeRightColumn(col.id, ws)}
-                      onExpel={() => expelPane(col.id, rid(), ws)}
+                      onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                      onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                      onExpel={() => expelPane(col().id, rid(), ws())}
                       onSpawnChatRight={() => {
                         setZenFocusMode(false);
-                        spawnDraftColumn("quick", ws);
+                        spawnDraftColumn("quick", ws());
                       }}
                       onClosePane={() => {
                         setZenFocusMode(false);
-                        closePane(col.id, rid(), ws);
+                        closePane(col().id, rid(), ws());
                       }}
                       onExited={() =>
                         setTerminalsMap((prev) =>
@@ -889,13 +1049,13 @@ export function App() {
                                 type="button"
                                 class="icon-btn"
                                 title="Cycle width (Alt+R)"
-                                onClick={() => cycleColumnWidth(col.id, ws)}
+                                onClick={() => cycleColumnWidth(col().id, ws())}
                               >
-                                {col.width === "narrow"
+                                {col().width === "narrow"
                                   ? "⅓"
-                                  : col.width === "wide"
+                                  : col().width === "wide"
                                     ? "⅔"
-                                    : col.width === "full"
+                                    : col().width === "full"
                                       ? "1"
                                       : "½"}
                               </button>
@@ -903,7 +1063,7 @@ export function App() {
                                 type="button"
                                 class="icon-btn"
                                 title="Close column"
-                                onClick={() => closePane(col.id, rid(), ws)}
+                                onClick={() => closePane(col().id, rid(), ws())}
                               >
                                 ×
                               </button>
@@ -916,7 +1076,7 @@ export function App() {
                       <div class="empty-chat-canvas">
                         <div class="empty-chat-mark">
                           <span class="brand-glyph lg">d</span>
-                          <div class="empty-chat-sub">/{ws}</div>
+                          <div class="empty-chat-sub">/{ws()}</div>
                         </div>
                       </div>
 
@@ -926,7 +1086,7 @@ export function App() {
                             class="tp-composer"
                             onSubmit={(e) => {
                               e.preventDefault();
-                              void launchDraftInPlace(col.id, rid(), ws);
+                              void launchDraftInPlace(col().id, rid(), ws());
                             }}
                           >
                             <textarea
@@ -944,7 +1104,7 @@ export function App() {
                               onKeyDown={(e) => {
                                 if (e.key === "Enter" && !e.shiftKey) {
                                   e.preventDefault();
-                                  void launchDraftInPlace(col.id, rid(), ws);
+                                  void launchDraftInPlace(col().id, rid(), ws());
                                 }
                               }}
                             />
@@ -1058,27 +1218,27 @@ export function App() {
                     focused={isFocusedCol()}
                     zenFocused={isZen}
                     overviewMode={overviewMode()}
-                    columnWidth={col.width}
-                    isStacked={col.runIds.length > 1}
-                    canConsumeRight={colIndex < totalCols - 1}
+                    columnWidth={col().width}
+                    isStacked={col().runIds.length > 1}
+                    canConsumeRight={colIndex() < totalCols() - 1}
                     nowMs={nowMs()}
                     defaultProvider={defaultProvider()}
-                    onFocus={() => focusColumn(col.id, ws)}
+                    onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
-                      focusColumn(col.id, ws);
+                      focusColumn(col().id, ws());
                       setOverviewMode(false);
                       setZenFocusMode((v) => !v);
                     }}
-                    onCycleWidth={() => cycleColumnWidth(col.id, ws)}
-                    onConsumeRight={() => consumeRightColumn(col.id, ws)}
-                    onExpel={() => expelPane(col.id, rid(), ws)}
+                    onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                    onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                    onExpel={() => expelPane(col().id, rid(), ws())}
                     onSpawnRight={() => {
                       setZenFocusMode(false);
-                      spawnDraftColumn("quick", ws);
+                      spawnDraftColumn("quick", ws());
                     }}
                     onClosePane={() => {
                       setZenFocusMode(false);
-                      closePane(col.id, rid(), ws);
+                      closePane(col().id, rid(), ws());
                     }}
                     onCancel={() => void api.cancelRun(rid()).then(() => ensureRunDetail(rid()))}
                     onApprove={(stepId, note) =>
@@ -1108,6 +1268,8 @@ export function App() {
                   />
                 )}
               </Show>
+            </Show>
+            </Show>
             </Show>
             </Show>
           );
@@ -1270,6 +1432,22 @@ export function App() {
             title="New terminal (Alt+T)"
           >
             &gt;_ Terminal
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => spawnFilesColumn()}
+            title="Browse & run project files (Alt+P)"
+          >
+            Files
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => spawnDiffColumn()}
+            title="View Git diffs & Pull Requests (Alt+D)"
+          >
+            PR / Diff
           </button>
           <button
             type="button"
@@ -1489,7 +1667,7 @@ export function App() {
                                     class="ov-window-inner"
                                     style={`width:${baseW()}px; height:${OVERVIEW_BASE_HEIGHT}px; transform:scale(${OVERVIEW_SCALE});`}
                                   >
-                                    {renderColumnInner(col(), ws(), i(), cols().length)}
+                                    {renderColumnInner(col, ws, i, () => cols().length)}
                                   </div>
 
                                   {/* Crisp status badge visible even zoomed out */}
@@ -1551,7 +1729,7 @@ export function App() {
                 <Show when={focusedCol()}>
                   {(col) => (
                     <div class="zen-column">
-                      {renderColumnInner(col(), activeWorkspace(), 0, 1, true)}
+                      {renderColumnInner(col, activeWorkspace, () => 0, () => 1, true)}
                     </div>
                   )}
                 </Show>
@@ -1584,10 +1762,10 @@ export function App() {
                       onMouseDown={() => focusColumn(col().id, activeWorkspace())}
                     >
                       {renderColumnInner(
-                        col(),
-                        activeWorkspace(),
-                        idx(),
-                        activeColumns().length,
+                        col,
+                        activeWorkspace,
+                        idx,
+                        () => activeColumns().length,
                       )}
                     </div>
                   );
@@ -1623,7 +1801,13 @@ export function App() {
                     const run = () =>
                       detailsMap()[firstId()]?.run ?? runs().find((r) => r.id === firstId());
                     const status = () => columnPrimaryStatus(col());
-                    const title = () => run()?.prompt || run()?.workflow_name || "New Thread";
+                    const title = () => {
+                      const id = firstId();
+                      if (id?.startsWith("files-")) return "Files";
+                      if (id?.startsWith("diff-")) return "PR & Diff";
+                      if (id?.startsWith("term-")) return "Terminal";
+                      return run()?.prompt || run()?.workflow_name || "New Thread";
+                    };
                     return (
                       <button
                         type="button"
@@ -1653,6 +1837,8 @@ export function App() {
           spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
         }}
         onSpawnTerminal={() => void spawnTerminalColumn()}
+        onSpawnFiles={() => spawnFilesColumn()}
+        onSpawnDiff={() => spawnDiffColumn()}
         onSwitchWorkspace={(ws) => {
           ensureWorkspaceRegistered(ws);
           setActiveWorkspace(ws);

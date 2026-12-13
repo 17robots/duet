@@ -2,6 +2,29 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import hljs from "highlight.js";
+import { api } from "./api";
+import type { LabRunResponse } from "./types";
+
+const RUNNABLE_LANG_MAP: Record<string, string> = {
+  dyn: "dyn",
+  dcf: "dcf",
+  ts: "ts",
+  typescript: "ts",
+  js: "ts",
+  javascript: "ts",
+  py: "python",
+  python: "python",
+  rs: "rust",
+  rust: "rust",
+  go: "go",
+  golang: "go",
+  c: "c",
+  zig: "zig",
+  lua: "lua",
+  sh: "bash",
+  bash: "bash",
+  shell: "bash",
+};
 
 marked.setOptions({
   gfm: true,
@@ -253,6 +276,10 @@ function SvgPreview(props: { code: string }) {
 
 function CodeBlock(props: { lang: string; text: string }) {
   const [copied, setCopied] = createSignal(false);
+  const [running, setRunning] = createSignal(false);
+  const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
+
+  const labLang = () => RUNNABLE_LANG_MAP[props.lang.toLowerCase()] ?? "";
 
   const highlightedHtml = createMemo(() => {
     try {
@@ -275,13 +302,47 @@ function CodeBlock(props: { lang: string; text: string }) {
     });
   };
 
+  const runInline = async () => {
+    const lang = labLang();
+    if (!lang || running()) return;
+    setRunning(true);
+    try {
+      const res = await api.labRun(lang, props.text, "run");
+      setRunResult(res);
+    } catch (err) {
+      setRunResult({
+        ok: false,
+        exit_code: 1,
+        timed_out: false,
+        duration_ms: 0,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : "Run failed",
+      });
+    } finally {
+      setRunning(false);
+    }
+  };
+
   return (
     <div class="md-code-wrap">
       <div class="md-code-bar">
         <span class="md-lang-tag">{props.lang || "code"}</span>
-        <button type="button" class="md-copy-btn" onClick={copy}>
-          {copied() ? "Copied" : "Copy"}
-        </button>
+        <div class="md-bar-actions">
+          <Show when={labLang()}>
+            <button
+              type="button"
+              class="md-run-btn"
+              disabled={running()}
+              onClick={() => void runInline()}
+              title={`Run with ${labLang()} via Code Lab`}
+            >
+              {running() ? "Running…" : "▶ Run"}
+            </button>
+          </Show>
+          <button type="button" class="md-copy-btn" onClick={copy}>
+            {copied() ? "Copied" : "Copy"}
+          </button>
+        </div>
       </div>
       <Show
         when={highlightedHtml()}
@@ -294,6 +355,32 @@ function CodeBlock(props: { lang: string; text: string }) {
         <pre class="md-code-pre">
           <code class="hljs" innerHTML={highlightedHtml()} />
         </pre>
+      </Show>
+      <Show when={runResult()}>
+        {(res) => (
+          <div class="md-run-tray">
+            <div class="md-run-tray-head">
+              <span class={`status-pill ${res().ok ? "st-ok" : "st-err"}`}>
+                {res().ok ? "✓ Passed" : `✕ Exit ${res().exit_code}`}
+              </span>
+              <span class="tp-tag">{res().duration_ms}ms</span>
+              <span class="spacer" />
+              <button
+                type="button"
+                class="md-copy-btn"
+                onClick={() => setRunResult(null)}
+              >
+                Hide
+              </button>
+            </div>
+            <Show when={res().stdout}>
+              <pre class="lab-pre ok">{res().stdout}</pre>
+            </Show>
+            <Show when={res().stderr}>
+              <pre class="lab-pre err">{res().stderr}</pre>
+            </Show>
+          </div>
+        )}
       </Show>
     </div>
   );

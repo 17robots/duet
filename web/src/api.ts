@@ -1,7 +1,12 @@
 import type {
   BootstrapResponse,
+  FileReadResponse,
+  FileTreeEntry,
+  GitOverviewResponse,
   LabLanguageInfo,
   LabRunResponse,
+  PrDetailResponse,
+  PrListResponse,
   ProviderStatus,
   RunDetailResponse,
   RunRecord,
@@ -137,4 +142,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ language, source, mode }),
     }),
+  filesTree: (dir = ".") =>
+    jsonFetch<FileTreeEntry[]>(`/api/files/tree?dir=${encodeURIComponent(dir)}`),
+  filesRead: (path: string, dir = ".") =>
+    jsonFetch<FileReadResponse>(
+      `/api/files/read?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(path)}`,
+    ),
+  gitOverview: (dir = ".") =>
+    jsonFetch<GitOverviewResponse>(`/api/git/overview?dir=${encodeURIComponent(dir)}`),
+  gitFileDiff: (path: string, dir = ".") =>
+    jsonFetch<{ path: string; diff: string }>(
+      `/api/git/diff?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(path)}`,
+    ),
+  prsList: (dir = ".") =>
+    jsonFetch<PrListResponse>(`/api/prs?dir=${encodeURIComponent(dir)}`),
+  prDetail: (number: string, dir = ".") =>
+    jsonFetch<PrDetailResponse>(
+      `/api/prs/${encodeURIComponent(number)}?dir=${encodeURIComponent(dir)}`,
+    ),
 };

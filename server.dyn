@@ -71,6 +71,68 @@ fn api_workflows(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<[]WorkflowFileInfo>(response, 200, wfs)
 }
 
+fn api_files_tree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  items := list_project_files(arena, dir)
+  try send_json_value<[]FileTreeEntry>(response, 200, items)
+}
+
+fn api_files_read(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  path_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  rel := http.query_or(request, "path", path_buf[..], "") catch ""
+  res := read_project_file(arena, dir, rel) catch {
+    try send_api_error(response, 404, "file not found or invalid path")
+    return
+  }
+  try send_json_value<FileReadResponse>(response, 200, res)
+}
+
+fn api_git_overview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  res := get_git_overview(arena, dir)
+  try send_json_value<GitOverviewResponse>(response, 200, res)
+}
+
+fn api_git_file_diff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  path_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  rel := http.query_or(request, "path", path_buf[..], "") catch ""
+  diff := get_git_file_diff(arena, dir, rel)
+  try send_json_value<FileDiffResponse>(response, 200, FileDiffResponse{ path: rel, diff: diff })
+}
+
+fn api_prs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  res := list_github_prs(arena, dir)
+  try send_json_value<PrListResponse>(response, 200, res)
+}
+
+fn api_prs_detail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  number := try http.param(request, "number")
+  res := get_github_pr_detail(arena, dir, number)
+  try send_json_value<PrDetailResponse>(response, 200, res)
+}
+
 fn api_lab_languages(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -528,7 +590,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [25]http.Route<ServerApp> = [
+  routes: [31]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
@@ -536,6 +598,12 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
     http.get<ServerApp>("/api/lab/languages", api_lab_languages),
     http.post<ServerApp>("/api/lab/run", api_lab_run),
+    http.get<ServerApp>("/api/files/tree", api_files_tree),
+    http.get<ServerApp>("/api/files/read", api_files_read),
+    http.get<ServerApp>("/api/git/overview", api_git_overview),
+    http.get<ServerApp>("/api/git/diff", api_git_file_diff),
+    http.get<ServerApp>("/api/prs", api_prs_list),
+    http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.get<ServerApp>("/api/runs", api_runs_list),
     http.post<ServerApp>("/api/runs", api_runs_create),
     http.get<ServerApp>("/api/runs/:id", api_run_detail),

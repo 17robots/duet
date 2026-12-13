@@ -132,6 +132,72 @@ export interface LabRunResponse {
   stderr: string;
 }
 
+export interface FileTreeEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  depth: number;
+}
+
+export interface FileReadResponse {
+  path: string;
+  size: number;
+  binary: boolean;
+  content: string;
+}
+
+export interface GitChangedFile {
+  status: string;
+  path: string;
+}
+
+export interface GitCommitInfo {
+  hash: string;
+  subject: string;
+  when: string;
+  author: string;
+}
+
+export interface GitOverviewResponse {
+  is_repo: boolean;
+  branch: string;
+  diff_label: string;
+  diff: string;
+  changed: GitChangedFile[];
+  commits: GitCommitInfo[];
+}
+
+export interface PrSummary {
+  number: string;
+  title: string;
+  state: string;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  url: string;
+  updated_at: string;
+  is_draft: boolean;
+}
+
+export interface PrListResponse {
+  available: boolean;
+  error: string;
+  prs: PrSummary[];
+}
+
+export interface PrDetailResponse {
+  number: string;
+  title: string;
+  body: string;
+  state: string;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  url: string;
+  diff: string;
+  error: string;
+}
+
 export interface NiriColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), draft chats (`draft-*`), or terminals (`term-*`). */

@@ -119,6 +119,8 @@ export interface CommandPaletteProps {
   onSelectRun: (run: RunRecord) => void;
   onSpawnDraft: (workflowName?: string, prefillPrompt?: string) => void;
   onSpawnTerminal: () => void;
+  onSpawnFiles: () => void;
+  onSpawnDiff: () => void;
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
   onCycleWidth: () => void;
@@ -242,6 +244,28 @@ export function CommandPalette(props: CommandPaletteProps) {
         run: () => {
           props.onClose();
           props.onSpawnTerminal();
+        },
+      },
+      {
+        id: "act-files",
+        group: "Actions",
+        title: "Open Files Viewer",
+        sub: "Browse project files with syntax highlighting, inline Run, and Ask Chat",
+        shortcut: "Alt+P",
+        run: () => {
+          props.onClose();
+          props.onSpawnFiles();
+        },
+      },
+      {
+        id: "act-diff",
+        group: "Actions",
+        title: "Open PR & Diff View",
+        sub: "Inspect local Git changes, recent commits, and GitHub Pull Requests",
+        shortcut: "Alt+D",
+        run: () => {
+          props.onClose();
+          props.onSpawnDiff();
         },
       },
       {
