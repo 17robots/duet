@@ -941,8 +941,8 @@ export function MentionComposer(props: MentionComposerProps) {
               return;
             }
           }
-          // Prompt history recall with Up/Down when box is empty or browsing history
-          if (e.key === "ArrowUp" && (!props.value || histIdx() >= 0)) {
+          // Prompt history recall with unmodified Up/Down when box is empty or browsing history
+          if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowUp" && (!props.value || histIdx() >= 0)) {
             const hist = loadPromptHistory();
             if (hist.length > 0) {
               e.preventDefault();
@@ -953,7 +953,7 @@ export function MentionComposer(props: MentionComposerProps) {
               return;
             }
           }
-          if (e.key === "ArrowDown" && histIdx() >= 0) {
+          if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowDown" && histIdx() >= 0) {
             const hist = loadPromptHistory();
             e.preventDefault();
             const nextIdx = histIdx() - 1;

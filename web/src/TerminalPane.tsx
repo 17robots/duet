@@ -95,9 +95,9 @@ export function TerminalPane(props: TerminalPaneProps) {
       requestAnimationFrame(syncSize);
       setTimeout(syncSize, 120);
 
-      // Let Alt+... Niri compositor shortcuts pass through to window!
+      // Let Alt+... and Ctrl+Alt+... Niri compositor shortcuts pass through to window!
       term.attachCustomKeyEventHandler((ev) => {
-        if (ev.altKey && !ev.ctrlKey && !ev.metaKey) return false;
+        if (ev.altKey && !ev.metaKey) return false;
         if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") return false;
         return true;
       });

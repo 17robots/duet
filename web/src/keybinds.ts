@@ -175,10 +175,16 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
 
   const actualKey = normalizeKeyName(e.key);
   if (actualKey.toLowerCase() === keyToken.toLowerCase()) return true;
-  // Also match physical KeyA..KeyZ when Shift/Alt alters characters on some layouts
-  if (keyToken.length === 1 && e.code === `Key${keyToken.toUpperCase()}`) return true;
+  // Also match physical KeyA..KeyZ and punctuation codes when Shift/Alt alters e.key on some layouts
+  if (keyToken.length === 1 && /^[a-zA-Z]$/.test(keyToken) && e.code === `Key${keyToken.toUpperCase()}`) return true;
+  if (keyToken.length === 1 && /^[0-9]$/.test(keyToken) && e.code === `Digit${keyToken}`) return true;
   if (keyToken === "," && e.code === "Comma") return true;
   if (keyToken === "." && e.code === "Period") return true;
+  if (keyToken === "[" && e.code === "BracketLeft") return true;
+  if (keyToken === "]" && e.code === "BracketRight") return true;
+  if (keyToken === "/" && e.code === "Slash") return true;
+  if (keyToken === "-" && e.code === "Minus") return true;
+  if (keyToken === "=" && e.code === "Equal") return true;
   return false;
 }
 
