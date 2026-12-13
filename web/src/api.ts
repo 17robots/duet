@@ -7,6 +7,7 @@ import type {
   ConnectionRecord,
   ConnectionsListResponse,
   ConnectionTestResponse,
+  DiscoveryResponse,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
@@ -112,6 +113,22 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/rewind`, {
       method: "POST",
       body: JSON.stringify({ op_id }),
+    }),
+  resumeRun: (id: string, provider = "", model = "") =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({ provider, model }),
+    }),
+  discovery: () => jsonFetch<DiscoveryResponse>("/api/discovery"),
+  discoveryCheckUpdates: () =>
+    jsonFetch<DiscoveryResponse>("/api/discovery/check-updates", {
+      method: "POST",
+      body: "{}",
+    }),
+  discoveryUpdate: (id: string) =>
+    jsonFetch<{ ok: boolean; output: string; error: string }>("/api/discovery/update", {
+      method: "POST",
+      body: JSON.stringify({ id }),
     }),
   deleteRun: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, {

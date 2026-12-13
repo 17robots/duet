@@ -190,6 +190,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("general");
   const [defaultEffortSetting, setDefaultEffortSetting] = createSignal("");
   const [defaultModeSetting, setDefaultModeSetting] = createSignal("default");
+  const [autoMinimizeSides, setAutoMinimizeSides] = createSignal(false);
   const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
   const [appearance, setAppearance] = createSignal<AppearancePrefs>(loadAppearance());
   applyAppearance(appearance());
@@ -510,7 +511,12 @@ export function App() {
     }, 40);
   };
 
-  const spawnSideChatForRun = (parentRunId?: string, prefill = "", ws = activeWorkspace()) => {
+  const spawnSideChatForRun = (
+    parentRunId?: string,
+    prefill = "",
+    ws = activeWorkspace(),
+    turnContext = "",
+  ) => {
     let resolvedParentId = parentRunId;
     if (!resolvedParentId) {
       const fc = focusedCol();
@@ -535,7 +541,9 @@ export function App() {
       : null;
     const excerptParts: string[] = [];
     if (runRec?.prompt) excerptParts.push(`Parent prompt: ${runRec.prompt.slice(0, 800)}`);
-    if (latestStep?.output) {
+    if (turnContext) {
+      excerptParts.push(`Selected turn excerpt:\n${turnContext.slice(0, 3200)}`);
+    } else if (latestStep?.output) {
       excerptParts.push(`Latest response:\n${latestStep.output.slice(0, 3200)}`);
     }
     spawnDraftColumn(
@@ -838,6 +846,7 @@ export function App() {
         .then((s) => {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
+          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
         })
         .catch(() => {});
 
@@ -896,6 +905,10 @@ export function App() {
         setConnected(true);
         try {
           const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
+          if (ev.kind === "config_reloaded") {
+            void api.providers().then((p) => setProviders(p)).catch(() => {});
+            return;
+          }
           setDetailsMap((prev) => {
             const cur = prev[ev.run_id];
             if (!cur) return prev;
@@ -909,7 +922,15 @@ export function App() {
                 : cur.steps;
             return { ...prev, [ev.run_id]: { ...cur, steps: nextSteps, events: nextEvents } };
           });
-          if (ev.kind !== "chunk") {
+          // Direct SSE delta patching: skip HTTP refetches for streaming content & activity lines!
+          const isStreamingDelta =
+            ev.kind === "chunk" ||
+            ev.kind === "thought" ||
+            ev.kind === "command" ||
+            ev.kind === "tool" ||
+            ev.kind === "info" ||
+            ev.kind === "log";
+          if (!isStreamingDelta) {
             scheduleRefresh(ev.run_id);
             const rec = runs().find((r) => r.id === ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
@@ -917,9 +938,19 @@ export function App() {
               notifyEnabled() &&
               typeof Notification !== "undefined" &&
               Notification.permission === "granted" &&
-              (ev.kind === "run_completed" || ev.kind === "approval_needed")
+              (ev.kind === "run_completed" ||
+                ev.kind === "approval_needed" ||
+                ev.kind === "rate_limited" ||
+                ev.kind === "rate_limit_resumed")
             ) {
-              const title = ev.kind === "approval_needed" ? "duet · Approval needed" : "duet · Thread done";
+              const title =
+                ev.kind === "approval_needed"
+                  ? "duet · Approval needed"
+                  : ev.kind === "rate_limited"
+                    ? "duet · Usage limit hit (auto-resume armed)"
+                    : ev.kind === "rate_limit_resumed"
+                      ? "duet · Usage reset — resumed"
+                      : "duet · Thread done";
               new Notification(title, {
                 body: (rec?.prompt || ev.text || "Run updated").slice(0, 100),
               });
@@ -1928,7 +1959,9 @@ export function App() {
                       setZenFocusMode(false);
                       spawnDraftColumn("quick", ws());
                     }}
-                    onSpawnSideChat={(prefill) => spawnSideChatForRun(rid(), prefill ?? "", ws())}
+                    onSpawnSideChat={(prefill, turnCtx) =>
+                      spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "")
+                    }
                     onMinimizeSideChat={
                       sideMeta()[rid()] ? () => minimizeSideChat(rid(), ws()) : undefined
                     }
@@ -1945,6 +1978,9 @@ export function App() {
                         .steerRun(parentRunId, note, defaultProvider(), "")
                         .then(() => ensureRunDetail(parentRunId))
                         .catch((err) => showError(err.message));
+                      if (autoMinimizeSides()) {
+                        minimizeSideChat(rid(), ws());
+                      }
                       if (parent) jumpToRun(parent);
                     }}
                     onOpenSubagentColumn={(subRunId) => {
@@ -1990,6 +2026,12 @@ export function App() {
                     onRewind={(opId) =>
                       void api
                         .rewindRun(rid(), opId ?? "")
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                    onResumeRun={(prov, mod) =>
+                      void api
+                        .resumeRun(rid(), prov ?? "", mod ?? "")
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
@@ -2915,6 +2957,7 @@ export function App() {
         onSettingsChanged={(s) => {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
+          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
         }}
       />
 

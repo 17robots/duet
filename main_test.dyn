@@ -35,3 +35,36 @@ fn test_load_config_and_workflows() {
     testing.expect(item.valid, "workflow should validate against schema")
   }
 }
+
+fn test_semver_extraction_and_compare() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  v1 := extract_semver(arena, "2.1.341 (Claude Code)")
+  v2 := extract_semver(arena, "codex-cli 0.175.0")
+  v3 := extract_semver(arena, "jj 0.48.0-7c41378fabc3")
+  testing.expect(bytes.equal(v1, "2.1.341"), "claude semver mismatch")
+  testing.expect(bytes.equal(v2, "0.175.0"), "codex semver mismatch")
+  testing.expect(bytes.equal(v3, "0.48.0"), "jj semver mismatch")
+
+  testing.expect(is_semver_older("0.47.9", "0.48.0"), "0.47.9 should be older than 0.48.0")
+  testing.expect(!is_semver_older("2.1.341", "2.1.341"), "equal versions should not be older")
+  testing.expect(!is_semver_older("2.2.0", "2.1.9"), "2.2.0 should not be older than 2.1.9")
+}
+
+fn test_rate_limit_detection_and_reset_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  now: i64 = 1000000
+  hit1 := detect_rate_limit(arena, "Error: You have hit your usage limit. Try again in 12 minutes.", now)
+  testing.expect(hit1.limited, "should detect usage limit")
+  testing.expect(hit1.resume_at == now + 12 * 60 * 1000, "should parse 12 minutes reset")
+
+  hit2 := detect_rate_limit(arena, "HTTP 429 Too Many Requests — resets in 45 seconds", now)
+  testing.expect(hit2.limited, "should detect HTTP 429")
+  testing.expect(hit2.resume_at == now + 45 * 1000, "should parse 45 seconds reset")
+
+  hit3 := detect_rate_limit(arena, "Syntax error: unexpected token on line 4", now)
+  testing.expect(!hit3.limited, "normal syntax error must not trigger rate limit")
+}

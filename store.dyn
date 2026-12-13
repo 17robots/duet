@@ -83,6 +83,11 @@ fn init_engine(
       vcs_kind TEXT NOT NULL DEFAULT '',
       effort TEXT NOT NULL DEFAULT '',
       interaction_mode TEXT NOT NULL DEFAULT 'default',
+      resume_at INTEGER NOT NULL DEFAULT 0,
+      rate_limit_msg TEXT NOT NULL DEFAULT '',
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cost_micros INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       finished_at INTEGER NOT NULL DEFAULT 0,
@@ -102,6 +107,11 @@ fn init_engine(
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN vcs_kind TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN effort TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'default';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN resume_at INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN rate_limit_msg TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
   try sqlite.execute(
     db,
     `CREATE TABLE IF NOT EXISTS run_steps (
@@ -194,6 +204,17 @@ fn init_engine(
     );`,
     schema_buf[..],
   )
+  // Startup crash recovery: mark any orphaned running runs/steps from a previous server exit as interrupted.
+  sqlite.execute(
+    db,
+    "UPDATE run_steps SET status = 'failed', error = 'Interrupted by server restart — click Retry to continue' WHERE status = 'running';",
+    schema_buf[..],
+  ) catch {}
+  sqlite.execute(
+    db,
+    "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status = 'running';",
+    schema_buf[..],
+  ) catch {}
 
   eng := mem.push<Engine>(arena)
   eng.* = Engine{
@@ -665,10 +686,15 @@ fn read_run_row(arena: *mem.Arena, stmt: *sqlite.Statement) RunRecord {
     vcs_kind: sqlite.text(arena, stmt, 13),
     effort: sqlite.text(arena, stmt, 14),
     interaction_mode: sqlite.text(arena, stmt, 15),
-    created_at: sqlite.integer(stmt, 16),
-    updated_at: sqlite.integer(stmt, 17),
-    finished_at: sqlite.integer(stmt, 18),
-    error: sqlite.text(arena, stmt, 19),
+    resume_at: sqlite.integer(stmt, 16),
+    rate_limit_msg: sqlite.text(arena, stmt, 17),
+    input_tokens: sqlite.integer(stmt, 18),
+    output_tokens: sqlite.integer(stmt, 19),
+    cost_micros: sqlite.integer(stmt, 20),
+    created_at: sqlite.integer(stmt, 21),
+    updated_at: sqlite.integer(stmt, 22),
+    finished_at: sqlite.integer(stmt, 23),
+    error: sqlite.text(arena, stmt, 24),
   }
 }
 
@@ -679,6 +705,7 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoE
     eng.db,
     `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
+            resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
      FROM runs WHERE id = ?1`,
   )
@@ -711,6 +738,7 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
     eng.db,
     `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
+            resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
      FROM runs ORDER BY created_at DESC LIMIT ?1`,
   ) catch {
@@ -754,6 +782,7 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: []const u8) []Run
     eng.db,
     `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
+            resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
   ) catch {
@@ -1340,4 +1369,113 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   if s.default_mode.len > 0 { set_setting_raw(eng, "default_mode", s.default_mode) }
   if s.auto_minimize_sides { set_setting_raw(eng, "auto_minimize_sides", "true") } else { set_setting_raw(eng, "auto_minimize_sides", "false") }
   if s.notify_enabled { set_setting_raw(eng, "notify_enabled", "true") } else { set_setting_raw(eng, "notify_enabled", "false") }
+}
+
+// ============================================================
+// RATE-LIMIT / USAGE EXHAUSTION & TOKEN ACCOUNTING HELPERS
+// ============================================================
+fn set_run_rate_limited(eng: *Engine, run_id: []const u8, resume_at: i64, msg: []const u8) {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET status = 'rate_limited', resume_at = ?1, rate_limit_msg = ?2, updated_at = ?3 WHERE id = ?4",
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, resume_at, msg, now, run_id) catch {}
+  sync.condition_broadcast(&eng.event_cond)
+}
+
+fn clear_run_rate_limit(eng: *Engine, run_id: []const u8, new_provider: []const u8, new_model: []const u8) bool {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  p1 := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET status = 'running', resume_at = 0, rate_limit_msg = '', error = '', updated_at = ?1 WHERE id = ?2",
+  ) catch { return false }
+  s1 := p1.statement
+  sqlite.run(&s1, now, run_id) catch {
+    sqlite.finalize(&s1)
+    return false
+  }
+  sqlite.finalize(&s1)
+
+  if new_provider.len > 0 {
+    p2 := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET status = 'pending', error = '', provider = ?1, model = ?2, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?3 AND (status = 'rate_limited' OR status = 'failed')",
+    ) catch { return true }
+    s2 := p2.statement
+    sqlite.run(&s2, new_provider, new_model, run_id) catch {}
+    sqlite.finalize(&s2)
+  } else {
+    p2 := sqlite.prepare(
+      eng.db,
+      "UPDATE run_steps SET status = 'pending', error = '', retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?1 AND status = 'rate_limited'",
+    ) catch { return true }
+    s2 := p2.statement
+    sqlite.run(&s2, run_id) catch {}
+    sqlite.finalize(&s2)
+  }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn list_due_rate_limited_runs(eng: *Engine, arena: *mem.Arena, now_ms: i64) [][]const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sqlite.prepare(
+    eng.db,
+    "SELECT COUNT(*) FROM runs WHERE status = 'rate_limited' AND resume_at > 0 AND resume_at <= ?1",
+  ) catch {
+    empty: [][]const u8
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, now_ms) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: [][]const u8
+    return empty
+  }
+  out := mem.push_array<[]const u8>(arena, total)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id FROM runs WHERE status = 'rate_limited' AND resume_at > 0 AND resume_at <= ?1",
+  ) catch {
+    empty: [][]const u8
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, now_ms) catch {
+    empty: [][]const u8
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    out[idx] = sqlite.text(arena, &stmt, 0)
+    idx += 1
+  }
+  return out[..idx]
+}
+
+fn add_run_usage(eng: *Engine, run_id: []const u8, in_tok: i64, out_tok: i64, cost_micros: i64) {
+  if in_tok <= 0 && out_tok <= 0 && cost_micros <= 0 { return }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET input_tokens = input_tokens + ?1, output_tokens = output_tokens + ?2, cost_micros = cost_micros + ?3 WHERE id = ?4",
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, in_tok, out_tok, cost_micros, run_id) catch {}
 }

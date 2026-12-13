@@ -169,6 +169,14 @@ fn step_worker_entry(args: *StepExecArgs) {
       emit_event(eng, run_id, step_id, "step_completed", strings.format(arena, "Completed {}", step.title))
       return
     }
+    if res.rate_limited {
+      update_step_state(eng, run_id, step_id, "rate_limited", attempt, res.output, res.error, false, false)
+      set_run_rate_limited(eng, run_id, res.resume_at, res.error)
+      emit_event(eng, run_id, step_id, "rate_limited", res.error)
+      run_after := get_run(eng, arena, run_id) catch { return }
+      fire_webhooks(eng, "rate_limited", &run_after)
+      return
+    }
     if is_run_cancelled(eng, run_id) {
       update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
       emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
@@ -215,6 +223,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     steps := get_run_steps(eng, scratch, run_id)
     running_count: usize = 0
     waiting_count: usize = 0
+    rate_limited_count: usize = 0
     pending_count: usize = 0
     failed_count: usize = 0
     launched_any := false
@@ -224,6 +233,8 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         running_count += 1
       } else if bytes.equal(s.status, "waiting_approval") {
         waiting_count += 1
+      } else if bytes.equal(s.status, "rate_limited") {
+        rate_limited_count += 1
       } else if bytes.equal(s.status, "failed") || bytes.equal(s.status, "rejected") {
         failed_count += 1
       } else if bytes.equal(s.status, "pending") {
@@ -291,13 +302,30 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
       continue
     }
 
+    if running_count == 0 && waiting_count == 0 && rate_limited_count > 0 {
+      // Paused cleanly until auto-resume timer or manual Resume / Switch Provider triggers.
+      return
+    }
+
     if running_count == 0 && waiting_count == 0 && pending_count == 0 {
       if failed_count > 0 {
         update_run_status(eng, run_id, "failed", "One or more steps failed", true)
         emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
+        has_end := true
+        r_end := get_run(eng, scratch, run_id) catch {
+          has_end = false
+          break RunRecord{}
+        }
+        if has_end { fire_webhooks(eng, "failed", &r_end) }
       } else {
         update_run_status(eng, run_id, "completed", "", true)
         emit_event(eng, run_id, "", "run_completed", "Run completed")
+        has_end := true
+        r_end := get_run(eng, scratch, run_id) catch {
+          has_end = false
+          break RunRecord{}
+        }
+        if has_end { fire_webhooks(eng, "completed", &r_end) }
       }
       if run.parent_run_id.len > 0 {
         emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
@@ -308,6 +336,12 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     if waiting_count > 0 && running_count == 0 {
       if !bytes.equal(run.status, "waiting_approval") {
         update_run_status(eng, run_id, "waiting_approval", "", false)
+        has_ap := true
+        r_ap := get_run(eng, scratch, run_id) catch {
+          has_ap = false
+          break RunRecord{}
+        }
+        if has_ap { fire_webhooks(eng, "approval", &r_ap) }
       }
     } else if !bytes.equal(run.status, "running") {
       update_run_status(eng, run_id, "running", "", false)
@@ -493,29 +527,85 @@ struct SchedulerArgs {
   eng: *Engine,
 }
 
+fn hash_bytes_fnv(data: []const u8) u64 {
+  h: u64 = 5381
+  for b in data {
+    h = ((h & 0x00FFFFFFFFFFFFFF) * 33 + b) % 1844674407370955155
+  }
+  return h
+}
+
+fn check_config_hot_reload(eng: *Engine, scratch: *mem.Arena, last_hash: *u64) {
+  empty_b: []u8
+  raw := fs.read_all(scratch, eng.config_path, 256 * mem.KiB) catch { break empty_b }
+  if raw.len == 0 { return }
+  h := hash_bytes_fnv(raw)
+  if last_hash.* == 0 {
+    last_hash.* = h
+    return
+  }
+  if h == last_hash.* { return }
+  last_hash.* = h
+
+  resolved := resolve_dcf_file(scratch, eng.config_path, eng.providers_schema)
+  if !resolved.ok { return }
+  sync.lock(&eng.lock)
+  reloaded := true
+  new_cfg := json.unmarshal<DuetConfig>(eng.arena, resolved.json_text) catch {
+    reloaded = false
+    break DuetConfig{}
+  }
+  if reloaded {
+    eng.config = new_cfg
+  }
+  sync.unlock(&eng.lock)
+  if reloaded {
+    emit_event(eng, "", "", "config_reloaded", "Reloaded duet.dcf")
+  }
+}
+
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
+  last_cfg_hash: u64 = 0
+  tick: u64 = 0
   for {
-    time.sleep(15 * time.Second)
+    time.sleep(2 * time.Second)
+    tick += 1
     mem.arena_reset(scratch)
     now := unix_ms()
-    scheds := list_schedules(eng, scratch)
-    for s in scheds {
-      if !s.enabled { continue }
-      if s.next_run_at > 0 && s.next_run_at <= now {
-        mark_schedule_triggered(eng, s.id, s.interval_mins)
-        _ = start_run(eng, scratch, CreateRunRequest{
-          workspace: s.workspace,
-          workflow: s.workflow,
-          prompt: s.prompt,
-          provider: s.provider,
-          model: s.model,
-          cwd: s.cwd,
-          thread_kind: "main",
-        }, true) catch {
-          continue
+
+    // 1. Auto-resume any runs whose rate-limit / usage reset time has arrived!
+    due_ids := list_due_rate_limited_runs(eng, scratch, now)
+    for rid in due_ids {
+      if clear_run_rate_limit(eng, rid, "", "") {
+        emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
+        spawn_run_coordinator(eng, rid) catch {}
+      }
+    }
+
+    // 2. Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
+    check_config_hot_reload(eng, scratch, &last_cfg_hash)
+
+    // 3. Evaluate recurring schedules every ~10 seconds.
+    if tick % 5 == 0 {
+      scheds := list_schedules(eng, scratch)
+      for s in scheds {
+        if !s.enabled { continue }
+        if s.next_run_at > 0 && s.next_run_at <= now {
+          mark_schedule_triggered(eng, s.id, s.interval_mins)
+          _ = start_run(eng, scratch, CreateRunRequest{
+            workspace: s.workspace,
+            workflow: s.workflow,
+            prompt: s.prompt,
+            provider: s.provider,
+            model: s.model,
+            cwd: s.cwd,
+            thread_kind: "main",
+          }, true) catch {
+            continue
+          }
         }
       }
     }
@@ -542,7 +632,7 @@ fn resume_run_if_stopped(eng: *Engine, run_id: []const u8) {
   defer mem.arena_release(arena)
   run := get_run(eng, arena, run_id) catch { return }
   _ = set_run_archived(eng, run_id, false)
-  if bytes.equal(run.status, "completed") || bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") {
+  if bytes.equal(run.status, "completed") || bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") || bytes.equal(run.status, "rate_limited") {
     update_run_status(eng, run_id, "running", "", false)
     spawn_run_coordinator(eng, run_id) catch {}
   }

@@ -5031,6 +5031,174 @@ select {
   color: var(--text-dim);
 }
 
+/* ============================================================
+   RATE-LIMIT AUTO-RESUME BANNER, TURN ACTIONS, USAGE & DISCOVERY
+   ============================================================ */
+.rate-limit-card {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  background: rgba(251, 191, 36, 0.065);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rl-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rl-countdown {
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.rl-countdown strong {
+  font-family: var(--mono);
+  color: var(--warn);
+}
+
+.rl-msg {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-muted);
+}
+
+.rl-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.rl-switch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rl-select {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.turn-output-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.turn-hover-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 140ms var(--ease);
+}
+
+.turn-output-wrap:hover .turn-hover-actions,
+.turn-hover-actions:focus-within {
+  opacity: 1;
+}
+
+.turn-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.turn-act-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.usage-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  white-space: nowrap;
+}
+
+.discovery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.discovery-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.discovery-card.missing {
+  opacity: 0.62;
+}
+
+.discovery-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.discovery-top strong {
+  font-size: 12.5px;
+  font-weight: 580;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.discovery-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.discovery-path {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.discovery-update-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 3px;
+  border-top: 1px solid rgba(255, 255, 255, 0.045);
+}
+
 [data-theme="paper"] .t3-think-trigger:hover,
 [data-theme="paper"] .t3-fbtn:hover {
   background: rgba(15, 23, 42, 0.05);

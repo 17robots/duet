@@ -567,9 +567,66 @@ fn api_schedules_delete(response: *http.Response, request: *const http.Request, 
 }
 
 fn api_run_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
+  has_run := true
+  existing := get_run(app.eng, arena, run_id) catch {
+    has_run = false
+    break RunRecord{}
+  }
+  if has_run {
+    cleanup_isolated_workspace(app.eng, arena, &existing)
+  }
   _ = delete_run_db(app.eng, run_id)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_resume(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<ResumeRunRequest>(arena, request.body) catch {
+    break ResumeRunRequest{}
+  }
+  if !clear_run_rate_limit(app.eng, run_id, bytes.trim(req.provider), bytes.trim(req.model)) {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  if req.provider.len > 0 {
+    emit_event(app.eng, run_id, "", "rate_limit_resumed", strings.format(arena, "Switched to {} and resumed", req.provider))
+  } else {
+    emit_event(app.eng, run_id, "", "rate_limit_resumed", "Manually resumed")
+  }
+  spawn_run_coordinator(app.eng, run_id) catch {}
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_discovery_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := run_discovery(app.eng, arena, false)
+  try send_json_value<DiscoveryResponse>(response, 200, res)
+}
+
+fn api_discovery_check_updates(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := run_discovery(app.eng, arena, true)
+  try send_json_value<DiscoveryResponse>(response, 200, res)
+}
+
+fn api_discovery_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<UpdateToolRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_tool_update(app.eng, arena, bytes.trim(req.id))
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<UpdateToolResponse>(response, status, res)
 }
 
 fn api_run_workspace(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -586,7 +643,17 @@ fn api_run_workspace(response: *http.Response, request: *const http.Request, app
 }
 
 fn api_run_archive(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
+  has_run := true
+  existing := get_run(app.eng, arena, run_id) catch {
+    has_run = false
+    break RunRecord{}
+  }
+  if has_run {
+    cleanup_isolated_workspace(app.eng, arena, &existing)
+  }
   _ = set_run_archived(app.eng, run_id, true)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
 }
@@ -945,10 +1012,13 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [55]http.Route<ServerApp> = [
+  routes: [59]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
+    http.get<ServerApp>("/api/discovery", api_discovery_get),
+    http.post<ServerApp>("/api/discovery/check-updates", api_discovery_check_updates),
+    http.post<ServerApp>("/api/discovery/update", api_discovery_update),
     http.get<ServerApp>("/api/config", api_config_get),
     http.post<ServerApp>("/api/config", api_config_save),
     http.post<ServerApp>("/api/config/open", api_config_open),
@@ -986,6 +1056,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/runs/:id", api_run_detail),
     http.delete<ServerApp>("/api/runs/:id", api_run_delete),
     http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+    http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
     http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
     http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
     http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),

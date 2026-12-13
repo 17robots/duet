@@ -1,0 +1,506 @@
+// Binary auto-discovery, auth/login status detection, npm/GitHub update checks,
+// rate-limit / usage-exhaustion parsing, webhook dispatch, and isolated workspace cleanup.
+
+use "core/bytes"
+use "core/io"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+fn ascii_lower(arena: *mem.Arena, s: []const u8) []const u8 {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' {
+      out[i] = c + 32
+    } else {
+      out[i] = c
+    }
+  }
+  return out
+}
+
+// Extracts the first X.Y.Z semver substring from version output (e.g. "2.1.341 (Claude Code)" -> "2.1.341").
+fn extract_semver(arena: *mem.Arena, raw: []const u8) []const u8 {
+  i: usize = 0
+  for i < raw.len {
+    if raw[i] >= '0' && raw[i] <= '9' {
+      start := i
+      dots: usize = 0
+      for i < raw.len && ((raw[i] >= '0' && raw[i] <= '9') || raw[i] == '.') {
+        if raw[i] == '.' { dots += 1 }
+        i += 1
+      }
+      if dots >= 2 {
+        end := i
+        for end > start && raw[end - 1] == '.' { end -= 1 }
+        return strings.clone(arena, raw[start..end])
+      }
+    } else {
+      i += 1
+    }
+  }
+  return ""
+}
+
+fn parse_semver_parts(v: []const u8) [3]i64 {
+  parts: [3]i64 = [0, 0, 0]
+  idx: usize = 0
+  cur: i64 = 0
+  for i in 0..v.len {
+    c := v[i]
+    if c >= '0' && c <= '9' {
+      cur = cur * 10 + (c - '0')
+    } else if c == '.' {
+      if idx < 3 { parts[idx] = cur }
+      idx += 1
+      cur = 0
+      if idx >= 3 { break }
+    } else {
+      break
+    }
+  }
+  if idx < 3 { parts[idx] = cur }
+  return parts
+}
+
+fn is_semver_older(installed: []const u8, latest: []const u8) bool {
+  if installed.len == 0 || latest.len == 0 { return false }
+  a := parse_semver_parts(installed)
+  b := parse_semver_parts(latest)
+  if a[0] != b[0] { return a[0] < b[0] }
+  if a[1] != b[1] { return a[1] < b[1] }
+  return a[2] < b[2]
+}
+
+// Finds a binary via PATH or common user install directories (mise shims, ~/.local/bin, cargo, bun).
+fn discover_binary(arena: *mem.Arena, name: []const u8) []const u8 {
+  empty_b: []u8
+  on_path := process.find_executable(arena, name) catch { break empty_b }
+  if on_path.len > 0 { return on_path }
+
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    extra_dirs: [5][]const u8 = [
+      strings.format(arena, "{}/.local/bin", home),
+      strings.format(arena, "{}/.local/share/mise/shims", home),
+      strings.format(arena, "{}/.cargo/bin", home),
+      strings.format(arena, "{}/.bun/bin", home),
+      "/usr/local/bin",
+    ]
+    for d in extra_dirs {
+      cand := strings.format(arena, "{}/{}", d, name)
+      if fs.exists(cand) { return cand }
+    }
+  }
+  return ""
+}
+
+struct AuthProbe {
+  status: []const u8,
+  detail: []const u8,
+}
+
+fn check_tool_auth(arena: *mem.Arena, id: []const u8, found: bool, bin_path: []const u8) AuthProbe {
+  if !found {
+    return AuthProbe{ status: "not_installed", detail: "Binary not found" }
+  }
+  home := process.environment_or(arena, "HOME", "")
+
+  if bytes.equal(id, "claude") {
+    if home.len > 0 && (fs.exists(strings.format(arena, "{}/.claude/.credentials.json", home)) || fs.exists(strings.format(arena, "{}/.claude.json", home))) {
+      return AuthProbe{ status: "logged_in", detail: "Claude subscription session detected" }
+    }
+    if process.environment_or(arena, "ANTHROPIC_API_KEY", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Using $ANTHROPIC_API_KEY" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `claude login` or set ANTHROPIC_API_KEY" }
+  }
+
+  if bytes.equal(id, "codex") {
+    if home.len > 0 && fs.exists(strings.format(arena, "{}/.codex/auth.json", home)) {
+      return AuthProbe{ status: "logged_in", detail: "ChatGPT / Codex session detected" }
+    }
+    if process.environment_or(arena, "OPENAI_API_KEY", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Using $OPENAI_API_KEY" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `codex login` or set OPENAI_API_KEY" }
+  }
+
+  if bytes.equal(id, "gemini") {
+    if home.len > 0 && fs.exists(strings.format(arena, "{}/.gemini/oauth_creds.json", home)) {
+      return AuthProbe{ status: "logged_in", detail: "Google OAuth session detected" }
+    }
+    if process.environment_or(arena, "GEMINI_API_KEY", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Using $GEMINI_API_KEY" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `gemini` to sign in or set GEMINI_API_KEY" }
+  }
+
+  if bytes.equal(id, "opencode") {
+    if home.len > 0 && fs.exists(strings.format(arena, "{}/.local/share/opencode/auth.json", home)) {
+      return AuthProbe{ status: "logged_in", detail: "OpenCode credentials detected" }
+    }
+    if process.environment_or(arena, "ANTHROPIC_API_KEY", "").len > 0 || process.environment_or(arena, "OPENAI_API_KEY", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Provider API key set" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `opencode auth login`" }
+  }
+
+  if bytes.equal(id, "pi") {
+    if home.len > 0 && fs.exists(strings.format(arena, "{}/.pi/agent/auth.json", home)) {
+      return AuthProbe{ status: "logged_in", detail: "Pi session detected" }
+    }
+    if process.environment_or(arena, "ANTHROPIC_API_KEY", "").len > 0 || process.environment_or(arena, "OPENAI_API_KEY", "").len > 0 {
+      return AuthProbe{ status: "api_key", detail: "Provider API key set" }
+    }
+    return AuthProbe{ status: "logged_in", detail: "Ready (local CLI)" }
+  }
+
+  if bytes.equal(id, "ollama") {
+    if probe_http_endpoint(arena, "http://127.0.0.1:11434/api/tags") {
+      return AuthProbe{ status: "local", detail: "Local Ollama daemon listening on :11434" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Start daemon with `ollama serve`" }
+  }
+
+  if bytes.equal(id, "gh") {
+    argv: [3][]const u8 = [bin_path, "auth", "status"]
+    cap := run_lab_cmd(arena, bin_path, argv[..], ".") catch {
+      return AuthProbe{ status: "not_logged_in", detail: "Run `gh auth login`" }
+    }
+    if cap.exit.code == 0 {
+      combined := cap.output
+      if combined.len == 0 { combined = cap.errors }
+      // Parse "account <user>" if present
+      marker := "account "
+      if bytes.contains(combined, marker) {
+        pos := bytes.find(combined, marker) catch combined.len
+        if pos < combined.len {
+          rest := combined[pos + marker.len..]
+          sp := bytes.find_byte(rest, ' ') catch rest.len
+          nl := bytes.find_byte(rest, '\n') catch rest.len
+          end := sp
+          if nl < end { end = nl }
+          user := bytes.trim(rest[..end])
+          if user.len > 0 {
+            return AuthProbe{ status: "logged_in", detail: strings.format(arena, "Signed in as @{}", user) }
+          }
+        }
+      }
+      return AuthProbe{ status: "logged_in", detail: "Authenticated with GitHub" }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Run `gh auth login`" }
+  }
+
+  return AuthProbe{ status: "local", detail: "Local tool ready" }
+}
+
+fn fetch_npm_latest(arena: *mem.Arena, pkg: []const u8) []const u8 {
+  url := strings.format(arena, "https://registry.npmjs.org/{}/latest", pkg)
+  pool := http.ClientPool{ timeout_ns: 4 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Accept", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "GET", hdrs[..], "", 1) catch { return "" }
+  if resp.status < 200 || resp.status >= 300 { return "" }
+  root := json.parse(arena, resp.body) catch { return "" }
+  return json_str(root, "version")
+}
+
+fn fetch_github_release_latest(arena: *mem.Arena, repo: []const u8) []const u8 {
+  url := strings.format(arena, "https://api.github.com/repos/{}/releases/latest", repo)
+  pool := http.ClientPool{ timeout_ns: 4 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [2]http.Header = [
+    http.Header{ name: "Accept", value: "application/vnd.github+json" },
+    http.Header{ name: "User-Agent", value: "duet-orchestrator" },
+  ]
+  resp := http.client_fetch(arena, &pool, url, "GET", hdrs[..], "", 1) catch { return "" }
+  if resp.status < 200 || resp.status >= 300 { return "" }
+  root := json.parse(arena, resp.body) catch { return "" }
+  tag := json_str(root, "tag_name")
+  return extract_semver(arena, tag)
+}
+
+struct ToolCatalogItem {
+  id: []const u8,
+  name: []const u8,
+  category: []const u8,
+  binary: []const u8,
+  npm_pkg: []const u8,
+  gh_repo: []const u8,
+  mise_name: []const u8,
+}
+
+fn catalog_items() [11]ToolCatalogItem {
+  return [
+    ToolCatalogItem{ id: "claude", name: "Claude Code", category: "agent", binary: "claude", npm_pkg: "@anthropic-ai/claude-code", gh_repo: "", mise_name: "claude-code" },
+    ToolCatalogItem{ id: "codex", name: "Codex CLI", category: "agent", binary: "codex", npm_pkg: "@openai/codex", gh_repo: "", mise_name: "codex" },
+    ToolCatalogItem{ id: "gemini", name: "Gemini CLI", category: "agent", binary: "gemini", npm_pkg: "@google/gemini-cli", gh_repo: "", mise_name: "gemini" },
+    ToolCatalogItem{ id: "opencode", name: "OpenCode", category: "agent", binary: "opencode", npm_pkg: "opencode-ai", gh_repo: "", mise_name: "opencode" },
+    ToolCatalogItem{ id: "pi", name: "Pi Agent", category: "agent", binary: "pi", npm_pkg: "@mariozechner/pi-coding-agent", gh_repo: "", mise_name: "pi" },
+    ToolCatalogItem{ id: "ollama", name: "Ollama", category: "agent", binary: "ollama", npm_pkg: "", gh_repo: "ollama/ollama", mise_name: "ollama" },
+    ToolCatalogItem{ id: "jj", name: "Jujutsu (jj)", category: "vcs", binary: "jj", npm_pkg: "", gh_repo: "jj-vcs/jj", mise_name: "jujutsu" },
+    ToolCatalogItem{ id: "git", name: "Git", category: "vcs", binary: "git", npm_pkg: "", gh_repo: "", mise_name: "" },
+    ToolCatalogItem{ id: "gh", name: "GitHub CLI", category: "vcs", binary: "gh", npm_pkg: "", gh_repo: "cli/cli", mise_name: "gh" },
+    ToolCatalogItem{ id: "dyn", name: "Dyn Compiler", category: "tool", binary: "dyn", npm_pkg: "", gh_repo: "", mise_name: "" },
+    ToolCatalogItem{ id: "dcf", name: "DCF Validator", category: "tool", binary: "dcf", npm_pkg: "", gh_repo: "", mise_name: "" },
+  ]
+}
+
+fn suggest_update_cmd(arena: *mem.Arena, item: ToolCatalogItem, bin_path: []const u8) []const u8 {
+  if bin_path.len > 0 && bytes.contains(bin_path, "mise") && item.mise_name.len > 0 {
+    return strings.format(arena, "mise upgrade {}", item.mise_name)
+  }
+  if item.npm_pkg.len > 0 {
+    return strings.format(arena, "npm install -g {}@latest", item.npm_pkg)
+  }
+  if item.mise_name.len > 0 {
+    return strings.format(arena, "mise upgrade {}", item.mise_name)
+  }
+  return ""
+}
+
+fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) DiscoveryResponse {
+  cat := catalog_items()
+  out := mem.push_array<DiscoveredTool>(arena, cat.len)
+
+  for item, i in cat {
+    path := discover_binary(arena, item.binary)
+    found := path.len > 0
+    ver_raw: []const u8 = ""
+    ver: []const u8 = ""
+    if found {
+      argv: [2][]const u8 = [path, "--version"]
+      cap := run_lab_cmd(arena, path, argv[..], ".") catch {
+        break process.Captured{}
+      }
+      ver_raw = first_line_trimmed(cap.output)
+      if ver_raw.len == 0 { ver_raw = first_line_trimmed(cap.errors) }
+      ver = extract_semver(arena, ver_raw)
+      if ver.len == 0 { ver = ver_raw }
+    }
+    auth := check_tool_auth(arena, item.id, found, path)
+
+    cache_key := strings.format(arena, "latest_ver_{}", item.id)
+    latest := get_setting_raw(eng, arena, cache_key, "")
+    if fetch_updates && found {
+      fetched: []const u8 = ""
+      if item.npm_pkg.len > 0 {
+        fetched = fetch_npm_latest(arena, item.npm_pkg)
+      } else if item.gh_repo.len > 0 {
+        fetched = fetch_github_release_latest(arena, item.gh_repo)
+      }
+      if fetched.len > 0 {
+        latest = fetched
+        set_setting_raw(eng, cache_key, fetched)
+      }
+    }
+
+    upd_avail := found && is_semver_older(ver, latest)
+    out[i] = DiscoveredTool{
+      id: item.id,
+      name: item.name,
+      category: item.category,
+      binary: item.binary,
+      path: path,
+      found: found,
+      version: ver,
+      latest_version: latest,
+      update_available: upd_avail,
+      auth_status: auth.status,
+      auth_detail: auth.detail,
+      update_cmd: suggest_update_cmd(arena, item, path),
+    }
+  }
+
+  checked_at: i64 = 0
+  if fetch_updates {
+    checked_at = unix_ms()
+    set_setting_raw(eng, "discovery_checked_at", strings.format_i64(arena, checked_at))
+  } else {
+    raw_ts := get_setting_raw(eng, arena, "discovery_checked_at", "0")
+    ts_val: i64 = 0
+    for idx_c in 0..raw_ts.len {
+      ch := raw_ts[idx_c]
+      if ch >= '0' && ch <= '9' {
+        ts_val = ts_val * 10 + (ch - '0')
+      }
+    }
+    checked_at = ts_val
+  }
+
+  return DiscoveryResponse{
+    tools: out,
+    checked_updates_at: checked_at,
+  }
+}
+
+fn run_tool_update(eng: *Engine, arena: *mem.Arena, id: []const u8) UpdateToolResponse {
+  cat := catalog_items()
+  for item in cat {
+    if !bytes.equal(item.id, id) { continue }
+    path := discover_binary(arena, item.binary)
+    cmd := suggest_update_cmd(arena, item, path)
+    if cmd.len == 0 {
+      return UpdateToolResponse{ ok: false, error: "No automated updater configured for this tool" }
+    }
+    empty_b: []u8
+    sh_found := process.find_executable(arena, "sh") catch { break empty_b }
+    sh_bin: []const u8 = sh_found
+    if sh_bin.len == 0 { sh_bin = "/bin/sh" }
+    argv: [3][]const u8 = [sh_bin, "-c", cmd]
+    cap := run_lab_cmd(arena, sh_bin, argv[..], ".") catch err {
+      return UpdateToolResponse{ ok: false, error: strings.format(arena, "update failed: {}", err) }
+    }
+    if cap.exit.code == 0 {
+      _ = run_discovery(eng, arena, true)
+      return UpdateToolResponse{ ok: true, output: bytes.trim(cap.output) }
+    }
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 { msg = bytes.trim(cap.output) }
+    return UpdateToolResponse{ ok: false, error: msg }
+  }
+  return UpdateToolResponse{ ok: false, error: "Unknown tool id" }
+}
+
+// ============================================================
+// RATE-LIMIT / USAGE EXHAUSTION DETECTION & RESET TIME PARSER
+// ============================================================
+struct RateLimitHit {
+  limited: bool,
+  resume_at: i64,
+  message: []const u8,
+}
+
+fn parse_duration_ms_from_text(lower: []const u8) i64 {
+  // Scan for patterns like "in 12 minutes", "in 45 seconds", "in 2 hours", "in 5s", "in 15m", "in 1h"
+  i: usize = 0
+  for i < lower.len {
+    if lower[i] >= '0' && lower[i] <= '9' {
+      num: i64 = 0
+      for i < lower.len && lower[i] >= '0' && lower[i] <= '9' {
+        num = num * 10 + (lower[i] - '0')
+        i += 1
+      }
+      if num <= 0 || num > 10000 { continue }
+      for i < lower.len && lower[i] == ' ' { i += 1 }
+      rest := lower[i..]
+      if bytes.starts_with(rest, "sec") || (rest.len >= 1 && rest[0] == 's' && (rest.len == 1 || rest[1] == ' ' || rest[1] == '.' || rest[1] == ',')) {
+        return num * 1000
+      }
+      if bytes.starts_with(rest, "min") || (rest.len >= 1 && rest[0] == 'm' && (rest.len == 1 || rest[1] == ' ' || rest[1] == '.' || rest[1] == ',')) {
+        return num * 60 * 1000
+      }
+      if bytes.starts_with(rest, "hour") || bytes.starts_with(rest, "hr") || (rest.len >= 1 && rest[0] == 'h' && (rest.len == 1 || rest[1] == ' ' || rest[1] == '.' || rest[1] == ',')) {
+        return num * 3600 * 1000
+      }
+    } else {
+      i += 1
+    }
+  }
+  return 0
+}
+
+fn detect_rate_limit(arena: *mem.Arena, text: []const u8, now_ms: i64) RateLimitHit {
+  if text.len == 0 {
+    return RateLimitHit{ limited: false }
+  }
+  low := ascii_lower(arena, text)
+  matched := bytes.contains(low, "rate limit") ||
+    bytes.contains(low, "rate_limit") ||
+    bytes.contains(low, "usage limit") ||
+    bytes.contains(low, "hit your limit") ||
+    bytes.contains(low, "quota exceeded") ||
+    bytes.contains(low, "too many requests") ||
+    bytes.contains(low, "http 429") ||
+    bytes.contains(low, "status 429") ||
+    bytes.contains(low, "overloaded_error") ||
+    bytes.contains(low, "resets in ") ||
+    bytes.contains(low, "try again in ")
+  if !matched {
+    return RateLimitHit{ limited: false }
+  }
+  delta := parse_duration_ms_from_text(low)
+  if delta <= 0 {
+    // Sensible default: 15 minutes
+    delta = 15 * 60 * 1000
+  }
+  clean := first_line_trimmed(text)
+  if clean.len > 220 { clean = clean[..220] }
+  return RateLimitHit{
+    limited: true,
+    resume_at: now_ms + delta,
+    message: clean,
+  }
+}
+
+// ============================================================
+// WEBHOOK DISPATCHER & ISOLATED WORKSPACE CLEANUP
+// ============================================================
+struct WebhookPayload {
+  event: []const u8,
+  run_id: []const u8,
+  workspace: []const u8,
+  status: []const u8,
+  prompt: []const u8,
+  error: []const u8,
+}
+
+fn fire_webhooks(eng: *Engine, event_name: []const u8, run: *const RunRecord) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  conns := list_connections(eng, arena)
+  body := json.marshal<WebhookPayload>(
+    arena,
+    WebhookPayload{
+      event: event_name,
+      run_id: run.id,
+      workspace: run.workspace,
+      status: run.status,
+      prompt: run.prompt,
+      error: run.error,
+    },
+  ) catch { return }
+
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  pool := http.ClientPool{ timeout_ns: 4 * time.Second }
+  defer http.pool_close(&pool)
+
+  for c in conns {
+    if !c.enabled || !bytes.equal(c.kind, "webhook") || c.endpoint.len == 0 { continue }
+    if c.scope.len > 0 && !bytes.equal(c.scope, "global") && !bytes.contains(c.scope, event_name) {
+      continue
+    }
+    _ = http.client_fetch(arena, &pool, c.endpoint, "POST", hdrs[..], body, 1) catch { continue }
+  }
+}
+
+fn cleanup_isolated_workspace(eng: *Engine, arena: *mem.Arena, run: *const RunRecord) {
+  if run.worktree_path.len == 0 { return }
+  s := load_app_settings(eng, arena)
+  if !s.vcs_auto_cleanup { return }
+  if bytes.equal(run.vcs_kind, "jj") && run.worktree_branch.len > 0 {
+    args: [3][]const u8 = ["workspace", "forget", run.worktree_branch]
+    _ = run_jj_raw(arena, run.worktree_path, args[..]) catch { break process.Captured{} }
+  } else {
+    empty_b: []u8
+    git_b := process.find_executable(arena, "git") catch { break empty_b }
+    if git_b.len > 0 {
+      argv: [5][]const u8 = [git_b, "worktree", "remove", "--force", run.worktree_path]
+      _ = run_lab_cmd(arena, git_b, argv[..], ".") catch { break process.Captured{} }
+    }
+  }
+  if bytes.contains(run.worktree_path, "/.duet/") {
+    empty_rm: []u8
+    rm_bin := process.find_executable(arena, "rm") catch { break empty_rm }
+    if rm_bin.len > 0 {
+      rm_argv: [3][]const u8 = [rm_bin, "-rf", run.worktree_path]
+      _ = run_lab_cmd(arena, rm_bin, rm_argv[..], ".") catch { break process.Captured{} }
+    }
+  }
+}

@@ -34,6 +34,7 @@ const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
 export function statusMeta(status: string): { label: string; cls: string; icon: string } {
   if (status === "running") return { label: "Running", cls: "running", icon: "" };
   if (status === "waiting_approval") return { label: "Approval", cls: "warn", icon: "" };
+  if (status === "rate_limited") return { label: "Rate Limited", cls: "warn", icon: "⏳" };
   if (status === "completed") return { label: "Done", cls: "ok", icon: "✓" };
   if (status === "failed") return { label: "Failed", cls: "err", icon: "✕" };
   if (status === "rejected") return { label: "Rejected", cls: "err", icon: "✕" };
@@ -48,7 +49,7 @@ export function statusMeta(status: string): { label: string; cls: string; icon: 
 function statusDotClass(status: string): string {
   if (status === "running") return "t-dot running";
   if (status === "completed") return "t-dot ok";
-  if (status === "waiting_approval") return "t-dot warn";
+  if (status === "waiting_approval" || status === "rate_limited") return "t-dot warn";
   if (status === "failed" || status === "rejected" || status === "cancelled") return "t-dot err";
   return "t-dot";
 }
@@ -61,6 +62,29 @@ function formatDuration(startMs: number, endMs: number, nowMs: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}m ${s}s`;
+}
+
+function formatCountdown(targetMs: number, nowMs: number): string {
+  if (!targetMs) return "";
+  const rem = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (rem <= 0) return "resuming…";
+  if (rem < 60) return `${rem}s`;
+  const m = Math.floor(rem / 60);
+  const s = rem % 60;
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+function formatUsageLabel(inTok: number, outTok: number, costMicros: number): string {
+  const total = inTok + outTok;
+  if (total <= 0) return "";
+  const tokStr = total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`;
+  if (costMicros > 0) {
+    const usd = costMicros / 1_000_000;
+    return `${tokStr} · $${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
+  }
+  return tokStr;
 }
 
 function TurnDiffDisclosure(props: { diff: string; opId?: string; onRewind: (opId?: string) => void }) {
@@ -156,7 +180,7 @@ export interface ThreadPaneProps {
   onConsumeRight: () => void;
   onExpel: () => void;
   onSpawnRight: () => void;
-  onSpawnSideChat: (prefill?: string) => void;
+  onSpawnSideChat: (prefill?: string, turnContext?: string) => void;
   onMinimizeSideChat?: () => void;
   onRestoreSideChat?: (sideId: string) => void;
   onMinimizeSpecificSideChat?: (sideId: string) => void;
@@ -172,6 +196,7 @@ export interface ThreadPaneProps {
     useWorktree: boolean;
   }) => void;
   onRewind: (opId?: string) => void;
+  onResumeRun: (provider?: string, model?: string) => void;
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onClosePane: () => void;
   onCancel: () => void;
@@ -265,6 +290,22 @@ export function ThreadPane(props: ThreadPaneProps) {
     const first = steps()[0];
     const id = first?.provider || props.defaultProvider;
     return props.providers.find((p) => p.id === id)?.label ?? id;
+  });
+
+  const [copiedTurnId, setCopiedTurnId] = createSignal("");
+  const [switchProv, setSwitchProv] = createSignal("");
+
+  const usageLabel = createMemo(() =>
+    formatUsageLabel(
+      run().input_tokens ?? 0,
+      run().output_tokens ?? 0,
+      run().cost_micros ?? 0,
+    ),
+  );
+
+  const otherAvailableProviders = createMemo(() => {
+    const cur = steps()[0]?.provider || "";
+    return props.providers.filter((p) => p.available && p.id !== cur);
   });
 
   const handleSend = () => {
@@ -673,13 +714,42 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  <Show when={step().error}>
+                  <Show when={step().error && step().status !== "rate_limited"}>
                     <div class="turn-error">{step().error}</div>
                   </Show>
 
                   <Show when={step().output}>
-                    <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
-                      <RichText text={step().output} mono={step().kind === "shell"} />
+                    <div class="turn-output-wrap">
+                      <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
+                        <RichText text={step().output} mono={step().kind === "shell"} />
+                      </div>
+                      <Show when={!props.overviewMode && step().status !== "running"}>
+                        <div class="turn-hover-actions">
+                          <button
+                            type="button"
+                            class="turn-act-btn"
+                            title="Copy response markdown"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(step().output);
+                              setCopiedTurnId(step().step_id);
+                              window.setTimeout(() => {
+                                if (copiedTurnId() === step().step_id) setCopiedTurnId("");
+                              }, 1200);
+                            }}
+                          >
+                            {copiedTurnId() === step().step_id ? "Copied ✓" : "Copy"}
+                          </button>
+                          <button
+                            type="button"
+                            class="turn-act-btn"
+                            title="Branch a Side Chat from this turn"
+                            onClick={() => props.onSpawnSideChat("", step().output.slice(0, 3200))}
+                          >
+                            <IconBranch size={11} />
+                            <span>Side from here</span>
+                          </button>
+                        </div>
+                      </Show>
                     </div>
                   </Show>
 
@@ -694,6 +764,56 @@ export function ThreadPane(props: ThreadPaneProps) {
               );
             }}
           </For>
+
+          {/* Rate-Limit / Usage Exhaustion Auto-Resume Banner */}
+          <Show when={run().status === "rate_limited"}>
+            <div class="rate-limit-card">
+              <div class="rl-head">
+                <span class="status-pill st-warn">Usage Limit Reached</span>
+                <Show when={(run().resume_at ?? 0) > 0}>
+                  <span class="rl-countdown">
+                    Auto-resumes in{" "}
+                    <strong>{formatCountdown(run().resume_at!, props.nowMs)}</strong>
+                  </span>
+                </Show>
+              </div>
+              <div class="rl-msg">
+                {run().rate_limit_msg || "Provider usage window exhausted — duet will automatically resume once reset."}
+              </div>
+              <div class="rl-actions">
+                <button
+                  type="button"
+                  class="primary-btn"
+                  onClick={() => props.onResumeRun()}
+                >
+                  Resume Now
+                </button>
+                <Show when={otherAvailableProviders().length > 0}>
+                  <div class="rl-switch-wrap">
+                    <select
+                      class="rl-select"
+                      value={switchProv() || otherAvailableProviders()[0]?.id || ""}
+                      onChange={(e) => setSwitchProv(e.currentTarget.value)}
+                    >
+                      <For each={otherAvailableProviders()}>
+                        {(p) => <option value={p.id}>Continue on {p.label}</option>}
+                      </For>
+                    </select>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => {
+                        const target = switchProv() || otherAvailableProviders()[0]?.id || "";
+                        if (target) props.onResumeRun(target, "");
+                      }}
+                    >
+                      Switch &amp; Resume
+                    </button>
+                  </div>
+                </Show>
+              </div>
+            </div>
+          </Show>
 
           {/* Inline Collapsible / Expandable Subagent Cards */}
           <Show when={subagents().length > 0}>
@@ -857,6 +977,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                 /
               </button>
               <div class="spacer" />
+              <Show when={usageLabel()}>
+                <span class="usage-pill" title="Estimated session token usage & cost">
+                  {usageLabel()}
+                </span>
+              </Show>
               <button
                 type="submit"
                 class="send-btn"

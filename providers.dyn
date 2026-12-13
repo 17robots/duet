@@ -21,6 +21,20 @@ struct ChatMessage {
   content: []const u8,
 }
 
+struct UsageStats {
+  input_tokens: i64,
+  output_tokens: i64,
+}
+
+struct ClaudeResultStats {
+  total_cost_usd: f64,
+  usage: UsageStats,
+}
+
+struct CodexTurnStats {
+  usage: UsageStats,
+}
+
 struct ChatCompletionRequest {
   model: []const u8,
   messages: []ChatMessage,
@@ -122,6 +136,11 @@ fn handle_claude_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
       strings.push(out, res)
       emit_event(eng, run_id, step_id, "chunk", res)
     }
+    stats := json.unmarshal<ClaudeResultStats>(scratch, trimmed) catch {
+      break ClaudeResultStats{}
+    }
+    cost_m: i64 = #cast(i64, stats.total_cost_usd * 1000000.0)
+    add_run_usage(eng, run_id, stats.usage.input_tokens, stats.usage.output_tokens, cost_m)
   }
 }
 
@@ -182,6 +201,13 @@ fn handle_codex_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line
       emit_event(eng, run_id, step_id, "error", msg)
       if strings.len(out) == 0 { strings.push(out, msg) }
     }
+    return
+  }
+  if bytes.equal(kind, "turn.completed") {
+    tstats := json.unmarshal<CodexTurnStats>(scratch, trimmed) catch {
+      break CodexTurnStats{}
+    }
+    add_run_usage(eng, run_id, tstats.usage.input_tokens, tstats.usage.output_tokens, 0)
     return
   }
   if bytes.equal(kind, "turn.failed") {
@@ -623,14 +649,16 @@ fn run_openai_http_adapter(
 
   req_body := json.marshal<ChatCompletionRequest>(
     arena,
-    ChatCompletionRequest{ model: model, messages: msg_storage[..msg_count], stream: false },
+    ChatCompletionRequest{ model: model, messages: msg_storage[..msg_count], stream: true },
   ) catch {
     return StepOutputResult{ ok: false, error: "failed to encode chat completion request" }
   }
 
-  hdr_storage: [2]http.Header
+  hdr_storage: [3]http.Header
   hdr_count: usize = 0
   hdr_storage[hdr_count] = http.Header{ name: "Content-Type", value: "application/json" }
+  hdr_count += 1
+  hdr_storage[hdr_count] = http.Header{ name: "Accept", value: "text/event-stream, application/json" }
   hdr_count += 1
   if prov.api_key_env.len > 0 {
     key := process.environment_or(arena, prov.api_key_env, "")
@@ -650,11 +678,51 @@ fn run_openai_http_adapter(
     return StepOutputResult{ ok: false, error: strings.format(arena, "HTTP request failed: {}", err) }
   }
   if resp.status < 200 || resp.status >= 300 {
+    err_msg := strings.format(arena, "HTTP {}: {}", resp.status, bytes.trim(resp.body))
+    rl := detect_rate_limit(arena, err_msg, unix_ms())
+    res_at := unix_ms() + 15 * 60 * 1000
+    if rl.limited { res_at = rl.resume_at }
     return StepOutputResult{
       ok: false,
-      error: strings.format(arena, "HTTP {}: {}", resp.status, bytes.trim(resp.body)),
+      error: err_msg,
+      rate_limited: rl.limited || resp.status == 429,
+      resume_at: res_at,
     }
   }
+
+  // Parse OpenAI SSE streaming frames (`data: {...}`) if present; fall back to single JSON payload.
+  if bytes.contains(resp.body, "data: ") {
+    out_b := strings.make_builder(arena, 1024)
+    pos: usize = 0
+    for pos < resp.body.len {
+      nl := bytes.find_byte(resp.body[pos..], '\n') catch (resp.body.len - pos)
+      line := bytes.trim(resp.body[pos..pos + nl])
+      pos += nl
+      if pos < resp.body.len && resp.body[pos] == '\n' { pos += 1 }
+      if !bytes.starts_with(line, "data:") { continue }
+      payload := bytes.trim(line[5..])
+      if payload.len == 0 || bytes.equal(payload, "[DONE]") { continue }
+      frame := json.parse(arena, payload) catch { continue }
+      ch_arr := json.object_get(frame, "choices")
+      if !json.is_array(ch_arr) || json.count(ch_arr) == 0 { continue }
+      c0 := json.at(ch_arr, 0)
+      delta := json.object_get(c0, "delta")
+      tok := json_str(delta, "content")
+      if tok.len > 0 {
+        strings.push(&out_b, tok)
+        emit_event(eng, run_id, step.step_id, "chunk", tok)
+      }
+      rc := json_str(delta, "reasoning_content")
+      if rc.len > 0 {
+        emit_event(eng, run_id, step.step_id, "thought", rc)
+      }
+    }
+    full := strings.bytes(&out_b)
+    if full.len > 0 {
+      return StepOutputResult{ ok: true, output: full }
+    }
+  }
+
   root := json.parse(arena, resp.body) catch {
     return StepOutputResult{ ok: false, error: "invalid JSON response from provider" }
   }
@@ -722,6 +790,18 @@ fn run_mock_adapter(
   if preview.len > 140 {
     preview = preview[..140]
   }
+  // Demo/test hook: simulate hitting a provider usage/rate limit and auto-resuming after reset!
+  low_p := ascii_lower(arena, prompt)
+  if (bytes.contains(low_p, "rate limit") || bytes.contains(low_p, "usage limit")) && step.attempt < 1 {
+    rl_msg := "Usage limit reached for this window — resets in 4 seconds (auto-resume armed)"
+    return StepOutputResult{
+      ok: false,
+      error: rl_msg,
+      rate_limited: true,
+      resume_at: unix_ms() + 4000,
+    }
+  }
+  add_run_usage(eng, run_id, 1420, 385, 8400)
   if bytes.contains(prompt, "subagent") || bytes.contains(prompt, "delegate") {
     cur_run := get_run(eng, arena, run_id) catch {
       break RunRecord{}
@@ -847,23 +927,30 @@ fn execute_step_adapter(
       error: strings.format(arena, "unknown provider `{}`", step.provider),
     }
   }
+  out_res := StepOutputResult{ ok: false, error: strings.format(arena, "unsupported provider kind `{}`", prov.kind) }
   if bytes.equal(prov.kind, "mock") {
-    return run_mock_adapter(arena, eng, run_id, step, rendered_prompt)
+    out_res = run_mock_adapter(arena, eng, run_id, step, rendered_prompt)
+  } else if bytes.equal(prov.kind, "claude-cli") {
+    out_res = run_claude_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "codex-cli") {
+    out_res = run_codex_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "gemini-cli") {
+    out_res = run_gemini_adapter(arena, eng, run_id, step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "openai-http") {
+    out_res = run_openai_http_adapter(arena, eng, run_id, step, &prov, rendered_prompt)
   }
-  if bytes.equal(prov.kind, "claude-cli") {
-    return run_claude_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
+  // Automatically classify usage/rate-limit exhaustion from any adapter output or error text.
+  if !out_res.ok && !out_res.rate_limited {
+    probe_text := out_res.error
+    if probe_text.len == 0 || bytes.contains(probe_text, "exited with") {
+      if out_res.output.len > 0 { probe_text = out_res.output }
+    }
+    rl := detect_rate_limit(arena, probe_text, unix_ms())
+    if rl.limited {
+      out_res.rate_limited = true
+      out_res.resume_at = rl.resume_at
+      out_res.error = rl.message
+    }
   }
-  if bytes.equal(prov.kind, "codex-cli") {
-    return run_codex_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
-  }
-  if bytes.equal(prov.kind, "gemini-cli") {
-    return run_gemini_adapter(arena, eng, run_id, step, &prov, rendered_prompt, cwd)
-  }
-  if bytes.equal(prov.kind, "openai-http") {
-    return run_openai_http_adapter(arena, eng, run_id, step, &prov, rendered_prompt)
-  }
-  return StepOutputResult{
-    ok: false,
-    error: strings.format(arena, "unsupported provider kind `{}`", prov.kind),
-  }
+  return out_res
 }

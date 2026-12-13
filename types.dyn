@@ -76,6 +76,11 @@ struct RunRecord {
   vcs_kind: []const u8,
   effort: []const u8,
   interaction_mode: []const u8,
+  resume_at: i64,
+  rate_limit_msg: []const u8,
+  input_tokens: i64,
+  output_tokens: i64,
+  cost_micros: i64,
   created_at: i64,
   updated_at: i64,
   finished_at: i64,
@@ -196,6 +201,8 @@ struct StepOutputResult {
   ok: bool,
   output: []const u8,
   error: []const u8,
+  rate_limited: bool,
+  resume_at: i64,
 }
 
 struct CreateTerminalRequest {
@@ -540,4 +547,39 @@ struct AppSettings {
   default_mode: []const u8,
   auto_minimize_sides: bool,
   notify_enabled: bool,
+}
+
+struct DiscoveredTool {
+  id: []const u8,
+  name: []const u8,
+  category: []const u8,
+  binary: []const u8,
+  path: []const u8,
+  found: bool,
+  version: []const u8,
+  latest_version: []const u8,
+  update_available: bool,
+  auth_status: []const u8,
+  auth_detail: []const u8,
+  update_cmd: []const u8,
+}
+
+struct DiscoveryResponse {
+  tools: []DiscoveredTool,
+  checked_updates_at: i64,
+}
+
+struct ResumeRunRequest {
+  provider: []const u8,
+  model: []const u8,
+}
+
+struct UpdateToolRequest {
+  id: []const u8,
+}
+
+struct UpdateToolResponse {
+  ok: bool,
+  output: []const u8,
+  error: []const u8,
 }

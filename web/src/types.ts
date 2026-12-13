@@ -54,6 +54,11 @@ export interface RunRecord {
   vcs_kind?: string;
   effort?: string;
   interaction_mode?: string;
+  resume_at?: number;
+  rate_limit_msg?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost_micros?: number;
   created_at: number;
   updated_at: number;
   finished_at: number;
@@ -372,6 +377,26 @@ export interface AppSettings {
   default_mode: string;
   auto_minimize_sides: boolean;
   notify_enabled: boolean;
+}
+
+export interface DiscoveredTool {
+  id: string;
+  name: string;
+  category: "agent" | "vcs" | "tool" | string;
+  binary: string;
+  path: string;
+  found: boolean;
+  version: string;
+  latest_version: string;
+  update_available: boolean;
+  auth_status: "logged_in" | "api_key" | "not_logged_in" | "local" | "not_installed" | string;
+  auth_detail: string;
+  update_cmd: string;
+}
+
+export interface DiscoveryResponse {
+  tools: DiscoveredTool[];
+  checked_updates_at: number;
 }
 
 export interface NiriColumn {

@@ -27,6 +27,7 @@ import type {
   ConfigResponse,
   ConnectionKind,
   ConnectionRecord,
+  DiscoveredTool,
   ProviderStatus,
   ScheduleRecord,
   VcsToolsStatus,
@@ -113,9 +114,12 @@ export function SettingsModal(props: SettingsModalProps) {
     ssh_available: false,
     tailscale_available: false,
   });
-  const [connFilter, setConnFilter] = createSignal<"all" | ConnectionKind>("all");
+  const [connFilter, setConnFilter] = createSignal<"all" | "detected" | ConnectionKind>("all");
   const [addingConn, setAddingConn] = createSignal(false);
   const [testingId, setTestingId] = createSignal("");
+  const [discoveredTools, setDiscoveredTools] = createSignal<DiscoveredTool[]>([]);
+  const [checkingUpdates, setCheckingUpdates] = createSignal(false);
+  const [updatingToolId, setUpdatingToolId] = createSignal("");
 
   // Add Connection Form Fields
   const [cKind, setCKind] = createSignal<ConnectionKind>("provider");
@@ -140,6 +144,54 @@ export function SettingsModal(props: SettingsModalProps) {
       setConnections(res.connections);
       setTools(res.tools);
     } catch {}
+  };
+
+  const loadDiscovery = async (checkUpdates = false) => {
+    if (checkUpdates) setCheckingUpdates(true);
+    try {
+      const res = checkUpdates ? await api.discoveryCheckUpdates() : await api.discovery();
+      setDiscoveredTools(res.tools);
+      if (checkUpdates) {
+        const avail = res.tools.filter((t) => t.update_available).length;
+        setSaveMsg({
+          ok: true,
+          text:
+            avail > 0
+              ? `Found ${avail} tool ${avail === 1 ? "update" : "updates"} available.`
+              : "All discovered binaries are up to date.",
+        });
+      }
+    } catch (err) {
+      if (checkUpdates) {
+        setSaveMsg({
+          ok: false,
+          text: err instanceof Error ? err.message : "Update check failed",
+        });
+      }
+    } finally {
+      if (checkUpdates) setCheckingUpdates(false);
+    }
+  };
+
+  const updateDiscoveredTool = async (id: string) => {
+    setUpdatingToolId(id);
+    setSaveMsg(null);
+    try {
+      const res = await api.discoveryUpdate(id);
+      setSaveMsg({
+        ok: res.ok,
+        text: res.ok ? `Updated ${id} cleanly.` : res.error || `Failed updating ${id}`,
+      });
+      await loadDiscovery(false);
+      await refreshProvidersList();
+    } catch (err) {
+      setSaveMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : "Update failed",
+      });
+    } finally {
+      setUpdatingToolId("");
+    }
   };
 
   const loadAppSettings = async () => {
@@ -191,6 +243,7 @@ export function SettingsModal(props: SettingsModalProps) {
         void loadConfig();
         void loadAppSettings();
         void loadConnections();
+        void loadDiscovery(false);
         void loadSchedules();
       } else {
         setRecordingId(null);
@@ -311,6 +364,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const filteredConnections = createMemo(() => {
     const f = connFilter();
+    if (f === "detected") return [];
     if (f === "all") return connections();
     return connections().filter((c) => c.kind === f);
   });
@@ -470,6 +524,14 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
                   <Show when={tab() === "connections"}>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      disabled={checkingUpdates()}
+                      onClick={() => void loadDiscovery(true)}
+                    >
+                      {checkingUpdates() ? "Checking…" : "Check Updates"}
+                    </button>
                     <button
                       type="button"
                       class="primary-btn"
@@ -971,6 +1033,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     {(
                       [
                         { id: "all", label: "All" },
+                        { id: "detected", label: "Auto-Discovered" },
                         { id: "provider", label: "Providers" },
                         { id: "mcp", label: "MCP Servers" },
                         { id: "remote", label: "Remote Machines" },
@@ -993,6 +1056,72 @@ export function SettingsModal(props: SettingsModalProps) {
                       <span class="tp-tag">SSH ready</span>
                     </Show>
                   </div>
+
+                  {/* Auto-Discovered Binaries, Login Status & Updates */}
+                  <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
+                    <div class="menu-section-label">
+                      Auto-Discovered Binaries · Auth &amp; Updates
+                    </div>
+                    <div class="discovery-grid">
+                      <For
+                        each={discoveredTools().filter((t) => t.found || t.category === "agent")}
+                        keyed={(t) => t.id}
+                      >
+                        {(dt) => {
+                          const authCls = () => {
+                            const st = dt().auth_status;
+                            if (st === "logged_in" || st === "api_key" || st === "local") return "st-ok";
+                            if (st === "not_logged_in") return "st-warn";
+                            return "st-muted";
+                          };
+                          const authText = () => {
+                            const st = dt().auth_status;
+                            if (st === "logged_in") return "Logged in";
+                            if (st === "api_key") return "API key";
+                            if (st === "local") return "Local";
+                            if (st === "not_logged_in") return "Sign in";
+                            return "Not installed";
+                          };
+                          return (
+                            <div class={`discovery-card ${dt().found ? "found" : "missing"}`}>
+                              <div class="discovery-top">
+                                <span class={dt().found ? "t-dot ok" : "t-dot"} />
+                                <strong>{dt().name}</strong>
+                                <Show when={dt().version}>
+                                  <span class="tp-tag">v{dt().version}</span>
+                                </Show>
+                                <span class="spacer" />
+                                <span class={`status-pill ${authCls()}`}>{authText()}</span>
+                              </div>
+                              <div class="discovery-sub" title={dt().path || dt().auth_detail}>
+                                {dt().auth_detail}
+                                <Show when={dt().path}>
+                                  {" · "}
+                                  <span class="discovery-path">{dt().path}</span>
+                                </Show>
+                              </div>
+                              <Show when={dt().update_available}>
+                                <div class="discovery-update-row">
+                                  <span class="tp-tag wt-tag">
+                                    Update: v{dt().version} → v{dt().latest_version}
+                                  </span>
+                                  <span class="spacer" />
+                                  <button
+                                    type="button"
+                                    class="mini-btn active-pill"
+                                    disabled={updatingToolId() === dt().id}
+                                    onClick={() => void updateDiscoveredTool(dt().id)}
+                                  >
+                                    {updatingToolId() === dt().id ? "Updating…" : "Update"}
+                                  </button>
+                                </div>
+                              </Show>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
 
                   {/* Inline Add Connection Drawer */}
                   <Show when={addingConn()}>
