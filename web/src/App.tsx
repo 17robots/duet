@@ -35,6 +35,13 @@ import {
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
+import {
+  type AppearancePrefs,
+  THEMES,
+  applyAppearance,
+  loadAppearance,
+  saveAndApplyAppearance,
+} from "./themes";
 import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
@@ -184,6 +191,16 @@ export function App() {
   const [defaultEffortSetting, setDefaultEffortSetting] = createSignal("");
   const [defaultModeSetting, setDefaultModeSetting] = createSignal("default");
   const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
+  const [appearance, setAppearance] = createSignal<AppearancePrefs>(loadAppearance());
+  applyAppearance(appearance());
+
+  const updateAppearance = (patch: Partial<AppearancePrefs>) => {
+    setAppearance((prev) => {
+      const next = { ...prev, ...patch };
+      saveAndApplyAppearance(next);
+      return next;
+    });
+  };
 
   const updateKeybind = (action: KeybindActionId, chord: string) => {
     setKeybinds((prev) => {
@@ -562,8 +579,24 @@ export function App() {
     } else if (cmd === "overview") {
       setZenFocusMode(false);
       setOverviewMode((v) => !v);
+    } else if (cmd === "theme") {
+      const wanted = arg.trim().toLowerCase();
+      const match = THEMES.find(
+        (t) => t.id === wanted || t.name.toLowerCase().includes(wanted),
+      );
+      if (wanted && match) {
+        updateAppearance({ theme: match.id });
+      } else if (!wanted) {
+        // Cycle to next theme or open Appearance settings
+        const curIdx = THEMES.findIndex((t) => t.id === appearance().theme);
+        const next = THEMES[(curIdx + 1) % THEMES.length];
+        updateAppearance({ theme: next.id });
+      } else {
+        setSettingsTab("appearance");
+        setSettingsOpen(true);
+      }
     } else if (cmd === "settings") {
-      setSettingsTab("projects");
+      setSettingsTab("general");
       setSettingsOpen(true);
     }
   };
@@ -2854,7 +2887,9 @@ export function App() {
         workspaces={workspaces()}
         workspaceDirs={workspaceDirs()}
         keybinds={keybinds()}
+        appearance={appearance()}
         notifyEnabled={notifyEnabled()}
+        onUpdateAppearance={(patch) => updateAppearance(patch)}
         onToggleNotify={(enabled) => {
           setNotifyEnabled(enabled);
           localStorage.setItem("duet.notify", enabled ? "1" : "0");

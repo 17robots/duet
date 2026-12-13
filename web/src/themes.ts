@@ -1,0 +1,129 @@
+export type ThemeId =
+  | "obsidian"
+  | "tokyo-night"
+  | "catppuccin"
+  | "rose-pine"
+  | "nord"
+  | "paper";
+
+export type AccentId = "default" | "sky" | "violet" | "emerald" | "amber" | "rose";
+export type MotionPref = "smooth" | "reduced";
+export type FontScale = "compact" | "default" | "comfortable";
+
+export interface ThemeDef {
+  id: ThemeId;
+  name: string;
+  tagline: string;
+  mode: "dark" | "light";
+  swatches: [string, string, string, string]; // canvas, surface, accent, text
+}
+
+export const THEMES: ThemeDef[] = [
+  {
+    id: "obsidian",
+    name: "Obsidian",
+    tagline: "Deep ink-black · calm ice sky",
+    mode: "dark",
+    swatches: ["#08090c", "#111318", "#7dd3fc", "#eceef2"],
+  },
+  {
+    id: "tokyo-night",
+    name: "Tokyo Night",
+    tagline: "Midnight indigo · electric blue",
+    mode: "dark",
+    swatches: ["#16161e", "#1a1b26", "#7aa2f7", "#c0caf5"],
+  },
+  {
+    id: "catppuccin",
+    name: "Catppuccin Mocha",
+    tagline: "Velvet mocha · soft lavender",
+    mode: "dark",
+    swatches: ["#11111b", "#1e1e2e", "#cba6f7", "#cdd6f4"],
+  },
+  {
+    id: "rose-pine",
+    name: "Rosé Pine",
+    tagline: "Muted pine noir · dusty rose",
+    mode: "dark",
+    swatches: ["#191724", "#1f1d2e", "#ebbcba", "#e0def4"],
+  },
+  {
+    id: "nord",
+    name: "Nordic Frost",
+    tagline: "Arctic polar slate · glacial frost",
+    mode: "dark",
+    swatches: ["#242933", "#2e3440", "#88c0d0", "#eceff4"],
+  },
+  {
+    id: "paper",
+    name: "Daylight Paper",
+    tagline: "Warm daylight · crisp charcoal ink",
+    mode: "light",
+    swatches: ["#f4f5f7", "#ffffff", "#0284c7", "#14171f"],
+  },
+];
+
+export const ACCENTS: Array<{ id: AccentId; label: string; color: string }> = [
+  { id: "default", label: "Theme", color: "linear-gradient(135deg, #7dd3fc, #c084fc)" },
+  { id: "sky", label: "Sky", color: "#7dd3fc" },
+  { id: "violet", label: "Violet", color: "#c084fc" },
+  { id: "emerald", label: "Emerald", color: "#34d399" },
+  { id: "amber", label: "Amber", color: "#fbbf24" },
+  { id: "rose", label: "Rose", color: "#fb7185" },
+];
+
+export interface AppearancePrefs {
+  theme: ThemeId;
+  accent: AccentId;
+  motion: MotionPref;
+  fontScale: FontScale;
+}
+
+const STORAGE_KEY = "duet.appearance.v1";
+
+export function loadAppearance(): AppearancePrefs {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AppearancePrefs>;
+      const validTheme = THEMES.some((t) => t.id === parsed.theme)
+        ? (parsed.theme as ThemeId)
+        : "obsidian";
+      const validAccent = ACCENTS.some((a) => a.id === parsed.accent)
+        ? (parsed.accent as AccentId)
+        : "default";
+      const validMotion: MotionPref = parsed.motion === "reduced" ? "reduced" : "smooth";
+      const validFont: FontScale =
+        parsed.fontScale === "compact" || parsed.fontScale === "comfortable"
+          ? parsed.fontScale
+          : "default";
+      return {
+        theme: validTheme,
+        accent: validAccent,
+        motion: validMotion,
+        fontScale: validFont,
+      };
+    }
+  } catch {}
+  return {
+    theme: "obsidian",
+    accent: "default",
+    motion: "smooth",
+    fontScale: "default",
+  };
+}
+
+export function saveAndApplyAppearance(prefs: AppearancePrefs): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  } catch {}
+  applyAppearance(prefs);
+}
+
+export function applyAppearance(prefs: AppearancePrefs): void {
+  const root = document.documentElement;
+  root.setAttribute("data-theme", prefs.theme);
+  root.setAttribute("data-accent", prefs.accent);
+  root.setAttribute("data-motion", prefs.motion);
+  root.setAttribute("data-font-scale", prefs.fontScale);
+}

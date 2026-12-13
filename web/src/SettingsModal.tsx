@@ -8,7 +8,13 @@ import {
   IconKeyboard,
   IconSettings,
   IconSliders,
+  IconSparkles,
 } from "./icons";
+import {
+  ACCENTS,
+  type AppearancePrefs,
+  THEMES,
+} from "./themes";
 import {
   KEYBIND_DEFS,
   type KeybindActionId,
@@ -28,6 +34,7 @@ import type {
 
 export type SettingsTabId =
   | "general"
+  | "appearance"
   | "projects"
   | "vcs"
   | "connections"
@@ -49,7 +56,9 @@ export interface SettingsModalProps {
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   keybinds: KeybindMap;
+  appearance: AppearancePrefs;
   notifyEnabled: boolean;
+  onUpdateAppearance: (patch: Partial<AppearancePrefs>) => void;
   onToggleNotify: (enabled: boolean) => void;
   onClose: () => void;
   onSetWorkspaceDir: (ws: string, dir: string) => void;
@@ -312,6 +321,10 @@ export function SettingsModal(props: SettingsModalProps) {
       title: "General",
       sub: "Default agent behavior, reasoning effort, interaction mode, and notifications.",
     },
+    appearance: {
+      title: "Appearance & Motion",
+      sub: "Switch themes instantaneously, customize accent color, font scale, and Niri animations.",
+    },
     projects: {
       title: "Workspaces & Projects",
       sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
@@ -358,6 +371,14 @@ export function SettingsModal(props: SettingsModalProps) {
               >
                 <IconSettings size={13} />
                 <span>General</span>
+              </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "appearance" ? "active" : ""}`}
+                onClick={() => setTab("appearance")}
+              >
+                <IconSparkles size={13} />
+                <span>Appearance</span>
               </button>
               <button
                 type="button"
@@ -571,6 +592,159 @@ export function SettingsModal(props: SettingsModalProps) {
                       >
                         {appSettings().auto_minimize_sides ? "Enabled" : "Disabled"}
                       </button>
+                    </div>
+                  </div>
+                </div>
+              </Show>
+
+              {/* Tab 1.5: Appearance & Motion */}
+              <Show when={tab() === "appearance"}>
+                <div class="settings-scroll">
+                  <div class="menu-section-label">Color Theme</div>
+                  <div class="theme-grid">
+                    <For each={THEMES} keyed={(t) => t.id}>
+                      {(th) => {
+                        const active = () => props.appearance.theme === th().id;
+                        return (
+                          <button
+                            type="button"
+                            class={`theme-card ${active() ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ theme: th().id })}
+                          >
+                            <div
+                              class="theme-preview"
+                              style={{ background: th().swatches[0] }}
+                            >
+                              <div
+                                class="theme-prev-col"
+                                style={{
+                                  background: th().swatches[1],
+                                  "border-color":
+                                    th().mode === "light"
+                                      ? "rgba(0,0,0,0.09)"
+                                      : "rgba(255,255,255,0.08)",
+                                }}
+                              >
+                                <span
+                                  class="theme-prev-bar"
+                                  style={{ background: th().swatches[2], width: "42%" }}
+                                />
+                                <span
+                                  class="theme-prev-line"
+                                  style={{ background: th().swatches[3], opacity: 0.72, width: "80%" }}
+                                />
+                                <span
+                                  class="theme-prev-line"
+                                  style={{ background: th().swatches[3], opacity: 0.35, width: "62%" }}
+                                />
+                              </div>
+                              <div
+                                class="theme-prev-col sm"
+                                style={{
+                                  background: th().swatches[1],
+                                  "border-color":
+                                    th().mode === "light"
+                                      ? "rgba(0,0,0,0.09)"
+                                      : "rgba(255,255,255,0.08)",
+                                }}
+                              >
+                                <span
+                                  class="theme-prev-dot"
+                                  style={{ background: th().swatches[2] }}
+                                />
+                                <span
+                                  class="theme-prev-line"
+                                  style={{ background: th().swatches[3], opacity: 0.55, width: "70%" }}
+                                />
+                              </div>
+                            </div>
+                            <div class="theme-card-meta">
+                              <div class="theme-card-top">
+                                <strong>{th().name}</strong>
+                                <span class="tp-tag">{th().mode}</span>
+                              </div>
+                              <div class="theme-card-sub">{th().tagline}</div>
+                            </div>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Accent Color</strong>
+                        <div class="settings-prov-detail">
+                          Override the highlight color used for focused columns, links, and active pills.
+                        </div>
+                      </div>
+                      <div class="accent-row">
+                        <For each={ACCENTS} keyed={(a) => a.id}>
+                          {(acc) => (
+                            <button
+                              type="button"
+                              class={`accent-swatch ${props.appearance.accent === acc().id ? "active" : ""}`}
+                              title={acc().label}
+                              onClick={() => props.onUpdateAppearance({ accent: acc().id })}
+                            >
+                              <span class="accent-dot" style={{ background: acc().color }} />
+                              <span>{acc().label}</span>
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Animations &amp; Motion</strong>
+                        <div class="settings-prov-detail">
+                          Smooth Niri column glides, glass popover springs, and thinking shimmer.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        <button
+                          type="button"
+                          class={`seg-btn ${props.appearance.motion === "smooth" ? "active" : ""}`}
+                          onClick={() => props.onUpdateAppearance({ motion: "smooth" })}
+                        >
+                          Smooth
+                        </button>
+                        <button
+                          type="button"
+                          class={`seg-btn ${props.appearance.motion === "reduced" ? "active" : ""}`}
+                          onClick={() => props.onUpdateAppearance({ motion: "reduced" })}
+                        >
+                          Reduced
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Interface Scale</strong>
+                        <div class="settings-prov-detail">
+                          Adjust text density across threads, diffs, and thought windows.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "compact", label: "Compact" },
+                            { id: "default", label: "Default" },
+                            { id: "comfortable", label: "Comfortable" },
+                          ] as const
+                        ).map((sc) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.fontScale === sc.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ fontScale: sc.id })}
+                          >
+                            {sc.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </div>

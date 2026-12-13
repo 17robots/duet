@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { ActivityWindow } from "./ActivityWindow";
 import { IconBranch, IconChevronDown, IconSparkles } from "./icons";
 import { RichText } from "./markdown";
 import {
@@ -60,43 +61,6 @@ function formatDuration(startMs: number, endMs: number, nowMs: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}m ${s}s`;
-}
-
-function StepActivityDisclosure(props: { events: EventRecord[] }) {
-  const [open, setOpen] = createSignal(false);
-  const summary = createMemo(() => {
-    const evs = props.events;
-    const tools = evs.filter((e) => e.kind === "tool").length;
-    const thoughts = evs.filter((e) => e.kind === "thought").length;
-    const parts: string[] = [];
-    if (tools > 0) parts.push(`${tools} ${tools === 1 ? "tool" : "tools"}`);
-    if (thoughts > 0) parts.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
-    if (parts.length === 0) parts.push(`${evs.length} ${evs.length === 1 ? "event" : "events"}`);
-    return parts.join(" · ");
-  });
-
-  return (
-    <Show when={props.events.length > 0}>
-      <div class="activity-wrap">
-        <button type="button" class="activity-toggle" onClick={() => setOpen((v) => !v)}>
-          <span class={`caret ${open() ? "open" : ""}`}>▸</span>
-          <span>{summary()}</span>
-        </button>
-        <Show when={open()}>
-          <div class="activity-list">
-            <For each={props.events} keyed={(ev) => ev.id}>
-              {(ev) => (
-                <div class={`activity-row kind-${ev().kind}`}>
-                  <span class="activity-kind">{ev().kind}</span>
-                  <span class="activity-text">{ev().text}</span>
-                </div>
-              )}
-            </For>
-          </div>
-        </Show>
-      </div>
-    </Show>
-  );
 }
 
 function TurnDiffDisclosure(props: { diff: string; opId?: string; onRewind: (opId?: string) => void }) {
@@ -663,7 +627,13 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  <StepActivityDisclosure events={stepEvs()} />
+                  <ActivityWindow
+                    events={stepEvs()}
+                    running={step().status === "running"}
+                    startedAt={step().started_at}
+                    finishedAt={step().finished_at}
+                    nowMs={props.nowMs}
+                  />
 
                   <Show when={step().status === "waiting_approval"}>
                     <div class="gate-card">

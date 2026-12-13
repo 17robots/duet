@@ -14,6 +14,7 @@ export type BuiltinSlashCommand =
   | "lab"
   | "focus"
   | "overview"
+  | "theme"
   | "settings"
   | "clear";
 
@@ -35,6 +36,7 @@ export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "lab", name: "lab", desc: "Open Polyglot Code Lab", hint: "Alt+B" },
   { id: "focus", name: "focus", desc: "Toggle single-thread Focus Mode", hint: "Alt+F" },
   { id: "overview", name: "overview", desc: "Toggle Niri Overview", hint: "Alt+O" },
+  { id: "theme", name: "theme", desc: "Switch theme (obsidian, tokyo-night, catppuccin, rose-pine, nord, paper)" },
   { id: "settings", name: "settings", desc: "Open Settings & Keybinds", hint: "Alt+," },
   { id: "clear", name: "clear", desc: "Clear composer text and attached tags" },
 ];

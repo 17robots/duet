@@ -54,6 +54,11 @@ fn handle_claude_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
     ev_type := json_str(ev, "type")
     if bytes.equal(ev_type, "content_block_delta") {
       delta := json.object_get(ev, "delta")
+      thinking := json_str(delta, "thinking")
+      if thinking.len > 0 {
+        emit_event(eng, run_id, step_id, "thought", thinking)
+        return
+      }
       text := json_str(delta, "text")
       if text.len > 0 {
         strings.push(out, text)
@@ -61,10 +66,11 @@ fn handle_claude_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
       }
     } else if bytes.equal(ev_type, "content_block_start") {
       cb := json.object_get(ev, "content_block")
-      if bytes.equal(json_str(cb, "type"), "tool_use") {
+      cb_type := json_str(cb, "type")
+      if bytes.equal(cb_type, "tool_use") {
         name := json_str(cb, "name")
         if name.len > 0 {
-          emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "Using tool: {}", name))
+          emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{}", name))
         }
       }
     }
@@ -78,10 +84,26 @@ fn handle_claude_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
       for i in 0..n {
         item := json.at(content, i)
         item_type := json_str(item, "type")
-        if bytes.equal(item_type, "tool_use") {
+        if bytes.equal(item_type, "thinking") {
+          th := json_str(item, "thinking")
+          if th.len > 0 {
+            emit_event(eng, run_id, step_id, "thought", th)
+          }
+        } else if bytes.equal(item_type, "tool_use") {
           name := json_str(item, "name")
-          if name.len > 0 {
-            emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "Tool call: {}", name))
+          inp := json.object_get(item, "input")
+          cmd_in := json_str(inp, "command")
+          if cmd_in.len > 0 {
+            emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd_in))
+          } else if name.len > 0 {
+            fpath := json_str(inp, "file_path")
+            if fpath.len == 0 { fpath = json_str(inp, "path") }
+            if fpath.len == 0 { fpath = json_str(inp, "pattern") }
+            if fpath.len > 0 {
+              emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{} {}", name, fpath))
+            } else {
+              emit_event(eng, run_id, step_id, "tool", name)
+            }
           }
         } else if bytes.equal(item_type, "text") && strings.len(out) == 0 {
           text := json_str(item, "text")
@@ -131,12 +153,22 @@ fn handle_codex_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line
         strings.push(out, text)
         emit_event(eng, run_id, step_id, "chunk", text)
       }
-    } else if bytes.equal(item_type, "command_execution") {
+    } else if bytes.equal(item_type, "command_execution") && bytes.equal(kind, "item.completed") {
       cmd := json_str(item, "command")
       if cmd.len > 0 {
-        emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "$ {}", cmd))
+        emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
       }
-    } else if bytes.equal(item_type, "reasoning") {
+    } else if bytes.equal(item_type, "file_change") && bytes.equal(kind, "item.completed") {
+      fpath := json_str(item, "path")
+      if fpath.len > 0 {
+        emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "Edit {}", fpath))
+      }
+    } else if bytes.equal(item_type, "mcp_tool_call") && bytes.equal(kind, "item.completed") {
+      tname := json_str(item, "tool")
+      if tname.len > 0 {
+        emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "MCP {}", tname))
+      }
+    } else if bytes.equal(item_type, "reasoning") && bytes.equal(kind, "item.completed") {
       text := json_str(item, "text")
       if text.len > 0 {
         emit_event(eng, run_id, step_id, "thought", text)
@@ -654,7 +686,7 @@ fn run_shell_step(
   }
   sh_bin: []const u8 = sh_found
   if sh_bin.len == 0 { sh_bin = "/bin/sh" }
-  emit_event(eng, run_id, step.step_id, "tool", strings.format(arena, "$ {}", command))
+  emit_event(eng, run_id, step.step_id, "command", strings.format(arena, "$ {}", command))
   argv: [3][]const u8 = [sh_bin, "-c", command]
   return run_streaming_process(arena, eng, run_id, step.step_id, sh_bin, argv[..], cwd, .Plain)
 }
@@ -667,13 +699,21 @@ fn run_mock_adapter(
   prompt: []const u8,
 ) StepOutputResult {
   out := strings.make_builder(arena, 1024)
-  emit_event(eng, run_id, step.step_id, "thought", "Analyzing prompt and upstream context...")
-  time.sleep(160 * time.Millisecond)
+  emit_event(eng, run_id, step.step_id, "thought", "Inspecting workspace structure, VCS state, and recent changes to plan the minimal clean edit.")
+  time.sleep(140 * time.Millisecond)
   if is_run_cancelled(eng, run_id) {
     return StepOutputResult{ ok: false, error: "Cancelled" }
   }
-  emit_event(eng, run_id, step.step_id, "tool", strings.format(arena, "inspect_context(step={})", step.step_id))
-  time.sleep(160 * time.Millisecond)
+  emit_event(eng, run_id, step.step_id, "command", "$ jj status --no-pager")
+  emit_event(eng, run_id, step.step_id, "tool", "Read web/src/ThreadColumn.tsx")
+  time.sleep(140 * time.Millisecond)
+  if is_run_cancelled(eng, run_id) {
+    return StepOutputResult{ ok: false, error: "Cancelled" }
+  }
+  emit_event(eng, run_id, step.step_id, "thought", "Confirmed reactive Solid 2.0 signals and Dyn SQLite WAL store; running compiler and type checks before finalizing.")
+  emit_event(eng, run_id, step.step_id, "command", "$ dyn check . && dyn vet .")
+  emit_event(eng, run_id, step.step_id, "command", "$ cd web && bun run typecheck")
+  time.sleep(120 * time.Millisecond)
   if is_run_cancelled(eng, run_id) {
     return StepOutputResult{ ok: false, error: "Cancelled" }
   }

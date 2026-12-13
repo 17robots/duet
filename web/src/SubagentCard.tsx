@@ -1,4 +1,5 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { Show, createMemo, createSignal } from "solid-js";
+import { ActivityWindow } from "./ActivityWindow";
 import { IconChevronDown, IconSparkles } from "./icons";
 import { RichText } from "./markdown";
 import type { SubagentSummary } from "./types";
@@ -42,7 +43,13 @@ export function SubagentCard(props: SubagentCardProps) {
   });
 
   const activityEvents = createMemo(() =>
-    events().filter((e) => e.kind === "tool" || e.kind === "thought" || e.kind === "info"),
+    events().filter(
+      (e) =>
+        e.kind === "command" ||
+        e.kind === "tool" ||
+        e.kind === "thought" ||
+        e.kind === "info",
+    ),
   );
 
   const outputText = createMemo(() =>
@@ -127,16 +134,14 @@ export function SubagentCard(props: SubagentCardProps) {
           </div>
 
           <Show when={activityEvents().length > 0}>
-            <div class="subagent-activity">
-              <For each={activityEvents().slice(0, 6)} keyed={(e) => e.id}>
-                {(ev) => (
-                  <div class={`activity-row kind-${ev().kind}`}>
-                    <span class="activity-kind">{ev().kind}</span>
-                    <span class="activity-text">{ev().text}</span>
-                  </div>
-                )}
-              </For>
-            </div>
+            <ActivityWindow
+              events={activityEvents()}
+              running={run().status === "running"}
+              startedAt={run().created_at}
+              finishedAt={run().finished_at}
+              nowMs={props.nowMs}
+              compact
+            />
           </Show>
 
           <Show
