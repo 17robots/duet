@@ -724,7 +724,6 @@ fn run_antigravity_adapter(
   args_storage: [36][]const u8
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
-  push_arg(args_storage[..], &argc, "--print")
   push_arg(args_storage[..], &argc, "--output-format")
   push_arg(args_storage[..], &argc, "stream-json")
   if session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
@@ -751,7 +750,8 @@ fn run_antigravity_adapter(
       push_arg(args_storage[..], &argc, extra)
     }
   }
-  push_arg(args_storage[..], &argc, full_prompt)
+  // Attach prompt directly to `--print=...` so Antigravity never misparses adjacent flags or leading dashes.
+  push_arg(args_storage[..], &argc, strings.format(arena, "--print={}", full_prompt))
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Antigravity)
 }
 

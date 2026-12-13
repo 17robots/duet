@@ -164,15 +164,19 @@ fn check_tool_auth(arena: *mem.Arena, id: []const u8, found: bool, bin_path: []c
   }
 
   if bytes.equal(id, "antigravity") {
-    if home.len > 0 && (fs.exists(strings.format(arena, "{}/.gemini/antigravity-cli/jetski_state.pbtxt", home)) ||
-      fs.exists(strings.format(arena, "{}/.gemini/antigravity-cli/settings.json", home)) ||
-      fs.exists(strings.format(arena, "{}/.t3/userdata/providers/antigravity", home))) {
-      return AuthProbe{ status: "logged_in", detail: "Antigravity Google session detected" }
-    }
     if process.environment_or(arena, "AGY_ADC_AUTH", "").len > 0 {
       return AuthProbe{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `agy login` to authenticate" }
+    if bin_path.len > 0 {
+      argv: [3][]const u8 = [bin_path, "login", "--status"]
+      cap := run_lab_cmd(arena, bin_path, argv[..], ".") catch {
+        break process.Captured{}
+      }
+      if cap.exit.code == 0 {
+        return AuthProbe{ status: "logged_in", detail: "Antigravity Google session active" }
+      }
+    }
+    return AuthProbe{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
   }
 
   if bytes.equal(id, "opencode") {
