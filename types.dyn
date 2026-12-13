@@ -63,11 +63,15 @@ struct RunRecord {
   id: []const u8,
   workspace: []const u8,
   workflow_name: []const u8,
+  title: []const u8,
   prompt: []const u8,
   status: []const u8,
   cwd: []const u8,
   session_id: []const u8,
   archived: bool,
+  pinned: bool,
+  settled_at: i64,
+  settle_note: []const u8,
   parent_run_id: []const u8,
   thread_kind: []const u8,
   role: []const u8,
@@ -547,6 +551,7 @@ struct AppSettings {
   default_mode: []const u8,
   auto_minimize_sides: bool,
   notify_enabled: bool,
+  workspace_presets_json: []const u8,
 }
 
 struct DiscoveredTool {
@@ -581,5 +586,151 @@ struct UpdateToolRequest {
 struct UpdateToolResponse {
   ok: bool,
   output: []const u8,
+  error: []const u8,
+}
+
+struct SettleInfoResponse {
+  run_id: []const u8,
+  cwd: []const u8,
+  vcs_kind: []const u8,
+  branch: []const u8,
+  worktree_path: []const u8,
+  has_changes: bool,
+  changed_count: usize,
+  diff_stat: []const u8,
+}
+
+struct SettleRunRequest {
+  note: []const u8,
+  cleanup_worktree: bool,
+  commit_message: []const u8,
+}
+
+struct SettleRunResponse {
+  ok: bool,
+  run_id: []const u8,
+  committed: bool,
+  cleaned: bool,
+  error: []const u8,
+}
+
+struct SettleAllRequest {
+  workspace: []const u8,
+  note: []const u8,
+}
+
+struct SettleAllResponse {
+  ok: bool,
+  settled_count: usize,
+}
+
+struct UpdateRunMetaRequest {
+  title: []const u8,
+  set_title: bool,
+  pinned: bool,
+  set_pinned: bool,
+}
+
+struct ForkRunRequest {
+  step_id: []const u8,
+  workspace: []const u8,
+}
+
+struct CompactRunResponse {
+  ok: bool,
+  run_id: []const u8,
+  summary: []const u8,
+}
+
+struct RunSearchHit {
+  run: RunRecord,
+  snippet: []const u8,
+  match_source: []const u8,
+}
+
+struct RunExportResponse {
+  filename: []const u8,
+  markdown: []const u8,
+}
+
+struct UsageBucket {
+  key: []const u8,
+  runs: i64,
+  input_tokens: i64,
+  output_tokens: i64,
+  cost_micros: i64,
+}
+
+struct UsageSummaryResponse {
+  total_runs: i64,
+  active_runs: i64,
+  settled_runs: i64,
+  input_tokens: i64,
+  output_tokens: i64,
+  cost_micros: i64,
+  by_workspace: []UsageBucket,
+  by_provider: []UsageBucket,
+}
+
+struct VcsShipCheck {
+  name: []const u8,
+  status: []const u8,
+  conclusion: []const u8,
+}
+
+struct VcsShipStatusResponse {
+  is_repo: bool,
+  vcs_kind: []const u8,
+  branch: []const u8,
+  has_changes: bool,
+  changed_count: usize,
+  diff_stat: []const u8,
+  pr_number: []const u8,
+  pr_title: []const u8,
+  pr_url: []const u8,
+  pr_state: []const u8,
+  checks: []VcsShipCheck,
+}
+
+struct VcsCommitRequest {
+  cwd: []const u8,
+  message: []const u8,
+}
+
+struct VcsCommitResponse {
+  ok: bool,
+  vcs_kind: []const u8,
+  output: []const u8,
+  error: []const u8,
+}
+
+struct VcsPrCreateRequest {
+  cwd: []const u8,
+  title: []const u8,
+  body: []const u8,
+  draft: bool,
+  base: []const u8,
+}
+
+struct VcsPrCreateResponse {
+  ok: bool,
+  url: []const u8,
+  output: []const u8,
+  error: []const u8,
+}
+
+struct HandoffRunRequest {
+  connection_id: []const u8,
+}
+
+struct HandoffRunResponse {
+  ok: bool,
+  mode: []const u8,
+  remote_run_id: []const u8,
+  remote_url: []const u8,
+  ssh_target: []const u8,
+  ssh_cwd: []const u8,
+  ssh_cmd: []const u8,
+  detail: []const u8,
   error: []const u8,
 }

@@ -7,6 +7,7 @@ import type {
   JjStatusResponse,
   PrDetailResponse,
   PrListResponse,
+  VcsShipStatusResponse,
 } from "./types";
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
@@ -27,16 +28,91 @@ function classifyDiffLine(line: string): string {
   return "dl-ctx";
 }
 
-function UnifiedDiffView(props: { diff: string }) {
-  const lines = createMemo(() => (props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : []));
+function UnifiedDiffView(props: {
+  diff: string;
+  onCommentLine?: (file: string, lineText: string, note: string) => void;
+}) {
+  const [activeIdx, setActiveIdx] = createSignal<number | null>(null);
+  const [commentText, setCommentText] = createSignal("");
+
+  const parsedLines = createMemo(() => {
+    const raw = props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : [];
+    let currentFile = "";
+    return raw.map((text, idx) => {
+      if (text.startsWith("+++ b/")) currentFile = text.slice(6).trim();
+      else if (text.startsWith("+++ ")) currentFile = text.slice(4).trim();
+      const cls = classifyDiffLine(text);
+      const commentable = cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx";
+      return { idx, text, cls, file: currentFile, commentable };
+    });
+  });
+
+  const submitComment = (file: string, lineText: string) => {
+    const note = commentText().trim();
+    if (!note || !props.onCommentLine) return;
+    props.onCommentLine(file, lineText, note);
+    setCommentText("");
+    setActiveIdx(null);
+  };
+
   return (
     <Show
-      when={lines().length > 0 && props.diff.trim().length > 0}
+      when={parsedLines().length > 0 && props.diff.trim().length > 0}
       fallback={<div class="files-empty">No diff changes to display.</div>}
     >
       <div class="diff-scroll">
-        <For each={lines()}>
-          {(line) => <div class={`diff-line ${classifyDiffLine(line)}`}>{line || " "}</div>}
+        <For each={parsedLines()}>
+          {(row) => (
+            <>
+              <div class={`diff-line ${row.cls} ${row.commentable && props.onCommentLine ? "commentable" : ""}`}>
+                <Show when={row.commentable && props.onCommentLine}>
+                  <button
+                    type="button"
+                    class="diff-comment-btn"
+                    title="Comment on this line & send to agent"
+                    onClick={() => {
+                      if (activeIdx() === row.idx) {
+                        setActiveIdx(null);
+                      } else {
+                        setActiveIdx(row.idx);
+                        setCommentText("");
+                      }
+                    }}
+                  >
+                    +
+                  </button>
+                </Show>
+                <span class="diff-line-text">{row.text || " "}</span>
+              </div>
+              <Show when={activeIdx() === row.idx}>
+                <form
+                  class="diff-inline-comment"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    submitComment(row.file, row.text);
+                  }}
+                >
+                  <input
+                    class="settings-path-input slim"
+                    type="text"
+                    autofocus
+                    placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
+                    value={commentText()}
+                    onInput={(e) => setCommentText(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setActiveIdx(null);
+                    }}
+                  />
+                  <button type="button" class="mini-btn" onClick={() => setActiveIdx(null)}>
+                    Cancel
+                  </button>
+                  <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
+                    Send to Agent
+                  </button>
+                </form>
+              </Show>
+            </>
+          )}
         </For>
       </div>
     </Show>
@@ -73,6 +149,28 @@ export function DiffPane(props: DiffPaneProps) {
   const [prs, setPrs] = createSignal<PrListResponse | null>(null);
   const [selectedPr, setSelectedPr] = createSignal<PrDetailResponse | null>(null);
   const [loading, setLoading] = createSignal(false);
+  const [shipOpen, setShipOpen] = createSignal(false);
+  const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
+  const [shipCommitMsg, setShipCommitMsg] = createSignal("");
+  const [shipPrTitle, setShipPrTitle] = createSignal("");
+  const [shipPrDraft, setShipPrDraft] = createSignal(false);
+  const [shipBusy, setShipBusy] = createSignal(false);
+  const [shipFeedback, setShipFeedback] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+
+  const loadShip = async () => {
+    try {
+      setShipStatus(await api.vcsShipStatus(props.dir));
+    } catch {
+      setShipStatus(null);
+    }
+  };
+
+  const handleLineComment = (file: string, lineText: string, note: string) => {
+    const loc = file || selectedFile() || git()?.branch || "diff";
+    props.onSpawnChatWithPrompt(
+      `Review comment on \`${loc}\`:\n\`\`\`diff\n${lineText}\n\`\`\`\n\n${note}`,
+    );
+  };
 
   const loadJj = async (rev = selectedRev(), autoSwitch = false) => {
     setLoading(true);
@@ -238,6 +336,19 @@ export function DiffPane(props: DiffPaneProps) {
           <div class="tp-actions">
             <button
               type="button"
+              class={`icon-btn ${shipOpen() ? "active" : ""}`}
+              title="Commit changes or open a Pull Request"
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = !shipOpen();
+                setShipOpen(next);
+                if (next) void loadShip();
+              }}
+            >
+              Ship ↗
+            </button>
+            <button
+              type="button"
               class="icon-btn"
               title="Send diff to a coding agent for review"
               onClick={(e) => {
@@ -377,6 +488,163 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </div>
 
+      {/* Inline Ship Bar (Commit / Describe / Open PR + Live CI Checks) */}
+      <Show when={shipOpen() && !props.overviewMode}>
+        <div class="ship-drawer">
+          <div class="ship-drawer-head">
+            <div class="ship-head-left">
+              <strong>Ship</strong>
+              <Show when={shipStatus()?.branch}>
+                <span class="tp-tag">{shipStatus()!.branch}</span>
+              </Show>
+              <Show when={shipStatus()?.has_changes}>
+                <span class="conn-badge warn">{shipStatus()!.changed_count} changed</span>
+              </Show>
+              <Show when={shipStatus()?.pr_number}>
+                <a
+                  class="conn-badge ok ship-pr-link"
+                  href={shipStatus()!.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  PR #{shipStatus()!.pr_number} ↗
+                </a>
+              </Show>
+            </div>
+            <button type="button" class="icon-btn" onClick={() => setShipOpen(false)}>
+              ×
+            </button>
+          </div>
+          <Show when={(shipStatus()?.checks?.length ?? 0) > 0}>
+            <div class="ship-checks-row">
+              <For each={shipStatus()!.checks.slice(0, 6)}>
+                {(chk) => {
+                  const ok = () => chk.conclusion === "SUCCESS" || chk.status === "SUCCESS";
+                  const bad = () =>
+                    chk.conclusion === "FAILURE" ||
+                    chk.conclusion === "ERROR" ||
+                    chk.status === "FAILURE";
+                  return (
+                    <span class={`conn-badge ${ok() ? "ok" : bad() ? "err" : "warn"}`}>
+                      {ok() ? "✓" : bad() ? "✕" : "⋯"} {chk.name || "check"}
+                    </span>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+          <Show when={shipStatus()?.has_changes}>
+            <div class="ship-row">
+              <input
+                class="settings-path-input slim"
+                type="text"
+                placeholder={
+                  shipStatus()?.vcs_kind === "jj"
+                    ? "Describe jj change…"
+                    : "Commit message…"
+                }
+                value={shipCommitMsg()}
+                onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
+              />
+              <button
+                type="button"
+                class="primary-btn"
+                disabled={shipBusy() || !shipCommitMsg().trim()}
+                onClick={async () => {
+                  setShipBusy(true);
+                  setShipFeedback(null);
+                  try {
+                    const res = await api.vcsCommit(props.dir, shipCommitMsg().trim());
+                    setShipFeedback({ ok: res.ok, text: res.ok ? res.output : res.error });
+                    if (res.ok) {
+                      setShipCommitMsg("");
+                      void loadShip();
+                      void loadGit();
+                      void loadJj(selectedRev(), false);
+                    }
+                  } catch (err) {
+                    setShipFeedback({
+                      ok: false,
+                      text: err instanceof Error ? err.message : "Commit failed",
+                    });
+                  } finally {
+                    setShipBusy(false);
+                  }
+                }}
+              >
+                {shipStatus()?.vcs_kind === "jj" ? "Describe" : "Commit"}
+              </button>
+            </div>
+          </Show>
+          <Show when={!shipStatus()?.pr_number}>
+            <div class="ship-row">
+              <input
+                class="settings-path-input slim"
+                type="text"
+                placeholder="Open Pull Request title…"
+                value={shipPrTitle()}
+                onInput={(e) => setShipPrTitle(e.currentTarget.value)}
+              />
+              <label class="settle-check-row compact">
+                <input
+                  type="checkbox"
+                  checked={shipPrDraft()}
+                  onChange={(e) => setShipPrDraft(e.currentTarget.checked)}
+                />
+                <span>Draft</span>
+              </label>
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={shipBusy() || !shipPrTitle().trim()}
+                onClick={async () => {
+                  setShipBusy(true);
+                  setShipFeedback(null);
+                  try {
+                    const res = await api.vcsPrCreate({
+                      cwd: props.dir,
+                      title: shipPrTitle().trim(),
+                      draft: shipPrDraft(),
+                    });
+                    setShipFeedback({
+                      ok: res.ok,
+                      text: res.ok ? "Pull Request created" : res.error,
+                      url: res.url,
+                    });
+                    if (res.ok) {
+                      setShipPrTitle("");
+                      void loadShip();
+                      void loadPrs();
+                    }
+                  } catch (err) {
+                    setShipFeedback({
+                      ok: false,
+                      text: err instanceof Error ? err.message : "PR creation failed",
+                    });
+                  } finally {
+                    setShipBusy(false);
+                  }
+                }}
+              >
+                Open PR ↗
+              </button>
+            </div>
+          </Show>
+          <Show when={shipFeedback()}>
+            {(f) => (
+              <div class={`ship-feedback ${f().ok ? "ok" : "err"}`}>
+                <span>{f().text}</span>
+                <Show when={f().url}>
+                  <a href={f().url} target="_blank" rel="noreferrer">
+                    {f().url} ↗
+                  </a>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </div>
+      </Show>
+
       {/* Tab 0: Jujutsu (jj) Change Graph, Workspaces & Actions */}
       <Show when={tab() === "jj"}>
         <Show
@@ -508,7 +776,7 @@ export function DiffPane(props: DiffPaneProps) {
               </For>
             </div>
 
-            <UnifiedDiffView diff={jj()?.diff ?? ""} />
+            <UnifiedDiffView diff={jj()?.diff ?? ""} onCommentLine={handleLineComment} />
 
             <Show when={(jj()?.workspaces.length ?? 0) > 0}>
               <div class="commits-strip">
@@ -556,7 +824,7 @@ export function DiffPane(props: DiffPaneProps) {
               </div>
             </Show>
 
-            <UnifiedDiffView diff={activeDiffText()} />
+            <UnifiedDiffView diff={activeDiffText()} onCommentLine={handleLineComment} />
 
             <Show when={(git()?.commits.length ?? 0) > 0}>
               <div class="commits-strip">
@@ -612,7 +880,7 @@ export function DiffPane(props: DiffPaneProps) {
                         <RichText text={pr().body} />
                       </div>
                     </Show>
-                    <UnifiedDiffView diff={pr().diff} />
+                    <UnifiedDiffView diff={pr().diff} onCommentLine={handleLineComment} />
                   </div>
                 )}
               </Show>

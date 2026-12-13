@@ -41,11 +41,15 @@ export interface RunRecord {
   id: string;
   workspace: string;
   workflow_name: string;
+  title?: string;
   prompt: string;
   status: string;
   cwd: string;
   session_id: string;
   archived: boolean;
+  pinned?: boolean;
+  settled_at?: number;
+  settle_note?: string;
   parent_run_id?: string;
   thread_kind?: string;
   role?: string;
@@ -377,6 +381,118 @@ export interface AppSettings {
   default_mode: string;
   auto_minimize_sides: boolean;
   notify_enabled: boolean;
+  workspace_presets_json?: string;
+}
+
+export interface WorkspacePreset {
+  dev_cmd: string;
+  preview_url: string;
+}
+
+export interface SettleInfoResponse {
+  run_id: string;
+  cwd: string;
+  vcs_kind: string;
+  branch: string;
+  worktree_path: string;
+  has_changes: boolean;
+  changed_count: number;
+  diff_stat: string;
+}
+
+export interface SettleRunResponse {
+  ok: boolean;
+  run_id: string;
+  committed: boolean;
+  cleaned: boolean;
+  error: string;
+}
+
+export interface SettleAllResponse {
+  ok: boolean;
+  settled_count: number;
+}
+
+export interface CompactRunResponse {
+  ok: boolean;
+  run_id: string;
+  summary: string;
+}
+
+export interface RunSearchHit {
+  run: RunRecord;
+  snippet: string;
+  match_source: string;
+}
+
+export interface RunExportResponse {
+  filename: string;
+  markdown: string;
+}
+
+export interface UsageBucket {
+  key: string;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+}
+
+export interface UsageSummaryResponse {
+  total_runs: number;
+  active_runs: number;
+  settled_runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+  by_workspace: UsageBucket[];
+  by_provider: UsageBucket[];
+}
+
+export interface VcsShipCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+}
+
+export interface VcsShipStatusResponse {
+  is_repo: boolean;
+  vcs_kind: string;
+  branch: string;
+  has_changes: boolean;
+  changed_count: number;
+  diff_stat: string;
+  pr_number: string;
+  pr_title: string;
+  pr_url: string;
+  pr_state: string;
+  checks: VcsShipCheck[];
+}
+
+export interface VcsCommitResponse {
+  ok: boolean;
+  vcs_kind: string;
+  output: string;
+  error: string;
+}
+
+export interface VcsPrCreateResponse {
+  ok: boolean;
+  url: string;
+  output: string;
+  error: string;
+}
+
+export interface HandoffRunResponse {
+  ok: boolean;
+  mode: string;
+  remote_run_id: string;
+  remote_url: string;
+  ssh_target: string;
+  ssh_cwd: string;
+  ssh_cmd: string;
+  detail: string;
+  error: string;
 }
 
 export interface DiscoveredTool {

@@ -6,6 +6,11 @@ import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 export type BuiltinSlashCommand =
   | "side"
   | "delegate"
+  | "settle"
+  | "compact"
+  | "ship"
+  | "fork"
+  | "export"
   | "new"
   | "terminal"
   | "files"
@@ -26,6 +31,11 @@ export interface BuiltinCommandDef {
 }
 
 export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
+  { id: "settle", name: "settle", desc: "Settle this thread, optionally commit & clean up worktree" },
+  { id: "ship", name: "ship", desc: "Commit changes or open a GitHub Pull Request" },
+  { id: "compact", name: "compact", desc: "Compact earlier turns into a concise context summary" },
+  { id: "fork", name: "fork", desc: "Fork a new independent thread from this conversation" },
+  { id: "export", name: "export", desc: "Download thread transcript as Markdown (.md)" },
   { id: "side", name: "side", desc: "Open a Side Chat branched from this thread", hint: "Alt+S" },
   { id: "delegate", name: "delegate", desc: "Spawn a subagent on any provider inside this thread" },
   { id: "new", name: "new", desc: "Open a fresh Chat column right", hint: "Alt+N" },

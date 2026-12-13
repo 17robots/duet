@@ -3,6 +3,7 @@ import type {
   BootstrapResponse,
   CommandInfo,
   CommandReadResponse,
+  CompactRunResponse,
   ConfigResponse,
   ConnectionRecord,
   ConnectionsListResponse,
@@ -11,6 +12,7 @@ import type {
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
+  HandoffRunResponse,
   JjActionResponse,
   JjStatusResponse,
   LabLanguageInfo,
@@ -19,14 +21,23 @@ import type {
   PrListResponse,
   ProviderStatus,
   RunDetailResponse,
+  RunExportResponse,
   RunRecord,
+  RunSearchHit,
   SaveConfigResponse,
   ScheduleRecord,
+  SettleAllResponse,
+  SettleInfoResponse,
+  SettleRunResponse,
   SkillInfo,
   SkillReadResponse,
   TerminalInfo,
   UploadResponse,
+  UsageSummaryResponse,
   ValidateWorkflowResponse,
+  VcsCommitResponse,
+  VcsPrCreateResponse,
+  VcsShipStatusResponse,
   WorkflowFileInfo,
 } from "./types";
 
@@ -143,6 +154,73 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/unarchive`, {
       method: "POST",
       body: "{}",
+    }),
+  settleInfo: (id: string) =>
+    jsonFetch<SettleInfoResponse>(`/api/runs/${encodeURIComponent(id)}/settle-info`),
+  settleRun: (
+    id: string,
+    payload: { note?: string; cleanup_worktree?: boolean; commit_message?: string },
+  ) =>
+    jsonFetch<SettleRunResponse>(`/api/runs/${encodeURIComponent(id)}/settle`, {
+      method: "POST",
+      body: JSON.stringify({
+        note: payload.note ?? "",
+        cleanup_worktree: payload.cleanup_worktree ?? false,
+        commit_message: payload.commit_message ?? "",
+      }),
+    }),
+  settleAll: (workspace = "", note = "") =>
+    jsonFetch<SettleAllResponse>("/api/runs/settle-all", {
+      method: "POST",
+      body: JSON.stringify({ workspace, note }),
+    }),
+  updateRunMeta: (id: string, patch: { title?: string; pinned?: boolean }) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/meta`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: patch.title ?? "",
+        set_title: patch.title !== undefined,
+        pinned: patch.pinned ?? false,
+        set_pinned: patch.pinned !== undefined,
+      }),
+    }),
+  forkRun: (id: string, stepId = "", workspace = "") =>
+    jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ step_id: stepId, workspace }),
+    }),
+  compactRun: (id: string) =>
+    jsonFetch<CompactRunResponse>(`/api/runs/${encodeURIComponent(id)}/compact`, {
+      method: "POST",
+      body: "{}",
+    }),
+  exportRun: (id: string) =>
+    jsonFetch<RunExportResponse>(`/api/runs/${encodeURIComponent(id)}/export`),
+  searchRuns: (q: string) =>
+    jsonFetch<RunSearchHit[]>(`/api/runs/search?q=${encodeURIComponent(q)}`),
+  usageSummary: () => jsonFetch<UsageSummaryResponse>("/api/usage"),
+  vcsShipStatus: (dir = ".") =>
+    jsonFetch<VcsShipStatusResponse>(`/api/vcs/ship-status?dir=${encodeURIComponent(dir)}`),
+  vcsCommit: (cwd: string, message: string) =>
+    jsonFetch<VcsCommitResponse>("/api/vcs/commit", {
+      method: "POST",
+      body: JSON.stringify({ cwd, message }),
+    }),
+  vcsPrCreate: (payload: { cwd: string; title: string; body?: string; draft?: boolean; base?: string }) =>
+    jsonFetch<VcsPrCreateResponse>("/api/vcs/pr-create", {
+      method: "POST",
+      body: JSON.stringify({
+        cwd: payload.cwd,
+        title: payload.title,
+        body: payload.body ?? "",
+        draft: payload.draft ?? false,
+        base: payload.base ?? "",
+      }),
+    }),
+  handoffRun: (id: string, connectionId: string) =>
+    jsonFetch<HandoffRunResponse>(`/api/runs/${encodeURIComponent(id)}/handoff`, {
+      method: "POST",
+      body: JSON.stringify({ connection_id: connectionId }),
     }),
   moveWorkspace: (id: string, workspace: string) =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/workspace`, {

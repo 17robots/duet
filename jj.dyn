@@ -638,3 +638,322 @@ fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
   }
   return out[..idx]
 }
+
+// ============================================================
+// VCS SHIP FLOW (STATUS, COMMIT / DESCRIBE, PR CREATE + CI CHECKS)
+// ============================================================
+struct GhCheckItem {
+  name: []const u8,
+  context: []const u8,
+  status: []const u8,
+  state: []const u8,
+  conclusion: []const u8,
+}
+
+struct GhPrViewJson {
+  number: i64,
+  title: []const u8,
+  url: []const u8,
+  state: []const u8,
+  statusCheckRollup: []GhCheckItem,
+}
+
+fn count_non_empty_lines(raw: []const u8) usize {
+  trimmed := bytes.trim(raw)
+  if trimmed.len == 0 { return 0 }
+  cnt: usize = 0
+  p: usize = 0
+  for p < trimmed.len {
+    nl := bytes.find_byte(trimmed[p..], '\n') catch (trimmed.len - p)
+    line := bytes.trim(trimmed[p..p + nl])
+    if line.len > 0 { cnt += 1 }
+    p += nl
+    if p < trimmed.len && trimmed[p] == '\n' { p += 1 }
+  }
+  return cnt
+}
+
+fn get_vcs_ship_status(arena: *mem.Arena, cwd: []const u8) VcsShipStatusResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  empty_checks: []VcsShipCheck
+  res := VcsShipStatusResponse{ checks: empty_checks }
+
+  jj_root := detect_jj_root(arena, dir)
+  if jj_root.len > 0 {
+    res.is_repo = true
+    res.vcs_kind = "jj"
+    ch_args: [6][]const u8 = ["log", "--no-graph", "-r", "@", "-T", `change_id.short(8) ++ " " ++ bookmarks`]
+    res.branch = first_line_trimmed(run_jj_capture(arena, dir, ch_args[..]))
+    if res.branch.len == 0 { res.branch = "@" }
+    st_args: [2][]const u8 = ["diff", "--summary"]
+    st_out := run_jj_capture(arena, dir, st_args[..])
+    res.changed_count = count_non_empty_lines(st_out)
+    res.has_changes = res.changed_count > 0
+    stat_args: [2][]const u8 = ["diff", "--stat"]
+    res.diff_stat = bytes.trim(run_jj_capture(arena, dir, stat_args[..]))
+  } else {
+    g_chk: [2][]const u8 = ["rev-parse", "--is-inside-work-tree"]
+    if bytes.equal(bytes.trim(run_git_capture(arena, dir, g_chk[..])), "true") {
+      res.is_repo = true
+      res.vcs_kind = "git"
+      br_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
+      res.branch = first_line_trimmed(run_git_capture(arena, dir, br_args[..]))
+      st_args: [2][]const u8 = ["status", "--porcelain"]
+      st_out := run_git_capture(arena, dir, st_args[..])
+      res.changed_count = count_non_empty_lines(st_out)
+      res.has_changes = res.changed_count > 0
+      stat_args: [2][]const u8 = ["diff", "--stat"]
+      res.diff_stat = bytes.trim(run_git_capture(arena, dir, stat_args[..]))
+    }
+  }
+
+  if !res.is_repo { return res }
+
+  // Best-effort live PR + CI check status via `gh pr view`
+  empty_b: []u8
+  gh_bin := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh_bin.len > 0 {
+    argv: [5][]const u8 = [gh_bin, "pr", "view", "--json", "number,title,url,state,statusCheckRollup"]
+    cap := run_lab_cmd(arena, gh_bin, argv[..], dir) catch { return res }
+    if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+      parsed := json.unmarshal<GhPrViewJson>(arena, cap.output) catch { return res }
+      if parsed.number > 0 {
+        res.pr_number = strings.format_i64(arena, parsed.number)
+        res.pr_title = parsed.title
+        res.pr_url = parsed.url
+        res.pr_state = parsed.state
+        if parsed.statusCheckRollup.len > 0 {
+          chk_out := mem.push_array<VcsShipCheck>(arena, parsed.statusCheckRollup.len)
+          for item, i in parsed.statusCheckRollup {
+            cname := item.name
+            if cname.len == 0 { cname = item.context }
+            cst := item.status
+            if cst.len == 0 { cst = item.state }
+            chk_out[i] = VcsShipCheck{
+              name: cname,
+              status: cst,
+              conclusion: item.conclusion,
+            }
+          }
+          res.checks = chk_out
+        }
+      }
+    }
+  }
+  return res
+}
+
+fn run_vcs_commit(arena: *mem.Arena, cwd: []const u8, message: []const u8) VcsCommitResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  msg := bytes.trim(message)
+  if msg.len == 0 {
+    return VcsCommitResponse{ ok: false, error: "Commit message is required" }
+  }
+
+  jj_root := detect_jj_root(arena, dir)
+  if jj_root.len > 0 {
+    d_args: [3][]const u8 = ["describe", "-m", msg]
+    cap := run_jj_raw(arena, dir, d_args[..]) catch err {
+      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: strings.format(arena, "jj describe failed: {}", err) }
+    }
+    if cap.exit.code != 0 {
+      err_s := bytes.trim(cap.errors)
+      if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: err_s }
+    }
+    n_args: [1][]const u8 = ["new"]
+    _ = run_jj_raw(arena, dir, n_args[..]) catch { break process.Captured{} }
+    out := bytes.trim(cap.errors)
+    if out.len == 0 { out = "Described change and started new working copy." }
+    return VcsCommitResponse{ ok: true, vcs_kind: "jj", output: out }
+  }
+
+  empty_b: []u8
+  git_bin := process.find_executable(arena, "git") catch { break empty_b }
+  if git_bin.len == 0 {
+    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: "git not found on PATH" }
+  }
+  add_argv: [3][]const u8 = [git_bin, "add", "-A"]
+  _ = run_lab_cmd(arena, git_bin, add_argv[..], dir) catch { break process.Captured{} }
+
+  cm_argv: [4][]const u8 = [git_bin, "commit", "-m", msg]
+  cap := run_lab_cmd(arena, git_bin, cm_argv[..], dir) catch err {
+    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: strings.format(arena, "git commit failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    err_s := bytes.trim(cap.errors)
+    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: err_s }
+  }
+  out := first_line_trimmed(cap.output)
+  if out.len == 0 { out = "Committed changes cleanly." }
+  return VcsCommitResponse{ ok: true, vcs_kind: "git", output: out }
+}
+
+fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCreateResponse {
+  dir := req.cwd
+  if dir.len == 0 { dir = "." }
+  title := bytes.trim(req.title)
+  if title.len == 0 {
+    return VcsPrCreateResponse{ ok: false, error: "PR title is required" }
+  }
+  empty_b: []u8
+  gh_bin := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh_bin.len == 0 {
+    return VcsPrCreateResponse{ ok: false, error: "GitHub CLI (gh) not found on PATH" }
+  }
+
+  argv: [10][]const u8
+  n: usize = 0
+  argv[n] = gh_bin
+  n += 1
+  argv[n] = "pr"
+  n += 1
+  argv[n] = "create"
+  n += 1
+  argv[n] = "--title"
+  n += 1
+  argv[n] = title
+  n += 1
+  argv[n] = "--body"
+  n += 1
+  argv[n] = req.body
+  n += 1
+  if req.draft {
+    argv[n] = "--draft"
+    n += 1
+  }
+  if bytes.trim(req.base).len > 0 {
+    argv[n] = "--base"
+    n += 1
+    argv[n] = bytes.trim(req.base)
+    n += 1
+  }
+
+  cap := run_lab_cmd(arena, gh_bin, argv[..n], dir) catch err {
+    return VcsPrCreateResponse{ ok: false, error: strings.format(arena, "gh pr create failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    err_s := bytes.trim(cap.errors)
+    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    return VcsPrCreateResponse{ ok: false, error: err_s }
+  }
+  out := bytes.trim(cap.output)
+  url := first_line_trimmed(out)
+  // Find https:// line if output has multiple lines
+  p: usize = 0
+  for p < out.len {
+    nl := bytes.find_byte(out[p..], '\n') catch (out.len - p)
+    line := bytes.trim(out[p..p + nl])
+    if bytes.starts_with(line, "https://") || bytes.starts_with(line, "http://") {
+      url = line
+      break
+    }
+    p += nl
+    if p < out.len && out[p] == '\n' { p += 1 }
+  }
+  return VcsPrCreateResponse{ ok: true, url: url, output: out }
+}
+
+// ============================================================
+// REMOTE MACHINE / PEER HANDOFF
+// ============================================================
+struct RemoteRunCreatedResp {
+  run: RunRecord,
+  run_id: []const u8,
+}
+
+fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, conn: *const ConnectionRecord) HandoffRunResponse {
+  steps := get_run_steps(eng, arena, run.id)
+  b := strings.make_builder(arena, 2048)
+  strings.push(&b, "Continue this handed-off thread from local duet:\n\n")
+  if run.title.len > 0 {
+    strings.push(&b, "Title: ")
+    strings.push(&b, run.title)
+    strings.push(&b, "\n\n")
+  }
+  strings.push(&b, "Original prompt:\n")
+  p_trim := bytes.trim(run.prompt)
+  if p_trim.len > 1200 { p_trim = p_trim[..1200] }
+  strings.push(&b, p_trim)
+  strings.push(&b, "\n")
+  if steps.len > 0 {
+    last := steps[steps.len - 1]
+    if last.output.len > 0 {
+      strings.push(&b, "\nLatest assistant output:\n")
+      out_trim := bytes.trim(last.output)
+      if out_trim.len > 1600 { out_trim = out_trim[..1600] }
+      strings.push(&b, out_trim)
+      strings.push(&b, "\n")
+    }
+  }
+  handoff_prompt := strings.bytes(&b)
+
+  if conn.endpoint.len > 0 {
+    base := bytes.trim(conn.endpoint)
+    if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
+    post_url := strings.format(arena, "{}/api/runs", base)
+    cwd_val := conn.scope
+    if cwd_val.len == 0 || bytes.equal(cwd_val, "global") { cwd_val = "." }
+    payload := CreateRunRequest{
+      workspace: run.workspace,
+      workflow: "quick",
+      prompt: handoff_prompt,
+      provider: eng.config.default_provider,
+      model: "",
+      cwd: cwd_val,
+      effort: run.effort,
+      mode: run.interaction_mode,
+    }
+    empty_b: []u8
+    body := json.marshal<CreateRunRequest>(arena, payload) catch { break empty_b }
+    hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+    pool := http.ClientPool{ timeout_ns: 10 * time.Second }
+    defer http.pool_close(&pool)
+    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], body, 2) catch err {
+      return HandoffRunResponse{
+        ok: false,
+        mode: "peer",
+        error: strings.format(arena, "Remote peer request failed: {}", err),
+      }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      return HandoffRunResponse{
+        ok: false,
+        mode: "peer",
+        error: strings.format(arena, "Remote peer returned HTTP {}", resp.status),
+      }
+    }
+    parsed := json.unmarshal<RemoteRunCreatedResp>(arena, resp.body) catch {
+      break RemoteRunCreatedResp{}
+    }
+    rem_id := parsed.run.id
+    if rem_id.len == 0 { rem_id = parsed.run_id }
+    emit_event(eng, run.id, "", "info", strings.format(arena, "Handed off thread to remote peer {} ({})", conn.name, base))
+    return HandoffRunResponse{
+      ok: true,
+      mode: "peer",
+      remote_run_id: rem_id,
+      remote_url: base,
+      detail: strings.format(arena, "Dispatched to {} ({})", conn.name, base),
+    }
+  }
+
+  if conn.target.len > 0 {
+    rem_cwd := conn.scope
+    if rem_cwd.len == 0 || bytes.equal(rem_cwd, "global") { rem_cwd = "~" }
+    emit_event(eng, run.id, "", "info", strings.format(arena, "Opened SSH handoff to {} ({})", conn.name, conn.target))
+    return HandoffRunResponse{
+      ok: true,
+      mode: "ssh",
+      ssh_target: conn.target,
+      ssh_cwd: rem_cwd,
+      ssh_cmd: strings.format(arena, "cd {} && pwd", rem_cwd),
+      detail: strings.format(arena, "Opening interactive SSH handoff on {} ({})", conn.name, conn.target),
+    }
+  }
+
+  return HandoffRunResponse{ ok: false, error: "Remote connection has neither an endpoint URL nor an SSH target" }
+}

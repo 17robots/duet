@@ -46,13 +46,16 @@ import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
   ColumnWidthPreset,
+  ConnectionRecord,
   EventRecord,
   NiriColumn,
   ProviderStatus,
   RunDetailResponse,
   RunRecord,
   TerminalInfo,
+  UsageSummaryResponse,
   WorkflowFileInfo,
+  WorkspacePreset,
 } from "./types";
 
 const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
@@ -228,6 +231,16 @@ export function App() {
   const [errorToast, setErrorToast] = createSignal("");
   const [nowMs, setNowMs] = createSignal(Date.now());
 
+  // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
+  const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
+  const [settledTab, setSettledTab] = createSignal<"working" | "settled">("settled");
+  const [settledSearch, setSettledSearch] = createSignal("");
+  const [usageOpen, setUsageOpen] = createSignal(false);
+  const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
+  const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
+  const [workspacePresets, setWorkspacePresets] = createSignal<Record<string, WorkspacePreset>>({});
+  const [queuedByRun, setQueuedByRun] = createSignal<Record<string, string[]>>({});
+
   const colElementRefs = new Map<string, HTMLElement>();
 
   const showError = (msg: string) => {
@@ -260,17 +273,24 @@ export function App() {
 
   const validWorkflows = createMemo(() => workflows().filter((w) => w.valid));
 
-  // Global status counts across all open threads so you always see what's running or done!
+  // Global status counts across all open & settled threads
   const globalStatusCounts = createMemo(() => {
     let running = 0;
     let approval = 0;
     let done = 0;
+    let working = 0;
+    let settled = 0;
     let firstRunning: RunRecord | null = null;
     let firstApproval: RunRecord | null = null;
     const seen = new Set<string>();
     for (const r of runs()) {
-      if (seen.has(r.id) || r.archived) continue;
+      if (seen.has(r.id) || r.thread_kind === "subagent") continue;
       seen.add(r.id);
+      if (r.archived) {
+        settled += 1;
+        continue;
+      }
+      working += 1;
       const liveStatus = detailsMap()[r.id]?.run.status ?? r.status;
       if (liveStatus === "running") {
         running += 1;
@@ -282,8 +302,26 @@ export function App() {
         done += 1;
       }
     }
-    return { running, approval, done, firstRunning, firstApproval };
+    return { running, approval, done, working, settled, firstRunning, firstApproval };
   });
+
+  const drawerRuns = createMemo(() => {
+    const q = settledSearch().trim().toLowerCase();
+    const wantSettled = settledTab() === "settled";
+    return runs()
+      .filter((r) => r.thread_kind !== "subagent" && Boolean(r.archived) === wantSettled)
+      .filter((r) => {
+        if (!q) return true;
+        return (
+          (r.title || "").toLowerCase().includes(q) ||
+          (r.prompt || "").toLowerCase().includes(q) ||
+          (r.settle_note || "").toLowerCase().includes(q) ||
+          (r.workspace || "").toLowerCase().includes(q)
+        );
+      });
+  });
+
+  const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
   const glideToColumn = (colId: string) => {
     requestAnimationFrame(() => {
@@ -354,7 +392,12 @@ export function App() {
     }
   };
 
-  const spawnTerminalColumn = async (ws = activeWorkspace(), cwd?: string, sshTarget = "") => {
+  const spawnTerminalColumn = async (
+    ws = activeWorkspace(),
+    cwd?: string,
+    sshTarget = "",
+    initCmd = "",
+  ) => {
     ensureWorkspaceRegistered(ws);
     const dir = cwd ?? workspaceDirOf(ws);
     try {
@@ -379,8 +422,26 @@ export function App() {
       setZenFocusMode(false);
       setWsMenuOpen(false);
       focusColumn(colId, ws);
+      if (initCmd.trim()) {
+        window.setTimeout(() => {
+          void api.terminalInput(info.id, `${initCmd.trim()}\n`).catch(() => {});
+        }, 320);
+      }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to open terminal");
+    }
+  };
+
+  const launchWorkspacePreset = (ws: string, preset: WorkspacePreset) => {
+    ensureWorkspaceRegistered(ws);
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    if (preset.dev_cmd?.trim()) {
+      void spawnTerminalColumn(ws, workspaceDirOf(ws), "", preset.dev_cmd.trim());
+    }
+    if (preset.preview_url?.trim()) {
+      spawnPreviewColumn(ws, preset.preview_url.trim());
     }
   };
 
@@ -847,7 +908,23 @@ export function App() {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+          if (s.workspace_presets_json) {
+            try {
+              const p = JSON.parse(s.workspace_presets_json);
+              if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
+            } catch {}
+          }
         })
+        .catch(() => {});
+      void api
+        .connectionsList()
+        .then((res) =>
+          setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
+        )
+        .catch(() => {});
+      void api
+        .usageSummary()
+        .then((u) => setUsageSummary(u))
         .catch(() => {});
 
       await Promise.all(data.runs.slice(0, 14).map((r) => ensureRunDetail(r.id)));
@@ -934,6 +1011,23 @@ export function App() {
             scheduleRefresh(ev.run_id);
             const rec = runs().find((r) => r.id === ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
+
+            // Auto-dispatch next queued follow-up message when a thread finishes a turn!
+            if (ev.kind === "run_completed") {
+              void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {});
+              const qList = queuedByRun()[ev.run_id];
+              if (qList && qList.length > 0) {
+                const [nextMsg, ...rest] = qList;
+                setQueuedByRun((prev) => ({ ...prev, [ev.run_id]: rest }));
+                const detail = detailsMap()[ev.run_id];
+                const prov = detail?.steps[0]?.provider || defaultProvider();
+                const mod = detail?.steps[0]?.model || "";
+                void api
+                  .steerRun(ev.run_id, nextMsg, prov, mod, detail?.run.effort || "", detail?.run.interaction_mode || "")
+                  .then(() => ensureRunDetail(ev.run_id))
+                  .catch((err) => showError(err.message));
+              }
+            }
             if (
               notifyEnabled() &&
               typeof Notification !== "undefined" &&
@@ -970,6 +1064,14 @@ export function App() {
           return;
         }
         if (e.key === "Escape") {
+          if (settledDrawerOpen()) {
+            setSettledDrawerOpen(false);
+            return;
+          }
+          if (usageOpen()) {
+            setUsageOpen(false);
+            return;
+          }
           if (settingsOpen()) {
             setSettingsOpen(false);
             return;
@@ -1384,6 +1486,177 @@ export function App() {
       setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: false } }));
       showError(err instanceof Error ? err.message : "Failed to start thread");
     }
+  };
+
+  const refreshRunsAndUsage = async () => {
+    try {
+      const [all, u] = await Promise.all([api.runs(), api.usageSummary()]);
+      setRuns(all);
+      syncRunsIntoColumns(all);
+      setUsageSummary(u);
+    } catch {}
+  };
+
+  const settleRunAction = async (
+    runId: string,
+    colId: string,
+    ws: string,
+    payload: { note: string; cleanupWorktree: boolean; commitMessage: string },
+  ) => {
+    const res = await api.settleRun(runId, {
+      note: payload.note,
+      cleanup_worktree: payload.cleanupWorktree,
+      commit_message: payload.commitMessage,
+    });
+    if (!res.ok) throw new Error(res.error || "Failed settling thread");
+    setZenFocusMode(false);
+    // Remove pane from strip locally right away
+    setColumnsByWs((prev) => {
+      const list = (prev[ws] ?? [])
+        .map((c) => (c.id === colId ? { ...c, runIds: c.runIds.filter((x) => x !== runId) } : c))
+        .filter((c) => c.runIds.length > 0);
+      return { ...prev, [ws]: list };
+    });
+    await refreshRunsAndUsage();
+  };
+
+  const settleAllAction = async (ws = activeWorkspace()) => {
+    try {
+      const res = await api.settleAll(ws, "");
+      await refreshRunsAndUsage();
+      showError(
+        res.settled_count > 0
+          ? `Settled ${res.settled_count} finished ${res.settled_count === 1 ? "thread" : "threads"} in /${ws}.`
+          : `No finished unpinned threads to settle in /${ws}.`,
+      );
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Bulk settle failed");
+    }
+  };
+
+  const updateRunMetaAction = (runId: string, patch: { title?: string; pinned?: boolean }) => {
+    setRuns((prev) =>
+      prev.map((r) =>
+        r.id === runId
+          ? {
+              ...r,
+              title: patch.title !== undefined ? patch.title : r.title,
+              pinned: patch.pinned !== undefined ? patch.pinned : r.pinned,
+            }
+          : r,
+      ),
+    );
+    setDetailsMap((prev) => {
+      const cur = prev[runId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [runId]: {
+          ...cur,
+          run: {
+            ...cur.run,
+            title: patch.title !== undefined ? patch.title : cur.run.title,
+            pinned: patch.pinned !== undefined ? patch.pinned : cur.run.pinned,
+          },
+        },
+      };
+    });
+    void api.updateRunMeta(runId, patch).catch((err) => showError(err.message));
+  };
+
+  const forkRunAction = async (runId: string, stepId = "", ws = activeWorkspace()) => {
+    try {
+      const detail = await api.forkRun(runId, stepId, ws);
+      setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
+      setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
+      const newColId = makeColId();
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const pIdx = list.findIndex((c) => c.runIds.includes(runId));
+        const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
+        list.splice(insertAt, 0, {
+          id: newColId,
+          runIds: [detail.run.id],
+          activePane: 0,
+          width: "half",
+        });
+        return { ...prev, [ws]: list };
+      });
+      setZenFocusMode(false);
+      focusColumn(newColId, ws);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to fork thread");
+    }
+  };
+
+  const compactRunAction = async (runId: string) => {
+    try {
+      await api.compactRun(runId);
+      await ensureRunDetail(runId);
+      showError("Compacted earlier turns into a concise context summary.");
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Compact failed");
+    }
+  };
+
+  const exportRunAction = async (runId: string) => {
+    try {
+      const res = await api.exportRun(runId);
+      const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "duet-thread.md";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showError(`Exported ${res.filename}`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Export failed");
+    }
+  };
+
+  const handoffRunAction = async (runId: string, connectionId: string, ws = activeWorkspace()) => {
+    try {
+      const res = await api.handoffRun(runId, connectionId);
+      if (!res.ok) {
+        showError(res.error || "Remote handoff failed");
+        return;
+      }
+      if (res.mode === "ssh" && res.ssh_target) {
+        void spawnTerminalColumn(ws, workspaceDirOf(ws), res.ssh_target, res.ssh_cmd || "");
+      }
+      showError(res.detail || "Thread handed off to remote host.");
+      await ensureRunDetail(runId);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Remote handoff failed");
+    }
+  };
+
+  const enqueueMessage = (runId: string, text: string) => {
+    setQueuedByRun((prev) => ({ ...prev, [runId]: [...(prev[runId] ?? []), text] }));
+  };
+
+  const removeQueuedMessage = (runId: string, index: number) => {
+    setQueuedByRun((prev) => ({
+      ...prev,
+      [runId]: (prev[runId] ?? []).filter((_, i) => i !== index),
+    }));
+  };
+
+  const sendQueuedMessageNow = (runId: string, index: number) => {
+    const list = queuedByRun()[runId] ?? [];
+    const msg = list[index];
+    if (!msg) return;
+    removeQueuedMessage(runId, index);
+    const detail = detailsMap()[runId];
+    const prov = detail?.steps[0]?.provider || defaultProvider();
+    const mod = detail?.steps[0]?.model || "";
+    void api
+      .steerRun(runId, msg, prov, mod, detail?.run.effort || "", detail?.run.interaction_mode || "")
+      .then(() => ensureRunDetail(runId))
+      .catch((err) => showError(err.message));
   };
 
   const jumpToRun = (run: RunRecord) => {
@@ -1946,6 +2219,8 @@ export function App() {
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
                     sideChats={sideChatsForParent(rid())}
+                    remoteConnections={remoteConnections()}
+                    queuedMessages={queuedByRun()[rid()] ?? []}
                     onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
                       focusColumn(col().id, ws());
@@ -2035,6 +2310,15 @@ export function App() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
+                    onSettleRun={(payload) => settleRunAction(rid(), col().id, ws(), payload)}
+                    onUpdateMeta={(patch) => updateRunMetaAction(rid(), patch)}
+                    onForkRun={(stepId) => void forkRunAction(rid(), stepId ?? "", ws())}
+                    onCompactRun={() => void compactRunAction(rid())}
+                    onExportRun={() => void exportRunAction(rid())}
+                    onHandoffRun={(connId) => void handoffRunAction(rid(), connId, ws())}
+                    onQueueMessage={(txt) => enqueueMessage(rid(), txt)}
+                    onRemoveQueued={(idx) => removeQueuedMessage(rid(), idx)}
+                    onSendQueuedNow={(idx) => sendQueuedMessageNow(rid(), idx)}
                     onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, rid(), ws())}
                     onClosePane={() => {
                       setZenFocusMode(false);
@@ -2259,6 +2543,21 @@ export function App() {
             </Show>
           </div>
 
+          {/* One-click Workspace Dev Preset Launcher (when dev_cmd or preview_url is configured) */}
+          <Show when={activeWsPreset()?.dev_cmd || activeWsPreset()?.preview_url}>
+            <button
+              type="button"
+              class="chrome-btn preset-launch-btn"
+              title={`Launch workspace preset: ${[activeWsPreset()?.dev_cmd, activeWsPreset()?.preview_url].filter(Boolean).join(" + ")}`}
+              onClick={() => {
+                const p = activeWsPreset();
+                if (p) launchWorkspacePreset(activeWorkspace(), p);
+              }}
+            >
+              ▶ Launch
+            </button>
+          </Show>
+
           {/* Ambient Live Status Summary across threads */}
           <div class="chrome-status-strip">
             <Show when={globalStatusCounts().running > 0}>
@@ -2296,6 +2595,119 @@ export function App() {
         </div>
 
         <div class="chrome-right">
+          {/* Usage & Spend Analytics Popover */}
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class={`chrome-btn usage-trigger-btn ${usageOpen() ? "active" : ""}`}
+              title="Token usage & spend breakdown across workspaces and providers"
+              onClick={(e) => {
+                e.stopPropagation();
+                setNewMenuOpen(false);
+                setWsMenuOpen(false);
+                const next = !usageOpen();
+                setUsageOpen(next);
+                if (next) void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {});
+              }}
+            >
+              {(() => {
+                const u = usageSummary();
+                const tok = (u?.input_tokens ?? 0) + (u?.output_tokens ?? 0);
+                const usd = (u?.cost_micros ?? 0) / 1_000_000;
+                if (usd > 0) return `$${usd < 0.01 ? usd.toFixed(4) : usd.toFixed(2)}`;
+                if (tok > 0) return tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : `${tok} tok`;
+                return "Usage";
+              })()}
+            </button>
+            <Show when={usageOpen()}>
+              <div
+                class="glass-menu usage-popover"
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <div class="ws-menu-head">
+                  <span class="menu-section-label">Usage &amp; Spend</span>
+                  <span class="tp-tag">
+                    {usageSummary()?.total_runs ?? 0} threads
+                  </span>
+                </div>
+                <div class="usage-kpi-row">
+                  <div class="usage-kpi">
+                    <span class="usage-kpi-val">
+                      {(() => {
+                        const tok = (usageSummary()?.input_tokens ?? 0) + (usageSummary()?.output_tokens ?? 0);
+                        return tok >= 1000 ? `${(tok / 1000).toFixed(1)}k` : String(tok);
+                      })()}
+                    </span>
+                    <span class="usage-kpi-lbl">Total tokens</span>
+                  </div>
+                  <div class="usage-kpi">
+                    <span class="usage-kpi-val">
+                      ${(((usageSummary()?.cost_micros ?? 0) / 1_000_000)).toFixed(3)}
+                    </span>
+                    <span class="usage-kpi-lbl">Est. spend</span>
+                  </div>
+                  <div class="usage-kpi">
+                    <span class="usage-kpi-val">
+                      {usageSummary()?.settled_runs ?? 0}
+                    </span>
+                    <span class="usage-kpi-lbl">Settled</span>
+                  </div>
+                </div>
+                <Show when={(usageSummary()?.by_provider.length ?? 0) > 0}>
+                  <div class="menu-section-label" style="margin-top:4px;">By Provider</div>
+                  <div class="usage-bars">
+                    <For each={usageSummary()!.by_provider.slice(0, 5)}>
+                      {(b) => {
+                        const totalAll = Math.max(
+                          1,
+                          usageSummary()!.by_provider.reduce(
+                            (acc, x) => acc + Math.max(1, x.input_tokens + x.output_tokens || x.runs),
+                            0,
+                          ),
+                        );
+                        const val = b.input_tokens + b.output_tokens;
+                        const pct = Math.min(100, Math.round(((val || b.runs) / totalAll) * 100));
+                        return (
+                          <div class="usage-bar-row">
+                            <div class="usage-bar-top">
+                              <span>{b.key}</span>
+                              <span class="usage-bar-num">
+                                {val > 0 ? `${(val / 1000).toFixed(1)}k` : `${b.runs} runs`}
+                                {b.cost_micros > 0 ? ` · $${(b.cost_micros / 1_000_000).toFixed(3)}` : ""}
+                              </span>
+                            </div>
+                            <div class="usage-bar-track">
+                              <div class="usage-bar-fill" style={{ width: `${Math.max(6, pct)}%` }} />
+                            </div>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+                <Show when={(usageSummary()?.by_workspace.length ?? 0) > 0}>
+                  <div class="menu-section-label" style="margin-top:4px;">By Workspace</div>
+                  <div class="usage-bars">
+                    <For each={usageSummary()!.by_workspace.slice(0, 5)}>
+                      {(b) => {
+                        const val = b.input_tokens + b.output_tokens;
+                        return (
+                          <div class="usage-ws-line">
+                            <span>/ {b.key}</span>
+                            <span class="usage-bar-num">
+                              {b.runs} {b.runs === 1 ? "thread" : "threads"}
+                              {val > 0 ? ` · ${(val / 1000).toFixed(1)}k tok` : ""}
+                            </span>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+          </div>
+
           <Show when={zenFocusMode()}>
             <button
               type="button"
@@ -2492,6 +2904,8 @@ export function App() {
             setWsCreateOpen(false);
           }
           if (newMenuOpen()) setNewMenuOpen(false);
+          if (usageOpen()) setUsageOpen(false);
+          if (settledDrawerOpen()) setSettledDrawerOpen(false);
         }}
       >
         {/* Far-left minimal Niri workspace pills + quick `+` workspace trigger */}
@@ -2571,6 +2985,19 @@ export function App() {
                           <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
                             {ws()}
                           </span>
+                          <Show when={cols().length > 0}>
+                            <button
+                              type="button"
+                              class="ov-sweep-btn"
+                              title={`Settle all finished unpinned threads in /${ws()}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void settleAllAction(ws());
+                              }}
+                            >
+                              ✓ Settle finished
+                            </button>
+                          </Show>
                         </div>
 
                         <div class="ov-strip">
@@ -2785,6 +3212,172 @@ export function App() {
                 </For>
               </div>
             </Show>
+            {/* Bottom-Left Floating T3-Style Working / Settled Drawer */}
+            <div class="settled-dock-anchor">
+              <Show when={settledDrawerOpen()}>
+                <div
+                  class="glass-menu settled-drawer"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <div class="settled-drawer-head">
+                    <div class="segmented-group">
+                      <button
+                        type="button"
+                        class={`seg-btn ${settledTab() === "working" ? "active" : ""}`}
+                        onClick={() => setSettledTab("working")}
+                      >
+                        <span>Working</span>
+                        <span class="seg-count">{globalStatusCounts().working}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={`seg-btn ${settledTab() === "settled" ? "active" : ""}`}
+                        onClick={() => setSettledTab("settled")}
+                      >
+                        <span>Settled</span>
+                        <span class="seg-count">{globalStatusCounts().settled}</span>
+                      </button>
+                    </div>
+                    <Show when={settledTab() === "working" && globalStatusCounts().done > 0}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        title="Settle all completed unpinned threads in this workspace"
+                        onClick={() => void settleAllAction(activeWorkspace())}
+                      >
+                        ✓ Sweep
+                      </button>
+                    </Show>
+                  </div>
+
+                  <input
+                    class="settings-path-input slim"
+                    type="text"
+                    placeholder="Filter threads or settle notes…"
+                    value={settledSearch()}
+                    onInput={(e) => setSettledSearch(e.currentTarget.value)}
+                  />
+
+                  <div class="settled-list">
+                    <For
+                      each={drawerRuns()}
+                      keyed={(r) => r.id}
+                      fallback={
+                        <div class="files-empty" style="padding:16px 8px;">
+                          {settledTab() === "settled"
+                            ? "No settled threads yet. Click Settle on any thread when done."
+                            : "No active threads."}
+                        </div>
+                      }
+                    >
+                      {(r) => {
+                        const title = () => (r().title || "").trim() || r().prompt || r().workflow_name;
+                        return (
+                          <div class="settled-row">
+                            <button
+                              type="button"
+                              class="settled-row-hit"
+                              onClick={() => {
+                                setSettledDrawerOpen(false);
+                                jumpToRun(r());
+                              }}
+                            >
+                              <span
+                                class={
+                                  r().status === "running"
+                                    ? "t-dot running"
+                                    : r().status === "waiting_approval"
+                                      ? "t-dot warn"
+                                      : r().status === "completed"
+                                        ? "t-dot ok"
+                                        : "t-dot"
+                                }
+                              />
+                              <span class="settled-row-copy">
+                                <span class="settled-row-title">
+                                  <Show when={r().pinned}>
+                                    <span class="tp-pin-inline">★</span>
+                                  </Show>
+                                  {title()}
+                                </span>
+                                <span class="settled-row-sub">
+                                  /{r().workspace || "main"}
+                                  <Show when={r().settle_note}> · {r().settle_note}</Show>
+                                </span>
+                              </span>
+                            </button>
+                            <div class="settled-row-acts">
+                              <Show
+                                when={r().archived}
+                                fallback={
+                                  <button
+                                    type="button"
+                                    class="conn-act-btn"
+                                    title="Quick settle thread"
+                                    onClick={() =>
+                                      void api
+                                        .settleRun(r().id, { note: "", cleanup_worktree: false })
+                                        .then(() => refreshRunsAndUsage())
+                                    }
+                                  >
+                                    Settle
+                                  </button>
+                                }
+                              >
+                                <button
+                                  type="button"
+                                  class="conn-act-btn"
+                                  title="Restore thread to workspace strip"
+                                  onClick={() => {
+                                    setSettledDrawerOpen(false);
+                                    jumpToRun(r());
+                                  }}
+                                >
+                                  Restore
+                                </button>
+                              </Show>
+                              <button
+                                type="button"
+                                class="conn-del-btn"
+                                title="Delete thread permanently"
+                                onClick={() =>
+                                  void api.deleteRun(r().id).then(() => refreshRunsAndUsage())
+                                }
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+
+              <button
+                type="button"
+                class={`settled-dock-pill ${settledDrawerOpen() ? "open" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSideDockOpen(false);
+                  setSettledDrawerOpen((v) => !v);
+                }}
+                title="Working & Settled threads drawer"
+              >
+                <span class="settled-dock-grp">
+                  <span class={globalStatusCounts().running > 0 ? "t-dot running" : "t-dot ok"} />
+                  <span>Working</span>
+                  <strong>{globalStatusCounts().working}</strong>
+                </span>
+                <span class="settled-dock-sep" />
+                <span class="settled-dock-grp muted">
+                  <span>Settled</span>
+                  <strong>{globalStatusCounts().settled}</strong>
+                </span>
+              </button>
+            </div>
+
             {/* Floating Side Chats Dock (view, minimize, or restore any side chats cleanly) */}
             <Show when={allWorkspaceSideChats().length > 0}>
               <div class="side-dock-anchor">
@@ -2919,6 +3512,11 @@ export function App() {
           setModalMode("lab");
           setModalOpen(true);
         }}
+        onSettleAll={() => void settleAllAction(activeWorkspace())}
+        onOpenSettledDrawer={() => {
+          setSettledTab("settled");
+          setSettledDrawerOpen(true);
+        }}
       />
 
       <SettingsModal
@@ -2954,10 +3552,23 @@ export function App() {
         onOpenSshTerminal={(target, remotePath) =>
           void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
         }
+        onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
         onSettingsChanged={(s) => {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+          if (s.workspace_presets_json) {
+            try {
+              const p = JSON.parse(s.workspace_presets_json);
+              if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
+            } catch {}
+          }
+          void api
+            .connectionsList()
+            .then((res) =>
+              setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
+            )
+            .catch(() => {});
         }}
       />
 

@@ -70,11 +70,15 @@ fn init_engine(
       id TEXT PRIMARY KEY,
       workspace TEXT NOT NULL DEFAULT 'main',
       workflow_name TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
       prompt TEXT NOT NULL,
       status TEXT NOT NULL,
       cwd TEXT NOT NULL,
       session_id TEXT NOT NULL DEFAULT '',
       archived INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      settled_at INTEGER NOT NULL DEFAULT 0,
+      settle_note TEXT NOT NULL DEFAULT '',
       parent_run_id TEXT NOT NULL DEFAULT '',
       thread_kind TEXT NOT NULL DEFAULT 'main',
       role TEXT NOT NULL DEFAULT '',
@@ -97,8 +101,12 @@ fn init_engine(
   )
   // Safe migrations for existing databases.
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN workspace TEXT NOT NULL DEFAULT 'main';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN title TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN session_id TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN settled_at INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN settle_note TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN parent_run_id TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN thread_kind TEXT NOT NULL DEFAULT 'main';", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN role TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
@@ -328,17 +336,61 @@ fn emit_event(eng: *Engine, run_id: []const u8, step_id: []const u8, kind: []con
   sync.condition_broadcast(&eng.event_cond)
 }
 
+fn derive_auto_title(arena: *mem.Arena, prompt: []const u8, workflow_name: []const u8) []const u8 {
+  raw := bytes.trim(prompt)
+  // Strip leading XML context wrapper tags like <side_chat ...>...</side_chat> or <attached_files ...>
+  for bytes.starts_with(raw, "<") {
+    gt := bytes.find_byte(raw, '>') catch raw.len
+    if gt >= raw.len { break }
+    close_end := bytes.find(raw, "</") catch raw.len
+    if close_end < raw.len {
+      after_close := bytes.find_byte(raw[close_end..], '>') catch raw.len
+      if close_end + after_close < raw.len {
+        raw = bytes.trim(raw[close_end + after_close + 1..])
+        continue
+      }
+    }
+    break
+  }
+  if raw.len == 0 {
+    if workflow_name.len > 0 { return workflow_name }
+    return "New Thread"
+  }
+  nl := bytes.find_byte(raw, '\n') catch raw.len
+  line := bytes.trim(raw[..nl])
+  if line.len == 0 {
+    if workflow_name.len > 0 { return workflow_name }
+    return "New Thread"
+  }
+  if line.len <= 56 {
+    return strings.clone(arena, line)
+  }
+  cut: usize = 56
+  for cut > 28 && line[cut] != ' ' {
+    cut -= 1
+  }
+  if cut <= 28 { cut = 56 }
+  return strings.format(arena, "{}…", bytes.trim(line[..cut]))
+}
+
 fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
+  scratch_title := mem.arena_alloc(0)
+  defer mem.arena_release(scratch_title)
+  auto_title := run.title
+  if bytes.trim(auto_title).len == 0 {
+    auto_title = derive_auto_title(scratch_title, run.prompt, run.workflow_name)
+  }
+
   prep_run := try sqlite.prepare(
     eng.db,
     `INSERT INTO runs(
-      id, workspace, workflow_name, prompt, status, cwd,
+      id, workspace, workflow_name, title, prompt, status, cwd,
       parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
       created_at, updated_at, finished_at, error
-    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`,
+    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
   )
   stmt_run := prep_run.statement
   defer sqlite.finalize(&stmt_run)
@@ -353,6 +405,7 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
     run.id,
     ws,
     run.workflow_name,
+    auto_title,
     run.prompt,
     run.status,
     run.cwd,
@@ -585,14 +638,139 @@ fn set_run_session_id(eng: *Engine, run_id: []const u8, session_id: []const u8) 
 
 fn set_run_archived(eng: *Engine, run_id: []const u8, archived: bool) bool {
   val: i64 = 0
-  if archived { val = 1 }
+  settled_val: i64 = 0
+  now := unix_ms()
+  if archived {
+    val = 1
+    settled_val = now
+  }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET archived = ?1, settled_at = CASE WHEN ?1 = 1 THEN CASE WHEN settled_at > 0 THEN settled_at ELSE ?2 END ELSE 0 END, updated_at = ?3 WHERE id = ?4",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, val, settled_val, now, run_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn settle_run_db(eng: *Engine, run_id: []const u8, note: []const u8) bool {
   now := unix_ms()
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  prep := sqlite.prepare(eng.db, "UPDATE runs SET archived = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET archived = 1, settled_at = ?1, settle_note = ?2, updated_at = ?1 WHERE id = ?3",
+  ) catch { return false }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.run(&stmt, val, now, run_id) catch { return false }
+  sqlite.run(&stmt, now, note, run_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
+fn settle_all_finished_db(eng: *Engine, arena: *mem.Arena, workspace: []const u8, note: []const u8) [][]const u8 {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  ids_buf := mem.push_array<[]const u8>(arena, 128)
+  count: usize = 0
+
+  if workspace.len > 0 {
+    prep_sel := sqlite.prepare(
+      eng.db,
+      `SELECT id FROM runs
+       WHERE archived = 0 AND pinned = 0 AND thread_kind != 'subagent'
+         AND workspace = ?1
+         AND status IN ('completed', 'failed', 'cancelled', 'rejected')`,
+    ) catch {
+      empty: [][]const u8
+      return empty
+    }
+    stmt_sel := prep_sel.statement
+    sqlite.query(&stmt_sel, workspace) catch {
+      sqlite.finalize(&stmt_sel)
+      empty: [][]const u8
+      return empty
+    }
+    for (sqlite.next(&stmt_sel) catch false) && count < 128 {
+      ids_buf[count] = sqlite.text(arena, &stmt_sel, 0)
+      count += 1
+    }
+    sqlite.done(&stmt_sel)
+    sqlite.finalize(&stmt_sel)
+  } else {
+    prep_sel := sqlite.prepare(
+      eng.db,
+      `SELECT id FROM runs
+       WHERE archived = 0 AND pinned = 0 AND thread_kind != 'subagent'
+         AND status IN ('completed', 'failed', 'cancelled', 'rejected')`,
+    ) catch {
+      empty: [][]const u8
+      return empty
+    }
+    stmt_sel := prep_sel.statement
+    sqlite.query(&stmt_sel) catch {
+      sqlite.finalize(&stmt_sel)
+      empty: [][]const u8
+      return empty
+    }
+    for (sqlite.next(&stmt_sel) catch false) && count < 128 {
+      ids_buf[count] = sqlite.text(arena, &stmt_sel, 0)
+      count += 1
+    }
+    sqlite.done(&stmt_sel)
+    sqlite.finalize(&stmt_sel)
+  }
+
+  if count == 0 {
+    empty: [][]const u8
+    return empty
+  }
+
+  prep_upd := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET archived = 1, settled_at = ?1, settle_note = CASE WHEN ?2 != '' THEN ?2 ELSE settle_note END, updated_at = ?1 WHERE id = ?3",
+  ) catch {
+    return ids_buf[..0]
+  }
+  stmt_upd := prep_upd.statement
+  defer sqlite.finalize(&stmt_upd)
+  for i in 0..count {
+    sqlite.run(&stmt_upd, now, note, ids_buf[i]) catch {}
+  }
+  sync.condition_broadcast(&eng.event_cond)
+  return ids_buf[..count]
+}
+
+fn update_run_meta_db(eng: *Engine, run_id: []const u8, req: *const UpdateRunMetaRequest) bool {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  if req.set_title {
+    p1 := sqlite.prepare(eng.db, "UPDATE runs SET title = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+    s1 := p1.statement
+    sqlite.run(&s1, bytes.trim(req.title), now, run_id) catch {
+      sqlite.finalize(&s1)
+      return false
+    }
+    sqlite.finalize(&s1)
+  }
+  if req.set_pinned {
+    pval: i64 = 0
+    if req.pinned { pval = 1 }
+    p2 := sqlite.prepare(eng.db, "UPDATE runs SET pinned = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+    s2 := p2.statement
+    sqlite.run(&s2, pval, now, run_id) catch {
+      sqlite.finalize(&s2)
+      return false
+    }
+    sqlite.finalize(&s2)
+  }
   sync.condition_broadcast(&eng.event_cond)
   return true
 }
@@ -673,28 +851,32 @@ fn read_run_row(arena: *mem.Arena, stmt: *sqlite.Statement) RunRecord {
     id: sqlite.text(arena, stmt, 0),
     workspace: sqlite.text(arena, stmt, 1),
     workflow_name: sqlite.text(arena, stmt, 2),
-    prompt: sqlite.text(arena, stmt, 3),
-    status: sqlite.text(arena, stmt, 4),
-    cwd: sqlite.text(arena, stmt, 5),
-    session_id: sqlite.text(arena, stmt, 6),
-    archived: sqlite.integer(stmt, 7) != 0,
-    parent_run_id: sqlite.text(arena, stmt, 8),
-    thread_kind: sqlite.text(arena, stmt, 9),
-    role: sqlite.text(arena, stmt, 10),
-    worktree_path: sqlite.text(arena, stmt, 11),
-    worktree_branch: sqlite.text(arena, stmt, 12),
-    vcs_kind: sqlite.text(arena, stmt, 13),
-    effort: sqlite.text(arena, stmt, 14),
-    interaction_mode: sqlite.text(arena, stmt, 15),
-    resume_at: sqlite.integer(stmt, 16),
-    rate_limit_msg: sqlite.text(arena, stmt, 17),
-    input_tokens: sqlite.integer(stmt, 18),
-    output_tokens: sqlite.integer(stmt, 19),
-    cost_micros: sqlite.integer(stmt, 20),
-    created_at: sqlite.integer(stmt, 21),
-    updated_at: sqlite.integer(stmt, 22),
-    finished_at: sqlite.integer(stmt, 23),
-    error: sqlite.text(arena, stmt, 24),
+    title: sqlite.text(arena, stmt, 3),
+    prompt: sqlite.text(arena, stmt, 4),
+    status: sqlite.text(arena, stmt, 5),
+    cwd: sqlite.text(arena, stmt, 6),
+    session_id: sqlite.text(arena, stmt, 7),
+    archived: sqlite.integer(stmt, 8) != 0,
+    pinned: sqlite.integer(stmt, 9) != 0,
+    settled_at: sqlite.integer(stmt, 10),
+    settle_note: sqlite.text(arena, stmt, 11),
+    parent_run_id: sqlite.text(arena, stmt, 12),
+    thread_kind: sqlite.text(arena, stmt, 13),
+    role: sqlite.text(arena, stmt, 14),
+    worktree_path: sqlite.text(arena, stmt, 15),
+    worktree_branch: sqlite.text(arena, stmt, 16),
+    vcs_kind: sqlite.text(arena, stmt, 17),
+    effort: sqlite.text(arena, stmt, 18),
+    interaction_mode: sqlite.text(arena, stmt, 19),
+    resume_at: sqlite.integer(stmt, 20),
+    rate_limit_msg: sqlite.text(arena, stmt, 21),
+    input_tokens: sqlite.integer(stmt, 22),
+    output_tokens: sqlite.integer(stmt, 23),
+    cost_micros: sqlite.integer(stmt, 24),
+    created_at: sqlite.integer(stmt, 25),
+    updated_at: sqlite.integer(stmt, 26),
+    finished_at: sqlite.integer(stmt, 27),
+    error: sqlite.text(arena, stmt, 28),
   }
 }
 
@@ -703,7 +885,8 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoE
   defer sync.unlock(&eng.lock)
   prep := try sqlite.prepare(
     eng.db,
-    `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
+    `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
+            pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
@@ -719,7 +902,7 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoE
 fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM runs ORDER BY created_at DESC LIMIT ?1)") catch {
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1)") catch {
     empty: []RunRecord
     return empty
   }
@@ -736,11 +919,12 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
   rows := mem.push_array<RunRecord>(arena, total)
   prep := sqlite.prepare(
     eng.db,
-    `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
+    `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
+            pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
-     FROM runs ORDER BY created_at DESC LIMIT ?1`,
+     FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
   ) catch {
     empty: []RunRecord
     return empty
@@ -780,7 +964,8 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: []const u8) []Run
   rows := mem.push_array<RunRecord>(arena, total)
   prep := sqlite.prepare(
     eng.db,
-    `SELECT id, workspace, workflow_name, prompt, status, cwd, session_id, archived,
+    `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
+            pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error
@@ -1358,6 +1543,7 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     default_mode: get_setting_raw(eng, arena, "default_mode", "default"),
     auto_minimize_sides: bytes.equal(get_setting_raw(eng, arena, "auto_minimize_sides", "false"), "true"),
     notify_enabled: bytes.equal(get_setting_raw(eng, arena, "notify_enabled", "false"), "true"),
+    workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
   }
 }
 
@@ -1369,6 +1555,9 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   if s.default_mode.len > 0 { set_setting_raw(eng, "default_mode", s.default_mode) }
   if s.auto_minimize_sides { set_setting_raw(eng, "auto_minimize_sides", "true") } else { set_setting_raw(eng, "auto_minimize_sides", "false") }
   if s.notify_enabled { set_setting_raw(eng, "notify_enabled", "true") } else { set_setting_raw(eng, "notify_enabled", "false") }
+  if s.workspace_presets_json.len > 0 {
+    set_setting_raw(eng, "workspace_presets_json", s.workspace_presets_json)
+  }
 }
 
 // ============================================================
@@ -1478,4 +1667,415 @@ fn add_run_usage(eng: *Engine, run_id: []const u8, in_tok: i64, out_tok: i64, co
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, in_tok, out_tok, cost_micros, run_id) catch {}
+}
+
+// ============================================================
+// FULL-TEXT SEARCH, FORK, COMPACT, EXPORT & USAGE ANALYTICS
+// ============================================================
+fn make_snippet(arena: *mem.Arena, text: []const u8, q_lower: []const u8) []const u8 {
+  clean := bytes.trim(text)
+  if clean.len == 0 { return "" }
+  // Lowercase scan up to first 4KB
+  scan_len := clean.len
+  if scan_len > 4096 { scan_len = 4096 }
+  low := mem.push_bytes(arena, scan_len)
+  for i in 0..scan_len {
+    c := clean[i]
+    if c >= 'A' && c <= 'Z' { low[i] = c + 32 } else { low[i] = c }
+  }
+  pos := bytes.find(low, q_lower) catch 0
+  start: usize = 0
+  if pos > 32 { start = pos - 32 }
+  end := start + 140
+  if end > clean.len { end = clean.len }
+  sub := mem.push_bytes(arena, end - start)
+  for i in 0..(end - start) {
+    ch := clean[start + i]
+    if ch == '\n' || ch == '\r' || ch == '\t' { sub[i] = ' ' } else { sub[i] = ch }
+  }
+  prefix: []const u8 = ""
+  suffix: []const u8 = ""
+  if start > 0 { prefix = "…" }
+  if end < clean.len { suffix = "…" }
+  return strings.format(arena, "{}{}{}", prefix, bytes.trim(sub), suffix)
+}
+
+fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: []const u8, limit: usize) []RunSearchHit {
+  q := bytes.trim(raw_query)
+  if q.len == 0 {
+    empty: []RunSearchHit
+    return empty
+  }
+  q_low := mem.push_bytes(arena, q.len)
+  for i in 0..q.len {
+    c := q[i]
+    if c >= 'A' && c <= 'Z' { q_low[i] = c + 32 } else { q_low[i] = c }
+  }
+  pattern := strings.format(arena, "%{}%", q)
+
+  max_hits := limit
+  if max_hits == 0 || max_hits > 40 { max_hits = 25 }
+  hits := mem.push_array<RunSearchHit>(arena, max_hits)
+  hit_cnt: usize = 0
+
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
+            r.pinned, r.settled_at, r.settle_note,
+            r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
+            r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
+            r.created_at, r.updated_at, r.finished_at, r.error,
+            COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1) LIMIT 1), '') AS matched_step
+     FROM runs r
+     WHERE r.thread_kind != 'subagent'
+       AND (r.title LIKE ?1 OR r.prompt LIKE ?1 OR r.settle_note LIKE ?1
+            OR EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1)))
+     ORDER BY r.pinned DESC, r.updated_at DESC
+     LIMIT ?2`,
+  ) catch {
+    empty: []RunSearchHit
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, pattern, #cast(i64, max_hits)) catch {
+    empty: []RunSearchHit
+    return empty
+  }
+  defer sqlite.done(&stmt)
+
+  for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
+    run := read_run_row(arena, &stmt)
+    matched_step := sqlite.text(arena, &stmt, 29)
+    src: []const u8 = "prompt"
+    snip := make_snippet(arena, run.prompt, q_low)
+    if matched_step.len > 0 {
+      src = "transcript"
+      snip = make_snippet(arena, matched_step, q_low)
+    } else if run.settle_note.len > 0 {
+      note_snip := make_snippet(arena, run.settle_note, q_low)
+      if note_snip.len > 0 {
+        src = "settle_note"
+        snip = note_snip
+      }
+    }
+    hits[hit_cnt] = RunSearchHit{
+      run: run,
+      snippet: snip,
+      match_source: src,
+    }
+    hit_cnt += 1
+  }
+  return hits[..hit_cnt]
+}
+
+fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: []const u8, up_to_step_id: []const u8, target_ws: []const u8) []const u8!io.IoErr {
+  src_run := try get_run(eng, arena, src_run_id)
+  src_steps := get_run_steps(eng, arena, src_run_id)
+
+  // Determine how many steps to carry over
+  keep_count: usize = src_steps.len
+  if up_to_step_id.len > 0 {
+    for st, i in src_steps {
+      if bytes.equal(st.step_id, up_to_step_id) {
+        keep_count = i + 1
+        break
+      }
+    }
+  }
+
+  new_id := next_run_id(eng, arena)
+  now := unix_ms()
+  ws := target_ws
+  if ws.len == 0 { ws = src_run.workspace }
+  base_title := src_run.title
+  if base_title.len == 0 { base_title = derive_auto_title(arena, src_run.prompt, src_run.workflow_name) }
+  fork_title := strings.format(arena, "Fork: {}", base_title)
+
+  cloned_steps := mem.push_array<StepRecord>(arena, keep_count)
+  for i in 0..keep_count {
+    st := src_steps[i]
+    st.run_id = new_id
+    if bytes.equal(st.status, "running") || bytes.equal(st.status, "pending") {
+      st.status = "completed"
+    }
+    cloned_steps[i] = st
+  }
+
+  new_run := RunRecord{
+    id: new_id,
+    workspace: ws,
+    workflow_name: src_run.workflow_name,
+    title: fork_title,
+    prompt: src_run.prompt,
+    status: "completed",
+    cwd: src_run.cwd,
+    session_id: "",
+    archived: false,
+    pinned: false,
+    settled_at: 0,
+    settle_note: "",
+    parent_run_id: src_run.id,
+    thread_kind: "main",
+    role: "",
+    worktree_path: "",
+    worktree_branch: "",
+    vcs_kind: src_run.vcs_kind,
+    effort: src_run.effort,
+    interaction_mode: src_run.interaction_mode,
+    created_at: now,
+    updated_at: now,
+    finished_at: now,
+    error: "",
+  }
+  try insert_run(eng, new_run, cloned_steps[..])
+  emit_event(eng, new_id, "", "info", strings.format(arena, "Forked from {} ({} turns)", base_title, keep_count))
+  return new_id
+}
+
+fn compact_run_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8) CompactRunResponse!io.IoErr {
+  run := try get_run(eng, arena, run_id)
+  steps := get_run_steps(eng, arena, run_id)
+
+  b := strings.make_builder(arena, 2048)
+  strings.push(&b, "### Compacted Context Summary\n\n")
+  if run.title.len > 0 {
+    strings.push(&b, "**Thread:** ")
+    strings.push(&b, run.title)
+    strings.push(&b, "\n\n")
+  }
+  turn_num: usize = 0
+  for st in steps {
+    turn_num += 1
+    strings.push(&b, strings.format(arena, "- **Turn {} ({})**: ", turn_num, st.title))
+    p_snip := bytes.trim(st.prompt)
+    if p_snip.len > 140 { p_snip = p_snip[..140] }
+    strings.push(&b, p_snip)
+    if st.output.len > 0 {
+      out_snip := bytes.trim(st.output)
+      if out_snip.len > 260 { out_snip = out_snip[..260] }
+      strings.push(&b, " → ")
+      strings.push(&b, out_snip)
+    }
+    strings.push(&b, "\n")
+  }
+  summary := strings.bytes(&b)
+
+  // Replace earlier completed turns with a single compacted summary step and clear CLI session_id
+  // so the next turn starts with fresh context seeded by the compact summary.
+  now := unix_ms()
+  prov := eng.config.default_provider
+  model: []const u8 = ""
+  if steps.len > 0 {
+    last := steps[steps.len - 1]
+    if last.provider.len > 0 { prov = last.provider }
+    model = last.model
+  }
+
+  sync.lock(&eng.lock)
+  p_del := sqlite.prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1") catch {
+    sync.unlock(&eng.lock)
+    fail .InvalidInput
+  }
+  s_del := p_del.statement
+  sqlite.run(&s_del, run_id) catch {}
+  sqlite.finalize(&s_del)
+
+  p_ins := sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, 'compact_0', 'Compacted Context', 'agent', ?2, ?3, '[]', '/compact', '', '', 'completed', 0, 1, 0, 1, ?4, '', ?5, ?5, 0)`,
+  ) catch {
+    sync.unlock(&eng.lock)
+    fail .InvalidInput
+  }
+  s_ins := p_ins.statement
+  sqlite.run(&s_ins, run_id, prov, model, summary, now) catch {}
+  sqlite.finalize(&s_ins)
+
+  p_upd := sqlite.prepare(eng.db, "UPDATE runs SET session_id = '', updated_at = ?1 WHERE id = ?2") catch {
+    sync.unlock(&eng.lock)
+    fail .InvalidInput
+  }
+  s_upd := p_upd.statement
+  sqlite.run(&s_upd, now, run_id) catch {}
+  sqlite.finalize(&s_upd)
+  sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+
+  emit_event(eng, run_id, "compact_0", "info", strings.format(arena, "Compacted {} turns into a fresh context summary", steps.len))
+  return CompactRunResponse{ ok: true, run_id: run_id, summary: summary }
+}
+
+fn build_run_markdown_export(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunExportResponse!io.IoErr {
+  run := try get_run(eng, arena, run_id)
+  steps := get_run_steps(eng, arena, run_id)
+
+  title := run.title
+  if title.len == 0 { title = derive_auto_title(arena, run.prompt, run.workflow_name) }
+
+  b := strings.make_builder(arena, 4096)
+  strings.push(&b, "# ")
+  strings.push(&b, title)
+  strings.push(&b, "\n\n")
+  strings.push(&b, strings.format(arena, "- **Workspace:** `/{}`\n", run.workspace))
+  strings.push(&b, strings.format(arena, "- **Status:** `{}`\n", run.status))
+  if run.cwd.len > 0 {
+    strings.push(&b, strings.format(arena, "- **Directory:** `{}`\n", run.cwd))
+  }
+  if run.worktree_branch.len > 0 {
+    strings.push(&b, strings.format(arena, "- **Branch / Workspace:** `{}`\n", run.worktree_branch))
+  }
+  if run.settle_note.len > 0 {
+    strings.push(&b, strings.format(arena, "- **Settle Note:** {}\n", run.settle_note))
+  }
+  if run.input_tokens + run.output_tokens > 0 {
+    strings.push(&b, strings.format(arena, "- **Tokens:** {} in / {} out\n", run.input_tokens, run.output_tokens))
+  }
+  strings.push(&b, "\n---\n\n")
+
+  for st, i in steps {
+    strings.push(&b, strings.format(arena, "## Turn {} — {}\n\n", i + 1, st.title))
+    if st.prompt.len > 0 {
+      strings.push(&b, "### Prompt\n\n")
+      strings.push(&b, st.prompt)
+      strings.push(&b, "\n\n")
+    }
+    if st.output.len > 0 {
+      strings.push(&b, "### Response\n\n")
+      strings.push(&b, st.output)
+      strings.push(&b, "\n\n")
+    }
+    if st.diff_snapshot.len > 0 {
+      strings.push(&b, "<details><summary>Turn Diff</summary>\n\n```diff\n")
+      strings.push(&b, st.diff_snapshot)
+      strings.push(&b, "\n```\n</details>\n\n")
+    }
+  }
+
+  // Build safe filename slug
+  slug := mem.push_bytes(arena, 40)
+  slen: usize = 0
+  for i in 0..title.len {
+    if slen >= 36 { break }
+    c := title[i]
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+      slug[slen] = c
+      slen += 1
+    } else if c >= 'A' && c <= 'Z' {
+      slug[slen] = c + 32
+      slen += 1
+    } else if slen > 0 && slug[slen - 1] != '-' {
+      slug[slen] = '-'
+      slen += 1
+    }
+  }
+  if slen == 0 {
+    return RunExportResponse{ filename: "duet-thread.md", markdown: strings.bytes(&b) }
+  }
+  return RunExportResponse{
+    filename: strings.format(arena, "{}.md", slug[..slen]),
+    markdown: strings.bytes(&b),
+  }
+}
+
+fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  res := UsageSummaryResponse{}
+
+  // Overall totals
+  p_tot := sqlite.prepare(
+    eng.db,
+    `SELECT COUNT(*),
+            SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN archived = 1 THEN 1 ELSE 0 END),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(cost_micros), 0)
+     FROM runs WHERE thread_kind != 'subagent'`,
+  ) catch { return res }
+  s_tot := p_tot.statement
+  if sqlite.first(&s_tot) catch false {
+    res.total_runs = sqlite.integer(&s_tot, 0)
+    res.active_runs = sqlite.integer(&s_tot, 1)
+    res.settled_runs = sqlite.integer(&s_tot, 2)
+    res.input_tokens = sqlite.integer(&s_tot, 3)
+    res.output_tokens = sqlite.integer(&s_tot, 4)
+    res.cost_micros = sqlite.integer(&s_tot, 5)
+  }
+  sqlite.finalize(&s_tot)
+
+  // By workspace
+  ws_buf := mem.push_array<UsageBucket>(arena, 32)
+  ws_cnt: usize = 0
+  p_ws := sqlite.prepare(
+    eng.db,
+    `SELECT workspace, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_micros), 0)
+     FROM runs WHERE thread_kind != 'subagent'
+     GROUP BY workspace
+     ORDER BY COALESCE(SUM(cost_micros), 0) DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, COUNT(*) DESC
+     LIMIT 32`,
+  ) catch {
+    res.by_workspace = ws_buf[..0]
+    return res
+  }
+  s_ws := p_ws.statement
+  sqlite.query(&s_ws) catch {}
+  for (sqlite.next(&s_ws) catch false) && ws_cnt < 32 {
+    ws_buf[ws_cnt] = UsageBucket{
+      key: sqlite.text(arena, &s_ws, 0),
+      runs: sqlite.integer(&s_ws, 1),
+      input_tokens: sqlite.integer(&s_ws, 2),
+      output_tokens: sqlite.integer(&s_ws, 3),
+      cost_micros: sqlite.integer(&s_ws, 4),
+    }
+    ws_cnt += 1
+  }
+  sqlite.done(&s_ws)
+  sqlite.finalize(&s_ws)
+  res.by_workspace = ws_buf[..ws_cnt]
+
+  // By provider (using first step's provider per run)
+  prov_buf := mem.push_array<UsageBucket>(arena, 32)
+  prov_cnt: usize = 0
+  p_pr := sqlite.prepare(
+    eng.db,
+    `SELECT COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown') AS prov,
+            COUNT(*),
+            COALESCE(SUM(r.input_tokens), 0),
+            COALESCE(SUM(r.output_tokens), 0),
+            COALESCE(SUM(r.cost_micros), 0)
+     FROM runs r WHERE r.thread_kind != 'subagent'
+     GROUP BY prov
+     ORDER BY COALESCE(SUM(r.cost_micros), 0) DESC, (COALESCE(SUM(r.input_tokens), 0) + COALESCE(SUM(r.output_tokens), 0)) DESC, COUNT(*) DESC
+     LIMIT 32`,
+  ) catch {
+    res.by_provider = prov_buf[..0]
+    return res
+  }
+  s_pr := p_pr.statement
+  sqlite.query(&s_pr) catch {}
+  for (sqlite.next(&s_pr) catch false) && prov_cnt < 32 {
+    prov_buf[prov_cnt] = UsageBucket{
+      key: sqlite.text(arena, &s_pr, 0),
+      runs: sqlite.integer(&s_pr, 1),
+      input_tokens: sqlite.integer(&s_pr, 2),
+      output_tokens: sqlite.integer(&s_pr, 3),
+      cost_micros: sqlite.integer(&s_pr, 4),
+    }
+    prov_cnt += 1
+  }
+  sqlite.done(&s_pr)
+  sqlite.finalize(&s_pr)
+  res.by_provider = prov_buf[..prov_cnt]
+
+  return res
 }

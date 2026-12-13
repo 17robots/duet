@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
-import { IconBranch, IconChevronDown, IconSparkles } from "./icons";
+import { api } from "./api";
+import { IconBranch, IconCheck, IconChevronDown, IconGitPr, IconSparkles } from "./icons";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
@@ -12,9 +13,12 @@ import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { SubagentCard } from "./SubagentCard";
 import type {
   ColumnWidthPreset,
+  ConnectionRecord,
   EventRecord,
   ProviderStatus,
   RunDetailResponse,
+  SettleInfoResponse,
+  VcsShipStatusResponse,
   WorkflowFileInfo,
 } from "./types";
 
@@ -174,6 +178,8 @@ export interface ThreadPaneProps {
   defaultProvider: string;
   sideOf?: { parentRunId: string; parentTitle: string } | null;
   sideChats?: SideChatSummaryItem[];
+  remoteConnections?: ConnectionRecord[];
+  queuedMessages?: string[];
   onFocus: () => void;
   onToggleZenFocus: () => void;
   onCycleWidth: () => void;
@@ -197,6 +203,15 @@ export interface ThreadPaneProps {
   }) => void;
   onRewind: (opId?: string) => void;
   onResumeRun: (provider?: string, model?: string) => void;
+  onSettleRun: (payload: { note: string; cleanupWorktree: boolean; commitMessage: string }) => Promise<void>;
+  onUpdateMeta: (patch: { title?: string; pinned?: boolean }) => void;
+  onForkRun: (stepId?: string) => void;
+  onCompactRun: () => void;
+  onExportRun: () => void;
+  onHandoffRun: (connectionId: string) => void;
+  onQueueMessage: (text: string) => void;
+  onRemoveQueued: (index: number) => void;
+  onSendQueuedNow: (index: number) => void;
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onClosePane: () => void;
   onCancel: () => void;
@@ -229,6 +244,28 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [delProvider, setDelProvider] = createSignal(props.defaultProvider);
   const [delModel, setDelModel] = createSignal("");
   const [delWorktree, setDelWorktree] = createSignal(false);
+
+  // Thread Title inline rename, More menu, Settle popover & Ship drawer
+  const [editingTitle, setEditingTitle] = createSignal(false);
+  const [titleDraft, setTitleDraft] = createSignal("");
+  const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
+  const [settleOpen, setSettleOpen] = createSignal(false);
+  const [settleInfo, setSettleInfo] = createSignal<SettleInfoResponse | null>(null);
+  const [settleNote, setSettleNote] = createSignal("");
+  const [settleCommitMsg, setSettleCommitMsg] = createSignal("");
+  const [settleCleanup, setSettleCleanup] = createSignal(true);
+  const [settlingBusy, setSettlingBusy] = createSignal(false);
+  const [settleErr, setSettleErr] = createSignal("");
+
+  const [shipOpen, setShipOpen] = createSignal(false);
+  const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
+  const [shipCommitMsg, setShipCommitMsg] = createSignal("");
+  const [shipPrTitle, setShipPrTitle] = createSignal("");
+  const [shipPrBody, setShipPrBody] = createSignal("");
+  const [shipPrDraft, setShipPrDraft] = createSignal(false);
+  const [shipBusy, setShipBusy] = createSignal(false);
+  const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+
   let streamRef: HTMLDivElement | undefined;
 
   const run = () => props.detail.run;
@@ -308,6 +345,90 @@ export function ThreadPane(props: ThreadPaneProps) {
     return props.providers.filter((p) => p.available && p.id !== cur);
   });
 
+  const displayTitle = createMemo(() => {
+    const r = run();
+    const t = (r.title || "").trim();
+    if (t) return t;
+    return r.prompt || r.workflow_name || "Thread";
+  });
+
+  const openSettlePopover = async () => {
+    setMoreMenuOpen(false);
+    setShipOpen(false);
+    setSettleErr("");
+    setSettleOpen(true);
+    try {
+      const info = await api.settleInfo(run().id);
+      setSettleInfo(info);
+      setSettleCleanup(Boolean(info.worktree_path));
+    } catch {
+      setSettleInfo(null);
+    }
+  };
+
+  const openShipDrawer = async () => {
+    setMoreMenuOpen(false);
+    setSettleOpen(false);
+    setShipMsg(null);
+    setShipOpen(true);
+    if (!shipPrTitle()) setShipPrTitle(displayTitle().slice(0, 72));
+    try {
+      const dir = run().worktree_path || run().cwd || ".";
+      const st = await api.vcsShipStatus(dir);
+      setShipStatus(st);
+    } catch {
+      setShipStatus(null);
+    }
+  };
+
+  const submitShipCommit = async () => {
+    const msg = shipCommitMsg().trim();
+    if (!msg) return;
+    setShipBusy(true);
+    setShipMsg(null);
+    try {
+      const dir = run().worktree_path || run().cwd || ".";
+      const res = await api.vcsCommit(dir, msg);
+      if (res.ok) {
+        setShipCommitMsg("");
+        setShipMsg({ ok: true, text: res.output || "Committed cleanly." });
+        setShipStatus(await api.vcsShipStatus(dir));
+      } else {
+        setShipMsg({ ok: false, text: res.error || "Commit failed" });
+      }
+    } catch (err) {
+      setShipMsg({ ok: false, text: err instanceof Error ? err.message : "Commit failed" });
+    } finally {
+      setShipBusy(false);
+    }
+  };
+
+  const submitShipPr = async () => {
+    const title = shipPrTitle().trim();
+    if (!title) return;
+    setShipBusy(true);
+    setShipMsg(null);
+    try {
+      const dir = run().worktree_path || run().cwd || ".";
+      const res = await api.vcsPrCreate({
+        cwd: dir,
+        title,
+        body: shipPrBody().trim(),
+        draft: shipPrDraft(),
+      });
+      if (res.ok) {
+        setShipMsg({ ok: true, text: "Pull Request created", url: res.url });
+        setShipStatus(await api.vcsShipStatus(dir));
+      } else {
+        setShipMsg({ ok: false, text: res.error || "Failed creating PR" });
+      }
+    } catch (err) {
+      setShipMsg({ ok: false, text: err instanceof Error ? err.message : "Failed creating PR" });
+    } finally {
+      setShipBusy(false);
+    }
+  };
+
   const handleSend = () => {
     const note = composerText().trim();
     const tags = composerTags();
@@ -317,7 +438,11 @@ export function ThreadPane(props: ThreadPaneProps) {
     setComposerTags([]);
     const cwd = run().cwd || ".";
     void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
-      props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
+      if (run().status === "running") {
+        props.onQueueMessage(finalText);
+      } else {
+        props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
+      }
     });
   };
 
@@ -371,10 +496,65 @@ export function ThreadPane(props: ThreadPaneProps) {
             </Show>
           </span>
 
-          <span class="tp-title" title={run().prompt || run().workflow_name}>
-            {run().role ? `${run().role}: ` : ""}
-            {run().prompt || run().workflow_name}
-          </span>
+          <Show when={run().pinned}>
+            <button
+              type="button"
+              class="tp-pin-star"
+              title="Pinned thread — click to unpin"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onUpdateMeta({ pinned: false });
+              }}
+            >
+              ★
+            </button>
+          </Show>
+
+          <Show
+            when={!editingTitle()}
+            fallback={
+              <input
+                class="tp-title-input"
+                type="text"
+                value={titleDraft()}
+                autofocus
+                onClick={(e) => e.stopPropagation()}
+                onInput={(e) => setTitleDraft(e.currentTarget.value)}
+                onBlur={() => {
+                  const next = titleDraft().trim();
+                  if (next && next !== displayTitle()) {
+                    props.onUpdateMeta({ title: next });
+                  }
+                  setEditingTitle(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    const next = titleDraft().trim();
+                    if (next && next !== displayTitle()) {
+                      props.onUpdateMeta({ title: next });
+                    }
+                    setEditingTitle(false);
+                  } else if (e.key === "Escape") {
+                    setEditingTitle(false);
+                  }
+                }}
+              />
+            }
+          >
+            <span
+              class="tp-title"
+              title={`${displayTitle()} (double-click to rename)`}
+              onDblClick={(e) => {
+                e.stopPropagation();
+                setTitleDraft(displayTitle());
+                setEditingTitle(true);
+              }}
+            >
+              {run().role ? `${run().role}: ` : ""}
+              {displayTitle()}
+            </span>
+          </Show>
           <span class="tp-tag">{primaryTag()}</span>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
@@ -497,6 +677,224 @@ export function ThreadPane(props: ThreadPaneProps) {
                 Stop
               </button>
             </Show>
+
+            {/* One-click Settle Popover */}
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class={`icon-btn settle-trigger ${settleOpen() ? "active" : ""}`}
+                title="Settle thread (/settle)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (settleOpen()) setSettleOpen(false);
+                  else void openSettlePopover();
+                }}
+              >
+                <IconCheck size={12} />
+                <span>Settle</span>
+              </button>
+              <Show when={settleOpen()}>
+                <div
+                  class="glass-menu settle-popover"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <div class="settle-pop-head">
+                    <strong>Settle Thread</strong>
+                    <Show when={settleInfo()?.branch}>
+                      <span class="tp-tag">{settleInfo()!.branch}</span>
+                    </Show>
+                  </div>
+                  <Show when={settleInfo()}>
+                    {(info) => (
+                      <div class={`settle-vcs-pill ${info().has_changes ? "dirty" : "clean"}`}>
+                        <span class={info().has_changes ? "t-dot warn" : "t-dot ok"} />
+                        <span>
+                          {info().has_changes
+                            ? `${info().changed_count} uncommitted ${info().changed_count === 1 ? "file" : "files"} (${info().vcs_kind || "vcs"})`
+                            : `Working tree clean (${info().vcs_kind || "vcs"})`}
+                        </span>
+                      </div>
+                    )}
+                  </Show>
+                  <Show when={settleInfo()?.has_changes}>
+                    <input
+                      class="settings-path-input slim"
+                      type="text"
+                      placeholder="Optional commit message before settling…"
+                      value={settleCommitMsg()}
+                      onInput={(e) => setSettleCommitMsg(e.currentTarget.value)}
+                    />
+                  </Show>
+                  <input
+                    class="settings-path-input slim"
+                    type="text"
+                    placeholder="Outcome note (e.g. Shipped PR #42)…"
+                    value={settleNote()}
+                    onInput={(e) => setSettleNote(e.currentTarget.value)}
+                  />
+                  <Show when={settleInfo()?.worktree_path}>
+                    <label class="settle-check-row">
+                      <input
+                        type="checkbox"
+                        checked={settleCleanup()}
+                        onChange={(e) => setSettleCleanup(e.currentTarget.checked)}
+                      />
+                      <span>Clean up isolated worktree</span>
+                    </label>
+                  </Show>
+                  <Show when={settleErr()}>
+                    <div class="turn-error">{settleErr()}</div>
+                  </Show>
+                  <div class="settle-pop-foot">
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => setSettleOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="primary-btn"
+                      disabled={settlingBusy()}
+                      onClick={async () => {
+                        setSettlingBusy(true);
+                        setSettleErr("");
+                        try {
+                          await props.onSettleRun({
+                            note: settleNote().trim(),
+                            cleanupWorktree: settleCleanup(),
+                            commitMessage: settleCommitMsg().trim(),
+                          });
+                          setSettleOpen(false);
+                        } catch (err) {
+                          setSettleErr(err instanceof Error ? err.message : "Settle failed");
+                        } finally {
+                          setSettlingBusy(false);
+                        }
+                      }}
+                    >
+                      {settlingBusy() ? "Settling…" : "Settle"}
+                    </button>
+                  </div>
+                </div>
+              </Show>
+            </div>
+
+            {/* Thread Actions ⋯ Menu (Ship, Pin, Rename, Compact, Fork, Export, Handoff) */}
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class={`icon-btn ${moreMenuOpen() ? "active" : ""}`}
+                title="Thread actions (Ship, Compact, Fork, Export, Remote Handoff)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSettleOpen(false);
+                  setMoreMenuOpen((v) => !v);
+                }}
+              >
+                ⋯
+              </button>
+              <Show when={moreMenuOpen()}>
+                <div
+                  class="glass-menu thread-more-menu"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => void openShipDrawer()}
+                  >
+                    <IconGitPr size={13} />
+                    <span class="menu-row-label">Ship (Commit / PR)</span>
+                    <kbd>/ship</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onUpdateMeta({ pinned: !run().pinned });
+                    }}
+                  >
+                    <span class="menu-glyph">{run().pinned ? "★" : "☆"}</span>
+                    <span class="menu-row-label">{run().pinned ? "Unpin thread" : "Pin thread"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setTitleDraft(displayTitle());
+                      setEditingTitle(true);
+                    }}
+                  >
+                    <span class="menu-glyph">✎</span>
+                    <span class="menu-row-label">Rename title</span>
+                  </button>
+                  <div class="menu-sep" />
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onForkRun();
+                    }}
+                  >
+                    <IconBranch size={13} />
+                    <span class="menu-row-label">Fork thread</span>
+                    <kbd>/fork</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onCompactRun();
+                    }}
+                  >
+                    <span class="menu-glyph">⇳</span>
+                    <span class="menu-row-label">Compact context</span>
+                    <kbd>/compact</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onExportRun();
+                    }}
+                  >
+                    <span class="menu-glyph">↓</span>
+                    <span class="menu-row-label">Export Markdown</span>
+                    <kbd>.md</kbd>
+                  </button>
+                  <Show when={(props.remoteConnections?.length ?? 0) > 0}>
+                    <div class="menu-sep" />
+                    <div class="menu-section-label">Hand Off to Remote</div>
+                    <For each={props.remoteConnections!}>
+                      {(rc) => (
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            props.onHandoffRun(rc.id);
+                          }}
+                        >
+                          <span class="t-dot ok" />
+                          <span class="menu-row-label">{rc.name}</span>
+                          <span class="menu-row-path">
+                            {rc.endpoint ? "peer" : "ssh"}
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+
             <button
               type="button"
               class="icon-btn"
@@ -583,6 +981,138 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
         </Show>
       </header>
+
+      {/* Inline Ship Drawer (Commit / Describe / Pull Request + Live CI Checks) */}
+      <Show when={shipOpen() && !props.overviewMode}>
+        <div class="ship-drawer">
+          <div class="ship-drawer-head">
+            <div class="ship-head-left">
+              <IconGitPr size={13} />
+              <strong>Ship</strong>
+              <Show when={shipStatus()?.branch}>
+                <span class="tp-tag">{shipStatus()!.branch}</span>
+              </Show>
+              <Show when={shipStatus()?.has_changes}>
+                <span class="conn-badge warn">
+                  {shipStatus()!.changed_count} changed
+                </span>
+              </Show>
+              <Show when={shipStatus()?.pr_number}>
+                <a
+                  class="conn-badge ok ship-pr-link"
+                  href={shipStatus()!.pr_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  PR #{shipStatus()!.pr_number} ↗
+                </a>
+              </Show>
+            </div>
+            <button type="button" class="icon-btn" onClick={() => setShipOpen(false)}>
+              ×
+            </button>
+          </div>
+
+          <Show when={(shipStatus()?.checks?.length ?? 0) > 0}>
+            <div class="ship-checks-row">
+              <For each={shipStatus()!.checks.slice(0, 6)}>
+                {(chk) => {
+                  const ok = () =>
+                    chk.conclusion === "SUCCESS" || chk.status === "SUCCESS";
+                  const bad = () =>
+                    chk.conclusion === "FAILURE" ||
+                    chk.conclusion === "ERROR" ||
+                    chk.status === "FAILURE";
+                  return (
+                    <span class={`conn-badge ${ok() ? "ok" : bad() ? "err" : "warn"}`}>
+                      {ok() ? "✓" : bad() ? "✕" : "⋯"} {chk.name || "check"}
+                    </span>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={shipStatus()?.has_changes}>
+            <div class="ship-row">
+              <input
+                class="settings-path-input slim"
+                type="text"
+                placeholder={
+                  shipStatus()?.vcs_kind === "jj"
+                    ? "Describe jj change & start new…"
+                    : "Commit message (stages all changes)…"
+                }
+                value={shipCommitMsg()}
+                onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void submitShipCommit();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="mini-btn"
+                title="Pre-fill commit message from thread title"
+                onClick={() => setShipCommitMsg(displayTitle().slice(0, 72))}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                class="primary-btn"
+                disabled={shipBusy() || !shipCommitMsg().trim()}
+                onClick={() => void submitShipCommit()}
+              >
+                {shipStatus()?.vcs_kind === "jj" ? "Describe" : "Commit"}
+              </button>
+            </div>
+          </Show>
+
+          <Show when={!shipStatus()?.pr_number}>
+            <div class="ship-row">
+              <input
+                class="settings-path-input slim"
+                type="text"
+                placeholder="Pull Request title…"
+                value={shipPrTitle()}
+                onInput={(e) => setShipPrTitle(e.currentTarget.value)}
+              />
+              <label class="settle-check-row compact">
+                <input
+                  type="checkbox"
+                  checked={shipPrDraft()}
+                  onChange={(e) => setShipPrDraft(e.currentTarget.checked)}
+                />
+                <span>Draft</span>
+              </label>
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={shipBusy() || !shipPrTitle().trim()}
+                onClick={() => void submitShipPr()}
+              >
+                Open PR ↗
+              </button>
+            </div>
+          </Show>
+
+          <Show when={shipMsg()}>
+            {(m) => (
+              <div class={`ship-feedback ${m().ok ? "ok" : "err"}`}>
+                <span>{m().text}</span>
+                <Show when={m().url}>
+                  <a href={m().url} target="_blank" rel="noreferrer">
+                    {m().url} ↗
+                  </a>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </div>
+      </Show>
 
       {/* Whisper-quiet step strip (only shown on multi-step workflows) */}
       <Show when={isWorkflow()}>
@@ -677,41 +1207,66 @@ export function ThreadPane(props: ThreadPaneProps) {
                   />
 
                   <Show when={step().status === "waiting_approval"}>
-                    <div class="gate-card">
-                      <div class="gate-copy">
-                        <strong>Approval needed</strong>
-                        <p>{step().prompt || "Review upstream output before continuing."}</p>
-                      </div>
-                      <div class="gate-controls">
-                        <input
-                          class="gate-input"
-                          type="text"
-                          placeholder="Optional guidance…"
-                          value={noteValue()}
-                          onInput={(e) => setNote(e.currentTarget.value)}
-                        />
-                        <button
-                          type="button"
-                          class="gate-btn approve"
-                          onClick={() => {
-                            props.onApprove(step().step_id, noteValue().trim());
-                            setNote("");
-                          }}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          class="gate-btn reject"
-                          onClick={() => {
-                            props.onReject(step().step_id, noteValue().trim());
-                            setNote("");
-                          }}
-                        >
-                          Reject
-                        </button>
-                      </div>
-                    </div>
+                    {(() => {
+                      const prevDiff = () => {
+                        const list = steps();
+                        const idx = list.findIndex((s) => s.step_id === step().step_id);
+                        for (let j = idx - 1; j >= 0; j--) {
+                          if (list[j].diff_snapshot?.trim()) return list[j].diff_snapshot!;
+                        }
+                        return "";
+                      };
+                      return (
+                        <div class="gate-card">
+                          <div class="gate-copy">
+                            <strong>Approval needed · {step().title}</strong>
+                            <p>{step().prompt || "Review upcoming action before continuing."}</p>
+                          </div>
+                          <Show when={step().command}>
+                            <pre class="gate-cmd-preview">
+                              <code>$ {step().command}</code>
+                            </pre>
+                          </Show>
+                          <Show when={prevDiff()}>
+                            <div class="gate-diff-preview">
+                              <div class="gate-diff-label">Upstream patch preview</div>
+                              <pre class="gate-diff-code">
+                                {prevDiff().split("\n").slice(0, 18).join("\n")}
+                              </pre>
+                            </div>
+                          </Show>
+                          <div class="gate-controls">
+                            <input
+                              class="gate-input"
+                              type="text"
+                              placeholder="Optional guidance…"
+                              value={noteValue()}
+                              onInput={(e) => setNote(e.currentTarget.value)}
+                            />
+                            <button
+                              type="button"
+                              class="gate-btn approve"
+                              onClick={() => {
+                                props.onApprove(step().step_id, noteValue().trim());
+                                setNote("");
+                              }}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              class="gate-btn reject"
+                              onClick={() => {
+                                props.onReject(step().step_id, noteValue().trim());
+                                setNote("");
+                              }}
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </Show>
 
                   <Show when={step().error && step().status !== "rate_limited"}>
@@ -747,6 +1302,14 @@ export function ThreadPane(props: ThreadPaneProps) {
                           >
                             <IconBranch size={11} />
                             <span>Side from here</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="turn-act-btn"
+                            title="Fork an independent thread column up to this turn"
+                            onClick={() => props.onForkRun(step().step_id)}
+                          >
+                            <span>⑂ Fork here</span>
                           </button>
                         </div>
                       </Show>
@@ -913,9 +1476,54 @@ export function ThreadPane(props: ThreadPaneProps) {
         </button>
       </Show>
 
-      {/* Minimal T3 Floating Composer */}
+      {/* Minimal T3 Floating Composer + Queued Follow-ups Strip */}
       <Show when={!props.overviewMode}>
         <div class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}>
+          <Show when={(props.queuedMessages?.length ?? 0) > 0}>
+            <div class="queue-strip">
+              <div class="queue-strip-head">
+                <span class="t-dot warn" />
+                <span>Queued ({props.queuedMessages!.length}) · sends automatically when turn finishes</span>
+              </div>
+              <For each={props.queuedMessages!}>
+                {(msg, idx) => (
+                  <div class="queue-item">
+                    <span class="queue-item-text" title={msg}>
+                      {msg}
+                    </span>
+                    <button
+                      type="button"
+                      class="conn-act-btn"
+                      title="Send now as steering note"
+                      onClick={() => props.onSendQueuedNow(idx())}
+                    >
+                      Send now
+                    </button>
+                    <button
+                      type="button"
+                      class="conn-act-btn"
+                      title="Move back into composer to edit"
+                      onClick={() => {
+                        setComposerText(msg);
+                        props.onRemoveQueued(idx());
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      class="conn-del-btn"
+                      title="Cancel queued message"
+                      onClick={() => props.onRemoveQueued(idx())}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+
           <form
             class="tp-composer"
             onSubmit={(e) => {
@@ -926,7 +1534,11 @@ export function ThreadPane(props: ThreadPaneProps) {
             <MentionComposer
               dir={run().cwd || "."}
               rows={1}
-              placeholder="Message or steer… / for commands & skills, @ for files"
+              placeholder={
+                run().status === "running"
+                  ? "Queue your next message while agent works… (/settle, /ship, @file)"
+                  : "Message or steer… / for commands & skills, @ for files"
+              }
               value={composerText()}
               tags={composerTags()}
               forceOpenSignal={tagPulse()}
@@ -936,6 +1548,27 @@ export function ThreadPane(props: ThreadPaneProps) {
                 if (cmd === "delegate") {
                   setDelPrompt(arg);
                   setDelegateOpen(true);
+                  return;
+                }
+                if (cmd === "settle") {
+                  if (arg.trim()) setSettleNote(arg.trim());
+                  void openSettlePopover();
+                  return;
+                }
+                if (cmd === "ship") {
+                  void openShipDrawer();
+                  return;
+                }
+                if (cmd === "compact") {
+                  props.onCompactRun();
+                  return;
+                }
+                if (cmd === "fork") {
+                  props.onForkRun();
+                  return;
+                }
+                if (cmd === "export") {
+                  props.onExportRun();
                   return;
                 }
                 props.onBuiltinCommand(cmd, arg);
@@ -984,11 +1617,15 @@ export function ThreadPane(props: ThreadPaneProps) {
               </Show>
               <button
                 type="submit"
-                class="send-btn"
+                class={`send-btn ${run().status === "running" ? "queue-mode" : ""}`}
                 disabled={!composerText().trim() && composerTags().length === 0}
-                title="Send (Enter)"
+                title={
+                  run().status === "running"
+                    ? "Queue message to send automatically after current turn (Enter)"
+                    : "Send (Enter)"
+                }
               >
-                ↑
+                {run().status === "running" ? "Queue" : "↑"}
               </button>
             </div>
           </form>

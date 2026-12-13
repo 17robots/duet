@@ -1,7 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { RichText } from "./markdown";
-import type { LabLanguageInfo, LabRunResponse, RunRecord, WorkflowFileInfo } from "./types";
+import type {
+  LabLanguageInfo,
+  LabRunResponse,
+  RunRecord,
+  RunSearchHit,
+  WorkflowFileInfo,
+} from "./types";
 
 const LAB_STARTERS: Record<string, string> = {
   dyn: `use "std/console"
@@ -128,10 +134,14 @@ export interface CommandPaletteProps {
   onToggleOverview: () => void;
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
+  onSettleAll?: () => void;
+  onOpenSettledDrawer?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
+  const [searchHits, setSearchHits] = createSignal<RunSearchHit[]>([]);
+  const [searching, setSearching] = createSignal(false);
   const [labLanguages, setLabLanguages] = createSignal<LabLanguageInfo[]>([]);
   const [activeLang, setActiveLang] = createSignal("dyn");
   const [sources, setSources] = createSignal<Record<string, string>>({ ...LAB_STARTERS });
@@ -144,8 +154,32 @@ export function CommandPalette(props: CommandPaletteProps) {
     (shouldFocus) => {
       if (shouldFocus) {
         setQuery("");
+        setSearchHits([]);
         setTimeout(() => inputRef?.focus(), 20);
       }
+    },
+  );
+
+  // Live debounced SQLite full-text search across active + settled transcripts
+  createEffect(
+    () => ({ open: props.open && props.mode === "palette", q: query().trim() }),
+    ({ open, q }) => {
+      if (!open || q.length < 2) {
+        setSearchHits([]);
+        setSearching(false);
+        return;
+      }
+      setSearching(true);
+      const timer = window.setTimeout(() => {
+        void api
+          .searchRuns(q)
+          .then((hits) => {
+            if (query().trim() === q) setSearchHits(hits);
+          })
+          .catch(() => setSearchHits([]))
+          .finally(() => setSearching(false));
+      }, 170);
+      return () => window.clearTimeout(timer);
     },
   );
 
@@ -334,6 +368,34 @@ export function CommandPalette(props: CommandPaletteProps) {
           props.onCycleWidth();
         },
       },
+      ...(props.onOpenSettledDrawer
+        ? [
+            {
+              id: "act-settled-drawer",
+              group: "Actions",
+              title: "Open Working & Settled Drawer",
+              sub: "Browse active threads, settled history, pin/restore, or sweep finished",
+              run: () => {
+                props.onClose();
+                props.onOpenSettledDrawer?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onSettleAll
+        ? [
+            {
+              id: "act-settle-all",
+              group: "Actions",
+              title: "Settle All Finished Threads",
+              sub: "Sweep completed threads in this workspace into Settled (skips pinned)",
+              run: () => {
+                props.onClose();
+                props.onSettleAll?.();
+              },
+            },
+          ]
+        : []),
     ];
 
     for (const wf of props.workflows) {
@@ -366,9 +428,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     for (const r of props.runs.slice(0, 25)) {
       list.push({
         id: `run-${r.id}`,
-        group: r.archived ? "Archived Threads" : "Threads",
-        title: r.prompt || r.workflow_name,
-        sub: `${r.workspace || "main"} · ${r.workflow_name} · ${r.status.replace("_", " ")}${r.archived ? " · reopen" : ""}`,
+        group: r.archived ? "Settled Threads" : "Threads",
+        title: (r.title || "").trim() || r.prompt || r.workflow_name,
+        sub: `${r.workspace || "main"} · ${r.workflow_name} · ${r.status.replace("_", " ")}${r.settle_note ? ` · ${r.settle_note}` : ""}${r.archived ? " · reopen" : ""}`,
         run: () => {
           props.onClose();
           props.onSelectRun(r);
@@ -377,12 +439,32 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     if (!q) return list;
-    return list.filter(
+
+    const filtered = list.filter(
       (item) =>
         item.title.toLowerCase().includes(q) ||
         item.sub.toLowerCase().includes(q) ||
         item.group.toLowerCase().includes(q),
     );
+
+    // Append full-text SQLite transcript hits not already listed
+    const seenIds = new Set(filtered.map((x) => x.id));
+    for (const hit of searchHits()) {
+      const id = `run-${hit.run.id}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      filtered.push({
+        id,
+        group: hit.run.archived ? "Transcript Match (Settled)" : "Transcript Match",
+        title: (hit.run.title || "").trim() || hit.run.prompt || hit.run.workflow_name,
+        sub: `${hit.run.workspace || "main"} · ${hit.match_source}: ${hit.snippet}`,
+        run: () => {
+          props.onClose();
+          props.onSelectRun(hit.run);
+        },
+      });
+    }
+    return filtered;
   });
 
   return (

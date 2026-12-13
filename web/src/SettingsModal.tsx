@@ -35,6 +35,7 @@ import type {
   ProviderStatus,
   ScheduleRecord,
   VcsToolsStatus,
+  WorkspacePreset,
 } from "./types";
 
 export type SettingsTabId =
@@ -92,6 +93,7 @@ export interface SettingsModalProps {
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
   onOpenSshTerminal: (target: string, remotePath: string) => void;
+  onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
 }
 
@@ -124,7 +126,25 @@ export function SettingsModal(props: SettingsModalProps) {
     default_mode: "default",
     auto_minimize_sides: false,
     notify_enabled: false,
+    workspace_presets_json: "{}",
   });
+
+  const parsedPresets = createMemo<Record<string, WorkspacePreset>>(() => {
+    try {
+      const parsed = JSON.parse(appSettings().workspace_presets_json || "{}");
+      if (parsed && typeof parsed === "object") return parsed as Record<string, WorkspacePreset>;
+    } catch {}
+    return {};
+  });
+
+  const updateWorkspacePreset = (ws: string, patch: Partial<WorkspacePreset>) => {
+    const cur = parsedPresets();
+    const prev = cur[ws] ?? { dev_cmd: "", preview_url: "" };
+    const next = { ...cur, [ws]: { ...prev, ...patch } };
+    const json = JSON.stringify(next);
+    setAppSettings((s) => ({ ...s, workspace_presets_json: json }));
+    void persistAppSettings({ workspace_presets_json: json });
+  };
 
   // Connections & VCS tools
   const [connections, setConnections] = createSignal<ConnectionRecord[]>([]);
@@ -990,45 +1010,83 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 2: Workspaces & Project Roots */}
+              {/* Tab 2: Workspaces, Project Roots & Auto-Launch Presets */}
               <Show when={tab() === "projects"}>
                 <div class="settings-scroll">
                   <div class="settings-list">
                     <For each={props.workspaces} keyed={(ws) => ws}>
-                      {(ws, i) => (
-                        <div class="settings-ws-row">
-                          <div class="ws-order-controls">
-                            <button
-                              type="button"
-                              class="ws-ord-btn"
-                              disabled={i() === 0}
-                              title="Move workspace up"
-                              onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              class="ws-ord-btn"
-                              disabled={i() === props.workspaces.length - 1}
-                              title="Move workspace down"
-                              onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
-                            >
-                              ↓
-                            </button>
+                      {(ws, i) => {
+                        const preset = () => parsedPresets()[ws()] ?? { dev_cmd: "", preview_url: "" };
+                        return (
+                          <div class="settings-ws-card">
+                            <div class="settings-ws-row">
+                              <div class="ws-order-controls">
+                                <button
+                                  type="button"
+                                  class="ws-ord-btn"
+                                  disabled={i() === 0}
+                                  title="Move workspace up"
+                                  onClick={() => props.onMoveWorkspaceOrder(ws(), -1)}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  class="ws-ord-btn"
+                                  disabled={i() === props.workspaces.length - 1}
+                                  title="Move workspace down"
+                                  onClick={() => props.onMoveWorkspaceOrder(ws(), 1)}
+                                >
+                                  ↓
+                                </button>
+                              </div>
+                              <span class="settings-ws-name">/ {ws()}</span>
+                              <input
+                                class="settings-path-input slim"
+                                type="text"
+                                placeholder=". (server root)"
+                                value={props.workspaceDirs[ws()] ?? "."}
+                                onInput={(e) =>
+                                  props.onSetWorkspaceDir(ws(), e.currentTarget.value)
+                                }
+                              />
+                              <Show when={props.onLaunchWorkspacePreset && (preset().dev_cmd || preset().preview_url)}>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  title="Launch dev terminal & preview columns for this workspace"
+                                  onClick={() => {
+                                    props.onLaunchWorkspacePreset?.(ws(), preset());
+                                    props.onClose();
+                                  }}
+                                >
+                                  ▶ Launch
+                                </button>
+                              </Show>
+                            </div>
+                            <div class="settings-ws-preset-row">
+                              <input
+                                class="settings-path-input slim"
+                                type="text"
+                                placeholder="Startup dev cmd (e.g. bun run dev)"
+                                value={preset().dev_cmd}
+                                onChange={(e) =>
+                                  updateWorkspacePreset(ws(), { dev_cmd: e.currentTarget.value })
+                                }
+                              />
+                              <input
+                                class="settings-path-input slim"
+                                type="text"
+                                placeholder="Preview URL (e.g. http://localhost:5173)"
+                                value={preset().preview_url}
+                                onChange={(e) =>
+                                  updateWorkspacePreset(ws(), { preview_url: e.currentTarget.value })
+                                }
+                              />
+                            </div>
                           </div>
-                          <span class="settings-ws-name">/ {ws()}</span>
-                          <input
-                            class="settings-path-input"
-                            type="text"
-                            placeholder=". (server root)"
-                            value={props.workspaceDirs[ws()] ?? "."}
-                            onInput={(e) =>
-                              props.onSetWorkspaceDir(ws(), e.currentTarget.value)
-                            }
-                          />
-                        </div>
-                      )}
+                        );
+                      }}
                     </For>
                   </div>
 

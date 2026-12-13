@@ -52,7 +52,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
     port: app.eng.config.port,
     providers: detect_all_providers(app.eng, arena),
     workflows: list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema),
-    runs: list_runs(app.eng, arena, 40),
+    runs: list_runs(app.eng, arena, 120),
   }
   try send_json_value<BootstrapResponse>(response, 200, payload)
 }
@@ -295,7 +295,7 @@ fn api_workflows_validate(response: *http.Response, request: *const http.Request
 fn api_runs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  runs := list_runs(app.eng, arena, 60)
+  runs := list_runs(app.eng, arena, 150)
   try send_json_value<[]RunRecord>(response, 200, runs)
 }
 
@@ -661,7 +661,232 @@ fn api_run_archive(response: *http.Response, request: *const http.Request, app: 
 fn api_run_unarchive(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   run_id := try http.param(request, "id")
   _ = set_run_archived(app.eng, run_id, false)
+  emit_event(app.eng, run_id, "", "run_restored", "Thread restored from Settled")
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_settle_info(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  dir := run.worktree_path
+  if dir.len == 0 { dir = run.cwd }
+  ship := get_vcs_ship_status(arena, dir)
+  branch := run.worktree_branch
+  if branch.len == 0 { branch = ship.branch }
+  vk := run.vcs_kind
+  if vk.len == 0 { vk = ship.vcs_kind }
+  try send_json_value<SettleInfoResponse>(response, 200, SettleInfoResponse{
+    run_id: run.id,
+    cwd: dir,
+    vcs_kind: vk,
+    branch: branch,
+    worktree_path: run.worktree_path,
+    has_changes: ship.has_changes,
+    changed_count: ship.changed_count,
+    diff_stat: ship.diff_stat,
+  })
+}
+
+fn api_run_settle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  req := json.unmarshal<SettleRunRequest>(arena, request.body) catch {
+    break SettleRunRequest{}
+  }
+
+  committed := false
+  cleaned := false
+  if bytes.trim(req.commit_message).len > 0 {
+    dir := run.worktree_path
+    if dir.len == 0 { dir = run.cwd }
+    cm := run_vcs_commit(arena, dir, req.commit_message)
+    if !cm.ok {
+      try send_json_value<SettleRunResponse>(response, 400, SettleRunResponse{
+        ok: false,
+        run_id: run_id,
+        error: cm.error,
+      })
+      return
+    }
+    committed = true
+  }
+
+  if req.cleanup_worktree && run.worktree_path.len > 0 {
+    cleanup_isolated_workspace(app.eng, arena, &run)
+    cleaned = true
+  }
+
+  _ = settle_run_db(app.eng, run_id, bytes.trim(req.note))
+  emit_event(app.eng, run_id, "", "run_settled", bytes.trim(req.note))
+  try send_json_value<SettleRunResponse>(response, 200, SettleRunResponse{
+    ok: true,
+    run_id: run_id,
+    committed: committed,
+    cleaned: cleaned,
+  })
+}
+
+fn api_runs_settle_all(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<SettleAllRequest>(arena, request.body) catch {
+    break SettleAllRequest{}
+  }
+  ids := settle_all_finished_db(app.eng, arena, bytes.trim(req.workspace), bytes.trim(req.note))
+  for id in ids {
+    has_r := true
+    r := get_run(app.eng, arena, id) catch {
+      has_r = false
+      break RunRecord{}
+    }
+    if has_r {
+      cleanup_isolated_workspace(app.eng, arena, &r)
+    }
+    emit_event(app.eng, id, "", "run_settled", bytes.trim(req.note))
+  }
+  try send_json_value<SettleAllResponse>(response, 200, SettleAllResponse{
+    ok: true,
+    settled_count: ids.len,
+  })
+}
+
+fn api_run_meta(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<UpdateRunMetaRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  if !update_run_meta_db(app.eng, run_id, &req) {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  emit_event(app.eng, run_id, "", "run_updated", req.title)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_fork(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<ForkRunRequest>(arena, request.body) catch {
+    break ForkRunRequest{}
+  }
+  new_id := fork_run_db(app.eng, arena, run_id, bytes.trim(req.step_id), bytes.trim(req.workspace)) catch {
+    try send_api_error(response, 404, "failed to fork thread")
+    return
+  }
+  new_run := get_run(app.eng, arena, new_id) catch {
+    try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+    return
+  }
+  try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, new_run))
+}
+
+fn api_run_compact(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  res := compact_run_db(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "failed to compact thread")
+    return
+  }
+  try send_json_value<CompactRunResponse>(response, 200, res)
+}
+
+fn api_run_export(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  res := build_run_markdown_export(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  try send_json_value<RunExportResponse>(response, 200, res)
+}
+
+fn api_runs_search(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  q_buf: [256]u8
+  q := http.query_or(request, "q", q_buf[..], "") catch ""
+  hits := search_runs_db(app.eng, arena, q, 25)
+  try send_json_value<[]RunSearchHit>(response, 200, hits)
+}
+
+fn api_usage_summary(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  summary := get_usage_summary_db(app.eng, arena)
+  try send_json_value<UsageSummaryResponse>(response, 200, summary)
+}
+
+fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  res := get_vcs_ship_status(arena, dir)
+  try send_json_value<VcsShipStatusResponse>(response, 200, res)
+}
+
+fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<VcsCommitRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_vcs_commit(arena, req.cwd, req.message)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<VcsCommitResponse>(response, status, res)
+}
+
+fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<VcsPrCreateRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_vcs_pr_create(arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<VcsPrCreateResponse>(response, status, res)
+}
+
+fn api_run_handoff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<HandoffRunRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  conn := get_connection(app.eng, arena, bytes.trim(req.connection_id)) catch {
+    try send_api_error(response, 404, "remote connection not found")
+    return
+  }
+  res := handoff_run_to_remote(app.eng, arena, &run, &conn)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<HandoffRunResponse>(response, status, res)
 }
 
 fn api_run_cancel(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -1012,9 +1237,10 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [59]http.Route<ServerApp> = [
+  routes: [72]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
+    http.get<ServerApp>("/api/usage", api_usage_summary),
     http.get<ServerApp>("/api/providers", api_providers),
     http.get<ServerApp>("/api/discovery", api_discovery_get),
     http.post<ServerApp>("/api/discovery/check-updates", api_discovery_check_updates),
@@ -1031,6 +1257,9 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.delete<ServerApp>("/api/connections/:id", api_connections_delete),
     http.get<ServerApp>("/api/jj/status", api_jj_status),
     http.post<ServerApp>("/api/jj/action", api_jj_action),
+    http.get<ServerApp>("/api/vcs/ship-status", api_vcs_ship_status),
+    http.post<ServerApp>("/api/vcs/commit", api_vcs_commit),
+    http.post<ServerApp>("/api/vcs/pr-create", api_vcs_pr_create),
     http.get<ServerApp>("/api/workflows", api_workflows),
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
     http.get<ServerApp>("/api/lab/languages", api_lab_languages),
@@ -1053,8 +1282,17 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.delete<ServerApp>("/api/schedules/:id", api_schedules_delete),
     http.get<ServerApp>("/api/runs", api_runs_list),
     http.post<ServerApp>("/api/runs", api_runs_create),
+    http.get<ServerApp>("/api/runs/search", api_runs_search),
+    http.post<ServerApp>("/api/runs/settle-all", api_runs_settle_all),
     http.get<ServerApp>("/api/runs/:id", api_run_detail),
     http.delete<ServerApp>("/api/runs/:id", api_run_delete),
+    http.get<ServerApp>("/api/runs/:id/settle-info", api_run_settle_info),
+    http.post<ServerApp>("/api/runs/:id/settle", api_run_settle),
+    http.post<ServerApp>("/api/runs/:id/meta", api_run_meta),
+    http.post<ServerApp>("/api/runs/:id/fork", api_run_fork),
+    http.post<ServerApp>("/api/runs/:id/compact", api_run_compact),
+    http.get<ServerApp>("/api/runs/:id/export", api_run_export),
+    http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
     http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
     http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
     http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
