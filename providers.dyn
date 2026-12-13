@@ -260,54 +260,110 @@ fn handle_gemini_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
   }
 }
 
-// Parses one NDJSON line from Antigravity CLI (`agy -p ... --output-format stream-json`).
+struct AntigravityUsage {
+  input_tokens: i64,
+  output_tokens: i64,
+  thinking_tokens: i64,
+}
+
+struct AntigravityResultWrap {
+  usage: AntigravityUsage,
+}
+
+struct AntigravityResultEvent {
+  result: AntigravityResultWrap,
+}
+
+// Parses one NDJSON line from Antigravity CLI (`antigravity --output-format stream-json --print=...`).
+// Event envelope: {"event":"init"|"step_update"|"result", ...}
 fn handle_antigravity_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line: []const u8, out: *strings.Builder) {
   trimmed := bytes.trim(line)
   if trimmed.len == 0 { return }
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
   root := json.parse(scratch, trimmed) catch {
-    strings.push(out, trimmed)
-    strings.push(out, "\n")
-    emit_event(eng, run_id, step_id, "chunk", trimmed)
+    emit_event(eng, run_id, step_id, "log", trimmed)
     return
   }
+
   cid := json_str(root, "conversation_id")
   if cid.len == 0 { cid = json_str(root, "session_id") }
   if cid.len > 0 {
     set_run_session_id(eng, run_id, cid)
   }
+
+  ev := json_str(root, "event")
+  if bytes.equal(ev, "init") {
+    return
+  }
+
+  if bytes.equal(ev, "step_update") {
+    su := json.object_get(root, "step_update")
+    su_cid := json_str(su, "conversation_id")
+    if su_cid.len > 0 {
+      set_run_session_id(eng, run_id, su_cid)
+    }
+
+    th := json_str(su, "thinking_delta")
+    if th.len == 0 { th = json_str(su, "thought_delta") }
+    if th.len == 0 { th = json_str(su, "thinking") }
+    if th.len > 0 {
+      emit_event(eng, run_id, step_id, "thought", th)
+    }
+
+    td := json_str(su, "text_delta")
+    if td.len > 0 {
+      strings.push(out, td)
+      emit_event(eng, run_id, step_id, "chunk", td)
+      return
+    }
+
+    st_type := json_str(su, "step_type")
+    state := json_str(su, "state")
+    if !bytes.equal(st_type, "user_input") && !bytes.equal(st_type, "agent_response") && st_type.len > 0 {
+      if bytes.equal(state, "ACTIVE") || bytes.equal(state, "RUNNING") {
+        cmd := json_str(su, "command")
+        if cmd.len > 0 {
+          emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
+        } else {
+          tname := json_str(su, "tool_name")
+          if tname.len == 0 { tname = json_str(su, "name") }
+          if tname.len == 0 { tname = st_type }
+          emit_event(eng, run_id, step_id, "tool", tname)
+        }
+      }
+    }
+    return
+  }
+
+  if bytes.equal(ev, "result") {
+    res_obj := json.object_get(root, "result")
+    r_cid := json_str(res_obj, "conversation_id")
+    if r_cid.len > 0 {
+      set_run_session_id(eng, run_id, r_cid)
+    }
+    resp_text := json_str(res_obj, "response")
+    if resp_text.len > 0 && strings.len(out) == 0 {
+      strings.push(out, resp_text)
+      emit_event(eng, run_id, step_id, "chunk", resp_text)
+    }
+    parsed_res := json.unmarshal<AntigravityResultEvent>(scratch, trimmed) catch {
+      break AntigravityResultEvent{}
+    }
+    u := parsed_res.result.usage
+    if u.input_tokens > 0 || u.output_tokens > 0 {
+      add_run_usage(eng, run_id, u.input_tokens, u.output_tokens + u.thinking_tokens, 0)
+    }
+    return
+  }
+
+  // Fallback for alternative JSON schemas
   kind := json_str(root, "type")
   if bytes.equal(kind, "thinking") || bytes.equal(kind, "thought") {
     th := json_str(root, "thinking")
     if th.len == 0 { th = json_str(root, "text") }
-    if th.len == 0 { th = json_str(root, "content") }
     if th.len > 0 { emit_event(eng, run_id, step_id, "thought", th) }
     return
-  }
-  if bytes.equal(kind, "tool_use") || bytes.equal(kind, "tool_call") {
-    name := json_str(root, "tool_name")
-    if name.len == 0 { name = json_str(root, "name") }
-    if name.len > 0 {
-      emit_event(eng, run_id, step_id, "tool", name)
-    }
-    return
-  }
-  if bytes.equal(kind, "assistant") || bytes.equal(kind, "message") || bytes.equal(kind, "content_block_delta") || bytes.equal(kind, "delta") {
-    delta := json.object_get(root, "delta")
-    d_think := json_str(delta, "thinking")
-    if d_think.len > 0 {
-      emit_event(eng, run_id, step_id, "thought", d_think)
-      return
-    }
-    text := json_str(delta, "text")
-    if text.len == 0 { text = json_str(root, "content") }
-    if text.len == 0 { text = json_str(root, "text") }
-    if text.len > 0 {
-      strings.push(out, text)
-      emit_event(eng, run_id, step_id, "chunk", text)
-      return
-    }
   }
   if bytes.equal(kind, "result") || bytes.equal(kind, "final") {
     res := json_str(root, "response")
@@ -317,17 +373,6 @@ fn handle_antigravity_line(eng: *Engine, run_id: []const u8, step_id: []const u8
       emit_event(eng, run_id, step_id, "chunk", res)
     }
     return
-  }
-  // Fallback for Claude-compatible stream_event / generic text frames
-  if bytes.equal(kind, "stream_event") {
-    handle_claude_line(eng, run_id, step_id, trimmed, out)
-    return
-  }
-  fallback := json_str(root, "text")
-  if fallback.len == 0 { fallback = json_str(root, "response") }
-  if fallback.len > 0 {
-    strings.push(out, fallback)
-    emit_event(eng, run_id, step_id, "chunk", fallback)
   }
 }
 
