@@ -507,3 +507,143 @@ fn read_custom_command_by_name(arena: *mem.Arena, cwd: []const u8, name: []const
   }
   fail .NotFound
 }
+
+// ============================================================
+// GIT WORKTREES, PER-TURN DIFF SNAPSHOTS & REWIND
+// ============================================================
+fn create_git_worktree(arena: *mem.Arena, repo_dir: []const u8, run_id: []const u8) WorktreeInfo {
+  dir := repo_dir
+  if dir.len == 0 { dir = "." }
+  empty_b: []u8
+  git_b := process.find_executable(arena, "git") catch { break empty_b }
+  if git_b.len == 0 {
+    return WorktreeInfo{ ok: false, error: "git not found on PATH" }
+  }
+  // Ensure repo root exists.
+  top_argv: [3][]const u8 = [git_b, "rev-parse", "--show-toplevel"]
+  top_cap := run_lab_cmd(arena, git_b, top_argv[..], dir) catch {
+    return WorktreeInfo{ ok: false, error: "not inside a git repository" }
+  }
+  if top_cap.exit.code != 0 {
+    return WorktreeInfo{ ok: false, error: "not inside a git repository" }
+  }
+  repo_root := bytes.trim(top_cap.output)
+  wt_base := strings.format(arena, "{}/.duet/worktrees", repo_root)
+  fs.make_directory_all(wt_base) catch {}
+
+  short := run_id
+  if short.len > 18 { short = short[short.len - 12..] }
+  branch := strings.format(arena, "duet/{}", short)
+  wt_path := strings.format(arena, "{}/{}", wt_base, run_id)
+
+  argv: [6][]const u8 = [git_b, "worktree", "add", "-b", branch, wt_path]
+  cap := run_lab_cmd(arena, git_b, argv[..], repo_root) catch err {
+    return WorktreeInfo{ ok: false, error: strings.format(arena, "git worktree add failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 { msg = bytes.trim(cap.output) }
+    return WorktreeInfo{ ok: false, error: msg }
+  }
+  return WorktreeInfo{ ok: true, path: wt_path, branch: branch }
+}
+
+fn capture_git_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  d_args: [2][]const u8 = ["diff", "HEAD"]
+  d := run_git_capture(arena, dir, d_args[..])
+  if d.len > 32768 {
+    return strings.format(arena, "{}\n... (diff truncated)", d[..32768])
+  }
+  return d
+}
+
+fn rewind_git_worktree(arena: *mem.Arena, cwd: []const u8) bool {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  empty_b: []u8
+  git_b := process.find_executable(arena, "git") catch { break empty_b }
+  if git_b.len == 0 { return false }
+  argv: [4][]const u8 = [git_b, "checkout", "--", "."]
+  cap := run_lab_cmd(arena, git_b, argv[..], dir) catch { return false }
+  return cap.exit.code == 0
+}
+
+// ============================================================
+// IMAGE UPLOADS (PASTE / DROP ATTACHMENTS)
+// ============================================================
+fn b64_val(c: u8) i32 {
+  if c >= 'A' && c <= 'Z' { return c - 'A' }
+  if c >= 'a' && c <= 'z' { return (c - 'a') + 26 }
+  if c >= '0' && c <= '9' { return (c - '0') + 52 }
+  if c == '+' { return 62 }
+  if c == '/' { return 63 }
+  return -1
+}
+
+fn decode_base64(arena: *mem.Arena, src: []const u8) []u8 {
+  // Strip optional data:...;base64, prefix
+  payload := src
+  comma := bytes.find_byte(payload, ',') catch payload.len
+  if comma < payload.len && comma < 64 {
+    payload = payload[comma + 1..]
+  }
+  out := mem.push_bytes(arena, (payload.len / 4 + 2) * 3)
+  out_len: usize = 0
+  acc: u32 = 0
+  bits: u32 = 0
+  for i in 0..payload.len {
+    c := payload[i]
+    if c == '=' { break }
+    v := b64_val(c)
+    if v < 0 { continue }
+    acc = (acc << 6) | #cast(u32, v)
+    bits += 6
+    if bits >= 8 {
+      bits -= 8
+      if out_len < out.len {
+        out[out_len] = (acc >> bits) & 0xFF
+        out_len += 1
+      }
+    }
+  }
+  return out[..out_len]
+}
+
+fn sanitize_upload_name(arena: *mem.Arena, raw: []const u8) []const u8 {
+  out := mem.push_bytes(arena, 80)
+  n: usize = 0
+  for i in 0..raw.len {
+    if n >= 64 { break }
+    c := raw[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+    if ok {
+      out[n] = c
+      n += 1
+    }
+  }
+  if n == 0 { return "image.png" }
+  return out[..n]
+}
+
+fn save_uploaded_image(arena: *mem.Arena, name: []const u8, data_b64: []const u8) UploadResponse!io.IoErr {
+  fs.make_directory_all(".duet/uploads") catch {}
+  safe := sanitize_upload_name(arena, name)
+  fname := strings.format(arena, "{}-{}", unix_ms(), safe)
+  rel_path := strings.format(arena, ".duet/uploads/{}", fname)
+  decoded := decode_base64(arena, data_b64)
+  if decoded.len == 0 { fail .InvalidInput }
+  try fs.write_all(rel_path, decoded)
+  abs_path := rel_path
+  pwd := process.environment_or(arena, "PWD", "")
+  if pwd.len > 0 {
+    abs_path = strings.format(arena, "{}/{}", pwd, rel_path)
+  }
+  return UploadResponse{
+    name: fname,
+    path: abs_path,
+    url: strings.format(arena, "/api/uploads/{}", fname),
+    size: decoded.len,
+  }
+}

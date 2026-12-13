@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconBranch } from "./icons";
+import { IconBranch, IconChevronDown, IconSparkles } from "./icons";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
@@ -7,7 +7,8 @@ import {
   MentionComposer,
   buildTaggedPrompt,
 } from "./MentionMenu";
-import { ModelPicker } from "./ModelPicker";
+import { EffortModePicker, ModelPicker } from "./ModelPicker";
+import { SubagentCard } from "./SubagentCard";
 import type {
   ColumnWidthPreset,
   EventRecord,
@@ -98,6 +99,75 @@ function StepActivityDisclosure(props: { events: EventRecord[] }) {
   );
 }
 
+function TurnDiffDisclosure(props: { diff: string; onRewind: () => void }) {
+  const [open, setOpen] = createSignal(false);
+  const stats = createMemo(() => {
+    let adds = 0;
+    let dels = 0;
+    for (const line of props.diff.split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++")) adds += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) dels += 1;
+    }
+    return { adds, dels };
+  });
+  return (
+    <Show when={props.diff.trim().length > 0}>
+      <div class="turn-diff-wrap">
+        <div class="turn-diff-bar">
+          <button
+            type="button"
+            class="activity-toggle"
+            onClick={() => setOpen((v) => !v)}
+          >
+            <span class={`caret ${open() ? "open" : ""}`}>▸</span>
+            <span>Turn diff</span>
+            <span class="diff-plus">+{stats().adds}</span>
+            <span class="diff-minus">-{stats().dels}</span>
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            title="Discard working-tree edits back to HEAD"
+            onClick={() => props.onRewind()}
+          >
+            ↺ Rewind
+          </button>
+        </div>
+        <Show when={open()}>
+          <div class="turn-diff-box">
+            <For each={props.diff.split("\n").slice(0, 120)}>
+              {(line) => (
+                <div
+                  class={`diff-line ${
+                    line.startsWith("+++") || line.startsWith("---")
+                      ? "dl-file"
+                      : line.startsWith("@@")
+                        ? "dl-hunk"
+                        : line.startsWith("+")
+                          ? "dl-add"
+                          : line.startsWith("-")
+                            ? "dl-del"
+                            : "dl-ctx"
+                  }`}
+                >
+                  {line || " "}
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+export interface SideChatSummaryItem {
+  id: string;
+  title: string;
+  status: string;
+  minimized: boolean;
+}
+
 export interface ThreadPaneProps {
   detail: RunDetailResponse;
   providers: ProviderStatus[];
@@ -111,6 +181,7 @@ export interface ThreadPaneProps {
   nowMs: number;
   defaultProvider: string;
   sideOf?: { parentRunId: string; parentTitle: string } | null;
+  sideChats?: SideChatSummaryItem[];
   onFocus: () => void;
   onToggleZenFocus: () => void;
   onCycleWidth: () => void;
@@ -118,15 +189,28 @@ export interface ThreadPaneProps {
   onExpel: () => void;
   onSpawnRight: () => void;
   onSpawnSideChat: (prefill?: string) => void;
+  onMinimizeSideChat?: () => void;
+  onRestoreSideChat?: (sideId: string) => void;
+  onMinimizeSpecificSideChat?: (sideId: string) => void;
   onJumpToParent?: (parentRunId: string) => void;
   onFoldIntoParent?: (parentRunId: string, summary: string) => void;
+  onOpenSubagentColumn: (subRunId: string) => void;
+  onCancelSubagent: (subRunId: string) => void;
+  onDelegateSubagent: (payload: {
+    role: string;
+    prompt: string;
+    provider: string;
+    model: string;
+    useWorktree: boolean;
+  }) => void;
+  onRewind: () => void;
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onClosePane: () => void;
   onCancel: () => void;
   onApprove: (stepId: string, note: string) => void;
   onReject: (stepId: string, note: string) => void;
   onRetry: (stepId: string, note: string) => void;
-  onSteer: (note: string, provider: string, model: string) => void;
+  onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
@@ -140,14 +224,26 @@ export function ThreadPane(props: ThreadPaneProps) {
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
   const [composerModel, setComposerModel] = createSignal(props.detail.steps[0]?.model || "");
+  const [composerEffort, setComposerEffort] = createSignal(props.detail.run.effort || "");
+  const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
   const [stickBottom, setStickBottom] = createSignal(true);
+  const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
+  const [delegateOpen, setDelegateOpen] = createSignal(false);
+  const [delRole, setDelRole] = createSignal("Reviewer");
+  const [delPrompt, setDelPrompt] = createSignal("");
+  const [delProvider, setDelProvider] = createSignal(props.defaultProvider);
+  const [delModel, setDelModel] = createSignal("");
+  const [delWorktree, setDelWorktree] = createSignal(false);
   let streamRef: HTMLDivElement | undefined;
 
   const run = () => props.detail.run;
   const steps = () => props.detail.steps;
   const events = () => props.detail.events;
+  const subagents = createMemo(() =>
+    (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
+  );
 
   const modelChoices = createMemo(() => MODEL_PRESETS[composerProvider()] ?? [""]);
 
@@ -212,7 +308,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     setComposerTags([]);
     const cwd = run().cwd || ".";
     void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
-      props.onSteer(finalText, composerProvider(), composerModel());
+      props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
     });
   };
 
@@ -267,9 +363,86 @@ export function ThreadPane(props: ThreadPaneProps) {
           </span>
 
           <span class="tp-title" title={run().prompt || run().workflow_name}>
+            {run().role ? `${run().role}: ` : ""}
             {run().prompt || run().workflow_name}
           </span>
           <span class="tp-tag">{primaryTag()}</span>
+          <Show when={run().worktree_branch}>
+            <span class="tp-tag wt-tag" title={run().worktree_path}>
+              ⎇ {run().worktree_branch}
+            </span>
+          </Show>
+          <Show when={(props.sideChats?.length ?? 0) > 0}>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class={`side-count-btn ${sideMenuOpen() ? "open" : ""}`}
+                title="View, restore, or minimize side chats branched from this thread"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSideMenuOpen((v) => !v);
+                }}
+              >
+                <IconBranch size={11} />
+                <span>{props.sideChats!.length}</span>
+                <IconChevronDown size={10} />
+              </button>
+              <Show when={sideMenuOpen()}>
+                <div
+                  class="glass-menu side-list-popover"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <div class="ws-menu-head">
+                    <span class="menu-section-label">Side Chats</span>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => {
+                        setSideMenuOpen(false);
+                        props.onSpawnSideChat();
+                      }}
+                    >
+                      + New
+                    </button>
+                  </div>
+                  <div class="menu-list">
+                    <For each={props.sideChats!} keyed={(s) => s.id}>
+                      {(sc) => (
+                        <div class="menu-row side-item-row">
+                          <button
+                            type="button"
+                            class="ws-row-hit"
+                            onClick={() => {
+                              setSideMenuOpen(false);
+                              props.onRestoreSideChat?.(sc().id);
+                            }}
+                          >
+                            <span class={statusDotClass(sc().status)} />
+                            <span class="menu-row-stack">
+                              <span class="menu-row-label">{sc().title}</span>
+                              <span class="menu-row-path">
+                                {sc().minimized ? "Minimized · click to open" : "Open beside thread"}
+                              </span>
+                            </span>
+                          </button>
+                          <Show when={!sc().minimized}>
+                            <button
+                              type="button"
+                              class="ws-ord-btn"
+                              title="Minimize side chat"
+                              onClick={() => props.onMinimizeSpecificSideChat?.(sc().id)}
+                            >
+                              —
+                            </button>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
         </div>
 
         <Show when={!props.overviewMode}>
@@ -287,6 +460,19 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }}
               >
                 ↵ Fold
+              </button>
+            </Show>
+            <Show when={props.sideOf && props.onMinimizeSideChat}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Minimize side chat to dock"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onMinimizeSideChat?.();
+                }}
+              >
+                —
               </button>
             </Show>
             <Show when={run().status === "running" || run().status === "waiting_approval"}>
@@ -523,6 +709,13 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
+                  <Show when={step().diff_snapshot}>
+                    <TurnDiffDisclosure
+                      diff={step().diff_snapshot!}
+                      onRewind={() => props.onRewind()}
+                    />
+                  </Show>
+
                   <Show when={!step().output && step().status === "running"}>
                     <div class="turn-streaming">
                       <span class="mini-spinner" />
@@ -533,8 +726,97 @@ export function ThreadPane(props: ThreadPaneProps) {
               );
             }}
           </For>
+
+          {/* Inline Collapsible / Expandable Subagent Cards */}
+          <Show when={subagents().length > 0}>
+            <div class="subagents-section">
+              <div class="subagents-label">
+                <IconSparkles size={11} />
+                <span>
+                  Subagents ({subagents().length})
+                </span>
+              </div>
+              <For each={subagents()} keyed={(s) => s.run.id}>
+                {(sub) => (
+                  <SubagentCard
+                    subagent={sub()}
+                    nowMs={props.nowMs}
+                    onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                    onCancel={(id) => props.onCancelSubagent(id)}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
         </div>
       </div>
+
+      {/* Inline Quick Delegate Bar (opened via /delegate) */}
+      <Show when={delegateOpen() && !props.overviewMode}>
+        <form
+          class="delegate-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!delPrompt().trim()) return;
+            props.onDelegateSubagent({
+              role: delRole().trim() || "Subagent",
+              prompt: delPrompt().trim(),
+              provider: delProvider(),
+              model: delModel(),
+              useWorktree: delWorktree(),
+            });
+            setDelPrompt("");
+            setDelegateOpen(false);
+          }}
+        >
+          <div class="delegate-bar-top">
+            <span class="side-badge-pill">
+              <IconSparkles size={11} />
+              <span>Delegate Subagent</span>
+            </span>
+            <input
+              class="delegate-role-input"
+              type="text"
+              placeholder="Role (e.g. Reviewer)"
+              value={delRole()}
+              onInput={(e) => setDelRole(e.currentTarget.value)}
+            />
+            <ModelPicker
+              providers={props.providers}
+              provider={delProvider()}
+              model={delModel()}
+              onChange={(prov, mod) => {
+                setDelProvider(prov);
+                setDelModel(mod);
+              }}
+            />
+            <button
+              type="button"
+              class={`composer-pill quiet mono ${delWorktree() ? "tinted" : ""}`}
+              title="Run subagent in an isolated git worktree"
+              onClick={() => setDelWorktree((v) => !v)}
+            >
+              ⎇ wt
+            </button>
+            <span class="spacer" />
+            <button type="button" class="icon-btn" onClick={() => setDelegateOpen(false)}>
+              ×
+            </button>
+          </div>
+          <div class="delegate-bar-row">
+            <input
+              class="delegate-prompt-input"
+              type="text"
+              placeholder="Task for the subagent to run in parallel…"
+              value={delPrompt()}
+              onInput={(e) => setDelPrompt(e.currentTarget.value)}
+            />
+            <button type="submit" class="primary-btn" disabled={!delPrompt().trim()}>
+              Spawn
+            </button>
+          </div>
+        </form>
+      </Show>
 
       {/* Jump-to-bottom pill when user scrolled up */}
       <Show when={!stickBottom() && !props.overviewMode}>
@@ -562,7 +844,14 @@ export function ThreadPane(props: ThreadPaneProps) {
               forceOpenSignal={tagPulse()}
               onValueChange={(val) => setComposerText(val)}
               onTagsChange={(nextTags) => setComposerTags(nextTags)}
-              onBuiltinCommand={(cmd, arg) => props.onBuiltinCommand(cmd, arg)}
+              onBuiltinCommand={(cmd, arg) => {
+                if (cmd === "delegate") {
+                  setDelPrompt(arg);
+                  setDelegateOpen(true);
+                  return;
+                }
+                props.onBuiltinCommand(cmd, arg);
+              }}
               onSubmit={handleSend}
             />
             <div class="tp-composer-foot">
@@ -573,6 +862,14 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onChange={(prov, mod) => {
                   setComposerProvider(prov);
                   setComposerModel(mod);
+                }}
+              />
+              <EffortModePicker
+                mode={composerMode()}
+                effort={composerEffort()}
+                onChange={(m, ef) => {
+                  setComposerMode(m);
+                  setComposerEffort(ef);
                 }}
               />
               <button

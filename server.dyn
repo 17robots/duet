@@ -290,6 +290,24 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<[]RunRecord>(response, 200, runs)
 }
 
+fn build_run_detail(eng: *Engine, arena: *mem.Arena, run: RunRecord) RunDetailResponse {
+  child_runs := list_child_runs(eng, arena, run.id)
+  children := mem.push_array<SubagentSummary>(arena, child_runs.len)
+  for c, i in child_runs {
+    children[i] = SubagentSummary{
+      run: c,
+      steps: get_run_steps(eng, arena, c.id),
+      events: get_run_events(eng, arena, c.id, 0, 200),
+    }
+  }
+  return RunDetailResponse{
+    run: run,
+    steps: get_run_steps(eng, arena, run.id),
+    events: get_run_events(eng, arena, run.id, 0, 2000),
+    children: children,
+  }
+}
+
 fn api_runs_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -309,11 +327,7 @@ fn api_runs_create(response: *http.Response, request: *const http.Request, app: 
     try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: run_id })
     return
   }
-  detail := RunDetailResponse{
-    run: run,
-    steps: get_run_steps(app.eng, arena, run_id),
-    events: get_run_events(app.eng, arena, run_id, 0, 200),
-  }
+  detail := build_run_detail(app.eng, arena, run)
   try send_json_value<RunDetailResponse>(response, 201, detail)
 }
 
@@ -325,12 +339,119 @@ fn api_run_detail(response: *http.Response, request: *const http.Request, app: *
     try send_api_error(response, 404, "run not found")
     return
   }
-  detail := RunDetailResponse{
-    run: run,
-    steps: get_run_steps(app.eng, arena, run_id),
-    events: get_run_events(app.eng, arena, run_id, 0, 2000),
-  }
+  detail := build_run_detail(app.eng, arena, run)
   try send_json_value<RunDetailResponse>(response, 200, detail)
+}
+
+fn api_run_delegate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  parent_id := try http.param(request, "id")
+  req := json.unmarshal<DelegateRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  if bytes.trim(req.prompt).len == 0 {
+    try send_api_error(response, 400, "subagent prompt is required")
+    return
+  }
+  child_id := spawn_subagent_run(app.eng, arena, parent_id, req) catch err {
+    try send_api_error(response, 400, strings.format(arena, "failed to spawn subagent: {}", err))
+    return
+  }
+  child := get_run(app.eng, arena, child_id) catch {
+    try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: child_id })
+    return
+  }
+  try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, child))
+}
+
+fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  ok := rewind_git_worktree(arena, run.cwd)
+  if !ok {
+    try send_api_error(response, 400, "git rewind failed or not a git repository")
+    return
+  }
+  emit_event(app.eng, run_id, "", "info", "Rewound working tree changes to HEAD")
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<UploadRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := save_uploaded_image(arena, req.name, req.data_base64) catch {
+    try send_api_error(response, 400, "failed saving uploaded image")
+    return
+  }
+  try send_json_value<UploadResponse>(response, 201, res)
+}
+
+fn api_upload_serve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := try http.param(request, "name")
+  if !is_safe_rel_path(name) || bytes.contains(name, "/") {
+    try send_api_error(response, 400, "invalid upload name")
+    return
+  }
+  path := strings.format(arena, ".duet/uploads/{}", name)
+  raw := fs.read_all(arena, path, 8 * mem.MiB) catch {
+    try send_api_error(response, 404, "upload not found")
+    return
+  }
+  ct: []const u8 = "image/png"
+  if bytes.ends_with(name, ".jpg") || bytes.ends_with(name, ".jpeg") { ct = "image/jpeg" }
+  else if bytes.ends_with(name, ".webp") { ct = "image/webp" }
+  else if bytes.ends_with(name, ".gif") { ct = "image/gif" }
+  try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct })
+}
+
+fn api_schedules_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  items := list_schedules(app.eng, arena)
+  try send_json_value<[]ScheduleRecord>(response, 200, items)
+}
+
+fn api_schedules_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<CreateScheduleRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  if bytes.trim(req.prompt).len == 0 {
+    try send_api_error(response, 400, "prompt is required")
+    return
+  }
+  rec := create_schedule_db(app.eng, arena, &req) catch {
+    try send_api_error(response, 500, "failed creating schedule")
+    return
+  }
+  try send_json_value<ScheduleRecord>(response, 201, rec)
+}
+
+fn api_schedules_toggle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = toggle_schedule_db(app.eng, id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+}
+
+fn api_schedules_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  id := try http.param(request, "id")
+  _ = delete_schedule_db(app.eng, id)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
 }
 
 fn api_run_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -380,6 +501,7 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
     try send_api_error(response, 400, "steering note is required")
     return
   }
+  update_run_options(app.eng, run_id, bytes.trim(req.effort), bytes.trim(req.mode))
   step_id := append_steer_step(app.eng, run_id, note, req.provider, bytes.trim(req.model))
   if step_id.len == 0 {
     try send_api_error(response, 404, "failed to append steering step")
@@ -711,7 +833,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     has_assets: has_assets,
   }
 
-  routes: [37]http.Route<ServerApp> = [
+  routes: [45]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/providers", api_providers),
@@ -731,10 +853,18 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/git/diff", api_git_file_diff),
     http.get<ServerApp>("/api/prs", api_prs_list),
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
+    http.post<ServerApp>("/api/uploads", api_upload_create),
+    http.get<ServerApp>("/api/uploads/:name", api_upload_serve),
+    http.get<ServerApp>("/api/schedules", api_schedules_list),
+    http.post<ServerApp>("/api/schedules", api_schedules_create),
+    http.post<ServerApp>("/api/schedules/:id/toggle", api_schedules_toggle),
+    http.delete<ServerApp>("/api/schedules/:id", api_schedules_delete),
     http.get<ServerApp>("/api/runs", api_runs_list),
     http.post<ServerApp>("/api/runs", api_runs_create),
     http.get<ServerApp>("/api/runs/:id", api_run_detail),
     http.delete<ServerApp>("/api/runs/:id", api_run_delete),
+    http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+    http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
     http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
     http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),
     http.post<ServerApp>("/api/runs/:id/workspace", api_run_workspace),
@@ -752,6 +882,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   ]
   app.router = http.router<ServerApp>(routes[..], app)
   app.router.fallback = serve_static_fallback
+  start_scheduler_loop(eng)
 
   address := socket.ipv4(127, 0, 0, 1, port)
   listener := try net.listen_tcp_ipv4(&address, 64)

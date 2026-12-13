@@ -333,3 +333,126 @@ export function ModePicker(props: ModePickerProps) {
     </div>
   );
 }
+
+const INTERACTION_MODES = [
+  { id: "default", label: "Default", hint: "Standard" },
+  { id: "plan", label: "Plan", hint: "Read-only plan" },
+  { id: "auto", label: "Auto", hint: "Full auto" },
+];
+
+const EFFORT_LEVELS = [
+  { id: "", label: "Auto", hint: "Default" },
+  { id: "low", label: "Low", hint: "Fast" },
+  { id: "medium", label: "Medium", hint: "Balanced" },
+  { id: "high", label: "High", hint: "Deep" },
+];
+
+export interface EffortModePickerProps {
+  mode: string;
+  effort: string;
+  onChange: (mode: string, effort: string) => void;
+}
+
+export function EffortModePicker(props: EffortModePickerProps) {
+  const [open, setOpen] = createSignal(false);
+  let rootRef: HTMLDivElement | undefined;
+
+  createEffect(
+    () => open(),
+    (isOpen) => {
+      if (!isOpen) return;
+      const onDocClick = (e: MouseEvent) => {
+        if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") setOpen(false);
+      };
+      window.addEventListener("mousedown", onDocClick);
+      window.addEventListener("keydown", onKey);
+      return () => {
+        window.removeEventListener("mousedown", onDocClick);
+        window.removeEventListener("keydown", onKey);
+      };
+    },
+  );
+
+  const label = () => {
+    const m = props.mode && props.mode !== "default" ? props.mode : "";
+    const ef = props.effort ? props.effort : "";
+    if (m && ef) return `${m} · ${ef}`;
+    if (m) return m;
+    if (ef) return ef;
+    return "Auto";
+  };
+
+  return (
+    <div ref={rootRef} class="mp-anchor">
+      <button
+        type="button"
+        class={`composer-pill quiet ${open() ? "open" : ""} ${props.mode !== "default" || props.effort ? "tinted" : ""}`}
+        onClick={() => setOpen((v) => !v)}
+        title="Interaction mode (Default / Plan / Auto) & reasoning effort"
+      >
+        <span>{label()}</span>
+        <IconChevronDown size={11} class="pill-caret" />
+      </button>
+
+      <Show when={open()}>
+        <div class="glass-menu mp-popover narrow">
+          <div class="menu-section-label">Interaction Mode</div>
+          <div class="menu-list">
+            <For each={INTERACTION_MODES}>
+              {(m) => {
+                const isSel = () => (props.mode || "default") === m.id;
+                return (
+                  <button
+                    type="button"
+                    class={`menu-row ${isSel() ? "active" : ""}`}
+                    onClick={() => props.onChange(m.id, props.effort)}
+                  >
+                    <span class="menu-row-label">{m.label}</span>
+                    <span class="spacer" />
+                    <span class="menu-row-meta">{m.hint}</span>
+                    <Show when={isSel()}>
+                      <span class="menu-check-slot">
+                        <IconCheck size={12} />
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+          <div class="menu-divider" />
+          <div class="menu-section-label">Reasoning Effort</div>
+          <div class="menu-list">
+            <For each={EFFORT_LEVELS}>
+              {(e) => {
+                const isSel = () => (props.effort || "") === e.id;
+                return (
+                  <button
+                    type="button"
+                    class={`menu-row ${isSel() ? "active" : ""}`}
+                    onClick={() => {
+                      props.onChange(props.mode || "default", e.id);
+                      setOpen(false);
+                    }}
+                  >
+                    <span class="menu-row-label">{e.label}</span>
+                    <span class="spacer" />
+                    <span class="menu-row-meta">{e.hint}</span>
+                    <Show when={isSel()}>
+                      <span class="menu-check-slot">
+                        <IconCheck size={12} />
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </div>
+      </Show>
+    </div>
+  );
+}

@@ -14,9 +14,11 @@ import type {
   RunDetailResponse,
   RunRecord,
   SaveConfigResponse,
+  ScheduleRecord,
   SkillInfo,
   SkillReadResponse,
   TerminalInfo,
+  UploadResponse,
   ValidateWorkflowResponse,
   WorkflowFileInfo,
 } from "./types";
@@ -54,6 +56,12 @@ export const api = {
     provider: string;
     model?: string;
     cwd?: string;
+    parent_run_id?: string;
+    thread_kind?: string;
+    role?: string;
+    use_worktree?: boolean;
+    effort?: string;
+    mode?: string;
   }) =>
     jsonFetch<RunDetailResponse>("/api/runs", {
       method: "POST",
@@ -64,7 +72,40 @@ export const api = {
         provider: payload.provider,
         model: payload.model ?? "",
         cwd: payload.cwd ?? ".",
+        parent_run_id: payload.parent_run_id ?? "",
+        thread_kind: payload.thread_kind ?? "main",
+        role: payload.role ?? "",
+        use_worktree: payload.use_worktree ?? false,
+        effort: payload.effort ?? "",
+        mode: payload.mode ?? "default",
       }),
+    }),
+  delegateRun: (
+    parentId: string,
+    payload: {
+      role: string;
+      prompt: string;
+      provider?: string;
+      model?: string;
+      use_worktree?: boolean;
+      effort?: string;
+    },
+  ) =>
+    jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(parentId)}/delegate`, {
+      method: "POST",
+      body: JSON.stringify({
+        role: payload.role,
+        prompt: payload.prompt,
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        use_worktree: payload.use_worktree ?? false,
+        effort: payload.effort ?? "",
+      }),
+    }),
+  rewindRun: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/rewind`, {
+      method: "POST",
+      body: "{}",
     }),
   deleteRun: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, {
@@ -90,10 +131,10 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
-  steerRun: (id: string, note: string, provider: string, model = "") =>
+  steerRun: (id: string, note: string, provider: string, model = "", effort = "", mode = "") =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/steer`, {
       method: "POST",
-      body: JSON.stringify({ note, provider, model }),
+      body: JSON.stringify({ note, provider, model, effort, mode }),
     }),
   approveStep: (runId: string, stepId: string, note: string) =>
     jsonFetch<{ ok: boolean }>(
@@ -184,4 +225,42 @@ export const api = {
     jsonFetch<CommandReadResponse>(
       `/api/commands/read?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
     ),
+  uploadImage: (name: string, data_base64: string) =>
+    jsonFetch<UploadResponse>("/api/uploads", {
+      method: "POST",
+      body: JSON.stringify({ name, data_base64 }),
+    }),
+  schedulesList: () => jsonFetch<ScheduleRecord[]>("/api/schedules"),
+  scheduleCreate: (payload: {
+    name: string;
+    workspace: string;
+    workflow?: string;
+    provider?: string;
+    model?: string;
+    prompt: string;
+    cwd?: string;
+    interval_mins: number;
+  }) =>
+    jsonFetch<ScheduleRecord>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify({
+        name: payload.name,
+        workspace: payload.workspace,
+        workflow: payload.workflow ?? "quick",
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        prompt: payload.prompt,
+        cwd: payload.cwd ?? ".",
+        interval_mins: payload.interval_mins,
+      }),
+    }),
+  scheduleToggle: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: "{}",
+    }),
+  scheduleDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

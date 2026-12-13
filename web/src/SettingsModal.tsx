@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
-import { IconFileCode, IconFolder, IconKeyboard, IconSparkles } from "./icons";
+import { IconFileCode, IconFolder, IconKeyboard, IconSliders, IconSparkles } from "./icons";
 import {
   KEYBIND_DEFS,
   type KeybindActionId,
@@ -8,7 +8,7 @@ import {
   eventToChord,
   formatChord,
 } from "./keybinds";
-import type { ConfigResponse, ProviderStatus } from "./types";
+import type { ConfigResponse, ProviderStatus, ScheduleRecord } from "./types";
 
 const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
   "Workspaces",
@@ -18,12 +18,14 @@ const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
 
 export interface SettingsModalProps {
   open: boolean;
-  initialTab?: "projects" | "providers" | "config" | "keys";
+  initialTab?: "projects" | "providers" | "schedules" | "config" | "keys";
   providers: ProviderStatus[];
   defaultProvider: string;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   keybinds: KeybindMap;
+  notifyEnabled: boolean;
+  onToggleNotify: (enabled: boolean) => void;
   onClose: () => void;
   onSetWorkspaceDir: (ws: string, dir: string) => void;
   onCreateWorkspace: (name: string, dir: string) => void;
@@ -34,7 +36,7 @@ export interface SettingsModalProps {
 }
 
 export function SettingsModal(props: SettingsModalProps) {
-  const [tab, setTab] = createSignal<"projects" | "providers" | "config" | "keys">("projects");
+  const [tab, setTab] = createSignal<"projects" | "providers" | "schedules" | "config" | "keys">("projects");
   const [cfg, setCfg] = createSignal<ConfigResponse | null>(null);
   const [cfgSource, setCfgSource] = createSignal("");
   const [saving, setSaving] = createSignal(false);
@@ -42,6 +44,16 @@ export function SettingsModal(props: SettingsModalProps) {
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
+  const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
+  const [schName, setSchName] = createSignal("");
+  const [schPrompt, setSchPrompt] = createSignal("");
+  const [schMins, setSchMins] = createSignal(60);
+
+  const loadSchedules = async () => {
+    try {
+      setSchedules(await api.schedulesList());
+    } catch {}
+  };
 
   const loadConfig = async () => {
     try {
@@ -61,6 +73,7 @@ export function SettingsModal(props: SettingsModalProps) {
         setSaveMsg(null);
         setRecordingId(null);
         void loadConfig();
+        void loadSchedules();
       } else {
         setRecordingId(null);
       }
@@ -151,6 +164,17 @@ export function SettingsModal(props: SettingsModalProps) {
               </button>
               <button
                 type="button"
+                class={`settings-nav-btn ${tab() === "schedules" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("schedules");
+                  void loadSchedules();
+                }}
+              >
+                <IconSliders size={13} />
+                <span>Schedules</span>
+              </button>
+              <button
+                type="button"
                 class={`settings-nav-btn ${tab() === "config" ? "active" : ""}`}
                 onClick={() => setTab("config")}
               >
@@ -181,18 +205,22 @@ export function SettingsModal(props: SettingsModalProps) {
                       ? "Workspaces & Projects"
                       : tab() === "providers"
                         ? "Providers & Models"
-                        : tab() === "config"
-                          ? "Typed DCF Config"
-                          : "Keybinds"}
+                        : tab() === "schedules"
+                          ? "Scheduled Runs & Alerts"
+                          : tab() === "config"
+                            ? "Typed DCF Config"
+                            : "Keybinds"}
                   </div>
                   <div class="modal-sub">
                     {tab() === "projects"
                       ? "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs."
                       : tab() === "providers"
                         ? "Detected local CLIs and OpenAI-compatible HTTP endpoints."
-                        : tab() === "config"
-                          ? "Validated via schemas/providers.schema.dcf with zero-restart hot reload."
-                          : "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces."}
+                        : tab() === "schedules"
+                          ? "Recurring background agent runs persisted in SQLite + desktop notifications."
+                          : tab() === "config"
+                            ? "Validated via schemas/providers.schema.dcf with zero-restart hot reload."
+                            : "Click any shortcut to rebind it (saved automatically). Alt+1–9 also jumps to workspaces."}
                   </div>
                 </div>
                 <div style="display:flex; gap:6px; align-items:center;">
@@ -322,6 +350,122 @@ export function SettingsModal(props: SettingsModalProps) {
                           </div>
                         );
                       }}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+
+              {/* Tab 2.5: Scheduled Runs & Desktop Notifications */}
+              <Show when={tab() === "schedules"}>
+                <div class="settings-scroll">
+                  <div class="settings-prov-card">
+                    <div class="settings-prov-top">
+                      <strong>Desktop Notifications</strong>
+                      <span class="spacer" />
+                      <button
+                        type="button"
+                        class={`mini-btn ${props.notifyEnabled ? "active-pill" : ""}`}
+                        onClick={() => props.onToggleNotify(!props.notifyEnabled)}
+                      >
+                        {props.notifyEnabled ? "Enabled" : "Disabled"}
+                      </button>
+                    </div>
+                    <div class="settings-prov-detail">
+                      Notify when a background thread completes or pauses at an approval gate.
+                    </div>
+                  </div>
+
+                  <form
+                    class="settings-sched-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!schPrompt().trim()) return;
+                      void api
+                        .scheduleCreate({
+                          name: schName().trim() || "Recurring Check",
+                          workspace: props.workspaces[0] || "main",
+                          provider: props.defaultProvider,
+                          prompt: schPrompt().trim(),
+                          cwd: props.workspaceDirs[props.workspaces[0] || "main"] || ".",
+                          interval_mins: schMins(),
+                        })
+                        .then(() => {
+                          setSchName("");
+                          setSchPrompt("");
+                          void loadSchedules();
+                        });
+                    }}
+                  >
+                    <div class="settings-sched-row">
+                      <input
+                        class="settings-path-input small"
+                        type="text"
+                        placeholder="Name (e.g. Nightly tests)"
+                        value={schName()}
+                        onInput={(e) => setSchName(e.currentTarget.value)}
+                      />
+                      <input
+                        class="settings-path-input"
+                        type="text"
+                        placeholder="Prompt to run automatically…"
+                        value={schPrompt()}
+                        onInput={(e) => setSchPrompt(e.currentTarget.value)}
+                      />
+                      <input
+                        class="settings-path-input tiny"
+                        type="number"
+                        min={1}
+                        title="Interval in minutes"
+                        value={schMins()}
+                        onInput={(e) => setSchMins(Math.max(1, Number(e.currentTarget.value) || 60))}
+                      />
+                      <span class="tp-tag">min</span>
+                      <button type="submit" class="primary-btn">
+                        Add
+                      </button>
+                    </div>
+                  </form>
+
+                  <div class="settings-prov-grid">
+                    <For
+                      each={schedules()}
+                      keyed={(s) => s.id}
+                      fallback={
+                        <div class="files-empty">
+                          No scheduled runs yet. Add one above to run checks automatically in the background.
+                        </div>
+                      }
+                    >
+                      {(sch) => (
+                        <div class={`settings-prov-card ${sch().enabled ? "active" : ""}`}>
+                          <div class="settings-prov-top">
+                            <span class={sch().enabled ? "t-dot ok" : "t-dot"} />
+                            <strong>{sch().name}</strong>
+                            <span class="tp-tag">every {sch().interval_mins}m</span>
+                            <span class="tp-tag">/{sch().workspace}</span>
+                            <span class="spacer" />
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() =>
+                                void api.scheduleToggle(sch().id).then(() => loadSchedules())
+                              }
+                            >
+                              {sch().enabled ? "Pause" : "Resume"}
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() =>
+                                void api.scheduleDelete(sch().id).then(() => loadSchedules())
+                              }
+                            >
+                              Delete
+                            </button>
+                          </div>
+                          <div class="settings-prov-detail">{sch().prompt}</div>
+                        </div>
+                      )}
                     </For>
                   </div>
                 </div>

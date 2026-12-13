@@ -46,6 +46,13 @@ export interface RunRecord {
   cwd: string;
   session_id: string;
   archived: boolean;
+  parent_run_id?: string;
+  thread_kind?: string;
+  role?: string;
+  worktree_path?: string;
+  worktree_branch?: string;
+  effort?: string;
+  interaction_mode?: string;
   created_at: number;
   updated_at: number;
   finished_at: number;
@@ -69,6 +76,7 @@ export interface StepRecord {
   retry_max: number;
   attempt: number;
   output: string;
+  diff_snapshot?: string;
   error: string;
   started_at: number;
   finished_at: number;
@@ -84,10 +92,17 @@ export interface EventRecord {
   ts: number;
 }
 
+export interface SubagentSummary {
+  run: RunRecord;
+  steps: StepRecord[];
+  events: EventRecord[];
+}
+
 export interface RunDetailResponse {
   run: RunRecord;
   steps: StepRecord[];
   events: EventRecord[];
+  children?: SubagentSummary[];
 }
 
 export interface BootstrapResponse {
@@ -240,6 +255,29 @@ export interface CommandReadResponse {
   description: string;
   source: string;
   content: string;
+}
+
+export interface UploadResponse {
+  name: string;
+  path: string;
+  url: string;
+  size: number;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  workspace: string;
+  workflow: string;
+  provider: string;
+  model: string;
+  prompt: string;
+  cwd: string;
+  interval_mins: number;
+  enabled: boolean;
+  last_run_at: number;
+  next_run_at: number;
+  created_at: number;
 }
 
 export interface NiriColumn {

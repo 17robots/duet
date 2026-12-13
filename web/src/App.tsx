@@ -32,11 +32,11 @@ import {
   MentionComposer,
   buildTaggedPrompt,
 } from "./MentionMenu";
-import { ModePicker, ModelPicker } from "./ModelPicker";
+import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { PreviewPane } from "./PreviewPane";
 import { SettingsModal } from "./SettingsModal";
 import { TerminalPane } from "./TerminalPane";
-import { ThreadPane, statusMeta } from "./ThreadColumn";
+import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import type {
   ColumnWidthPreset,
   EventRecord,
@@ -59,6 +59,7 @@ interface SavedLayout {
   focusedColByWs: Record<string, string>;
   workspaceDirs?: Record<string, string>;
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
+  minimizedSideIds?: string[];
 }
 
 function loadSavedLayout(): SavedLayout | null {
@@ -96,6 +97,9 @@ interface DraftState {
   workflow: string;
   provider: string;
   model: string;
+  effort: string;
+  mode: string;
+  useWorktree: boolean;
   prompt: string;
   tags: ContextTag[];
   cwd: string;
@@ -141,6 +145,13 @@ export function App() {
   const [sideMeta, setSideMeta] = createSignal<
     Record<string, { parentRunId: string; parentTitle: string }>
   >(savedLayout?.sideMeta ?? {});
+  const [minimizedSideIds, setMinimizedSideIds] = createSignal<string[]>(
+    savedLayout?.minimizedSideIds ?? [],
+  );
+  const [sideDockOpen, setSideDockOpen] = createSignal(false);
+  const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
+    localStorage.getItem("duet.notify") === "1",
+  );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>({});
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
   const [filesPanesMap, setFilesPanesMap] = createSignal<Record<string, { dir: string }>>({});
@@ -446,6 +457,9 @@ export function App() {
         workflow: workflowName,
         provider: defaultProvider(),
         model: "",
+        effort: "",
+        mode: "default",
+        useWorktree: false,
         prompt: prefillPrompt,
         tags: [],
         cwd: overrideCwd || workspaceDirOf(ws),
@@ -553,8 +567,26 @@ export function App() {
   };
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
-    const activeRuns = allRuns.filter((r) => !r.archived);
+    const minSet = new Set(minimizedSideIds());
+    const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
     const activeIds = new Set(activeRuns.map((r) => r.id));
+
+    // Hydrate sideMeta from backend parent_run_id/thread_kind so Side Chats persist cleanly across devices/reloads
+    setSideMeta((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const r of activeRuns) {
+        if (r.thread_kind === "side" && r.parent_run_id && !next[r.id]) {
+          const parent = allRuns.find((p) => p.id === r.parent_run_id);
+          next[r.id] = {
+            parentRunId: r.parent_run_id,
+            parentTitle: (parent?.prompt || parent?.workflow_name || "Parent thread").slice(0, 64),
+          };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
 
     const wsSet = new Set(workspaces());
     for (const r of activeRuns) wsSet.add(r.workspace || "main");
@@ -564,10 +596,12 @@ export function App() {
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = {};
       for (const ws of wsList) {
-        // Keep drafts, terminals, files/diff views, and non-archived runs in their persisted order/widths/stacks.
+        // Keep drafts, terminals, files/diff/preview views, and non-archived, non-minimized runs.
         const cleanedCols: NiriColumn[] = [];
         for (const col of prev[ws] ?? []) {
-          const keptIds = col.runIds.filter((id) => isVirtualPaneId(id) || activeIds.has(id));
+          const keptIds = col.runIds.filter(
+            (id) => !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id)),
+          );
           if (keptIds.length > 0) {
             cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
           }
@@ -582,17 +616,138 @@ export function App() {
       }
       const ordered = [...activeRuns].reverse();
       for (const r of ordered) {
-        if (placed.has(r.id)) continue;
+        if (placed.has(r.id) || minSet.has(r.id)) continue;
         const ws = r.workspace || "main";
         next[ws] = [
           ...(next[ws] ?? []),
-          { id: makeColId(), runIds: [r.id], activePane: 0, width: "half" },
+          {
+            id: makeColId(),
+            runIds: [r.id],
+            activePane: 0,
+            width: r.thread_kind === "side" ? "narrow" : "half",
+          },
         ];
         placed.add(r.id);
       }
       return next;
     });
   };
+
+  const minimizeSideChat = (paneId: string, ws = activeWorkspace()) => {
+    setMinimizedSideIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const nextList: NiriColumn[] = [];
+      for (const c of list) {
+        const rem = c.runIds.filter((id) => id !== paneId);
+        if (rem.length > 0) {
+          nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+        }
+      }
+      return { ...prev, [ws]: nextList };
+    });
+  };
+
+  const restoreSideChat = (paneId: string) => {
+    setMinimizedSideIds((prev) => prev.filter((id) => id !== paneId));
+    setSideDockOpen(false);
+    // Find which workspace this side chat belongs to (or active workspace for drafts)
+    const runRec = runs().find((r) => r.id === paneId);
+    const ws = runRec?.workspace || activeWorkspace();
+    ensureWorkspaceRegistered(ws);
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    if (runRec) void ensureRunDetail(runRec.id);
+
+    const existing = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(paneId));
+    if (existing) {
+      focusColumn(existing.id, ws);
+      return;
+    }
+
+    // Insert right beside its parent column if present, otherwise at right of focused column
+    const parentId = sideMeta()[paneId]?.parentRunId || drafts()[paneId]?.sideOf?.parentRunId || "";
+    const newColId = makeColId();
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      let insertAt = list.length;
+      if (parentId) {
+        const pIdx = list.findIndex((c) => c.runIds.includes(parentId));
+        if (pIdx >= 0) insertAt = pIdx + 1;
+      }
+      list.splice(insertAt, 0, {
+        id: newColId,
+        runIds: [paneId],
+        activePane: 0,
+        width: "narrow",
+      });
+      return { ...prev, [ws]: list };
+    });
+    focusColumn(newColId, ws);
+  };
+
+  const sideChatsForParent = (parentId: string): SideChatSummaryItem[] => {
+    const minSet = new Set(minimizedSideIds());
+    const out: SideChatSummaryItem[] = [];
+    for (const r of runs()) {
+      if (r.archived) continue;
+      const isSide =
+        (r.thread_kind === "side" && r.parent_run_id === parentId) ||
+        sideMeta()[r.id]?.parentRunId === parentId;
+      if (!isSide) continue;
+      const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
+      out.push({
+        id: r.id,
+        title: (r.prompt || "Side chat").replace(/^<side_chat[\s\S]*?<\/side_chat>\s*/i, "").slice(0, 56) || "Side chat",
+        status: liveSt,
+        minimized: minSet.has(r.id),
+      });
+    }
+    for (const [did, d] of Object.entries(drafts())) {
+      if (d.sideOf?.parentRunId === parentId) {
+        out.push({
+          id: did,
+          title: d.prompt.trim().slice(0, 56) || `Draft · ${d.sideOf.parentTitle}`,
+          status: "draft",
+          minimized: minSet.has(did),
+        });
+      }
+    }
+    return out;
+  };
+
+  const allWorkspaceSideChats = createMemo<Array<SideChatSummaryItem & { parentTitle: string }>>(() => {
+    const ws = activeWorkspace();
+    const minSet = new Set(minimizedSideIds());
+    const out: Array<SideChatSummaryItem & { parentTitle: string }> = [];
+    for (const r of runs()) {
+      if (r.archived || (r.workspace || "main") !== ws) continue;
+      const meta = sideMeta()[r.id];
+      if (r.thread_kind !== "side" && !meta) continue;
+      out.push({
+        id: r.id,
+        title: (r.prompt || "Side chat").replace(/^<side_chat[\s\S]*?<\/side_chat>\s*/i, "").slice(0, 56) || "Side chat",
+        parentTitle: meta?.parentTitle || "Thread",
+        status: detailsMap()[r.id]?.run.status ?? r.status,
+        minimized: minSet.has(r.id),
+      });
+    }
+    for (const [did, d] of Object.entries(drafts())) {
+      if (d.sideOf) {
+        out.push({
+          id: did,
+          title: d.prompt.trim().slice(0, 56) || "Side draft",
+          parentTitle: d.sideOf.parentTitle,
+          status: "draft",
+          minimized: minSet.has(did),
+        });
+      }
+    }
+    return out;
+  });
+
+  const minimizedSideChats = createMemo(() => allWorkspaceSideChats().filter((s) => s.minimized));
 
   // Persist Niri layout (workspaces, column order, widths, vertical stacks, focus) to localStorage.
   createEffect(
@@ -603,6 +758,7 @@ export function App() {
       focusedColByWs: focusedColByWs(),
       workspaceDirs: workspaceDirs(),
       sideMeta: sideMeta(),
+      minimizedSideIds: minimizedSideIds(),
     }),
     (state) => {
       try {
@@ -625,6 +781,7 @@ export function App() {
             focusedColByWs: state.focusedColByWs,
             workspaceDirs: state.workspaceDirs,
             sideMeta: state.sideMeta,
+            minimizedSideIds: state.minimizedSideIds.filter((id) => !id.startsWith("draft-")),
           }),
         );
       } catch {
@@ -710,7 +867,22 @@ export function App() {
                 : cur.steps;
             return { ...prev, [ev.run_id]: { ...cur, steps: nextSteps, events: nextEvents } };
           });
-          if (ev.kind !== "chunk") scheduleRefresh(ev.run_id);
+          if (ev.kind !== "chunk") {
+            scheduleRefresh(ev.run_id);
+            const rec = runs().find((r) => r.id === ev.run_id);
+            if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
+            if (
+              notifyEnabled() &&
+              typeof Notification !== "undefined" &&
+              Notification.permission === "granted" &&
+              (ev.kind === "run_completed" || ev.kind === "approval_needed")
+            ) {
+              const title = ev.kind === "approval_needed" ? "duet · Approval needed" : "duet · Thread done";
+              new Notification(title, {
+                body: (rec?.prompt || ev.text || "Run updated").slice(0, 100),
+              });
+            }
+          }
         } catch {
           // Ignore malformed event
         }
@@ -1104,6 +1276,11 @@ export function App() {
         provider: draft.provider,
         model: draft.model,
         cwd,
+        parent_run_id: draft.sideOf?.parentRunId ?? "",
+        thread_kind: draft.sideOf ? "side" : "main",
+        use_worktree: draft.useWorktree,
+        effort: draft.effort,
+        mode: draft.mode,
       });
       if (draft.sideOf) {
         setSideMeta((prev) => ({
@@ -1426,6 +1603,16 @@ export function App() {
                         </div>
                         <Show when={!overviewMode()}>
                           <div class="tp-actions">
+                            <Show when={draft().sideOf}>
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                title="Minimize side chat to dock"
+                                onClick={() => minimizeSideChat(rid(), ws())}
+                              >
+                                —
+                              </button>
+                            </Show>
                             <button
                               type="button"
                               class={`icon-btn ${isZen ? "active" : ""}`}
@@ -1551,6 +1738,31 @@ export function App() {
                                 }
                               />
 
+                              <EffortModePicker
+                                mode={draft().mode}
+                                effort={draft().effort}
+                                onChange={(m, ef) =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: { ...p[rid()], mode: m, effort: ef },
+                                  }))
+                                }
+                              />
+
+                              <button
+                                type="button"
+                                class={`composer-pill quiet mono ${draft().useWorktree ? "tinted" : ""}`}
+                                title="Isolate this thread in its own Git worktree branch"
+                                onClick={() =>
+                                  setDrafts((p) => ({
+                                    ...p,
+                                    [rid()]: { ...p[rid()], useWorktree: !p[rid()].useWorktree },
+                                  }))
+                                }
+                              >
+                                ⎇ {draft().useWorktree ? "Worktree" : "wt"}
+                              </button>
+
                               <button
                                 type="button"
                                 class="composer-pill quiet mono"
@@ -1660,6 +1872,7 @@ export function App() {
                     nowMs={nowMs()}
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
+                    sideChats={sideChatsForParent(rid())}
                     onFocus={() => focusColumn(col().id, ws())}
                     onToggleZenFocus={() => {
                       focusColumn(col().id, ws());
@@ -1674,6 +1887,11 @@ export function App() {
                       spawnDraftColumn("quick", ws());
                     }}
                     onSpawnSideChat={(prefill) => spawnSideChatForRun(rid(), prefill ?? "", ws())}
+                    onMinimizeSideChat={
+                      sideMeta()[rid()] ? () => minimizeSideChat(rid(), ws()) : undefined
+                    }
+                    onRestoreSideChat={(sideId) => restoreSideChat(sideId)}
+                    onMinimizeSpecificSideChat={(sideId) => minimizeSideChat(sideId, ws())}
                     onJumpToParent={(parentRunId) => {
                       const parent = runs().find((r) => r.id === parentRunId);
                       if (parent) jumpToRun(parent);
@@ -1687,6 +1905,52 @@ export function App() {
                         .catch((err) => showError(err.message));
                       if (parent) jumpToRun(parent);
                     }}
+                    onOpenSubagentColumn={(subRunId) => {
+                      void ensureRunDetail(subRunId);
+                      const existing = (columnsByWs()[ws()] ?? []).find((c) =>
+                        c.runIds.includes(subRunId),
+                      );
+                      if (existing) {
+                        focusColumn(existing.id, ws());
+                        return;
+                      }
+                      const newColId = makeColId();
+                      setColumnsByWs((prev) => {
+                        const list = [...(prev[ws()] ?? [])];
+                        const pIdx = list.findIndex((c) => c.id === col().id);
+                        const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
+                        list.splice(insertAt, 0, {
+                          id: newColId,
+                          runIds: [subRunId],
+                          activePane: 0,
+                          width: "half",
+                        });
+                        return { ...prev, [ws()]: list };
+                      });
+                      setZenFocusMode(false);
+                      focusColumn(newColId, ws());
+                    }}
+                    onCancelSubagent={(subRunId) =>
+                      void api.cancelRun(subRunId).then(() => ensureRunDetail(rid()))
+                    }
+                    onDelegateSubagent={(payload) =>
+                      void api
+                        .delegateRun(rid(), {
+                          role: payload.role,
+                          prompt: payload.prompt,
+                          provider: payload.provider,
+                          model: payload.model,
+                          use_worktree: payload.useWorktree,
+                        })
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
+                    onRewind={() =>
+                      void api
+                        .rewindRun(rid())
+                        .then(() => ensureRunDetail(rid()))
+                        .catch((err) => showError(err.message))
+                    }
                     onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, rid(), ws())}
                     onClosePane={() => {
                       setZenFocusMode(false);
@@ -1711,9 +1975,9 @@ export function App() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
-                    onSteer={(note, prov, model) =>
+                    onSteer={(note, prov, model, eff, mode) =>
                       void api
-                        .steerRun(rid(), note, prov, model)
+                        .steerRun(rid(), note, prov, model, eff ?? "", mode ?? "")
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
@@ -2437,6 +2701,100 @@ export function App() {
                 </For>
               </div>
             </Show>
+            {/* Floating Side Chats Dock (view, minimize, or restore any side chats cleanly) */}
+            <Show when={allWorkspaceSideChats().length > 0}>
+              <div class="side-dock-anchor">
+                <Show when={sideDockOpen()}>
+                  <div
+                    class="glass-menu side-dock-popover"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <div class="ws-menu-head">
+                      <span class="menu-section-label">
+                        Side Chats ({allWorkspaceSideChats().length})
+                      </span>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          setSideDockOpen(false);
+                          spawnSideChatForRun();
+                        }}
+                      >
+                        + Side
+                      </button>
+                    </div>
+                    <div class="menu-list">
+                      <For each={allWorkspaceSideChats()} keyed={(s) => s.id}>
+                        {(sc) => (
+                          <div class="menu-row side-item-row">
+                            <button
+                              type="button"
+                              class="ws-row-hit"
+                              onClick={() => restoreSideChat(sc().id)}
+                            >
+                              <span
+                                class={`ws-row-dot ${
+                                  sc().status === "running"
+                                    ? "running"
+                                    : sc().status === "completed"
+                                      ? "active"
+                                      : ""
+                                }`}
+                              />
+                              <span class="menu-row-stack">
+                                <span class="menu-row-label">{sc().title}</span>
+                                <span class="menu-row-path">
+                                  ↳ {sc().parentTitle} · {sc().minimized ? "Minimized" : "Open"}
+                                </span>
+                              </span>
+                            </button>
+                            <Show
+                              when={sc().minimized}
+                              fallback={
+                                <button
+                                  type="button"
+                                  class="ws-ord-btn"
+                                  title="Minimize side chat"
+                                  onClick={() => minimizeSideChat(sc().id, activeWorkspace())}
+                                >
+                                  —
+                                </button>
+                              }
+                            >
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() => restoreSideChat(sc().id)}
+                              >
+                                Open
+                              </button>
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                </Show>
+
+                <button
+                  type="button"
+                  class={`side-dock-pill ${sideDockOpen() ? "open" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSideDockOpen((v) => !v);
+                  }}
+                  title="View, restore, or minimize side chats"
+                >
+                  <IconBranch size={12} />
+                  <span>
+                    {minimizedSideChats().length > 0
+                      ? `${minimizedSideChats().length} minimized`
+                      : `${allWorkspaceSideChats().length} side`}
+                  </span>
+                </button>
+              </div>
+            </Show>
           </Show>
         </Show>
       </main>
@@ -2487,6 +2845,14 @@ export function App() {
         workspaces={workspaces()}
         workspaceDirs={workspaceDirs()}
         keybinds={keybinds()}
+        notifyEnabled={notifyEnabled()}
+        onToggleNotify={(enabled) => {
+          setNotifyEnabled(enabled);
+          localStorage.setItem("duet.notify", enabled ? "1" : "0");
+          if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
+            void Notification.requestPermission();
+          }
+        }}
         onClose={() => setSettingsOpen(false)}
         onSetWorkspaceDir={(ws, dir) =>
           setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))

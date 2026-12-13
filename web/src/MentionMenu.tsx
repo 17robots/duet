@@ -5,6 +5,7 @@ import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 
 export type BuiltinSlashCommand =
   | "side"
+  | "delegate"
   | "new"
   | "terminal"
   | "files"
@@ -25,6 +26,7 @@ export interface BuiltinCommandDef {
 
 export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "side", name: "side", desc: "Open a Side Chat branched from this thread", hint: "Alt+S" },
+  { id: "delegate", name: "delegate", desc: "Spawn a subagent on any provider inside this thread" },
   { id: "new", name: "new", desc: "Open a fresh Chat column right", hint: "Alt+N" },
   { id: "terminal", name: "terminal", desc: "Open a native PTY Terminal column", hint: "Alt+T" },
   { id: "files", name: "files", desc: "Open Files Viewer column", hint: "Alt+P" },
@@ -42,13 +44,15 @@ const BUILTIN_MAP = new Map<string, BuiltinSlashCommand>(
 );
 // Friendly aliases
 BUILTIN_MAP.set("branch", "side");
+BUILTIN_MAP.set("subagent", "delegate");
 BUILTIN_MAP.set("pr", "diff");
 BUILTIN_MAP.set("term", "terminal");
 
 export type ContextTag =
   | { kind: "file"; key: string; path: string; label: string }
   | { kind: "skill"; key: string; name: string; description: string; source: string }
-  | { kind: "command"; key: string; name: string; description: string; source: string };
+  | { kind: "command"; key: string; name: string; description: string; source: string }
+  | { kind: "image"; key: string; name: string; path: string; url: string };
 
 interface DirCache {
   files: FileTreeEntry[];
@@ -111,6 +115,8 @@ export async function buildTaggedPrompt(
       } catch {
         blocks.push(`<command name="${tag.name}" />`);
       }
+    } else if (tag.kind === "image") {
+      blocks.push(`[Attached image "${tag.name}" saved at: ${tag.path}]`);
     } else {
       try {
         const res = await api.filesRead(tag.path, dir);
@@ -385,6 +391,34 @@ export function MentionComposer(props: MentionComposerProps) {
     props.onTagsChange(props.tags.filter((t) => t.key !== key));
   };
 
+  const handleImageFiles = (fileList: FileList | null | undefined) => {
+    if (!fileList) return;
+    for (const file of Array.from(fileList)) {
+      if (!file.type.startsWith("image/")) continue;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === "string" ? reader.result : "";
+        if (!dataUrl) return;
+        void api
+          .uploadImage(file.name || "pasted.png", dataUrl)
+          .then((res) => {
+            const imgTag: ContextTag = {
+              kind: "image",
+              key: `img:${res.name}`,
+              name: res.name,
+              path: res.path,
+              url: res.url,
+            };
+            if (!props.tags.some((t) => t.key === imgTag.key)) {
+              props.onTagsChange([...props.tags, imgTag]);
+            }
+          })
+          .catch(() => {});
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
   const syncTriggerFromCaret = (val: string, caret: number) => {
     const detected = detectTrigger(val, caret);
     setTrigger(detected);
@@ -395,47 +429,80 @@ export function MentionComposer(props: MentionComposerProps) {
   };
 
   return (
-    <div class="mention-composer-wrap">
-      {/* Tagged files, skills & custom commands chips */}
+    <div
+      class="mention-composer-wrap"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer?.files?.length) {
+          e.preventDefault();
+          handleImageFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Tagged files, skills, commands & pasted image thumbnails */}
       <Show when={props.tags.length > 0}>
         <div class="ctx-tag-bar">
           <For each={props.tags} keyed={(t) => t.key}>
             {(tag) => (
-              <span
-                class={`ctx-chip ${tag().kind}`}
-                title={
-                  tag().kind === "file"
-                    ? (tag() as { path: string }).path
-                    : (tag() as { description: string }).description
+              <Show
+                when={tag().kind !== "image"}
+                fallback={
+                  <span class="ctx-chip image" title={(tag() as { path: string }).path}>
+                    <img
+                      class="ctx-img-thumb"
+                      src={(tag() as { url: string }).url}
+                      alt={(tag() as { name: string }).name}
+                    />
+                    <span class="ctx-chip-label">{(tag() as { name: string }).name}</span>
+                    <button
+                      type="button"
+                      class="ctx-chip-x"
+                      onClick={() => removeTag(tag().key)}
+                      title="Remove image"
+                    >
+                      ×
+                    </button>
+                  </span>
                 }
               >
-                <Show
-                  when={tag().kind === "file"}
-                  fallback={
-                    <Show
-                      when={tag().kind === "command"}
-                      fallback={<IconSparkles size={11} />}
-                    >
-                      <IconCommand size={11} />
-                    </Show>
+                <span
+                  class={`ctx-chip ${tag().kind}`}
+                  title={
+                    tag().kind === "file"
+                      ? (tag() as { path: string }).path
+                      : (tag() as { description: string }).description
                   }
                 >
-                  <IconFileCode size={11} />
-                </Show>
-                <span class="ctx-chip-label">
-                  {tag().kind === "file"
-                    ? (tag() as { label: string }).label
-                    : `/${(tag() as { name: string }).name}`}
+                  <Show
+                    when={tag().kind === "file"}
+                    fallback={
+                      <Show
+                        when={tag().kind === "command"}
+                        fallback={<IconSparkles size={11} />}
+                      >
+                        <IconCommand size={11} />
+                      </Show>
+                    }
+                  >
+                    <IconFileCode size={11} />
+                  </Show>
+                  <span class="ctx-chip-label">
+                    {tag().kind === "file"
+                      ? (tag() as { label: string }).label
+                      : `/${(tag() as { name: string }).name}`}
+                  </span>
+                  <button
+                    type="button"
+                    class="ctx-chip-x"
+                    onClick={() => removeTag(tag().key)}
+                    title="Remove tag"
+                  >
+                    ×
+                  </button>
                 </span>
-                <button
-                  type="button"
-                  class="ctx-chip-x"
-                  onClick={() => removeTag(tag().key)}
-                  title="Remove tag"
-                >
-                  ×
-                </button>
-              </span>
+              </Show>
             )}
           </For>
         </div>
@@ -524,6 +591,12 @@ export function MentionComposer(props: MentionComposerProps) {
         rows={props.rows ?? 2}
         placeholder={props.placeholder}
         value={props.value}
+        onPaste={(e) => {
+          const files = e.clipboardData?.files;
+          if (files && files.length > 0) {
+            handleImageFiles(files);
+          }
+        }}
         onInput={(e) => {
           const val = e.currentTarget.value;
           props.onValueChange(val);

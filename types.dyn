@@ -68,6 +68,13 @@ struct RunRecord {
   cwd: []const u8,
   session_id: []const u8,
   archived: bool,
+  parent_run_id: []const u8,
+  thread_kind: []const u8,
+  role: []const u8,
+  worktree_path: []const u8,
+  worktree_branch: []const u8,
+  effort: []const u8,
+  interaction_mode: []const u8,
   created_at: i64,
   updated_at: i64,
   finished_at: i64,
@@ -91,6 +98,7 @@ struct StepRecord {
   retry_max: u32,
   attempt: u32,
   output: []const u8,
+  diff_snapshot: []const u8,
   error: []const u8,
   started_at: i64,
   finished_at: i64,
@@ -113,6 +121,21 @@ struct CreateRunRequest {
   provider: []const u8,
   model: []const u8,
   cwd: []const u8,
+  parent_run_id: []const u8,
+  thread_kind: []const u8,
+  role: []const u8,
+  use_worktree: bool,
+  effort: []const u8,
+  mode: []const u8,
+}
+
+struct DelegateRequest {
+  role: []const u8,
+  prompt: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  use_worktree: bool,
+  effort: []const u8,
 }
 
 struct WorkspaceMoveRequest {
@@ -123,6 +146,8 @@ struct NoteRequest {
   note: []const u8,
   provider: []const u8,
   model: []const u8,
+  effort: []const u8,
+  mode: []const u8,
 }
 
 struct ValidateWorkflowRequest {
@@ -135,10 +160,17 @@ struct ValidateWorkflowResponse {
   workflow: WorkflowDef,
 }
 
+struct SubagentSummary {
+  run: RunRecord,
+  steps: []StepRecord,
+  events: []EventRecord,
+}
+
 struct RunDetailResponse {
   run: RunRecord,
   steps: []StepRecord,
   events: []EventRecord,
+  children: []SubagentSummary,
 }
 
 struct BootstrapResponse {
@@ -336,4 +368,50 @@ struct CommandReadResponse {
   description: []const u8,
   source: []const u8,
   content: []const u8,
+}
+
+struct UploadRequest {
+  name: []const u8,
+  data_base64: []const u8,
+}
+
+struct UploadResponse {
+  name: []const u8,
+  path: []const u8,
+  url: []const u8,
+  size: usize,
+}
+
+struct ScheduleRecord {
+  id: []const u8,
+  name: []const u8,
+  workspace: []const u8,
+  workflow: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  prompt: []const u8,
+  cwd: []const u8,
+  interval_mins: i64,
+  enabled: bool,
+  last_run_at: i64,
+  next_run_at: i64,
+  created_at: i64,
+}
+
+struct CreateScheduleRequest {
+  name: []const u8,
+  workspace: []const u8,
+  workflow: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  prompt: []const u8,
+  cwd: []const u8,
+  interval_mins: i64,
+}
+
+struct WorktreeInfo {
+  ok: bool,
+  path: []const u8,
+  branch: []const u8,
+  error: []const u8,
 }

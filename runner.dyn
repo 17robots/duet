@@ -143,9 +143,24 @@ fn step_worker_entry(args: *StepExecArgs) {
 
     resume_id: []const u8 = ""
     if has_native_resume { resume_id = run.session_id }
-    res := execute_step_adapter(arena, eng, run_id, resume_id, &step, rendered_prompt, rendered_command, cwd)
+    res := execute_step_adapter(
+      arena,
+      eng,
+      run_id,
+      resume_id,
+      run.effort,
+      run.interaction_mode,
+      &step,
+      rendered_prompt,
+      rendered_command,
+      cwd,
+    )
     if res.ok {
       update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
+      diff_snap := capture_git_diff_snapshot(arena, cwd)
+      if diff_snap.len > 0 {
+        set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
+      }
       emit_event(eng, run_id, step_id, "step_completed", strings.format(arena, "Completed {}", step.title))
       return
     }
@@ -279,6 +294,9 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         update_run_status(eng, run_id, "completed", "", true)
         emit_event(eng, run_id, "", "run_completed", "Run completed")
       }
+      if run.parent_run_id.len > 0 {
+        emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
+      }
       return
     }
 
@@ -384,6 +402,22 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
 
   ws := req.workspace
   if ws.len == 0 { ws = "main" }
+  kind := req.thread_kind
+  if kind.len == 0 { kind = "main" }
+  imode := req.mode
+  if imode.len == 0 { imode = "default" }
+
+  wt_path: []const u8 = ""
+  wt_branch: []const u8 = ""
+  if req.use_worktree {
+    wt := create_git_worktree(arena, cwd, run_id)
+    if wt.ok {
+      wt_path = wt.path
+      wt_branch = wt.branch
+      cwd = wt.path
+    }
+  }
+
   run := RunRecord{
     id: run_id,
     workspace: ws,
@@ -391,11 +425,21 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     prompt: req.prompt,
     status: "running",
     cwd: cwd,
+    parent_run_id: req.parent_run_id,
+    thread_kind: kind,
+    role: req.role,
+    worktree_path: wt_path,
+    worktree_branch: wt_branch,
+    effort: req.effort,
+    interaction_mode: imode,
     created_at: now,
     updated_at: now,
   }
   try insert_run(eng, run, steps)
   emit_event(eng, run_id, "", "run_created", strings.format(arena, "Created {} run", wf_name))
+  if req.parent_run_id.len > 0 {
+    emit_event(eng, req.parent_run_id, "", "subagent", run_id)
+  }
 
   if background {
     try spawn_run_coordinator(eng, run_id)
@@ -403,6 +447,76 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     run_coordinator_loop(eng, run_id)
   }
   return run_id
+}
+
+fn spawn_subagent_run(
+  eng: *Engine,
+  arena: *mem.Arena,
+  parent_id: []const u8,
+  req: DelegateRequest,
+) []const u8!io.IoErr {
+  parent := try get_run(eng, arena, parent_id)
+  role := req.role
+  if role.len == 0 { role = "Subagent" }
+  prov := req.provider
+  if prov.len == 0 { prov = eng.config.default_provider }
+  create := CreateRunRequest{
+    workspace: parent.workspace,
+    workflow: "quick",
+    prompt: req.prompt,
+    provider: prov,
+    model: req.model,
+    cwd: parent.cwd,
+    parent_run_id: parent_id,
+    thread_kind: "subagent",
+    role: role,
+    use_worktree: req.use_worktree,
+    effort: req.effort,
+    mode: parent.interaction_mode,
+  }
+  return try start_run(eng, arena, create, true)
+}
+
+struct SchedulerArgs {
+  eng: *Engine,
+}
+
+fn scheduler_loop_entry(args: *SchedulerArgs) {
+  eng := args.eng
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  for {
+    time.sleep(15 * time.Second)
+    mem.arena_reset(scratch)
+    now := unix_ms()
+    scheds := list_schedules(eng, scratch)
+    for s in scheds {
+      if !s.enabled { continue }
+      if s.next_run_at > 0 && s.next_run_at <= now {
+        mark_schedule_triggered(eng, s.id, s.interval_mins)
+        _ = start_run(eng, scratch, CreateRunRequest{
+          workspace: s.workspace,
+          workflow: s.workflow,
+          prompt: s.prompt,
+          provider: s.provider,
+          model: s.model,
+          cwd: s.cwd,
+          thread_kind: "main",
+        }, true) catch {
+          continue
+        }
+      }
+    }
+  }
+}
+
+fn start_scheduler_loop(eng: *Engine) {
+  s_arena := mem.arena_alloc(0)
+  sargs := mem.push<SchedulerArgs>(s_arena)
+  sargs.* = SchedulerArgs{ eng: eng }
+  _ = posix.spawn<SchedulerArgs>(s_arena, scheduler_loop_entry, sargs, thread.SpawnOptions{}) catch {
+    return
+  }
 }
 
 fn cancel_run(eng: *Engine, run_id: []const u8) {

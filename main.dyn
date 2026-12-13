@@ -22,6 +22,7 @@ fn print_usage() {
   console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist]")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
+  console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
   console.println("  duet providers [--config duet.dcf]")
   console.println("  duet workflows [--config duet.dcf]")
   console.println("  duet help")
@@ -155,6 +156,56 @@ fn cmd_run(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
   }
 }
 
+fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
+  parent_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
+  role: []const u8 = "Subagent"
+  provider: []const u8 = ""
+  model: []const u8 = ""
+  prompt: []const u8 = ""
+  use_wt := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--parent") && i + 1 < args.len {
+      parent_id = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--role") && i + 1 < args.len {
+      role = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--provider") && i + 1 < args.len {
+      provider = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--model") && i + 1 < args.len {
+      model = args[i + 1]
+      i += 2
+    } else if (bytes.equal(a, "--prompt") || bytes.equal(a, "-p")) && i + 1 < args.len {
+      prompt = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--worktree") {
+      use_wt = true
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  if parent_id.len == 0 || prompt.len == 0 {
+    console.eprintln("duet delegate: --parent (or DUET_RUN_ID) and --prompt are required")
+    return 2
+  }
+  child_id := spawn_subagent_run(eng, arena, parent_id, DelegateRequest{
+    role: role,
+    provider: provider,
+    model: model,
+    prompt: prompt,
+    use_worktree: use_wt,
+  }) catch err {
+    console.eprintln("duet delegate failed: {}", err)
+    return 1
+  }
+  console.println("{}", child_id)
+  return 0
+}
+
 fn main() i32 {
   program := process.start()
   arena := mem.arena_alloc(0)
@@ -215,6 +266,9 @@ fn main() i32 {
   }
   if bytes.equal(sub, "run") {
     return cmd_run(eng, arena, program.args[2..])
+  }
+  if bytes.equal(sub, "delegate") {
+    return cmd_delegate(eng, arena, program.args[2..])
   }
   if bytes.equal(sub, "serve") {
     port := eng.config.port

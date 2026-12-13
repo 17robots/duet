@@ -279,7 +279,11 @@ fn run_streaming_process(
   pipe := process.open_pipe(process.PipeOptions{}) catch err {
     return StepOutputResult{ ok: false, error: strings.format(arena, "open_pipe failed: {}", err) }
   }
-  env := inherit_environment(arena)
+  env_base := inherit_environment(arena)
+  env := mem.push_array<[]const u8>(arena, env_base.len + 2)
+  for e, i in env_base { env[i] = e }
+  env[env_base.len] = strings.format(arena, "DUET_RUN_ID={}", run_id)
+  env[env_base.len + 1] = strings.format(arena, "DUET_URL=http://127.0.0.1:{}", eng.config.port)
   // Redirect child stdin to /dev/null so non-interactive CLIs (like `codex exec`)
   // never block waiting for additional input from an inherited pipe.
   dev_null_open := false
@@ -396,6 +400,8 @@ fn run_claude_adapter(
   eng: *Engine,
   run_id: []const u8,
   session_id: []const u8,
+  effort: []const u8,
+  mode: []const u8,
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: []const u8,
@@ -425,6 +431,16 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--model")
     push_arg(args_storage[..], &argc, model)
   }
+  if effort.len > 0 {
+    push_arg(args_storage[..], &argc, "--effort")
+    push_arg(args_storage[..], &argc, effort)
+  }
+  if bytes.equal(mode, "plan") {
+    push_arg(args_storage[..], &argc, "--permission-mode")
+    push_arg(args_storage[..], &argc, "plan")
+  } else if bytes.equal(mode, "auto") {
+    push_arg(args_storage[..], &argc, "--dangerously-skip-permissions")
+  }
   if step.system.len > 0 {
     push_arg(args_storage[..], &argc, "--append-system-prompt")
     push_arg(args_storage[..], &argc, step.system)
@@ -443,6 +459,8 @@ fn run_codex_adapter(
   eng: *Engine,
   run_id: []const u8,
   session_id: []const u8,
+  effort: []const u8,
+  mode: []const u8,
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: []const u8,
@@ -474,6 +492,16 @@ fn run_codex_adapter(
   if model.len > 0 {
     push_arg(args_storage[..], &argc, "-m")
     push_arg(args_storage[..], &argc, model)
+  }
+  if effort.len > 0 {
+    push_arg(args_storage[..], &argc, "-c")
+    push_arg(args_storage[..], &argc, strings.format(arena, "model_reasoning_effort={}", effort))
+  }
+  if !resuming && bytes.equal(mode, "plan") {
+    push_arg(args_storage[..], &argc, "--sandbox")
+    push_arg(args_storage[..], &argc, "read-only")
+  } else if !resuming && bytes.equal(mode, "auto") {
+    push_arg(args_storage[..], &argc, "--full-auto")
   }
   if !resuming && cwd.len > 0 && !bytes.equal(cwd, ".") {
     push_arg(args_storage[..], &argc, "-C")
@@ -649,6 +677,61 @@ fn run_mock_adapter(
   if preview.len > 140 {
     preview = preview[..140]
   }
+  if bytes.contains(prompt, "subagent") || bytes.contains(prompt, "delegate") {
+    cur_run := get_run(eng, arena, run_id) catch {
+      break RunRecord{}
+    }
+    if !bytes.equal(cur_run.thread_kind, "subagent") {
+      emit_event(eng, run_id, step.step_id, "thought", "Splitting review across two specialized subagents in parallel...")
+      c1 := spawn_subagent_run(eng, arena, run_id, DelegateRequest{
+        role: "Architecture Reviewer",
+        provider: "mock",
+        model: "sonnet",
+        prompt: "Audit DAG orchestration, SQLite locking, and SSE fan-out for scalability bottlenecks.",
+      }) catch {
+        break ""
+      }
+      c2 := spawn_subagent_run(eng, arena, run_id, DelegateRequest{
+        role: "Security & Edge-Case Auditor",
+        provider: "mock",
+        model: "gpt-5.4",
+        prompt: "Check path traversal guards in files.dyn, upload validation, and worktree cleanup.",
+      }) catch {
+        break ""
+      }
+      _ = c1
+      _ = c2
+      time.sleep(650 * time.Millisecond)
+      strings.push(&out, "Delegated analysis to two parallel subagents — click either subagent card above to expand its full reasoning, tool calls, and findings, or pop it out into its own Niri column.\n\n")
+      strings.push(&out, "### Synthesized Takeaway\n")
+      strings.push(&out, "- **Architecture:** WAL-mode SQLite + condition-variable SSE fan-out scales cleanly across parallel Niri columns.\n")
+      strings.push(&out, "- **Security:** Path normalization blocks `..` traversal; upload filenames are sanitized before writing to `.duet/uploads`.\n")
+      res_text := strings.bytes(&out)
+      emit_event(eng, run_id, step.step_id, "chunk", res_text)
+      return StepOutputResult{ ok: true, output: res_text }
+    }
+  }
+  cur_sub := get_run(eng, arena, run_id) catch {
+    break RunRecord{}
+  }
+  if bytes.equal(cur_sub.thread_kind, "subagent") {
+    emit_event(eng, run_id, step.step_id, "tool", "read_file(store.dyn, files.dyn)")
+    time.sleep(140 * time.Millisecond)
+    if bytes.contains(cur_sub.role, "Security") {
+      strings.push(&out, "#### Security & Edge-Case Audit\n\n")
+      strings.push(&out, "- **Path guard (`is_safe_rel_path`):** Rejects absolute paths and `..` segments cleanly.\n")
+      strings.push(&out, "- **Upload hygiene:** Filenames are restricted to `[a-zA-Z0-9._-]` and capped at 64 chars.\n")
+      strings.push(&out, "- **Recommendation:** Cap per-upload body size and expire stale `.duet/worktrees` on startup.\n")
+    } else {
+      strings.push(&out, "#### Architecture Review\n\n")
+      strings.push(&out, "- **SQLite WAL + POSIX workers:** Zero busy-wait polling; SSE wakes directly on `event_cond`.\n")
+      strings.push(&out, "- **Reactive Solid 2.0 strip:** Keyed `<For>` + accessor props keep sibling PTYs and inline Run trays mounted.\n")
+      strings.push(&out, "\n```ts\nconsole.log(\"Subagent health check: OK (0 deadlocks, 2ms median wake)\");\n```\n")
+    }
+    sub_out := strings.bytes(&out)
+    emit_event(eng, run_id, step.step_id, "chunk", sub_out)
+    return StepOutputResult{ ok: true, output: sub_out }
+  }
   if bytes.contains(prompt, "diagram") || bytes.contains(prompt, "architecture") || bytes.contains(prompt, "markdown") {
     strings.push(&out, "## Architecture Overview\n\n")
     strings.push(&out, "All workflow steps execute as a live parallel DAG persisted to SQLite and streamed over SSE.\n\n")
@@ -703,6 +786,8 @@ fn execute_step_adapter(
   eng: *Engine,
   run_id: []const u8,
   session_id: []const u8,
+  effort: []const u8,
+  mode: []const u8,
   step: *const StepRecord,
   rendered_prompt: []const u8,
   rendered_command: []const u8,
@@ -721,10 +806,10 @@ fn execute_step_adapter(
     return run_mock_adapter(arena, eng, run_id, step, rendered_prompt)
   }
   if bytes.equal(prov.kind, "claude-cli") {
-    return run_claude_adapter(arena, eng, run_id, session_id, step, &prov, rendered_prompt, cwd)
+    return run_claude_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
   }
   if bytes.equal(prov.kind, "codex-cli") {
-    return run_codex_adapter(arena, eng, run_id, session_id, step, &prov, rendered_prompt, cwd)
+    return run_codex_adapter(arena, eng, run_id, session_id, effort, mode, step, &prov, rendered_prompt, cwd)
   }
   if bytes.equal(prov.kind, "gemini-cli") {
     return run_gemini_adapter(arena, eng, run_id, step, &prov, rendered_prompt, cwd)
