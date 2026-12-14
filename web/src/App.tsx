@@ -2448,12 +2448,15 @@ export function App() {
 
   const comparePresets = createMemo(() => {
     const out: Array<{ key: string; provider: string; model: string; label: string; kind: string }> = [];
-    const list = providers().filter((p) => p.available && p.kind !== "mock");
+    const list = pickerProviders().filter((p) => p.available && p.kind !== "mock");
+    const labelCounts = new Map<string, number>();
+    const rawItems: Array<{ key: string; provider: string; model: string; label: string; kind: string }> = [];
     for (const p of list) {
       const models = (MODEL_OPTIONS[p.id] ?? []).filter((m) => m.id).slice(0, 2);
       if (models.length > 0) {
         for (const m of models) {
-          out.push({
+          labelCounts.set(m.label, (labelCounts.get(m.label) ?? 0) + 1);
+          rawItems.push({
             key: `${p.id}::${m.id}`,
             provider: p.id,
             model: m.id,
@@ -2462,7 +2465,8 @@ export function App() {
           });
         }
       } else {
-        out.push({
+        labelCounts.set(p.label, (labelCounts.get(p.label) ?? 0) + 1);
+        rawItems.push({
           key: `${p.id}::`,
           provider: p.id,
           model: "",
@@ -2470,6 +2474,10 @@ export function App() {
           kind: p.kind,
         });
       }
+    }
+    for (const item of rawItems) {
+      const dup = (labelCounts.get(item.label) ?? 0) > 1;
+      out.push(dup ? { ...item, label: `${item.label} · ${item.provider}` } : item);
     }
     return out;
   });

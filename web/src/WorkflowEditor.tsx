@@ -551,71 +551,72 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
 
   return (
     <div class="wf-editor">
-      {/* Top Workflow Selector + New Presets + Actions */}
-      <div class="wf-toolbar">
-        <div class="wf-list-pills">
-          <For each={list()} keyed={(w) => w.file}>
-            {(wf) => {
-              const active = () => originalFile() === wf().file;
-              return (
-                <button
-                  type="button"
-                  class={`wf-pill ${active() ? "active" : ""}`}
-                  onClick={() => loadWorkflowItem(wf())}
-                >
-                  <span>⑂ {wf().workflow.name || wf().file}</span>
-                  <span class="wf-pill-cnt">{wf().workflow.steps.length}</span>
-                </button>
-              );
-            }}
-          </For>
-          <div class="wf-new-wrap">
-            <button
-              type="button"
-              class="mini-btn"
-              onClick={() => setPresetMenuOpen((v) => !v)}
-            >
-              + New ▾
-            </button>
-            <Show when={presetMenuOpen()}>
-              <div class="wf-preset-menu">
-                <button type="button" onClick={() => applyPreset("plan-build-review")}>
-                  Plan → Build → Review
-                </button>
-                <button type="button" onClick={() => applyPreset("parallel")}>
-                  Parallel 2-Model Compare
-                </button>
-                <button type="button" onClick={() => applyPreset("build-test-fix")}>
-                  Build → Shell Test → Review
-                </button>
-                <button type="button" onClick={() => applyPreset("blank")}>
-                  Blank 1-Step Workflow
-                </button>
-              </div>
-            </Show>
-          </div>
+      {/* Row 1: Saved Workflows + New Presets */}
+      <div class="wf-list-pills">
+        <For each={list()} keyed={(w) => w.file}>
+          {(wf) => {
+            const active = () => originalFile() === wf().file;
+            return (
+              <button
+                type="button"
+                class={`wf-pill ${active() ? "active" : ""}`}
+                onClick={() => loadWorkflowItem(wf())}
+              >
+                <span>⑂ {wf().workflow.name || wf().file}</span>
+                <span class="wf-pill-cnt">{wf().workflow.steps.length}</span>
+              </button>
+            );
+          }}
+        </For>
+        <div class="wf-new-wrap">
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setPresetMenuOpen((v) => !v)}
+          >
+            + New ▾
+          </button>
+          <Show when={presetMenuOpen()}>
+            <div class="wf-preset-menu">
+              <button type="button" onClick={() => applyPreset("plan-build-review")}>
+                Plan → Build → Review
+              </button>
+              <button type="button" onClick={() => applyPreset("parallel")}>
+                Parallel 2-Model Compare
+              </button>
+              <button type="button" onClick={() => applyPreset("build-test-fix")}>
+                Build → Shell Test → Review
+              </button>
+              <button type="button" onClick={() => applyPreset("blank")}>
+                Blank 1-Step Workflow
+              </button>
+            </div>
+          </Show>
         </div>
+      </div>
 
+      {/* Row 2: View Mode + Actions */}
+      <div class="wf-toolbar">
+        <div class="wf-mode-seg">
+          <button
+            type="button"
+            class={`wf-mode-btn ${viewMode() === "visual" ? "active" : ""}`}
+            onClick={() => setViewMode("visual")}
+          >
+            Visual Builder
+          </button>
+          <button
+            type="button"
+            class={`wf-mode-btn ${viewMode() === "dcf" ? "active" : ""}`}
+            onClick={() => {
+              setRawDcf(generatedDcf());
+              setViewMode("dcf");
+            }}
+          >
+            .dcf Source
+          </button>
+        </div>
         <div class="wf-toolbar-right">
-          <div class="wf-mode-seg">
-            <button
-              type="button"
-              class={`wf-mode-btn ${viewMode() === "visual" ? "active" : ""}`}
-              onClick={() => setViewMode("visual")}
-            >
-              Visual
-            </button>
-            <button
-              type="button"
-              class={`wf-mode-btn ${viewMode() === "dcf" ? "active" : ""}`}
-              onClick={() => {
-                setRawDcf(generatedDcf());
-                setViewMode("dcf");
-              }}
-            >
-              .dcf Source
-            </button>
-          </div>
           <Show when={originalFile() && props.onRunWorkflow}>
             <button
               type="button"
@@ -637,12 +638,11 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
           </Show>
           <button
             type="button"
-            class="primary-btn"
-            style="height:28px;padding:0 12px;font-size:12px;"
+            class="ws-slim-save-btn wf-save-btn"
             disabled={saving()}
             onClick={() => void saveWorkflow()}
           >
-            {saving() ? "Saving…" : "Save"}
+            {saving() ? "Saving…" : "Save workflow"}
           </button>
         </div>
       </div>
@@ -842,16 +842,14 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
                       </label>
                     </Show>
 
-                    <label class="wf-check-lbl">
-                      <input
-                        type="checkbox"
-                        checked={step().approval}
-                        onChange={(e) =>
-                          updateStep(step().uid, { approval: e.currentTarget.checked })
-                        }
-                      />
-                      <span>🔒 Pause for approval</span>
-                    </label>
+                    <button
+                      type="button"
+                      class={`wf-approval-toggle ${step().approval ? "active" : ""}`}
+                      title="Pause workflow and ask for explicit approval before running this step"
+                      onClick={() => updateStep(step().uid, { approval: !step().approval })}
+                    >
+                      <span>{step().approval ? "🔒 Approval gate: On" : "Approval gate: Off"}</span>
+                    </button>
 
                     <label class="wf-inline-field">
                       <span>Retries</span>

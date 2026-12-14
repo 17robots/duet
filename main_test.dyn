@@ -455,4 +455,5 @@ fn test_race_webhooks_knowledge_analytics() {
   })
   testing.expect(saved.ok && bytes.equal(saved.workflow.workflow.name, "smoke-flow"), "save_workflow_file should validate and persist")
   testing.expect(delete_workflow_file(arena, tmp_wf_dir, "smoke-flow"), "delete_workflow_file should delete saved workflow")
+  fs.remove(tmp_wf_dir) catch {}
 }

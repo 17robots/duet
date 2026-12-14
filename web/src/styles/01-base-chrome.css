@@ -63,6 +63,14 @@ select {
   color: inherit;
 }
 
+select {
+  color-scheme: dark;
+}
+
+[data-theme="paper"] select {
+  color-scheme: light;
+}
+
 .spacer {
   flex: 1;
 }

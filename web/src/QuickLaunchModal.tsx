@@ -78,7 +78,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
         }}
       >
         <div class="ql-head">
-          <div class="ql-ws-pills" role="tablist" aria-label="Target workspace row">
+          <div class="ql-ws-pills" role="tablist" aria-label="Target workspace row" style="flex:1;min-width:0;">
             <For each={props.workspaces} keyed={(w) => w}>
               {(wsName) => {
                 const selected = () => props.quickLaunchWs === wsName();
@@ -96,7 +96,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
               }}
             </For>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
             <Show when={props.comparePresets.length >= 2}>
               <button
                 type="button"
