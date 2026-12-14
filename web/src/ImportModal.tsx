@@ -32,6 +32,8 @@ export interface ImportModalProps {
   onClose: () => void;
   onImportProjects: (projects: Array<{ name: string; path: string }>) => void;
   onThreadsImported: (runs: ImportedRunInfo[], openInStrip: boolean) => void;
+  onOpenByExternalRef?: (externalRef: string) => void;
+  onQuickOpenThread?: (run: ImportedRunInfo) => void;
   onMcpsImported?: (count: number) => void;
 }
 
@@ -81,6 +83,7 @@ export function ImportModal(props: ImportModalProps) {
   const [scan, setScan] = createSignal<ImportScanResponse | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [applying, setApplying] = createSignal(false);
+  const [quickOpeningRef, setQuickOpeningRef] = createSignal("");
   const [importProgress, setImportProgress] = createSignal<{ done: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = createSignal("");
   const [statusMsg, setStatusMsg] = createSignal("");
@@ -366,6 +369,43 @@ export function ImportModal(props: ImportModalProps) {
     if (c.mcps > 0) parts.push(`${c.mcps} MCP${c.mcps === 1 ? "" : "s"}`);
     return parts.join(", ");
   });
+
+  const handleQuickOpenThread = async (t: ImportThreadItem) => {
+    if (applying() || quickOpeningRef()) return;
+    setQuickOpeningRef(t.external_ref);
+    setErrorMsg("");
+    try {
+      const clean = (t.cwd || "").replace(/\/+$/, "");
+      const ws = resolveWorkspaceForCwd(t.cwd, t.project_name);
+      if (clean && clean !== "." && !existingWsByPath().has(clean)) {
+        props.onImportProjects([{ name: t.project_name || ws, path: clean }]);
+      }
+      const res = await api.importApply({
+        threads: [
+          {
+            source: t.source,
+            external_id: t.external_id,
+            workspace: ws,
+            source_path: t.source_path,
+          },
+        ],
+        mcps: [],
+      });
+      const created = res.imported_runs?.[0];
+      if (created) {
+        props.onClose();
+        if (props.onQuickOpenThread) props.onQuickOpenThread(created);
+        else props.onThreadsImported([created], true);
+      } else if (props.onOpenByExternalRef) {
+        props.onClose();
+        props.onOpenByExternalRef(t.external_ref);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to open thread");
+    } finally {
+      setQuickOpeningRef("");
+    }
+  };
 
   const handleApplySelected = async () => {
     const data = scan();
@@ -865,8 +905,37 @@ export function ImportModal(props: ImportModalProps) {
                                     ↻ Resumable
                                   </span>
                                 </Show>
-                                <Show when={thread().already_imported}>
-                                  <span class="import-pill done">Imported</span>
+                                <Show
+                                  when={thread().already_imported}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      class="import-open-btn"
+                                      disabled={applying() || quickOpeningRef() === thread().external_ref}
+                                      title="Import this thread and open it right away"
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        void handleQuickOpenThread(thread());
+                                      }}
+                                    >
+                                      {quickOpeningRef() === thread().external_ref ? "Opening…" : "Open"}
+                                    </button>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    class="import-open-btn imported"
+                                    title="Open this imported thread in Duet"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      props.onClose();
+                                      props.onOpenByExternalRef?.(thread().external_ref);
+                                    }}
+                                  >
+                                    Open →
+                                  </button>
                                 </Show>
                               </label>
                             );

@@ -41,6 +41,7 @@ import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./Mode
 import { PreviewPane } from "./PreviewPane";
 import { ConnectModal } from "./ConnectModal";
 import { ImportModal, type ImportCategory, type ImportInitialSource } from "./ImportModal";
+import { OpenThreadModal } from "./OpenThreadModal";
 import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
@@ -282,6 +283,7 @@ export function App() {
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
+  const [openThreadOpen, setOpenThreadOpen] = createSignal(false);
   const [importModalSource, setImportModalSource] = createSignal<ImportInitialSource | undefined>(
     undefined,
   );
@@ -443,12 +445,19 @@ export function App() {
       for (const info of importedRuns) {
         ensureWorkspaceRegistered(info.workspace || HOME_WS);
       }
-      const activeImported = importedRuns.filter((r) => !r.settled);
-      const settledCount = importedRuns.length - activeImported.length;
+      const activeImported =
+        importedRuns.length === 1 ? importedRuns : importedRuns.filter((r) => !r.settled);
+      const settledCount = importedRuns.filter((r) => r.settled).length;
       if (openInStrip && activeImported.length > 0) {
         let firstColId = "";
         const first = activeImported[0];
         const firstWs = first.workspace || HOME_WS;
+        if (first.settled) {
+          void api.unarchiveRun(first.run_id).catch(() => {});
+          setRuns((prev) =>
+            prev.map((r) => (r.id === first.run_id ? { ...r, archived: false } : r)),
+          );
+        }
         setColumnsByWs((prev) => {
           const next = { ...prev };
           for (const info of activeImported) {
@@ -474,13 +483,40 @@ export function App() {
         setActiveWorkspace(firstWs);
         setOverviewMode(false);
         setZenFocusMode(false);
-        if (firstColId) focusColumn(firstColId, firstWs);
+        void ensureRunDetail(first.run_id, false);
+        if (firstColId) {
+          setFocusedColByWs((prev) => ({ ...prev, [firstWs]: firstColId }));
+          glideToColumn(firstColId);
+        }
       }
-      const settledNote = settledCount > 0 ? ` (${settledCount} settled)` : "";
+      const settledNote = settledCount > 0 && importedRuns.length > 1 ? ` (${settledCount} settled)` : "";
       showToast(
         `Imported ${importedRuns.length} thread${importedRuns.length === 1 ? "" : "s"}${settledNote}`,
       );
     })();
+  };
+
+  const openRunByExternalRef = (externalRef: string) => {
+    const found = runs().find((r) => r.external_ref === externalRef);
+    if (found) {
+      jumpToRun(found);
+      return;
+    }
+    void refreshRunsAndUsage().then(() => {
+      const after = runs().find((r) => r.external_ref === externalRef);
+      if (after) jumpToRun(after);
+    });
+  };
+
+  const handleImportAndOpen = (info: {
+    run_id: string;
+    workspace: string;
+    title: string;
+    source: string;
+    resumable: boolean;
+    settled?: boolean;
+  }) => {
+    handleThreadsImported([info], true);
   };
 
   const isRunUnread = (runId: string) => unreadRunIds().includes(runId);
@@ -2626,7 +2662,16 @@ export function App() {
           setModalOpen((v) => !v);
           return;
         }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          setOpenThreadOpen((v) => !v);
+          return;
+        }
         if (e.key === "Escape") {
+          if (openThreadOpen()) {
+            setOpenThreadOpen(false);
+            return;
+          }
           if (lightboxImage()) {
             setLightboxImage(null);
             return;
@@ -2696,6 +2741,7 @@ export function App() {
           !e.ctrlKey &&
           !e.metaKey &&
           !modalOpen() &&
+          !openThreadOpen() &&
           !quickLaunchOpen() &&
           !importModalOpen() &&
           !connectModalOpen()
@@ -3774,6 +3820,52 @@ export function App() {
         ],
       }));
     }
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
+    markRunRead(run.id);
+    glideToColumn(targetColId);
+  };
+
+  const openRunStackedBelow = (run: RunRecord) => {
+    const ws = activeWorkspace();
+    const cols = columnsByWs()[ws] ?? [];
+    const curCol = cols.find((c) => c.id === focusedColId()) ?? cols[0];
+    if (!curCol) {
+      jumpToRun(run);
+      return;
+    }
+    if (minimizedThreadIds().includes(run.id)) {
+      setMinimizedThreadIds((prev) => prev.filter((id) => id !== run.id));
+    }
+    if (run.archived) {
+      void api.unarchiveRun(run.id).catch(() => {});
+      setRuns((prev) => prev.map((r) => (r.id === run.id ? { ...r, archived: false } : r)));
+    }
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    void ensureRunDetail(run.id, false);
+    const targetColId = curCol.id;
+    setColumnsByWs((prev) => {
+      const next: Record<string, NiriColumn[]> = {};
+      for (const [k, list] of Object.entries(prev)) {
+        next[k] = list
+          .map((c) => {
+            if (k === ws && c.id === targetColId) {
+              const filtered = c.runIds.filter((id) => id !== run.id);
+              const nextIds = [...filtered, run.id];
+              return { ...c, collapsed: false, runIds: nextIds, activePane: nextIds.length - 1 };
+            }
+            if (c.runIds.includes(run.id)) {
+              const rem = c.runIds.filter((id) => id !== run.id);
+              return rem.length > 0
+                ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) }
+                : null;
+            }
+            return c;
+          })
+          .filter((c): c is NiriColumn => c !== null);
+      }
+      return next;
+    });
     setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
     markRunRead(run.id);
     glideToColumn(targetColId);
@@ -5242,6 +5334,24 @@ export function App() {
             </button>
           </Show>
 
+          <button
+            type="button"
+            class={`chrome-btn open-thread-btn ${openThreadOpen() ? "active" : ""}`}
+            title="Open any thread across workspaces or external apps (Ctrl+O)"
+            onClick={(e) => {
+              e.stopPropagation();
+              setNewMenuOpen(false);
+              setWsMenuOpen(false);
+              setWsLibraryOpen(false);
+              setLayoutMenuOpen(false);
+              setOpenThreadOpen(true);
+            }}
+          >
+            <IconMessage size={12} />
+            <span>Open</span>
+            <span class="kbd subtle">Ctrl+O</span>
+          </button>
+
           {/* Sleek Split "+ New" Menu (Chat, Terminal, Files, PR/Diff, Preview, Code Lab) */}
           <div class="menu-anchor">
             <div class={`split-pill ${newMenuOpen() ? "open" : ""}`}>
@@ -5277,6 +5387,19 @@ export function App() {
               <div class="glass-menu spawn-menu">
                 <div class="menu-section-label">Open Column</div>
                 <div class="menu-list">
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setOpenThreadOpen(true);
+                    }}
+                  >
+                    <IconMessage size={13} class="menu-ico" />
+                    <span class="menu-row-label">Open Thread…</span>
+                    <span class="spacer" />
+                    <span class="kbd">Ctrl+O</span>
+                  </button>
                   <button
                     type="button"
                     class="menu-row"
@@ -7138,9 +7261,25 @@ export function App() {
         onClose={() => setImportModalOpen(false)}
         onImportProjects={(projs) => handleImportProjects(projs)}
         onThreadsImported={(runsInfo, openInStrip) => handleThreadsImported(runsInfo, openInStrip)}
+        onOpenByExternalRef={(extRef) => openRunByExternalRef(extRef)}
+        onQuickOpenThread={(info) => handleImportAndOpen(info)}
         onMcpsImported={(count) => {
           showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
         }}
+      />
+
+      <OpenThreadModal
+        open={openThreadOpen()}
+        runs={runs()}
+        workspaces={workspaces()}
+        workspaceDirs={workspaceDirs()}
+        activeWorkspace={activeWorkspace()}
+        openRunIds={activeWsOpenRunIds()}
+        onClose={() => setOpenThreadOpen(false)}
+        onOpenRun={(run) => jumpToRun(run)}
+        onStackRun={(run) => openRunStackedBelow(run)}
+        onImportProjects={(projs) => handleImportProjects(projs)}
+        onImportAndOpen={(info) => handleImportAndOpen(info)}
       />
 
       <ConnectModal
