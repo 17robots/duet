@@ -568,6 +568,7 @@ export interface AppSettings {
   jira_url?: string;
   jira_email?: string;
   jira_token?: string;
+  hidden_providers?: string;
 }
 
 export interface VoiceTranscribeResponse {

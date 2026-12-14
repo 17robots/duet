@@ -1986,6 +1986,7 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     jira_url: get_setting_raw(eng, arena, "jira_url", ""),
     jira_email: get_setting_raw(eng, arena, "jira_email", ""),
     jira_token: get_setting_raw(eng, arena, "jira_token", ""),
+    hidden_providers: get_setting_raw(eng, arena, "hidden_providers", ""),
   }
 }
 
@@ -2016,6 +2017,7 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   set_setting_raw(eng, "jira_url", s.jira_url)
   set_setting_raw(eng, "jira_email", s.jira_email)
   set_setting_raw(eng, "jira_token", s.jira_token)
+  set_setting_raw(eng, "hidden_providers", s.hidden_providers)
 }
 
 // ============================================================

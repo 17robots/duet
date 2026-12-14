@@ -178,6 +178,7 @@ export function SettingsModal(props: SettingsModalProps) {
     jira_url: "",
     jira_email: "",
     jira_token: "",
+    hidden_providers: "",
   });
   const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
   const [savingPrompt, setSavingPrompt] = createSignal(false);
@@ -218,7 +219,47 @@ export function SettingsModal(props: SettingsModalProps) {
   const [integNote, setIntegNote] = createSignal<Record<string, { ok: boolean; text: string }>>({});
   const [addingConn, setAddingConn] = createSignal(false);
   const [addMenuOpen, setAddMenuOpen] = createSignal(false);
-  const [showSystemClis, setShowSystemClis] = createSignal(false);
+  const [collapsedSections, setCollapsedSections] = createSignal<Record<string, boolean>>((() => {
+    try {
+      const raw = localStorage.getItem("duet.conn.collapsed");
+      if (raw) return JSON.parse(raw) as Record<string, boolean>;
+    } catch {}
+    return { systemClis: true };
+  })());
+
+  const isSectionCollapsed = (key: string) => {
+    // When filtered to a dedicated category pill, always keep its section open
+    if (connFilter() !== "all") return false;
+    return Boolean(collapsedSections()[key]);
+  };
+
+  const toggleConnSection = (key: string) => {
+    setCollapsedSections((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem("duet.conn.collapsed", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const hiddenProviderSet = createMemo(
+    () =>
+      new Set(
+        (appSettings().hidden_providers || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+  );
+
+  const toggleProviderInPicker = (providerId: string) => {
+    const next = new Set(hiddenProviderSet());
+    if (next.has(providerId)) next.delete(providerId);
+    else next.add(providerId);
+    const csv = Array.from(next).join(",");
+    void persistAppSettings({ hidden_providers: csv });
+  };
   const [testingId, setTestingId] = createSignal("");
   const [discoveredTools, setDiscoveredTools] = createSignal<DiscoveredTool[]>([]);
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
@@ -2325,10 +2366,18 @@ export function SettingsModal(props: SettingsModalProps) {
                   {/* Configured Connections (Slim Single-Row Hairline List) */}
                   <Show when={filteredConnections().length > 0}>
                     <div class="conn-group">
-                      <div class="conn-group-head">
-                        <span>Configured</span>
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("configured") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("configured")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Configured</span>
+                        </span>
                         <span class="conn-group-meta">{filteredConnections().length}</span>
-                      </div>
+                      </button>
+                      <Show when={!isSectionCollapsed("configured")}>
                       <div class="conn-list-card">
                         <For each={filteredConnections()} keyed={(c) => c.id}>
                           {(conn) => {
@@ -2433,6 +2482,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           }}
                         </For>
                       </div>
+                      </Show>
                     </div>
                   </Show>
 
@@ -2472,23 +2522,34 @@ export function SettingsModal(props: SettingsModalProps) {
                   {/* Providers (duet.dcf) — Editable, Reauth-ready, Slim Hairline List */}
                   <Show when={(connFilter() === "all" || connFilter() === "provider") && builtinProviders().length > 0}>
                     <div class="conn-group">
-                      <div class="conn-group-head">
-                        <span>Providers</span>
-                        <span class="conn-group-meta">duet.dcf · {builtinProviders().length}</span>
-                      </div>
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("providers") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("providers")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Providers</span>
+                        </span>
+                        <span class="conn-group-meta">
+                          duet.dcf · {builtinProviders().filter((p) => !hiddenProviderSet().has(p.id)).length}/{builtinProviders().length} in picker
+                        </span>
+                      </button>
+                      <Show when={!isSectionCollapsed("providers")}>
                       <div class="conn-list-card">
                         <For each={builtinProviders()} keyed={(p) => p.id}>
                           {(p) => {
                             const isDef = () => p().id === props.defaultProvider;
                             const isEditing = () => editingProvId() === p().id;
+                            const isHidden = () => hiddenProviderSet().has(p().id);
                             const needsAuth = () =>
                               p().auth_status === "not_logged_in" && Boolean(p().login_cmd);
                             return (
-                              <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""} ${isHidden() ? "muted" : ""}`}>
                                 <div class={`conn-row ${isDef() ? "is-default" : ""}`}>
                                   <span
                                     class={
-                                      !p().available
+                                      isHidden() || !p().available
                                         ? "t-dot"
                                         : needsAuth()
                                           ? "t-dot warn"
@@ -2503,6 +2564,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                   />
                                   <strong class="conn-name">{p().label}</strong>
                                   <span class="conn-pill">{p().kind}</span>
+                                  <Show when={isHidden()}>
+                                    <span class="conn-pill">Hidden</span>
+                                  </Show>
                                   <Show when={p().model}>
                                     <span class="conn-pill mono">{p().model}</span>
                                   </Show>
@@ -2544,6 +2608,16 @@ export function SettingsModal(props: SettingsModalProps) {
                                         Default
                                       </button>
                                     </Show>
+                                    <ToggleSwitch
+                                      size="sm"
+                                      checked={!isHidden()}
+                                      label={
+                                        isHidden()
+                                          ? `Show ${p().label} in model picker`
+                                          : `Hide ${p().label} from model picker`
+                                      }
+                                      onChange={() => toggleProviderInPicker(p().id)}
+                                    />
                                     <Show when={builtinProviders().length > 1}>
                                       <button
                                         type="button"
@@ -2668,18 +2742,27 @@ export function SettingsModal(props: SettingsModalProps) {
                           }}
                         </For>
                       </div>
+                      </Show>
                     </div>
                   </Show>
 
                   {/* Auto-Discovered Agents & System CLIs — Ultra-Slim Grouped Rows */}
                   <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
                     <div class="conn-group">
-                      <div class="conn-group-head">
-                        <span>Detected Agents</span>
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("detectedAgents") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("detectedAgents")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Detected Agents</span>
+                        </span>
                         <span class="conn-group-meta">
                           {detectedAgents().length} ready
                         </span>
-                      </div>
+                      </button>
+                      <Show when={!isSectionCollapsed("detectedAgents")}>
                       <div class="conn-list-card">
                         <For each={detectedAgents()} keyed={(t) => t.id}>
                           {(dt) => {
@@ -2750,45 +2833,28 @@ export function SettingsModal(props: SettingsModalProps) {
                           </div>
                         </Show>
                       </div>
+                      </Show>
                     </div>
 
-                    {/* System & Dev CLIs — collapsed to 1 slim row in 'All', expanded in 'CLIs' */}
+                    {/* System & Dev CLIs — collapsible with the same uniform header */}
                     <Show when={detectedSystemClis().length > 0}>
                       <div class="conn-group">
-                        <Show
-                          when={connFilter() === "detected" || showSystemClis()}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-collapse-row"
-                              onClick={() => setShowSystemClis(true)}
-                            >
-                              <span class="t-dot ok" />
-                              <strong class="conn-name">System &amp; Dev CLIs</strong>
-                              <span class="conn-meta">
-                                {detectedSystemClis()
-                                  .map((t) => t.binary || t.name)
-                                  .join(" · ")}
-                              </span>
-                              <span class="conn-badge muted">
-                                {detectedSystemClis().length} ready
-                              </span>
-                              <IconChevronDown size={12} class="conn-chev" />
-                            </button>
-                          }
+                        <button
+                          type="button"
+                          class={`conn-group-head conn-group-toggle ${isSectionCollapsed("systemClis") ? "collapsed" : ""}`}
+                          onClick={() => toggleConnSection("systemClis")}
                         >
-                          <div class="conn-group-head">
+                          <span class="conn-group-title">
+                            <IconChevronDown size={11} class="conn-group-chev" />
                             <span>System &amp; Dev CLIs</span>
-                            <Show when={connFilter() === "all"}>
-                              <button
-                                type="button"
-                                class="conn-text-btn"
-                                onClick={() => setShowSystemClis(false)}
-                              >
-                                Hide
-                              </button>
-                            </Show>
-                          </div>
+                          </span>
+                          <span class="conn-group-meta">
+                            {isSectionCollapsed("systemClis")
+                              ? `${detectedSystemClis().map((t) => t.binary || t.name).slice(0, 4).join(" · ")} · ${detectedSystemClis().length} ready`
+                              : `${detectedSystemClis().length} ready`}
+                          </span>
+                        </button>
+                        <Show when={!isSectionCollapsed("systemClis")}>
                           <div class="conn-list-card">
                             <For each={detectedSystemClis()} keyed={(t) => t.id}>
                               {(dt) => (
@@ -2833,10 +2899,18 @@ export function SettingsModal(props: SettingsModalProps) {
                   {/* Issue Trackers — Slim Hairline List (matching Providers) */}
                   <Show when={connFilter() === "all" || connFilter() === "issues"}>
                     <div class="conn-group">
-                      <div class="conn-group-head">
-                        <span>Issue Trackers</span>
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("issues") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("issues")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Issue Trackers</span>
+                        </span>
                         <span class="conn-group-meta">Home Inbox · {connCounts().issues}/4 connected</span>
-                      </div>
+                      </button>
+                      <Show when={!isSectionCollapsed("issues")}>
                       <div class="conn-list-card">
                         {/* GitHub */}
                         {(() => {
@@ -3408,16 +3482,25 @@ export function SettingsModal(props: SettingsModalProps) {
                           );
                         })()}
                       </div>
+                      </Show>
                     </div>
                   </Show>
 
                   {/* Messaging Bridges — Slim Hairline List (matching Providers) */}
                   <Show when={connFilter() === "all" || connFilter() === "bridges"}>
                     <div class="conn-group">
-                      <div class="conn-group-head">
-                        <span>Messaging Bridges</span>
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("bridges") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("bridges")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Messaging Bridges</span>
+                        </span>
                         <span class="conn-group-meta">Home Conductor · {connCounts().bridges}/2 connected</span>
-                      </div>
+                      </button>
+                      <Show when={!isSectionCollapsed("bridges")}>
                       <div class="conn-list-card">
                         {/* Telegram */}
                         {(() => {
@@ -3668,6 +3751,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           );
                         })()}
                       </div>
+                      </Show>
                     </div>
                   </Show>
                 </div>

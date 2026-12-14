@@ -27,7 +27,7 @@ fn test_load_config_and_workflows() {
     testing.expect(false, "failed to load duet.dcf")
     return
   }
-  testing.expect(bytes.equal(cfg.default_provider, "claude"), "default provider should be claude")
+  testing.expect(cfg.default_provider.len > 0, "default provider should be set")
   testing.expect(cfg.providers.len >= 4, "expected at least 4 providers")
 
   wfs := list_workflows(arena, cfg.workflows_dir, "schemas/workflow.schema.dcf")

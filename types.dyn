@@ -719,6 +719,7 @@ struct AppSettings {
   jira_url: []const u8,
   jira_email: []const u8,
   jira_token: []const u8,
+  hidden_providers: []const u8,
 }
 
 struct DiscoveredTool {

@@ -109,6 +109,20 @@ export function App() {
   const [connected, setConnected] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
+  const [hiddenProviders, setHiddenProviders] = createSignal<Set<string>>(new Set());
+  const parseHiddenProviders = (raw?: string) =>
+    new Set(
+      (raw || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+  const pickerProviders = createMemo(() => {
+    const hidden = hiddenProviders();
+    if (hidden.size === 0) return providers();
+    const visible = providers().filter((p) => !hidden.has(p.id));
+    return visible.length > 0 ? visible : providers();
+  });
   const [workflows, setWorkflows] = createSignal<WorkflowFileInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = createSignal("claude");
   const [runs, setRuns] = createSignal<RunRecord[]>([]);
@@ -2828,6 +2842,7 @@ export function App() {
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
           setSoundEnabled(s.sound_enabled !== false);
+          setHiddenProviders(parseHiddenProviders(s.hidden_providers));
           if (s.workspace_presets_json) {
             try {
               const p = JSON.parse(s.workspace_presets_json);
@@ -5425,7 +5440,7 @@ export function App() {
                             />
                             <div class="tp-composer-foot">
                               <ModelPicker
-                                providers={providers()}
+                                providers={pickerProviders()}
                                 provider={draft().provider}
                                 model={draft().model}
                                 onChange={(prov, mod) => {
@@ -5663,7 +5678,7 @@ export function App() {
                     {(detail) => (
                       <ThreadPane
                     detail={detail()}
-                    providers={providers()}
+                    providers={pickerProviders()}
                     workflows={workflows()}
                     focused={isFocusedPane()}
                     zenFocused={isZen}
@@ -8183,7 +8198,7 @@ export function App() {
           quickCompareMode={quickCompareMode()}
           quickCompareKeys={quickCompareKeys()}
           comparePresets={comparePresets()}
-          providers={providers()}
+          providers={pickerProviders()}
           defaultProvider={defaultProvider()}
           defaultMode={defaultModeSetting()}
           defaultEffort={defaultEffortSetting()}
@@ -8415,6 +8430,7 @@ export function App() {
               setDefaultModeSetting(s.default_mode || "default");
               setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
               setSoundEnabled(s.sound_enabled !== false);
+              setHiddenProviders(parseHiddenProviders(s.hidden_providers));
               if (s.workspace_presets_json) {
                 try {
                   const p = JSON.parse(s.workspace_presets_json);
