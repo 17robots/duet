@@ -28,6 +28,8 @@ export interface QuickLaunchModalProps {
   quickLaunchSending: boolean;
   quickCompareMode: boolean;
   quickCompareKeys: string[];
+  quickRaceWorktree: boolean;
+  quickRaceAutoVerify: boolean;
   comparePresets: ComparePresetItem[];
   providers: ProviderStatus[];
   defaultProvider: string;
@@ -38,6 +40,8 @@ export interface QuickLaunchModalProps {
   onSetCompareMode: (next: boolean) => void;
   onSetCompareKeys: (keys: string[]) => void;
   onToggleComparePreset: (key: string) => void;
+  onToggleRaceWorktree: () => void;
+  onToggleRaceAutoVerify: () => void;
   onPromptChange: (val: string) => void;
   onTagsChange: (tags: ContextTag[]) => void;
   onPreviewImage: (url: string, name: string) => void;
@@ -121,7 +125,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
                   }
                 }}
               >
-                ⚔ Compare
+                ⚔ Race
               </button>
             </Show>
             <span class="ql-tab-hint">Tab · Esc</span>
@@ -130,7 +134,29 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
 
         <Show when={props.quickCompareMode}>
           <div class="ql-compare-bar">
-            <span class="ql-compare-label">Models ({props.quickCompareKeys.length}/3)</span>
+            <div class="ql-compare-top">
+              <span class="ql-compare-label">Race Arena ({props.quickCompareKeys.length}/3)</span>
+              <div class="ql-race-opts">
+                <Show when={!isHome(props.quickLaunchWs)}>
+                  <button
+                    type="button"
+                    class={`ql-race-opt ${props.quickRaceWorktree ? "active" : ""}`}
+                    title="Give each contender its own isolated git/jj worktree so edits never collide"
+                    onClick={() => props.onToggleRaceWorktree()}
+                  >
+                    ⎇ Isolated worktrees
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class={`ql-race-opt ${props.quickRaceAutoVerify ? "active" : ""}`}
+                  title="Auto-run project tests/checks (verify loop) in each contender's workspace"
+                  onClick={() => props.onToggleRaceAutoVerify()}
+                >
+                  ↻ Auto-verify
+                </button>
+              </div>
+            </div>
             <div class="ql-compare-chips">
               <For each={props.comparePresets} keyed={(p) => p.key}>
                 {(preset) => {
@@ -223,7 +249,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
               {props.quickLaunchSending
                 ? "…"
                 : props.quickCompareMode
-                  ? `Compare ${props.quickCompareKeys.length} ↵`
+                  ? `${props.quickRaceWorktree && !isHome(props.quickLaunchWs) ? "Race" : "Compare"} ${props.quickCompareKeys.length} ↵`
                   : "Spin up ↵"}
             </button>
           </div>

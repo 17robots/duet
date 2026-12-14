@@ -960,32 +960,41 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
   settings := load_app_settings(app.eng, arena)
   has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
   has_dc := bytes.trim(settings.discord_webhook_url).len > 0
-  if !has_tg && !has_dc {
+  has_dc_bot := bytes.trim(settings.discord_bot_token).len > 0 && bytes.trim(settings.discord_channel_id).len > 0
+  if !has_tg && !has_dc && !has_dc_bot {
     try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
       ok: false,
       detail: "",
-      error: "Configure a Telegram Bot Token + Chat ID or a Discord Webhook URL first.",
+      error: "Configure a Telegram Bot, Discord Bot, or Discord Webhook first.",
     })
     return
   }
   tg_ok := false
   dc_ok := false
+  dc_bot_ok := false
   if has_tg {
     tg_ok = send_telegram_message(arena, settings.telegram_bot_token, settings.telegram_chat_id, msg)
   }
   if has_dc {
     dc_ok = send_discord_webhook(arena, settings.discord_webhook_url, msg)
   }
-  ok := (!has_tg || tg_ok) && (!has_dc || dc_ok)
+  if has_dc_bot {
+    dc_bot_ok = send_discord_bot_message(arena, settings.discord_bot_token, settings.discord_channel_id, msg)
+  }
+  ok := (!has_tg || tg_ok) && (!has_dc || dc_ok) && (!has_dc_bot || dc_bot_ok)
   tg_part: []const u8 = ""
   if has_tg {
     if tg_ok { tg_part = "Telegram ✓  " } else { tg_part = "Telegram ✗  " }
   }
   dc_part: []const u8 = ""
   if has_dc {
-    if dc_ok { dc_part = "Discord ✓" } else { dc_part = "Discord ✗" }
+    if dc_ok { dc_part = "Discord Webhook ✓  " } else { dc_part = "Discord Webhook ✗  " }
   }
-  detail := bytes.trim(strings.format(arena, "{}{}", tg_part, dc_part))
+  dcb_part: []const u8 = ""
+  if has_dc_bot {
+    if dc_bot_ok { dcb_part = "Discord Bot ✓" } else { dcb_part = "Discord Bot ✗" }
+  }
+  detail := bytes.trim(strings.format(arena, "{}{}{}", tg_part, dc_part, dcb_part))
   err_out: []const u8 = ""
   if !ok { err_out = "One or more bridge channels failed to deliver." }
   try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
@@ -993,6 +1002,357 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
     detail: detail,
     error: err_out,
   })
+}
+
+fn api_race_scorecard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RaceScorecardRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  out := mem.push_array<RaceEntryResult>(arena, req.run_ids.len)
+  cnt: usize = 0
+  for rid in req.run_ids {
+    run := get_run(app.eng, arena, rid) catch { continue }
+    steps := get_run_steps(app.eng, arena, rid)
+    prov: []const u8 = ""
+    mod: []const u8 = ""
+    if steps.len > 0 {
+      prov = steps[0].provider
+      mod = steps[0].model
+    }
+    dir := run.worktree_path
+    if dir.len == 0 { dir = run.cwd }
+    ds := get_git_diffstat(arena, dir)
+    v_ran := false
+    v_ok := false
+    v_ms: i64 = 0
+    v_out: []const u8 = ""
+    if req.run_verify && dir.len > 0 {
+      vres := run_project_verify(arena, &ProjectVerifyRequest{ cwd: dir, command: req.command })
+      v_ran = true
+      v_ok = vres.ok
+      v_ms = vres.duration_ms
+      v_out = vres.output
+      if v_out.len > 600 { v_out = v_out[v_out.len - 600..] }
+    }
+    dur: i64 = 0
+    if run.finished_at > run.created_at {
+      dur = run.finished_at - run.created_at
+    } else if run.created_at > 0 {
+      dur = unix_ms() - run.created_at
+    }
+    out[cnt] = RaceEntryResult{
+      run_id: run.id,
+      provider: prov,
+      model: mod,
+      status: run.status,
+      worktree_branch: run.worktree_branch,
+      worktree_path: run.worktree_path,
+      additions: #cast(i64, ds.insertions),
+      deletions: #cast(i64, ds.deletions),
+      files_changed: #cast(i64, ds.files),
+      verify_ran: v_ran,
+      verify_ok: v_ok,
+      verify_ms: v_ms,
+      verify_output: v_out,
+      duration_ms: dur,
+      cost_micros: run.cost_micros,
+    }
+    cnt += 1
+  }
+  try send_json_value<RaceScorecardResponse>(response, 200, RaceScorecardResponse{ entries: out[..cnt] })
+}
+
+fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RaceAdoptRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  winner := get_run(app.eng, arena, req.winner_run_id) catch {
+    try send_api_error(response, 404, "winner run not found")
+    return
+  }
+  applied := false
+  detail: []const u8 = "Winner selected"
+  if req.apply_changes && winner.worktree_path.len > 0 {
+    base := bytes.trim(req.base_dir)
+    if base.len == 0 { base = "." }
+    mres := apply_worktree_to_base(arena, winner.worktree_path, winner.worktree_branch, base)
+    if !mres.ok {
+      try send_json_value<RaceAdoptResponse>(response, 200, RaceAdoptResponse{
+        ok: false,
+        applied: false,
+        cleaned_losers: 0,
+        detail: "",
+        error: mres.error,
+      })
+      return
+    }
+    applied = true
+    detail = mres.detail
+  }
+
+  cleaned_losers: u64 = 0
+  for lid in req.loser_run_ids {
+    if bytes.equal(lid, winner.id) { continue }
+    lrun := get_run(app.eng, arena, lid) catch { continue }
+    if lrun.worktree_path.len > 0 {
+      cleanup_isolated_workspace(app.eng, arena, &lrun)
+    }
+    _ = settle_run_db(app.eng, lid, "Settled as race contender")
+    _ = set_run_archived(app.eng, lid, true)
+    cleaned_losers += 1
+  }
+  emit_event(app.eng, winner.id, "", "info", strings.format(arena, "🏆 Adopted as race winner ({})", detail))
+  try send_json_value<RaceAdoptResponse>(response, 200, RaceAdoptResponse{
+    ok: true,
+    applied: applied,
+    cleaned_losers: cleaned_losers,
+    detail: detail,
+    error: "",
+  })
+}
+
+fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  ws_buf: [128]u8
+  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+  wt_runs := list_active_worktree_runs_db(app.eng, arena, ws)
+
+  wt_items := mem.push_array<WorktreeThreadItem>(arena, wt_runs.len)
+  wt_cnt: usize = 0
+  for r in wt_runs {
+    if !fs.exists(r.worktree_path) { continue }
+    files := list_worktree_changed_files(arena, r.worktree_path)
+    ds := get_git_diffstat(arena, r.worktree_path)
+    title := bytes.trim(r.title)
+    if title.len == 0 { title = r.id }
+    wt_items[wt_cnt] = WorktreeThreadItem{
+      run_id: r.id,
+      title: title,
+      status: r.status,
+      branch: r.worktree_branch,
+      worktree_path: r.worktree_path,
+      files: files,
+      additions: #cast(i64, ds.insertions),
+      deletions: #cast(i64, ds.deletions),
+      overlapping: false,
+    }
+    wt_cnt += 1
+  }
+  active_wts := wt_items[..wt_cnt]
+
+  // Detect any file modified by >= 2 distinct active worktrees
+  overlap_buf := mem.push_array<ConflictFileEntry>(arena, 64)
+  ov_cnt: usize = 0
+  for i in 0..active_wts.len {
+    for f in active_wts[i].files {
+      if ov_cnt >= overlap_buf.len { break }
+      already := false
+      for k in 0..ov_cnt {
+        if bytes.equal(overlap_buf[k].file, f) {
+          already = true
+          break
+        }
+      }
+      if already { continue }
+
+      // Count how many worktrees touch `f`
+      hit_cnt: usize = 0
+      for j in 0..active_wts.len {
+        for f2 in active_wts[j].files {
+          if bytes.equal(f2, f) {
+            hit_cnt += 1
+            break
+          }
+        }
+      }
+      if hit_cnt < 2 { continue }
+
+      rids := mem.push_array<[]const u8>(arena, hit_cnt)
+      brs := mem.push_array<[]const u8>(arena, hit_cnt)
+      tits := mem.push_array<[]const u8>(arena, hit_cnt)
+      hi: usize = 0
+      for j in 0..active_wts.len {
+        for f2 in active_wts[j].files {
+          if bytes.equal(f2, f) {
+            active_wts[j].overlapping = true
+            rids[hi] = active_wts[j].run_id
+            brs[hi] = active_wts[j].branch
+            tits[hi] = active_wts[j].title
+            hi += 1
+            break
+          }
+        }
+      }
+      overlap_buf[ov_cnt] = ConflictFileEntry{
+        file: f,
+        run_ids: rids[..hi],
+        branches: brs[..hi],
+        titles: tits[..hi],
+      }
+      ov_cnt += 1
+    }
+  }
+
+  try send_json_value<ConflictRadarResponse>(response, 200, ConflictRadarResponse{
+    dir: dir,
+    worktrees: active_wts,
+    overlaps: overlap_buf[..ov_cnt],
+  })
+}
+
+fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<MergeWorktreeRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  run := get_run(app.eng, arena, req.run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  empty_cf: [][]const u8
+  if run.worktree_path.len == 0 {
+    try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+      ok: false,
+      conflict_files: empty_cf,
+      error: "Run is not using an isolated worktree",
+    })
+    return
+  }
+  base := bytes.trim(req.base_dir)
+  if base.len == 0 { base = "." }
+  mres := apply_worktree_to_base(arena, run.worktree_path, run.worktree_branch, base)
+  if !mres.ok {
+    try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+      ok: false,
+      merged: false,
+      verified: false,
+      cleaned: false,
+      conflict_files: mres.conflict_files,
+      detail: "",
+      error: mres.error,
+    })
+    return
+  }
+  verified := true
+  if req.run_verify {
+    vres := run_project_verify(arena, &ProjectVerifyRequest{ cwd: base, command: "" })
+    verified = vres.ok
+  }
+  cleaned := false
+  if req.cleanup && verified {
+    cleanup_isolated_workspace(app.eng, arena, &run)
+    _ = settle_run_db(app.eng, run.id, "Merged via Merge Queue")
+    cleaned = true
+  }
+  ver_err: []const u8 = ""
+  if !verified { ver_err = "Merged, but post-merge verify command failed" }
+  try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+    ok: verified,
+    merged: true,
+    verified: verified,
+    cleaned: cleaned,
+    conflict_files: empty_cf,
+    detail: mres.detail,
+    error: ver_err,
+  })
+}
+
+fn api_webhook_trigger(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  settings := load_app_settings(app.eng, arena)
+  expected_secret := bytes.trim(settings.webhook_trigger_secret)
+  if expected_secret.len > 0 {
+    sec_buf: [256]u8
+    got := bytes.trim(http.query_or(request, "secret", sec_buf[..], "") catch "")
+    if got.len == 0 {
+      got = bytes.trim(http.request_header(request, "X-Duet-Secret") catch "")
+    }
+    if !bytes.equal(got, expected_secret) {
+      try send_api_error(response, 401, "invalid webhook secret")
+      return
+    }
+  }
+  parsed := parse_webhook_trigger_payload(arena, request.body, settings.webhook_trigger_label)
+  if !parsed.should_dispatch {
+    try send_json_value<WebhookTriggerResponse>(response, 200, WebhookTriggerResponse{
+      ok: true,
+      dispatched: false,
+      run_id: "",
+      detail: parsed.detail,
+      error: "",
+    })
+    return
+  }
+  rid := dispatch_to_home_conductor(app.eng, arena, parsed.prompt, 3)
+  if rid.len == 0 {
+    try send_json_value<WebhookTriggerResponse>(response, 500, WebhookTriggerResponse{
+      ok: false,
+      dispatched: false,
+      error: "Failed to dispatch to Home Conductor",
+    })
+    return
+  }
+  try send_json_value<WebhookTriggerResponse>(response, 200, WebhookTriggerResponse{
+    ok: true,
+    dispatched: true,
+    run_id: rid,
+    detail: parsed.detail,
+    error: "",
+  })
+}
+
+fn api_knowledge_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  ws_buf: [128]u8
+  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "home") catch "home")
+  mem_rec := get_project_memory_db(app.eng, arena, ws)
+  docs := read_knowledge_docs(arena, dir)
+  skills := list_skills(arena, dir)
+  try send_json_value<KnowledgeListResponse>(response, 200, KnowledgeListResponse{
+    dir: dir,
+    workspace: ws,
+    memory: mem_rec,
+    docs: docs,
+    skills: skills,
+  })
+}
+
+fn api_knowledge_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<KnowledgeSaveRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  if !save_knowledge_doc(arena, req.dir, req.path, req.content) {
+    try send_api_error(response, 400, "invalid knowledge document path or write failed")
+    return
+  }
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: "" })
+}
+
+fn api_analytics(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = request
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := get_analytics_db(app.eng, arena)
+  try send_json_value<AnalyticsResponse>(response, 200, res)
 }
 
 fn api_html_preview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2944,7 +3304,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [139]http.Route<ServerApp> = [
+  routes: [147]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -2954,6 +3314,14 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/runs/:id/rewind-branch", api_run_rewind_branch),
     http.get<ServerApp>("/api/issues", api_issues_list),
     http.post<ServerApp>("/api/bridge/test", api_bridge_test),
+    http.post<ServerApp>("/api/race/scorecard", api_race_scorecard),
+    http.post<ServerApp>("/api/race/adopt", api_race_adopt),
+    http.get<ServerApp>("/api/vcs/conflicts", api_vcs_conflicts),
+    http.post<ServerApp>("/api/vcs/merge-worktree", api_vcs_merge_worktree),
+    http.post<ServerApp>("/api/webhooks/trigger", api_webhook_trigger),
+    http.get<ServerApp>("/api/knowledge", api_knowledge_get),
+    http.put<ServerApp>("/api/knowledge", api_knowledge_save),
+    http.get<ServerApp>("/api/analytics", api_analytics),
     http.post<ServerApp>("/api/html/preview", api_html_preview),
     http.get<ServerApp>("/api/browser/status", api_browser_status),
     http.post<ServerApp>("/api/browser/command", api_browser_command),

@@ -1,5 +1,6 @@
 import type {
   ActivePairingCode,
+  AnalyticsResponse,
   AppSettings,
   BoardNoteRecord,
   BootstrapResponse,
@@ -9,6 +10,7 @@ import type {
   CommandReadResponse,
   CompactRunResponse,
   ConfigResponse,
+  ConflictRadarResponse,
   ConnectStatusResponse,
   ComputerActionResponse,
   ComputerScreenshotResponse,
@@ -35,9 +37,11 @@ import type {
   IssuesListResponse,
   JjActionResponse,
   JjStatusResponse,
+  KnowledgeListResponse,
   LabLanguageInfo,
   LabRunResponse,
   LinkedRemoteHost,
+  MergeWorktreeResponse,
   PairRemoteHostResponse,
   PrChecksResponse,
   PrDetailResponse,
@@ -49,6 +53,8 @@ import type {
   ProjectVerifyResponse,
   ProviderMutationResponse,
   ProviderStatus,
+  RaceAdoptResponse,
+  RaceScorecardResponse,
   RelayStatusResponse,
   RemoteLaunchResponse,
   RemoteSessionResponse,
@@ -207,6 +213,8 @@ export const api = {
     use_worktree?: boolean;
     effort?: string;
     mode?: string;
+    verify_loop_max?: number;
+    verify_loop_cmd?: string;
   }) =>
     jsonFetch<RunDetailResponse>("/api/runs", {
       method: "POST",
@@ -223,6 +231,8 @@ export const api = {
         use_worktree: payload.use_worktree ?? false,
         effort: payload.effort ?? "",
         mode: payload.mode ?? "default",
+        verify_loop_max: payload.verify_loop_max ?? 0,
+        verify_loop_cmd: payload.verify_loop_cmd ?? "",
       }),
     }),
   delegateRun: (
@@ -955,4 +965,48 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message }),
     }),
+  raceScorecard: (runIds: string[], runVerify = false, command = "") =>
+    jsonFetch<RaceScorecardResponse>("/api/race/scorecard", {
+      method: "POST",
+      body: JSON.stringify({ run_ids: runIds, run_verify: runVerify, command }),
+    }),
+  raceAdopt: (payload: {
+    winner_run_id: string;
+    loser_run_ids: string[];
+    base_dir: string;
+    apply_changes: boolean;
+  }) =>
+    jsonFetch<RaceAdoptResponse>("/api/race/adopt", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  vcsConflicts: (dir = ".", workspace = "") =>
+    jsonFetch<ConflictRadarResponse>(
+      `/api/vcs/conflicts?dir=${encodeURIComponent(dir || ".")}&workspace=${encodeURIComponent(workspace)}`,
+    ),
+  vcsMergeWorktree: (payload: {
+    run_id: string;
+    base_dir: string;
+    run_verify?: boolean;
+    cleanup?: boolean;
+  }) =>
+    jsonFetch<MergeWorktreeResponse>("/api/vcs/merge-worktree", {
+      method: "POST",
+      body: JSON.stringify({
+        run_id: payload.run_id,
+        base_dir: payload.base_dir || ".",
+        run_verify: payload.run_verify ?? true,
+        cleanup: payload.cleanup ?? true,
+      }),
+    }),
+  knowledgeGet: (dir = ".", workspace = "home") =>
+    jsonFetch<KnowledgeListResponse>(
+      `/api/knowledge?dir=${encodeURIComponent(dir || ".")}&workspace=${encodeURIComponent(workspace || "home")}`,
+    ),
+  knowledgeSave: (payload: { workspace: string; dir: string; path: string; content: string }) =>
+    jsonFetch<{ ok: boolean; path?: string; error?: string }>("/api/knowledge", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  analyticsGet: () => jsonFetch<AnalyticsResponse>("/api/analytics"),
 };

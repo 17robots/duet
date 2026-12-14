@@ -38,11 +38,13 @@ import {
   formatChord,
 } from "./keybinds";
 import type {
+  AnalyticsResponse,
   AppSettings,
   ColumnWidthPreset,
   ConnectionKind,
   ConnectionRecord,
   DiscoveredTool,
+  KnowledgeListResponse,
   ProviderStatus,
   ScheduleRecord,
   UsageSummaryResponse,
@@ -130,7 +132,77 @@ export function SettingsModal(props: SettingsModalProps) {
   const [snipName, setSnipName] = createSignal("");
   const [snipBody, setSnipBody] = createSignal("");
   const [usage, setUsage] = createSignal<UsageSummaryResponse | null>(null);
+  const [analytics, setAnalytics] = createSignal<AnalyticsResponse | null>(null);
   const [arenaStats, setArenaStats] = createSignal<Record<string, { wins: number; matches: number }>>({});
+  const [knowledgeWs, setKnowledgeWs] = createSignal<string>(props.workspaces[0] || "home");
+  const [knowledgeData, setKnowledgeData] = createSignal<KnowledgeListResponse | null>(null);
+  const [knowledgeLoading, setKnowledgeLoading] = createSignal(false);
+  const [knowledgeTab, setKnowledgeTab] = createSignal<string>("memory");
+  const [knowledgeDraft, setKnowledgeDraft] = createSignal<string>("");
+  const [knowledgeSaving, setKnowledgeSaving] = createSignal(false);
+  const [knowledgeMsg, setKnowledgeMsg] = createSignal<string>("");
+
+  const syncKnowledgeDraft = (data: KnowledgeListResponse | null, activeTab: string) => {
+    if (!data) {
+      setKnowledgeDraft("");
+      return;
+    }
+    if (activeTab === "memory") {
+      setKnowledgeDraft(data.memory?.content ?? "");
+      return;
+    }
+    const doc = (data.docs ?? []).find((d) => d.id === activeTab);
+    setKnowledgeDraft(doc?.content ?? "");
+  };
+
+  const loadKnowledgeForWs = async (ws: string) => {
+    setKnowledgeWs(ws);
+    setKnowledgeLoading(true);
+    setKnowledgeMsg("");
+    try {
+      const dir = props.workspaceDirs[ws] || ".";
+      const res = await api.knowledgeGet(dir, ws);
+      setKnowledgeData(res);
+      syncKnowledgeDraft(res, knowledgeTab());
+    } catch {
+      setKnowledgeData(null);
+    } finally {
+      setKnowledgeLoading(false);
+    }
+  };
+
+  const saveActiveKnowledgeDoc = async () => {
+    const ws = knowledgeWs() || "home";
+    const dir = props.workspaceDirs[ws] || ".";
+    const curTab = knowledgeTab();
+    setKnowledgeSaving(true);
+    setKnowledgeMsg("");
+    try {
+      if (curTab === "memory") {
+        await api.memorySave({ workspace: ws, cwd: dir, content: knowledgeDraft() });
+        setKnowledgeMsg("Saved Project Memory ✓");
+      } else {
+        const doc = (knowledgeData()?.docs ?? []).find((d) => d.id === curTab);
+        if (!doc) return;
+        const res = await api.knowledgeSave({
+          workspace: ws,
+          dir,
+          path: doc.label,
+          content: knowledgeDraft(),
+        });
+        if (!res.ok) {
+          setKnowledgeMsg(res.error || "Failed to save rule file");
+          return;
+        }
+        setKnowledgeMsg(`Saved ${doc.label} ✓`);
+      }
+      await loadKnowledgeForWs(ws);
+    } catch (err) {
+      setKnowledgeMsg(err instanceof Error ? err.message : "Save failed");
+    } finally {
+      setKnowledgeSaving(false);
+    }
+  };
 
   const loadAnalyticsAndPrompts = () => {
     setSnippets(loadPromptSnippets());
@@ -144,6 +216,14 @@ export function SettingsModal(props: SettingsModalProps) {
       .usageSummary()
       .then((u) => setUsage(u))
       .catch(() => {});
+    void api
+      .analyticsGet()
+      .then((a) => setAnalytics(a))
+      .catch(() => {});
+    const targetWs = props.workspaces.includes(knowledgeWs())
+      ? knowledgeWs()
+      : props.workspaces[0] || "home";
+    void loadKnowledgeForWs(targetWs);
   };
 
   // Schedules
@@ -169,6 +249,10 @@ export function SettingsModal(props: SettingsModalProps) {
     telegram_bot_token: "",
     telegram_chat_id: "",
     discord_webhook_url: "",
+    discord_bot_token: "",
+    discord_channel_id: "",
+    webhook_trigger_secret: "",
+    webhook_trigger_label: "duet",
     github_token: "",
     github_repos: "",
     linear_api_key: "",
@@ -718,14 +802,18 @@ export function SettingsModal(props: SettingsModalProps) {
     const glOn = Boolean(s.gitlab_token?.trim());
     const jrOn = Boolean(s.jira_url?.trim() && s.jira_token?.trim());
     const tgOn = Boolean(s.telegram_bot_token?.trim());
-    const dcOn = Boolean(s.discord_webhook_url?.trim());
+    const dcOn = Boolean(
+      s.discord_webhook_url?.trim() ||
+        (s.discord_bot_token?.trim() && s.discord_channel_id?.trim()),
+    );
+    const whOn = Boolean(s.webhook_trigger_secret?.trim() || s.webhook_trigger_label?.trim());
     return {
       provider: builtinProviders().length + all.filter((c) => c.kind === "provider").length,
       mcp: all.filter((c) => c.kind === "mcp").length,
       remote: all.filter((c) => c.kind === "remote").length,
       webhook: all.filter((c) => c.kind === "webhook").length,
       issues: (ghOn ? 1 : 0) + (linOn ? 1 : 0) + (glOn ? 1 : 0) + (jrOn ? 1 : 0),
-      bridges: (tgOn ? 1 : 0) + (dcOn ? 1 : 0),
+      bridges: (tgOn ? 1 : 0) + (dcOn ? 1 : 0) + (whOn ? 1 : 0),
       detected: detectedAgents().length + detectedLanguages().length + detectedSystemClis().length,
     };
   });
@@ -3755,10 +3843,13 @@ export function SettingsModal(props: SettingsModalProps) {
                           );
                         })()}
 
-                        {/* Discord */}
+                        {/* Discord (2-Way Bot + Outbound Webhook) */}
                         {(() => {
                           const s = () => appSettings();
-                          const isOn = () => Boolean(s().discord_webhook_url?.trim());
+                          const botOn = () =>
+                            Boolean(s().discord_bot_token?.trim() && s().discord_channel_id?.trim());
+                          const whOn = () => Boolean(s().discord_webhook_url?.trim());
+                          const isOn = () => botOn() || whOn();
                           const isEditing = () => editingIntegId() === "discord";
                           const note = () => integNote().discord;
                           return (
@@ -3767,9 +3858,13 @@ export function SettingsModal(props: SettingsModalProps) {
                                 <span class={isOn() ? "t-dot ok" : "t-dot"} />
                                 <span class="integ-glyph src-discord">DC</span>
                                 <strong class="conn-name">Discord</strong>
-                                <span class="conn-pill">webhook</span>
+                                <span class="conn-pill">{botOn() ? "2-way bot" : "webhook"}</span>
                                 <span class="conn-meta">
-                                  {isOn() ? "Mirrors Home Conductor replies" : "Not connected"}
+                                  {botOn()
+                                    ? `Channel ${s().discord_channel_id} · 2-way Home Conductor`
+                                    : whOn()
+                                      ? "Mirrors Home Conductor replies"
+                                      : "Not connected"}
                                 </span>
                                 <div class="conn-actions">
                                   <button
@@ -3795,7 +3890,11 @@ export function SettingsModal(props: SettingsModalProps) {
                                       onClick={() =>
                                         void saveIntegrationPatch(
                                           "discord",
-                                          { discord_webhook_url: "" },
+                                          {
+                                            discord_webhook_url: "",
+                                            discord_bot_token: "",
+                                            discord_channel_id: "",
+                                          },
                                           "Disconnected",
                                         )
                                       }
@@ -3816,12 +3915,46 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("discord", {
+                                      discord_bot_token: s().discord_bot_token || "",
+                                      discord_channel_id: s().discord_channel_id || "",
                                       discord_webhook_url: s().discord_webhook_url || "",
                                     });
                                   }}
                                 >
+                                  <div class="prov-edit-grid">
+                                    <label class="ws-preset-field">
+                                      <span>2-Way Bot Token</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="Bot token (Message Content Intent enabled)"
+                                        value={s().discord_bot_token || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            discord_bot_token: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Channel ID</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="e.g. 123456789012345678"
+                                        value={s().discord_channel_id || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            discord_channel_id: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
                                   <label class="ws-preset-field">
-                                    <span>Channel Webhook URL</span>
+                                    <span>Outbound Webhook URL (optional)</span>
                                     <input
                                       class="ws-slim-input"
                                       type="text"
@@ -3837,7 +3970,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   </label>
                                   <div class="prov-edit-foot">
                                     <span class="conn-sec-note">
-                                      Posts finished Home Conductor summaries automatically to your Discord channel.
+                                      With Bot Token + Channel ID, messages in that channel wake the Home Conductor and stream replies back.
                                     </span>
                                     <button
                                       type="button"
@@ -3852,11 +3985,130 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "discord"}
                                       onClick={() =>
                                         void testMessagingBridge("discord", {
+                                          discord_bot_token: s().discord_bot_token || "",
+                                          discord_channel_id: s().discord_channel_id || "",
                                           discord_webhook_url: s().discord_webhook_url || "",
                                         })
                                       }
                                     >
                                       {integBusyId() === "discord" ? "Testing…" : "Save & Test"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Inbound Autonomous Webhook Triggers */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isEditing = () => editingIntegId() === "webhook-trigger";
+                          const note = () => integNote()["webhook-trigger"];
+                          const triggerUrl = () => {
+                            const origin =
+                              typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
+                            const sec = (s().webhook_trigger_secret || "").trim();
+                            return sec
+                              ? `${origin}/api/webhooks/trigger?secret=${encodeURIComponent(sec)}`
+                              : `${origin}/api/webhooks/trigger`;
+                          };
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class="t-dot ok" />
+                                <span class="integ-glyph src-webhook">WH</span>
+                                <strong class="conn-name">Inbound Triggers</strong>
+                                <span class="conn-pill">
+                                  {s().webhook_trigger_secret?.trim() ? "secured" : "open"}
+                                </span>
+                                <span class="conn-meta">
+                                  POST /api/webhooks/trigger · label: {s().webhook_trigger_label || "duet"}
+                                </span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class="conn-act-btn quiet"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(triggerUrl());
+                                      setIntegStatus("webhook-trigger", true, "Copied trigger URL ✓");
+                                    }}
+                                  >
+                                    Copy URL
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : ""}`}
+                                    onClick={() =>
+                                      setEditingIntegId(isEditing() ? "" : "webhook-trigger")
+                                    }
+                                  >
+                                    {isEditing() ? "Done" : "Configure"}
+                                  </button>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("webhook-trigger", {
+                                      webhook_trigger_label: s().webhook_trigger_label || "duet",
+                                      webhook_trigger_secret: s().webhook_trigger_secret || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="prov-edit-grid">
+                                    <label class="ws-preset-field">
+                                      <span>GitHub / Linear Trigger Label</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="duet"
+                                        value={s().webhook_trigger_label || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            webhook_trigger_label: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Shared Secret (X-Duet-Secret / ?secret=)</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="Optional shared secret"
+                                        value={s().webhook_trigger_secret || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            webhook_trigger_secret: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Accepts GitHub issue webhooks, Linear issue webhooks, or generic{" "}
+                                      <code>{"{\"prompt\": \"…\"}"}</code> JSON and wakes the Home Conductor with Verify Loop.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
                                     </button>
                                     <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
                                       Save
@@ -4156,51 +4408,221 @@ export function SettingsModal(props: SettingsModalProps) {
                   </div>
 
                   <div class="settings-card-group">
-                    <div class="settings-group-title">Model Usage &amp; Cost</div>
+                    <div class="settings-group-title">Knowledge &amp; Rules Studio</div>
+                    <div class="settings-group-desc">
+                      Edit persistent Project Memory and repo rule files (<code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.duet/instructions.md</code>) injected into every run.
+                    </div>
+                    <div class="knowledge-toolbar">
+                      <select
+                        class="ws-slim-select"
+                        aria-label="Workspace for Knowledge Studio"
+                        value={knowledgeWs()}
+                        onChange={(e) => void loadKnowledgeForWs(e.currentTarget.value)}
+                      >
+                        <For each={props.workspaces} keyed={(w) => w}>
+                          {(w) => <option value={w()}>{w() === "home" ? "⌂ Home" : `/${w()}`}</option>}
+                        </For>
+                      </select>
+                      <div class="knowledge-tabs">
+                        <button
+                          type="button"
+                          class={`knowledge-tab ${knowledgeTab() === "memory" ? "active" : ""}`}
+                          onClick={() => {
+                            setKnowledgeTab("memory");
+                            syncKnowledgeDraft(knowledgeData(), "memory");
+                            setKnowledgeMsg("");
+                          }}
+                        >
+                          Project Memory
+                        </button>
+                        <For each={knowledgeData()?.docs ?? []} keyed={(d) => d.id}>
+                          {(doc) => (
+                            <button
+                              type="button"
+                              class={`knowledge-tab ${knowledgeTab() === doc().id ? "active" : ""}`}
+                              onClick={() => {
+                                setKnowledgeTab(doc().id);
+                                syncKnowledgeDraft(knowledgeData(), doc().id);
+                                setKnowledgeMsg("");
+                              }}
+                            >
+                              {doc().label}
+                              <Show when={doc().exists}>
+                                <span class="knowledge-exists-dot" />
+                              </Show>
+                            </button>
+                          )}
+                        </For>
+                        <button
+                          type="button"
+                          class={`knowledge-tab ${knowledgeTab() === "skills" ? "active" : ""}`}
+                          onClick={() => {
+                            setKnowledgeTab("skills");
+                            setKnowledgeMsg("");
+                          }}
+                        >
+                          /skills ({knowledgeData()?.skills.length ?? 0})
+                        </button>
+                      </div>
+                    </div>
                     <Show
-                      when={usage()}
+                      when={knowledgeTab() !== "skills"}
+                      fallback={
+                        <div class="knowledge-skills-list">
+                          <Show
+                            when={(knowledgeData()?.skills.length ?? 0) > 0}
+                            fallback={
+                              <div class="settings-empty-hint">
+                                No skills discovered in <code>.agents/skills</code> or <code>~/.agents/skills</code>.
+                              </div>
+                            }
+                          >
+                            <For each={knowledgeData()?.skills ?? []} keyed={(sk) => `${sk.source}:${sk.name}`}>
+                              {(sk) => (
+                                <div class="knowledge-skill-row">
+                                  <span class="prompt-lib-cmd">/{sk().name}</span>
+                                  <span class="conn-pill">{sk().source || "skill"}</span>
+                                  <span class="knowledge-skill-desc">{sk().description || sk().path}</span>
+                                </div>
+                              )}
+                            </For>
+                          </Show>
+                        </div>
+                      }
+                    >
+                      <textarea
+                        class="settings-path-input knowledge-editor"
+                        rows={7}
+                        disabled={knowledgeLoading()}
+                        placeholder={
+                          knowledgeTab() === "memory"
+                            ? "Workspace notes, build commands, conventions, gotchas remembered across every thread…"
+                            : "Repo instructions for agents working in this directory…"
+                        }
+                        value={knowledgeDraft()}
+                        onInput={(e) => setKnowledgeDraft(e.currentTarget.value)}
+                      />
+                      <div class="knowledge-foot">
+                        <span class="conn-sec-note">
+                          {knowledgeMsg() || (knowledgeData()?.dir ? `Dir: ${knowledgeData()!.dir}` : "")}
+                        </span>
+                        <button
+                          type="button"
+                          class="primary-btn"
+                          disabled={knowledgeSaving() || knowledgeLoading()}
+                          onClick={() => void saveActiveKnowledgeDoc()}
+                        >
+                          {knowledgeSaving() ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
+
+                  <div class="settings-card-group">
+                    <div class="settings-group-title">Model Usage, Pass Rates &amp; Spend</div>
+                    <Show
+                      when={analytics() || usage()}
                       fallback={<div class="settings-empty-hint">Loading usage telemetry…</div>}
                     >
-                      {(u) => (
-                        <>
-                          <div class="analytics-kpi-row">
-                            <div class="analytics-kpi">
-                              <span class="analytics-kpi-label">Total Turns</span>
-                              <strong class="analytics-kpi-val">{u().total_runs}</strong>
+                      {(() => {
+                        const a = () => analytics();
+                        const u = () => usage();
+                        const totalRuns = () => a()?.total_runs ?? u()?.total_runs ?? 0;
+                        const totalTok = () =>
+                          ((a()?.total_input_tokens ?? u()?.input_tokens ?? 0) +
+                            (a()?.total_output_tokens ?? u()?.output_tokens ?? 0)) /
+                          1000;
+                        const totalCost = () =>
+                          ((a()?.total_cost_micros ?? u()?.cost_micros ?? 0) / 1_000_000).toFixed(2);
+                        const overallPassPct = () => {
+                          const provs = a()?.by_provider ?? [];
+                          let done = 0;
+                          let settled = 0;
+                          for (const p of provs) {
+                            done += p.completed_runs;
+                            settled += p.completed_runs + p.failed_runs;
+                          }
+                          return settled > 0 ? Math.round((done / settled) * 100) : 100;
+                        };
+                        return (
+                          <>
+                            <div class="analytics-kpi-row">
+                              <div class="analytics-kpi">
+                                <span class="analytics-kpi-label">Total Runs</span>
+                                <strong class="analytics-kpi-val">{totalRuns()}</strong>
+                              </div>
+                              <div class="analytics-kpi">
+                                <span class="analytics-kpi-label">Pass Rate</span>
+                                <strong class="analytics-kpi-val">{overallPassPct()}%</strong>
+                              </div>
+                              <div class="analytics-kpi">
+                                <span class="analytics-kpi-label">Total Tokens</span>
+                                <strong class="analytics-kpi-val">{totalTok().toFixed(1)}k</strong>
+                              </div>
+                              <div class="analytics-kpi">
+                                <span class="analytics-kpi-label">Est. Cost</span>
+                                <strong class="analytics-kpi-val">${totalCost()}</strong>
+                              </div>
                             </div>
-                            <div class="analytics-kpi">
-                              <span class="analytics-kpi-label">Total Tokens</span>
-                              <strong class="analytics-kpi-val">
-                                {((u().input_tokens + u().output_tokens) / 1000).toFixed(1)}k
-                              </strong>
-                            </div>
-                            <div class="analytics-kpi">
-                              <span class="analytics-kpi-label">Est. Cost</span>
-                              <strong class="analytics-kpi-val">
-                                ${((u().cost_micros || 0) / 1_000_000).toFixed(2)}
-                              </strong>
-                            </div>
-                          </div>
-                          <Show when={(u().by_provider?.length ?? 0) > 0}>
-                            <div class="analytics-list">
-                              <For each={u().by_provider} keyed={(p) => p.key}>
-                                {(p) => (
-                                  <div class="analytics-row">
-                                    <ProviderIcon provider={p().key} size={13} />
-                                    <span class="analytics-name">{p().key}</span>
-                                    <span class="analytics-meta">
-                                      {p().runs} runs · {((p().input_tokens + p().output_tokens) / 1000).toFixed(1)}k tok
-                                    </span>
-                                    <span class="analytics-cost">
-                                      ${((p().cost_micros || 0) / 1_000_000).toFixed(2)}
-                                    </span>
-                                  </div>
-                                )}
-                              </For>
-                            </div>
-                          </Show>
-                        </>
-                      )}
+                            <Show when={(a()?.by_provider?.length ?? 0) > 0}>
+                              <div class="analytics-list">
+                                <For each={a()!.by_provider} keyed={(p) => p.provider}>
+                                  {(p) => {
+                                    const settled = () => p().completed_runs + p().failed_runs;
+                                    const passPct = () =>
+                                      settled() > 0 ? Math.round((p().completed_runs / settled()) * 100) : 100;
+                                    const avgSec = () =>
+                                      p().avg_duration_ms > 0
+                                        ? `${(p().avg_duration_ms / 1000).toFixed(1)}s avg`
+                                        : "—";
+                                    return (
+                                      <div class="analytics-row-block">
+                                        <div class="analytics-row">
+                                          <ProviderIcon provider={p().provider} size={13} />
+                                          <span class="analytics-name">{p().provider}</span>
+                                          <span class="analytics-meta">
+                                            {p().total_runs} runs · {passPct()}% pass · {avgSec()} ·{" "}
+                                            {((p().input_tokens + p().output_tokens) / 1000).toFixed(1)}k tok
+                                          </span>
+                                          <span class="analytics-cost">
+                                            ${((p().cost_micros || 0) / 1_000_000).toFixed(2)}
+                                          </span>
+                                        </div>
+                                        <div class="analytics-bar-track">
+                                          <div
+                                            class="analytics-bar-fill"
+                                            style={`width:${Math.max(4, passPct())}%`}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </Show>
+                            <Show when={(a()?.by_workspace?.length ?? 0) > 0}>
+                              <div class="analytics-subhead">By Workspace</div>
+                              <div class="analytics-list">
+                                <For each={a()!.by_workspace.slice(0, 8)} keyed={(w) => w.key}>
+                                  {(w) => (
+                                    <div class="analytics-row">
+                                      <span class="analytics-name">
+                                        {w().key === "home" ? "⌂ Home" : `/${w().key}`}
+                                      </span>
+                                      <span class="analytics-meta">
+                                        {w().runs} runs · {((w().input_tokens + w().output_tokens) / 1000).toFixed(1)}k tok
+                                      </span>
+                                      <span class="analytics-cost">
+                                        ${((w().cost_micros || 0) / 1_000_000).toFixed(2)}
+                                      </span>
+                                    </div>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
+                          </>
+                        );
+                      })()}
                     </Show>
                   </div>
 

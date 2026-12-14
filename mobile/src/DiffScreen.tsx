@@ -13,13 +13,14 @@ import {
 } from "react-native";
 import { duetApi } from "./api";
 import { useTheme } from "./theme";
-import type { GitOverviewResponse, PairedHost, PrListResponse } from "./types";
+import type { DiffAuditResponse, GitOverviewResponse, PairedHost, PrListResponse } from "./types";
 
 interface DiffScreenProps {
   host: PairedHost;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
+  onFixInThread?: (workspace: string, prompt: string) => void;
 }
 
 export function DiffScreen({
@@ -27,6 +28,7 @@ export function DiffScreen({
   workspaces,
   workspaceDirs,
   initialWorkspace,
+  onFixInThread,
 }: DiffScreenProps) {
   const { theme } = useTheme();
   const projectList = workspaces.filter((w) => w !== "home");
@@ -45,6 +47,26 @@ export function DiffScreen({
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [errMsg, setErrMsg] = useState("");
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditRes, setAuditRes] = useState<DiffAuditResponse | null>(null);
+
+  const runAiAudit = async () => {
+    if (auditBusy) return;
+    setAuditBusy(true);
+    setErrMsg("");
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      const res = await duetApi.diffAudit(host, {
+        dir: activeDir,
+        diff: selectedFile ? fileDiff : overview?.diff || "",
+      });
+      setAuditRes(res);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "AI audit failed");
+    } finally {
+      setAuditBusy(false);
+    }
+  };
 
   const activeDir = workspaceDirs[selectedWs] || ".";
 
@@ -164,6 +186,20 @@ export function DiffScreen({
             {overview.branch}
           </Text>
         ) : null}
+        {subTab === "changes" && diffToRender ? (
+          <Pressable
+            style={[
+              styles.auditBtn,
+              { borderColor: theme.accent, backgroundColor: theme.accentBg },
+            ]}
+            disabled={auditBusy}
+            onPress={() => void runAiAudit()}
+          >
+            <Text style={[styles.auditBtnTxt, { color: theme.accent }]}>
+              {auditBusy ? "Auditing…" : "✦ Audit"}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
       <ScrollView
@@ -174,6 +210,68 @@ export function DiffScreen({
       >
         {errMsg ? <Text style={[styles.errTxt, { color: theme.err }]}>{errMsg}</Text> : null}
         {statusMsg ? <Text style={[styles.okTxt, { color: theme.ok }]}>{statusMsg}</Text> : null}
+
+        {auditRes && subTab === "changes" && (
+          <View style={[styles.auditCard, { backgroundColor: theme.bgCard, borderColor: theme.accent }]}>
+            <View style={styles.auditHead}>
+              <Text style={[styles.auditTitle, { color: theme.text }]}>
+                ✦ AI Diff Audit
+                {auditRes.reviewer_provider ? ` · ${auditRes.reviewer_provider}` : ""}
+              </Text>
+              <Pressable onPress={() => setAuditRes(null)}>
+                <Text style={{ color: theme.textMuted, fontSize: 16 }}>×</Text>
+              </Pressable>
+            </View>
+            {auditRes.summary ? (
+              <Text style={{ fontSize: 12.5, color: theme.textSoft }}>{auditRes.summary}</Text>
+            ) : null}
+            {auditRes.error ? (
+              <Text style={{ fontSize: 12.5, color: theme.err }}>{auditRes.error}</Text>
+            ) : null}
+            {(auditRes.findings ?? []).map((f, idx) => {
+              const sev = (f.severity || "bug").toLowerCase();
+              const sevColor =
+                sev === "bug" ? theme.err : sev === "edge" ? theme.warn : theme.textMuted;
+              return (
+                <View
+                  key={`${f.file}-${f.line}-${idx}`}
+                  style={[styles.findingRow, { borderTopColor: theme.border }]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text style={[styles.sevTag, { color: sevColor }]}>
+                      {sev.toUpperCase()}
+                    </Text>
+                    <Text style={[styles.findingTitle, { color: theme.text }]} numberOfLines={1}>
+                      {f.title}
+                    </Text>
+                  </View>
+                  {f.file ? (
+                    <Text style={{ fontSize: 11, fontFamily: "monospace", color: theme.textMuted }}>
+                      {f.file}
+                      {f.line ? `:${f.line}` : ""}
+                    </Text>
+                  ) : null}
+                  <Text style={{ fontSize: 12, color: theme.textSoft }}>{f.comment}</Text>
+                  {onFixInThread && (
+                    <Pressable
+                      style={[styles.fixBtn, { borderColor: theme.accent }]}
+                      onPress={() =>
+                        onFixInThread(
+                          selectedWs,
+                          `Fix this AI diff audit finding in \`${f.file || selectedWs}\`${f.line ? ` around line ${f.line}` : ""}:\n\n[${sev.toUpperCase()}] ${f.title}\n${f.comment}`,
+                        )
+                      }
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
+                        Fix in thread →
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        )}
 
         {subTab === "changes" ? (
           <>
@@ -338,4 +436,38 @@ const styles = StyleSheet.create({
   prCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 4 },
   prTitle: { fontSize: 13.5, fontWeight: "600" },
   prMeta: { fontSize: 11.5, fontFamily: "monospace" },
+  auditBtn: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  auditBtnTxt: { fontSize: 11.5, fontWeight: "600" },
+  auditCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  auditHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  auditTitle: { fontSize: 13, fontWeight: "600" },
+  findingRow: {
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 4,
+  },
+  sevTag: { fontSize: 10, fontWeight: "700", fontFamily: "monospace" },
+  findingTitle: { fontSize: 12.5, fontWeight: "600", flex: 1 },
+  fixBtn: {
+    alignSelf: "flex-start",
+    marginTop: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
 });

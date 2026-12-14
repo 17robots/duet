@@ -44,6 +44,8 @@ export interface RunRecord {
   effort?: string;
   interaction_mode?: string;
   external_ref?: string;
+  verify_loop_max?: number;
+  verify_loop_cmd?: string;
   created_at: number;
   updated_at: number;
   finished_at: number;
@@ -227,4 +229,41 @@ export function importSourceLabel(externalRef?: string, workflowName?: string): 
 
 export function isT3SyncedRun(externalRef?: string): boolean {
   return (externalRef || "").toLowerCase().startsWith("t3:");
+}
+
+export interface IssueSummary {
+  source?: "github" | "linear" | "gitlab" | "jira" | string;
+  key?: string;
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  labels: string[];
+  url: string;
+  updated_at: string;
+  workspace: string;
+  dir: string;
+}
+
+export interface IssuesListResponse {
+  available: boolean;
+  items: IssueSummary[];
+  error: string;
+}
+
+export interface DiffAuditFinding {
+  file: string;
+  line: number;
+  severity: "bug" | "edge" | "nit" | string;
+  title: string;
+  comment: string;
+}
+
+export interface DiffAuditResponse {
+  ok: boolean;
+  reviewer_provider: string;
+  reviewer_model: string;
+  summary: string;
+  findings: DiffAuditFinding[];
+  error: string;
 }

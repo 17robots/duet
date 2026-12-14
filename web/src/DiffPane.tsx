@@ -3,10 +3,12 @@ import { api } from "./api";
 import { RichText } from "./markdown";
 import type {
   ColumnWidthPreset,
+  ConflictRadarResponse,
   DiffAuditFinding,
   DiffAuditResponse,
   GitOverviewResponse,
   JjStatusResponse,
+  MergeWorktreeResponse,
   PrChecksResponse,
   PrDetailResponse,
   PrListResponse,
@@ -419,6 +421,7 @@ export interface TurnCheckpointItem {
 
 export interface DiffPaneProps {
   dir: string;
+  workspace?: string;
   checkpoints?: TurnCheckpointItem[];
   onRewindCheckpoint?: (runId: string, opId?: string) => void;
   focused: boolean;
@@ -437,7 +440,11 @@ export interface DiffPaneProps {
 }
 
 export function DiffPane(props: DiffPaneProps) {
-  const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints">("diff");
+  const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints" | "radar">("diff");
+  const [radar, setRadar] = createSignal<ConflictRadarResponse | null>(null);
+  const [radarLoading, setRadarLoading] = createSignal(false);
+  const [mergingRunId, setMergingRunId] = createSignal("");
+  const [mergeFeedback, setMergeFeedback] = createSignal<Record<string, MergeWorktreeResponse>>({});
   const [selectedCheckpointIdx, setSelectedCheckpointIdx] = createSignal(0);
   const [jj, setJj] = createSignal<JjStatusResponse | null>(null);
   const [selectedRev, setSelectedRev] = createSignal("@");
@@ -732,6 +739,49 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
+  const loadRadar = async () => {
+    setRadarLoading(true);
+    try {
+      setRadar(await api.vcsConflicts(props.dir, props.workspace ?? ""));
+    } catch {
+      setRadar(null);
+    } finally {
+      setRadarLoading(false);
+    }
+  };
+
+  const mergeWorktreeThread = async (runId: string) => {
+    if (mergingRunId()) return;
+    setMergingRunId(runId);
+    try {
+      const res = await api.vcsMergeWorktree({
+        run_id: runId,
+        base_dir: props.dir,
+        run_verify: true,
+        cleanup: true,
+      });
+      setMergeFeedback((prev) => ({ ...prev, [runId]: res }));
+      if (res.ok) {
+        await Promise.all([loadRadar(), loadGit()]);
+      }
+    } catch (err) {
+      setMergeFeedback((prev) => ({
+        ...prev,
+        [runId]: {
+          ok: false,
+          merged: false,
+          verified: false,
+          cleaned: false,
+          conflict_files: [],
+          detail: "",
+          error: err instanceof Error ? err.message : "Merge failed",
+        },
+      }));
+    } finally {
+      setMergingRunId("");
+    }
+  };
+
   createEffect(
     () => props.dir,
     () => {
@@ -739,6 +789,7 @@ export function DiffPane(props: DiffPaneProps) {
       setJjFeedback(null);
       void loadJj("@", true);
       void loadGit();
+      void loadRadar();
     },
   );
 
@@ -956,6 +1007,23 @@ export function DiffPane(props: DiffPaneProps) {
             Checkpoints ({props.checkpoints!.length})
           </button>
         </Show>
+        <button
+          type="button"
+          class={`diff-tab ${tab() === "radar" ? "active" : ""}`}
+          title="Multi-agent file conflict radar & worktree merge queue"
+          onClick={() => {
+            setTab("radar");
+            void loadRadar();
+          }}
+        >
+          Radar / Merge
+          <Show when={(radar()?.overlaps.length ?? 0) > 0}>
+            <span class="radar-warn-pill">⚠ {radar()!.overlaps.length}</span>
+          </Show>
+          <Show when={(radar()?.overlaps.length ?? 0) === 0 && (radar()?.worktrees.length ?? 0) > 0}>
+            <span class="radar-ok-pill">{radar()!.worktrees.length}</span>
+          </Show>
+        </button>
         <div class="spacer" />
         <div class="diff-mode-toggle" title="Toggle Unified / Split side-by-side diff">
           <button
@@ -1753,6 +1821,136 @@ export function DiffPane(props: DiffPaneProps) {
               </Show>
             );
           })()}
+        </div>
+      </Show>
+
+      {/* Multi-Agent File Conflict Radar & Merge Queue */}
+      <Show when={tab() === "radar"}>
+        <div class="diff-body radar-body">
+          <div class="radar-head-bar">
+            <span class="radar-head-title">
+              File Conflict Radar & Worktree Merge Queue
+            </span>
+            <button
+              type="button"
+              class="mini-btn"
+              disabled={radarLoading()}
+              onClick={() => void loadRadar()}
+            >
+              {radarLoading() ? "Scanning…" : "↻ Rescan"}
+            </button>
+          </div>
+
+          <Show when={(radar()?.overlaps.length ?? 0) > 0}>
+            <div class="radar-section">
+              <div class="radar-section-title warn">
+                ⚠ {radar()!.overlaps.length} Overlapping {radar()!.overlaps.length === 1 ? "File" : "Files"} Across Active Worktrees
+              </div>
+              <div class="radar-overlap-list">
+                <For each={radar()!.overlaps} keyed={(o) => o.file}>
+                  {(ov) => (
+                    <div class="radar-overlap-card">
+                      <div class="radar-overlap-file">{ov().file}</div>
+                      <div class="radar-overlap-tags">
+                        <For each={ov().run_ids} keyed={(id) => id}>
+                          {(rid, idx) => (
+                            <span class="radar-branch-chip">
+                              ⎇ {ov().branches[idx()] || rid()} · {ov().titles[idx()] || "thread"}
+                            </span>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </div>
+          </Show>
+
+          <div class="radar-section">
+            <div class="radar-section-title">
+              Active Worktrees ({radar()?.worktrees.length ?? 0})
+            </div>
+            <Show
+              when={(radar()?.worktrees.length ?? 0) > 0}
+              fallback={
+                <div class="radar-empty">
+                  No isolated worktree threads active in this workspace. Launch a Race Arena run or delegate with worktree isolation to see live overlap detection and 1-click Verify & Merge here.
+                </div>
+              }
+            >
+              <div class="radar-wt-list">
+                <For each={radar()!.worktrees} keyed={(w) => w.run_id}>
+                  {(wt) => {
+                    const fb = () => mergeFeedback()[wt().run_id];
+                    const busy = () => mergingRunId() === wt().run_id;
+                    return (
+                      <div class={`radar-wt-card ${wt().overlapping ? "has-overlap" : ""}`}>
+                        <div class="radar-wt-top">
+                          <div class="radar-wt-meta">
+                            <span class="radar-wt-title">{wt().title}</span>
+                            <span class="tp-tag">⎇ {wt().branch || wt().run_id.slice(0, 8)}</span>
+                            <Show when={wt().overlapping}>
+                              <span class="radar-warn-pill">⚠ overlap</span>
+                            </Show>
+                            <span class="race-diff-stat">
+                              <span class="add">+{wt().additions}</span>{" "}
+                              <span class="del">-{wt().deletions}</span>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            class="primary-btn radar-merge-btn"
+                            disabled={Boolean(mergingRunId())}
+                            onClick={() => void mergeWorktreeThread(wt().run_id)}
+                          >
+                            {busy() ? "Merging…" : "Verify & Merge →"}
+                          </button>
+                        </div>
+                        <Show when={wt().files.length > 0}>
+                          <div class="radar-wt-files">
+                            <For each={wt().files.slice(0, 12)} keyed={(f) => f}>
+                              {(f) => <span class="radar-file-pill">{f()}</span>}
+                            </For>
+                            <Show when={wt().files.length > 12}>
+                              <span class="radar-file-pill">+{wt().files.length - 12} more</span>
+                            </Show>
+                          </div>
+                        </Show>
+                        <Show when={fb()}>
+                          {(res) => (
+                            <div class={`radar-merge-fb ${res().ok ? "ok" : "err"}`}>
+                              <div>
+                                {res().ok
+                                  ? `✓ ${res().detail || "Merged & verified"}`
+                                  : `✗ ${res().error || "Merge conflict detected"}`}
+                              </div>
+                              <Show when={!res().ok && res().conflict_files.length > 0}>
+                                <div class="radar-conflict-files">
+                                  Conflicting files: {res().conflict_files.join(", ")}
+                                </div>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() =>
+                                    props.onSpawnChatWithPrompt(
+                                      `Merge branch \`${wt().branch}\` (from worktree \`${wt().worktree_path}\`) into the base branch in \`${props.dir}\` and resolve the merge conflicts cleanly in: ${res().conflict_files.join(", ")}. Then run the project verification command and confirm everything passes.`,
+                                    )
+                                  }
+                                >
+                                  ✦ Resolve conflicts with AI
+                                </button>
+                              </Show>
+                            </div>
+                          )}
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </div>
         </div>
       </Show>
 

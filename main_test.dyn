@@ -396,3 +396,52 @@ fn test_best_in_class_features() {
   testing.expect(bytes.equal(s3.linear_api_key, "lin_api_test") && bytes.equal(s3.linear_team_key, "ENG"), "Linear settings should persist")
   testing.expect(bytes.equal(s3.jira_url, "https://org.atlassian.net"), "Jira settings should persist")
 }
+
+fn test_race_webhooks_knowledge_analytics() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Webhook trigger payload parsing (generic, GitHub labeled match/ignore, Linear)
+  direct := parse_webhook_trigger_payload(arena, `{"prompt":"Run full regression check"}`, "duet")
+  testing.expect(direct.should_dispatch && bytes.contains(direct.prompt, "regression check"), "direct webhook prompt should dispatch")
+
+  gh_match := parse_webhook_trigger_payload(arena, `{"action":"labeled","label":{"name":"duet"},"issue":{"number":42,"title":"Fix race adopt","body":"Details","html_url":"https://github.com/o/r/issues/42"},"repository":{"full_name":"o/r"}}`, "duet")
+  testing.expect(gh_match.should_dispatch && bytes.contains(gh_match.prompt, "#42") && bytes.contains(gh_match.prompt, "Fix race adopt"), "GitHub matching label should dispatch")
+
+  gh_ignore := parse_webhook_trigger_payload(arena, `{"action":"labeled","label":{"name":"docs"},"issue":{"number":43,"title":"Update README"}}`, "duet")
+  testing.expect(!gh_ignore.should_dispatch, "GitHub non-matching label should be ignored")
+
+  lin_hook := parse_webhook_trigger_payload(arena, `{"type":"Issue","action":"create","data":{"identifier":"ENG-99","title":"Fix conflict radar","description":"Body","url":"https://linear.app/eng/ENG-99"}}`, "duet")
+  testing.expect(lin_hook.should_dispatch && bytes.contains(lin_hook.prompt, "ENG-99"), "Linear issue create webhook should dispatch")
+
+  // 2. Knowledge docs read + Analytics + new AppSettings fields
+  docs := read_knowledge_docs(arena, ".")
+  testing.expect(docs.len == 3 && bytes.equal(docs[0].label, "AGENTS.md") && bytes.equal(docs[2].label, ".duet/instructions.md"), "read_knowledge_docs should return 3 canonical rule slots")
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "init_engine_with_db_path should succeed")
+    return
+  }
+  defer close_engine(eng)
+
+  s := load_app_settings(eng, arena)
+  s.discord_bot_token = "bot_tok_test"
+  s.discord_channel_id = "123456789"
+  s.webhook_trigger_secret = "shh"
+  s.webhook_trigger_label = "auto-duet"
+  save_app_settings(eng, &s)
+  s2 := load_app_settings(eng, arena)
+  testing.expect(bytes.equal(s2.discord_bot_token, "bot_tok_test") && bytes.equal(s2.discord_channel_id, "123456789"), "discord bot settings should persist")
+  testing.expect(bytes.equal(s2.webhook_trigger_secret, "shh") && bytes.equal(s2.webhook_trigger_label, "auto-duet"), "webhook trigger settings should persist")
+
+  _ = start_run(eng, arena, CreateRunRequest{
+    workspace: "duet",
+    workflow: "quick",
+    prompt: "analytics test",
+    provider: "mock",
+    cwd: ".",
+  }, false) catch ""
+  an := get_analytics_db(eng, arena)
+  testing.expect(an.total_runs >= 1, "analytics should report created runs")
+  testing.expect(an.by_provider.len >= 1, "analytics should report per-provider metrics")
+}

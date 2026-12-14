@@ -569,6 +569,10 @@ export interface AppSettings {
   jira_email?: string;
   jira_token?: string;
   hidden_providers?: string;
+  discord_bot_token?: string;
+  discord_channel_id?: string;
+  webhook_trigger_secret?: string;
+  webhook_trigger_label?: string;
 }
 
 export interface VoiceTranscribeResponse {
@@ -1039,4 +1043,105 @@ export interface BridgeTestResponse {
   ok: boolean;
   detail: string;
   error: string;
+}
+
+export interface RaceEntryResult {
+  run_id: string;
+  provider: string;
+  model: string;
+  status: string;
+  worktree_branch: string;
+  worktree_path: string;
+  additions: number;
+  deletions: number;
+  files_changed: number;
+  verify_ran: boolean;
+  verify_ok: boolean;
+  verify_ms: number;
+  verify_output: string;
+  duration_ms: number;
+  cost_micros: number;
+}
+
+export interface RaceScorecardResponse {
+  entries: RaceEntryResult[];
+}
+
+export interface RaceAdoptResponse {
+  ok: boolean;
+  applied: boolean;
+  cleaned_losers: number;
+  detail: string;
+  error: string;
+}
+
+export interface ConflictFileEntry {
+  file: string;
+  run_ids: string[];
+  branches: string[];
+  titles: string[];
+}
+
+export interface WorktreeThreadItem {
+  run_id: string;
+  title: string;
+  status: string;
+  branch: string;
+  worktree_path: string;
+  files: string[];
+  additions: number;
+  deletions: number;
+  overlapping: boolean;
+}
+
+export interface ConflictRadarResponse {
+  dir: string;
+  worktrees: WorktreeThreadItem[];
+  overlaps: ConflictFileEntry[];
+}
+
+export interface MergeWorktreeResponse {
+  ok: boolean;
+  merged: boolean;
+  verified: boolean;
+  cleaned: boolean;
+  conflict_files: string[];
+  detail: string;
+  error: string;
+}
+
+export interface KnowledgeDocItem {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  content: string;
+}
+
+export interface KnowledgeListResponse {
+  dir: string;
+  workspace: string;
+  memory: ProjectMemoryRecord;
+  docs: KnowledgeDocItem[];
+  skills: SkillInfo[];
+}
+
+export interface ProviderMetricItem {
+  provider: string;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  avg_duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+}
+
+export interface AnalyticsResponse {
+  total_runs: number;
+  total_cost_micros: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  by_provider: ProviderMetricItem[];
+  by_workspace: UsageBucket[];
 }

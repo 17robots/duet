@@ -26,6 +26,7 @@ import { ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
 import {
   importSourceLabel,
+  type IssueSummary,
   type PairedHost,
   type ProviderStatus,
   type RunDetailResponse,
@@ -81,9 +82,11 @@ function DuetMobileInner() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeWs, setComposeWs] = useState("home");
   const [composeProvider, setComposeProvider] = useState("");
-  const [composeMode, setComposeMode] = useState<"default" | "plan" | "auto">("default");
+  const [composeMode, setComposeMode] = useState<"default" | "plan" | "auto" | "conductor">("default");
   const [composePrompt, setComposePrompt] = useState("");
   const [composeSending, setComposeSending] = useState(false);
+  const [issues, setIssues] = useState<IssueSummary[]>([]);
+  const [issuesExpanded, setIssuesExpanded] = useState(false);
 
   const activeHost = useMemo(
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
@@ -101,13 +104,15 @@ function DuetMobileInner() {
 
   const fetchHostData = useCallback(async (host: PairedHost) => {
     try {
-      const [boot, sync] = await Promise.all([
+      const [boot, sync, iss] = await Promise.all([
         duetApi.bootstrap(host),
         duetApi.syncState(host).catch(() => null),
+        duetApi.issuesList(host).catch(() => null),
       ]);
       setProviders(boot.providers ?? []);
       setDefaultProvider(boot.default_provider || "claude");
       setRuns((boot.runs ?? []).filter((r) => r.thread_kind !== "subagent"));
+      if (iss?.items) setIssues(iss.items);
       setConnected(true);
 
       if (sync?.workspaces_json) {
@@ -180,17 +185,41 @@ function DuetMobileInner() {
 
         if (ev.run_id) {
           setDetailsMap((prev) => {
+            let changed = false;
+            const nextMap: Record<string, RunDetailResponse> = { ...prev };
             const cur = prev[ev.run_id];
-            if (!cur) return prev;
-            if (cur.events.some((e) => e.id === ev.id)) return prev;
-            const nextEvents = [...cur.events, ev];
-            const nextSteps =
-              ev.kind === "chunk" && ev.step_id
-                ? cur.steps.map((s) =>
-                    s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
-                  )
-                : cur.steps;
-            return { ...prev, [ev.run_id]: { ...cur, steps: nextSteps, events: nextEvents } };
+            if (cur && !cur.events.some((e) => e.id === ev.id)) {
+              const nextEvents = [...cur.events, ev];
+              const nextSteps =
+                ev.kind === "chunk" && ev.step_id
+                  ? cur.steps.map((s) =>
+                      s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
+                    )
+                  : cur.steps;
+              nextMap[ev.run_id] = { ...cur, steps: nextSteps, events: nextEvents };
+              changed = true;
+            }
+            // Also stream child subagent events live inside their parent thread detail
+            for (const [pid, parent] of Object.entries(prev)) {
+              if (!parent.children?.length) continue;
+              const ci = parent.children.findIndex((c) => c.run.id === ev.run_id);
+              if (ci < 0) continue;
+              const child = parent.children[ci];
+              if (child.events.some((e) => e.id === ev.id)) continue;
+              const nextChildEvents = [...child.events, ev];
+              const nextChildSteps =
+                ev.kind === "chunk" && ev.step_id
+                  ? child.steps.map((s) =>
+                      s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
+                    )
+                  : child.steps;
+              const nextChildren = parent.children.map((c, idx) =>
+                idx === ci ? { ...c, steps: nextChildSteps, events: nextChildEvents } : c,
+              );
+              nextMap[pid] = { ...parent, children: nextChildren };
+              changed = true;
+            }
+            return changed ? nextMap : prev;
           });
         }
 
@@ -293,21 +322,25 @@ function DuetMobileInner() {
     setTab("files");
   };
 
-  const createNewThread = async (overridePrompt?: string) => {
+  const createNewThread = async (
+    overridePrompt?: string,
+    opts?: { workspace?: string; mode?: "default" | "plan" | "auto" | "conductor"; verifyLoopMax?: number },
+  ) => {
     if (!activeHost || composeSending) return;
     const text = (overridePrompt ?? composePrompt).trim();
     if (!text) return;
     setComposeSending(true);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
-      const ws = composeWs || "home";
+      const ws = opts?.workspace || composeWs || "home";
       const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
       const created = await duetApi.createRun(activeHost, {
         workspace: ws,
         prompt: text,
         provider: composeProvider || defaultProvider,
         cwd,
-        mode: composeMode,
+        mode: opts?.mode ?? composeMode,
+        verify_loop_max: opts?.verifyLoopMax ?? 0,
       });
       setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
       setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
@@ -529,6 +562,71 @@ function DuetMobileInner() {
                 />
               }
             >
+              {issues.length > 0 && (
+                <View style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                  <Pressable
+                    style={styles.issuesHead}
+                    onPress={() => setIssuesExpanded((v) => !v)}
+                  >
+                    <Text style={[styles.issuesTitle, { color: theme.text }]}>
+                      ✦ Open Issues Inbox ({issues.length})
+                    </Text>
+                    <Text style={{ color: theme.textMuted, fontSize: 12 }}>
+                      {issuesExpanded ? "Hide ▾" : "Show ›"}
+                    </Text>
+                  </Pressable>
+                  {issuesExpanded &&
+                    issues.slice(0, 8).map((iss) => {
+                      const src = (iss.source || "github").toLowerCase();
+                      const badge =
+                        src === "linear"
+                          ? "LIN"
+                          : src === "gitlab"
+                            ? "GL"
+                            : src === "jira"
+                              ? "JIRA"
+                              : "GH";
+                      const refKey = iss.key || `#${iss.number}`;
+                      return (
+                        <View
+                          key={`${src}-${refKey}-${iss.title}`}
+                          style={[styles.issueRow, { borderTopColor: theme.border }]}
+                        >
+                          <View style={[styles.issueBadge, { backgroundColor: theme.accentBg }]}>
+                            <Text style={[styles.issueBadgeTxt, { color: theme.accent }]}>
+                              {badge}
+                            </Text>
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
+                              {refKey} {iss.title}
+                            </Text>
+                            <Text style={{ fontSize: 11, color: theme.textMuted }} numberOfLines={1}>
+                              {iss.workspace || "home"}
+                            </Text>
+                          </View>
+                          <Pressable
+                            style={[styles.issueActBtn, { backgroundColor: theme.accent }]}
+                            onPress={() =>
+                              void createNewThread(
+                                `Resolve issue ${refKey} ("${iss.title}")${iss.url ? `\nURL: ${iss.url}` : ""}\nInspect the repo, implement the fix, and verify tests pass.`,
+                                {
+                                  workspace: iss.workspace || "home",
+                                  mode: "conductor",
+                                  verifyLoopMax: 3,
+                                },
+                              )
+                            }
+                          >
+                            <Text style={[styles.issueActTxt, { color: theme.accentText }]}>
+                              ✦ Conductor
+                            </Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                </View>
+              )}
               {filteredRuns.map((run) => {
                 const title = (run.title || "").trim() || cleanSnippet(run.prompt) || "Untitled thread";
                 const src = importSourceLabel(run.external_ref, run.workflow_name);
@@ -601,6 +699,9 @@ function DuetMobileInner() {
             workspaces={workspaces}
             workspaceDirs={workspaceDirs}
             initialWorkspace={selectedWsFilter || undefined}
+            onFixInThread={(ws, prompt) => {
+              void createNewThread(prompt, { workspace: ws, mode: "default", verifyLoopMax: 2 });
+            }}
           />
         )}
 
@@ -737,7 +838,7 @@ function DuetMobileInner() {
                     {composeProvider || defaultProvider}
                   </Text>
                 </Pressable>
-                {(["default", "plan", "auto"] as const).map((m) => (
+                {(["conductor", "default", "plan", "auto"] as const).map((m) => (
                   <Pressable
                     key={m}
                     style={[
@@ -748,7 +849,7 @@ function DuetMobileInner() {
                     onPress={() => setComposeMode(m)}
                   >
                     <Text style={[styles.modeTxt, { color: composeMode === m ? theme.text : theme.textMuted }]}>
-                      {m}
+                      {m === "conductor" ? "✦ Conductor" : m}
                     </Text>
                   </Pressable>
                 ))}
@@ -888,4 +989,31 @@ const styles = StyleSheet.create({
   modeTxt: { fontSize: 11.5, fontWeight: "500" },
   startBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 },
   startBtnTxt: { fontSize: 13, fontWeight: "600" },
+  issuesBox: {
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: 8,
+    overflow: "hidden",
+  },
+  issuesHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  issuesTitle: { fontSize: 12.5, fontWeight: "600" },
+  issueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  issueBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 },
+  issueBadgeTxt: { fontSize: 10, fontWeight: "700" },
+  issueTitle: { fontSize: 12.5, fontWeight: "500" },
+  issueActBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8 },
+  issueActTxt: { fontSize: 11, fontWeight: "600" },
 });

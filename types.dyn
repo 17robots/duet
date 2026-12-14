@@ -720,6 +720,10 @@ struct AppSettings {
   jira_email: []const u8,
   jira_token: []const u8,
   hidden_providers: []const u8,
+  discord_bot_token: []const u8,
+  discord_channel_id: []const u8,
+  webhook_trigger_secret: []const u8,
+  webhook_trigger_label: []const u8,
 }
 
 struct DiscoveredTool {
@@ -1552,4 +1556,144 @@ struct BridgeTestResponse {
   ok: bool,
   detail: []const u8,
   error: []const u8,
+}
+
+// ============================================================
+// MULTI-MODEL RACE ARENA, CONFLICT RADAR, WEBHOOK TRIGGERS,
+// KNOWLEDGE STUDIO & PROVIDER ANALYTICS
+// ============================================================
+struct RaceScorecardRequest {
+  run_ids: [][]const u8,
+  run_verify: bool,
+  command: []const u8,
+}
+
+struct RaceEntryResult {
+  run_id: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  status: []const u8,
+  worktree_branch: []const u8,
+  worktree_path: []const u8,
+  additions: i64,
+  deletions: i64,
+  files_changed: i64,
+  verify_ran: bool,
+  verify_ok: bool,
+  verify_ms: i64,
+  verify_output: []const u8,
+  duration_ms: i64,
+  cost_micros: i64,
+}
+
+struct RaceScorecardResponse {
+  entries: []RaceEntryResult,
+}
+
+struct RaceAdoptRequest {
+  winner_run_id: []const u8,
+  loser_run_ids: [][]const u8,
+  base_dir: []const u8,
+  apply_changes: bool,
+}
+
+struct RaceAdoptResponse {
+  ok: bool,
+  applied: bool,
+  cleaned_losers: u64,
+  detail: []const u8,
+  error: []const u8,
+}
+
+struct ConflictFileEntry {
+  file: []const u8,
+  run_ids: [][]const u8,
+  branches: [][]const u8,
+  titles: [][]const u8,
+}
+
+struct WorktreeThreadItem {
+  run_id: []const u8,
+  title: []const u8,
+  status: []const u8,
+  branch: []const u8,
+  worktree_path: []const u8,
+  files: [][]const u8,
+  additions: i64,
+  deletions: i64,
+  overlapping: bool,
+}
+
+struct ConflictRadarResponse {
+  dir: []const u8,
+  worktrees: []WorktreeThreadItem,
+  overlaps: []ConflictFileEntry,
+}
+
+struct MergeWorktreeRequest {
+  run_id: []const u8,
+  base_dir: []const u8,
+  run_verify: bool,
+  cleanup: bool,
+}
+
+struct MergeWorktreeResponse {
+  ok: bool,
+  merged: bool,
+  verified: bool,
+  cleaned: bool,
+  conflict_files: [][]const u8,
+  detail: []const u8,
+  error: []const u8,
+}
+
+struct WebhookTriggerResponse {
+  ok: bool,
+  dispatched: bool,
+  run_id: []const u8,
+  detail: []const u8,
+  error: []const u8,
+}
+
+struct KnowledgeDocItem {
+  id: []const u8,
+  label: []const u8,
+  path: []const u8,
+  exists: bool,
+  content: []const u8,
+}
+
+struct KnowledgeListResponse {
+  dir: []const u8,
+  workspace: []const u8,
+  memory: ProjectMemoryRecord,
+  docs: []KnowledgeDocItem,
+  skills: []SkillInfo,
+}
+
+struct KnowledgeSaveRequest {
+  workspace: []const u8,
+  dir: []const u8,
+  path: []const u8,
+  content: []const u8,
+}
+
+struct ProviderMetricItem {
+  provider: []const u8,
+  total_runs: u64,
+  completed_runs: u64,
+  failed_runs: u64,
+  avg_duration_ms: i64,
+  input_tokens: i64,
+  output_tokens: i64,
+  cost_micros: i64,
+}
+
+struct AnalyticsResponse {
+  total_runs: u64,
+  total_cost_micros: i64,
+  total_input_tokens: i64,
+  total_output_tokens: i64,
+  by_provider: []ProviderMetricItem,
+  by_workspace: []UsageBucket,
 }

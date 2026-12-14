@@ -2027,3 +2027,219 @@ fn list_jira_issues(arena: *mem.Arena, raw_url: []const u8, email: []const u8, t
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
   return parse_jira_issues_json(arena, cap.output, base)
 }
+
+// ============================================================
+// WORKTREE CHANGED FILES, CONFLICT RADAR, MERGE & KNOWLEDGE STUDIO
+// ============================================================
+fn list_worktree_changed_files(arena: *mem.Arena, wt_path: []const u8) [][]const u8 {
+  empty_files: [][]const u8
+  dir := trim_trailing_slash(bytes.trim(wt_path))
+  if dir.len == 0 || !fs.exists(dir) { return empty_files }
+  empty_b: []u8
+  git := process.find_executable(arena, "git") catch { break empty_b }
+  if git.len == 0 { return empty_files }
+
+  buf := mem.push_array<[]const u8>(arena, 128)
+  cnt: usize = 0
+
+  // 1. Uncommitted working tree changes
+  st_argv: [4][]const u8 = [git, "status", "--porcelain", "-uall"]
+  st_cap := run_lab_cmd(arena, git, st_argv[..], dir) catch { break process.Captured{} }
+  if st_cap.exit.code == 0 && st_cap.output.len > 0 {
+    start: usize = 0
+    for i in 0..st_cap.output.len + 1 {
+      if i == st_cap.output.len || st_cap.output[i] == '\n' {
+        ln := st_cap.output[start..i]
+        start = i + 1
+        if ln.len > 3 {
+          fp := bytes.trim(ln[3..])
+          if fp.len > 0 && cnt < buf.len {
+            dup := false
+            for j in 0..cnt {
+              if bytes.equal(buf[j], fp) {
+                dup = true
+                break
+              }
+            }
+            if !dup {
+              buf[cnt] = fp
+              cnt += 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Also include files committed on the worktree branch relative to HEAD~1 / main / master
+  base_cands: [2][]const u8 = ["main", "master"]
+  for bc in base_cands {
+    d_argv: [4][]const u8 = [git, "diff", "--name-only", strings.format(arena, "{}...HEAD", bc)]
+    d_cap := run_lab_cmd(arena, git, d_argv[..], dir) catch { continue }
+    if d_cap.exit.code != 0 { continue }
+    if d_cap.output.len > 0 {
+      s2: usize = 0
+      for i in 0..d_cap.output.len + 1 {
+        if i == d_cap.output.len || d_cap.output[i] == '\n' {
+          fp := bytes.trim(d_cap.output[s2..i])
+          s2 = i + 1
+          if fp.len > 0 && cnt < buf.len {
+            dup := false
+            for j in 0..cnt {
+              if bytes.equal(buf[j], fp) {
+                dup = true
+                break
+              }
+            }
+            if !dup {
+              buf[cnt] = fp
+              cnt += 1
+            }
+          }
+        }
+      }
+    }
+    break
+  }
+
+  return buf[..cnt]
+}
+
+struct WorktreeMergeResult {
+  ok: bool,
+  merged: bool,
+  conflict_files: [][]const u8,
+  detail: []const u8,
+  error: []const u8,
+}
+
+fn apply_worktree_to_base(
+  arena: *mem.Arena,
+  wt_path: []const u8,
+  wt_branch: []const u8,
+  raw_base_dir: []const u8,
+) WorktreeMergeResult {
+  empty_cf: [][]const u8
+  wt := trim_trailing_slash(bytes.trim(wt_path))
+  base := trim_trailing_slash(bytes.trim(raw_base_dir))
+  if wt.len == 0 || !fs.exists(wt) {
+    return WorktreeMergeResult{ ok: false, error: "Worktree directory not found on disk" }
+  }
+  if base.len == 0 { base = "." }
+  empty_b: []u8
+  git := process.find_executable(arena, "git") catch { break empty_b }
+  if git.len == 0 {
+    return WorktreeMergeResult{ ok: false, error: "git not found on PATH" }
+  }
+
+  // If the worktree has uncommitted changes, stage & commit them on the worktree branch first so merge is atomic.
+  st_argv: [3][]const u8 = [git, "status", "--porcelain"]
+  st_cap := run_lab_cmd(arena, git, st_argv[..], wt) catch { break process.Captured{} }
+  if bytes.trim(st_cap.output).len > 0 {
+    add_argv: [3][]const u8 = [git, "add", "-A"]
+    _ = run_lab_cmd(arena, git, add_argv[..], wt) catch { break process.Captured{} }
+    cm_argv: [4][]const u8 = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
+    _ = run_lab_cmd(arena, git, cm_argv[..], wt) catch { break process.Captured{} }
+  }
+
+  // Resolve branch or commit SHA from worktree HEAD
+  target_ref := bytes.trim(wt_branch)
+  if target_ref.len == 0 {
+    rev_argv: [3][]const u8 = [git, "rev-parse", "HEAD"]
+    rev_cap := run_lab_cmd(arena, git, rev_argv[..], wt) catch { break process.Captured{} }
+    target_ref = bytes.trim(rev_cap.output)
+  }
+  if target_ref.len == 0 {
+    return WorktreeMergeResult{ ok: false, error: "Could not resolve worktree commit/branch" }
+  }
+
+  // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
+  m_argv: [4][]const u8 = [git, "merge", "--no-edit", target_ref]
+  m_cap := run_lab_cmd(arena, git, m_argv[..], base) catch err {
+    return WorktreeMergeResult{ ok: false, error: strings.format(arena, "git merge failed: {}", err) }
+  }
+  if m_cap.exit.code == 0 {
+    return WorktreeMergeResult{
+      ok: true,
+      merged: true,
+      conflict_files: empty_cf,
+      detail: strings.format(arena, "Merged `{}` cleanly into {}", target_ref, base),
+    }
+  }
+
+  // Collect conflicting filenames before aborting
+  u_argv: [4][]const u8 = [git, "diff", "--name-only", "--diff-filter=U"]
+  u_cap := run_lab_cmd(arena, git, u_argv[..], base) catch { break process.Captured{} }
+  cbuf := mem.push_array<[]const u8>(arena, 32)
+  ccnt: usize = 0
+  if u_cap.output.len > 0 {
+    s0: usize = 0
+    for i in 0..u_cap.output.len + 1 {
+      if i == u_cap.output.len || u_cap.output[i] == '\n' {
+        fp := bytes.trim(u_cap.output[s0..i])
+        s0 = i + 1
+        if fp.len > 0 && ccnt < cbuf.len {
+          cbuf[ccnt] = fp
+          ccnt += 1
+        }
+      }
+    }
+  }
+  ab_argv: [3][]const u8 = [git, "merge", "--abort"]
+  _ = run_lab_cmd(arena, git, ab_argv[..], base) catch { break process.Captured{} }
+
+  err_msg := bytes.trim(m_cap.errors)
+  if err_msg.len == 0 { err_msg = bytes.trim(m_cap.output) }
+  if err_msg.len == 0 { err_msg = "Merge conflict detected (merge aborted cleanly)" }
+  return WorktreeMergeResult{
+    ok: false,
+    merged: false,
+    conflict_files: cbuf[..ccnt],
+    detail: "",
+    error: err_msg,
+  }
+}
+
+fn read_knowledge_docs(arena: *mem.Arena, raw_dir: []const u8) []KnowledgeDocItem {
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  specs: [3][3][]const u8 = [
+    ["agents", "AGENTS.md", "AGENTS.md"],
+    ["claude", "CLAUDE.md", "CLAUDE.md"],
+    ["duet_rules", ".duet/instructions.md", ".duet/instructions.md"],
+  ]
+  out := mem.push_array<KnowledgeDocItem>(arena, 3)
+  empty_b: []u8
+  for sp, i in specs {
+    full := strings.format(arena, "{}/{}", cwd, sp[2])
+    ex := fs.exists(full)
+    body: []const u8 = ""
+    if ex {
+      raw := fs.read_all(arena, full, 256 * mem.KiB) catch { break empty_b }
+      body = raw
+    }
+    out[i] = KnowledgeDocItem{
+      id: sp[0],
+      label: sp[1],
+      path: sp[2],
+      exists: ex,
+      content: body,
+    }
+  }
+  return out
+}
+
+fn save_knowledge_doc(arena: *mem.Arena, raw_dir: []const u8, rel_path: []const u8, content: []const u8) bool {
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  p := bytes.trim(rel_path)
+  if !bytes.equal(p, "AGENTS.md") && !bytes.equal(p, "CLAUDE.md") && !bytes.equal(p, ".duet/instructions.md") {
+    return false
+  }
+  if bytes.equal(p, ".duet/instructions.md") {
+    fs.make_directory_all(strings.format(arena, "{}/.duet", cwd)) catch {}
+  }
+  full := strings.format(arena, "{}/{}", cwd, p)
+  fs.write_all(full, content) catch { return false }
+  return true
+}

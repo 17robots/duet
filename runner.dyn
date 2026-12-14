@@ -843,6 +843,199 @@ fn send_discord_webhook(arena: *mem.Arena, webhook_url: []const u8, text: []cons
   return cap.exit.code == 0
 }
 
+fn send_discord_bot_message(arena: *mem.Arena, bot_token: []const u8, channel_id: []const u8, text: []const u8) bool {
+  tok := bytes.trim(bot_token)
+  cid := bytes.trim(channel_id)
+  if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return false }
+  clipped := text
+  if clipped.len > 1900 { clipped = clipped[..1900] }
+  url := strings.format(arena, "https://discord.com/api/v10/channels/{}/messages", cid)
+  auth_h := strings.format(arena, "Authorization: Bot {}", tok)
+  body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
+  argv: [13][]const u8 = [
+    curl, "-sS", "--max-time", "8", "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "-H", auth_h,
+    "-d", body, url,
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return false }
+  return cap.exit.code == 0 && bytes.contains(cap.output, `"id"`)
+}
+
+fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: []const u8, verify_loop_max: i64) []const u8 {
+  home_id := find_latest_home_conductor_run(eng, arena)
+  if home_id.len > 0 {
+    sid := append_steer_step(eng, home_id, prompt, eng.config.default_provider, "")
+    if sid.len > 0 {
+      if verify_loop_max > 0 {
+        _ = set_run_verify_loop_db(eng, home_id, verify_loop_max, "")
+      }
+      emit_event(eng, home_id, sid, "steer", prompt)
+      resume_run_if_stopped(eng, home_id)
+      return home_id
+    }
+  }
+  rid := start_run(eng, arena, CreateRunRequest{
+    workspace: "home",
+    workflow: "quick",
+    prompt: prompt,
+    provider: eng.config.default_provider,
+    cwd: ".",
+    thread_kind: "main",
+    mode: "conductor",
+    verify_loop_max: verify_loop_max,
+  }, true) catch {
+    return ""
+  }
+  return rid
+}
+
+fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
+  tok := bytes.trim(get_setting_raw(eng, arena, "discord_bot_token", ""))
+  cid := bytes.trim(get_setting_raw(eng, arena, "discord_channel_id", ""))
+  if tok.len == 0 || cid.len == 0 { return }
+
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return }
+
+  last_id := bytes.trim(get_setting_raw(eng, arena, "discord_last_message_id", ""))
+  url: []const u8 = ""
+  if last_id.len > 0 {
+    url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=5&after={}", cid, last_id)
+  } else {
+    url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=1", cid)
+  }
+  auth_h := strings.format(arena, "Authorization: Bot {}", tok)
+  argv: [7][]const u8 = [curl, "-sS", "--max-time", "6", "-H", auth_h, url]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+  if cap.exit.code != 0 || cap.output.len == 0 { return }
+
+  arr := json.parse(arena, bytes.trim(cap.output)) catch nil
+  if !json.is_array(arr) { return }
+  cnt := json.count(arr)
+  if cnt == 0 { return }
+
+  // First boot without cursor: seed cursor to latest existing message so we don't replay channel history.
+  if last_id.len == 0 {
+    newest := json_str(json.at(arr, 0), "id")
+    if newest.len > 0 {
+      set_setting_raw(eng, "discord_last_message_id", newest)
+    }
+    return
+  }
+
+  newest_seen: []const u8 = last_id
+  // Discord returns newest-first; iterate oldest-first (cnt-1 down to 0)
+  idx := cnt
+  for idx > 0 {
+    idx -= 1
+    msg := json.at(arr, idx)
+    mid := json_str(msg, "id")
+    if mid.len > 0 { newest_seen = mid }
+    author := json.object_get(msg, "author")
+    bot_v := json.object_get(author, "bot")
+    if bot_v != nil && bot_v.kind == .Bool && bot_v.boolean { continue }
+    txt := bytes.trim(json_str(msg, "content"))
+    if txt.len == 0 { continue }
+    _ = dispatch_to_home_conductor(eng, arena, txt, 0)
+    _ = send_discord_bot_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
+  }
+  if newest_seen.len > 0 && !bytes.equal(newest_seen, last_id) {
+    set_setting_raw(eng, "discord_last_message_id", newest_seen)
+  }
+}
+
+struct ParsedWebhookTrigger {
+  should_dispatch: bool,
+  prompt: []const u8,
+  detail: []const u8,
+}
+
+fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigger_label: []const u8) ParsedWebhookTrigger {
+  root := json.parse(arena, bytes.trim(raw_body)) catch nil
+  if !json.is_object(root) {
+    return ParsedWebhookTrigger{ should_dispatch: false, detail: "Invalid JSON payload" }
+  }
+  wanted := bytes.trim(trigger_label)
+  if wanted.len == 0 { wanted = "duet" }
+
+  // 1. Direct generic trigger `{ "prompt": "..." }`
+  direct_p := bytes.trim(json_str(root, "prompt"))
+  if direct_p.len > 0 {
+    return ParsedWebhookTrigger{
+      should_dispatch: true,
+      prompt: direct_p,
+      detail: "Dispatched direct webhook trigger to Home Conductor",
+    }
+  }
+
+  // 2. GitHub Issues webhook (`action: "labeled"`, `issue`, `label`, `repository`)
+  gh_issue := json.object_get(root, "issue")
+  if json.is_object(gh_issue) {
+    act := json_str(root, "action")
+    lbl_obj := json.object_get(root, "label")
+    lbl_name := json_str(lbl_obj, "name")
+    if bytes.equal(act, "labeled") && !bytes.equal(lbl_name, wanted) {
+      return ParsedWebhookTrigger{
+        should_dispatch: false,
+        detail: strings.format(arena, "Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
+      }
+    }
+    if !bytes.equal(act, "labeled") && !bytes.equal(act, "opened") && !bytes.equal(act, "assigned") {
+      return ParsedWebhookTrigger{
+        should_dispatch: false,
+        detail: strings.format(arena, "Ignored GitHub issue action `{}`", act),
+      }
+    }
+    title := json_str(gh_issue, "title")
+    url := json_str(gh_issue, "html_url")
+    body := json_str(gh_issue, "body")
+    if body.len > 1500 { body = body[..1500] }
+    repo_obj := json.object_get(root, "repository")
+    repo_name := json_str(repo_obj, "full_name")
+    num_v := json.object_get(gh_issue, "number")
+    num_txt: []const u8 = ""
+    if num_v != nil { num_txt = num_v.text }
+    prompt := strings.format(
+      arena,
+      "Autonomous GitHub trigger ({}) for issue #{} in {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the matching workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and summarize ready for a PR.",
+      act, num_txt, repo_name, title, url, body,
+    )
+    return ParsedWebhookTrigger{
+      should_dispatch: true,
+      prompt: prompt,
+      detail: strings.format(arena, "Dispatched GitHub issue #{} to Home Conductor", num_txt),
+    }
+  }
+
+  // 3. Linear Issue webhook (`type: "Issue"`, `data: { identifier, title, description, url }`)
+  ev_type := json_str(root, "type")
+  lin_data := json.object_get(root, "data")
+  if bytes.equal(ev_type, "Issue") && json.is_object(lin_data) {
+    ident := json_str(lin_data, "identifier")
+    title := json_str(lin_data, "title")
+    url := json_str(lin_data, "url")
+    desc := json_str(lin_data, "description")
+    if desc.len > 1500 { desc = desc[..1500] }
+    prompt := strings.format(
+      arena,
+      "Autonomous Linear trigger for {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the relevant workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and report back ready for PR.",
+      ident, title, url, desc,
+    )
+    return ParsedWebhookTrigger{
+      should_dispatch: true,
+      prompt: prompt,
+      detail: strings.format(arena, "Dispatched Linear issue {} to Home Conductor", ident),
+    }
+  }
+
+  return ParsedWebhookTrigger{ should_dispatch: false, detail: "Unrecognized webhook payload (no prompt, GitHub issue, or Linear issue found)" }
+}
+
 fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, succeeded: bool) {
   if !bytes.equal(run.workspace, "home") || !bytes.equal(run.interaction_mode, "conductor") {
     return
@@ -850,7 +1043,8 @@ fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecor
   settings := load_app_settings(eng, arena)
   has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
   has_dc := bytes.trim(settings.discord_webhook_url).len > 0
-  if !has_tg && !has_dc { return }
+  has_dc_bot := bytes.trim(settings.discord_bot_token).len > 0 && bytes.trim(settings.discord_channel_id).len > 0
+  if !has_tg && !has_dc && !has_dc_bot { return }
 
   steps := get_run_steps(eng, arena, run.id)
   reply: []const u8 = ""
@@ -869,6 +1063,9 @@ fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecor
   }
   if has_dc {
     _ = send_discord_webhook(arena, settings.discord_webhook_url, msg)
+  }
+  if has_dc_bot {
+    _ = send_discord_bot_message(arena, settings.discord_bot_token, settings.discord_channel_id, msg)
   }
 }
 
@@ -1029,9 +1226,10 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
       check_config_hot_reload(eng, scratch, &last_cfg_hash)
     }
 
-    // 2b. Poll optional Telegram bridge (~3.5s) — instant NO-OP when telegram_bot_token is empty.
+    // 2b. Poll optional Telegram & Discord 2-way bridges (~3.5s) — instant NO-OP when unconfigured.
     if tick % 5 == 0 {
       poll_telegram_bridge(eng, scratch, &last_tg_update_id)
+      poll_discord_bridge(eng, scratch)
     }
 
     // 3. Evaluate recurring schedules every ~10 seconds.

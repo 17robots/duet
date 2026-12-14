@@ -97,6 +97,7 @@ import {
   type LinkedRemoteHost,
   NiriColumn,
   ProviderStatus,
+  type RaceEntryResult,
   RunDetailResponse,
   RunRecord,
   TerminalInfo,
@@ -173,7 +174,12 @@ export function App() {
   const [quickLaunchSending, setQuickLaunchSending] = createSignal(false);
   const [quickCompareMode, setQuickCompareMode] = createSignal(false);
   const [quickCompareKeys, setQuickCompareKeys] = createSignal<string[]>([]);
+  const [quickRaceWorktree, setQuickRaceWorktree] = createSignal(true);
+  const [quickRaceAutoVerify, setQuickRaceAutoVerify] = createSignal(true);
   const [compareGroups, setCompareGroups] = createSignal<Record<string, string[]>>({});
+  const [raceScorecards, setRaceScorecards] = createSignal<Record<string, RaceEntryResult[]>>({});
+  const [raceScoreLoading, setRaceScoreLoading] = createSignal(false);
+  const [raceAdoptingId, setRaceAdoptingId] = createSignal("");
   const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
   const [homeIssues, setHomeIssues] = createSignal<IssueSummary[]>([]);
   const [homeIssuesLoading, setHomeIssuesLoading] = createSignal(false);
@@ -2483,65 +2489,125 @@ export function App() {
     return null;
   };
 
-  const keepCompareWinner = (winnerRunId: string, ws = activeWorkspace()) => {
+  const activeRaceGroup = createMemo(() => {
+    const groups = compareGroups();
+    const visibleIds = new Set<string>();
+    for (const col of activeColumns()) {
+      for (const pid of col.runIds) visibleIds.add(pid);
+    }
+    for (const [gid, ids] of Object.entries(groups)) {
+      if (ids.length >= 2 && ids.some((id) => visibleIds.has(id))) {
+        return { gid, ids };
+      }
+    }
+    return null;
+  });
+
+  const refreshRaceScorecard = async (gid: string, runVerify = false) => {
+    const ids = compareGroups()[gid];
+    if (!ids || ids.length === 0) return;
+    setRaceScoreLoading(true);
+    try {
+      const res = await api.raceScorecard(ids, runVerify);
+      setRaceScorecards((prev) => ({ ...prev, [gid]: res.entries ?? [] }));
+      if (runVerify) {
+        const passed = (res.entries ?? []).filter((e) => e.verify_ok).length;
+        showToast(`Verified ${res.entries?.length ?? 0} contenders (${passed} passed)`);
+      }
+    } catch (e) {
+      showError(e instanceof Error ? e.message : "Failed to load race scorecard");
+    } finally {
+      setRaceScoreLoading(false);
+    }
+  };
+
+  const keepCompareWinner = async (winnerRunId: string, ws = activeWorkspace()) => {
     const gid = findCompareGroupForRun(winnerRunId);
     if (!gid) return;
     const members = compareGroups()[gid] ?? [];
     const losers = members.filter((id) => id !== winnerRunId);
+    const winnerDetail = detailsMap()[winnerRunId];
+    const winnerRec = winnerDetail?.run ?? runsById().get(winnerRunId);
+    const hasWorktree = Boolean(winnerRec?.worktree_path);
+    setRaceAdoptingId(winnerRunId);
     try {
-      const winnerDetail = detailsMap()[winnerRunId];
-      const winnerRec = winnerDetail?.run ?? runsById().get(winnerRunId);
-      const wProv = winnerDetail?.steps[0]?.provider || winnerRec?.workflow_name || "unknown";
-      const wMod = winnerDetail?.steps[0]?.model || "";
-      const wKey = wMod ? `${wProv} · ${wMod}` : wProv;
-      const statsRaw = localStorage.getItem("duet.arena.stats.v1");
-      const stats: Record<string, { wins: number; matches: number }> = statsRaw
-        ? (JSON.parse(statsRaw) as Record<string, { wins: number; matches: number }>)
-        : {};
-      stats[wKey] = {
-        wins: (stats[wKey]?.wins ?? 0) + 1,
-        matches: (stats[wKey]?.matches ?? 0) + 1,
-      };
-      for (const lid of losers) {
-        const ld = detailsMap()[lid];
-        const lProv = ld?.steps[0]?.provider || "unknown";
-        const lMod = ld?.steps[0]?.model || "";
-        const lKey = lMod ? `${lProv} · ${lMod}` : lProv;
-        if (lKey !== wKey) {
-          stats[lKey] = {
-            wins: stats[lKey]?.wins ?? 0,
-            matches: (stats[lKey]?.matches ?? 0) + 1,
-          };
-        }
-      }
-      localStorage.setItem("duet.arena.stats.v1", JSON.stringify(stats));
-    } catch {}
-    for (const lid of losers) {
-      void api.archiveRun(lid).catch(() => {});
-      markRunRead(lid);
-    }
-    if (losers.length > 0) {
-      const loserSet = new Set(losers);
-      setRuns((prev) => prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true } : r)));
-      setColumnsByWs((prev) => {
-        const list = (prev[ws] ?? [])
-          .map((c) => {
-            if (c.runIds.includes(winnerRunId)) {
-              return { ...c, width: appearance().defaultChatWidth };
-            }
-            const rem = c.runIds.filter((id) => !loserSet.has(id));
-            return rem.length > 0 ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) } : null;
-          })
-          .filter((c): c is NiriColumn => c !== null);
-        return { ...prev, [ws]: list };
+      const res = await api.raceAdopt({
+        winner_run_id: winnerRunId,
+        loser_run_ids: losers,
+        base_dir: workspaceDirOf(ws) || ".",
+        apply_changes: hasWorktree,
       });
+      if (!res.ok) {
+        showError(res.error || "Could not adopt race winner");
+        return;
+      }
+      try {
+        const wProv = winnerDetail?.steps[0]?.provider || winnerRec?.workflow_name || "unknown";
+        const wMod = winnerDetail?.steps[0]?.model || "";
+        const wKey = wMod ? `${wProv} · ${wMod}` : wProv;
+        const statsRaw = localStorage.getItem("duet.arena.stats.v1");
+        const stats: Record<string, { wins: number; matches: number }> = statsRaw
+          ? (JSON.parse(statsRaw) as Record<string, { wins: number; matches: number }>)
+          : {};
+        stats[wKey] = {
+          wins: (stats[wKey]?.wins ?? 0) + 1,
+          matches: (stats[wKey]?.matches ?? 0) + 1,
+        };
+        for (const lid of losers) {
+          const ld = detailsMap()[lid];
+          const lProv = ld?.steps[0]?.provider || "unknown";
+          const lMod = ld?.steps[0]?.model || "";
+          const lKey = lMod ? `${lProv} · ${lMod}` : lProv;
+          if (lKey !== wKey) {
+            stats[lKey] = {
+              wins: stats[lKey]?.wins ?? 0,
+              matches: (stats[lKey]?.matches ?? 0) + 1,
+            };
+          }
+        }
+        localStorage.setItem("duet.arena.stats.v1", JSON.stringify(stats));
+      } catch {}
+
+      for (const lid of losers) {
+        markRunRead(lid);
+      }
+      if (losers.length > 0) {
+        const loserSet = new Set(losers);
+        setRuns((prev) => prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true } : r)));
+        setColumnsByWs((prev) => {
+          const list = (prev[ws] ?? [])
+            .map((c) => {
+              if (c.runIds.includes(winnerRunId)) {
+                return { ...c, width: appearance().defaultChatWidth };
+              }
+              const rem = c.runIds.filter((id) => !loserSet.has(id));
+              return rem.length > 0 ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) } : null;
+            })
+            .filter((c): c is NiriColumn => c !== null);
+          return { ...prev, [ws]: list };
+        });
+      }
+      setCompareGroups((prev) => {
+        const next = { ...prev };
+        delete next[gid];
+        return next;
+      });
+      setRaceScorecards((prev) => {
+        const next = { ...prev };
+        delete next[gid];
+        return next;
+      });
+      showToast(
+        res.applied
+          ? `🏆 Adopted winner (${res.detail || "applied to workspace"}) · cleaned ${res.cleaned_losers} contender${res.cleaned_losers === 1 ? "" : "s"}`
+          : `🏆 Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`,
+      );
+      void refreshRunsAndUsage();
+    } catch (e) {
+      showError(e instanceof Error ? e.message : "Failed to adopt race winner");
+    } finally {
+      setRaceAdoptingId("");
     }
-    setCompareGroups((prev) => {
-      const next = { ...prev };
-      delete next[gid];
-      return next;
-    });
-    showToast(`Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`);
   };
 
   const jumpToNextAttention = () => {
@@ -2612,6 +2678,8 @@ export function App() {
           showError("Pick at least 2 models to compare side-by-side.");
           return;
         }
+        const useWt = quickRaceWorktree() && targetWs !== HOME_WS;
+        const vLoop = quickRaceAutoVerify() ? 2 : 0;
         const created = await Promise.all(
           targets.map((t) =>
             api.createRun({
@@ -2622,6 +2690,8 @@ export function App() {
               model: t.model,
               cwd: targetDir,
               thread_kind: "main",
+              use_worktree: useWt,
+              verify_loop_max: vLoop,
               effort: quickLaunchEffort() || defaultEffortSetting(),
               mode: quickLaunchMode() || defaultModeSetting(),
             }),
@@ -5048,6 +5118,7 @@ export function App() {
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <DiffPane
                                 dir={dinfo().dir}
+                                workspace={ws()}
                                 checkpoints={(() => {
                                   const wsCols = columnsByWs()[ws()] ?? [];
                                   const out: TurnCheckpointItem[] = [];
@@ -7483,6 +7554,106 @@ export function App() {
               </div>
             }
           >
+            <Show when={activeRaceGroup()}>
+              {(race) => {
+                const entries = () => raceScorecards()[race().gid] ?? [];
+                return (
+                  <div class="race-scorecard-bar" role="region" aria-label="Multi-Model Race Scorecard">
+                    <div class="race-scorecard-head">
+                      <span class="race-scorecard-title">⚔ Race Arena</span>
+                      <div class="race-scorecard-entries">
+                        <For each={race().ids} keyed={(id) => id}>
+                          {(rid) => {
+                            const entry = () => entries().find((e) => e.run_id === rid());
+                            const det = () => detailsMap()[rid()];
+                            const rec = () => det()?.run ?? runsById().get(rid());
+                            const prov = () => entry()?.provider || det()?.steps[0]?.provider || "agent";
+                            const mod = () => entry()?.model || det()?.steps[0]?.model || "";
+                            const st = () => rec()?.status || entry()?.status || "running";
+                            const adopting = () => raceAdoptingId() === rid();
+                            return (
+                              <div class={`race-entry-chip ${st() === "completed" ? "done" : st() === "failed" ? "err" : ""}`}>
+                                <button
+                                  type="button"
+                                  class="race-entry-focus"
+                                  title="Focus this contender column"
+                                  onClick={() => {
+                                    const col = activeColumns().find((c) => c.runIds.includes(rid()));
+                                    if (col) focusColumn(col.id, activeWorkspace());
+                                  }}
+                                >
+                                  <span class={`race-dot ${st()}`} />
+                                  <span class="race-entry-name">{mod() || prov()}</span>
+                                  <Show when={entry() && (entry()!.additions > 0 || entry()!.deletions > 0)}>
+                                    <span class="race-diff-stat">
+                                      <span class="add">+{entry()!.additions}</span>{" "}
+                                      <span class="del">-{entry()!.deletions}</span>
+                                    </span>
+                                  </Show>
+                                  <Show when={entry()?.verify_ran}>
+                                    <span class={`race-verify-badge ${entry()!.verify_ok ? "pass" : "fail"}`}>
+                                      {entry()!.verify_ok ? "✓ verified" : "✗ fail"}
+                                    </span>
+                                  </Show>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="race-adopt-btn"
+                                  disabled={Boolean(raceAdoptingId())}
+                                  title={
+                                    rec()?.worktree_path
+                                      ? "Apply winning worktree changes to workspace & clean up losers"
+                                      : "Keep this winner and archive losing contenders"
+                                  }
+                                  onClick={() => void keepCompareWinner(rid(), activeWorkspace())}
+                                >
+                                  {adopting() ? "Adopting…" : "🏆 Adopt"}
+                                </button>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                      <div class="race-scorecard-actions">
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={raceScoreLoading()}
+                          title="Run project verification tests in every contender's worktree"
+                          onClick={() => void refreshRaceScorecard(race().gid, true)}
+                        >
+                          {raceScoreLoading() ? "Verifying…" : "↻ Verify All"}
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={raceScoreLoading()}
+                          title="Refresh diffstats and status"
+                          onClick={() => void refreshRaceScorecard(race().gid, false)}
+                        >
+                          Stats
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          title="Dismiss race scorecard bar"
+                          onClick={() => {
+                            const gid = race().gid;
+                            setCompareGroups((prev) => {
+                              const next = { ...prev };
+                              delete next[gid];
+                              return next;
+                            });
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }}
+            </Show>
             <div
               class="niri-strip"
               ref={(el) => (stripRef = el)}
@@ -8197,6 +8368,8 @@ export function App() {
           quickLaunchSending={quickLaunchSending()}
           quickCompareMode={quickCompareMode()}
           quickCompareKeys={quickCompareKeys()}
+          quickRaceWorktree={quickRaceWorktree()}
+          quickRaceAutoVerify={quickRaceAutoVerify()}
           comparePresets={comparePresets()}
           providers={pickerProviders()}
           defaultProvider={defaultProvider()}
@@ -8207,6 +8380,8 @@ export function App() {
           onSetCompareMode={(next) => setQuickCompareMode(next)}
           onSetCompareKeys={(keys) => setQuickCompareKeys(keys)}
           onToggleComparePreset={(key) => toggleComparePreset(key)}
+          onToggleRaceWorktree={() => setQuickRaceWorktree((v) => !v)}
+          onToggleRaceAutoVerify={() => setQuickRaceAutoVerify((v) => !v)}
           onPromptChange={(val) => setQuickLaunchPrompt(val)}
           onTagsChange={(nextTags) => setQuickLaunchTags(nextTags)}
           onPreviewImage={(url, name) => setLightboxImage({ url, name })}

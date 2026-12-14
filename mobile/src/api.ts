@@ -2,10 +2,12 @@ import type {
   BootstrapResponse,
   ComputerScreenshotResponse,
   ComputerStatusResponse,
+  DiffAuditResponse,
   EventRecord,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
+  IssuesListResponse,
   PairedHost,
   PrListResponse,
   RunDetailResponse,
@@ -69,6 +71,7 @@ export const duetApi = {
       cwd?: string;
       effort?: string;
       mode?: string;
+      verify_loop_max?: number;
     },
   ) =>
     hostFetch<RunDetailResponse>(host, "/api/runs", {
@@ -86,6 +89,7 @@ export const duetApi = {
         use_worktree: false,
         effort: payload.effort ?? "",
         mode: payload.mode ?? "default",
+        verify_loop_max: payload.verify_loop_max ?? 0,
       }),
     }),
   steerRun: (
@@ -224,6 +228,32 @@ export const duetApi = {
         body: "{}",
       },
     ),
+  issuesList: (host: PairedHost, dir = "", workspace = "") => {
+    const parts: string[] = [];
+    if (dir) parts.push(`dir=${encodeURIComponent(dir)}`);
+    if (workspace) parts.push(`workspace=${encodeURIComponent(workspace)}`);
+    const suffix = parts.length > 0 ? `?${parts.join("&")}` : "";
+    return hostFetch<IssuesListResponse>(host, `/api/issues${suffix}`);
+  },
+  setRunLoop: (host: PairedHost, runId: string, maxIters: number, command = "") =>
+    hostFetch<{ ok: boolean; run_id: string }>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/loop`,
+      {
+        method: "POST",
+        body: JSON.stringify({ max_iters: maxIters, command }),
+      },
+    ),
+  diffAudit: (host: PairedHost, payload: { dir: string; diff?: string; provider?: string }) =>
+    hostFetch<DiffAuditResponse>(host, "/api/diff/audit", {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        diff: payload.diff ?? "",
+        author_provider: "",
+        provider: payload.provider ?? "",
+      }),
+    }),
 };
 
 export function subscribeTerminalStream(

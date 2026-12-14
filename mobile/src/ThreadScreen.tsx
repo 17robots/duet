@@ -284,7 +284,48 @@ export function ThreadScreen({
   } | null>(null);
   const [queuedMsgs, setQueuedMsgs] = useState<string[]>([]);
   const [actionErr, setActionErr] = useState("");
+  const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
+  const [childSteers, setChildSteers] = useState<Record<string, string>>({});
+  const [childSteerBusy, setChildSteerBusy] = useState<string>("");
+  const [loopBusy, setLoopBusy] = useState(false);
+  const [loopMax, setLoopMax] = useState<number>(detail.run.verify_loop_max ?? 0);
   const scrollRef = useRef<ScrollView>(null);
+
+  useEffect(() => {
+    setLoopMax(detail.run.verify_loop_max ?? 0);
+  }, [detail.run.id, detail.run.verify_loop_max]);
+
+  const toggleVerifyLoop = async () => {
+    if (loopBusy) return;
+    const nextMax = loopMax > 0 ? 0 : 3;
+    setLoopBusy(true);
+    setLoopMax(nextMax);
+    void Haptics.selectionAsync();
+    try {
+      await duetApi.setRunLoop(host, run.id, nextMax);
+      onRefresh();
+    } catch (err) {
+      setLoopMax(detail.run.verify_loop_max ?? 0);
+      setActionErr(err instanceof Error ? err.message : "Failed to toggle verify loop");
+    } finally {
+      setLoopBusy(false);
+    }
+  };
+
+  const steerChildAgent = async (childId: string) => {
+    const note = (childSteers[childId] || "").trim();
+    if (!note || childSteerBusy) return;
+    setChildSteerBusy(childId);
+    try {
+      await duetApi.steerRun(host, childId, { note });
+      setChildSteers((p) => ({ ...p, [childId]: "" }));
+      onRefresh();
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Failed to steer subagent");
+    } finally {
+      setChildSteerBusy("");
+    }
+  };
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const prevPendingPromptsRef = useRef(0);
   const prevRunningRef = useRef(false);
@@ -754,6 +795,135 @@ export function ThreadScreen({
           );
         })()}
 
+        {/* Live Inspectable Subagents */}
+        {(detail.children ?? []).length > 0 && (
+          <View style={{ gap: 8, marginVertical: 4 }}>
+            {(detail.children ?? []).map((child) => {
+              const cid = child.run.id;
+              const cRun = child.run;
+              const cRunning = cRun.status === "running";
+              const isOpen = expandedChildren[cid] ?? cRunning;
+              const cActs = (child.events ?? []).filter(
+                (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
+              );
+              const lastOut =
+                child.steps
+                  .map((s) => s.output || "")
+                  .filter(Boolean)
+                  .join("\n")
+                  .trim() || "";
+              const dotCol =
+                cRunning
+                  ? theme.warn
+                  : cRun.status === "failed"
+                    ? theme.err
+                    : theme.ok;
+              return (
+                <View
+                  key={cid}
+                  style={[
+                    styles.subCard,
+                    {
+                      borderColor: cRunning ? theme.accent : theme.border,
+                      backgroundColor: theme.bgCard,
+                    },
+                  ]}
+                >
+                  <Pressable
+                    style={styles.subHead}
+                    onPress={() =>
+                      setExpandedChildren((prev) => ({ ...prev, [cid]: !isOpen }))
+                    }
+                  >
+                    <View style={[styles.subDot, { backgroundColor: dotCol }]} />
+                    <Text style={[styles.subTitle, { color: theme.text }]} numberOfLines={1}>
+                      {cRun.role || cRun.title || "Subagent"}
+                    </Text>
+                    <Text style={[styles.subMeta, { color: theme.textMuted }]}>
+                      {child.steps[0]?.provider || ""} · {cRun.status} {isOpen ? "▾" : "›"}
+                    </Text>
+                  </Pressable>
+                  {isOpen && (
+                    <View style={styles.subBody}>
+                      {cActs.length > 0 && (
+                        <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
+                          {cActs.slice(-4).map((ev) => (
+                            <Text
+                              key={ev.id}
+                              style={[
+                                styles.activityLine,
+                                { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
+                              ]}
+                              numberOfLines={2}
+                            >
+                              {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
+                              {ev.text.trim()}
+                            </Text>
+                          ))}
+                        </View>
+                      )}
+                      {lastOut ? (
+                        <Text
+                          selectable
+                          style={[styles.subOutput, { color: theme.textSoft }]}
+                          numberOfLines={10}
+                        >
+                          {lastOut}
+                        </Text>
+                      ) : null}
+                      <View style={styles.subSteerRow}>
+                        <TextInput
+                          style={[
+                            styles.subSteerInput,
+                            {
+                              borderColor: theme.border,
+                              backgroundColor: theme.bgInput,
+                              color: theme.text,
+                            },
+                          ]}
+                          placeholder="Steer subagent…"
+                          placeholderTextColor={theme.textDim}
+                          value={childSteers[cid] || ""}
+                          onChangeText={(txt) =>
+                            setChildSteers((prev) => ({ ...prev, [cid]: txt }))
+                          }
+                        />
+                        <Pressable
+                          style={[
+                            styles.subSteerBtn,
+                            {
+                              backgroundColor: theme.accent,
+                              opacity: (childSteers[cid] || "").trim() ? 1 : 0.4,
+                            },
+                          ]}
+                          disabled={!(childSteers[cid] || "").trim() || childSteerBusy === cid}
+                          onPress={() => void steerChildAgent(cid)}
+                        >
+                          <Text style={[styles.subSteerBtnTxt, { color: theme.accentText }]}>
+                            {childSteerBusy === cid ? "…" : "Steer"}
+                          </Text>
+                        </Pressable>
+                        {cRunning && (
+                          <Pressable
+                            style={[styles.subStopBtn, { borderColor: theme.err }]}
+                            onPress={() =>
+                              void duetApi.cancelRun(host, cid).then(() => onRefresh())
+                            }
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.err }}>
+                              Stop
+                            </Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        )}
+
         {/* HTML Render Cards (tap to open interactive page) */}
         {(detail.events ?? [])
           .filter((e) => e.kind === "html_render")
@@ -920,6 +1090,26 @@ export function ThreadScreen({
                   >
                     <Text style={[styles.provTxt, { color: theme.textMuted }]}>
                       {selectedProvider || "default"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.provChip,
+                      {
+                        borderColor: loopMax > 0 ? theme.accent : theme.border,
+                        backgroundColor: loopMax > 0 ? theme.accentBg : "transparent",
+                      },
+                    ]}
+                    disabled={loopBusy}
+                    onPress={() => void toggleVerifyLoop()}
+                  >
+                    <Text
+                      style={[
+                        styles.provTxt,
+                        { color: loopMax > 0 ? theme.accent : theme.textMuted },
+                      ]}
+                    >
+                      {loopMax > 0 ? `↻ Loop ${loopMax}` : "↻ Loop"}
                     </Text>
                   </Pressable>
                 </View>
@@ -1336,5 +1526,47 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 13.5,
+  },
+  subCard: {
+    borderRadius: 11,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  subHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  subDot: { width: 7, height: 7, borderRadius: 4 },
+  subTitle: { fontSize: 13, fontWeight: "600", flex: 1 },
+  subMeta: { fontSize: 11, fontFamily: "monospace" },
+  subBody: { paddingHorizontal: 11, paddingBottom: 10, gap: 8 },
+  subOutput: { fontSize: 12.5, lineHeight: 18 },
+  subSteerRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  subSteerInput: {
+    flex: 1,
+    height: 32,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    fontSize: 12.5,
+  },
+  subSteerBtn: {
+    height: 32,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  subSteerBtnTxt: { fontSize: 11.5, fontWeight: "600" },
+  subStopBtn: {
+    height: 32,
+    paddingHorizontal: 9,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });
