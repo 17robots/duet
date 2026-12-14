@@ -5572,6 +5572,34 @@ export function App() {
                     }}
                     autoTileWorkers={autoTileWorkers()}
                     onToggleAutoTileWorkers={toggleAutoTileWorkers}
+                    onPromoteWorker={(workerRunId, targetWs) => {
+                      const target = targetWs || "main";
+                      void api
+                        .promoteRun(workerRunId, target, workspaceDirOf(target))
+                        .then(async (detail) => {
+                          setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
+                          await refreshRunsAndUsage();
+                          jumpToRun(detail.run);
+                          showToast(`Moved thread into /${detail.run.workspace || target}`);
+                        })
+                        .catch((err) =>
+                          showError(err instanceof Error ? err.message : "Failed moving worker to project"),
+                        );
+                    }}
+                    onJumpToChildThread={(childRunId) => {
+                      const existing = runsById().get(childRunId);
+                      if (existing) {
+                        jumpToRun(existing);
+                      } else {
+                        void api
+                          .runDetail(childRunId)
+                          .then((d) => {
+                            setDetailsMap((prev) => ({ ...prev, [d.run.id]: d }));
+                            jumpToRun(d.run);
+                          })
+                          .catch(() => {});
+                      }
+                    }}
                     onRunInTerminal={(cmd) => {
                       setZenFocusMode(false);
                       const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws()) || ".";

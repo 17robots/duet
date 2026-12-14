@@ -3523,3 +3523,36 @@ fn list_workspace_summaries_db(eng: *Engine, arena: *mem.Arena) []WorkspaceSumma
   }
   return buf[..cnt]
 }
+
+fn promote_run_to_project_db(
+  eng: *Engine,
+  run_id: []const u8,
+  target_ws: []const u8,
+  target_cwd: []const u8,
+) {
+  now := unix_ms()
+  ws := bytes.trim(target_ws)
+  cwd := bytes.trim(target_cwd)
+  sync.lock(&eng.lock)
+  prep_ok := true
+  prep := sqlite.prepare(
+    eng.db,
+    `UPDATE runs
+     SET thread_kind = 'main',
+         archived = 0,
+         workspace = CASE WHEN ?1 != '' THEN ?1 ELSE workspace END,
+         cwd = CASE WHEN ?2 != '' THEN ?2 ELSE cwd END,
+         updated_at = ?3
+     WHERE id = ?4`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if prep_ok {
+    stmt := prep.statement
+    sqlite.run(&stmt, ws, cwd, now, run_id) catch {}
+    sqlite.finalize(&stmt)
+  }
+  sync.unlock(&eng.lock)
+  emit_event(eng, run_id, "", "run_promoted", ws)
+}

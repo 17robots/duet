@@ -339,6 +339,8 @@ export interface ThreadPaneProps {
   onRunInTerminal?: (cmd: string) => void;
   autoTileWorkers?: boolean;
   onToggleAutoTileWorkers?: () => void;
+  onPromoteWorker?: (workerRunId: string, targetWorkspace?: string) => void;
+  onJumpToChildThread?: (childRunId: string) => void;
   isCompareCandidate?: boolean;
   onKeepCompareWinner?: () => void;
   onPreviewImage?: (url: string, alt: string) => void;
@@ -839,6 +841,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
+  );
+  const launchedChildren = createMemo(() =>
+    (props.detail.children ?? []).filter((c) => c.run.thread_kind === "main"),
   );
 
   // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
@@ -1834,6 +1839,22 @@ export function ThreadPane(props: ThreadPaneProps) {
               ⎇ {run().worktree_branch}
             </span>
           </Show>
+          <Show when={run().thread_kind === "subagent" && props.onPromoteWorker}>
+            <button
+              type="button"
+              class="tp-promote-pill"
+              title={`Promote this worker into a permanent thread on /${run().workspace && run().workspace !== "home" ? run().workspace : "main"}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onPromoteWorker?.(
+                  run().id,
+                  run().workspace && run().workspace !== "home" ? run().workspace : "main",
+                );
+              }}
+            >
+              ↗ Move to /{run().workspace && run().workspace !== "home" ? run().workspace : "main"}
+            </button>
+          </Show>
           <Show when={diffStat()}>
             {(ds) => (
               <button
@@ -2450,11 +2471,11 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Conductor Mission Bar (visible in Conductor mode or whenever workers exist) */}
-      <Show when={(isConductorThread() || subagents().length > 0) && !props.overviewMode}>
+      {/* Conductor Mission Bar (visible in Conductor mode or whenever workers/handoffs exist) */}
+      <Show when={(isConductorThread() || subagents().length > 0 || launchedChildren().length > 0) && !props.overviewMode}>
         <div class="conductor-bar">
           <Show when={isConductorThread()}>
-            <span class="conductor-badge" title="Lead Orchestrator Mode — plans, delegates across providers/workspaces & verifies">
+            <span class="conductor-badge" title="Lead Orchestrator Mode — keeps workers tucked here; use launch_thread or promote_worker to hand off to a project row">
               ✦ Conductor
             </span>
           </Show>
@@ -2466,33 +2487,71 @@ export function ThreadPane(props: ThreadPaneProps) {
                 const prov = () => sub().steps[0]?.provider || "";
                 const targetWs = () => sub().run.workspace || "";
                 const showWs = () => targetWs() && targetWs() !== (run().workspace || "");
+                const promoteWs = () => (targetWs() && targetWs() !== "home" ? targetWs() : "main");
+                return (
+                  <span class={`conductor-worker-chip st-${st()}`}>
+                    <button
+                      type="button"
+                      class="conductor-worker-pill"
+                      title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()}) — click to peek beside this column`}
+                      onClick={() => props.onOpenSubagentColumn?.(sub().run.id)}
+                    >
+                      <span class={statusDotClass(st())} />
+                      <span class="cw-role">{role()}</span>
+                      <Show when={showWs()}>
+                        <span class="cw-meta">/{targetWs()}</span>
+                      </Show>
+                      <Show when={prov()}>
+                        <span class="cw-meta">{prov()}</span>
+                      </Show>
+                      <Show when={st() === "running" && sub().run.created_at > 0}>
+                        <span class="cw-meta">
+                          {formatDuration(sub().run.created_at, 0, props.nowMs)}
+                        </span>
+                      </Show>
+                    </button>
+                    <Show when={props.onPromoteWorker}>
+                      <button
+                        type="button"
+                        class="cw-promote-btn"
+                        title={`Hand off & move into /${promoteWs()} project row`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          props.onPromoteWorker?.(sub().run.id, promoteWs());
+                        }}
+                      >
+                        ↗
+                      </button>
+                    </Show>
+                  </span>
+                );
+              }}
+            </For>
+            <For each={launchedChildren()} keyed={(c) => c.run.id}>
+              {(child) => {
+                const st = () => child().run.status;
+                const label = () =>
+                  (child().run.title || "").trim() ||
+                  child().run.role ||
+                  cleanPromptText(child().run.prompt || "", "Thread").slice(0, 28);
+                const wsName = () => child().run.workspace || "main";
                 return (
                   <button
                     type="button"
-                    class={`conductor-worker-pill st-${st()}`}
-                    title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()}) — click to pop open beside this column`}
-                    onClick={() => props.onOpenSubagentColumn?.(sub().run.id)}
+                    class={`conductor-worker-pill launched st-${st()}`}
+                    title={`Project thread in /${wsName()} (${st()}) — click to jump there`}
+                    onClick={() => props.onJumpToChildThread?.(child().run.id)}
                   >
                     <span class={statusDotClass(st())} />
-                    <span class="cw-role">{role()}</span>
-                    <Show when={showWs()}>
-                      <span class="cw-meta">/{targetWs()}</span>
-                    </Show>
-                    <Show when={prov()}>
-                      <span class="cw-meta">{prov()}</span>
-                    </Show>
-                    <Show when={st() === "running" && sub().run.created_at > 0}>
-                      <span class="cw-meta">
-                        {formatDuration(sub().run.created_at, 0, props.nowMs)}
-                      </span>
-                    </Show>
+                    <span class="cw-role">{label()}</span>
+                    <span class="cw-meta">↗ /{wsName()}</span>
                   </button>
                 );
               }}
             </For>
-            <Show when={subagents().length === 0 && isConductorThread()}>
+            <Show when={subagents().length === 0 && launchedChildren().length === 0 && isConductorThread()}>
               <span class="conductor-idle-hint">
-                Lead ready · delegates across providers &amp; workspaces when needed
+                Lead ready · workers stay tucked here until you hand off to a project row
               </span>
             </Show>
           </div>

@@ -894,4 +894,9 @@ export const api = {
       }),
     }),
   workspacesList: () => jsonFetch<WorkspaceSummaryItem[]>("/api/workspaces"),
+  promoteRun: (id: string, workspace = "", cwd = "") =>
+    jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}/promote`, {
+      method: "POST",
+      body: JSON.stringify({ workspace, cwd }),
+    }),
 };

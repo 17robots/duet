@@ -303,6 +303,8 @@ fn test_conductor_prompt_and_mcp_tools() {
   testing.expect(bytes.contains(manifest, `"list_workspaces"`), "manifest should expose list_workspaces")
   testing.expect(bytes.contains(manifest, `"steer_worker"`), "manifest should expose steer_worker")
   testing.expect(bytes.contains(manifest, `"cancel_worker"`), "manifest should expose cancel_worker")
+  testing.expect(bytes.contains(manifest, `"launch_thread"`), "manifest should expose launch_thread")
+  testing.expect(bytes.contains(manifest, `"promote_worker"`), "manifest should expose promote_worker")
   testing.expect(bytes.contains(manifest, `"board_post"`), "manifest should expose board_post")
   testing.expect(bytes.contains(manifest, `"board_read"`), "manifest should expose board_read")
   testing.expect(bytes.contains(manifest, `"verify_project"`), "manifest should expose verify_project")

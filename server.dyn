@@ -836,6 +836,70 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
   try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, child))
 }
 
+fn api_run_promote(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<PromoteRunRequest>(arena, request.body) catch {
+    break PromoteRunRequest{}
+  }
+  existing := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  ws := bytes.trim(req.workspace)
+  if ws.len == 0 { ws = existing.workspace }
+  if ws.len == 0 || bytes.equal(ws, "home") { ws = "main" }
+  promote_run_to_project_db(app.eng, run_id, ws, req.cwd)
+  updated := get_run(app.eng, arena, run_id) catch existing
+  try send_json_value<RunDetailResponse>(response, 200, build_run_detail(app.eng, arena, updated))
+}
+
+fn api_run_launch_thread(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  parent_id := try http.param(request, "id")
+  req := json.unmarshal<LaunchThreadRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid launch-thread payload")
+    return
+  }
+  if bytes.trim(req.prompt).len == 0 {
+    try send_api_error(response, 400, "prompt is required")
+    return
+  }
+  ws := bytes.trim(req.workspace)
+  if ws.len == 0 { ws = "main" }
+  prov := bytes.trim(req.provider)
+  if prov.len == 0 { prov = app.eng.config.default_provider }
+  create := CreateRunRequest{
+    workspace: ws,
+    workflow: "quick",
+    prompt: req.prompt,
+    provider: prov,
+    model: req.model,
+    cwd: req.cwd,
+    parent_run_id: parent_id,
+    thread_kind: "main",
+    role: req.title,
+    use_worktree: req.use_worktree,
+    effort: req.effort,
+    mode: "default",
+  }
+  new_id := start_run(app.eng, arena, create, true) catch err {
+    try send_api_error(response, 400, strings.format(arena, "failed launching thread: {}", err))
+    return
+  }
+  if bytes.trim(req.title).len > 0 {
+    meta := UpdateRunMetaRequest{ title: bytes.trim(req.title), set_title: true }
+    _ = update_run_meta_db(app.eng, new_id, &meta)
+  }
+  created := get_run(app.eng, arena, new_id) catch {
+    try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+    return
+  }
+  try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, created))
+}
+
 fn api_run_board_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2464,7 +2528,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [132]http.Route<ServerApp> = [
+  routes: [134]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -2577,6 +2641,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/runs/:id/export", api_run_export),
     http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
     http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+    http.post<ServerApp>("/api/runs/:id/promote", api_run_promote),
+    http.post<ServerApp>("/api/runs/:id/launch-thread", api_run_launch_thread),
     http.get<ServerApp>("/api/runs/:id/board", api_run_board_list),
     http.post<ServerApp>("/api/runs/:id/board", api_run_board_post),
     http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),

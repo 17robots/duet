@@ -1886,3 +1886,51 @@
   font-size: 11px;
   color: var(--text-dim);
 }
+
+.conductor-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+}
+.conductor-worker-chip .conductor-worker-pill {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.cw-promote-btn {
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.cw-promote-btn:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.conductor-worker-pill.launched {
+  border-color: rgba(125, 211, 252, 0.3);
+}
+.tp-promote-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.3);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 560;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.tp-promote-pill:hover {
+  border-color: var(--accent);
+}
