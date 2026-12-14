@@ -44,6 +44,8 @@ export interface RunRecord {
   effort?: string;
   interaction_mode?: string;
   external_ref?: string;
+  worktree_path?: string;
+  worktree_branch?: string;
   verify_loop_max?: number;
   verify_loop_cmd?: string;
   created_at: number;
@@ -101,10 +103,48 @@ export interface RunDetailResponse {
   prompts?: RunPromptRecord[];
 }
 
+export interface WorkflowFileInfo {
+  name: string;
+  description: string;
+  path: string;
+  step_count?: number;
+}
+
+export interface RaceEntryResult {
+  run_id: string;
+  provider: string;
+  model: string;
+  status: string;
+  worktree_branch: string;
+  worktree_path: string;
+  additions: number;
+  deletions: number;
+  files_changed: number;
+  verify_ran: boolean;
+  verify_ok: boolean;
+  verify_ms: number;
+  verify_output: string;
+  duration_ms: number;
+  cost_micros: number;
+}
+
+export interface RaceScorecardResponse {
+  entries: RaceEntryResult[];
+}
+
+export interface RaceAdoptResponse {
+  ok: boolean;
+  applied: boolean;
+  cleaned_losers: number;
+  detail: string;
+  error: string;
+}
+
 export interface BootstrapResponse {
   default_provider: string;
   port: number;
   providers: ProviderStatus[];
+  workflows?: WorkflowFileInfo[];
   runs: RunRecord[];
 }
 

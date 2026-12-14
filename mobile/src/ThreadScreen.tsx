@@ -28,8 +28,11 @@ import {
   type IssueSummary,
   type PairedHost,
   type ProviderStatus,
+  type RaceEntryResult,
   type RunDetailResponse,
   type RunPromptRecord,
+  type RunRecord,
+  type WorkflowFileInfo,
 } from "./types";
 
 interface ThreadScreenProps {
@@ -37,19 +40,42 @@ interface ThreadScreenProps {
   connected: boolean;
   detail: RunDetailResponse | null;
   providers: ProviderStatus[];
+  workflows: WorkflowFileInfo[];
   defaultProvider: string;
   workspaces: string[];
+  wsColumns: RunRecord[];
   draftWorkspace: string;
   issues?: IssueSummary[];
+  activeRace?: {
+    gid: string;
+    runIds: string[];
+    entries: RaceEntryResult[];
+    verifying: boolean;
+    adoptingId: string;
+  } | null;
   onChangeDraftWorkspace: (ws: string) => void;
+  onSelectColumn: (run: RunRecord) => void;
+  onGlideColumn: (delta: -1 | 1) => void;
   onStartNewThread: (payload: {
     workspace: string;
+    workflow?: string;
     prompt: string;
     provider: string;
     mode: "default" | "plan" | "auto" | "conductor";
     verifyLoopMax: number;
   }) => Promise<void>;
+  onStartRace: (payload: {
+    workspace: string;
+    prompt: string;
+    providers: string[];
+    useWorktree: boolean;
+    autoVerify: boolean;
+    mode: "default" | "plan" | "auto" | "conductor";
+  }) => Promise<void>;
+  onVerifyRace?: (gid: string) => void;
+  onAdoptRaceWinner?: (gid: string, winnerRunId: string) => void;
   onOpenDrawer: () => void;
+  onOpenOverview: () => void;
   onNewChat: () => void;
   onOpenTools: () => void;
   onBack: () => void;
@@ -277,13 +303,22 @@ export function ThreadScreen({
   connected,
   detail,
   providers,
+  workflows,
   defaultProvider,
   workspaces,
+  wsColumns,
   draftWorkspace,
   issues = [],
+  activeRace = null,
   onChangeDraftWorkspace,
+  onSelectColumn,
+  onGlideColumn,
   onStartNewThread,
+  onStartRace,
+  onVerifyRace,
+  onAdoptRaceWinner,
   onOpenDrawer,
+  onOpenOverview,
   onNewChat,
   onOpenTools,
   onBack,
@@ -305,6 +340,11 @@ export function ThreadScreen({
   const [selectedMode, setSelectedMode] = useState<"default" | "plan" | "auto" | "conductor">(
     draftWorkspace === "home" ? "conductor" : "default",
   );
+  const [selectedWorkflow, setSelectedWorkflow] = useState<string>("quick");
+  const [raceMode, setRaceMode] = useState(false);
+  const [raceProviders, setRaceProviders] = useState<string[]>([]);
+  const [raceWorktree, setRaceWorktree] = useState(true);
+  const [raceAutoVerify, setRaceAutoVerify] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
@@ -338,6 +378,33 @@ export function ThreadScreen({
     : draftWorkspace === "home"
       ? "Home"
       : `/${draftWorkspace}`;
+
+  // Swipe left/right on the header to glide across Niri columns in this workspace
+  const onGlideRef = useRef(onGlideColumn);
+  onGlideRef.current = onGlideColumn;
+  const headerPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gs) =>
+        Math.abs(gs.dx) > 22 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.6,
+      onPanResponderRelease: (_evt, gs) => {
+        if (gs.dx < -44) {
+          void Haptics.selectionAsync();
+          onGlideRef.current(1);
+        } else if (gs.dx > 44) {
+          void Haptics.selectionAsync();
+          onGlideRef.current(-1);
+        }
+      },
+    }),
+  ).current;
+
+  const toggleRaceProvider = (id: string) => {
+    setRaceProviders((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= 3) return [...prev.slice(1), id];
+      return [...prev, id];
+    });
+  };
 
   // Edge swipe right -> open slide-out drawer
   const edgePan = useRef(
@@ -468,13 +535,35 @@ export function ThreadScreen({
       setSending(true);
       setActionErr("");
       try {
-        await onStartNewThread({
-          workspace: draftWorkspace || "home",
-          prompt: full,
-          provider: selectedProvider || defaultProvider,
-          mode: selectedMode,
-          verifyLoopMax: loopMax,
-        });
+        if (raceMode) {
+          const avail = providers.filter((p) => p.available).map((p) => p.id);
+          const chosen =
+            raceProviders.length >= 2
+              ? raceProviders
+              : avail.slice(0, Math.min(2, avail.length));
+          if (chosen.length < 2) {
+            setActionErr("Select at least 2 available providers to run a Race.");
+            return;
+          }
+          await onStartRace({
+            workspace: draftWorkspace || "home",
+            prompt: full,
+            providers: chosen,
+            useWorktree: raceWorktree && (draftWorkspace || "home") !== "home",
+            autoVerify: raceAutoVerify,
+            mode: selectedMode,
+          });
+          setRaceMode(false);
+        } else {
+          await onStartNewThread({
+            workspace: draftWorkspace || "home",
+            workflow: selectedWorkflow || "quick",
+            prompt: full,
+            provider: selectedProvider || defaultProvider,
+            mode: selectedMode,
+            verifyLoopMax: loopMax,
+          });
+        }
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Failed starting chat");
       } finally {
@@ -625,8 +714,11 @@ export function ThreadScreen({
       behavior={Platform.OS === "ios" ? "padding" : "height"}
       {...edgePan.panHandlers}
     >
-      {/* Slim Chat-First Header: Drawer ≡ · Title/Host · New + · Tools ⊞ */}
-      <View style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+      {/* Slim Chat-First Header: Drawer ≡ · Title (Swipe L/R to Glide Columns) · Overview ◈ · Tools ⊞ */}
+      <View
+        style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}
+        {...headerPan.panHandlers}
+      >
         <Pressable
           onPress={() => {
             void Haptics.selectionAsync();
@@ -650,7 +742,11 @@ export function ThreadScreen({
             />
             <Text style={[styles.headerWs, { color: theme.textMuted }]} numberOfLines={1}>
               {run
-                ? `${run.workspace === "home" ? "Home" : `/${run.workspace}`}`
+                ? `${run.workspace === "home" ? "Home" : `/${run.workspace}`}${
+                    run.workflow_name && run.workflow_name !== "quick" && run.workflow_name !== "imported"
+                      ? ` · ⑂ ${run.workflow_name}`
+                      : ""
+                  }`
                 : host.name}
             </Text>
             {sourceLabel ? (
@@ -680,6 +776,16 @@ export function ThreadScreen({
             </Pressable>
           ) : (
             <>
+              <Pressable
+                style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                hitSlop={6}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onOpenOverview();
+                }}
+              >
+                <Text style={[styles.hdrIconTxt, { color: theme.textSoft }]}>◈</Text>
+              </Pressable>
               {run && (
                 <Pressable
                   style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -718,6 +824,139 @@ export function ThreadScreen({
           )}
         </View>
       </View>
+
+      {/* Niri Horizontal Workspace Column Strip (when workspace has active columns) */}
+      {wsColumns.length > 1 && (
+        <View style={[styles.niriStripBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.niriStripContent}
+          >
+            {wsColumns.map((colRun) => {
+              const active = run?.id === colRun.id;
+              const colDot =
+                colRun.status === "running" || colRun.status === "waiting_approval"
+                  ? theme.warn
+                  : colRun.status === "failed"
+                    ? theme.err
+                    : theme.ok;
+              const colLabel =
+                (colRun.title || "").trim() ||
+                parseUserTextAndImages(colRun.prompt).text.slice(0, 22) ||
+                "Thread";
+              return (
+                <Pressable
+                  key={colRun.id}
+                  style={[
+                    styles.niriColPill,
+                    { borderColor: active ? theme.accent : theme.border },
+                    active && { backgroundColor: theme.accentBg },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onSelectColumn(colRun);
+                  }}
+                >
+                  <View style={[styles.syncDot, { backgroundColor: colDot }]} />
+                  <Text
+                    style={[
+                      styles.niriColTxt,
+                      { color: active ? theme.text : theme.textMuted },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {colLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            <Pressable
+              style={[styles.niriColAdd, { borderColor: theme.border }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onNewChat();
+              }}
+            >
+              <Text style={{ fontSize: 13, fontWeight: "600", color: theme.textMuted }}>+</Text>
+            </Pressable>
+          </ScrollView>
+        </View>
+      )}
+
+      {/* Multi-Model Race Arena Scorecard Bar (when viewing a Race contender) */}
+      {activeRace && run && (
+        <View style={[styles.raceBar, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
+          <View style={styles.raceBarTop}>
+            <Text style={[styles.raceBarTitle, { color: theme.accent }]}>⚔ Race Arena</Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {onVerifyRace && (
+                <Pressable
+                  style={[styles.raceMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                  disabled={activeRace.verifying}
+                  onPress={() => onVerifyRace(activeRace.gid)}
+                >
+                  <Text style={[styles.raceMiniTxt, { color: theme.textSoft }]}>
+                    {activeRace.verifying ? "Verifying…" : "↻ Verify All"}
+                  </Text>
+                </Pressable>
+              )}
+              {onAdoptRaceWinner && (
+                <Pressable
+                  style={[styles.raceMiniBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+                  disabled={Boolean(activeRace.adoptingId)}
+                  onPress={() => onAdoptRaceWinner(activeRace.gid, run.id)}
+                >
+                  <Text style={[styles.raceMiniTxt, { color: theme.accentText, fontWeight: "700" }]}>
+                    {activeRace.adoptingId === run.id ? "Adopting…" : "🏆 Adopt This"}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 6, paddingTop: 6 }}
+          >
+            {activeRace.runIds.map((rid) => {
+              const entry = activeRace.entries.find((e) => e.run_id === rid);
+              const colRun = wsColumns.find((c) => c.id === rid);
+              const isCur = run.id === rid;
+              const label = entry?.model || entry?.provider || colRun?.title?.slice(0, 18) || rid.slice(0, 6);
+              return (
+                <Pressable
+                  key={rid}
+                  style={[
+                    styles.raceChip,
+                    {
+                      borderColor: isCur ? theme.accent : theme.border,
+                      backgroundColor: isCur ? theme.accentBg : theme.bgElevated,
+                    },
+                  ]}
+                  onPress={() => {
+                    if (colRun) onSelectColumn(colRun);
+                  }}
+                >
+                  <Text style={[styles.raceChipTxt, { color: isCur ? theme.text : theme.textSoft }]}>
+                    {label}
+                  </Text>
+                  {entry && (entry.additions > 0 || entry.deletions > 0) ? (
+                    <Text style={{ fontFamily: "monospace", fontSize: 10, color: theme.ok }}>
+                      +{entry.additions} -{entry.deletions}
+                    </Text>
+                  ) : null}
+                  {entry?.verify_ran ? (
+                    <Text style={{ fontSize: 10, fontWeight: "700", color: entry.verify_ok ? theme.ok : theme.err }}>
+                      {entry.verify_ok ? "✓" : "✗"}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      )}
 
       {actionErr ? (
         <Pressable style={[styles.errBanner, { backgroundColor: theme.errBg }]} onPress={() => setActionErr("")}>
@@ -1302,8 +1541,14 @@ export function ThreadScreen({
                     }}
                   >
                     <Text style={[styles.provTxt, { color: theme.text }]}>
-                      {selectedProvider || defaultProvider || "model"}
-                      {!run && selectedMode === "conductor" ? " · ✦" : ""} ▾
+                      {!run && raceMode
+                        ? `⚔ Race (${Math.max(2, raceProviders.length)})`
+                        : !run && selectedWorkflow !== "quick"
+                          ? `⑂ ${selectedWorkflow}`
+                          : `${selectedProvider || defaultProvider || "model"}${
+                              !run && selectedMode === "conductor" ? " · ✦" : ""
+                            }`}{" "}
+                      ▾
                     </Text>
                   </Pressable>
                   <Pressable
@@ -1348,19 +1593,109 @@ export function ThreadScreen({
           )}
       </View>
 
-      {/* Model & Mode Picker Sheet */}
+      {/* Provider, Workflow & Race Arena Picker Sheet */}
       <Modal visible={pickerOpen} transparent animationType="fade" onRequestClose={() => setPickerOpen(false)}>
         <Pressable style={styles.sheetBackdrop} onPress={() => setPickerOpen(false)}>
           <Pressable
             style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong, padding: 14, gap: 12 }]}
             onPress={() => {}}
           >
-            <Text style={[styles.promptTitle, { color: theme.text }]}>Provider &amp; Mode</Text>
+            <Text style={[styles.promptTitle, { color: theme.text }]}>
+              {!run ? "Workflow, Provider & Race" : "Provider"}
+            </Text>
+
+            {!run && (
+              <>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  WORKFLOW / RACE ARENA
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <Pressable
+                    style={[
+                      styles.blankWsChip,
+                      { borderColor: !raceMode && selectedWorkflow === "quick" ? theme.accent : theme.border },
+                      !raceMode && selectedWorkflow === "quick" && { backgroundColor: theme.accentBg },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setRaceMode(false);
+                      setSelectedWorkflow("quick");
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.blankWsTxt,
+                        { color: !raceMode && selectedWorkflow === "quick" ? theme.accent : theme.textMuted },
+                      ]}
+                    >
+                      Quick Chat
+                    </Text>
+                  </Pressable>
+                  {workflows
+                    .filter((w) => w.name !== "quick")
+                    .map((wf) => {
+                      const active = !raceMode && selectedWorkflow === wf.name;
+                      return (
+                        <Pressable
+                          key={wf.name}
+                          style={[
+                            styles.blankWsChip,
+                            { borderColor: active ? theme.accent : theme.border },
+                            active && { backgroundColor: theme.accentBg },
+                          ]}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            setRaceMode(false);
+                            setSelectedWorkflow(wf.name);
+                          }}
+                        >
+                          <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}>
+                            ⑂ {wf.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  {providers.filter((p) => p.available).length >= 2 && (
+                    <Pressable
+                      style={[
+                        styles.blankWsChip,
+                        { borderColor: raceMode ? theme.accent : theme.border },
+                        raceMode && { backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        const next = !raceMode;
+                        setRaceMode(next);
+                        if (next && raceProviders.length < 2) {
+                          setRaceProviders(
+                            providers
+                              .filter((p) => p.available)
+                              .slice(0, 2)
+                              .map((p) => p.id),
+                          );
+                        }
+                      }}
+                    >
+                      <Text style={[styles.blankWsTxt, { color: raceMode ? theme.accent : theme.text }]}>
+                        ⚔ Race Arena
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </>
+            )}
+
+            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+              {!run && raceMode ? `RACE CONTENDERS (${raceProviders.length}/3)` : "PROVIDER"}
+            </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {providers
                 .filter((p) => p.available)
                 .map((p) => {
-                  const active = (selectedProvider || defaultProvider) === p.id;
+                  const active =
+                    !run && raceMode
+                      ? raceProviders.includes(p.id)
+                      : (selectedProvider || defaultProvider) === p.id;
                   return (
                     <Pressable
                       key={p.id}
@@ -1371,7 +1706,8 @@ export function ThreadScreen({
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        setSelectedProvider(p.id);
+                        if (!run && raceMode) toggleRaceProvider(p.id);
+                        else setSelectedProvider(p.id);
                       }}
                     >
                       <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}>
@@ -1381,6 +1717,38 @@ export function ThreadScreen({
                   );
                 })}
             </View>
+
+            {!run && raceMode && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {draftWorkspace !== "home" && (
+                  <Pressable
+                    style={[
+                      styles.blankWsChip,
+                      { borderColor: raceWorktree ? theme.accent : theme.border },
+                      raceWorktree && { backgroundColor: theme.accentBg },
+                    ]}
+                    onPress={() => setRaceWorktree((v) => !v)}
+                  >
+                    <Text style={[styles.blankWsTxt, { color: raceWorktree ? theme.accent : theme.textMuted }]}>
+                      ⎇ Isolated worktrees
+                    </Text>
+                  </Pressable>
+                )}
+                <Pressable
+                  style={[
+                    styles.blankWsChip,
+                    { borderColor: raceAutoVerify ? theme.accent : theme.border },
+                    raceAutoVerify && { backgroundColor: theme.accentBg },
+                  ]}
+                  onPress={() => setRaceAutoVerify((v) => !v)}
+                >
+                  <Text style={[styles.blankWsTxt, { color: raceAutoVerify ? theme.accent : theme.textMuted }]}>
+                    ↻ Auto-verify
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+
             {!run && (
               <>
                 <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
@@ -1911,4 +2279,61 @@ const styles = StyleSheet.create({
   },
   blankIssueKey: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "700" },
   blankIssueTxt: { flex: 1, fontSize: 13, fontWeight: "500" },
+  niriStripBar: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 6,
+  },
+  niriStripContent: {
+    paddingHorizontal: 12,
+    gap: 6,
+    alignItems: "center",
+  },
+  niriColPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    maxWidth: 165,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  niriColTxt: { fontSize: 11.5, fontWeight: "500" },
+  niriColAdd: {
+    width: 26,
+    height: 24,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  raceBar: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  raceBarTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  raceBarTitle: { fontSize: 12, fontWeight: "700" },
+  raceMiniBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  raceMiniTxt: { fontSize: 11, fontWeight: "600" },
+  raceChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  raceChipTxt: { fontSize: 11, fontWeight: "600" },
 });

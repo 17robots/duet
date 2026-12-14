@@ -25,6 +25,7 @@ import { DiffScreen } from "./DiffScreen";
 import { FilesScreen } from "./FilesScreen";
 import { loadPairedHosts, pickReachableUrl, savePairedHosts } from "./hosts";
 import { notifyLocalEvent, registerPushForHost } from "./notifications";
+import { OverviewScreen } from "./OverviewScreen";
 import { TerminalScreen } from "./TerminalScreen";
 import { ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
@@ -33,8 +34,10 @@ import {
   type IssueSummary,
   type PairedHost,
   type ProviderStatus,
+  type RaceEntryResult,
   type RunDetailResponse,
   type RunRecord,
+  type WorkflowFileInfo,
 } from "./types";
 
 type ToolId = "files" | "diff" | "screen" | "terminal";
@@ -70,13 +73,19 @@ function DuetMobileInner() {
 
   // Chat-first state: null openRunId = full-screen blank New Chat ready to type
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const drawerAnim = useRef(new Animated.Value(0)).current;
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [providers, setProviders] = useState<ProviderStatus[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowFileInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = useState("claude");
+  const [raceGroups, setRaceGroups] = useState<Record<string, string[]>>({});
+  const [raceScorecards, setRaceScorecards] = useState<Record<string, RaceEntryResult[]>>({});
+  const [raceVerifying, setRaceVerifying] = useState(false);
+  const [raceAdoptingId, setRaceAdoptingId] = useState("");
   const [workspaces, setWorkspaces] = useState<string[]>(["home"]);
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
@@ -169,12 +178,14 @@ function DuetMobileInner() {
 
   const fetchHostData = useCallback(async (host: PairedHost) => {
     try {
-      const [boot, sync, iss] = await Promise.all([
+      const [boot, sync, iss, wfList] = await Promise.all([
         duetApi.bootstrap(host),
         duetApi.syncState(host).catch(() => null),
         duetApi.issuesList(host).catch(() => null),
+        duetApi.workflows(host).catch(() => null),
       ]);
       setProviders(boot.providers ?? []);
+      setWorkflows(wfList ?? boot.workflows ?? []);
       setDefaultProvider(boot.default_provider || "claude");
       const visibleRuns = (boot.runs ?? []).filter((r) => r.thread_kind !== "subagent");
       setRuns(visibleRuns);
@@ -421,6 +432,7 @@ function DuetMobileInner() {
 
   const startNewThread = async (payload: {
     workspace: string;
+    workflow?: string;
     prompt: string;
     provider: string;
     mode: "default" | "plan" | "auto" | "conductor";
@@ -431,6 +443,7 @@ function DuetMobileInner() {
     const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
     const created = await duetApi.createRun(activeHost, {
       workspace: ws,
+      workflow: payload.workflow || "quick",
       prompt: payload.prompt,
       provider: payload.provider || defaultProvider,
       cwd,
@@ -441,7 +454,96 @@ function DuetMobileInner() {
     setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
     setOpenRunId(created.run.id);
     setActiveTool(null);
+    setOverviewOpen(false);
     closeDrawer();
+  };
+
+  const startRace = async (payload: {
+    workspace: string;
+    prompt: string;
+    providers: string[];
+    useWorktree: boolean;
+    autoVerify: boolean;
+    mode: "default" | "plan" | "auto" | "conductor";
+  }) => {
+    if (!activeHost || payload.providers.length < 2) return;
+    const ws = payload.workspace || "home";
+    const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    const created = await Promise.all(
+      payload.providers.map((prov) =>
+        duetApi.createRun(activeHost, {
+          workspace: ws,
+          workflow: "quick",
+          prompt: payload.prompt,
+          provider: prov,
+          cwd,
+          mode: payload.mode,
+          use_worktree: payload.useWorktree,
+          verify_loop_max: payload.autoVerify ? 2 : 0,
+        }),
+      ),
+    );
+    setDetailsMap((prev) => {
+      const next = { ...prev };
+      for (const r of created) next[r.run.id] = r;
+      return next;
+    });
+    setRuns((prev) => {
+      const newIds = new Set(created.map((r) => r.run.id));
+      return [...created.map((r) => r.run), ...prev.filter((r) => !newIds.has(r.id))];
+    });
+    const gid = `race-${Date.now()}`;
+    setRaceGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
+    if (created[0]) setOpenRunId(created[0].run.id);
+    setActiveTool(null);
+    setOverviewOpen(false);
+    closeDrawer();
+  };
+
+  const handleVerifyRace = async (gid: string) => {
+    if (!activeHost || raceVerifying) return;
+    const ids = raceGroups[gid];
+    if (!ids?.length) return;
+    setRaceVerifying(true);
+    try {
+      const res = await duetApi.raceScorecard(activeHost, ids, true);
+      setRaceScorecards((prev) => ({ ...prev, [gid]: res.entries ?? [] }));
+    } catch {
+      // ignore
+    } finally {
+      setRaceVerifying(false);
+    }
+  };
+
+  const handleAdoptRaceWinner = async (gid: string, winnerRunId: string) => {
+    if (!activeHost || raceAdoptingId) return;
+    const members = raceGroups[gid] ?? [];
+    const losers = members.filter((id) => id !== winnerRunId);
+    const wRun = detailsMap[winnerRunId]?.run ?? runs.find((r) => r.id === winnerRunId);
+    const ws = wRun?.workspace || draftWorkspace || "home";
+    const baseDir = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    setRaceAdoptingId(winnerRunId);
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    try {
+      const res = await duetApi.raceAdopt(activeHost, {
+        winner_run_id: winnerRunId,
+        loser_run_ids: losers,
+        base_dir: baseDir,
+        apply_changes: Boolean(wRun?.worktree_path),
+      });
+      if (res.ok) {
+        const loserSet = new Set(losers);
+        setRuns((prev) => prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true } : r)));
+        setRaceGroups((prev) => {
+          const next = { ...prev };
+          delete next[gid];
+          return next;
+        });
+        void fetchHostData(activeHost);
+      }
+    } finally {
+      setRaceAdoptingId("");
+    }
   };
 
   const filteredRuns = useMemo(() => {
@@ -497,6 +599,46 @@ function DuetMobileInner() {
   }
 
   const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
+  const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
+  const wsColumns = runs.filter(
+    (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === activeStripWs,
+  );
+
+  const glideColumn = (delta: -1 | 1) => {
+    if (wsColumns.length < 2) return;
+    const idx = openRunId ? wsColumns.findIndex((r) => r.id === openRunId) : -1;
+    const nextIdx =
+      idx < 0
+        ? delta > 0
+          ? 0
+          : wsColumns.length - 1
+        : (idx + delta + wsColumns.length) % wsColumns.length;
+    const target = wsColumns[nextIdx];
+    if (target) void openThread(target);
+  };
+
+  let activeRace: {
+    gid: string;
+    runIds: string[];
+    entries: RaceEntryResult[];
+    verifying: boolean;
+    adoptingId: string;
+  } | null = null;
+  if (openRunId) {
+    for (const [gid, ids] of Object.entries(raceGroups)) {
+      if (ids.includes(openRunId)) {
+        activeRace = {
+          gid,
+          runIds: ids,
+          entries: raceScorecards[gid] ?? [],
+          verifying: raceVerifying,
+          adoptingId: raceAdoptingId,
+        };
+        break;
+      }
+    }
+  }
+
   const activeWsForTools =
     activeDetail?.run.workspace && activeDetail.run.workspace !== "home"
       ? activeDetail.run.workspace
@@ -524,8 +666,33 @@ function DuetMobileInner() {
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Main Stage: Active Tool Overlay OR Chat-First Primary View */}
-      {activeTool ? (
+      {/* Main Stage: Niri Overview OR Active Tool Overlay OR Chat-First Primary View */}
+      {overviewOpen ? (
+        <OverviewScreen
+          workspaces={workspaces}
+          runs={runs}
+          activeRunId={openRunId}
+          refreshing={refreshing}
+          onRefresh={() => {
+            setRefreshing(true);
+            void fetchHostData(activeHost).finally(() => setRefreshing(false));
+          }}
+          onSelectRun={(run) => {
+            setOverviewOpen(false);
+            void openThread(run);
+          }}
+          onNewInWorkspace={(ws) => {
+            setOverviewOpen(false);
+            startBlankChat(ws);
+          }}
+          onOpenToolForWorkspace={(ws, tool) => {
+            setSelectedWsFilter(ws);
+            setOverviewOpen(false);
+            setActiveTool(tool);
+          }}
+          onClose={() => setOverviewOpen(false)}
+        />
+      ) : activeTool ? (
         <View style={styles.safe} {...toolBackPan.panHandlers}>
           <View style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
             <Pressable
@@ -619,13 +786,22 @@ function DuetMobileInner() {
           connected={connected}
           detail={activeDetail}
           providers={providers}
+          workflows={workflows}
           defaultProvider={defaultProvider}
           workspaces={workspaces}
+          wsColumns={wsColumns}
           draftWorkspace={draftWorkspace}
           issues={issues}
+          activeRace={activeRace}
           onChangeDraftWorkspace={setDraftWorkspace}
+          onSelectColumn={(r) => void openThread(r)}
+          onGlideColumn={glideColumn}
           onStartNewThread={startNewThread}
+          onStartRace={startRace}
+          onVerifyRace={(gid) => void handleVerifyRace(gid)}
+          onAdoptRaceWinner={(gid, wid) => void handleAdoptRaceWinner(gid, wid)}
           onOpenDrawer={openDrawer}
+          onOpenOverview={() => setOverviewOpen(true)}
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
           onBack={() => startBlankChat()}
@@ -968,6 +1144,20 @@ function DuetMobileInner() {
                 </Pressable>
               ))}
             </View>
+            <Pressable
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                setOverviewOpen(true);
+              }}
+            >
+              <Text style={{ fontSize: 15, color: theme.accent }}>◈</Text>
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Niri Overview (All Workspaces &amp; Columns)
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
             <Pressable
               style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
               onPress={() => {

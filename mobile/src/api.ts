@@ -12,6 +12,8 @@ import type {
   MergeWorktreeResponse,
   PairedHost,
   PrListResponse,
+  RaceAdoptResponse,
+  RaceScorecardResponse,
   RunDetailResponse,
   RunPromptRecord,
   RunRecord,
@@ -19,6 +21,7 @@ import type {
   TerminalInfo,
   UploadResponse,
   VoiceTranscribeResponse,
+  WorkflowFileInfo,
 } from "./types";
 
 async function hostFetch<T>(
@@ -67,12 +70,14 @@ export const duetApi = {
     host: PairedHost,
     payload: {
       workspace: string;
+      workflow?: string;
       prompt: string;
       provider: string;
       model?: string;
       cwd?: string;
       effort?: string;
       mode?: string;
+      use_worktree?: boolean;
       verify_loop_max?: number;
     },
   ) =>
@@ -80,7 +85,7 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify({
         workspace: payload.workspace || "home",
-        workflow: "quick",
+        workflow: payload.workflow || "quick",
         prompt: payload.prompt,
         provider: payload.provider,
         model: payload.model ?? "",
@@ -88,11 +93,30 @@ export const duetApi = {
         parent_run_id: "",
         thread_kind: "main",
         role: "",
-        use_worktree: false,
+        use_worktree: payload.use_worktree ?? false,
         effort: payload.effort ?? "",
         mode: payload.mode ?? "default",
         verify_loop_max: payload.verify_loop_max ?? 0,
       }),
+    }),
+  workflows: (host: PairedHost) => hostFetch<WorkflowFileInfo[]>(host, "/api/workflows"),
+  raceScorecard: (host: PairedHost, runIds: string[], runVerify = false) =>
+    hostFetch<RaceScorecardResponse>(host, "/api/race/scorecard", {
+      method: "POST",
+      body: JSON.stringify({ run_ids: runIds, run_verify: runVerify, command: "" }),
+    }),
+  raceAdopt: (
+    host: PairedHost,
+    payload: {
+      winner_run_id: string;
+      loser_run_ids: string[];
+      base_dir: string;
+      apply_changes: boolean;
+    },
+  ) =>
+    hostFetch<RaceAdoptResponse>(host, "/api/race/adopt", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   steerRun: (
     host: PairedHost,
