@@ -503,12 +503,13 @@ select {
 
 /* Normal Mode: Full-Bleed Horizontal Scrollable Strip */
 .niri-strip {
+  --strip-gap: 12px;
   height: 100%;
   min-width: 0;
   display: flex;
   align-items: stretch;
-  gap: 14px;
-  padding: 12px 24px 28px 4px;
+  gap: var(--strip-gap);
+  padding: 8px 10px 10px 10px;
   overflow-x: auto;
   overflow-y: hidden;
   contain: strict;
@@ -772,20 +773,21 @@ select {
   opacity: 0.95;
 }
 
+/* True viewport-relative Niri column widths (exact 33% / 50% / 67% / 100% of strip inner width) */
 .niri-col.w-narrow {
-  width: clamp(380px, 34vw, 470px);
+  width: max(360px, calc((100% - var(--strip-gap) * 2) / 3));
 }
 .niri-col.w-half {
-  width: clamp(540px, 49vw, 680px);
+  width: max(420px, calc((100% - var(--strip-gap)) / 2));
 }
 .niri-col.w-wide {
-  width: clamp(700px, 68vw, 960px);
+  width: max(560px, calc((100% - var(--strip-gap)) * 2 / 3));
 }
 .niri-col.w-full {
-  width: calc(100vw - 46px);
+  width: 100%;
 }
 
-/* Full-screen chats get a calm, centered T3-style reading column while tool panes stay edge-to-edge */
+/* Centered T3-style reading column for chats while tool panes stay edge-to-edge */
 :root {
   --reading-max-w: 768px;
 }
@@ -795,21 +797,23 @@ select {
 [data-reading-width="wide"] {
   --reading-max-w: 1040px;
 }
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .stream-inner-col,
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .strip-composer-wrap,
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .ribbon-inner-row {
+  max-width: var(--reading-max-w, 768px);
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
 
 /* Niri column gaps setting (`data-gaps`) */
 [data-gaps="compact"] .niri-strip {
-  gap: 6px;
-  padding: 6px 8px 10px 30px;
-}
-[data-gaps="compact"] .niri-col.w-full {
-  width: calc(100vw - 38px);
+  --strip-gap: 6px;
+  padding: 6px 6px 8px 6px;
 }
 [data-gaps="none"] .niri-strip {
-  gap: 0px;
-  padding: 0px 0px 0px 26px;
-}
-[data-gaps="none"] .niri-col.w-full {
-  width: calc(100vw - 26px);
+  --strip-gap: 0px;
+  padding: 0px;
 }
 [data-gaps="none"] .thread-pane {
   border-radius: 0;

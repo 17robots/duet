@@ -3376,19 +3376,37 @@ export function App() {
     }
   };
 
+  const isToolPaneId = (id: string) =>
+    id.startsWith("term-") ||
+    id.startsWith("files-") ||
+    id.startsWith("diff-") ||
+    id.startsWith("preview-") ||
+    id.startsWith("computer-");
+
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = {};
       for (const [ws, cols] of Object.entries(prev)) {
         next[ws] = cols.map((c) => {
           const first = c.runIds[0] || "";
-          const isTool =
-            first.startsWith("term-") ||
-            first.startsWith("files-") ||
-            first.startsWith("diff-") ||
-            first.startsWith("preview-");
           const isSide = Boolean(sideMeta()[first]);
-          if (isTool || isSide) return c;
+          if (isToolPaneId(first) || isSide) return c;
+          return { ...c, width };
+        });
+      }
+      return next;
+    });
+    const cur = focusedColId();
+    if (cur) glideToColumn(cur);
+  };
+
+  const applyWidthToOpenTools = (width: ColumnWidthPreset) => {
+    setColumnsByWs((prev) => {
+      const next: Record<string, NiriColumn[]> = {};
+      for (const [ws, cols] of Object.entries(prev)) {
+        next[ws] = cols.map((c) => {
+          const first = c.runIds[0] || "";
+          if (!isToolPaneId(first)) return c;
           return { ...c, width };
         });
       }
@@ -7611,6 +7629,10 @@ export function App() {
             onApplyWidthToOpenChats={(w) => {
               applyWidthToOpenChats(w);
               showToast(`Resized open chats to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`);
+            }}
+            onApplyWidthToOpenTools={(w) => {
+              applyWidthToOpenTools(w);
+              showToast(`Resized open tools to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`);
             }}
             onSettingsChanged={(s) => {
               setDefaultEffortSetting(s.default_effort || "");

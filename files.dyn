@@ -756,9 +756,10 @@ fn is_tui_editor(name: []const u8) bool {
 fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResponse {
   target := rel_or_abs
   if !bytes.starts_with(target, "/") {
-    pwd := process.environment_or(arena, "PWD", "")
-    if pwd.len > 0 {
-      target = strings.format(arena, "{}/{}", pwd, target)
+    // Use physical kernel CWD (pwd -P) rather than inherited PWD, which systemd leaves pointing at $HOME.
+    cwd := cu_resolve_abs_cwd(arena)
+    if cwd.len > 0 && bytes.starts_with(cwd, "/") {
+      target = strings.format(arena, "{}/{}", cwd, target)
     }
   }
 

@@ -96,6 +96,7 @@ export interface SettingsModalProps {
   onRunTerminalCommand?: (cmd: string) => void;
   onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
   onApplyWidthToOpenChats?: (width: ColumnWidthPreset) => void;
+  onApplyWidthToOpenTools?: (width: ColumnWidthPreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
   onOpenImport?: (category?: "projects" | "threads" | "mcps") => void;
 }
@@ -1184,7 +1185,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       <div>
                         <strong>Default Tool Width</strong>
                         <div class="settings-prov-detail">
-                          Initial width for side-by-side Terminals, Files, Diff/PR, and Preview panes.
+                          Initial width for Terminals, Files, Diff/PR, Preview, and Computer Use panes.
                         </div>
                       </div>
                       <div class="segmented-group">
@@ -1200,6 +1201,18 @@ export function SettingsModal(props: SettingsModalProps) {
                             {w.label}
                           </button>
                         ))}
+                        <Show when={props.onApplyWidthToOpenTools}>
+                          <button
+                            type="button"
+                            class="seg-apply-btn"
+                            title="Resize all open tool panes to this width"
+                            onClick={() =>
+                              props.onApplyWidthToOpenTools?.(props.appearance.defaultToolWidth)
+                            }
+                          >
+                            Apply
+                          </button>
+                        </Show>
                       </div>
                     </div>
 
