@@ -224,7 +224,7 @@ export function SettingsModal(props: SettingsModalProps) {
       const raw = localStorage.getItem("duet.conn.collapsed");
       if (raw) return JSON.parse(raw) as Record<string, boolean>;
     } catch {}
-    return { systemClis: true };
+    return { systemClis: true, languages: true };
   })());
 
   const isSectionCollapsed = (key: string) => {
@@ -664,9 +664,51 @@ export function SettingsModal(props: SettingsModalProps) {
   const missingAgents = createMemo(() =>
     discoveredTools().filter((t) => t.category === "agent" && !t.found),
   );
-  const detectedSystemClis = createMemo(() =>
-    discoveredTools().filter((t) => t.category !== "agent" && t.found),
+  const detectedLanguages = createMemo(() =>
+    discoveredTools().filter((t) => t.category === "lang" && t.found),
   );
+  const detectedSystemClis = createMemo(() =>
+    discoveredTools().filter((t) => t.category !== "agent" && t.category !== "lang" && t.found),
+  );
+
+  const detectedProviderSpec = (dt: DiscoveredTool): { kind: string; command: string; endpoint: string } | null => {
+    if (dt.id === "claude") return { kind: "claude-cli", command: "claude", endpoint: "" };
+    if (dt.id === "codex") return { kind: "codex-cli", command: "codex", endpoint: "" };
+    if (dt.id === "gemini") return { kind: "gemini-cli", command: "gemini", endpoint: "" };
+    if (dt.id === "antigravity") return { kind: "antigravity-cli", command: "agy", endpoint: "" };
+    if (dt.id === "opencode") return { kind: "opencode-cli", command: "opencode", endpoint: "" };
+    if (dt.id === "pi") return { kind: "pi-cli", command: "pi", endpoint: "" };
+    if (dt.id === "ollama") return { kind: "openai-http", command: "", endpoint: "http://127.0.0.1:11434/v1/chat/completions" };
+    return null;
+  };
+
+  const addDetectedAgentAsProvider = async (dt: DiscoveredTool) => {
+    const spec = detectedProviderSpec(dt);
+    if (!spec) return;
+    setSaving(true);
+    try {
+      const res = await api.providerUpsert({
+        id: dt.id,
+        label: dt.name,
+        kind: spec.kind,
+        command: spec.command,
+        endpoint: spec.endpoint,
+        model: "",
+        api_key_env: "",
+        extra_args: [],
+      });
+      if (res.ok) {
+        props.onConfigReloaded(res.default_provider, res.providers);
+        setSaveMsg({ ok: true, text: `Added ${dt.name} to duet.dcf providers.` });
+      } else {
+        setSaveMsg({ ok: false, text: res.error || `Failed to add ${dt.name}` });
+      }
+    } catch (err) {
+      setSaveMsg({ ok: false, text: err instanceof Error ? err.message : "Failed to add provider" });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const connCounts = createMemo(() => {
     const all = connections();
@@ -684,7 +726,7 @@ export function SettingsModal(props: SettingsModalProps) {
       webhook: all.filter((c) => c.kind === "webhook").length,
       issues: (ghOn ? 1 : 0) + (linOn ? 1 : 0) + (glOn ? 1 : 0) + (jrOn ? 1 : 0),
       bridges: (tgOn ? 1 : 0) + (dcOn ? 1 : 0),
-      detected: detectedAgents().length + detectedSystemClis().length,
+      detected: detectedAgents().length + detectedLanguages().length + detectedSystemClis().length,
     };
   });
 
@@ -2195,6 +2237,8 @@ export function SettingsModal(props: SettingsModalProps) {
                               <option value="claude-cli">claude-cli</option>
                               <option value="codex-cli">codex-cli</option>
                               <option value="gemini-cli">gemini-cli</option>
+                              <option value="opencode-cli">opencode-cli</option>
+                              <option value="pi-cli">pi-cli</option>
                               <option value="openai-http">openai-http</option>
                               <option value="mock">mock</option>
                             </select>
@@ -2661,6 +2705,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                           <option value="claude-cli">claude-cli</option>
                                           <option value="codex-cli">codex-cli</option>
                                           <option value="gemini-cli">gemini-cli</option>
+                                          <option value="opencode-cli">opencode-cli</option>
+                                          <option value="pi-cli">pi-cli</option>
                                           <option value="openai-http">openai-http</option>
                                           <option value="mock">mock</option>
                                         </select>
@@ -2805,6 +2851,22 @@ export function SettingsModal(props: SettingsModalProps) {
                                     </button>
                                   </Show>
                                   <Show
+                                    when={
+                                      Boolean(detectedProviderSpec(dt())) &&
+                                      !props.providers.some((p) => p.id === dt().id)
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn accent"
+                                      disabled={saving()}
+                                      title={`Add ${dt().name} to duet.dcf as a runnable provider`}
+                                      onClick={() => void addDetectedAgentAsProvider(dt())}
+                                    >
+                                      + Add Provider
+                                    </button>
+                                  </Show>
+                                  <Show
                                     when={detectedLoginCmd(dt()) && props.onRunTerminalCommand}
                                     fallback={<span class={`conn-badge ${authCls()}`}>{authText()}</span>}
                                   >
@@ -2835,6 +2897,61 @@ export function SettingsModal(props: SettingsModalProps) {
                       </div>
                       </Show>
                     </div>
+
+                    {/* Languages & Toolchains — Go, Rust, Cargo, Zig, Node, Bun, Python, Dyn, DCF, Deck, etc. */}
+                    <Show when={detectedLanguages().length > 0}>
+                      <div class="conn-group">
+                        <button
+                          type="button"
+                          class={`conn-group-head conn-group-toggle ${isSectionCollapsed("languages") ? "collapsed" : ""}`}
+                          onClick={() => toggleConnSection("languages")}
+                        >
+                          <span class="conn-group-title">
+                            <IconChevronDown size={11} class="conn-group-chev" />
+                            <span>Languages &amp; Toolchains</span>
+                          </span>
+                          <span class="conn-group-meta">
+                            {isSectionCollapsed("languages")
+                              ? `${detectedLanguages().map((t) => t.binary || t.name).slice(0, 5).join(" · ")} · ${detectedLanguages().length} ready`
+                              : `${detectedLanguages().length} ready`}
+                          </span>
+                        </button>
+                        <Show when={!isSectionCollapsed("languages")}>
+                          <div class="conn-list-card">
+                            <For each={detectedLanguages()} keyed={(t) => t.id}>
+                              {(dt) => (
+                                <div
+                                  class="conn-row"
+                                  title={[dt().auth_detail, dt().path].filter(Boolean).join(" · ")}
+                                >
+                                  <span class="t-dot ok" />
+                                  <strong class="conn-name">{dt().name}</strong>
+                                  <Show when={dt().version}>
+                                    <span class="conn-ver">v{dt().version}</span>
+                                  </Show>
+                                  <span class="conn-meta mono">{dt().path || dt().auth_detail}</span>
+                                  <div class="conn-actions">
+                                    <Show when={dt().update_available}>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn accent"
+                                        disabled={updatingToolId() === dt().id}
+                                        onClick={() => void updateDiscoveredTool(dt().id)}
+                                      >
+                                        {updatingToolId() === dt().id
+                                          ? "Updating…"
+                                          : `↑ v${dt().latest_version}`}
+                                      </button>
+                                    </Show>
+                                    <span class="conn-badge muted">Local</span>
+                                  </div>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
 
                     {/* System & Dev CLIs — collapsible with the same uniform header */}
                     <Show when={detectedSystemClis().length > 0}>

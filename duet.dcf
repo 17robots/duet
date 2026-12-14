@@ -1,43 +1,55 @@
-// Default duet provider registry & server settings.
-default_provider = claude
+// duet provider registry & server settings.
+default_provider = "antigravity"
 port = 4321
 database = ".duet/duet.sqlite3"
-workflows_dir = workflows
+workflows_dir = "workflows"
 
 providers = [
   {
-    id = claude
+    id = "claude"
     label = "Claude Code"
     kind = claude-cli
-    command = claude
+    command = "claude"
   }
   {
-    id = codex
+    id = "codex"
     label = "Codex CLI"
     kind = codex-cli
-    command = codex
+    command = "codex"
   }
   {
-    id = gemini
+    id = "gemini"
     label = "Gemini CLI"
     kind = gemini-cli
-    command = gemini
+    command = "gemini"
   }
   {
-    id = antigravity
+    id = "antigravity"
     label = "Antigravity"
     kind = antigravity-cli
-    command = agy
+    command = "agy"
   }
   {
-    id = ollama
+    id = "opencode"
+    label = "OpenCode"
+    kind = opencode-cli
+    command = "opencode"
+  }
+  {
+    id = "pi"
+    label = "Pi Agent"
+    kind = pi-cli
+    command = "pi"
+  }
+  {
+    id = "ollama"
     label = "Ollama (Local)"
     kind = openai-http
     endpoint = "http://127.0.0.1:11434/v1/chat/completions"
     model = "qwen2.5-coder:latest"
   }
   {
-    id = mock
+    id = "mock"
     label = "Mock Simulator"
     kind = mock
   }

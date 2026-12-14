@@ -274,21 +274,78 @@ struct ToolCatalogItem {
   mise_name: []const u8,
 }
 
-fn catalog_items() [12]ToolCatalogItem {
-  return [
-    ToolCatalogItem{ id: "claude", name: "Claude Code", category: "agent", binary: "claude", npm_pkg: "@anthropic-ai/claude-code", gh_repo: "", mise_name: "claude-code" },
-    ToolCatalogItem{ id: "codex", name: "Codex CLI", category: "agent", binary: "codex", npm_pkg: "@openai/codex", gh_repo: "", mise_name: "codex" },
-    ToolCatalogItem{ id: "gemini", name: "Gemini CLI", category: "agent", binary: "gemini", npm_pkg: "@google/gemini-cli", gh_repo: "", mise_name: "gemini" },
-    ToolCatalogItem{ id: "antigravity", name: "Antigravity", category: "agent", binary: "agy", npm_pkg: "", gh_repo: "", mise_name: "" },
-    ToolCatalogItem{ id: "opencode", name: "OpenCode", category: "agent", binary: "opencode", npm_pkg: "opencode-ai", gh_repo: "", mise_name: "opencode" },
-    ToolCatalogItem{ id: "pi", name: "Pi Agent", category: "agent", binary: "pi", npm_pkg: "@mariozechner/pi-coding-agent", gh_repo: "", mise_name: "pi" },
-    ToolCatalogItem{ id: "ollama", name: "Ollama", category: "agent", binary: "ollama", npm_pkg: "", gh_repo: "ollama/ollama", mise_name: "ollama" },
-    ToolCatalogItem{ id: "jj", name: "Jujutsu (jj)", category: "vcs", binary: "jj", npm_pkg: "", gh_repo: "jj-vcs/jj", mise_name: "jujutsu" },
-    ToolCatalogItem{ id: "git", name: "Git", category: "vcs", binary: "git", npm_pkg: "", gh_repo: "", mise_name: "" },
-    ToolCatalogItem{ id: "gh", name: "GitHub CLI", category: "vcs", binary: "gh", npm_pkg: "", gh_repo: "cli/cli", mise_name: "gh" },
-    ToolCatalogItem{ id: "dyn", name: "Dyn Compiler", category: "tool", binary: "dyn", npm_pkg: "", gh_repo: "", mise_name: "" },
-    ToolCatalogItem{ id: "dcf", name: "DCF Validator", category: "tool", binary: "dcf", npm_pkg: "", gh_repo: "", mise_name: "" },
-  ]
+fn push_cat(
+  arr: []ToolCatalogItem,
+  idx: *usize,
+  id: []const u8,
+  name: []const u8,
+  category: []const u8,
+  binary: []const u8,
+  npm_pkg: []const u8,
+  gh_repo: []const u8,
+  mise_name: []const u8,
+) {
+  if idx.* >= arr.len { return }
+  arr[idx.*] = ToolCatalogItem{
+    id: id,
+    name: name,
+    category: category,
+    binary: binary,
+    npm_pkg: npm_pkg,
+    gh_repo: gh_repo,
+    mise_name: mise_name,
+  }
+  idx.* += 1
+}
+
+fn catalog_items(arena: *mem.Arena) []ToolCatalogItem {
+  arr := mem.push_array<ToolCatalogItem>(arena, 40)
+  n: usize = 0
+  // Coding Agents (12)
+  push_cat(arr, &n, "claude", "Claude Code", "agent", "claude", "@anthropic-ai/claude-code", "", "claude-code")
+  push_cat(arr, &n, "codex", "Codex CLI", "agent", "codex", "@openai/codex", "", "codex")
+  push_cat(arr, &n, "gemini", "Gemini CLI", "agent", "gemini", "@google/gemini-cli", "", "gemini")
+  push_cat(arr, &n, "antigravity", "Antigravity", "agent", "agy", "", "", "")
+  push_cat(arr, &n, "opencode", "OpenCode", "agent", "opencode", "opencode-ai", "", "opencode")
+  push_cat(arr, &n, "pi", "Pi Agent", "agent", "pi", "@mariozechner/pi-coding-agent", "", "pi")
+  push_cat(arr, &n, "ollama", "Ollama", "agent", "ollama", "", "ollama/ollama", "ollama")
+  push_cat(arr, &n, "cursor-agent", "Cursor CLI", "agent", "cursor-agent", "", "", "")
+  push_cat(arr, &n, "amp", "Amp CLI", "agent", "amp", "@sourcegraph/amp", "", "")
+  push_cat(arr, &n, "goose", "Goose", "agent", "goose", "", "block/goose", "goose")
+  push_cat(arr, &n, "aider", "Aider", "agent", "aider", "", "Aider-AI/aider", "")
+  push_cat(arr, &n, "copilot", "GitHub Copilot CLI", "agent", "copilot", "@github/copilot", "", "")
+  // VCS (3)
+  push_cat(arr, &n, "jj", "Jujutsu (jj)", "vcs", "jj", "", "jj-vcs/jj", "jujutsu")
+  push_cat(arr, &n, "git", "Git", "vcs", "git", "", "", "")
+  push_cat(arr, &n, "gh", "GitHub CLI", "vcs", "gh", "", "cli/cli", "gh")
+  // Languages & Compilers (14)
+  push_cat(arr, &n, "go", "Go", "lang", "go", "", "", "go")
+  push_cat(arr, &n, "rustc", "Rust (rustc)", "lang", "rustc", "", "", "rust")
+  push_cat(arr, &n, "cargo", "Cargo", "lang", "cargo", "", "", "")
+  push_cat(arr, &n, "zig", "Zig", "lang", "zig", "", "", "zig")
+  push_cat(arr, &n, "dyn", "Dyn Compiler", "lang", "dyn", "", "", "")
+  push_cat(arr, &n, "dcf", "DCF Validator", "lang", "dcf", "", "", "")
+  push_cat(arr, &n, "deck", "Deck", "lang", "deck", "", "", "")
+  push_cat(arr, &n, "node", "Node.js", "lang", "node", "", "", "node")
+  push_cat(arr, &n, "bun", "Bun", "lang", "bun", "", "oven-sh/bun", "bun")
+  push_cat(arr, &n, "deno", "Deno", "lang", "deno", "", "denoland/deno", "deno")
+  push_cat(arr, &n, "python3", "Python", "lang", "python3", "", "", "python")
+  push_cat(arr, &n, "uv", "uv", "lang", "uv", "", "astral-sh/uv", "uv")
+  push_cat(arr, &n, "gcc", "GCC", "lang", "gcc", "", "", "")
+  push_cat(arr, &n, "clang", "Clang", "lang", "clang", "", "", "")
+  // Dev & System Tools (11)
+  push_cat(arr, &n, "mise", "mise", "tool", "mise", "", "jdx/mise", "")
+  push_cat(arr, &n, "just", "just", "tool", "just", "", "casey/just", "just")
+  push_cat(arr, &n, "cmake", "CMake", "tool", "cmake", "", "", "cmake")
+  push_cat(arr, &n, "docker", "Docker", "tool", "docker", "", "", "")
+  push_cat(arr, &n, "podman", "Podman", "tool", "podman", "", "", "")
+  push_cat(arr, &n, "kubectl", "kubectl", "tool", "kubectl", "", "", "kubectl")
+  push_cat(arr, &n, "rg", "ripgrep", "tool", "rg", "", "BurntSushi/ripgrep", "ripgrep")
+  push_cat(arr, &n, "fd", "fd", "tool", "fd", "", "sharkdp/fd", "fd")
+  push_cat(arr, &n, "fzf", "fzf", "tool", "fzf", "", "junegunn/fzf", "fzf")
+  push_cat(arr, &n, "jq", "jq", "tool", "jq", "", "jqlang/jq", "jq")
+  push_cat(arr, &n, "tailscale", "Tailscale", "tool", "tailscale", "", "", "")
+  return arr[..n]
 }
 
 fn suggest_update_cmd(arena: *mem.Arena, item: ToolCatalogItem, bin_path: []const u8) []const u8 {
@@ -305,7 +362,7 @@ fn suggest_update_cmd(arena: *mem.Arena, item: ToolCatalogItem, bin_path: []cons
 }
 
 fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) DiscoveryResponse {
-  cat := catalog_items()
+  cat := catalog_items(arena)
   out := mem.push_array<DiscoveredTool>(arena, cat.len)
 
   for item, i in cat {
@@ -319,14 +376,21 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
     ver_raw: []const u8 = ""
     ver: []const u8 = ""
     if found {
-      argv: [2][]const u8 = [path, "--version"]
-      cap := run_lab_cmd(arena, path, argv[..], ".") catch {
-        break process.Captured{}
+      cap := process.Captured{}
+      if bytes.equal(item.id, "go") || bytes.equal(item.id, "zig") || bytes.equal(item.id, "tailscale") {
+        argv_v: [2][]const u8 = [path, "version"]
+        cap = run_lab_cmd(arena, path, argv_v[..], ".") catch { break process.Captured{} }
+      } else if bytes.equal(item.id, "kubectl") {
+        argv_k: [3][]const u8 = [path, "version", "--client"]
+        cap = run_lab_cmd(arena, path, argv_k[..], ".") catch { break process.Captured{} }
+      } else {
+        argv: [2][]const u8 = [path, "--version"]
+        cap = run_lab_cmd(arena, path, argv[..], ".") catch { break process.Captured{} }
       }
       ver_raw = first_line_trimmed(cap.output)
-      if ver_raw.len == 0 { ver_raw = first_line_trimmed(cap.errors) }
+      if ver_raw.len == 0 && cap.exit.code == 0 { ver_raw = first_line_trimmed(cap.errors) }
       ver = extract_semver(arena, ver_raw)
-      if ver.len == 0 { ver = ver_raw }
+      if ver.len == 0 && cap.exit.code == 0 && ver_raw.len <= 32 { ver = ver_raw }
     }
     auth := check_tool_auth(arena, item.id, found, path)
 
@@ -385,7 +449,7 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
 }
 
 fn run_tool_update(eng: *Engine, arena: *mem.Arena, id: []const u8) UpdateToolResponse {
-  cat := catalog_items()
+  cat := catalog_items(arena)
   for item in cat {
     if !bytes.equal(item.id, id) { continue }
     path := discover_binary(arena, item.binary)

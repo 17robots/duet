@@ -19,7 +19,7 @@ providers: [{
   /// Human-readable display label.
   label: string
   /// Adapter implementation kind.
-  kind: claude-cli | codex-cli | gemini-cli | antigravity-cli | openai-http | mock
+  kind: claude-cli | codex-cli | gemini-cli | antigravity-cli | opencode-cli | pi-cli | openai-http | mock
   /// Executable name or path for CLI-backed adapters.
   command: string = ""
   /// Base HTTP endpoint for OpenAI-compatible / Ollama adapters.

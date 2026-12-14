@@ -33,6 +33,18 @@ export const MODEL_OPTIONS: Record<string, ModelChoice[]> = {
     { id: "claude-opus-4-6", label: "Claude Opus 4.6", hint: "Deep" },
     { id: "", label: "Antigravity Default", hint: "CLI default" },
   ],
+  opencode: [
+    { id: "", label: "OpenCode Default", hint: "CLI default" },
+    { id: "anthropic/claude-sonnet-4-6", label: "Claude Sonnet 4.6", hint: "via OpenCode" },
+    { id: "openai/gpt-5.4", label: "GPT-5.4", hint: "via OpenCode" },
+    { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", hint: "via OpenCode" },
+  ],
+  pi: [
+    { id: "", label: "Pi Default", hint: "CLI default" },
+    { id: "anthropic/claude-sonnet-4-6", label: "Claude Sonnet 4.6", hint: "via Pi" },
+    { id: "openai/gpt-5.4", label: "GPT-5.4", hint: "via Pi" },
+    { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", hint: "via Pi" },
+  ],
   ollama: [
     { id: "qwen2.5-coder:latest", label: "Qwen 2.5 Coder", hint: "Local" },
     { id: "llama3.2:latest", label: "Llama 3.2", hint: "Local" },

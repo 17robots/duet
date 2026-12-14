@@ -253,6 +253,14 @@ fn provider_login_cmd(arena: *mem.Arena, kind: []const u8, bin_path: []const u8,
     if exe.len == 0 { exe = "agy" }
     return strings.format(arena, "{} login", exe)
   }
+  if bytes.equal(kind, "opencode-cli") {
+    if exe.len == 0 { exe = "opencode" }
+    return strings.format(arena, "{} auth login", exe)
+  }
+  if bytes.equal(kind, "pi-cli") {
+    if exe.len == 0 { exe = "pi" }
+    return strings.format(arena, "{} auth", exe)
+  }
   return ""
 }
 
@@ -270,7 +278,9 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
     } else if bytes.equal(item.kind, "claude-cli") ||
       bytes.equal(item.kind, "codex-cli") ||
       bytes.equal(item.kind, "gemini-cli") ||
-      bytes.equal(item.kind, "antigravity-cli")
+      bytes.equal(item.kind, "antigravity-cli") ||
+      bytes.equal(item.kind, "opencode-cli") ||
+      bytes.equal(item.kind, "pi-cli")
     {
       found := resolve_cli_provider_bin(arena, item.kind, item.command, item.id)
       login_cmd = provider_login_cmd(arena, item.kind, found, item.command)
@@ -279,6 +289,8 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
       else if bytes.equal(item.kind, "codex-cli") { probe_id = "codex" }
       else if bytes.equal(item.kind, "gemini-cli") { probe_id = "gemini" }
       else if bytes.equal(item.kind, "antigravity-cli") { probe_id = "antigravity" }
+      else if bytes.equal(item.kind, "opencode-cli") { probe_id = "opencode" }
+      else if bytes.equal(item.kind, "pi-cli") { probe_id = "pi" }
       probe := check_tool_auth(arena, probe_id, found.len > 0, found)
       auth_status = probe.status
       if found.len > 0 {

@@ -8,6 +8,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/parse"
 use "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -390,6 +391,152 @@ fn handle_plain_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line
   emit_event(eng, run_id, step_id, "chunk", strings.format(scratch, "{}\n", line))
 }
 
+// Parses one NDJSON line from OpenCode (`opencode run --format json --thinking --auto`).
+fn handle_opencode_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line: []const u8, out: *strings.Builder) {
+  trimmed := bytes.trim(line)
+  if trimmed.len == 0 { return }
+  if trimmed[0] != '{' {
+    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    return
+  }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := json.parse(arena, trimmed) catch {
+    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    return
+  }
+  if !json.is_object(root) { return }
+
+  sid := json_str(root, "sessionID")
+  if sid.len == 0 { sid = json_str(root, "session_id") }
+  if sid.len > 0 { set_run_session_id(eng, run_id, sid) }
+
+  ev_type := json_str(root, "type")
+  part := json.object_get(root, "part")
+  if bytes.equal(ev_type, "text") {
+    txt := json_str(part, "text")
+    if txt.len == 0 { txt = json_str(root, "text") }
+    if txt.len > 0 {
+      strings.push(out, txt)
+      emit_event(eng, run_id, step_id, "chunk", txt)
+    }
+    return
+  }
+  if bytes.equal(ev_type, "reasoning") || bytes.equal(ev_type, "thinking") {
+    th := json_str(part, "text")
+    if th.len == 0 { th = json_str(root, "text") }
+    if th.len > 0 { emit_event(eng, run_id, step_id, "thought", th) }
+    return
+  }
+  if bytes.equal(ev_type, "tool_use") || bytes.equal(ev_type, "tool") {
+    tool_name := json_str(part, "tool")
+    if tool_name.len == 0 { tool_name = json_str(root, "tool") }
+    st := json.object_get(part, "state")
+    inp := json.object_get(st, "input")
+    cmd := json_str(inp, "command")
+    if cmd.len > 0 {
+      emit_event(eng, run_id, step_id, "command", strings.format(arena, "$ {}", cmd))
+    } else if tool_name.len > 0 {
+      title := json_str(st, "title")
+      if title.len > 0 {
+        emit_event(eng, run_id, step_id, "tool", strings.format(arena, "{}: {}", tool_name, title))
+      } else {
+        emit_event(eng, run_id, step_id, "tool", tool_name)
+      }
+    }
+    return
+  }
+  if bytes.equal(ev_type, "step_finish") && json.is_object(part) {
+    toks := json.object_get(part, "tokens")
+    in_t: i64 = 0
+    out_t: i64 = 0
+    if json.is_object(toks) {
+      iv := json.object_get(toks, "input")
+      ov := json.object_get(toks, "output")
+      if iv != nil && iv.text.len > 0 { in_t = parse.value<i64>(iv.text) catch 0 }
+      if ov != nil && ov.text.len > 0 { out_t = parse.value<i64>(ov.text) catch 0 }
+    }
+    if in_t > 0 || out_t > 0 {
+      add_run_usage(eng, run_id, in_t, out_t, 0)
+    }
+  }
+}
+
+// Parses one NDJSON line from Pi Agent (`pi -p --mode json`).
+fn handle_pi_line(eng: *Engine, run_id: []const u8, step_id: []const u8, line: []const u8, out: *strings.Builder) {
+  trimmed := bytes.trim(line)
+  if trimmed.len == 0 { return }
+  if trimmed[0] != '{' {
+    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    return
+  }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  root := json.parse(arena, trimmed) catch {
+    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    return
+  }
+  if !json.is_object(root) { return }
+
+  sid := json_str(root, "sessionId")
+  if sid.len == 0 { sid = json_str(root, "session_id") }
+  if sid.len > 0 { set_run_session_id(eng, run_id, sid) }
+
+  ev_type := json_str(root, "type")
+  if bytes.equal(ev_type, "session") {
+    id_v := json_str(root, "id")
+    if id_v.len > 0 { set_run_session_id(eng, run_id, id_v) }
+    return
+  }
+  if bytes.equal(ev_type, "message_update") {
+    ame := json.object_get(root, "assistantMessageEvent")
+    if json.is_object(ame) {
+      sub := json_str(ame, "type")
+      delta := json_str(ame, "delta")
+      if bytes.equal(sub, "text_delta") && delta.len > 0 {
+        strings.push(out, delta)
+        emit_event(eng, run_id, step_id, "chunk", delta)
+      } else if bytes.equal(sub, "thinking_delta") && delta.len > 0 {
+        emit_event(eng, run_id, step_id, "thought", delta)
+      }
+    }
+    return
+  }
+  if bytes.equal(ev_type, "tool_execution_start") {
+    tname := json_str(root, "toolName")
+    args := json.object_get(root, "args")
+    cmd := json_str(args, "command")
+    if cmd.len > 0 {
+      emit_event(eng, run_id, step_id, "command", strings.format(arena, "$ {}", cmd))
+    } else if tname.len > 0 {
+      p := json_str(args, "path")
+      if p.len > 0 {
+        emit_event(eng, run_id, step_id, "tool", strings.format(arena, "{} {}", tname, p))
+      } else {
+        emit_event(eng, run_id, step_id, "tool", tname)
+      }
+    }
+    return
+  }
+  if bytes.equal(ev_type, "message_end") {
+    msg := json.object_get(root, "message")
+    if json.is_object(msg) {
+      us := json.object_get(msg, "usage")
+      if json.is_object(us) {
+        iv := json.object_get(us, "input")
+        ov := json.object_get(us, "output")
+        in_t: i64 = 0
+        out_t: i64 = 0
+        if iv != nil && iv.text.len > 0 { in_t = parse.value<i64>(iv.text) catch 0 }
+        if ov != nil && ov.text.len > 0 { out_t = parse.value<i64>(ov.text) catch 0 }
+        if in_t > 0 || out_t > 0 {
+          add_run_usage(eng, run_id, in_t, out_t, 0)
+        }
+      }
+    }
+  }
+}
+
 // Reads the current process environment (Linux /proc/self/environ with fallback
 // to common environment variables) so spawned CLIs inherit PATH, HOME, auth, etc.
 fn inherit_environment(arena: *mem.Arena) [][]const u8 {
@@ -444,6 +591,8 @@ enum StreamParser {
   Codex,
   Gemini,
   Antigravity,
+  OpenCode,
+  Pi,
   Plain,
 }
 
@@ -525,6 +674,8 @@ fn run_streaming_process(
           .Codex => handle_codex_line(eng, run_id, step_id, line, &out)
           .Gemini => handle_gemini_line(eng, run_id, step_id, line, &out)
           .Antigravity => handle_antigravity_line(eng, run_id, step_id, line, &out)
+          .OpenCode => handle_opencode_line(eng, run_id, step_id, line, &out)
+          .Pi => handle_pi_line(eng, run_id, step_id, line, &out)
           .Plain => handle_plain_line(eng, run_id, step_id, line, &out)
         }
         strings.clear(&line_buf)
@@ -542,6 +693,8 @@ fn run_streaming_process(
       .Codex => handle_codex_line(eng, run_id, step_id, tail, &out)
       .Gemini => handle_gemini_line(eng, run_id, step_id, tail, &out)
       .Antigravity => handle_antigravity_line(eng, run_id, step_id, tail, &out)
+      .OpenCode => handle_opencode_line(eng, run_id, step_id, tail, &out)
+      .Pi => handle_pi_line(eng, run_id, step_id, tail, &out)
       .Plain => handle_plain_line(eng, run_id, step_id, tail, &out)
     }
   }
@@ -862,6 +1015,98 @@ fn run_antigravity_adapter(
   // Attach prompt directly to `--print=...` so Antigravity never misparses adjacent flags or leading dashes.
   push_arg(args_storage[..], &argc, strings.format(arena, "--print={}", full_prompt))
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Antigravity)
+}
+
+fn run_opencode_adapter(
+  arena: *mem.Arena,
+  eng: *Engine,
+  run_id: []const u8,
+  session_id: []const u8,
+  step: *const StepRecord,
+  prov: *const ProviderConfig,
+  prompt: []const u8,
+  cwd: []const u8,
+) StepOutputResult {
+  exe := resolve_cli_provider_bin(arena, "opencode-cli", prov.command, "opencode")
+  if exe.len == 0 {
+    return StepOutputResult{ ok: false, error: "OpenCode CLI (`opencode`) not found" }
+  }
+  model := step.model
+  if model.len == 0 { model = prov.model }
+
+  full_prompt := prompt
+  if step.system.len > 0 && session_id.len == 0 {
+    full_prompt = strings.format(arena, "{}\n\n{}", step.system, prompt)
+  }
+
+  args_storage: [36][]const u8
+  argc: usize = 0
+  push_arg(args_storage[..], &argc, exe)
+  push_arg(args_storage[..], &argc, "run")
+  push_arg(args_storage[..], &argc, "--format")
+  push_arg(args_storage[..], &argc, "json")
+  push_arg(args_storage[..], &argc, "--thinking")
+  push_arg(args_storage[..], &argc, "--auto")
+  if session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
+    push_arg(args_storage[..], &argc, "--session")
+    push_arg(args_storage[..], &argc, session_id)
+  }
+  if model.len > 0 {
+    push_arg(args_storage[..], &argc, "-m")
+    push_arg(args_storage[..], &argc, model)
+  }
+  for extra in prov.extra_args {
+    if argc + 2 < args_storage.len {
+      push_arg(args_storage[..], &argc, extra)
+    }
+  }
+  push_arg(args_storage[..], &argc, full_prompt)
+  return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .OpenCode)
+}
+
+fn run_pi_adapter(
+  arena: *mem.Arena,
+  eng: *Engine,
+  run_id: []const u8,
+  session_id: []const u8,
+  step: *const StepRecord,
+  prov: *const ProviderConfig,
+  prompt: []const u8,
+  cwd: []const u8,
+) StepOutputResult {
+  exe := resolve_cli_provider_bin(arena, "pi-cli", prov.command, "pi")
+  if exe.len == 0 {
+    return StepOutputResult{ ok: false, error: "Pi CLI (`pi`) not found" }
+  }
+  model := step.model
+  if model.len == 0 { model = prov.model }
+
+  args_storage: [36][]const u8
+  argc: usize = 0
+  push_arg(args_storage[..], &argc, exe)
+  push_arg(args_storage[..], &argc, "-p")
+  push_arg(args_storage[..], &argc, "--mode")
+  push_arg(args_storage[..], &argc, "json")
+  if session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
+    push_arg(args_storage[..], &argc, "--session-id")
+    push_arg(args_storage[..], &argc, session_id)
+  }
+  if step.system.len > 0 {
+    push_arg(args_storage[..], &argc, "--append-system-prompt")
+    push_arg(args_storage[..], &argc, step.system)
+  }
+  if model.len > 0 {
+    push_arg(args_storage[..], &argc, "--model")
+    push_arg(args_storage[..], &argc, model)
+  }
+  for extra in prov.extra_args {
+    if argc + 2 < args_storage.len {
+      push_arg(args_storage[..], &argc, extra)
+    }
+  }
+  push_arg(args_storage[..], &argc, "--")
+  push_arg(args_storage[..], &argc, prompt)
+  return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Pi)
 }
 
 fn run_openai_http_adapter(
@@ -1334,6 +1579,10 @@ fn execute_step_adapter(
     out_res = run_gemini_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt, cwd)
   } else if bytes.equal(prov.kind, "antigravity-cli") {
     out_res = run_antigravity_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "opencode-cli") {
+    out_res = run_opencode_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
+  } else if bytes.equal(prov.kind, "pi-cli") {
+    out_res = run_pi_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
   } else if bytes.equal(prov.kind, "openai-http") {
     out_res = run_openai_http_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt)
   }
