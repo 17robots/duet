@@ -18,7 +18,7 @@
 
 .jump-bottom-btn {
   position: absolute;
-  bottom: 92px;
+  bottom: 12px;
   left: 50%;
   transform: translateX(-50%);
   height: 26px;

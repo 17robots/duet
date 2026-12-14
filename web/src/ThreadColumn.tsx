@@ -787,6 +787,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   let lastStreamSig = -1;
   let lastObservedScrollTop = 0;
   let lastObservedScrollHeight = 0;
+  let lastObservedClientHeight = 0;
   let programmaticScrollUntil = 0;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
@@ -796,6 +797,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     streamRef.scrollTop = streamRef.scrollHeight;
     lastObservedScrollTop = streamRef.scrollTop;
     lastObservedScrollHeight = streamRef.scrollHeight;
+    lastObservedClientHeight = streamRef.clientHeight;
   };
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
@@ -880,12 +882,13 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Keep viewport pinned to bottom whenever inner content grows (e.g. tall screenshots decoding,
-  // live activity peek lines appearing, or HTML cards finishing measurement) while stickBottom is true.
+  // Keep viewport pinned to bottom whenever inner content grows OR outer stream viewport shrinks
+  // (e.g. TaskProgressCard / QueueStrip appearing above composer, tall screenshots decoding,
+  // or live activity peek lines expanding) while stickBottom is true.
   createEffect(
     () => [props.overviewMode, run().id] as const,
     ([isOverview]) => {
-      if (isOverview || !streamInnerRef || typeof ResizeObserver === "undefined") return;
+      if (isOverview || !streamRef || !streamInnerRef || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver(() => {
         if (!streamRef || autoLoadingHistory) return;
         if (stickBottom()) {
@@ -893,6 +896,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         }
       });
       ro.observe(streamInnerRef);
+      ro.observe(streamRef);
       return () => ro.disconnect();
     },
   );
@@ -965,21 +969,25 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!streamRef) return;
     const curTop = streamRef.scrollTop;
     const curHeight = streamRef.scrollHeight;
-    const dist = curHeight - curTop - streamRef.clientHeight;
+    const curClientH = streamRef.clientHeight;
+    const dist = curHeight - curTop - curClientH;
     const atBottom = dist < 72;
 
-    // Ignore passive scroll adjustments caused by programmatic pinning or downward content growth
-    // (such as tall images decoding or live thinking lines expanding) — only unstick when the user
+    // Ignore passive scroll adjustments caused by programmatic pinning, downward content growth,
+    // or outer viewport shrinking (e.g. TaskProgressCard appearing) — only unstick when the user
     // genuinely scrolls upward.
     const inProgrammatic = performance.now() < programmaticScrollUntil;
+    const viewportShrank = curClientH < lastObservedClientHeight - 2;
     const scrolledUpByUser =
       !inProgrammatic &&
       !autoLoadingHistory &&
+      !viewportShrank &&
       curTop < lastObservedScrollTop - 6 &&
       curHeight <= lastObservedScrollHeight + 2;
 
     lastObservedScrollTop = curTop;
     lastObservedScrollHeight = curHeight;
+    lastObservedClientHeight = curClientH;
 
     if (atBottom) {
       if (!stickBottom()) setStickBottom(true);
@@ -987,7 +995,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     } else if (scrolledUpByUser) {
       setStickBottom(false);
     } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
-      // Content grew below while user was pinned at bottom — keep pinned!
+      // Content grew or bottom tray appeared while user was pinned at bottom — keep pinned!
       pinStreamToBottom();
     }
 
@@ -2978,6 +2986,18 @@ export function ThreadPane(props: ThreadPaneProps) {
           </Show>
         </div>
         </div>
+
+        {/* Jump-to-bottom pill anchored cleanly inside stream shell (always above Tasks & Composer) */}
+        <Show when={!stickBottom() && !props.overviewMode}>
+          <button
+            type="button"
+            class={`jump-bottom-btn ${hasUnreadBelow() ? "has-unread" : ""}`}
+            onClick={jumpToBottom}
+            title="Jump to latest"
+          >
+            {hasUnreadBelow() ? "↓ New reply" : "↓ Latest"}
+          </button>
+        </Show>
       </div>
 
       {/* Inline Quick Delegate Bar (opened via /delegate) */}
@@ -3045,18 +3065,6 @@ export function ThreadPane(props: ThreadPaneProps) {
             </button>
           </div>
         </form>
-      </Show>
-
-      {/* Jump-to-bottom pill when user scrolled up */}
-      <Show when={!stickBottom() && !props.overviewMode}>
-        <button
-          type="button"
-          class={`jump-bottom-btn ${hasUnreadBelow() ? "has-unread" : ""}`}
-          onClick={jumpToBottom}
-          title="Jump to latest"
-        >
-          {hasUnreadBelow() ? "↓ New reply" : "↓ Latest"}
-        </button>
       </Show>
 
       {/* Minimal T3 Floating Composer + Queued Follow-ups Strip */}

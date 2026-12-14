@@ -1646,7 +1646,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   overflow: hidden;
-  margin-bottom: 6px;
+  margin: 6px 14px 8px;
 }
 
 .tasks-card.all-done {
