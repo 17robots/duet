@@ -539,6 +539,9 @@ export function App() {
       }
       return next;
     });
+    if (overviewMode()) {
+      scrollOvToTarget(ws);
+    }
   };
   const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
     localStorage.getItem("duet.notify") === "1",
@@ -633,8 +636,10 @@ export function App() {
   const [queuedByRun, setQueuedByRun] = createSignal<Record<string, string[]>>({});
 
   const colElementRefs = new Map<string, HTMLElement>();
+  const ovRibbonRefs = new Map<string, HTMLElement>();
   const ovStripRefs = new Map<string, HTMLDivElement>();
   const ovSlotRefs = new Map<string, HTMLDivElement>();
+  let ovContainerRef: HTMLDivElement | undefined;
   let stripRef: HTMLDivElement | undefined;
   let glideRafId: number | null = null;
   let stripScrollRaf: number | null = null;
@@ -644,6 +649,48 @@ export function App() {
     if (!el) return;
     const step = Math.max(360, Math.round(el.clientWidth * 0.72));
     el.scrollBy({ left: direction * step, behavior: "smooth" });
+  };
+
+  const scrollOvToTarget = (ws: string, colId?: string, instant = false) => {
+    const behavior: ScrollBehavior = instant ? "auto" : "smooth";
+    const runScroll = (attempt = 0) => {
+      const ovEl = ovContainerRef;
+      const ribbonEl = ovRibbonRefs.get(ws);
+      if (!ovEl || !ribbonEl || !ribbonEl.isConnected) {
+        if (attempt < 4) requestAnimationFrame(() => runScroll(attempt + 1));
+        return;
+      }
+      // 1. Scroll the Overview container vertically so this workspace row is cleanly visible
+      const ovRect = ovEl.getBoundingClientRect();
+      const ribRect = ribbonEl.getBoundingClientRect();
+      const relTop = ribRect.top - ovRect.top + ovEl.scrollTop;
+      const padY = 24;
+      const visTop = ovEl.scrollTop;
+      const visBot = visTop + ovEl.clientHeight;
+      if (relTop < visTop + padY || relTop + ribRect.height > visBot - padY) {
+        const targetTop = Math.max(0, relTop - Math.max(padY, (ovEl.clientHeight - ribRect.height) / 2));
+        ovEl.scrollTo({ top: targetTop, behavior });
+      }
+
+      // 2. Scroll the row's horizontal .ov-strip so the focused card is cleanly visible
+      const stripEl = ovStripRefs.get(ws);
+      const cols = columnsByWs()[ws] ?? [];
+      const resolvedColId = colId || focusedColByWs()[ws] || cols[cols.length - 1]?.id || "";
+      const slotEl = resolvedColId ? ovSlotRefs.get(resolvedColId) : undefined;
+      if (stripEl && slotEl && slotEl.isConnected) {
+        const sRect = stripEl.getBoundingClientRect();
+        const cRect = slotEl.getBoundingClientRect();
+        const relLeft = cRect.left - sRect.left + stripEl.scrollLeft;
+        const padX = 24;
+        const visLeft = stripEl.scrollLeft;
+        const visRight = visLeft + stripEl.clientWidth;
+        if (relLeft < visLeft + padX || relLeft + cRect.width > visRight - padX) {
+          const targetLeft = Math.max(0, relLeft - Math.max(padX, (stripEl.clientWidth - cRect.width) / 2));
+          stripEl.scrollTo({ left: targetLeft, behavior });
+        }
+      }
+    };
+    requestAnimationFrame(() => runScroll(0));
   };
 
   const scheduleStripHydrate = () => {
@@ -872,10 +919,13 @@ export function App() {
   });
 
   const glideToColumn = (colId: string) => {
-    requestAnimationFrame(() => {
+    const runGlide = (attempt = 0) => {
       const el = colElementRefs.get(colId);
-      if (!el) return;
       const container = stripRef;
+      if (!el || !el.isConnected || el.offsetWidth === 0) {
+        if (attempt < 5) requestAnimationFrame(() => runGlide(attempt + 1));
+        return;
+      }
       const mode = appearance().centerFocused;
       if (!container) {
         el.scrollIntoView({ behavior: "auto", inline: mode === "always" ? "center" : "nearest", block: "nearest" });
@@ -919,8 +969,19 @@ export function App() {
         animateStripScroll(container, targetLeft, 145);
       }
       scheduleStripHydrate();
-    });
+    };
+    requestAnimationFrame(() => runGlide(0));
   };
+
+  // Auto-scroll Overview to the active workspace row & focused card when opening Overview
+  createEffect(
+    () => overviewMode(),
+    (isOv) => {
+      if (isOv) {
+        scrollOvToTarget(activeWorkspace(), focusedColId(), true);
+      }
+    },
+  );
 
   const focusColumn = (colId: string, ws = activeWorkspace()) => {
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
@@ -932,9 +993,7 @@ export function App() {
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
     } else if (overviewMode()) {
-      requestAnimationFrame(() => {
-        ovSlotRefs.get(colId)?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-      });
+      scrollOvToTarget(ws, colId);
     }
   };
 
@@ -954,9 +1013,7 @@ export function App() {
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
     } else if (overviewMode()) {
-      requestAnimationFrame(() => {
-        ovSlotRefs.get(colId)?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-      });
+      scrollOvToTarget(ws, colId);
     }
   };
 
@@ -2888,8 +2945,11 @@ export function App() {
     ensureWorkspaceRegistered(targetWs);
     setActiveWorkspace(targetWs);
     const cols = columnsByWs()[targetWs] ?? [];
-    if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
-      glideToColumn(focusedColByWs()[targetWs] ?? cols[cols.length - 1].id);
+    const targetColId = focusedColByWs()[targetWs] ?? cols[cols.length - 1]?.id ?? "";
+    if (overviewMode()) {
+      scrollOvToTarget(targetWs, targetColId);
+    } else if (cols.length > 0 && !zenFocusMode() && targetColId) {
+      glideToColumn(targetColId);
     }
   };
 
@@ -3006,6 +3066,9 @@ export function App() {
       next.splice(target, 0, item);
       return next;
     });
+    if (overviewMode()) {
+      scrollOvToTarget(ws);
+    }
   };
 
   const moveFocusedColumnAcrossWorkspace = (delta: -1 | 1) => {
@@ -3035,7 +3098,9 @@ export function App() {
     }
     setActiveWorkspace(targetWs);
     setFocusedColByWs((prev) => ({ ...prev, [targetWs]: col.id }));
-    if (!overviewMode() && !zenFocusMode()) {
+    if (overviewMode()) {
+      scrollOvToTarget(targetWs, col.id);
+    } else if (!zenFocusMode()) {
       glideToColumn(col.id);
     }
   };
@@ -3048,7 +3113,11 @@ export function App() {
         c.id === colId ? { ...c, width: nextWidthFromPresets(c.width, presets) } : c,
       ),
     }));
-    glideToColumn(colId);
+    if (overviewMode()) {
+      scrollOvToTarget(ws, colId);
+    } else {
+      glideToColumn(colId);
+    }
   };
 
   const setColumnWidth = (colId: string, width: ColumnWidthPreset, ws = activeWorkspace()) => {
@@ -3056,7 +3125,11 @@ export function App() {
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, width } : c)),
     }));
-    glideToColumn(colId);
+    if (overviewMode()) {
+      scrollOvToTarget(ws, colId);
+    } else {
+      glideToColumn(colId);
+    }
   };
 
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
@@ -3100,7 +3173,11 @@ export function App() {
       list.splice(target, 0, item);
       return { ...prev, [ws]: list };
     });
-    glideToColumn(colId);
+    if (overviewMode()) {
+      scrollOvToTarget(ws, colId);
+    } else {
+      glideToColumn(colId);
+    }
   };
 
   const dropColumnInto = (targetWs: string, beforeColId?: string) => {
@@ -5731,6 +5808,7 @@ export function App() {
           when={!overviewMode()}
           fallback={
             <div
+              ref={(el) => (ovContainerRef = el)}
               class="niri-overview"
               onMouseDown={(e) => {
                 if (e.target === e.currentTarget) setOverviewMode(false);
@@ -5744,6 +5822,7 @@ export function App() {
                     const isEmpty = () => cols().length === 0;
                     return (
                       <section
+                        ref={(el) => ovRibbonRefs.set(ws(), el)}
                         class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""}`}
                         onDragOver={(e) => {
                           e.preventDefault();
