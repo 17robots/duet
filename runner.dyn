@@ -657,6 +657,9 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     // 2. Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
     check_config_hot_reload(eng, scratch, &last_cfg_hash)
 
+    // 2b. Live-sync active imported threads from T3 Code / OpenCode (every 2s) and Claude / Codex (every 8s).
+    _ = sync_active_imported_runs(eng, scratch, tick % 4 == 0, false)
+
     // 3. Evaluate recurring schedules every ~10 seconds.
     if tick % 5 == 0 {
       scheds := list_schedules(eng, scratch)

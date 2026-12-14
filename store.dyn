@@ -2266,6 +2266,157 @@ fn insert_imported_run_db(
   }
 }
 
+struct SyncCandidateRun {
+  id: []const u8,
+  workspace: []const u8,
+  title: []const u8,
+  cwd: []const u8,
+  session_id: []const u8,
+  external_ref: []const u8,
+  updated_at: i64,
+  archived: bool,
+}
+
+fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usize) []SyncCandidateRun {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  cap := max_count
+  if cap == 0 { cap = 1 }
+  out := mem.push_array<SyncCandidateRun>(arena, cap)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
+            COALESCE(external_ref, ''), updated_at, archived
+     FROM runs
+     WHERE archived = 0 AND external_ref != '' AND status != 'running'
+     ORDER BY updated_at DESC
+     LIMIT ?1`,
+  ) catch { return out[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, #cast(i64, cap)) catch { return out[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < cap {
+    out[cnt] = SyncCandidateRun{
+      id: sqlite.text(arena, &stmt, 0),
+      workspace: sqlite.text(arena, &stmt, 1),
+      title: sqlite.text(arena, &stmt, 2),
+      cwd: sqlite.text(arena, &stmt, 3),
+      session_id: sqlite.text(arena, &stmt, 4),
+      external_ref: sqlite.text(arena, &stmt, 5),
+      updated_at: sqlite.integer(&stmt, 6),
+      archived: sqlite.integer(&stmt, 7) != 0,
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn replace_imported_steps_db(
+  eng: *Engine,
+  run_id: []const u8,
+  title: []const u8,
+  prompt: []const u8,
+  session_id: []const u8,
+  updated_at: i64,
+  steps: []StepRecord,
+) !io.IoErr {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  tx_buf: [64]u8
+  sqlite.execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
+
+  prep_del := sqlite.prepare(
+    eng.db,
+    "DELETE FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'step-%'",
+  ) catch err {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail err
+  }
+  stmt_del := prep_del.statement
+  del_ok := true
+  sqlite.run(&stmt_del, run_id) catch { del_ok = false }
+  sqlite.finalize(&stmt_del)
+  if !del_ok {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail .InvalidInput
+  }
+
+  prep_step := sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
+  ) catch err {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail err
+  }
+  stmt_step := prep_step.statement
+  defer sqlite.finalize(&stmt_step)
+
+  ins_ok := true
+  for step in steps {
+    sqlite.run(
+      &stmt_step,
+      step.run_id,
+      step.step_id,
+      step.title,
+      step.kind,
+      step.provider,
+      step.model,
+      "[]",
+      step.prompt,
+      step.system,
+      step.command,
+      step.status,
+      #cast(i64, 0),
+      #cast(i64, 0),
+      #cast(i64, step.retry_max),
+      #cast(i64, step.attempt),
+      step.output,
+      step.error,
+      step.started_at,
+      step.finished_at,
+      step.seq,
+    ) catch {
+      ins_ok = false
+      break
+    }
+  }
+  if !ins_ok {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail .InvalidInput
+  }
+
+  prep_upd := sqlite.prepare(
+    eng.db,
+    `UPDATE runs
+     SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+         prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
+         session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
+         updated_at = ?4,
+         finished_at = ?4
+     WHERE id = ?5`,
+  ) catch err {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail err
+  }
+  stmt_upd := prep_upd.statement
+  upd_ok := true
+  sqlite.run(&stmt_upd, title, prompt, session_id, updated_at, run_id) catch { upd_ok = false }
+  sqlite.finalize(&stmt_upd)
+  if !upd_ok {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail .InvalidInput
+  }
+
+  sqlite.execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
+}
+
 // ============================================================
 // CONNECT: PAIRED DEVICES, PAIRING CODES & CROSS-DEVICE SYNC
 // ============================================================

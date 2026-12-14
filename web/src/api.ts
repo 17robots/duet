@@ -551,6 +551,23 @@ export const api = {
         provider: payload.provider ?? "",
       }),
     }),
+  syncRun: (runId: string) =>
+    jsonFetch<{
+      ok: boolean;
+      changed: boolean;
+      run_id: string;
+      source: string;
+      step_count: number;
+      detail: string;
+    }>(`/api/runs/${encodeURIComponent(runId)}/sync`, {
+      method: "POST",
+      body: "{}",
+    }),
+  syncAllImported: () =>
+    jsonFetch<{ ok: boolean; synced_count: number; checked_count: number }>("/api/import/sync", {
+      method: "POST",
+      body: "{}",
+    }),
   connectStatus: () => jsonFetch<ConnectStatusResponse>("/api/connect/status"),
   connectPair: () =>
     jsonFetch<ActivePairingCode>("/api/connect/pair", {

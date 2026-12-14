@@ -292,7 +292,19 @@ fn parse_iso_ms(s: []const u8) i64 {
   doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
   days := era * 146097 + doe - 719468
   secs := days * 86400 + hh * 3600 + mm * 60 + ss
-  return secs * 1000
+  ms: i64 = 0
+  if s.len > 20 && s[19] == '.' {
+    mul: i64 = 100
+    j: usize = 20
+    for j < s.len && mul >= 1 {
+      ch := s[j]
+      if ch < '0' || ch > '9' { break }
+      ms += (ch - '0') * mul
+      mul /= 10
+      j += 1
+    }
+  }
+  return secs * 1000 + ms
 }
 
 fn map_external_provider(eng: *Engine, raw_provider: []const u8, raw_model: []const u8) []const u8 {
@@ -2777,5 +2789,321 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
     workspace: info.workspace,
     title: info.title,
     turn_count: turns.len,
+  }
+}
+
+
+// ============================================================
+// 7. LIVE PULL SYNC FOR IMPORTED THREADS
+// ============================================================
+fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id: []const u8) i64 {
+  v2_ok := true
+  prep := sqlite.prepare(
+    db,
+    `SELECT COALESCE(t.updated_at, ''),
+            COALESCE((SELECT MAX(m.updated_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), ''),
+            COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), '')
+     FROM orchestration_v2_projection_threads t
+     WHERE t.thread_id = ?1 LIMIT 1`,
+  ) catch {
+    v2_ok = false
+    break sqlite.Prepared{}
+  }
+  if v2_ok {
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    q_ok := true
+    sqlite.query(&stmt, thread_id) catch { q_ok = false }
+    if q_ok {
+      best: i64 = 0
+      if sqlite.next(&stmt) catch false {
+        t0 := parse_iso_ms(sqlite.text(arena, &stmt, 0))
+        t1 := parse_iso_ms(sqlite.text(arena, &stmt, 1))
+        t2 := parse_iso_ms(sqlite.text(arena, &stmt, 2))
+        best = t0
+        if t1 > best { best = t1 }
+        if t2 > best { best = t2 }
+      }
+      sqlite.done(&stmt)
+      if best > 0 { return best }
+    }
+  }
+  v1_ok := true
+  prep1 := sqlite.prepare(
+    db,
+    `SELECT COALESCE(t.updated_at, ''),
+            COALESCE((SELECT MAX(m.updated_at) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id), '')
+     FROM projection_threads t
+     WHERE t.thread_id = ?1 LIMIT 1`,
+  ) catch {
+    v1_ok = false
+    break sqlite.Prepared{}
+  }
+  if v1_ok {
+    stmt1 := prep1.statement
+    defer sqlite.finalize(&stmt1)
+    q_ok := true
+    sqlite.query(&stmt1, thread_id) catch { q_ok = false }
+    if q_ok {
+      best: i64 = 0
+      if sqlite.next(&stmt1) catch false {
+        t0 := parse_iso_ms(sqlite.text(arena, &stmt1, 0))
+        t1 := parse_iso_ms(sqlite.text(arena, &stmt1, 1))
+        best = t0
+        if t1 > best { best = t1 }
+      }
+      sqlite.done(&stmt1)
+      return best
+    }
+  }
+  return 0
+}
+
+fn sync_imported_run_internal(
+  eng: *Engine,
+  arena: *mem.Arena,
+  run_id: []const u8,
+  ext_ref: []const u8,
+  existing_updated: i64,
+  t3_db: sqlite.Database,
+  t3_db_open: bool,
+  force: bool,
+) SyncRunResponse {
+  colon := bytes.find_byte(ext_ref, ':') catch {
+    return SyncRunResponse{ ok: false, run_id: run_id, detail: "Not a syncable external thread" }
+  }
+  if colon == 0 || colon + 1 >= ext_ref.len {
+    return SyncRunResponse{ ok: false, run_id: run_id, detail: "Invalid external reference" }
+  }
+  source := ext_ref[..colon]
+  external_id := ext_ref[colon + 1..]
+
+  title: []const u8 = ""
+  cwd: []const u8 = "."
+  provider: []const u8 = ""
+  model: []const u8 = ""
+  session_id: []const u8 = ""
+  settled := false
+  settled_at: i64 = 0
+  source_label: []const u8 = source
+  src_latest_ms: i64 = 0
+  empty_turns: []ImportedTurn
+  turns := empty_turns
+  load_ok := false
+
+  if bytes.equal(source, "t3code") {
+    source_label = "T3 Code"
+    local_db: sqlite.Database
+    local_open := false
+    use_db := t3_db
+    has_db := t3_db_open
+    if !has_db {
+      db_path := t3_db_path(arena)
+      if db_path.len > 0 {
+        local_open = true
+        local_db = open_external_sqlite_ro(db_path) catch {
+          local_open = false
+          break local_db
+        }
+        use_db = local_db
+        has_db = local_open
+      }
+    }
+    defer {
+      if local_open { sqlite.close(local_db) }
+    }
+    if !has_db {
+      return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "T3 Code database unavailable" }
+    }
+    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id)
+    if !force && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+      return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
+    }
+    load_ok = true
+    turns = load_t3_thread_turns_with_db(eng, arena, use_db, external_id, &title, &cwd, &provider, &model, &session_id, &settled, &settled_at) catch {
+      load_ok = false
+      break empty_turns
+    }
+  } else if bytes.equal(source, "claude") {
+    source_label = "Claude Code"
+    provider = "claude"
+    session_id = external_id
+    load_ok = true
+    turns = load_claude_thread_turns(arena, external_id, "", &title, &cwd, &model) catch {
+      load_ok = false
+      break empty_turns
+    }
+  } else if bytes.equal(source, "codex") {
+    source_label = "Codex"
+    provider = "codex"
+    session_id = external_id
+    load_ok = true
+    turns = load_codex_thread_turns(arena, external_id, "", &title, &cwd) catch {
+      load_ok = false
+      break empty_turns
+    }
+  } else if bytes.equal(source, "opencode") {
+    source_label = "OpenCode"
+    load_ok = true
+    turns = load_opencode_thread_turns(eng, arena, external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
+      load_ok = false
+      break empty_turns
+    }
+  } else {
+    return SyncRunResponse{ ok: false, run_id: run_id, source: source, detail: "Source does not support live sync" }
+  }
+
+  if !load_ok || turns.len == 0 {
+    return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "No new messages" }
+  }
+
+  now := unix_ms()
+  prov := provider
+  if prov.len == 0 { prov = eng.config.default_provider }
+  if prov.len == 0 { prov = "claude" }
+
+  steps := mem.push_array<StepRecord>(arena, turns.len)
+  empty_needs: [][]const u8
+  latest_step_ts: i64 = src_latest_ms
+  for t, i in turns {
+    step_id := strings.format(arena, "step-{}", i + 1)
+    step_title: []const u8 = "Agent"
+    if i > 0 { step_title = "Reply" }
+    sp := t.provider
+    if sp.len == 0 { sp = prov }
+    sm := t.model
+    if sm.len == 0 { sm = model }
+    st_ts := t.started_at
+    if st_ts == 0 { st_ts = now }
+    fn_ts := t.finished_at
+    if fn_ts == 0 { fn_ts = st_ts }
+    if fn_ts > latest_step_ts { latest_step_ts = fn_ts }
+    steps[i] = StepRecord{
+      run_id: run_id,
+      step_id: step_id,
+      title: step_title,
+      kind: "agent",
+      provider: sp,
+      model: sm,
+      needs: empty_needs,
+      prompt: rewrite_local_markdown_images(arena, t.user_text),
+      status: "completed",
+      output: rewrite_local_markdown_images(arena, t.assistant_text),
+      started_at: st_ts,
+      finished_at: fn_ts,
+      seq: #cast(i64, i + 1),
+    }
+  }
+  if latest_step_ts == 0 { latest_step_ts = now }
+
+  // Compare against currently stored imported steps (step-1..step-N) so identical polls do zero writes.
+  existing_steps := get_run_steps(eng, arena, run_id)
+  imp_cnt: usize = 0
+  for es in existing_steps {
+    if bytes.starts_with(es.step_id, "step-") { imp_cnt += 1 }
+  }
+  changed := imp_cnt != steps.len
+  if !changed {
+    cur_idx: usize = 0
+    for es in existing_steps {
+      if !bytes.starts_with(es.step_id, "step-") { continue }
+      ns := steps[cur_idx]
+      if !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
+        changed = true
+        break
+      }
+      cur_idx += 1
+    }
+  }
+  if !changed {
+    return SyncRunResponse{
+      ok: true,
+      changed: false,
+      run_id: run_id,
+      source: source_label,
+      step_count: steps.len,
+      detail: "Already up to date",
+    }
+  }
+
+  first_prompt := steps[0].prompt
+  replace_imported_steps_db(eng, run_id, title, first_prompt, session_id, latest_step_ts, steps) catch {
+    return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
+  }
+  emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced {} turns from {}", steps.len, source_label))
+  return SyncRunResponse{
+    ok: true,
+    changed: true,
+    run_id: run_id,
+    source: source_label,
+    step_count: steps.len,
+    detail: strings.format(arena, "Synced {} turns from {}", steps.len, source_label),
+  }
+}
+
+fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, force: bool) SyncRunResponse {
+  run := get_run(eng, arena, run_id) catch {
+    return SyncRunResponse{ ok: false, run_id: run_id, detail: "Thread not found" }
+  }
+  if run.external_ref.len == 0 {
+    return SyncRunResponse{ ok: false, run_id: run_id, detail: "Thread is native to Duet (not externally linked)" }
+  }
+  if bytes.equal(run.status, "running") {
+    return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running" }
+  }
+  dummy_db: sqlite.Database
+  return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.updated_at, dummy_db, false, force)
+}
+
+fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: bool, force: bool) SyncAllResponse {
+  candidates := list_active_imported_runs_db(eng, arena, 24)
+  if candidates.len == 0 {
+    return SyncAllResponse{ ok: true, synced_count: 0, checked_count: 0 }
+  }
+
+  t3_db: sqlite.Database
+  t3_db_open := false
+  t3_db_tried := false
+  defer {
+    if t3_db_open { sqlite.close(t3_db) }
+  }
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  synced: usize = 0
+  checked: usize = 0
+  for c in candidates {
+    is_t3 := bytes.starts_with(c.external_ref, "t3code:")
+    is_oc := bytes.starts_with(c.external_ref, "opencode:")
+    is_jsonl := bytes.starts_with(c.external_ref, "claude:") || bytes.starts_with(c.external_ref, "codex:")
+    if !is_t3 && !is_oc && !is_jsonl { continue }
+    if is_jsonl && !include_jsonl && !force { continue }
+
+    if is_t3 && !t3_db_tried {
+      t3_db_tried = true
+      db_path := t3_db_path(arena)
+      if db_path.len > 0 {
+        t3_db_open = true
+        t3_db = open_external_sqlite_ro(db_path) catch {
+          t3_db_open = false
+          break t3_db
+        }
+      }
+    }
+    if is_t3 && !t3_db_open { continue }
+
+    mem.arena_reset(scratch)
+    checked += 1
+    res := sync_imported_run_internal(eng, scratch, c.id, c.external_ref, c.updated_at, t3_db, t3_db_open, force)
+    if res.ok && res.changed {
+      synced += 1
+    }
+  }
+
+  return SyncAllResponse{
+    ok: true,
+    synced_count: synced,
+    checked_count: checked,
   }
 }

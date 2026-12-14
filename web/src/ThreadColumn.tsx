@@ -361,6 +361,7 @@ export interface ThreadPaneProps {
   }) => void;
   onRewind: (opId?: string) => void;
   onResumeRun: (provider?: string, model?: string) => void;
+  onSyncRun?: () => Promise<void> | void;
   onSettleRun: (payload: { note: string; cleanupWorktree: boolean; commitMessage: string }) => Promise<void>;
   onUpdateMeta: (patch: { title?: string; pinned?: boolean }) => void;
   onForkRun: (stepId?: string) => void;
@@ -868,6 +869,16 @@ export function ThreadPane(props: ThreadPaneProps) {
   const sourceAppTag = createMemo(() =>
     importSourceLabel(run().external_ref, run().workflow_name),
   );
+  const canLiveSync = createMemo(() => {
+    const ref = (run().external_ref || "").trim();
+    return (
+      ref.startsWith("t3code:") ||
+      ref.startsWith("claude:") ||
+      ref.startsWith("codex:") ||
+      ref.startsWith("opencode:")
+    );
+  });
+  const [syncingNow, setSyncingNow] = createSignal(false);
 
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [switchProv, setSwitchProv] = createSignal("");
@@ -1312,9 +1323,31 @@ export function ThreadPane(props: ThreadPaneProps) {
             <span>{primaryTag()}</span>
           </span>
           <Show when={sourceAppTag()}>
-            <span class="tp-tag" title={`Imported from ${sourceAppTag()}`}>
-              {sourceAppTag()}
-            </span>
+            <Show
+              when={canLiveSync() && props.onSyncRun}
+              fallback={
+                <span class="tp-tag" title={`Imported from ${sourceAppTag()}`}>
+                  {sourceAppTag()}
+                </span>
+              }
+            >
+              <button
+                type="button"
+                class={`tp-tag live-sync-tag ${syncingNow() ? "syncing" : ""}`}
+                disabled={syncingNow()}
+                title={`Live-synced from ${sourceAppTag()} (auto-checks every 2s) · Click to sync now`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (syncingNow()) return;
+                  setSyncingNow(true);
+                  void Promise.resolve(props.onSyncRun?.()).finally(() => setSyncingNow(false));
+                }}
+              >
+                <span class="live-sync-dot" />
+                <span>{sourceAppTag()}</span>
+                <span class="live-sync-ico">{syncingNow() ? "…" : "↻"}</span>
+              </button>
+            </Show>
           </Show>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>

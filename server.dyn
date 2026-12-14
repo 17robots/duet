@@ -691,6 +691,23 @@ fn api_import_file(response: *http.Response, request: *const http.Request, app: 
   try send_json_value<ImportFileResponse>(response, status, res)
 }
 
+fn api_import_sync_all(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := sync_active_imported_runs(app.eng, arena, true, true)
+  try send_json_value<SyncAllResponse>(response, 200, res)
+}
+
+fn api_run_sync(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  res := sync_imported_run_by_id(app.eng, arena, id, true)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<SyncRunResponse>(response, status, res)
+}
+
 fn api_connect_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1780,7 +1797,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [96]http.Route<ServerApp> = [
+  routes: [98]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1800,6 +1817,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/import/scan", api_import_scan),
     http.post<ServerApp>("/api/import/apply", api_import_apply),
     http.post<ServerApp>("/api/import/file", api_import_file),
+    http.post<ServerApp>("/api/import/sync", api_import_sync_all),
     http.get<ServerApp>("/api/providers", api_providers),
     http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
     http.delete<ServerApp>("/api/providers/:id", api_provider_delete),
@@ -1862,6 +1880,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
     http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
     http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
+    http.post<ServerApp>("/api/runs/:id/sync", api_run_sync),
     http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
     http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
     http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),

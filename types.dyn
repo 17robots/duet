@@ -892,6 +892,21 @@ struct ImportApplyResponse {
   errors: [][]const u8,
 }
 
+struct SyncRunResponse {
+  ok: bool,
+  changed: bool,
+  run_id: []const u8,
+  source: []const u8,
+  step_count: usize,
+  detail: []const u8,
+}
+
+struct SyncAllResponse {
+  ok: bool,
+  synced_count: usize,
+  checked_count: usize,
+}
+
 struct ImportFileRequest {
   filename: []const u8,
   content: []const u8,

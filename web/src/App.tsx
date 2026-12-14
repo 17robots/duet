@@ -2556,6 +2556,10 @@ export function App() {
             scheduleRefresh("");
             return;
           }
+          if (ev.kind === "run_synced") {
+            scheduleRefresh(ev.run_id);
+            return;
+          }
           if (ev.kind === "sync_state") {
             applyRemoteSyncState(ev.text);
             return;
@@ -4908,6 +4912,19 @@ export function App() {
                         .resumeRun(rid(), prov ?? "", mod ?? "")
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
+                    }
+                    onSyncRun={() =>
+                      api
+                        .syncRun(rid())
+                        .then(async (res) => {
+                          if (res.changed) {
+                            await Promise.all([ensureRunDetail(rid(), true), refreshRunsAndUsage()]);
+                            showToast(res.detail || `Synced from ${res.source}`);
+                          } else {
+                            showToast(`${res.source || "Thread"} is up to date`);
+                          }
+                        })
+                        .catch((err) => showError(err instanceof Error ? err.message : "Sync failed"))
                     }
                     onSettleRun={(payload) => settleRunAction(rid(), col().id, ws(), payload)}
                     onUpdateMeta={(patch) => updateRunMetaAction(rid(), patch)}
