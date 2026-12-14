@@ -772,6 +772,18 @@ export function App() {
   });
   const focusedCol = createMemo(() => activeColumns().find((c) => c.id === focusedColId()) ?? null);
 
+  const minimapSlice = createMemo(() => {
+    const all = activeColumns();
+    const maxPills = 24;
+    const fIdx = Math.max(0, all.findIndex((c) => c.id === focusedColId()));
+    if (all.length <= maxPills) {
+      return { cols: all, focusedPos: fIdx, total: all.length, windowed: false };
+    }
+    let start = Math.max(0, fIdx - Math.floor(maxPills / 2));
+    if (start + maxPills > all.length) start = Math.max(0, all.length - maxPills);
+    return { cols: all.slice(start, start + maxPills), focusedPos: fIdx, total: all.length, windowed: true };
+  });
+
   // Determine the Niri insertion index immediately to the right of the currently viewed/focused thread.
   // If the user horizontally scrolled away from the previously focused column, anchor to the column
   // currently centered in the viewport so "+ New" always opens right beside what you're looking at.
@@ -936,7 +948,7 @@ export function App() {
     return s;
   });
 
-  const glideToColumn = (colId: string) => {
+  const glideToColumn = (colId: string, instant = false) => {
     const token = ++glideSeq;
     cancelStripGlide();
     const runGlide = (attempt = 0) => {
@@ -949,9 +961,10 @@ export function App() {
         container.clientWidth === 0 ||
         !el ||
         !el.isConnected ||
+        !container.contains(el) ||
         el.offsetWidth === 0
       ) {
-        if (attempt < 14) requestAnimationFrame(() => runGlide(attempt + 1));
+        if (attempt < 20) requestAnimationFrame(() => runGlide(attempt + 1));
         return;
       }
       const mode = appearance().centerFocused;
@@ -968,7 +981,7 @@ export function App() {
       if (colW >= viewW - pad * 2) {
         // Full-width columns always snap flush & centered into the viewport
         targetLeft = relLeft - (viewW - colW) / 2;
-      } else if (mode === "always") {
+      } else if (mode === "always" || instant) {
         targetLeft = relLeft - (viewW - colW) / 2;
       } else if (mode === "on-overflow") {
         const fits = relLeft >= visLeft + 4 && relLeft + colW <= visRight - 4;
@@ -991,19 +1004,25 @@ export function App() {
         }
       }
       if (targetLeft !== null) {
-        animateStripScroll(container, targetLeft);
+        animateStripScroll(container, targetLeft, instant ? 0 : undefined);
       }
+      setStripScrollTick((t) => t + 1);
       scheduleStripHydrate();
     };
     requestAnimationFrame(() => runGlide(0));
   };
 
-  // Auto-scroll Overview to the active workspace row & focused card when opening Overview
+  // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
+  // and immediately snap the remounted Niri strip back to the chosen column when leaving Overview.
   createEffect(
     () => overviewMode(),
-    (isOv) => {
+    (isOv, prevOv) => {
       if (isOv) {
+        colElementRefs.clear();
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
+      } else if (prevOv && !zenFocusMode()) {
+        const cur = focusedColId();
+        if (cur) glideToColumn(cur, true);
       }
     },
   );
@@ -1019,8 +1038,21 @@ export function App() {
     },
   );
 
+  const selectOverviewColumn = (targetWs: string, targetColId: string) => {
+    setActiveWorkspace(targetWs);
+    setFocusedColByWs((prev) => ({ ...prev, [targetWs]: targetColId }));
+    setZenFocusMode(false);
+    setOverviewMode(false);
+    const targetCol = (columnsByWs()[targetWs] ?? []).find((c) => c.id === targetColId);
+    if (targetCol && !targetCol.collapsed) {
+      const activeId = targetCol.runIds[targetCol.activePane] ?? targetCol.runIds[0];
+      if (activeId) markRunRead(activeId);
+    }
+    glideToColumn(targetColId, true);
+  };
+
   const focusColumn = (colId: string, ws = activeWorkspace(), forceGlide = false) => {
-    const alreadyFocused = ws === activeWorkspace() && focusedColByWs()[ws] === colId;
+    const alreadyFocused = focusedColByWs()[ws] === colId;
     if (!alreadyFocused) {
       setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     }
@@ -3315,8 +3347,11 @@ export function App() {
             }
             if (e.key === "Enter") {
               e.preventDefault();
-              setOverviewMode(false);
-              if (ovIdx >= 0) focusColumn(ovCols[ovIdx].id, activeWorkspace());
+              if (ovIdx >= 0) {
+                selectOverviewColumn(activeWorkspace(), ovCols[ovIdx].id);
+              } else {
+                setOverviewMode(false);
+              }
               return;
             }
             if (e.key === "s" && !e.shiftKey) {
@@ -6965,9 +7000,7 @@ export function App() {
                                     dropColumnInto(ws(), col().id);
                                   }}
                                   onClick={() => {
-                                    setActiveWorkspace(ws());
-                                    setOverviewMode(false);
-                                    focusColumn(col().id, ws());
+                                    selectOverviewColumn(ws(), col().id);
                                   }}
                                 >
                                   <div
@@ -7393,83 +7426,68 @@ export function App() {
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
             <Show when={activeColumns().length > 1}>
-              {(() => {
-                const minimapSlice = createMemo(() => {
-                  const all = activeColumns();
-                  const maxPills = 24;
-                  if (all.length <= maxPills) {
-                    return { cols: all, focusedPos: Math.max(0, all.findIndex((c) => c.id === focusedColId())), total: all.length, windowed: false };
-                  }
-                  const fIdx = Math.max(0, all.findIndex((c) => c.id === focusedColId()));
-                  let start = Math.max(0, fIdx - Math.floor(maxPills / 2));
-                  if (start + maxPills > all.length) start = Math.max(0, all.length - maxPills);
-                  return { cols: all.slice(start, start + maxPills), focusedPos: fIdx, total: all.length, windowed: true };
-                });
-                return (
-                  <div class="floating-minimap">
-                    <Show when={minimapSlice().windowed}>
+              <div class="floating-minimap">
+                <Show when={minimapSlice().windowed}>
+                  <button
+                    type="button"
+                    class="mini-counter-pill"
+                    title="Browse & filter all threads in this workspace"
+                    onClick={() => {
+                      setSettledTab("working");
+                      setSettledDrawerOpen((v) => !v);
+                    }}
+                  >
+                    {minimapSlice().focusedPos + 1} / {minimapSlice().total}
+                  </button>
+                </Show>
+                <For each={minimapSlice().cols} keyed={(c) => c.id}>
+                  {(col) => {
+                    const firstId = () => col().runIds[0];
+                    const run = () =>
+                      detailsMap()[firstId()]?.run ?? runsById().get(firstId());
+                    const status = () => columnPrimaryStatus(col());
+                    const title = () => {
+                      const id = firstId();
+                      if (id?.startsWith("files-")) return "Files";
+                      if (id?.startsWith("diff-")) return "PR & Diff";
+                      if (id?.startsWith("preview-")) return "Preview";
+                      if (id?.startsWith("term-")) return "Terminal";
+                      return (
+                        (run()?.title || "").trim() ||
+                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                      );
+                    };
+                    return (
                       <button
                         type="button"
-                        class="mini-counter-pill"
-                        title="Browse & filter all threads in this workspace"
-                        onClick={() => {
-                          setSettledTab("working");
-                          setSettledDrawerOpen((v) => !v);
+                        draggable="true"
+                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
+                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
+                        onClick={() => focusColumn(col().id, activeWorkspace(), true)}
+                        onDragStart={(e) => {
+                          setStripDragColId(col().id);
+                          e.dataTransfer?.setData("text/plain", col().id);
                         }}
-                      >
-                        {minimapSlice().focusedPos + 1} / {minimapSlice().total}
-                      </button>
-                    </Show>
-                    <For each={minimapSlice().cols} keyed={(c) => c.id}>
-                      {(col) => {
-                        const firstId = () => col().runIds[0];
-                        const run = () =>
-                          detailsMap()[firstId()]?.run ?? runsById().get(firstId());
-                        const status = () => columnPrimaryStatus(col());
-                        const title = () => {
-                          const id = firstId();
-                          if (id?.startsWith("files-")) return "Files";
-                          if (id?.startsWith("diff-")) return "PR & Diff";
-                          if (id?.startsWith("preview-")) return "Preview";
-                          if (id?.startsWith("term-")) return "Terminal";
-                          return (
-                            (run()?.title || "").trim() ||
-                            cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
-                          );
-                        };
-                        return (
-                          <button
-                            type="button"
-                            draggable="true"
-                            class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
-                            title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
-                            onClick={() => focusColumn(col().id, activeWorkspace(), true)}
-                            onDragStart={(e) => {
-                              setStripDragColId(col().id);
-                              e.dataTransfer?.setData("text/plain", col().id);
-                            }}
-                            onDragOver={(e) => {
-                              if (!stripDragColId() || stripDragColId() === col().id) return;
-                              e.preventDefault();
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
-                              setStripDragColId(null);
-                              setStripDropTargetId(null);
-                              if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
-                            }}
-                            onDragEnd={() => {
-                              setStripDragColId(null);
-                              setStripDropTargetId(null);
-                            }}
-                          />
-                        );
-                      }}
-                    </For>
-                  </div>
-                );
-              })()}
+                        onDragOver={(e) => {
+                          if (!stripDragColId() || stripDragColId() === col().id) return;
+                          e.preventDefault();
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
+                          setStripDragColId(null);
+                          setStripDropTargetId(null);
+                          if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
+                        }}
+                        onDragEnd={() => {
+                          setStripDragColId(null);
+                          setStripDropTargetId(null);
+                        }}
+                      />
+                    );
+                  }}
+                </For>
+              </div>
             </Show>
             {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
             <Show when={minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0}>

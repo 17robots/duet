@@ -322,6 +322,38 @@ async function run() {
       newErrs === 0 && (threadHydrate.skipped || (threadHydrate.hydratedCount > 0 && threadHydrate.turns > 0)),
       JSON.stringify({ ...threadHydrate, newPageErrors: newErrs }),
     );
+
+    // 9. Overview selection switches & scrolls to off-screen column + updates bottom minimap
+    const ovSwitch = await cdp.eval(`
+      const newBtn = [...document.querySelectorAll("header button")].find((b) => (b.textContent || "").trim().includes("New"));
+      for (let i = 0; i < 4; i++) { newBtn?.click(); await new Promise((r) => setTimeout(r, 100)); }
+      await new Promise((r) => setTimeout(r, 250));
+      // Open Overview, pick slot 0
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 220));
+      const slots1 = [...document.querySelectorAll(".ov-ribbon.active .ov-window-slot")];
+      slots1[0]?.click();
+      await new Promise((r) => setTimeout(r, 350));
+      // Open Overview again, pick the LAST off-screen slot
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 220));
+      const slots2 = [...document.querySelectorAll(".ov-ribbon.active .ov-window-slot")];
+      const lastIdx = slots2.length - 1;
+      slots2[lastIdx]?.click();
+      await new Promise((r) => setTimeout(r, 400));
+      const strip = document.querySelector(".niri-strip");
+      const focusedCol = document.querySelector(".niri-col.focused");
+      const sRect = strip?.getBoundingClientRect();
+      const fRect = focusedCol?.getBoundingClientRect();
+      const inView = !!(sRect && fRect && fRect.right > sRect.left + 80 && fRect.left < sRect.right - 80);
+      const miniFocused = [...document.querySelectorAll(".floating-minimap .mini-bar")].findIndex((b) => b.classList.contains("focused"));
+      return { lastIdx, stripScrollLeft: Math.round(strip?.scrollLeft ?? -1), inView, miniFocused };
+    `);
+    record(
+      "overview_select_scrolls_and_updates_minimap",
+      ovSwitch.inView && ovSwitch.miniFocused === ovSwitch.lastIdx && ovSwitch.stripScrollLeft > 0,
+      JSON.stringify(ovSwitch),
+    );
   } finally {
     cdp?.close();
     try {
