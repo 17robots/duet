@@ -34,6 +34,9 @@ export type KeybindActionId =
   | "openComputerUse"
   | "openLab"
   | "openThread"
+  | "toggleVerticalTabs"
+  | "toggleRail"
+  | "toggleTopbar"
   | "toggleFocus"
   | "toggleOverview"
   | "openPalette"
@@ -99,8 +102,11 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
   { id: "openPreview", group: "Open & Views", label: "Open Dev Preview", defaultChord: "Alt+V" },
   { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
-  { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+B" },
+  { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+Shift+E" },
   { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
+  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Vertical Tabs sidebar", defaultChord: "Mod+B" },
+  { id: "toggleRail", group: "Open & Views", label: "Toggle Left Workspace Rail", defaultChord: "Alt+B" },
+  { id: "toggleTopbar", group: "Open & Views", label: "Toggle Top Chrome Bar", defaultChord: "Alt+Shift+B" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
   { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },

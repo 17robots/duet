@@ -574,8 +574,9 @@ export function CommandPalette(props: CommandPaletteProps) {
             {
               id: "act-settled-drawer",
               group: "Actions",
-              title: "Open Working & Settled Drawer",
+              title: "Toggle Vertical Tabs Sidebar",
               sub: "Browse active threads, settled history, pin/restore, or sweep finished",
+              shortcut: "Ctrl+B",
               run: () => {
                 props.onClose();
                 props.onOpenSettledDrawer?.();

@@ -3290,6 +3290,22 @@ export function App() {
           else triggerOpenThread("", "all");
           return;
         }
+        if (matchChord(e, kb.toggleVerticalTabs)) {
+          e.preventDefault();
+          if (settledDrawerOpen()) {
+            if (vtabsPinned()) {
+              setVtabsPinned(false);
+              try {
+                localStorage.setItem("duet.ui.vtabsPinned", "0");
+              } catch {}
+            }
+            setSettledDrawerOpen(false);
+          } else {
+            setSettledTab("all");
+            setSettledDrawerOpen(true);
+          }
+          return;
+        }
         if (e.key === "Escape") {
           if (openThreadOpen()) {
             setOpenThreadOpen(false);
@@ -3481,10 +3497,10 @@ export function App() {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.shiftKey && e.key.toLowerCase() === "b") {
+        } else if (matchChord(e, kb.toggleTopbar)) {
           e.preventDefault();
           toggleTopbarHidden();
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+        } else if (matchChord(e, kb.toggleRail)) {
           e.preventDefault();
           toggleRailHidden();
         } else if (matchChord(e, kb.toggleFocus)) {
@@ -6028,7 +6044,7 @@ export function App() {
           <button
             type="button"
             class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}
-            title="Toggle vertical thread tabs (search active & prior threads)"
+            title={`Toggle vertical thread tabs (${formatChord(keybinds().toggleVerticalTabs)})`}
             onClick={(e) => {
               e.stopPropagation();
               setNewMenuOpen(false);
@@ -6656,6 +6672,22 @@ export function App() {
                           type="button"
                           class="menu-row"
                           onClick={() => {
+                            setSettledTab("all");
+                            setSettledDrawerOpen((v) => !v);
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">☰</span>
+                          <span class="menu-row-label">
+                            {settledDrawerOpen() ? "Hide Vertical Tabs" : "Show Vertical Tabs"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">{formatChord(keybinds().toggleVerticalTabs)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
                             toggleRailHidden();
                             setLayoutMenuOpen(false);
                           }}
@@ -6665,7 +6697,7 @@ export function App() {
                             {railHidden() ? "Show Left Workspace Rail" : "Hide Left Workspace Rail"}
                           </span>
                           <span class="spacer" />
-                          <span class="kbd">Alt+B</span>
+                          <span class="kbd">{formatChord(keybinds().toggleRail)}</span>
                         </button>
                         <button
                           type="button"
@@ -6680,7 +6712,7 @@ export function App() {
                             {topbarHidden() ? "Pin Top Bar" : "Hide Top Bar"}
                           </span>
                           <span class="spacer" />
-                          <span class="kbd">Alt+Shift+B</span>
+                          <span class="kbd">{formatChord(keybinds().toggleTopbar)}</span>
                         </button>
                         <button
                           type="button"
