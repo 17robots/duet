@@ -371,12 +371,13 @@ function DuetMobileInner() {
         const patchDetailWithEvent = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
           cur: T,
         ): T | null => {
-          const hasEv = cur.events.some((e) => e.id === ev.id);
-          const nextEvents = hasEv ? cur.events : [...cur.events, ev];
+          const isChunk = ev.kind === "chunk";
+          const hasEv = !isChunk && cur.events.some((e) => e.id === ev.id);
+          const nextEvents = isChunk || hasEv ? cur.events : [...cur.events, ev];
           let nextRun = cur.run;
           let nextSteps = cur.steps;
 
-          if (ev.kind === "chunk" && ev.step_id) {
+          if (isChunk && ev.step_id) {
             nextSteps = cur.steps.map((s) =>
               s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
             );

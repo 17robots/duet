@@ -3106,6 +3106,7 @@ export function App() {
       // Coalesce high-frequency streaming SSE events on native vsync (requestAnimationFrame)
       // so token streaming & UI updates run at the monitor's exact refresh rate (60/120/144/240Hz).
       const pendingStreamByRun = new Map<string, EventRecord[]>();
+      const seenChunkEventIds = new Set<number>();
       let streamFlushRaf: number | null = null;
       let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -3130,14 +3131,19 @@ export function App() {
           const fresh: EventRecord[] = [];
           const chunkDeltas = new Map<string, string>();
           for (const ev of incoming) {
+            if (ev.kind === "chunk") {
+              if (ev.step_id) {
+                chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
+              }
+              continue;
+            }
             if (ev.id <= lastExistingId && events.some((e) => e.id === ev.id)) continue;
             fresh.push(ev);
-            if (ev.kind === "chunk" && ev.step_id) {
-              chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
-            }
           }
-          if (fresh.length === 0) return null;
-          const nextEvents = events.concat(fresh);
+          if (fresh.length === 0 && chunkDeltas.size === 0) return null;
+          // Preserve exact events[] array reference on pure token chunks so eventsByStep /
+          // htmlRendersByStep / latestTasks / ActivityWindow never re-scan on streamed tokens.
+          const nextEvents = fresh.length > 0 ? events.concat(fresh) : events;
           const nextSteps =
             chunkDeltas.size > 0
               ? steps.map((s) => {
@@ -3185,6 +3191,11 @@ export function App() {
       };
 
       const enqueueStreamEvent = (ev: EventRecord) => {
+        if (ev.kind === "chunk") {
+          if (seenChunkEventIds.has(ev.id)) return;
+          seenChunkEventIds.add(ev.id);
+          if (seenChunkEventIds.size > 4096) seenChunkEventIds.clear();
+        }
         const list = pendingStreamByRun.get(ev.run_id);
         if (list) list.push(ev);
         else pendingStreamByRun.set(ev.run_id, [ev]);

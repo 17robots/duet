@@ -510,4 +510,18 @@ fn test_instant_sse_sync_payloads() {
   }
   testing.expect(bytes.equal(after_steer.status, "running"), "append_steer_step must immediately flip run status to running")
   testing.expect(!after_steer.archived, "append_steer_step must immediately unarchive settled run")
+
+  // Verify in-memory SSE event ring serves chunk tokens with 0 SQLite writes and survives >512 wraparound
+  base_id := eng.last_event_id
+  for i in 0..600 {
+    emit_event(eng, rid, sid, "chunk", "tok")
+  }
+  tail := get_events_after(eng, arena, eng.last_event_id - 10, 20)
+  testing.expect(tail.len == 10 && bytes.equal(tail[9].kind, "chunk"), "SSE ring should serve latest 10 chunk events after wraparound")
+  testing.expect(eng.last_event_id == base_id + 600, "monotonic event id should advance across 600 in-memory chunks")
+  // Confirm zero chunk rows were written to SQLite
+  db_evs := get_run_events(eng, arena, rid, 0, 50)
+  for de in db_evs {
+    testing.expect(!bytes.equal(de.kind, "chunk"), "ephemeral chunk tokens must never be persisted to SQLite")
+  }
 }

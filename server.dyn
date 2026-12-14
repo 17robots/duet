@@ -73,7 +73,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
     default_provider: app.eng.config.default_provider,
     port: app.eng.config.port,
     providers: detect_all_providers(app.eng, arena),
-    workflows: list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema),
+    workflows: list_workflows_cached(app.eng, arena),
     runs: list_runs(app.eng, arena, 1000),
   }
   try send_json_value<BootstrapResponse>(response, 200, payload)
@@ -82,6 +82,11 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
 fn api_providers(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  raw := get_providers_cached_json(app.eng, arena)
+  if raw.len > 0 {
+    try http.json(response, 200, raw)
+    return
+  }
   providers := detect_all_providers(app.eng, arena)
   try send_json_value<[]ProviderStatus>(response, 200, providers)
 }
@@ -350,7 +355,12 @@ fn api_config_open(response: *http.Response, request: *const http.Request, app: 
 fn api_workflows(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  wfs := list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema)
+  raw := get_workflows_cached_json(app.eng, arena)
+  if raw.len > 0 {
+    try http.json(response, 200, raw)
+    return
+  }
+  wfs := list_workflows_cached(app.eng, arena)
   try send_json_value<[]WorkflowFileInfo>(response, 200, wfs)
 }
 
@@ -1428,6 +1438,7 @@ fn api_workflows_save(response: *http.Response, request: *const http.Request, ap
     return
   }
   res := save_workflow_file(arena, app.eng.config.workflows_dir, app.eng.workflow_schema, req)
+  if res.ok { invalidate_workflows_cache(app.eng) }
   try send_json_value<SaveWorkflowResponse>(response, 200, res)
 }
 
@@ -1440,6 +1451,7 @@ fn api_workflows_delete(response: *http.Response, request: *const http.Request, 
     return
   }
   ok := delete_workflow_file(arena, app.eng.config.workflows_dir, name)
+  if ok { invalidate_workflows_cache(app.eng) }
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok, run_id: "" })
 }
 

@@ -184,6 +184,64 @@ fn list_workflows(arena: *mem.Arena, dir_path: []const u8, schema_path: []const 
   return result
 }
 
+fn list_workflows_cached(eng: *Engine, arena: *mem.Arena) []WorkflowFileInfo {
+  now := unix_ms()
+  sync.lock(&eng.workflows_lock)
+  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache_json.len > 0 {
+    cached := strings.clone(arena, eng.workflows_cache_json)
+    sync.unlock(&eng.workflows_lock)
+    parsed := json.unmarshal<[]WorkflowFileInfo>(arena, cached) catch {
+      return list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+    }
+    return parsed
+  }
+  sync.unlock(&eng.workflows_lock)
+
+  fresh := list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+  sync.lock(&eng.workflows_lock)
+  if eng.workflows_cache_arena != nil {
+    mem.arena_reset(eng.workflows_cache_arena)
+    encoded: []const u8 = json.marshal<[]WorkflowFileInfo>(eng.workflows_cache_arena, fresh) catch ""
+    if encoded.len > 0 {
+      eng.workflows_cache_json = encoded
+      eng.workflows_cache_at = unix_ms()
+    }
+  }
+  sync.unlock(&eng.workflows_lock)
+  return fresh
+}
+
+fn get_workflows_cached_json(eng: *Engine, arena: *mem.Arena) []const u8 {
+  now := unix_ms()
+  sync.lock(&eng.workflows_lock)
+  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache_json.len > 0 {
+    cached := strings.clone(arena, eng.workflows_cache_json)
+    sync.unlock(&eng.workflows_lock)
+    return cached
+  }
+  sync.unlock(&eng.workflows_lock)
+  _ = list_workflows_cached(eng, arena)
+  sync.lock(&eng.workflows_lock)
+  out := strings.clone(arena, eng.workflows_cache_json)
+  sync.unlock(&eng.workflows_lock)
+  return out
+}
+
+fn find_workflow_by_name_cached(eng: *Engine, arena: *mem.Arena, name: []const u8) WorkflowDef!io.IoErr {
+  if fs.exists(name) {
+    direct := load_workflow_file(arena, name, eng.workflow_schema)
+    if direct.valid { return direct.workflow }
+    fail .InvalidInput
+  }
+  all := list_workflows_cached(eng, arena)
+  for item in all {
+    if item.valid && bytes.equal(item.workflow.name, name) {
+      return item.workflow
+    }
+  }
+  fail .NotFound
+}
+
 fn find_workflow_by_name(arena: *mem.Arena, dir_path: []const u8, schema_path: []const u8, name: []const u8) WorkflowDef!io.IoErr {
   if fs.exists(name) {
     direct := load_workflow_file(arena, name, schema_path)

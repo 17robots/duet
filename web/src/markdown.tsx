@@ -71,10 +71,35 @@ function splitSegments(source: string): Segment[] {
   let i = 0;
 
   const flushProse = () => {
-    const joined = prose.join("\n").trim();
-    if (joined.length > 0) {
-      out.push({ kind: "markdown", text: joined });
+    if (prose.length === 0) return;
+    // Split completed top-level paragraphs on blank lines so during live streaming
+    // every finished paragraph hits proseHtmlCache in O(1) while only the final
+    // growing paragraph re-parses (eliminates O(N^2) marked + DOMPurify work).
+    let chunk: string[] = [];
+    const emitChunk = () => {
+      const joined = chunk.join("\n").trim();
+      if (joined.length > 0) {
+        out.push({ kind: "markdown", text: joined });
+      }
+      chunk = [];
+    };
+    for (let j = 0; j < prose.length; j++) {
+      const line = prose[j];
+      if (line.trim().length === 0) {
+        // Keep loose lists/indented continuations inside the same markdown block
+        let k = j + 1;
+        while (k < prose.length && prose[k].trim().length === 0) k++;
+        const nextLine = k < prose.length ? prose[k] : "";
+        const continuesList = /^(\s*(?:[-*+]|\d+\.)\s|\s{2,})/.test(nextLine);
+        if (!continuesList && chunk.length > 0) {
+          emitChunk();
+          j = k - 1;
+          continue;
+        }
+      }
+      chunk.push(line);
     }
+    emitChunk();
     prose = [];
   };
 
@@ -418,6 +443,7 @@ function SvgPreview(props: { code: string }) {
 function CodeBlock(props: {
   lang: string;
   text: string;
+  closed?: boolean;
   onRunInTerminal?: (cmd: string) => void;
 }) {
   const [copied, setCopied] = createSignal(false);
@@ -442,6 +468,8 @@ function CodeBlock(props: {
   };
 
   const highlightedHtml = createMemo(() => {
+    // Skip O(N^2) syntax highlighting on every token while a code fence is still streaming
+    if (props.closed === false) return "";
     if (!hlReady() || !cachedHl) return "";
     return cachedHl.highlightCode(props.text, props.lang);
   });
@@ -643,6 +671,7 @@ export function RichText(props: {
                                 <CodeBlock
                                   lang={cs().lang}
                                   text={cs().text}
+                                  closed={cs().closed}
                                   onRunInTerminal={props.onRunInTerminal}
                                 />
                               }

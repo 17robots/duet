@@ -59,19 +59,30 @@ recipes {
   }
 
   "build-bin" {
-    doc = "Build native Dyn duet server/CLI binary into build/duet"
+    doc = "Build optimized native Dyn duet server/CLI binary into build/duet"
     sh = """
       mkdir -p build
-      {{dyn}} build . --output build/duet.new
+      {{dyn}} build . --release --output build/duet.new
       mv -f build/duet.new build/duet
     """
   }
 
   "build-desktop" {
-    doc = "Build native GTK 3 + WebKitGTK desktop shell into build/duet-desktop"
+    doc = "Build optimized native GTK 3 + WebKitGTK desktop shell into build/duet-desktop"
     sh = """
       mkdir -p build
-      {{dyn}} build desktop --output build/duet-desktop.new
+      {{dyn}} build desktop --release --output build/duet-desktop.new
+      mv -f build/duet-desktop.new build/duet-desktop
+    """
+  }
+
+  "build-debug" {
+    doc = "Build unoptimized debug binaries (duet + duet-desktop) with full stack traces"
+    sh = """
+      mkdir -p build
+      {{dyn}} build . --debug --output build/duet.new
+      mv -f build/duet.new build/duet
+      {{dyn}} build desktop --debug --output build/duet-desktop.new
       mv -f build/duet-desktop.new build/duet-desktop
     """
   }

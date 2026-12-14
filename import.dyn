@@ -3058,8 +3058,63 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
 // ============================================================
 // 7. LIVE PULL SYNC FOR IMPORTED THREADS
 // ============================================================
-fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id: []const u8, out_running: *bool) i64 {
+const MaxT3SigCache: usize = 32
+
+struct T3SigEntry {
+  used: bool,
+  id_buf: [64]u8,
+  id_len: usize,
+  sig: u64,
+}
+
+g_t3_sig_lock: sync.Mutex
+g_t3_sigs: [MaxT3SigCache]T3SigEntry
+g_t3_sig_cursor: usize = 0
+
+fn t3_sig_matches(run_id: []const u8, sig: u64) bool {
+  if sig == 0 || run_id.len == 0 || run_id.len > 64 { return false }
+  sync.lock(&g_t3_sig_lock)
+  defer sync.unlock(&g_t3_sig_lock)
+  for i in 0..MaxT3SigCache {
+    if g_t3_sigs[i].used && bytes.equal(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len], run_id) {
+      return g_t3_sigs[i].sig == sig
+    }
+  }
+  return false
+}
+
+fn t3_sig_store(run_id: []const u8, sig: u64) {
+  if sig == 0 || run_id.len == 0 || run_id.len > 64 { return }
+  sync.lock(&g_t3_sig_lock)
+  defer sync.unlock(&g_t3_sig_lock)
+  for i in 0..MaxT3SigCache {
+    if g_t3_sigs[i].used && bytes.equal(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len], run_id) {
+      g_t3_sigs[i].sig = sig
+      return
+    }
+  }
+  slot := g_t3_sig_cursor % MaxT3SigCache
+  g_t3_sig_cursor += 1
+  for j in 0..run_id.len { g_t3_sigs[slot].id_buf[j] = run_id[j] }
+  g_t3_sigs[slot].id_len = run_id.len
+  g_t3_sigs[slot].sig = sig
+  g_t3_sigs[slot].used = true
+}
+
+fn fnv_mix_u64(h: u64, v: u64) u64 {
+  x := h ^ v
+  return ((x & 0x07ffffffffffffff) << 5) ^ (x >> 59) ^ ((x & 0x0000ffffffffffff) << 13) ^ (x >> 7) ^ v
+}
+
+fn t3_thread_latest_ms_with_db(
+  arena: *mem.Arena,
+  db: sqlite.Database,
+  thread_id: []const u8,
+  out_running: *bool,
+  out_sig: *u64,
+) i64 {
   out_running.* = false
+  out_sig.* = 0
   v2_ok := true
   prep := sqlite.prepare(
     db,
@@ -3067,7 +3122,11 @@ fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id
             COALESCE((SELECT m.updated_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
             COALESCE((SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
             COALESCE((SELECT ti.updated_at FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), ''),
-            COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), '')
+            COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), ''),
+            (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id),
+            COALESCE((SELECT LENGTH(m.payload_json) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1), 0),
+            COALESCE((SELECT ti.ordinal FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
+            COALESCE((SELECT LENGTH(ti.payload_json) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0)
      FROM orchestration_v2_projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
   ) catch {
@@ -3087,6 +3146,10 @@ fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id
         t2 := parse_iso_ms(sqlite.text(arena, &stmt, 2))
         t3 := parse_iso_ms(sqlite.text(arena, &stmt, 3))
         st := sqlite.text(arena, &stmt, 4)
+        msg_cnt := sqlite.integer(&stmt, 5)
+        last_msg_len := sqlite.integer(&stmt, 6)
+        last_ord := sqlite.integer(&stmt, 7)
+        last_item_len := sqlite.integer(&stmt, 8)
         if bytes.equal(st, "running") || bytes.equal(st, "queued") {
           out_running.* = true
         }
@@ -3094,6 +3157,14 @@ fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id
         if t1 > best { best = t1 }
         if t2 > best { best = t2 }
         if t3 > best { best = t3 }
+        h: u64 = 14695981039346656037
+        h = fnv_mix_u64(h, #cast(u64, best))
+        h = fnv_mix_u64(h, #cast(u64, msg_cnt))
+        h = fnv_mix_u64(h, #cast(u64, last_msg_len))
+        h = fnv_mix_u64(h, #cast(u64, last_ord))
+        h = fnv_mix_u64(h, #cast(u64, last_item_len))
+        if out_running.* { h = fnv_mix_u64(h, 1) } else { h = fnv_mix_u64(h, 2) }
+        out_sig.* = h
       }
       sqlite.done(&stmt)
       if best > 0 || out_running.* { return best }
@@ -3192,8 +3263,13 @@ fn sync_imported_run_internal(
       return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "T3 Code database unavailable" }
     }
     src_running := false
-    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running)
+    src_sig: u64 = 0
+    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running, &src_sig)
+    if !force && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
+      return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
+    }
     if !force && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+      if src_sig != 0 { t3_sig_store(run_id, src_sig) }
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
     load_ok = true
@@ -3203,6 +3279,9 @@ fn sync_imported_run_internal(
     }
     if load_ok && turns.len > 0 {
       activities = load_t3_activities_with_db(arena, use_db, external_id, run_id, turns)
+    }
+    if load_ok && src_sig != 0 {
+      t3_sig_store(run_id, src_sig)
     }
   } else if bytes.equal(source, "claude") {
     source_label = "Claude Code"

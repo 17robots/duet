@@ -497,7 +497,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   steps: []StepRecord
 
   if req.workflow.len > 0 && !bytes.equal(req.workflow, "quick") {
-    wf := try find_workflow_by_name(arena, eng.config.workflows_dir, eng.workflow_schema, req.workflow)
+    wf := try find_workflow_by_name_cached(eng, arena, req.workflow)
     wf_name = wf.name
     if req.cwd.len == 0 && wf.cwd.len > 0 {
       cwd = wf.cwd
@@ -1190,13 +1190,19 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   cleanup_stale_secret_files(scratch, unix_ms())
   cleanup_stale_cu_screenshots(scratch, unix_ms())
   reap_idle_shared_browser(scratch, unix_ms())
-  // Warm the 30s provider detection cache on boot so initial /api/bootstrap responds in ~5ms.
-  _ = detect_all_providers(eng, scratch)
+  // Warm provider & workflow caches on boot so initial /api/bootstrap responds in ~1-2ms.
+  _ = refresh_providers_cache(eng, scratch)
+  _ = list_workflows_cached(eng, scratch)
   for {
     time.sleep(700 * time.Millisecond)
     tick += 1
     mem.arena_reset(scratch)
     now := unix_ms()
+
+    // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
+    if tick % 64 == 0 || eng.providers_cache_at == 0 {
+      _ = refresh_providers_cache(eng, scratch)
+    }
 
     // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
     if tick % 90 == 0 {
