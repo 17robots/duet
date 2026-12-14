@@ -896,18 +896,24 @@ fn append_steer_step(eng: *Engine, run_id: []const u8, note: []const u8, provide
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
-  // Count existing steps to compute next sequence and step id.
-  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch { return "" }
+  // Compute next sequence (1-based, strictly after MAX(seq)) and step id.
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch { return "" }
   stmt_cnt := prep_cnt.statement
   cnt: i64 = 0
+  max_seq: i64 = 0
   if sqlite.first(&stmt_cnt, run_id) catch false {
     cnt = sqlite.integer(&stmt_cnt, 0)
+    max_seq = sqlite.integer(&stmt_cnt, 1)
   }
   sqlite.finalize(&stmt_cnt)
 
+  next_seq := max_seq + 1
+  if next_seq <= cnt { next_seq = cnt + 1 }
+  now := unix_ms()
+
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
-  step_id := strings.format(scratch, "steer_{}", cnt + 1)
+  step_id := strings.format(scratch, "steer_{}", next_seq)
   prov := provider
   if prov.len == 0 { prov = eng.config.default_provider }
 
@@ -917,11 +923,11 @@ fn append_steer_step(eng: *Engine, run_id: []const u8, note: []const u8, provide
       run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
-    ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', 0, 0, ?6)`,
+    ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', ?6, 0, ?7)`,
   ) catch { return "" }
   stmt_ins := prep_ins.statement
   defer sqlite.finalize(&stmt_ins)
-  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, cnt) catch { return "" }
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { return "" }
 
   sync.condition_broadcast(&eng.event_cond)
   return strings.clone(eng.arena, step_id)
@@ -1130,7 +1136,9 @@ fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: []const u8) []StepReco
     `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
             command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
             started_at, finished_at, seq
-     FROM run_steps WHERE run_id = ?1 ORDER BY seq ASC`,
+     FROM run_steps
+     WHERE run_id = ?1
+     ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`,
   ) catch {
     empty: []StepRecord
     return empty
