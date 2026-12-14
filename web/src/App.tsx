@@ -30,6 +30,7 @@ import { CheatsheetModal } from "./CheatsheetModal";
 import { ImageLightboxModal } from "./ImageLightboxModal";
 import { MachineSwitcher } from "./MachineSwitcher";
 import { QuickLaunchModal } from "./QuickLaunchModal";
+import { ThreadTabsSidebar, type VerticalTabsFilter } from "./ThreadTabsSidebar";
 import {
   BASE_WORKSPACES,
   type ClosedPaneEntry,
@@ -584,7 +585,7 @@ export function App() {
 
   // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
   const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
-  const [settledTab, setSettledTab] = createSignal<"working" | "settled">("settled");
+  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
@@ -840,22 +841,6 @@ export function App() {
         a.firstApproval?.id === b.firstApproval?.id,
     },
   );
-
-  const drawerRuns = createMemo(() => {
-    const q = settledSearch().trim().toLowerCase();
-    const wantSettled = settledTab() === "settled";
-    return runs()
-      .filter((r) => r.thread_kind !== "subagent" && Boolean(r.archived) === wantSettled)
-      .filter((r) => {
-        if (!q) return true;
-        return (
-          (r.title || "").toLowerCase().includes(q) ||
-          (r.prompt || "").toLowerCase().includes(q) ||
-          (r.settle_note || "").toLowerCase().includes(q) ||
-          (r.workspace || "").toLowerCase().includes(q)
-        );
-      });
-  });
 
   const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
@@ -5734,6 +5719,54 @@ export function App() {
             </button>
           </Show>
 
+          {/* Vertical Tabs Trigger Pill: Working & Settled threads right in the top bar */}
+          <div class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}>
+            <button
+              type="button"
+              class={`vtabs-top-seg ${settledDrawerOpen() && settledTab() !== "settled" ? "active" : ""}`}
+              title="Open vertical thread tabs (Working & All threads)"
+              onClick={(e) => {
+                e.stopPropagation();
+                setNewMenuOpen(false);
+                setWsMenuOpen(false);
+                setMachineMenuOpen(false);
+                setLayoutMenuOpen(false);
+                if (settledDrawerOpen() && settledTab() === "working") {
+                  setSettledDrawerOpen(false);
+                } else {
+                  setSettledTab("working");
+                  setSettledDrawerOpen(true);
+                }
+              }}
+            >
+              <span class={globalStatusCounts().running > 0 ? "t-dot running" : "t-dot ok"} />
+              <span>Working</span>
+              <strong>{globalStatusCounts().working}</strong>
+            </button>
+            <span class="vtabs-top-sep" />
+            <button
+              type="button"
+              class={`vtabs-top-seg muted ${settledDrawerOpen() && settledTab() === "settled" ? "active" : ""}`}
+              title="Browse & search all prior settled threads"
+              onClick={(e) => {
+                e.stopPropagation();
+                setNewMenuOpen(false);
+                setWsMenuOpen(false);
+                setMachineMenuOpen(false);
+                setLayoutMenuOpen(false);
+                if (settledDrawerOpen() && settledTab() === "settled") {
+                  setSettledDrawerOpen(false);
+                } else {
+                  setSettledTab("settled");
+                  setSettledDrawerOpen(true);
+                }
+              }}
+            >
+              <span>Settled</span>
+              <strong>{globalStatusCounts().settled}</strong>
+            </button>
+          </div>
+
           {/* Ambient Live Status Summary across threads */}
           <div class="chrome-status-strip">
             <Show when={globalStatusCounts().running > 0}>
@@ -6475,6 +6508,44 @@ export function App() {
           </div>
         </nav>
 
+        {/* Left Vertical Tabs Sidebar — search & jump across all working and prior settled threads */}
+        <ThreadTabsSidebar
+          open={settledDrawerOpen()}
+          tab={settledTab()}
+          search={settledSearch()}
+          runs={runs()}
+          activeWorkspace={activeWorkspace()}
+          openRunIds={activeWsOpenRunIds()}
+          focusedRunId={focusedCol()?.runIds[focusedCol()?.activePane ?? 0]}
+          workingCount={globalStatusCounts().working}
+          settledCount={globalStatusCounts().settled}
+          doneWorkingCount={globalStatusCounts().done}
+          onTabChange={(t) => setSettledTab(t)}
+          onSearchChange={(q) => setSettledSearch(q)}
+          onClose={() => setSettledDrawerOpen(false)}
+          onOpenRun={(r) => {
+            setSettledDrawerOpen(false);
+            jumpToRun(r);
+          }}
+          onStackRun={(r) => {
+            setSettledDrawerOpen(false);
+            openRunStackedBelow(r);
+          }}
+          onNewThread={() => {
+            setZenFocusMode(false);
+            spawnDraftColumn("quick");
+          }}
+          onSettleRun={(id) =>
+            void api
+              .settleRun(id, { note: "", cleanup_worktree: false })
+              .then(() => refreshRunsAndUsage())
+          }
+          onSweepAll={() => void settleAllAction(activeWorkspace())}
+          onDeleteRun={(id) =>
+            void api.deleteRun(id).then(() => refreshRunsAndUsage())
+          }
+        />
+
         {/* View 1: Frameless Niri Expanded-Out Overview */}
         <Show
           when={!overviewMode()}
@@ -7089,177 +7160,6 @@ export function App() {
                 );
               })()}
             </Show>
-            {/* Bottom-Left Floating T3-Style Working / Settled Drawer */}
-            <div class="settled-dock-anchor">
-              <Show when={settledDrawerOpen()}>
-                <div
-                  class="glass-menu settled-drawer"
-                  onMouseDown={(e) => e.stopPropagation()}
-                >
-                  <div class="settled-drawer-head">
-                    <div class="segmented-group">
-                      <button
-                        type="button"
-                        class={`seg-btn ${settledTab() === "working" ? "active" : ""}`}
-                        onClick={() => setSettledTab("working")}
-                      >
-                        <span>Working</span>
-                        <span class="seg-count">{globalStatusCounts().working}</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={`seg-btn ${settledTab() === "settled" ? "active" : ""}`}
-                        onClick={() => setSettledTab("settled")}
-                      >
-                        <span>Settled</span>
-                        <span class="seg-count">{globalStatusCounts().settled}</span>
-                      </button>
-                    </div>
-                    <Show when={settledTab() === "working" && globalStatusCounts().done > 0}>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        title="Settle all completed unpinned threads in this workspace"
-                        onClick={() => void settleAllAction(activeWorkspace())}
-                      >
-                        ✓ Sweep
-                      </button>
-                    </Show>
-                  </div>
-
-                  <input
-                    class="settings-path-input slim"
-                    type="text"
-                    placeholder="Filter threads or settle notes…"
-                    value={settledSearch()}
-                    onInput={(e) => setSettledSearch(e.currentTarget.value)}
-                  />
-
-                  <div class="settled-list">
-                    <For
-                      each={drawerRuns()}
-                      keyed={(r) => r.id}
-                      fallback={
-                        <div class="files-empty" style="padding:16px 8px;">
-                          {settledTab() === "settled"
-                            ? "No settled threads yet. Click Settle on any thread when done."
-                            : "No active threads."}
-                        </div>
-                      }
-                    >
-                      {(r) => {
-                        const title = () =>
-                          (r().title || "").trim() ||
-                          cleanPromptText(r().prompt, r().workflow_name || "Thread");
-                        return (
-                          <div class="settled-row">
-                            <button
-                              type="button"
-                              class="settled-row-hit"
-                              onClick={() => {
-                                setSettledDrawerOpen(false);
-                                jumpToRun(r());
-                              }}
-                            >
-                              <span
-                                class={
-                                  r().status === "running"
-                                    ? "t-dot running"
-                                    : r().status === "waiting_approval"
-                                      ? "t-dot warn"
-                                      : r().status === "completed"
-                                        ? "t-dot ok"
-                                        : "t-dot"
-                                }
-                              />
-                              <span class="settled-row-copy">
-                                <span class="settled-row-title">
-                                  <Show when={r().pinned}>
-                                    <span class="tp-pin-inline">★</span>
-                                  </Show>
-                                  {title()}
-                                </span>
-                                <span class="settled-row-sub">
-                                  /{r().workspace || "main"}
-                                  <Show when={importSourceLabel(r().external_ref, r().workflow_name)}>
-                                    {(src) => <> · {src()}</>}
-                                  </Show>
-                                  <Show when={r().settle_note}> · {r().settle_note}</Show>
-                                </span>
-                              </span>
-                            </button>
-                            <div class="settled-row-acts">
-                              <Show
-                                when={r().archived}
-                                fallback={
-                                  <button
-                                    type="button"
-                                    class="conn-act-btn"
-                                    title="Quick settle thread"
-                                    onClick={() =>
-                                      void api
-                                        .settleRun(r().id, { note: "", cleanup_worktree: false })
-                                        .then(() => refreshRunsAndUsage())
-                                    }
-                                  >
-                                    Settle
-                                  </button>
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  class="conn-act-btn"
-                                  title="Restore thread to workspace strip"
-                                  onClick={() => {
-                                    setSettledDrawerOpen(false);
-                                    jumpToRun(r());
-                                  }}
-                                >
-                                  Restore
-                                </button>
-                              </Show>
-                              <button
-                                type="button"
-                                class="conn-del-btn"
-                                title="Delete thread permanently"
-                                onClick={() =>
-                                  void api.deleteRun(r().id).then(() => refreshRunsAndUsage())
-                                }
-                              >
-                                ×
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </div>
-              </Show>
-
-              <button
-                type="button"
-                class={`settled-dock-pill ${settledDrawerOpen() ? "open" : ""}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSideDockOpen(false);
-                  setSettledDrawerOpen((v) => !v);
-                }}
-                title="Working & Settled threads drawer"
-              >
-                <span class="settled-dock-grp">
-                  <span class={globalStatusCounts().running > 0 ? "t-dot running" : "t-dot ok"} />
-                  <span>Working</span>
-                  <strong>{globalStatusCounts().working}</strong>
-                </span>
-                <span class="settled-dock-sep" />
-                <span class="settled-dock-grp muted">
-                  <span>Settled</span>
-                  <strong>{globalStatusCounts().settled}</strong>
-                </span>
-              </button>
-            </div>
-
             {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
             <Show when={minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0}>
               <div class="right-dock-cluster">

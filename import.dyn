@@ -1115,6 +1115,23 @@ fn load_t3_thread_turns_with_db(
   return turns[..t_cnt]
 }
 
+// Stable imported turn step_id keyed by turn timestamp so sliding-window queries on
+// long (>240 message) threads never renumber existing turns or remount images/HTML cards.
+fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: usize) []const u8 {
+  t := turns[idx]
+  if t.started_at > 0 {
+    dup: usize = 0
+    for j in 0..idx {
+      if turns[j].started_at == t.started_at { dup += 1 }
+    }
+    if dup == 0 {
+      return strings.format(arena, "step-t{}", t.started_at)
+    }
+    return strings.format(arena, "step-t{}-{}", t.started_at, dup)
+  }
+  return strings.format(arena, "step-{}", idx + 1)
+}
+
 fn load_t3_activities_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
@@ -1256,7 +1273,7 @@ fn load_t3_activities_with_db(
     }
     if ev_text.len == 0 { continue }
 
-    step_id := strings.format(arena, "step-{}", #cast(usize, matched_idx) + 1)
+    step_id := imported_turn_step_id(arena, turns, #cast(usize, matched_idx))
     out[cnt] = EventRecord{
       run_id: duet_run_id,
       step_id: step_id,
@@ -2471,7 +2488,7 @@ fn create_imported_run_from_turns(
     }
   } else {
     for t, i in turns {
-      step_id := strings.format(arena, "step-{}", i + 1)
+      step_id := imported_turn_step_id(arena, turns, i)
       step_title: []const u8 = "Agent"
       if i > 0 { step_title = "Reply" }
       sp := t.provider
@@ -3230,7 +3247,7 @@ fn sync_imported_run_internal(
   latest_step_ts: i64 = src_latest_ms
   any_running := false
   for t, i in turns {
-    step_id := strings.format(arena, "step-{}", i + 1)
+    step_id := imported_turn_step_id(arena, turns, i)
     step_title: []const u8 = "Agent"
     if i > 0 { step_title = "Reply" }
     sp := t.provider
@@ -3282,7 +3299,7 @@ fn sync_imported_run_internal(
     for es in existing_steps {
       if !bytes.starts_with(es.step_id, "step-") { continue }
       ns := steps[cur_idx]
-      if !bytes.equal(es.status, ns.status) || !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
+      if !bytes.equal(es.step_id, ns.step_id) || !bytes.equal(es.status, ns.status) || !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
         changed = true
         break
       }

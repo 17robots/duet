@@ -61,8 +61,8 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
   });
 
   return (
-    <Show when={props.tasks.length > 0}>
-      <div class={`tasks-card ${allDone() ? "all-done" : ""}`}>
+    <Show when={props.tasks.length > 0 && !allDone()}>
+      <div class="tasks-card">
         <button
           type="button"
           class="tasks-card-head"

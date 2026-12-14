@@ -726,8 +726,8 @@ export function ThreadScreen({
               } catch {}
             }
           }
-          if (tasks.length === 0) return null;
-          const doneCnt = tasks.filter((t) => t.status === "done" || t.status === "completed").length;
+          const doneCnt = tasks.filter((t) => t.status === "done" || t.status === "completed" || t.status === "skipped").length;
+          if (tasks.length === 0 || doneCnt === tasks.length) return null;
           return (
             <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
               <Text style={[styles.promptTitle, { color: theme.text }]}>

@@ -400,15 +400,32 @@ function UserMessageBubble(props: {
   const [expandedPasteIdx, setExpandedPasteIdx] = createSignal<number | null>(null);
   const [savingSnippet, setSavingSnippet] = createSignal(false);
   const [snippetName, setSnippetName] = createSignal("");
-  const parsed = createMemo(() => {
-    if (props.raw !== undefined) {
-      return parseUserMessage(props.raw);
-    }
-    return {
-      text: (props.text ?? "").trim(),
-      attachments: props.attachments ?? [],
-    };
-  });
+  const parsed = createMemo(
+    () => {
+      if (props.raw !== undefined) {
+        return parseUserMessage(props.raw);
+      }
+      return {
+        text: (props.text ?? "").trim(),
+        attachments: props.attachments ?? [],
+      };
+    },
+    {
+      equals: (a, b) => {
+        if (a.text !== b.text || a.attachments.length !== b.attachments.length) return false;
+        for (let i = 0; i < a.attachments.length; i++) {
+          const x = a.attachments[i];
+          const y = b.attachments[i];
+          if (x.kind !== y.kind) return false;
+          if (x.kind === "image" && y.kind === "image" && (x.url !== y.url || x.name !== y.name)) {
+            return false;
+          }
+          if (x.kind === "file" && y.kind === "file" && x.path !== y.path) return false;
+        }
+        return true;
+      },
+    },
+  );
 
   return (
     <Show when={parsed().text.length > 0 || parsed().attachments.length > 0}>
@@ -439,7 +456,7 @@ function UserMessageBubble(props: {
                               class="msg-att-thumb"
                               src={img.url}
                               alt={img.name}
-                              loading="lazy"
+                              loading="eager"
                               decoding="async"
                             />
                           </Show>
@@ -764,10 +781,22 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
 
   let streamRef: HTMLDivElement | undefined;
+  let streamInnerRef: HTMLDivElement | undefined;
   let composerWrapRef: HTMLDivElement | undefined;
   let autoLoadingHistory = false;
   let lastStreamSig = -1;
+  let lastObservedScrollTop = 0;
+  let lastObservedScrollHeight = 0;
+  let programmaticScrollUntil = 0;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
+
+  const pinStreamToBottom = () => {
+    if (!streamRef || props.overviewMode || !stickBottom()) return;
+    programmaticScrollUntil = performance.now() + 120;
+    streamRef.scrollTop = streamRef.scrollHeight;
+    lastObservedScrollTop = streamRef.scrollTop;
+    lastObservedScrollHeight = streamRef.scrollHeight;
+  };
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
   const [speakReplies, setSpeakReplies] = createSignal(false);
@@ -846,8 +875,25 @@ export function ThreadPane(props: ThreadPaneProps) {
       }
       setHasUnreadBelow(false);
       requestAnimationFrame(() => {
-        if (streamRef) streamRef.scrollTop = streamRef.scrollHeight;
+        pinStreamToBottom();
       });
+    },
+  );
+
+  // Keep viewport pinned to bottom whenever inner content grows (e.g. tall screenshots decoding,
+  // live activity peek lines appearing, or HTML cards finishing measurement) while stickBottom is true.
+  createEffect(
+    () => [props.overviewMode, run().id] as const,
+    ([isOverview]) => {
+      if (isOverview || !streamInnerRef || typeof ResizeObserver === "undefined") return;
+      const ro = new ResizeObserver(() => {
+        if (!streamRef || autoLoadingHistory) return;
+        if (stickBottom()) {
+          pinStreamToBottom();
+        }
+      });
+      ro.observe(streamInnerRef);
+      return () => ro.disconnect();
     },
   );
 
@@ -917,10 +963,33 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const handleStreamScroll = () => {
     if (!streamRef) return;
-    const dist = streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight;
-    const atBottom = dist < 64;
-    setStickBottom(atBottom);
-    if (atBottom) setHasUnreadBelow(false);
+    const curTop = streamRef.scrollTop;
+    const curHeight = streamRef.scrollHeight;
+    const dist = curHeight - curTop - streamRef.clientHeight;
+    const atBottom = dist < 72;
+
+    // Ignore passive scroll adjustments caused by programmatic pinning or downward content growth
+    // (such as tall images decoding or live thinking lines expanding) — only unstick when the user
+    // genuinely scrolls upward.
+    const inProgrammatic = performance.now() < programmaticScrollUntil;
+    const scrolledUpByUser =
+      !inProgrammatic &&
+      !autoLoadingHistory &&
+      curTop < lastObservedScrollTop - 6 &&
+      curHeight <= lastObservedScrollHeight + 2;
+
+    lastObservedScrollTop = curTop;
+    lastObservedScrollHeight = curHeight;
+
+    if (atBottom) {
+      if (!stickBottom()) setStickBottom(true);
+      setHasUnreadBelow(false);
+    } else if (scrolledUpByUser) {
+      setStickBottom(false);
+    } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
+      // Content grew below while user was pinned at bottom — keep pinned!
+      pinStreamToBottom();
+    }
 
     // Seamless auto-load earlier turns when scrolling near top
     if (streamRef.scrollTop < 140 && hiddenTurnCount() > 0 && !autoLoadingHistory) {
@@ -2429,7 +2498,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         </Show>
 
         <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
-          <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
+          <div ref={streamInnerRef} class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
             <Show when={hiddenTurnCount() > 0}>
               <div class="earlier-turns-bar">
                 <button
