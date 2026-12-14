@@ -88,6 +88,7 @@ export function ImportModal(props: ImportModalProps) {
   const [category, setCategory] = createSignal<ImportCategory>("projects");
   const [query, setQuery] = createSignal("");
   const [openAfterImport, setOpenAfterImport] = createSignal(true);
+  const [includeProjectChats, setIncludeProjectChats] = createSignal(true);
 
   // Selected keys across all sources so users can batch-pick from multiple apps in one apply!
   const [selectedProjectPaths, setSelectedProjectPaths] = createSignal<Record<string, boolean>>({});
@@ -242,13 +243,24 @@ export function ImportModal(props: ImportModalProps) {
     setSelectedMcpKeys((prev) => ({ ...prev, [k]: !prev[k] }));
   };
 
+  const unimportedThreadsForProject = (source: string, path: string): ImportThreadItem[] => {
+    const clean = path.replace(/\/+$/, "");
+    return (scan()?.threads ?? []).filter(
+      (t) =>
+        t.source === source &&
+        !t.already_imported &&
+        (t.cwd || "").replace(/\/+$/, "") === clean,
+    );
+  };
+
   const selectAllNewInView = () => {
     const cat = category();
     if (cat === "projects") {
       const next = { ...selectedProjectPaths() };
       for (const p of sourceProjects()) {
         const clean = p.path.replace(/\/+$/, "");
-        if (p.exists && !existingWsByPath().has(clean)) {
+        const hasNewChats = includeProjectChats() && unimportedThreadsForProject(p.source, clean).length > 0;
+        if (p.exists && (!existingWsByPath().has(clean) || hasNewChats)) {
           next[p.path] = true;
         }
       }
@@ -285,25 +297,46 @@ export function ImportModal(props: ImportModalProps) {
     }
   };
 
-  const selectedCounts = createMemo(() => {
+  const effectiveSelectedThreads = createMemo<ImportThreadItem[]>(() => {
     const allProjs = scan()?.projects ?? [];
     const allThreads = scan()?.threads ?? [];
-    const allMcps = scan()?.mcps ?? [];
     const pMap = selectedProjectPaths();
     const tMap = selectedThreadRefs();
+    const picked = new Map<string, ImportThreadItem>();
+
+    // Explicitly selected threads
+    for (const t of allThreads) {
+      if (tMap[t.external_ref] && !t.already_imported) {
+        picked.set(t.external_ref, t);
+      }
+    }
+    // Automatically include recent unimported chats belonging to checked projects
+    if (includeProjectChats()) {
+      for (const p of allProjs) {
+        if (!pMap[p.path]) continue;
+        for (const t of unimportedThreadsForProject(p.source, p.path)) {
+          picked.set(t.external_ref, t);
+        }
+      }
+    }
+    return Array.from(picked.values());
+  });
+
+  const selectedCounts = createMemo(() => {
+    const allProjs = scan()?.projects ?? [];
+    const allMcps = scan()?.mcps ?? [];
+    const pMap = selectedProjectPaths();
     const mMap = selectedMcpKeys();
     const seenPaths = new Set<string>();
     let pCnt = 0;
     for (const p of allProjs) {
-      if (pMap[p.path] && !seenPaths.has(p.path)) {
-        seenPaths.add(p.path);
+      const clean = p.path.replace(/\/+$/, "");
+      if (pMap[p.path] && !existingWsByPath().has(clean) && !seenPaths.has(clean)) {
+        seenPaths.add(clean);
         pCnt += 1;
       }
     }
-    let tCnt = 0;
-    for (const t of allThreads) {
-      if (tMap[t.external_ref]) tCnt += 1;
-    }
+    const tCnt = effectiveSelectedThreads().length;
     let mCnt = 0;
     for (const m of allMcps) {
       if (mMap[mcpKey(m)]) mCnt += 1;
@@ -351,7 +384,7 @@ export function ImportModal(props: ImportModalProps) {
       projToImport.push({ name: p.name, path: clean });
     }
 
-    const chosenThreads = data.threads.filter((t) => tMap[t.external_ref]);
+    const chosenThreads = effectiveSelectedThreads();
     // Ensure any project directory referenced by an imported thread exists as a workspace row
     for (const t of chosenThreads) {
       const clean = (t.cwd || "").replace(/\/+$/, "");
@@ -699,17 +732,21 @@ export function ImportModal(props: ImportModalProps) {
                           {(proj) => {
                             const cleanPath = () => proj().path.replace(/\/+$/, "");
                             const alreadyWs = () => existingWsByPath().get(cleanPath());
+                            const newChatsCount = () =>
+                              unimportedThreadsForProject(proj().source, cleanPath()).length;
+                            const canPick = () =>
+                              proj().exists && (!alreadyWs() || (includeProjectChats() && newChatsCount() > 0));
                             const checked = () => !!selectedProjectPaths()[proj().path];
                             return (
                               <label
                                 class={`import-row ${checked() ? "selected" : ""} ${
-                                  !proj().exists ? "disabled" : ""
+                                  !canPick() ? "disabled" : ""
                                 }`}
                               >
                                 <input
                                   type="checkbox"
                                   checked={checked()}
-                                  disabled={!proj().exists || !!alreadyWs()}
+                                  disabled={!canPick()}
                                   onChange={() => toggleProject(proj().path)}
                                 />
                                 <IconFolder size={14} class="import-row-ico" />
@@ -717,6 +754,14 @@ export function ImportModal(props: ImportModalProps) {
                                   <span class="import-row-title">{proj().name}</span>
                                   <span class="import-row-sub">{proj().path}</span>
                                 </span>
+                                <Show when={newChatsCount() > 0}>
+                                  <span
+                                    class="import-pill resume"
+                                    title={`${newChatsCount()} unimported chat${newChatsCount() === 1 ? "" : "s"} in this project`}
+                                  >
+                                    {newChatsCount()} {newChatsCount() === 1 ? "chat" : "chats"}
+                                  </span>
+                                </Show>
                                 <Show when={proj().vcs}>
                                   <span class={`proj-vcs-pill ${proj().vcs}`}>{proj().vcs}</span>
                                 </Show>
@@ -854,13 +899,20 @@ export function ImportModal(props: ImportModalProps) {
               <label class="import-foot-check">
                 <input
                   type="checkbox"
+                  checked={includeProjectChats()}
+                  onChange={(e) => setIncludeProjectChats(e.currentTarget.checked)}
+                />
+                <span>Include project chats</span>
+              </label>
+              <label class="import-foot-check">
+                <input
+                  type="checkbox"
                   checked={openAfterImport()}
                   onChange={(e) => setOpenAfterImport(e.currentTarget.checked)}
                 />
-                <span>Open imported threads in strip</span>
+                <span>Open in strip</span>
               </label>
               <span class="spacer" />
-              <span class="import-foot-note">Read-only scan · never edits source apps</span>
               <button
                 type="button"
                 class="primary-btn import-apply-btn"

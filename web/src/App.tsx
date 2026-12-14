@@ -433,8 +433,12 @@ export function App() {
       if (openInStrip && importedRuns.length > 0) {
         setColumnsByWs((prev) => {
           const next = { ...prev };
+          const openedPerWs: Record<string, number> = {};
           for (const info of importedRuns) {
             const ws = info.workspace || HOME_WS;
+            // Open up to the 3 newest imported threads per workspace on the strip;
+            // all remaining imported threads stay searchable via ⌘K without flooding the strip.
+            if ((openedPerWs[ws] ?? 0) >= 3) continue;
             const list = [...(next[ws] ?? [])];
             if (!list.some((c) => c.runIds.includes(info.run_id))) {
               list.push({
@@ -443,6 +447,7 @@ export function App() {
                 activePane: 0,
                 width: appearance().defaultChatWidth,
               });
+              openedPerWs[ws] = (openedPerWs[ws] ?? 0) + 1;
             }
             next[ws] = list;
           }
