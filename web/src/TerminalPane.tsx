@@ -1,7 +1,155 @@
 import { Show, createEffect, createSignal } from "solid-js";
-import type { Terminal } from "@xterm/xterm";
+import type { ITheme, Terminal } from "@xterm/xterm";
 import { api } from "./api";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
+
+const THEME_ANSI: Record<string, Partial<ITheme>> = {
+  codex: {
+    black: "#18181b",
+    red: "#f87171",
+    green: "#4ade80",
+    yellow: "#fbbf24",
+    blue: "#93c5fd",
+    magenta: "#c4b5fd",
+    cyan: "#67e8f9",
+    white: "#e4e4e7",
+    brightBlack: "#52525b",
+    brightRed: "#fca5a5",
+    brightGreen: "#86efac",
+    brightYellow: "#fde68a",
+    brightBlue: "#bfdbfe",
+    brightMagenta: "#ddd6fe",
+    brightCyan: "#a5f3fc",
+    brightWhite: "#fafafa",
+  },
+  "tokyo-night": {
+    black: "#15161e",
+    red: "#f7768e",
+    green: "#9ece6a",
+    yellow: "#e0af68",
+    blue: "#7aa2f7",
+    magenta: "#bb9af7",
+    cyan: "#7dcfff",
+    white: "#a9b1d6",
+    brightBlack: "#414868",
+    brightRed: "#ff899d",
+    brightGreen: "#9fe044",
+    brightYellow: "#faba4a",
+    brightBlue: "#8db0ff",
+    brightMagenta: "#c7a9ff",
+    brightCyan: "#a4daff",
+    brightWhite: "#c0caf5",
+  },
+  catppuccin: {
+    black: "#45475a",
+    red: "#f38ba8",
+    green: "#a6e3a1",
+    yellow: "#f9e2af",
+    blue: "#89b4fa",
+    magenta: "#f5c2e7",
+    cyan: "#94e2d5",
+    white: "#bac2de",
+    brightBlack: "#585b70",
+    brightRed: "#f38ba8",
+    brightGreen: "#a6e3a1",
+    brightYellow: "#f9e2af",
+    brightBlue: "#89b4fa",
+    brightMagenta: "#cba6f7",
+    brightCyan: "#94e2d5",
+    brightWhite: "#cdd6f4",
+  },
+  "rose-pine": {
+    black: "#26233a",
+    red: "#eb6f92",
+    green: "#31748f",
+    yellow: "#f6c177",
+    blue: "#9ccfd8",
+    magenta: "#c4a7e7",
+    cyan: "#ebbcba",
+    white: "#e0def4",
+    brightBlack: "#6e6a86",
+    brightRed: "#eb6f92",
+    brightGreen: "#9ccfd8",
+    brightYellow: "#f6c177",
+    brightBlue: "#9ccfd8",
+    brightMagenta: "#c4a7e7",
+    brightCyan: "#ebbcba",
+    brightWhite: "#e0def4",
+  },
+  nord: {
+    black: "#3b4252",
+    red: "#bf616a",
+    green: "#a3be8c",
+    yellow: "#ebcb8b",
+    blue: "#81a1c1",
+    magenta: "#b48ead",
+    cyan: "#88c0d0",
+    white: "#e5e9f0",
+    brightBlack: "#4c566a",
+    brightRed: "#bf616a",
+    brightGreen: "#a3be8c",
+    brightYellow: "#ebcb8b",
+    brightBlue: "#81a1c1",
+    brightMagenta: "#b48ead",
+    brightCyan: "#8fbcbb",
+    brightWhite: "#eceff4",
+  },
+  paper: {
+    black: "#1e293b",
+    red: "#dc2626",
+    green: "#059669",
+    yellow: "#b45309",
+    blue: "#0284c7",
+    magenta: "#7c3aed",
+    cyan: "#0e7490",
+    white: "#475569",
+    brightBlack: "#64748b",
+    brightRed: "#ef4444",
+    brightGreen: "#10b981",
+    brightYellow: "#d97706",
+    brightBlue: "#0ea5e9",
+    brightMagenta: "#8b5cf6",
+    brightCyan: "#06b6d4",
+    brightWhite: "#0f172a",
+  },
+};
+
+function readXtermTheme(): ITheme {
+  const root = document.documentElement;
+  const cs = getComputedStyle(root);
+  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const themeId = root.getAttribute("data-theme") || "codex";
+  const isLight = themeId === "paper";
+  const bg = v("--surface", isLight ? "#ffffff" : "#121214");
+  const fg = v("--text", isLight ? "#14171f" : "#f2f2f3");
+  const accent = v("--accent", isLight ? "#0284c7" : "#f4f4f5");
+  const ansi = THEME_ANSI[themeId] ?? {
+    black: "#181b22",
+    red: "#fb7185",
+    green: "#34d399",
+    yellow: "#fbbf24",
+    blue: "#60a5fa",
+    magenta: "#c084fc",
+    cyan: "#7dd3fc",
+    white: "#e4e8f0",
+    brightBlack: "#525b6e",
+    brightRed: "#fda4af",
+    brightGreen: "#6ee7b7",
+    brightYellow: "#fcd34d",
+    brightBlue: "#93c5fd",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#bae6fd",
+    brightWhite: "#ffffff",
+  };
+  return {
+    background: bg,
+    foreground: fg,
+    cursor: accent,
+    cursorAccent: bg,
+    selectionBackground: isLight ? "rgba(2, 132, 199, 0.22)" : "rgba(255, 255, 255, 0.18)",
+    ...ansi,
+  };
+}
 
 let xtermLoader: Promise<{
   Terminal: typeof import("@xterm/xterm").Terminal;
@@ -70,34 +218,21 @@ export function TerminalPane(props: TerminalPaneProps) {
           lineHeight: 1.38,
           scrollback: 3000,
           allowProposedApi: false,
-          theme: {
-            background: "#0c0e13",
-            foreground: "#e4e8f0",
-            cursor: "#7dd3fc",
-            cursorAccent: "#0c0e13",
-            selectionBackground: "rgba(125, 211, 252, 0.24)",
-            black: "#181b22",
-            red: "#fb7185",
-            green: "#34d399",
-            yellow: "#fbbf24",
-            blue: "#60a5fa",
-            magenta: "#c084fc",
-            cyan: "#7dd3fc",
-            white: "#e4e8f0",
-            brightBlack: "#525b6e",
-            brightRed: "#fda4af",
-            brightGreen: "#6ee7b7",
-            brightYellow: "#fcd34d",
-            brightBlue: "#93c5fd",
-            brightMagenta: "#d8b4fe",
-            brightCyan: "#bae6fd",
-            brightWhite: "#ffffff",
-          },
+          theme: readXtermTheme(),
         });
         const fit = new XFit();
         term.loadAddon(fit);
         term.open(hostRef);
         termInstance = term;
+
+        // Live-sync xterm palette whenever the user switches theme or accent in Settings
+        const themeObs = new MutationObserver(() => {
+          term.options.theme = readXtermTheme();
+        });
+        themeObs.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme", "data-accent"],
+        });
 
         // Defer fit slightly so container layout is settled
         const syncSize = () => {
@@ -114,10 +249,10 @@ export function TerminalPane(props: TerminalPaneProps) {
         requestAnimationFrame(syncSize);
         setTimeout(syncSize, 120);
 
-        // Let Alt+... and Ctrl+Alt+... Niri compositor shortcuts pass through to window!
+        // Let Alt+... and Mod+K / Mod+O Niri compositor shortcuts pass through to window!
         term.attachCustomKeyEventHandler((ev) => {
           if (ev.altKey && !ev.metaKey) return false;
-          if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") return false;
+          if ((ev.metaKey || ev.ctrlKey) && (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "o")) return false;
           return true;
         });
 
@@ -152,6 +287,7 @@ export function TerminalPane(props: TerminalPaneProps) {
         }
 
         cleanupFn = () => {
+          themeObs.disconnect();
           ro.disconnect();
           dataDisp.dispose();
           es.close();

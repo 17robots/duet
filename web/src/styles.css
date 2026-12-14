@@ -2037,14 +2037,14 @@ button.msg-att-chip:hover,
 
 /* Native PTY Terminal Pane */
 .terminal-pane {
-  background: #0c0e13;
+  background: var(--surface);
 }
 
 .term-host-wrap {
   flex: 1;
   min-height: 0;
   padding: 10px 12px;
-  background: #0c0e13;
+  background: var(--surface);
   overflow: hidden;
 }
 
