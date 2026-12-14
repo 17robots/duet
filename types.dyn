@@ -110,6 +110,7 @@ struct RunRecord {
   updated_at: i64,
   finished_at: i64,
   error: []const u8,
+  external_ref: []const u8,
 }
 
 struct StepRecord {

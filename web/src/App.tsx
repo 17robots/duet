@@ -55,8 +55,9 @@ import {
 import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import { VoiceInputButton } from "./VoiceInput";
-import type {
-  ColumnWidthPreset,
+import {
+  importSourceLabel,
+  type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
   NiriColumn,
@@ -4603,6 +4604,7 @@ export function App() {
                     "Thread";
                   const snippet = cleanPromptText(rec?.prompt || "", "").slice(0, 260);
                   const wsLabel = ws() === HOME_WS ? "Home" : ws();
+                  const srcTag = importSourceLabel(rec?.external_ref, rec?.workflow_name);
                   const loadingNow = shouldHydrate() && !detailsMap()[rid()];
                   return (
                     <article
@@ -4627,8 +4629,8 @@ export function App() {
                           />
                           <span class="tp-title">{title}</span>
                           <span class="tp-tag proj-tag">{wsLabel}</span>
-                          <Show when={rec?.workflow_name === "import"}>
-                            <span class="tp-tag">imported</span>
+                          <Show when={srcTag}>
+                            <span class="tp-tag">{srcTag}</span>
                           </Show>
                         </div>
                       </header>
@@ -5145,11 +5147,11 @@ export function App() {
                             >
                               <span class={`t-dot ${r().status === "running" ? "running" : r().status === "failed" ? "err" : "ok"}`} />
                               <span class="menu-row-label">{title()}</span>
-                              <Show when={onStrip()}>
-                                <span class="tp-tag">open</span>
+                              <Show when={importSourceLabel(r().external_ref, r().workflow_name)}>
+                                {(src) => <span class="tp-tag">{src()}</span>}
                               </Show>
-                              <Show when={!onStrip() && r().workflow_name === "import"}>
-                                <span class="tp-tag">imported</span>
+                              <Show when={onStrip() && !importSourceLabel(r().external_ref, r().workflow_name)}>
+                                <span class="tp-tag">open</span>
                               </Show>
                             </button>
                           );
@@ -6527,6 +6529,9 @@ export function App() {
                                 </span>
                                 <span class="settled-row-sub">
                                   /{r().workspace || "main"}
+                                  <Show when={importSourceLabel(r().external_ref, r().workflow_name)}>
+                                    {(src) => <> · {src()}</>}
+                                  </Show>
                                   <Show when={r().settle_note}> · {r().settle_note}</Show>
                                 </span>
                               </span>

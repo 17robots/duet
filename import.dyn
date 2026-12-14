@@ -814,6 +814,10 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSes
   if sid.len == 0 || msg_cnt == 0 {
     return ClaudeSessionMeta{}
   }
+  // Skip internal T3 Code delegated subagent transcripts so they don't clutter top-level chats
+  if bytes.starts_with(title, "[T3 Code: the agent in T3 thread") {
+    return ClaudeSessionMeta{}
+  }
   if title.len == 0 { title = "Claude Code Session" }
   return ClaudeSessionMeta{
     valid: true,
@@ -1268,6 +1272,9 @@ fn scan_codex(
         `SELECT id, title, cwd, COALESCE(rollout_path, ''), updated_at
          FROM threads
          WHERE archived = 0
+           AND COALESCE(thread_source, '') != 'subagent'
+           AND COALESCE(source, '') NOT LIKE '%subagent%'
+           AND attached_thread_parent_id IS NULL
          ORDER BY updated_at DESC
          LIMIT 200`,
       ) catch {

@@ -77,6 +77,18 @@ export interface RunRecord {
   updated_at: number;
   finished_at: number;
   error: string;
+  external_ref?: string;
+}
+
+export function importSourceLabel(externalRef?: string, workflowName?: string): string {
+  const ref = (externalRef || "").trim();
+  if (ref.startsWith("t3code:")) return "T3 Code";
+  if (ref.startsWith("codex:")) return "Codex";
+  if (ref.startsWith("claude:")) return "Claude Code";
+  if (ref.startsWith("opencode:")) return "OpenCode";
+  if (ref.startsWith("cursor:")) return "Cursor";
+  if (workflowName === "import") return "Imported";
+  return "";
 }
 
 export interface StepRecord {

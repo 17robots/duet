@@ -983,6 +983,7 @@ fn read_run_row(arena: *mem.Arena, stmt: *sqlite.Statement) RunRecord {
     updated_at: sqlite.integer(stmt, 26),
     finished_at: sqlite.integer(stmt, 27),
     error: sqlite.text(arena, stmt, 28),
+    external_ref: sqlite.text(arena, stmt, 29),
   }
 }
 
@@ -995,7 +996,7 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoE
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
      FROM runs WHERE id = ?1`,
   )
   stmt := prep.statement
@@ -1029,7 +1030,7 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
      FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
   ) catch {
     empty: []RunRecord
@@ -1074,7 +1075,7 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: []const u8) []Run
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
   ) catch {
     empty: []RunRecord
@@ -1837,7 +1838,7 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: []const u8, limit:
             r.pinned, r.settled_at, r.settle_note,
             r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
             r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
-            r.created_at, r.updated_at, r.finished_at, r.error,
+            r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
             COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1) LIMIT 1), '') AS matched_step
      FROM runs r
      WHERE r.thread_kind != 'subagent'
@@ -1859,7 +1860,7 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: []const u8, limit:
 
   for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
     run := read_run_row(arena, &stmt)
-    matched_step := sqlite.text(arena, &stmt, 29)
+    matched_step := sqlite.text(arena, &stmt, 30)
     src: []const u8 = "prompt"
     snip := make_snippet(arena, run.prompt, q_low)
     if matched_step.len > 0 {

@@ -18,8 +18,9 @@ import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { savePromptSnippet } from "./snippets";
 import { SubagentCard } from "./SubagentCard";
 import { VoiceInputButton } from "./VoiceInput";
-import type {
-  ColumnWidthPreset,
+import {
+  importSourceLabel,
+  type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
   ProjectContextResponse,
@@ -858,11 +859,15 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const primaryTag = createMemo(() => {
-    if (run().workflow_name !== "quick") return run().workflow_name;
+    if (run().workflow_name !== "quick" && run().workflow_name !== "import") return run().workflow_name;
     const first = steps()[0];
     const id = first?.provider || props.defaultProvider;
     return props.providers.find((p) => p.id === id)?.label ?? id;
   });
+
+  const sourceAppTag = createMemo(() =>
+    importSourceLabel(run().external_ref, run().workflow_name),
+  );
 
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [switchProv, setSwitchProv] = createSignal("");
@@ -1306,6 +1311,11 @@ export function ThreadPane(props: ThreadPaneProps) {
             />
             <span>{primaryTag()}</span>
           </span>
+          <Show when={sourceAppTag()}>
+            <span class="tp-tag" title={`Imported from ${sourceAppTag()}`}>
+              {sourceAppTag()}
+            </span>
+          </Show>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
               ⎇ {run().worktree_branch}
