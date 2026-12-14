@@ -758,7 +758,7 @@ export function App() {
     }
   };
 
-  const animateStripScroll = (container: HTMLElement, targetLeft: number, durationMs = 145) => {
+  const animateStripScroll = (container: HTMLElement, targetLeft: number, durationMs?: number) => {
     cancelStripGlide();
     const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
     const dest = Math.max(0, Math.min(maxScroll, targetLeft));
@@ -772,15 +772,17 @@ export function App() {
       appearance().motion === "reduced" ||
       (typeof window !== "undefined" &&
         window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    if (reduced || durationMs <= 0) {
+    const dur =
+      durationMs ?? Math.min(280, Math.max(175, Math.round(145 + Math.sqrt(Math.abs(delta)) * 3.8)));
+    if (reduced || dur <= 0) {
       container.scrollLeft = dest;
       return;
     }
     const t0 = performance.now();
     const step = (now: number) => {
-      const p = Math.min(1, (now - t0) / durationMs);
-      // Crisp quartic ease-out: immediate impulse, sharp lock-in, zero mush
-      const eased = 1 - Math.pow(1 - p, 4);
+      const p = Math.min(1, (now - t0) / dur);
+      // Silky quintic ease-out: immediate response with velvety Niri deceleration
+      const eased = 1 - Math.pow(1 - p, 5);
       container.scrollLeft = start + delta * eased;
       if (p < 1) {
         glideRafId = requestAnimationFrame(step);
@@ -1016,7 +1018,7 @@ export function App() {
         }
       }
       if (targetLeft !== null) {
-        animateStripScroll(container, targetLeft, 145);
+        animateStripScroll(container, targetLeft);
       }
       scheduleStripHydrate();
     };

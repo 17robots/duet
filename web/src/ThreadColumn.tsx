@@ -976,10 +976,10 @@ export function ThreadPane(props: ThreadPaneProps) {
       return;
     }
     const t0 = performance.now();
-    const dur = 120;
+    const dur = Math.min(240, Math.max(150, Math.round(125 + Math.sqrt(Math.abs(delta)) * 2.6)));
     const step = (now: number) => {
       const p = Math.min(1, (now - t0) / dur);
-      el.scrollTop = start + delta * (1 - Math.pow(1 - p, 4));
+      el.scrollTop = start + delta * (1 - Math.pow(1 - p, 5));
       if (p < 1) requestAnimationFrame(step);
     };
     requestAnimationFrame(step);

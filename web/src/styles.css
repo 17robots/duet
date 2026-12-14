@@ -14,11 +14,11 @@
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #fb7185;
-  --ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-snap: cubic-bezier(0.2, 0.96, 0.24, 1);
-  --dur-fast: 75ms;
-  --dur-ui: 105ms;
-  --dur-layout: 140ms;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snap: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --dur-fast: 110ms;
+  --dur-ui: 160ms;
+  --dur-layout: 220ms;
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
@@ -998,15 +998,17 @@ select {
   padding: 22px 28px 48px 14px;
   background: #16171b;
   contain: layout style;
-  animation: overview-in 85ms var(--ease-snap);
+  animation: overview-in 165ms var(--ease);
 }
 
 @keyframes overview-in {
   from {
     opacity: 0;
+    transform: scale(0.988);
   }
   to {
     opacity: 1;
+    transform: scale(1);
   }
 }
 
@@ -5236,10 +5238,30 @@ button.conn-badge.clickable:hover {
 /* ============================================================
    SILKY NIRI ANIMATIONS (respecting data-motion & prefers-reduced-motion)
    ============================================================ */
+@keyframes backdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialogPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
 @keyframes colSlideIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 4px, 0);
+    transform: translate3d(10px, 0, 0);
   }
   to {
     opacity: 1;
@@ -5250,18 +5272,18 @@ button.conn-badge.clickable:hover {
 @keyframes glassPop {
   from {
     opacity: 0;
-    transform: translate3d(0, -2px, 0);
+    transform: translate3d(0, -4px, 0) scale(0.985);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes trayExpand {
   from {
     opacity: 0;
-    transform: translate3d(0, -2px, 0);
+    transform: translate3d(0, -4px, 0);
   }
   to {
     opacity: 1;
@@ -5272,7 +5294,7 @@ button.conn-badge.clickable:hover {
 @keyframes turnFadeIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 3px, 0);
+    transform: translate3d(0, 5px, 0);
   }
   to {
     opacity: 1;
@@ -5302,26 +5324,47 @@ button.conn-badge.clickable:hover {
   }
 }
 
+[data-motion="smooth"] .modal-backdrop {
+  animation: backdropIn 140ms var(--ease) both;
+}
+
+[data-motion="smooth"] .glass-dialog,
+[data-motion="smooth"] .open-thread-dialog,
+[data-motion="smooth"] .modal-card {
+  animation: dialogPop 175ms var(--ease) both;
+}
+
 [data-motion="smooth"] .niri-col {
-  animation: colSlideIn 95ms var(--ease-snap) both;
+  animation: colSlideIn 180ms var(--ease) both;
 }
 
-[data-motion="smooth"] .glass-menu,
-[data-motion="smooth"] .glass-dialog {
-  animation: glassPop 70ms var(--ease-snap) both;
+[data-motion="smooth"] .glass-menu {
+  animation: glassPop 130ms var(--ease) both;
 }
 
-[data-motion="smooth"] .msg-turn,
-[data-motion="smooth"] .msg-user,
-[data-motion="smooth"] .subagent-card {
-  animation: turnFadeIn 85ms var(--ease) both;
+[data-motion="smooth"] .optimistic-turn,
+[data-motion="smooth"] .subagent-card,
+[data-motion="smooth"] .jump-bottom-btn,
+[data-motion="smooth"] .codex-voice-bar {
+  animation: turnFadeIn 155ms var(--ease) both;
 }
 
 [data-motion="smooth"] .t3-think-drawer,
 [data-motion="smooth"] .t3-live-peek,
 [data-motion="smooth"] .subagent-body,
-[data-motion="smooth"] .turn-diff-box {
-  animation: trayExpand 75ms var(--ease-snap) both;
+[data-motion="smooth"] .turn-diff-box,
+[data-motion="smooth"] .cu-tray,
+[data-motion="smooth"] .cu-confirm-bar,
+[data-motion="smooth"] .turn-tick-tip {
+  animation: trayExpand 135ms var(--ease) both;
+}
+
+.primary-btn:active:not(:disabled),
+.send-btn:active:not(:disabled),
+.cu-drive-btn:active:not(:disabled),
+.jump-bottom-btn:active:not(:disabled),
+.ot-act-btn.primary:active:not(:disabled) {
+  transform: scale(0.975);
 }
 
 .shimmer-text {
