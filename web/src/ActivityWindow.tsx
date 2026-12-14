@@ -101,9 +101,11 @@ export function ActivityWindow(props: ActivityWindowProps) {
     return items().filter((i) => i.category === "command" || i.category === "tool");
   });
 
-  const elapsed = createMemo(() =>
-    formatWorkedDuration(props.startedAt ?? 0, props.finishedAt ?? 0, props.nowMs ?? Date.now()),
-  );
+  const elapsed = createMemo(() => {
+    const fin = props.finishedAt ?? 0;
+    const now = fin > 0 ? 0 : (props.nowMs ?? Date.now());
+    return formatWorkedDuration(props.startedAt ?? 0, fin, now);
+  });
 
   const activeHeadline = createMemo(() => {
     const list = items();

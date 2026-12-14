@@ -1493,7 +1493,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             <span>{stMeta().label}</span>
             <Show when={run().status === "running" && run().created_at > 0}>
               <span class="status-dur">
-                {formatDuration(run().created_at, run().finished_at, props.nowMs)}
+                {formatDuration(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
               </span>
             </Show>
           </span>
@@ -2594,7 +2594,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class="spacer" />
                       <Show when={step().started_at > 0}>
                         <span class="turn-time">
-                          {formatDuration(step().started_at, step().finished_at, props.nowMs)}
+                          {formatDuration(step().started_at, step().finished_at, step().finished_at > 0 ? 0 : props.nowMs)}
                         </span>
                       </Show>
                       <Show
@@ -2621,7 +2621,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                       running={false}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
-                      nowMs={props.nowMs}
                     />
                   </Show>
 

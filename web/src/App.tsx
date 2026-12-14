@@ -1214,8 +1214,74 @@ export function App() {
     if (inFlightDetails.has(runId)) return;
     inFlightDetails.add(runId);
     try {
-      const detail = await api.runDetail(runId);
-      setDetailsMap((prev) => ({ ...prev, [runId]: detail }));
+      const incoming = await api.runDetail(runId);
+      setDetailsMap((prev) => {
+        const cur = prev[runId];
+        if (!cur) return { ...prev, [runId]: incoming };
+
+        // Structural sharing: preserve identical StepRecord and EventRecord object references
+        // so SolidJS skips re-rendering RichText / ActivityWindow on unchanged historical turns.
+        const prevStepMap = new Map(cur.steps.map((s) => [s.step_id, s]));
+        let stepsChanged = cur.steps.length !== incoming.steps.length;
+        const mergedSteps = incoming.steps.map((ns, idx) => {
+          const os = prevStepMap.get(ns.step_id);
+          if (
+            os &&
+            os.status === ns.status &&
+            os.prompt === ns.prompt &&
+            os.output === ns.output &&
+            os.error === ns.error &&
+            os.finished_at === ns.finished_at &&
+            os.started_at === ns.started_at &&
+            os.attempt === ns.attempt &&
+            os.diff_snapshot === ns.diff_snapshot
+          ) {
+            if (cur.steps[idx] !== os) stepsChanged = true;
+            return os;
+          }
+          stepsChanged = true;
+          return ns;
+        });
+
+        const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
+        let evsChanged = cur.events.length !== incoming.events.length;
+        const mergedEvents = incoming.events.map((ne, idx) => {
+          const oe = prevEvMap.get(ne.id);
+          if (oe && oe.kind === ne.kind && oe.step_id === ne.step_id && oe.text === ne.text) {
+            if (cur.events[idx] !== oe) evsChanged = true;
+            return oe;
+          }
+          evsChanged = true;
+          return ne;
+        });
+
+        const nextDetail: RunDetailResponse = {
+          ...incoming,
+          steps: stepsChanged ? mergedSteps : cur.steps,
+          events: evsChanged ? mergedEvents : cur.events,
+        };
+        return { ...prev, [runId]: nextDetail };
+      });
+
+      // Keep top-level runs() list metadata fresh for this run without re-fetching all 300+ runs.
+      const nr = incoming.run;
+      setRuns((prev) => {
+        const idx = prev.findIndex((r) => r.id === nr.id);
+        if (idx < 0) return prev;
+        const cur = prev[idx];
+        if (
+          cur.status === nr.status &&
+          cur.title === nr.title &&
+          cur.updated_at === nr.updated_at &&
+          cur.archived === nr.archived &&
+          cur.finished_at === nr.finished_at
+        ) {
+          return prev;
+        }
+        const copy = prev.slice();
+        copy[idx] = { ...cur, ...nr };
+        return copy;
+      });
     } catch {
       // Ignore transient misses
     } finally {
@@ -2739,20 +2805,26 @@ export function App() {
         }
       };
 
-      const scheduleRefresh = (runId: string) => {
+      let needsFullList = false;
+      const scheduleRefresh = (runId: string, refreshList = true) => {
         if (runId) pendingRuns.add(runId);
+        if (refreshList) needsFullList = true;
         if (flushTimer) return;
         flushTimer = setTimeout(() => {
           flushTimer = null;
           const ids = Array.from(pendingRuns);
+          const doList = needsFullList;
           pendingRuns.clear();
-          void api
-            .runs()
-            .then((all) => {
-              setRuns(all);
-              syncRunsIntoColumns(all);
-            })
-            .catch(() => {});
+          needsFullList = false;
+          if (doList) {
+            void api
+              .runs()
+              .then((all) => {
+                setRuns(all);
+                syncRunsIntoColumns(all);
+              })
+              .catch(() => {});
+          }
           const loaded = detailsMap();
           const openNow = activeWsOpenRunIds();
           for (const id of ids) {
@@ -2772,11 +2844,13 @@ export function App() {
             return;
           }
           if (ev.kind === "runs_imported") {
-            scheduleRefresh("");
+            scheduleRefresh("", true);
             return;
           }
           if (ev.kind === "run_synced") {
-            scheduleRefresh(ev.run_id);
+            // Avoid re-fetching all 300+ runs on every 700ms live sync if we already know this run.
+            const known = runsById().has(ev.run_id);
+            scheduleRefresh(ev.run_id, !known);
             return;
           }
           if (ev.kind === "sync_state") {

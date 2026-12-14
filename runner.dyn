@@ -658,6 +658,8 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   last_cfg_hash: u64 = 0
   tick: u64 = 0
   cleanup_stale_secret_files(scratch, unix_ms())
+  // Warm the 30s provider detection cache on boot so initial /api/bootstrap responds in ~5ms.
+  _ = detect_all_providers(eng, scratch)
   for {
     time.sleep(700 * time.Millisecond)
     tick += 1

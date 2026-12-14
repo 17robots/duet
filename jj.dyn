@@ -10,6 +10,7 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/time"
 
 fn run_jj_raw(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) process.Captured!io.IoErr {
@@ -623,7 +624,7 @@ fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: []const u8) ProviderCo
   fail .NotFound
 }
 
-fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
+fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
   base := detect_providers(arena, &eng.config)
   conns := list_connections(eng, arena)
   extra_cnt: usize = 0
@@ -665,6 +666,34 @@ fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
     idx += 1
   }
   return out[..idx]
+}
+
+// 30-second TTL cache for provider binary/endpoint detection so /api/bootstrap & /api/providers respond in ~1-5ms.
+fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
+  now := unix_ms()
+  sync.lock(&eng.providers_lock)
+  if eng.providers_cache_at > 0 && now - eng.providers_cache_at < 30000 && eng.providers_cache_json.len > 0 {
+    cached := strings.clone(arena, eng.providers_cache_json)
+    sync.unlock(&eng.providers_lock)
+    parsed := json.unmarshal<[]ProviderStatus>(arena, cached) catch {
+      return detect_all_providers_uncached(eng, arena)
+    }
+    return parsed
+  }
+  sync.unlock(&eng.providers_lock)
+
+  fresh := detect_all_providers_uncached(eng, arena)
+  sync.lock(&eng.providers_lock)
+  if eng.providers_cache_arena != nil {
+    mem.arena_reset(eng.providers_cache_arena)
+    encoded: []const u8 = json.marshal<[]ProviderStatus>(eng.providers_cache_arena, fresh) catch ""
+    if encoded.len > 0 {
+      eng.providers_cache_json = encoded
+      eng.providers_cache_at = unix_ms()
+    }
+  }
+  sync.unlock(&eng.providers_lock)
+  return fresh
 }
 
 // ============================================================
