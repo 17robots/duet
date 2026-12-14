@@ -156,7 +156,7 @@ export function App() {
         wsEnterTimer = window.setTimeout(() => {
           wsEnterTimer = null;
           setWsEnterDir("");
-        }, 260);
+        }, 175);
       }
     }
     _setActiveWorkspace(target);
@@ -948,7 +948,7 @@ export function App() {
       if (overviewMode()) return new Set<string>();
       const cols = activeColumns();
       const out = new Set<string>();
-      if (cols.length <= 8) {
+      if (cols.length <= 10) {
         for (const c of cols) out.add(c.id);
         return out;
       }
@@ -957,7 +957,7 @@ export function App() {
         0,
         cols.findIndex((c) => c.id === fId),
       );
-      for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
+      for (let i = Math.max(0, fIdx - 3); i <= Math.min(cols.length - 1, fIdx + 3); i++) {
         out.add(cols[i].id);
       }
       const container = stripRef;
@@ -1115,7 +1115,13 @@ export function App() {
       setStripScrollTick((t) => t + 1);
       scheduleStripHydrate();
     };
-    requestAnimationFrame(() => runGlide(0));
+    // For instant snaps (workspace switches / Overview exit), run in a microtask before the
+    // browser paints Frame 0 so Column 0 never flashes before jumping to the focused column.
+    if (instant) {
+      queueMicrotask(() => runGlide(0));
+    } else {
+      requestAnimationFrame(() => runGlide(0));
+    }
   };
 
   // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
@@ -1406,7 +1412,7 @@ export function App() {
   const inFlightDetails = new Set<string>();
   const pendingRefetchDetails = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
-  const MAX_CACHED_RUN_DETAILS = 12;
+  const MAX_CACHED_RUN_DETAILS = 28;
 
   const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;

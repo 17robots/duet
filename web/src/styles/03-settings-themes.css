@@ -2026,8 +2026,8 @@ button.conn-badge.clickable:hover {
 
 @keyframes wsSlideFromBelow {
   from {
-    opacity: 0;
-    transform: translate3d(0, 22px, 0);
+    opacity: 0.9;
+    transform: translate3d(0, 14px, 0);
   }
   to {
     opacity: 1;
@@ -2037,8 +2037,8 @@ button.conn-badge.clickable:hover {
 
 @keyframes wsSlideFromAbove {
   from {
-    opacity: 0;
-    transform: translate3d(0, -22px, 0);
+    opacity: 0.9;
+    transform: translate3d(0, -14px, 0);
   }
   to {
     opacity: 1;
@@ -2111,23 +2111,16 @@ button.conn-badge.clickable:hover {
   animation: dialogPop 175ms var(--ease) both;
 }
 
-[data-motion="smooth"] .niri-col {
-  animation: colSlideIn 180ms var(--ease) both;
+/* Vertical Niri workspace transitions run on the stage itself (never re-triggering a fallback
+   column animation when data-ws-dir clears). */
+[data-motion="smooth"] .niri-strip[data-ws-dir="down"],
+[data-motion="smooth"] .zen-stage[data-ws-dir="down"] {
+  animation: wsSlideFromBelow 150ms var(--ease) both;
 }
 
-/* Vertical Niri workspace transitions override horizontal colSlideIn */
-[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .niri-col,
-[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .strip-empty,
-[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .home-launchpad,
-[data-motion="smooth"] .zen-stage[data-ws-dir="down"] .zen-column {
-  animation: wsSlideFromBelow 190ms var(--ease) both;
-}
-
-[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .niri-col,
-[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .strip-empty,
-[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .home-launchpad,
-[data-motion="smooth"] .zen-stage[data-ws-dir="up"] .zen-column {
-  animation: wsSlideFromAbove 190ms var(--ease) both;
+[data-motion="smooth"] .niri-strip[data-ws-dir="up"],
+[data-motion="smooth"] .zen-stage[data-ws-dir="up"] {
+  animation: wsSlideFromAbove 150ms var(--ease) both;
 }
 
 [data-motion="smooth"] .glass-menu {

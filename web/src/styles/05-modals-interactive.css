@@ -2046,7 +2046,6 @@
 /* Lightweight Virtualized Thread Shell (offscreen strip columns & Overview cards) */
 .thread-pane.virtual-shell {
   cursor: pointer;
-  content-visibility: auto;
   contain: layout style paint;
 }
 

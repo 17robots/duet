@@ -1086,8 +1086,10 @@ export function ThreadPane(props: ThreadPaneProps) {
         return;
       }
       setHasUnreadBelow(false);
+      // Pin synchronously before Frame 0 paints so freshly mounted threads never flash at scrollTop=0
+      pinStreamToBottom();
       requestAnimationFrame(() => {
-        pinStreamToBottom();
+        if (stickBottom()) pinStreamToBottom();
       });
     },
   );

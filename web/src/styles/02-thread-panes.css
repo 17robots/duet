@@ -197,10 +197,9 @@
   scroll-padding-bottom: 28px;
 }
 
-/* Skip layout & paint for off-screen completed turns so 100+ turn threads scroll at 60fps */
+/* Keep turn layout isolated without content-visibility:auto (which causes blank paint flashes in WebKitGTK on horizontal/vertical glides) */
 .turn-block:not(.st-running) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 180px;
+  contain: layout style;
 }
 
 .html-render-card,
