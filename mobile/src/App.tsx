@@ -77,6 +77,22 @@ function DuetMobileInner() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const drawerAnim = useRef(new Animated.Value(0)).current;
+  const stageSlideX = useRef(new Animated.Value(0)).current;
+  const stageSlideY = useRef(new Animated.Value(0)).current;
+
+  const triggerStageSlide = (axis: "x" | "y", fromPx: number) => {
+    const val = axis === "x" ? stageSlideX : stageSlideY;
+    const other = axis === "x" ? stageSlideY : stageSlideX;
+    other.setValue(0);
+    val.setValue(fromPx);
+    Animated.spring(val, {
+      toValue: 0,
+      useNativeDriver: true,
+      damping: 24,
+      stiffness: 300,
+      mass: 0.7,
+    }).start();
+  };
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [providers, setProviders] = useState<ProviderStatus[]>([]);
@@ -616,7 +632,10 @@ function DuetMobileInner() {
           : wsColumns.length - 1
         : (idx + delta + wsColumns.length) % wsColumns.length;
     const target = wsColumns[nextIdx];
-    if (target) void openThread(target);
+    if (target) {
+      triggerStageSlide("x", delta > 0 ? 26 : -26);
+      void openThread(target);
+    }
   };
 
   const glideWorkspace = (delta: -1 | 1) => {
@@ -625,6 +644,7 @@ function DuetMobileInner() {
     const nextIdx = (curIdx + delta + workspaces.length) % workspaces.length;
     const nextWs = workspaces[nextIdx];
     if (!nextWs) return;
+    triggerStageSlide("y", delta > 0 ? 30 : -30);
     setDraftWorkspace(nextWs);
     setSelectedWsFilter(null);
     const nextRuns = runs.filter(
@@ -806,6 +826,12 @@ function DuetMobileInner() {
           </View>
         </View>
       ) : (
+        <Animated.View
+          style={[
+            styles.safe,
+            { transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }] },
+          ]}
+        >
         <ThreadScreen
           host={activeHost}
           connected={connected}
@@ -837,6 +863,7 @@ function DuetMobileInner() {
           }}
           onOpenFile={openFileFromThread}
         />
+        </Animated.View>
       )}
 
       {/* Brief Floating Workspace Switch HUD Pill */}

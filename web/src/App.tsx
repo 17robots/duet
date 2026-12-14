@@ -136,9 +136,29 @@ export function App() {
   const [workspaces, setWorkspaces] = createSignal<string[]>(
     ensureHomeAtTop(savedLayout?.workspaces?.length ? savedLayout.workspaces : BASE_WORKSPACES),
   );
-  const [activeWorkspace, setActiveWorkspace] = createSignal<string>(
+  const [activeWorkspace, _setActiveWorkspace] = createSignal<string>(
     savedLayout?.activeWorkspace || "main",
   );
+  const [wsEnterDir, setWsEnterDir] = createSignal<"" | "up" | "down">("");
+  let wsEnterTimer: number | null = null;
+  const setActiveWorkspace = (next: string | ((prev: string) => string)) => {
+    const prev = activeWorkspace();
+    const target = typeof next === "function" ? next(prev) : next;
+    if (target !== prev) {
+      const list = workspaces();
+      const pi = list.indexOf(prev);
+      const ni = list.indexOf(target);
+      if (pi >= 0 && ni >= 0 && pi !== ni) {
+        setWsEnterDir(ni > pi ? "down" : "up");
+        if (wsEnterTimer !== null) window.clearTimeout(wsEnterTimer);
+        wsEnterTimer = window.setTimeout(() => {
+          wsEnterTimer = null;
+          setWsEnterDir("");
+        }, 260);
+      }
+    }
+    _setActiveWorkspace(target);
+  };
   const [columnsByWs, setColumnsByWs] = createSignal<Record<string, NiriColumn[]>>(
     { [HOME_WS]: [], ...(savedLayout?.columnsByWs ?? { main: [], review: [] }) },
   );
@@ -1200,7 +1220,7 @@ export function App() {
     setZenFocusMode(false);
     const cols = columnsByWs()[ws] ?? [];
     if (cols.length > 0) {
-      glideToColumn(focusedColByWs()[ws] ?? cols[cols.length - 1].id);
+      glideToColumn(focusedColByWs()[ws] ?? cols[cols.length - 1].id, true);
     }
   };
 
@@ -1341,7 +1361,7 @@ export function App() {
       setActiveWorkspace(fallbackWs);
       const cols = columnsByWs()[fallbackWs] ?? [];
       if (cols.length > 0 && !overviewMode() && !zenFocusMode()) {
-        glideToColumn(focusedColByWs()[fallbackWs] ?? cols[cols.length - 1].id);
+        glideToColumn(focusedColByWs()[fallbackWs] ?? cols[cols.length - 1].id, true);
       }
     }
 
@@ -3850,7 +3870,7 @@ export function App() {
     if (overviewMode()) {
       scrollOvToTarget(targetWs, targetColId);
     } else if (cols.length > 0 && !zenFocusMode() && targetColId) {
-      glideToColumn(targetColId);
+      glideToColumn(targetColId, true);
     }
   };
 
@@ -4002,7 +4022,7 @@ export function App() {
     if (overviewMode()) {
       scrollOvToTarget(targetWs, col.id);
     } else if (!zenFocusMode()) {
-      glideToColumn(col.id);
+      glideToColumn(col.id, true);
     }
   };
 
@@ -7551,7 +7571,7 @@ export function App() {
           <Show
             when={!zenFocusMode() || !focusedCol()}
             fallback={
-              <div class="zen-stage">
+              <div class="zen-stage" data-ws-dir={wsEnterDir() || undefined}>
                 <Show when={focusedCol()}>
                   {(col) => (
                     <div class="zen-column">
@@ -7664,6 +7684,7 @@ export function App() {
             </Show>
             <div
               class="niri-strip"
+              data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => (stripRef = el)}
               onScroll={() => {
                 if (glideRafId === null) scheduleStripHydrate();

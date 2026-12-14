@@ -2024,6 +2024,28 @@ button.conn-badge.clickable:hover {
   }
 }
 
+@keyframes wsSlideFromBelow {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes wsSlideFromAbove {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -22px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @keyframes glassPop {
   from {
     opacity: 0;
@@ -2091,6 +2113,21 @@ button.conn-badge.clickable:hover {
 
 [data-motion="smooth"] .niri-col {
   animation: colSlideIn 180ms var(--ease) both;
+}
+
+/* Vertical Niri workspace transitions override horizontal colSlideIn */
+[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .niri-col,
+[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .strip-empty,
+[data-motion="smooth"] .niri-strip[data-ws-dir="down"] .home-launchpad,
+[data-motion="smooth"] .zen-stage[data-ws-dir="down"] .zen-column {
+  animation: wsSlideFromBelow 190ms var(--ease) both;
+}
+
+[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .niri-col,
+[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .strip-empty,
+[data-motion="smooth"] .niri-strip[data-ws-dir="up"] .home-launchpad,
+[data-motion="smooth"] .zen-stage[data-ws-dir="up"] .zen-column {
+  animation: wsSlideFromAbove 190ms var(--ease) both;
 }
 
 [data-motion="smooth"] .glass-menu {
