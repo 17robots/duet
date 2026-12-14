@@ -86,6 +86,8 @@ function DuetMobileInner() {
   const [raceScorecards, setRaceScorecards] = useState<Record<string, RaceEntryResult[]>>({});
   const [raceVerifying, setRaceVerifying] = useState(false);
   const [raceAdoptingId, setRaceAdoptingId] = useState("");
+  const [wsHud, setWsHud] = useState<string>("");
+  const wsHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [workspaces, setWorkspaces] = useState<string[]>(["home"]);
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
@@ -617,6 +619,29 @@ function DuetMobileInner() {
     if (target) void openThread(target);
   };
 
+  const glideWorkspace = (delta: -1 | 1) => {
+    if (workspaces.length < 2) return;
+    const curIdx = Math.max(0, workspaces.indexOf(activeStripWs));
+    const nextIdx = (curIdx + delta + workspaces.length) % workspaces.length;
+    const nextWs = workspaces[nextIdx];
+    if (!nextWs) return;
+    setDraftWorkspace(nextWs);
+    setSelectedWsFilter(null);
+    const nextRuns = runs.filter(
+      (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === nextWs,
+    );
+    if (nextRuns[0]) {
+      void openThread(nextRuns[0]);
+    } else {
+      setOpenRunId(null);
+      setActiveTool(null);
+    }
+    const arrow = delta > 0 ? "↓" : "↑";
+    setWsHud(`${arrow} ${nextWs === "home" ? "⌂ Home" : `/${nextWs}`} (${nextIdx + 1}/${workspaces.length})`);
+    if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
+    wsHudTimerRef.current = setTimeout(() => setWsHud(""), 1050);
+  };
+
   let activeRace: {
     gid: string;
     runIds: string[];
@@ -789,6 +814,7 @@ function DuetMobileInner() {
           workflows={workflows}
           defaultProvider={defaultProvider}
           workspaces={workspaces}
+          activeWorkspace={activeStripWs}
           wsColumns={wsColumns}
           draftWorkspace={draftWorkspace}
           issues={issues}
@@ -796,6 +822,7 @@ function DuetMobileInner() {
           onChangeDraftWorkspace={setDraftWorkspace}
           onSelectColumn={(r) => void openThread(r)}
           onGlideColumn={glideColumn}
+          onGlideWorkspace={glideWorkspace}
           onStartNewThread={startNewThread}
           onStartRace={startRace}
           onVerifyRace={(gid) => void handleVerifyRace(gid)}
@@ -811,6 +838,20 @@ function DuetMobileInner() {
           onOpenFile={openFileFromThread}
         />
       )}
+
+      {/* Brief Floating Workspace Switch HUD Pill */}
+      {wsHud ? (
+        <View pointerEvents="none" style={styles.wsHudWrap}>
+          <View
+            style={[
+              styles.wsHudPill,
+              { backgroundColor: theme.bgElevated, borderColor: theme.accent },
+            ]}
+          >
+            <Text style={[styles.wsHudTxt, { color: theme.text }]}>{wsHud}</Text>
+          </View>
+        </View>
+      ) : null}
 
       {/* Slide-Out Navigation Drawer (Swipe Right from Left Edge or Tap ≡) */}
       {drawerOpen && (
@@ -1416,4 +1457,19 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   machinesRowTxt: { flex: 1, fontSize: 13.5, fontWeight: "600" },
+  wsHudWrap: {
+    position: "absolute",
+    top: 72,
+    left: 0,
+    right: 0,
+    alignItems: "center",
+    zIndex: 30,
+  },
+  wsHudPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  wsHudTxt: { fontSize: 12.5, fontWeight: "700" },
 });

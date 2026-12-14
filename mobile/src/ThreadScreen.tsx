@@ -43,6 +43,7 @@ interface ThreadScreenProps {
   workflows: WorkflowFileInfo[];
   defaultProvider: string;
   workspaces: string[];
+  activeWorkspace: string;
   wsColumns: RunRecord[];
   draftWorkspace: string;
   issues?: IssueSummary[];
@@ -56,6 +57,7 @@ interface ThreadScreenProps {
   onChangeDraftWorkspace: (ws: string) => void;
   onSelectColumn: (run: RunRecord) => void;
   onGlideColumn: (delta: -1 | 1) => void;
+  onGlideWorkspace: (delta: -1 | 1) => void;
   onStartNewThread: (payload: {
     workspace: string;
     workflow?: string;
@@ -306,6 +308,7 @@ export function ThreadScreen({
   workflows,
   defaultProvider,
   workspaces,
+  activeWorkspace,
   wsColumns,
   draftWorkspace,
   issues = [],
@@ -313,6 +316,7 @@ export function ThreadScreen({
   onChangeDraftWorkspace,
   onSelectColumn,
   onGlideColumn,
+  onGlideWorkspace,
   onStartNewThread,
   onStartRace,
   onVerifyRace,
@@ -379,20 +383,62 @@ export function ThreadScreen({
       ? "Home"
       : `/${draftWorkspace}`;
 
-  // Swipe left/right on the header to glide across Niri columns in this workspace
+  // 2D Niri header gesture:
+  // - Swipe Left/Right -> glide across columns in current workspace
+  // - Swipe Up/Down -> step up/down between workspaces (long pull down -> Niri Overview)
   const onGlideRef = useRef(onGlideColumn);
   onGlideRef.current = onGlideColumn;
+  const onGlideWsRef = useRef(onGlideWorkspace);
+  onGlideWsRef.current = onGlideWorkspace;
+  const onOpenOverviewRef = useRef(onOpenOverview);
+  onOpenOverviewRef.current = onOpenOverview;
+  const onOpenDrawerRef = useRef(onOpenDrawer);
+  onOpenDrawerRef.current = onOpenDrawer;
+
   const headerPan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gs) =>
-        Math.abs(gs.dx) > 22 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.6,
+        Math.abs(gs.dx) > 18 || Math.abs(gs.dy) > 18,
       onPanResponderRelease: (_evt, gs) => {
-        if (gs.dx < -44) {
+        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.25) {
+          if (gs.dx < -40) {
+            void Haptics.selectionAsync();
+            onGlideRef.current(1);
+          } else if (gs.dx > 40) {
+            void Haptics.selectionAsync();
+            onGlideRef.current(-1);
+          }
+        } else if (Math.abs(gs.dy) > 34) {
+          if (gs.dy > 96) {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            onOpenOverviewRef.current();
+          } else if (gs.dy > 34) {
+            void Haptics.selectionAsync();
+            onGlideWsRef.current(-1);
+          } else if (gs.dy < -34) {
+            void Haptics.selectionAsync();
+            onGlideWsRef.current(1);
+          }
+        }
+      },
+    }),
+  ).current;
+
+  // Right-edge vertical Niri Workspace Rail gesture (swipe up/down anytime with thumb)
+  const railPan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_evt, gs) => Math.abs(gs.dy) > 10,
+      onPanResponderRelease: (_evt, gs) => {
+        if (gs.dy < -24) {
           void Haptics.selectionAsync();
-          onGlideRef.current(1);
-        } else if (gs.dx > 44) {
+          onGlideWsRef.current(1);
+        } else if (gs.dy > 24) {
           void Haptics.selectionAsync();
-          onGlideRef.current(-1);
+          onGlideWsRef.current(-1);
+        } else {
+          void Haptics.selectionAsync();
+          onOpenOverviewRef.current();
         }
       },
     }),
@@ -406,15 +452,28 @@ export function ThreadScreen({
     });
   };
 
-  // Edge swipe right -> open slide-out drawer
+  // Full-screen horizontal gesture:
+  // - Left edge swipe right -> open Slide-out Drawer
+  // - Mid-screen clear horizontal swipe -> glide prev/next thread column
   const edgePan = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (evt, gs) =>
-        evt.nativeEvent.pageX < 34 && gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4,
-      onPanResponderRelease: (_evt, gs) => {
-        if (gs.dx > 48) {
+      onMoveShouldSetPanResponder: (evt, gs) => {
+        const fromLeftEdge = evt.nativeEvent.pageX < 34;
+        if (fromLeftEdge) {
+          return gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4;
+        }
+        return Math.abs(gs.dx) > 36 && Math.abs(gs.dx) > Math.abs(gs.dy) * 2.1;
+      },
+      onPanResponderRelease: (evt, gs) => {
+        if (evt.nativeEvent.pageX < 64 && gs.dx > 48 && gs.x0 < 34) {
           void Haptics.selectionAsync();
-          onOpenDrawer();
+          onOpenDrawerRef.current();
+        } else if (gs.dx < -60) {
+          void Haptics.selectionAsync();
+          onGlideRef.current(1);
+        } else if (gs.dx > 60) {
+          void Haptics.selectionAsync();
+          onGlideRef.current(-1);
         }
       },
     }),
@@ -1425,6 +1484,26 @@ export function ThreadScreen({
       )}
 
       {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
+      {/* Subtle Right-Edge Vertical Niri Workspace Rail (swipe up/down to change workspace, tap for Overview) */}
+      {workspaces.length > 1 && (
+        <View style={styles.wsRailWrap} {...railPan.panHandlers}>
+          {workspaces.map((ws) => {
+            const on = ws === activeWorkspace;
+            return (
+              <View
+                key={ws}
+                style={[
+                  styles.wsRailDot,
+                  {
+                    backgroundColor: on ? theme.accent : theme.borderStrong,
+                    height: on ? 18 : 6,
+                  },
+                ]}
+              />
+            );
+          })}
+        </View>
+      )}
       <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
           {queuedMsgs.length > 0 && (
             <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 4 }}>
@@ -2336,4 +2415,18 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   raceChipTxt: { fontSize: 11, fontWeight: "600" },
+  wsRailWrap: {
+    position: "absolute",
+    right: 2,
+    top: "38%",
+    paddingVertical: 14,
+    paddingHorizontal: 6,
+    alignItems: "center",
+    gap: 5,
+    zIndex: 8,
+  },
+  wsRailDot: {
+    width: 4,
+    borderRadius: 99,
+  },
 });
