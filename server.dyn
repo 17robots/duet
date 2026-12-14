@@ -70,7 +70,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
     port: app.eng.config.port,
     providers: detect_all_providers(app.eng, arena),
     workflows: list_workflows(arena, app.eng.config.workflows_dir, app.eng.workflow_schema),
-    runs: list_runs(app.eng, arena, 120),
+    runs: list_runs(app.eng, arena, 1000),
   }
   try send_json_value<BootstrapResponse>(response, 200, payload)
 }
@@ -532,7 +532,7 @@ fn api_workflows_validate(response: *http.Response, request: *const http.Request
 fn api_runs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  runs := list_runs(app.eng, arena, 150)
+  runs := list_runs(app.eng, arena, 1000)
   try send_json_value<[]RunRecord>(response, 200, runs)
 }
 

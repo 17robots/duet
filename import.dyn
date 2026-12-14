@@ -474,7 +474,7 @@ fn scan_t3_code(
      LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
      WHERE t.deleted_at IS NULL
      ORDER BY t.updated_at DESC
-     LIMIT 60`,
+     LIMIT 250`,
   ) catch {
     return ImportSourceSummary{
       id: "t3code",
@@ -1237,7 +1237,7 @@ fn scan_codex(
          FROM threads
          WHERE archived = 0
          ORDER BY updated_at DESC
-         LIMIT 60`,
+         LIMIT 200`,
       ) catch {
         prep_ok = false
         break sqlite.Prepared{}
@@ -1566,7 +1566,7 @@ fn scan_opencode(
          FROM session s
          WHERE s.parent_id IS NULL
          ORDER BY s.time_updated DESC
-         LIMIT 50`,
+         LIMIT 150`,
       ) catch {
         s_ok = false
         break sqlite.Prepared{}
@@ -1774,7 +1774,7 @@ fn scan_cursor_mcps(
 fn scan_external_apps(eng: *Engine, arena: *mem.Arena) ImportScanResponse {
   sources := mem.push_array<ImportSourceSummary>(arena, 5)
   projects := mem.push_array<ImportProjectItem>(arena, 256)
-  threads := mem.push_array<ImportThreadItem>(arena, 240)
+  threads := mem.push_array<ImportThreadItem>(arena, 768)
   mcps := mem.push_array<ImportMcpItem>(arena, 128)
   proj_count: usize = 0
   thread_count: usize = 0

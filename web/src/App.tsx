@@ -258,6 +258,7 @@ export function App() {
   const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
   const [wsLibraryOpen, setWsLibraryOpen] = createSignal(false);
   const [wsLibraryQuery, setWsLibraryQuery] = createSignal("");
+  const [stripScrollTick, setStripScrollTick] = createSignal(0);
 
   // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
   const [quickLaunchOpen, setQuickLaunchOpen] = createSignal(false);
@@ -442,35 +443,35 @@ export function App() {
         ensureWorkspaceRegistered(info.workspace || HOME_WS);
       }
       if (openInStrip && importedRuns.length > 0) {
+        let firstColId = "";
+        const first = importedRuns[0];
+        const firstWs = first.workspace || HOME_WS;
         setColumnsByWs((prev) => {
           const next = { ...prev };
-          const openedPerWs: Record<string, number> = {};
           for (const info of importedRuns) {
             const ws = info.workspace || HOME_WS;
-            // Open up to the 2 newest imported threads per workspace on the strip;
-            // all remaining imported threads stay instant-access in the workspace Chats picker & ⌘K.
-            if ((openedPerWs[ws] ?? 0) >= 2) continue;
             const list = [...(next[ws] ?? [])];
-            if (!list.some((c) => c.runIds.includes(info.run_id))) {
+            const existing = list.find((c) => c.runIds.includes(info.run_id));
+            if (existing) {
+              if (info.run_id === first.run_id) firstColId = existing.id;
+            } else {
+              const cid = makeColId();
+              if (info.run_id === first.run_id) firstColId = cid;
               list.push({
-                id: makeColId(),
+                id: cid,
                 runIds: [info.run_id],
                 activePane: 0,
                 width: appearance().defaultChatWidth,
               });
-              openedPerWs[ws] = (openedPerWs[ws] ?? 0) + 1;
             }
             next[ws] = list;
           }
           return next;
         });
-        const first = importedRuns[0];
-        const firstWs = first.workspace || HOME_WS;
         setActiveWorkspace(firstWs);
         setOverviewMode(false);
         setZenFocusMode(false);
-        const col = (columnsByWs()[firstWs] ?? []).find((c) => c.runIds.includes(first.run_id));
-        if (col) focusColumn(col.id, firstWs);
+        if (firstColId) focusColumn(firstColId, firstWs);
       }
       showToast(
         `Imported ${importedRuns.length} thread${importedRuns.length === 1 ? "" : "s"}`,
@@ -631,6 +632,15 @@ export function App() {
   const colElementRefs = new Map<string, HTMLElement>();
   let stripRef: HTMLDivElement | undefined;
   let glideRafId: number | null = null;
+  let stripScrollRaf: number | null = null;
+
+  const scheduleStripHydrate = () => {
+    if (stripScrollRaf !== null) return;
+    stripScrollRaf = requestAnimationFrame(() => {
+      stripScrollRaf = null;
+      setStripScrollTick((t) => t + 1);
+    });
+  };
 
   const cancelStripGlide = () => {
     if (glideRafId !== null) {
@@ -668,6 +678,7 @@ export function App() {
       } else {
         container.scrollLeft = dest;
         glideRafId = null;
+        scheduleStripHydrate();
       }
     };
     glideRafId = requestAnimationFrame(step);
@@ -697,13 +708,63 @@ export function App() {
   });
 
   const activeColumns = createMemo(() => columnsByWs()[activeWorkspace()] ?? []);
+  const runsById = createMemo(() => {
+    const map = new Map<string, RunRecord>();
+    for (const r of runs()) map.set(r.id, r);
+    return map;
+  });
   const focusedColId = createMemo(() => {
     const cols = activeColumns();
     const saved = focusedColByWs()[activeWorkspace()];
     if (saved && cols.some((c) => c.id === saved)) return saved;
-    return cols[0]?.id ?? "";
+    return cols[cols.length - 1]?.id ?? "";
   });
   const focusedCol = createMemo(() => activeColumns().find((c) => c.id === focusedColId()) ?? null);
+
+  // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
+  // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
+  const hydratedColIds = createMemo<Set<string>>(() => {
+    void stripScrollTick();
+    if (overviewMode()) return new Set<string>();
+    const cols = activeColumns();
+    const out = new Set<string>();
+    if (cols.length <= 8) {
+      for (const c of cols) out.add(c.id);
+      return out;
+    }
+    const fId = focusedColId();
+    const fIdx = Math.max(
+      0,
+      cols.findIndex((c) => c.id === fId),
+    );
+    for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
+      out.add(cols[i].id);
+    }
+    const container = stripRef;
+    if (container && container.clientWidth > 0) {
+      const viewW = container.clientWidth;
+      const scrollLeft = container.scrollLeft;
+      const margin = Math.max(560, viewW * 0.85);
+      const minX = scrollLeft - margin;
+      const maxX = scrollLeft + viewW + margin;
+      const center = scrollLeft + viewW / 2;
+      const near: Array<{ id: string; dist: number }> = [];
+      for (const c of cols) {
+        const el = colElementRefs.get(c.id);
+        if (!el) continue;
+        const left = el.offsetLeft;
+        const right = left + el.offsetWidth;
+        if (right >= minX && left <= maxX) {
+          near.push({ id: c.id, dist: Math.abs((left + right) / 2 - center) });
+        }
+      }
+      near.sort((a, b) => a.dist - b.dist);
+      for (const item of near.slice(0, 8)) {
+        out.add(item.id);
+      }
+    }
+    return out;
+  });
 
   const validWorkflows = createMemo(() => workflows().filter((w) => w.valid));
 
@@ -845,6 +906,7 @@ export function App() {
       if (targetLeft !== null) {
         animateStripScroll(container, targetLeft, 145);
       }
+      scheduleStripHydrate();
     });
   };
 
@@ -879,12 +941,8 @@ export function App() {
   };
 
   const ensureWorkspaceRegistered = (ws: string) => {
-    if (!workspaces().includes(ws)) {
-      setWorkspaces((prev) => [...prev, ws]);
-    }
-    if (!columnsByWs()[ws]) {
-      setColumnsByWs((prev) => ({ ...prev, [ws]: [] }));
-    }
+    setWorkspaces((prev) => (prev.includes(ws) ? prev : [...prev, ws]));
+    setColumnsByWs((prev) => (prev[ws] ? prev : { ...prev, [ws]: [] }));
   };
 
   const isHomeWorkspace = (ws: string) => ws === HOME_WS;
@@ -1096,14 +1154,24 @@ export function App() {
     }
   };
 
-  // Lazily fetch thread details ONLY for columns currently visible in the active workspace.
-  // Switching workspaces loads just that row's open panes on demand — never 100 offscreen threads.
+  // Lazily fetch thread details ONLY for columns currently hydrated in the active workspace
+  // (visible viewport + neighbors, or focused column in Zen mode).
+  // Allows 100+ threads on the strip while keeping network & DOM cost O(visible columns).
   createEffect(
     () => {
-      const cols = activeColumns();
       const ids: string[] = [];
-      for (const c of cols) {
-        if (c.collapsed) continue;
+      if (zenFocusMode()) {
+        const fc = focusedCol();
+        if (fc) {
+          for (const id of fc.runIds) {
+            if (!isVirtualPaneId(id)) ids.push(id);
+          }
+        }
+        return ids;
+      }
+      const hyd = hydratedColIds();
+      for (const c of activeColumns()) {
+        if (c.collapsed || !hyd.has(c.id)) continue;
         for (const id of c.runIds) {
           if (!isVirtualPaneId(id)) ids.push(id);
         }
@@ -1548,12 +1616,10 @@ export function App() {
     }
   };
 
-  const syncRunsIntoColumns = (allRuns: RunRecord[]) => {
+  const syncRunsIntoColumns = (allRuns: RunRecord[]): Record<string, NiriColumn[]> => {
     const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
     const activeIds = new Set(activeRuns.map((r) => r.id));
-    const runById = new Map<string, RunRecord>();
-    for (const r of activeRuns) runById.set(r.id, r);
 
     // Hydrate sideMeta from backend parent_run_id/thread_kind so Side Chats persist cleanly across devices/reloads
     setSideMeta((prev) => {
@@ -1580,7 +1646,7 @@ export function App() {
     const wsList = ensureHomeAtTop(Array.from(wsSet));
     setWorkspaces(wsList);
 
-    const focusedMap = focusedColByWs();
+    let computedCols: Record<string, NiriColumn[]> = {};
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = {};
       for (const ws of wsList) {
@@ -1594,36 +1660,7 @@ export function App() {
             cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
           }
         }
-
-        // Guard against strip bloat from historical bulk imports: if a workspace has > 4 pure completed
-        // imported columns saved on its strip, keep the focused column + 2 newest imported columns;
-        // all other imported threads remain 1-click away in the Workspace Chats picker & ⌘K.
-        const pureImportedCols = cleanedCols.filter((c) =>
-          c.runIds.every((id) => {
-            const rec = runById.get(id);
-            return rec && rec.workflow_name === "import" && rec.status === "completed";
-          }),
-        );
-        if (pureImportedCols.length > 4) {
-          const focusedId = focusedMap[ws] ?? "";
-          const sortedImp = [...pureImportedCols].sort((a, b) => {
-            const ta = runById.get(a.runIds[0])?.updated_at ?? 0;
-            const tb = runById.get(b.runIds[0])?.updated_at ?? 0;
-            return tb - ta;
-          });
-          const keepImpIds = new Set<string>();
-          if (focusedId && pureImportedCols.some((c) => c.id === focusedId)) {
-            keepImpIds.add(focusedId);
-          }
-          for (const c of sortedImp) {
-            if (keepImpIds.size >= 2) break;
-            keepImpIds.add(c.id);
-          }
-          const pureImpSet = new Set(pureImportedCols.map((c) => c.id));
-          next[ws] = cleanedCols.filter((c) => !pureImpSet.has(c.id) || keepImpIds.has(c.id));
-        } else {
-          next[ws] = cleanedCols;
-        }
+        next[ws] = cleanedCols;
       }
       const placed = new Set<string>();
       for (const ws of wsList) {
@@ -1631,20 +1668,14 @@ export function App() {
           for (const rid of col.runIds) placed.add(rid);
         }
       }
+      // Place ALL non-archived, non-minimized runs (including all imported threads) onto their workspace strip;
+      // horizontal viewport virtualization keeps 100+ columns smooth at 60fps.
       const ordered = [...activeRuns].reverse();
       for (const r of ordered) {
         if (placed.has(r.id) || minSet.has(r.id)) continue;
-        // Never blindly flood the strip with historical imported library threads;
-        // handleThreadsImported explicitly opens up to 2, and users can open any thread on demand.
-        if (r.workflow_name === "import" && r.status !== "running" && r.status !== "waiting_approval") {
-          continue;
-        }
         const ws = r.workspace || "main";
-        const curWsCols = next[ws] ?? [];
-        const isLive = r.status === "running" || r.status === "waiting_approval" || r.status === "rate_limited";
-        if (!isLive && curWsCols.length >= 8) continue;
         next[ws] = [
-          ...curWsCols,
+          ...(next[ws] ?? []),
           {
             id: makeColId(),
             runIds: [r.id],
@@ -1654,8 +1685,10 @@ export function App() {
         ];
         placed.add(r.id);
       }
+      computedCols = next;
       return next;
     });
+    return computedCols;
   };
 
   const minimizeSideChat = (paneId: string, ws = activeWorkspace()) => {
@@ -2289,7 +2322,7 @@ export function App() {
       setWorkflows(data.workflows);
       setRuns(data.runs);
       if (data.default_provider) setDefaultProvider(data.default_provider);
-      syncRunsIntoColumns(data.runs);
+      const syncedCols = syncRunsIntoColumns(data.runs);
       void api
         .settingsGet()
         .then((s) => {
@@ -2316,17 +2349,21 @@ export function App() {
         .then((u) => setUsageSummary(u))
         .catch(() => {});
 
-      const mainCols = columnsByWs()[activeWorkspace()] ?? [];
-      const initialRunIds = mainCols
-        .flatMap((c) => c.runIds)
-        .filter((id) => !isVirtualPaneId(id))
-        .slice(0, 8);
-      if (initialRunIds.length > 0) {
-        await Promise.all(initialRunIds.map((id) => ensureRunDetail(id, false)));
-      }
-
+      const mainCols = syncedCols[activeWorkspace()] ?? columnsByWs()[activeWorkspace()] ?? [];
       if (mainCols.length > 0) {
-        focusColumn(focusedColByWs()[activeWorkspace()] ?? mainCols[mainCols.length - 1].id, activeWorkspace());
+        const targetId = focusedColByWs()[activeWorkspace()] ?? mainCols[mainCols.length - 1].id;
+        const targetIdx = Math.max(
+          0,
+          mainCols.findIndex((c) => c.id === targetId),
+        );
+        const nearbyCols = mainCols.slice(Math.max(0, targetIdx - 1), targetIdx + 2);
+        const initialRunIds = nearbyCols
+          .flatMap((c) => c.runIds)
+          .filter((id) => !isVirtualPaneId(id));
+        if (initialRunIds.length > 0) {
+          await Promise.all(initialRunIds.map((id) => ensureRunDetail(id, false)));
+        }
+        focusColumn(targetId, activeWorkspace());
       } else {
         spawnDraftColumn("quick", activeWorkspace());
       }
@@ -4382,16 +4419,69 @@ export function App() {
                 </Show>
               }
             >
-              <Show
-                when={detailsMap()[rid()]}
-                fallback={
-                  <div class="thread-pane loading-pane">
-                    <span class="mini-spinner" />
-                  </div>
-                }
-              >
-                {(detail) => (
-                  <ThreadPane
+              {(() => {
+                const shouldHydrate = () =>
+                  isZen || (!overviewMode() && hydratedColIds().has(col().id));
+                const runRec = () => detailsMap()[rid()]?.run ?? runsById().get(rid());
+                const renderLightweightShell = () => {
+                  const rec = runRec();
+                  const st = rec?.status || "completed";
+                  const title =
+                    (rec?.title || "").trim() ||
+                    cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread") ||
+                    "Thread";
+                  const snippet = cleanPromptText(rec?.prompt || "", "").slice(0, 260);
+                  const wsLabel = ws() === HOME_WS ? "Home" : ws();
+                  const loadingNow = shouldHydrate() && !detailsMap()[rid()];
+                  return (
+                    <article
+                      class={`thread-pane virtual-shell ${isFocusedPane() ? "focused" : ""}`}
+                      onMouseDown={() => {
+                        focusPane(col().id, paneIdx(), ws());
+                        if (!detailsMap()[rid()]) void ensureRunDetail(rid(), false);
+                      }}
+                    >
+                      <header class="tp-header">
+                        <div class="tp-title-group">
+                          <span
+                            class={`t-dot ${
+                              st === "running"
+                                ? "running"
+                                : st === "waiting_approval" || st === "rate_limited"
+                                  ? "warn"
+                                  : st === "failed" || st === "rejected"
+                                    ? "err"
+                                    : "ok"
+                            }`}
+                          />
+                          <span class="tp-title">{title}</span>
+                          <span class="tp-tag proj-tag">{wsLabel}</span>
+                          <Show when={rec?.workflow_name === "import"}>
+                            <span class="tp-tag">imported</span>
+                          </Show>
+                        </div>
+                      </header>
+                      <div class="virtual-shell-body">
+                        <Show when={snippet}>
+                          <div class="virtual-shell-prompt">{snippet}</div>
+                        </Show>
+                        <Show when={loadingNow}>
+                          <div class="virtual-shell-loading">
+                            <span class="mini-spinner" />
+                            <span>Loading thread…</span>
+                          </div>
+                        </Show>
+                      </div>
+                    </article>
+                  );
+                };
+                return (
+                  <Show
+                    when={shouldHydrate() && detailsMap()[rid()]}
+                    fallback={renderLightweightShell()}
+                  >
+                    {(detail) => (
+                      <ThreadPane
                     detail={detail()}
                     providers={providers()}
                     workflows={workflows()}
@@ -4598,6 +4688,8 @@ export function App() {
                   />
                 )}
               </Show>
+                );
+              })()}
             </Show>
             </Show>
             </Show>
@@ -4809,8 +4901,8 @@ export function App() {
             </Show>
           </div>
 
-          {/* Workspace Chats / Imported Library Picker (appears when row has off-strip chats) */}
-          <Show when={activeWsOffStripCount() > 0}>
+          {/* Workspace Chats Quick-Jump Picker (appears when workspace has 4+ threads) */}
+          <Show when={activeWsRuns().length > 3}>
             <div class="menu-anchor">
               <button
                 type="button"
@@ -5728,6 +5820,9 @@ export function App() {
             <div
               class="niri-strip"
               ref={(el) => (stripRef = el)}
+              onScroll={() => {
+                if (glideRafId === null) scheduleStripHydrate();
+              }}
               onWheel={() => cancelStripGlide()}
               onTouchStart={() => cancelStripGlide()}
             >
@@ -6013,55 +6108,83 @@ export function App() {
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
             <Show when={activeColumns().length > 1}>
-              <div class="floating-minimap">
-                <For each={activeColumns()} keyed={(c) => c.id}>
-                  {(col) => {
-                    const firstId = () => col().runIds[0];
-                    const run = () =>
-                      detailsMap()[firstId()]?.run ?? runs().find((r) => r.id === firstId());
-                    const status = () => columnPrimaryStatus(col());
-                    const title = () => {
-                      const id = firstId();
-                      if (id?.startsWith("files-")) return "Files";
-                      if (id?.startsWith("diff-")) return "PR & Diff";
-                      if (id?.startsWith("preview-")) return "Preview";
-                      if (id?.startsWith("term-")) return "Terminal";
-                      return (
-                        (run()?.title || "").trim() ||
-                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
-                      );
-                    };
-                    return (
+              {(() => {
+                const minimapSlice = createMemo(() => {
+                  const all = activeColumns();
+                  const maxPills = 24;
+                  if (all.length <= maxPills) {
+                    return { cols: all, focusedPos: Math.max(0, all.findIndex((c) => c.id === focusedColId())), total: all.length, windowed: false };
+                  }
+                  const fIdx = Math.max(0, all.findIndex((c) => c.id === focusedColId()));
+                  let start = Math.max(0, fIdx - Math.floor(maxPills / 2));
+                  if (start + maxPills > all.length) start = Math.max(0, all.length - maxPills);
+                  return { cols: all.slice(start, start + maxPills), focusedPos: fIdx, total: all.length, windowed: true };
+                });
+                return (
+                  <div class="floating-minimap">
+                    <Show when={minimapSlice().windowed}>
                       <button
                         type="button"
-                        draggable="true"
-                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
-                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
-                        onClick={() => focusColumn(col().id)}
-                        onDragStart={(e) => {
-                          setStripDragColId(col().id);
-                          e.dataTransfer?.setData("text/plain", col().id);
+                        class="mini-counter-pill"
+                        title="Browse & filter all threads in this workspace"
+                        onClick={() => {
+                          setWsLibraryQuery("");
+                          setWsLibraryOpen((v) => !v);
                         }}
-                        onDragOver={(e) => {
-                          if (!stripDragColId() || stripDragColId() === col().id) return;
-                          e.preventDefault();
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
-                          setStripDragColId(null);
-                          setStripDropTargetId(null);
-                          if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
-                        }}
-                        onDragEnd={() => {
-                          setStripDragColId(null);
-                          setStripDropTargetId(null);
-                        }}
-                      />
-                    );
-                  }}
-                </For>
-              </div>
+                      >
+                        {minimapSlice().focusedPos + 1} / {minimapSlice().total}
+                      </button>
+                    </Show>
+                    <For each={minimapSlice().cols} keyed={(c) => c.id}>
+                      {(col) => {
+                        const firstId = () => col().runIds[0];
+                        const run = () =>
+                          detailsMap()[firstId()]?.run ?? runsById().get(firstId());
+                        const status = () => columnPrimaryStatus(col());
+                        const title = () => {
+                          const id = firstId();
+                          if (id?.startsWith("files-")) return "Files";
+                          if (id?.startsWith("diff-")) return "PR & Diff";
+                          if (id?.startsWith("preview-")) return "Preview";
+                          if (id?.startsWith("term-")) return "Terminal";
+                          return (
+                            (run()?.title || "").trim() ||
+                            cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                          );
+                        };
+                        return (
+                          <button
+                            type="button"
+                            draggable="true"
+                            class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
+                            title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
+                            onClick={() => focusColumn(col().id)}
+                            onDragStart={(e) => {
+                              setStripDragColId(col().id);
+                              e.dataTransfer?.setData("text/plain", col().id);
+                            }}
+                            onDragOver={(e) => {
+                              if (!stripDragColId() || stripDragColId() === col().id) return;
+                              e.preventDefault();
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
+                              setStripDragColId(null);
+                              setStripDropTargetId(null);
+                              if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
+                            }}
+                            onDragEnd={() => {
+                              setStripDragColId(null);
+                              setStripDropTargetId(null);
+                            }}
+                          />
+                        );
+                      }}
+                    </For>
+                  </div>
+                );
+              })()}
             </Show>
             {/* Bottom-Left Floating T3-Style Working / Settled Drawer */}
             <div class="settled-dock-anchor">

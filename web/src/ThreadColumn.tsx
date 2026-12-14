@@ -914,15 +914,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     props.onSteer(prompt, composerProvider(), composerModel(), composerEffort(), composerMode());
   };
 
-  const contextBudget = createMemo(() => {
-    const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
-    const maxCtx = prov.includes("gemini") || prov.includes("antigravity") ? 1_000_000 : 200_000;
-    const used = threadUsage().inTok;
-    const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
-    const level: "ok" | "warn" | "err" = pct >= 82 ? "err" : pct >= 65 ? "warn" : "ok";
-    return { used, maxCtx, pct, level };
-  });
-
   const threadUsage = createMemo(() => {
     const r = run();
     let inTok = r.input_tokens ?? 0;
@@ -950,6 +941,15 @@ export function ThreadPane(props: ThreadPaneProps) {
       subCost,
       inPct,
     };
+  });
+
+  const contextBudget = createMemo(() => {
+    const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
+    const maxCtx = prov.includes("gemini") || prov.includes("antigravity") ? 1_000_000 : 200_000;
+    const used = threadUsage().inTok;
+    const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
+    const level: "ok" | "warn" | "err" = pct >= 82 ? "err" : pct >= 65 ? "warn" : "ok";
+    return { used, maxCtx, pct, level };
   });
 
   const usageLabel = createMemo(() =>
