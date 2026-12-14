@@ -54,6 +54,14 @@ fn home_dir(arena: *mem.Arena) []const u8 {
   return trim_trailing_slash(process.environment_or(arena, "HOME", ""))
 }
 
+fn antigravity_cli_has_conversation(arena: *mem.Arena, sid: []const u8) bool {
+  if sid.len == 0 { return false }
+  home := home_dir(arena)
+  if home.len == 0 { return false }
+  conv_db := strings.format(arena, "{}/.gemini/antigravity-cli/conversations/{}.db", home, sid)
+  return fs.exists(conv_db)
+}
+
 fn parse_uint_slice(s: []const u8) i64 {
   v: i64 = 0
   for i in 0..s.len {
@@ -455,40 +463,79 @@ fn scan_t3_code(
     sqlite.done(&stmt)
   }
 
-  // Threads + sessions + message counts (latest 250)
-  t_prep := sqlite.prepare(
+  // Threads + sessions + message counts (latest 250).
+  // Prefer T3 Code v2 live orchestration_v2_projection_threads, falling back to legacy v1 projection_threads.
+  v2_ok := true
+  v2_prep := sqlite.prepare(
     db,
     `SELECT t.thread_id,
             t.title,
             COALESCE(p.workspace_root, ''),
             COALESCE(p.title, ''),
-            COALESCE(s.provider_name, r.provider_name, ''),
-            COALESCE(t.model_selection_json, ''),
-            COALESCE(r.resume_cursor_json, ''),
-            COALESCE(s.provider_session_id, s.provider_thread_id, ''),
+            COALESCE(t.default_provider, ''),
+            COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''),
+            '',
+            COALESCE((SELECT json_extract(pt.payload_json, '$.nativeThreadRef.nativeId')
+                      FROM orchestration_v2_projection_provider_threads pt
+                      WHERE pt.thread_id = t.thread_id
+                      ORDER BY pt.updated_at DESC LIMIT 1), ''),
             t.updated_at,
-            (SELECT COUNT(*) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt,
-            COALESCE(t.settled_override, ''),
-            COALESCE(t.settled_at, ''),
-            COALESCE(t.unsettled_at, ''),
+            (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt,
+            COALESCE(json_extract(t.payload_json, '$.settledOverride'), ''),
+            COALESCE(json_extract(t.payload_json, '$.settledAt'), ''),
+            COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
             COALESCE(t.archived_at, '')
-     FROM projection_threads t
+     FROM orchestration_v2_projection_threads t
      LEFT JOIN projection_projects p ON p.project_id = t.project_id
-     LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
-     LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
      WHERE t.deleted_at IS NULL
+       AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+       AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1
+       AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) != 1
+       AND COALESCE(json_type(t.payload_json, '$.delegatedFrom'), '') != 'object'
      ORDER BY t.updated_at DESC
      LIMIT 250`,
   ) catch {
-    return ImportSourceSummary{
-      id: "t3code",
-      label: "T3 Code",
-      detected: true,
-      location: db_path,
-      project_count: proj_count.* - p_start,
-      thread_count: 0,
-      mcp_count: mcp_count.* - m_start,
-      detail: "Read projects (thread schema unavailable)",
+    v2_ok = false
+    break sqlite.Prepared{}
+  }
+
+  t_prep := v2_prep
+  is_v2_schema := v2_ok
+  if !v2_ok {
+    t_prep = sqlite.prepare(
+      db,
+      `SELECT t.thread_id,
+              t.title,
+              COALESCE(p.workspace_root, ''),
+              COALESCE(p.title, ''),
+              COALESCE(s.provider_name, r.provider_name, ''),
+              COALESCE(t.model_selection_json, ''),
+              COALESCE(r.resume_cursor_json, ''),
+              COALESCE(s.provider_session_id, s.provider_thread_id, ''),
+              t.updated_at,
+              (SELECT COUNT(*) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt,
+              COALESCE(t.settled_override, ''),
+              COALESCE(t.settled_at, ''),
+              COALESCE(t.unsettled_at, ''),
+              COALESCE(t.archived_at, '')
+       FROM projection_threads t
+       LEFT JOIN projection_projects p ON p.project_id = t.project_id
+       LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+       LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+       WHERE t.deleted_at IS NULL
+       ORDER BY t.updated_at DESC
+       LIMIT 250`,
+    ) catch {
+      return ImportSourceSummary{
+        id: "t3code",
+        label: "T3 Code",
+        detected: true,
+        location: db_path,
+        project_count: proj_count.* - p_start,
+        thread_count: 0,
+        mcp_count: mcp_count.* - m_start,
+        detail: "Read projects (thread schema unavailable)",
+      }
     }
   }
   stmt := t_prep.statement
@@ -500,7 +547,7 @@ fn scan_t3_code(
     cwd := sqlite.text(arena, &stmt, 2)
     proj_title := sqlite.text(arena, &stmt, 3)
     prov_name := sqlite.text(arena, &stmt, 4)
-    model_json := sqlite.text(arena, &stmt, 5)
+    model_raw := sqlite.text(arena, &stmt, 5)
     cursor_json := sqlite.text(arena, &stmt, 6)
     fallback_sid := sqlite.text(arena, &stmt, 7)
     updated_str := sqlite.text(arena, &stmt, 8)
@@ -515,11 +562,15 @@ fn scan_t3_code(
       archived_at_str.len > 0 ||
       (settled_at_str.len > 0 && unsettled_at_str.len == 0)
 
-    model := parse_t3_model_name(arena, model_json)
+    model := model_raw
+    if !is_v2_schema { model = parse_t3_model_name(arena, model_raw) }
     mapped_prov := map_external_provider(eng, prov_name, model)
     sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-    // Only mark resumable for CLI providers that natively support --resume with this cursor
-    resumable := sid.len > 0 && (bytes.equal(mapped_prov, "claude") || bytes.equal(mapped_prov, "codex"))
+    if bytes.equal(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+      sid = ""
+    }
+    // Mark resumable for CLI providers that natively support resuming by session/conversation ID
+    resumable := sid.len > 0 && (bytes.equal(mapped_prov, "claude") || bytes.equal(mapped_prov, "codex") || bytes.equal(mapped_prov, "antigravity"))
     ext_ref := strings.format(arena, "t3code:{}", tid)
     already := has_imported_external_ref_db(eng, ext_ref, "")
 
@@ -574,48 +625,112 @@ fn load_t3_thread_turns_with_db(
   out_settled: *bool,
   out_settled_at: *i64,
 ) []ImportedTurn!io.IoErr {
-  // Metadata
-  m_prep := try sqlite.prepare(
+  // Try T3 Code v2 orchestration_v2_projection_threads first, then fall back to legacy v1 projection_threads.
+  found_v2 := false
+  raw_title: []const u8 = ""
+  cwd: []const u8 = "."
+  prov_name: []const u8 = ""
+  model_raw: []const u8 = ""
+  cursor_json: []const u8 = ""
+  fallback_sid: []const u8 = ""
+  settled_ov: []const u8 = ""
+  settled_at_str: []const u8 = ""
+  unsettled_at_str: []const u8 = ""
+  archived_at_str: []const u8 = ""
+
+  v2_prep_ok := true
+  v2_m_prep := sqlite.prepare(
     db,
     `SELECT t.title,
             COALESCE(p.workspace_root, '.'),
-            COALESCE(s.provider_name, r.provider_name, ''),
-            COALESCE(t.model_selection_json, ''),
-            COALESCE(r.resume_cursor_json, ''),
-            COALESCE(s.provider_session_id, s.provider_thread_id, ''),
-            COALESCE(t.settled_override, ''),
-            COALESCE(t.settled_at, ''),
-            COALESCE(t.unsettled_at, ''),
+            COALESCE(t.default_provider, ''),
+            COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''),
+            '',
+            COALESCE((SELECT json_extract(pt.payload_json, '$.nativeThreadRef.nativeId')
+                      FROM orchestration_v2_projection_provider_threads pt
+                      WHERE pt.thread_id = t.thread_id
+                      ORDER BY pt.updated_at DESC LIMIT 1), ''),
+            COALESCE(json_extract(t.payload_json, '$.settledOverride'), ''),
+            COALESCE(json_extract(t.payload_json, '$.settledAt'), ''),
+            COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
             COALESCE(t.archived_at, '')
-     FROM projection_threads t
+     FROM orchestration_v2_projection_threads t
      LEFT JOIN projection_projects p ON p.project_id = t.project_id
-     LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
-     LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
      WHERE t.thread_id = ?1 LIMIT 1`,
-  )
-  m_stmt := m_prep.statement
-  defer sqlite.finalize(&m_stmt)
-  try sqlite.query(&m_stmt, thread_id)
-  if !(sqlite.next(&m_stmt) catch false) {
-    sqlite.done(&m_stmt)
-    fail .NotFound
+  ) catch {
+    v2_prep_ok = false
+    break sqlite.Prepared{}
   }
-  raw_title := sqlite.text(arena, &m_stmt, 0)
-  cwd := sqlite.text(arena, &m_stmt, 1)
-  prov_name := sqlite.text(arena, &m_stmt, 2)
-  model_json := sqlite.text(arena, &m_stmt, 3)
-  cursor_json := sqlite.text(arena, &m_stmt, 4)
-  fallback_sid := sqlite.text(arena, &m_stmt, 5)
-  settled_ov := sqlite.text(arena, &m_stmt, 6)
-  settled_at_str := sqlite.text(arena, &m_stmt, 7)
-  unsettled_at_str := sqlite.text(arena, &m_stmt, 8)
-  archived_at_str := sqlite.text(arena, &m_stmt, 9)
-  sqlite.done(&m_stmt)
+  if v2_prep_ok {
+    v2_stmt := v2_m_prep.statement
+    defer sqlite.finalize(&v2_stmt)
+    v2_q_ok := true
+    sqlite.query(&v2_stmt, thread_id) catch { v2_q_ok = false }
+    if v2_q_ok {
+      if sqlite.next(&v2_stmt) catch false {
+        found_v2 = true
+        raw_title = sqlite.text(arena, &v2_stmt, 0)
+        cwd = sqlite.text(arena, &v2_stmt, 1)
+        prov_name = sqlite.text(arena, &v2_stmt, 2)
+        model_raw = sqlite.text(arena, &v2_stmt, 3)
+        cursor_json = sqlite.text(arena, &v2_stmt, 4)
+        fallback_sid = sqlite.text(arena, &v2_stmt, 5)
+        settled_ov = sqlite.text(arena, &v2_stmt, 6)
+        settled_at_str = sqlite.text(arena, &v2_stmt, 7)
+        unsettled_at_str = sqlite.text(arena, &v2_stmt, 8)
+        archived_at_str = sqlite.text(arena, &v2_stmt, 9)
+      }
+      sqlite.done(&v2_stmt)
+    }
+  }
 
-  model := parse_t3_model_name(arena, model_json)
+  if !found_v2 {
+    m_prep := try sqlite.prepare(
+      db,
+      `SELECT t.title,
+              COALESCE(p.workspace_root, '.'),
+              COALESCE(s.provider_name, r.provider_name, ''),
+              COALESCE(t.model_selection_json, ''),
+              COALESCE(r.resume_cursor_json, ''),
+              COALESCE(s.provider_session_id, s.provider_thread_id, ''),
+              COALESCE(t.settled_override, ''),
+              COALESCE(t.settled_at, ''),
+              COALESCE(t.unsettled_at, ''),
+              COALESCE(t.archived_at, '')
+       FROM projection_threads t
+       LEFT JOIN projection_projects p ON p.project_id = t.project_id
+       LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+       LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id
+       WHERE t.thread_id = ?1 LIMIT 1`,
+    )
+    m_stmt := m_prep.statement
+    defer sqlite.finalize(&m_stmt)
+    try sqlite.query(&m_stmt, thread_id)
+    if !(sqlite.next(&m_stmt) catch false) {
+      sqlite.done(&m_stmt)
+      fail .NotFound
+    }
+    raw_title = sqlite.text(arena, &m_stmt, 0)
+    cwd = sqlite.text(arena, &m_stmt, 1)
+    prov_name = sqlite.text(arena, &m_stmt, 2)
+    model_raw = sqlite.text(arena, &m_stmt, 3)
+    cursor_json = sqlite.text(arena, &m_stmt, 4)
+    fallback_sid = sqlite.text(arena, &m_stmt, 5)
+    settled_ov = sqlite.text(arena, &m_stmt, 6)
+    settled_at_str = sqlite.text(arena, &m_stmt, 7)
+    unsettled_at_str = sqlite.text(arena, &m_stmt, 8)
+    archived_at_str = sqlite.text(arena, &m_stmt, 9)
+    sqlite.done(&m_stmt)
+  }
+
+  model := model_raw
+  if !found_v2 { model = parse_t3_model_name(arena, model_raw) }
   mapped_prov := map_external_provider(eng, prov_name, model)
   sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-  if !bytes.equal(mapped_prov, "claude") && !bytes.equal(mapped_prov, "codex") {
+  if bytes.equal(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+    sid = ""
+  }
+  if !bytes.equal(mapped_prov, "claude") && !bytes.equal(mapped_prov, "codex") && !bytes.equal(mapped_prov, "antigravity") {
     sid = ""
   }
   out_title.* = normalize_text_snippet(arena, raw_title, 72)
@@ -634,17 +749,28 @@ fn load_t3_thread_turns_with_db(
   }
 
   // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
-  q_prep := try sqlite.prepare(
-    db,
-    `SELECT role, text, created_at FROM (
+  msg_sql: []const u8 = `SELECT role, text, created_at FROM (
        SELECT role, text, created_at, message_id
        FROM projection_thread_messages
        WHERE thread_id = ?1
        ORDER BY created_at DESC, message_id DESC
        LIMIT 160
      )
-     ORDER BY created_at ASC, message_id ASC`,
-  )
+     ORDER BY created_at ASC, message_id ASC`
+  if found_v2 {
+    msg_sql = `SELECT role, text, created_at FROM (
+       SELECT role,
+              COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS text,
+              created_at,
+              message_id
+       FROM orchestration_v2_projection_messages
+       WHERE thread_id = ?1
+       ORDER BY created_at DESC, message_id DESC
+       LIMIT 160
+     )
+     ORDER BY created_at ASC, message_id ASC`
+  }
+  q_prep := try sqlite.prepare(db, msg_sql)
   q_stmt := q_prep.statement
   defer sqlite.finalize(&q_stmt)
   try sqlite.query(&q_stmt, thread_id)
