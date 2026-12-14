@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
-import { IconRefresh, IconSparkles } from "./icons";
+import { IconCheck, IconChevronDown, IconRefresh, IconSparkles } from "./icons";
 import type {
   ColumnWidthPreset,
   ComputerScreenshotResponse,
@@ -35,6 +35,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   const [actionMsg, setActionMsg] = createSignal("");
   const [errorMsg, setErrorMsg] = createSignal("");
   const [drawer, setDrawer] = createSignal<ActiveToolDrawer>(null);
+  const [targetMenuOpen, setTargetMenuOpen] = createSignal(false);
   const [typeInput, setTypeInput] = createSignal("");
   const [launchInput, setLaunchInput] = createSignal("");
   const [agentTask, setAgentTask] = createSignal("");
@@ -97,6 +98,16 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   const primaryOutput = createMemo(() => status()?.outputs?.[0] ?? null);
   const recentLogs = createMemo(() => status()?.recent_actions ?? []);
   const safetyMode = createMemo(() => status()?.safety_mode || "confirm");
+  const selectedTargetLabel = createMemo(() => {
+    const wid = selectedWindowId();
+    if (wid === 0) {
+      const o = primaryOutput();
+      return o ? `Screen · ${o.width}×${o.height}` : "Full Screen";
+    }
+    const w = (status()?.windows ?? []).find((x) => x.id === wid);
+    if (!w) return `Window #${wid}`;
+    return w.app_id ? `${w.app_id} · ${(w.title || "").slice(0, 26)}` : (w.title || `Window #${wid}`).slice(0, 32);
+  });
 
   const runAction = async (payload: {
     action: string;
@@ -222,38 +233,82 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   return (
     <section
       class={`thread-pane tool-pane cu-pane ${props.focused ? "focused" : ""}`}
-      onMouseDown={() => props.onFocus()}
+      onMouseDown={() => {
+        props.onFocus();
+        if (targetMenuOpen()) setTargetMenuOpen(false);
+      }}
     >
       {/* Whisper-Quiet Single-Row Header */}
-      <header class="tp-head cu-head">
-        <div class="tp-head-left">
+      <header class="cu-head">
+        <div class="cu-head-left">
           <span class={`t-dot ${status()?.halted ? "err" : liveWatch() ? "running" : "ok"}`} />
-          <span class="tp-title">Computer</span>
-          <select
-            class="cu-target-select"
-            aria-label="Capture target"
-            value={String(selectedWindowId())}
-            onChange={(e) => {
-              const id = Number(e.currentTarget.value) || 0;
-              setSelectedWindowId(id);
-              void captureNow(id);
-            }}
-          >
-            <option value="0">
-              Screen{primaryOutput() ? ` (${primaryOutput()!.width}×${primaryOutput()!.height})` : ""}
-            </option>
-            <For each={status()?.windows ?? []} keyed={(w) => w.id}>
-              {(w) => (
-                <option value={String(w().id)}>
-                  {w().app_id ? `${w().app_id} · ` : ""}
-                  {(w().title || `Window ${w().id}`).slice(0, 40)}
-                </option>
-              )}
-            </For>
-          </select>
+          <span class="cu-title">Computer</span>
+
+          <div class="menu-anchor" onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              class={`cu-target-btn ${targetMenuOpen() ? "open" : ""}`}
+              title="Choose screen or specific Niri window to capture"
+              onClick={() => setTargetMenuOpen((v) => !v)}
+            >
+              <span class="cu-target-lbl">{selectedTargetLabel()}</span>
+              <IconChevronDown size={11} />
+            </button>
+            <Show when={targetMenuOpen()}>
+              <div class="glass-menu cu-target-menu">
+                <div class="menu-section-label">Capture Target</div>
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    class={`menu-row ${selectedWindowId() === 0 ? "active" : ""}`}
+                    onClick={() => {
+                      setSelectedWindowId(0);
+                      setTargetMenuOpen(false);
+                      void captureNow(0);
+                    }}
+                  >
+                    <span class="menu-row-label">
+                      Full Screen
+                      <Show when={primaryOutput()}>
+                        {(o) => ` (${o().width}×${o().height})`}
+                      </Show>
+                    </span>
+                    <span class="spacer" />
+                    <Show when={selectedWindowId() === 0}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <For each={status()?.windows ?? []} keyed={(w) => w.id}>
+                    {(w) => (
+                      <button
+                        type="button"
+                        class={`menu-row ${selectedWindowId() === w().id ? "active" : ""}`}
+                        onClick={() => {
+                          setSelectedWindowId(w().id);
+                          setTargetMenuOpen(false);
+                          void captureNow(w().id);
+                        }}
+                      >
+                        <Show when={w().app_id}>
+                          <span class="tp-tag">{w().app_id}</span>
+                        </Show>
+                        <span class="menu-row-label">
+                          {(w().title || `Window ${w().id}`).slice(0, 44)}
+                        </span>
+                        <span class="spacer" />
+                        <Show when={selectedWindowId() === w().id}>
+                          <IconCheck size={12} />
+                        </Show>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
+          </div>
         </div>
 
-        <div class="tp-head-right">
+        <div class="cu-head-right">
           <button
             type="button"
             class={`cu-pill mode-${safetyMode()}`}
