@@ -11,6 +11,8 @@ export interface HtmlRenderCardProps {
 }
 
 let frameSeq = 0;
+const htmlDocCache = new Map<string, string>();
+const htmlHeightCache = new Map<string, number>();
 
 function readThemeVars(): Record<string, string> {
   const root = document.documentElement;
@@ -155,12 +157,19 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
 
 export function HtmlRenderCard(props: HtmlRenderCardProps) {
   const frameId = props.id || `duet-html-${++frameSeq}`;
+  const cacheKey = () => props.url || props.id || "";
+  const initialCachedHtml = props.html || (props.url ? htmlDocCache.get(props.url) ?? "" : "");
+  const initialCachedHeight =
+    (props.url ? htmlHeightCache.get(props.url) : undefined) ??
+    (props.id ? htmlHeightCache.get(props.id) : undefined) ??
+    props.initialHeight ??
+    420;
   const [view, setView] = createSignal<"preview" | "source">(props.defaultView ?? "preview");
-  const [rawSource, setRawSource] = createSignal<string>(props.html ?? "");
-  const [loading, setLoading] = createSignal<boolean>(!props.html && Boolean(props.url));
+  const [rawSource, setRawSource] = createSignal<string>(initialCachedHtml);
+  const [loading, setLoading] = createSignal<boolean>(!initialCachedHtml && Boolean(props.url));
   const [loadErr, setLoadErr] = createSignal<string>("");
   const [height, setHeight] = createSignal<number>(
-    Math.max(120, Math.min(2400, props.initialHeight || 420)),
+    Math.max(120, Math.min(2400, initialCachedHeight)),
   );
   const [collapsed, setCollapsed] = createSignal(false);
   const [expandedModal, setExpandedModal] = createSignal(false);
@@ -169,18 +178,31 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
 
   let iframeRef: HTMLIFrameElement | undefined;
   let modalIframeRef: HTMLIFrameElement | undefined;
+  let loadedUrl = initialCachedHtml && props.url ? props.url : "";
 
-  // Keep rawSource synced when inline props.html updates or fetch remote props.url
+  // Keep rawSource synced without unmounting/refetching when the same URL re-renders on 2s sync
   createEffect(
-    () => ({ html: props.html, url: props.url }),
-    ({ html, url }) => {
-      if (html !== undefined && html !== "") {
-        setRawSource(html);
+    () => [props.html ?? "", props.url ?? ""] as const,
+    ([html, url]) => {
+      if (html !== "") {
+        if (rawSource() !== html) setRawSource(html);
         setLoading(false);
         setLoadErr("");
         return;
       }
       if (!url) return;
+      if (url === loadedUrl && rawSource()) {
+        setLoading(false);
+        return;
+      }
+      const cached = htmlDocCache.get(url);
+      if (cached) {
+        loadedUrl = url;
+        if (rawSource() !== cached) setRawSource(cached);
+        setLoading(false);
+        setLoadErr("");
+        return;
+      }
       let cancelled = false;
       setLoading(true);
       setLoadErr("");
@@ -191,6 +213,8 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         })
         .then((txt) => {
           if (cancelled) return;
+          htmlDocCache.set(url, txt);
+          loadedUrl = url;
           setRawSource(txt);
           setLoading(false);
         })
@@ -214,7 +238,12 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         if (!d || d.type !== "duet:html-height" || d.id !== frameId) return;
         const nextH = Number(d.height);
         if (Number.isFinite(nextH) && nextH >= 60) {
-          setHeight(Math.max(80, Math.min(2400, Math.ceil(nextH) + 8)));
+          const clamped = Math.max(80, Math.min(2400, Math.ceil(nextH) + 8));
+          if (Math.abs(clamped - height()) >= 4) {
+            setHeight(clamped);
+            const ck = cacheKey();
+            if (ck) htmlHeightCache.set(ck, clamped);
+          }
         }
       };
       window.addEventListener("message", onMsg);

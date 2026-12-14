@@ -1373,7 +1373,8 @@ select {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px 22px;
+  padding: 18px 20px 44px;
+  scroll-padding-bottom: 28px;
 }
 
 .msg-user {
@@ -10261,7 +10262,9 @@ kbd {
 }
 
 .machine-popover {
+  position: absolute;
   top: calc(100% + 6px);
+  bottom: auto;
   left: 0;
   width: 260px;
   z-index: 95;
@@ -11094,6 +11097,154 @@ kbd {
 }
 
 /* ============================================================
+   Live Task Checklist & Progress Bar (TaskProgressCard)
+   ============================================================ */
+.tasks-card {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.tasks-card.all-done {
+  border-color: rgba(52, 211, 153, 0.25);
+}
+
+.tasks-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+
+.tasks-card-head:hover {
+  background: var(--surface-3);
+}
+
+.tasks-head-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.tasks-head-dot.live {
+  background: var(--accent);
+}
+
+.tasks-head-dot.ok {
+  background: var(--green);
+}
+
+.tasks-head-title {
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.tasks-count-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.tasks-mini-track {
+  width: 52px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tasks-mini-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms var(--ease-out);
+}
+
+.tasks-card.all-done .tasks-mini-fill {
+  background: var(--green);
+}
+
+.tasks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px 8px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.task-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-soft);
+}
+
+.task-row.st-in_progress {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.task-row.st-done {
+  color: var(--text-muted);
+}
+
+.task-row.st-skipped {
+  color: var(--text-dim);
+  text-decoration: line-through;
+}
+
+.task-row.st-failed {
+  color: var(--red);
+}
+
+.task-ico {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.task-ico.st-done {
+  color: var(--green);
+}
+
+.task-ico.st-in_progress {
+  color: var(--accent);
+}
+
+.task-ico.st-failed {
+  color: var(--red);
+}
+
+.task-ico.st-pending,
+.task-ico.st-skipped {
+  color: var(--text-dim);
+}
+
+/* ============================================================
    Verify Loop Card, Project Rules Pill & Context Budget Gauge
    ============================================================ */
 .verify-card {
@@ -11894,7 +12045,7 @@ kbd {
 }
 
 .tp-stream {
-  overflow-anchor: auto;
+  overflow-anchor: none;
   scroll-behavior: auto;
 }
 

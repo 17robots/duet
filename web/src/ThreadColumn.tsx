@@ -20,6 +20,7 @@ import {
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { savePromptSnippet } from "./snippets";
 import { SubagentCard } from "./SubagentCard";
+import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
 import { VoiceInputButton, speakAssistantReply } from "./VoiceInput";
 import {
   importSourceLabel,
@@ -1015,6 +1016,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         ev.kind === "step_started" ||
         ev.kind === "step_completed" ||
         ev.kind === "html_render" ||
+        ev.kind === "tasks" ||
         ev.kind === "prompt_needed" ||
         ev.kind === "prompt_answered" ||
         ev.kind === "prompt_dismissed"
@@ -1028,32 +1030,74 @@ export function ThreadPane(props: ThreadPaneProps) {
     return map;
   });
 
-  const htmlRendersByStep = createMemo(() => {
-    const map = new Map<string, HtmlRenderEventPayload[]>();
-    const stepIds = new Set(steps().map((s) => s.step_id));
-    const orphans: HtmlRenderEventPayload[] = [];
-    const seen = new Set<string>();
-    for (const ev of events()) {
-      if (ev.kind !== "html_render") continue;
-      try {
-        const parsed = JSON.parse(ev.text) as HtmlRenderEventPayload;
-        if (!parsed?.url) continue;
-        const dedupeKey = `${ev.step_id || ""}|${parsed.url}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-        if (ev.step_id && stepIds.has(ev.step_id)) {
-          const list = map.get(ev.step_id) ?? [];
-          list.push(parsed);
-          map.set(ev.step_id, list);
-        } else {
-          orphans.push(parsed);
+  const htmlRendersByStep = createMemo(
+    () => {
+      const map = new Map<string, HtmlRenderEventPayload[]>();
+      const stepIds = new Set(steps().map((s) => s.step_id));
+      const orphans: HtmlRenderEventPayload[] = [];
+      const seen = new Set<string>();
+      for (const ev of events()) {
+        if (ev.kind !== "html_render") continue;
+        try {
+          const parsed = JSON.parse(ev.text) as HtmlRenderEventPayload;
+          if (!parsed?.url) continue;
+          const dedupeKey = `${ev.step_id || ""}|${parsed.url}`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          if (ev.step_id && stepIds.has(ev.step_id)) {
+            const list = map.get(ev.step_id) ?? [];
+            list.push(parsed);
+            map.set(ev.step_id, list);
+          } else {
+            orphans.push(parsed);
+          }
+        } catch {
+          // ignore malformed html_render event
         }
-      } catch {
-        // ignore malformed html_render event
       }
-    }
-    return { byStep: map, orphans };
-  });
+      return { byStep: map, orphans };
+    },
+    {
+      equals: (a, b) => {
+        if (a.orphans.length !== b.orphans.length || a.byStep.size !== b.byStep.size) return false;
+        for (let i = 0; i < a.orphans.length; i++) {
+          if (a.orphans[i].url !== b.orphans[i].url || a.orphans[i].title !== b.orphans[i].title) {
+            return false;
+          }
+        }
+        for (const [k, listA] of a.byStep) {
+          const listB = b.byStep.get(k);
+          if (!listB || listA.length !== listB.length) return false;
+          for (let i = 0; i < listA.length; i++) {
+            if (listA[i].url !== listB[i].url || listA[i].title !== listB[i].title) return false;
+          }
+        }
+        return true;
+      },
+    },
+  );
+
+  const latestTasks = createMemo<TaskStepItem[]>(
+    () => {
+      const evs = events();
+      for (let i = evs.length - 1; i >= 0; i--) {
+        if (evs[i].kind === "tasks" && evs[i].text) {
+          const parsed = parseTaskStepsJson(evs[i].text);
+          if (parsed.length > 0) return parsed;
+        }
+      }
+      return [];
+    },
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i].text !== b[i].text || a[i].status !== b[i].status) return false;
+        }
+        return true;
+      },
+    },
+  );
 
   const promptsByStep = createMemo(() => {
     const all = props.detail.prompts ?? [];
@@ -1297,14 +1341,15 @@ export function ThreadPane(props: ThreadPaneProps) {
       localStorage.removeItem(draftStorageKey());
     } catch {}
     const cwd = run().cwd || ".";
-    if (run().status !== "running") {
+    const shouldQueue = isActiveRun();
+    if (!shouldQueue) {
       setOptimisticMsg({
         text: note,
         attachments: tagsToParsedAttachments(tags),
       });
     }
     void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
-      if (run().status === "running") {
+      if (shouldQueue) {
         props.onQueueMessage(finalText);
       } else {
         props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
@@ -2936,23 +2981,26 @@ export function ThreadPane(props: ThreadPaneProps) {
           ref={composerWrapRef}
           class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}
         >
+          {/* Live Task Progress Checklist (T3 Code todo_list, Claude TodoWrite, Duet update_tasks) */}
+          <TaskProgressCard tasks={latestTasks()} running={isActiveRun()} />
+
           <Show when={(props.queuedMessages?.length ?? 0) > 0}>
             <div class="queue-strip">
               <div class="queue-strip-head">
                 <span class="t-dot warn" />
                 <span>Queued ({props.queuedMessages!.length}) · sends automatically when turn finishes</span>
               </div>
-              <For each={props.queuedMessages!}>
+              <For each={props.queuedMessages!} keyed={false}>
                 {(msg, idx) => (
                   <div class="queue-item">
-                    <span class="queue-item-text" title={msg}>
-                      {msg}
+                    <span class="queue-item-text" title={msg()}>
+                      {msg()}
                     </span>
                     <button
                       type="button"
                       class="conn-act-btn"
-                      title="Send now as steering note"
-                      onClick={() => props.onSendQueuedNow(idx())}
+                      title="Interrupt current turn and send immediately"
+                      onClick={() => props.onSendQueuedNow(idx)}
                     >
                       Send now
                     </button>
@@ -2961,8 +3009,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                       class="conn-act-btn"
                       title="Move back into composer to edit"
                       onClick={() => {
-                        setComposerText(msg);
-                        props.onRemoveQueued(idx());
+                        setComposerText(msg());
+                        props.onRemoveQueued(idx);
                       }}
                     >
                       Edit
@@ -2971,7 +3019,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       type="button"
                       class="conn-del-btn"
                       title="Cancel queued message"
-                      onClick={() => props.onRemoveQueued(idx())}
+                      onClick={() => props.onRemoveQueued(idx)}
                     >
                       ×
                     </button>

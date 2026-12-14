@@ -1253,6 +1253,11 @@ struct AnswerPromptRequest {
   response_json: []const u8,
 }
 
+struct UpdateTasksRequest {
+  step_id: []const u8,
+  tasks_json: []const u8,
+}
+
 // ============================================================
 // HTML PREVIEW (HEADLESS SELF-CHECK) & SHARED BROWSER AUTOMATION
 // ============================================================

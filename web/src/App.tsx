@@ -4180,7 +4180,7 @@ export function App() {
     }));
   };
 
-  const sendQueuedMessageNow = (runId: string, index: number) => {
+  const sendQueuedMessageNow = async (runId: string, index: number) => {
     const list = queuedByRun()[runId] ?? [];
     const msg = list[index];
     if (!msg) return;
@@ -4188,10 +4188,22 @@ export function App() {
     const detail = detailsMap()[runId];
     const prov = detail?.steps[0]?.provider || defaultProvider();
     const mod = detail?.steps[0]?.model || "";
-    void api
-      .steerRun(runId, msg, prov, mod, detail?.run.effort || "", detail?.run.interaction_mode || "")
-      .then(() => ensureRunDetail(runId))
-      .catch((err) => showError(err.message));
+    try {
+      if (detail?.run.status === "running" || detail?.run.status === "waiting_input") {
+        await api.cancelRun(runId).catch(() => {});
+      }
+      await api.steerRun(
+        runId,
+        msg,
+        prov,
+        mod,
+        detail?.run.effort || "",
+        detail?.run.interaction_mode || "",
+      );
+      await ensureRunDetail(runId, true);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed sending queued message");
+    }
   };
 
   const jumpToRun = (run: RunRecord) => {

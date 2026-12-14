@@ -645,6 +645,54 @@ export function ThreadScreen({
           );
         })}
 
+        {/* Live Tasks Progress Card */}
+        {(() => {
+          const evs = detail.events ?? [];
+          let tasks: Array<{ text: string; status: string }> = [];
+          for (let i = evs.length - 1; i >= 0; i--) {
+            if (evs[i].kind === "tasks" && evs[i].text) {
+              try {
+                const arr = JSON.parse(evs[i].text) as Array<{ text?: string; title?: string; status?: string }>;
+                if (Array.isArray(arr) && arr.length > 0) {
+                  tasks = arr
+                    .map((t) => ({
+                      text: String(t.text ?? t.title ?? "").trim(),
+                      status: String(t.status ?? "pending").toLowerCase(),
+                    }))
+                    .filter((t) => t.text.length > 0);
+                  break;
+                }
+              } catch {}
+            }
+          }
+          if (tasks.length === 0) return null;
+          const doneCnt = tasks.filter((t) => t.status === "done" || t.status === "completed").length;
+          return (
+            <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+              <Text style={[styles.promptTitle, { color: theme.text }]}>
+                Tasks · {doneCnt}/{tasks.length}
+              </Text>
+              {tasks.map((t, i) => {
+                const isDone = t.status === "done" || t.status === "completed";
+                const isRunning = t.status === "in_progress" || t.status === "running";
+                return (
+                  <Text
+                    key={`task-${i}`}
+                    style={{
+                      fontSize: 12.5,
+                      color: isRunning ? theme.text : isDone ? theme.textMuted : theme.textSoft,
+                      fontWeight: isRunning ? "600" : "400",
+                    }}
+                  >
+                    {isDone ? "✓ " : isRunning ? "● " : "○ "}
+                    {t.text}
+                  </Text>
+                );
+              })}
+            </View>
+          );
+        })()}
+
         {/* HTML Render Cards (tap to open interactive page) */}
         {(detail.events ?? [])
           .filter((e) => e.kind === "html_render")

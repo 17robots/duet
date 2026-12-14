@@ -1167,6 +1167,23 @@ fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request
   try send_json_value<RunPromptRecord>(response, 200, rec)
 }
 
+fn api_run_tasks_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<UpdateTasksRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  step_id := req.step_id
+  if step_id.len == 0 {
+    steps := get_run_steps(app.eng, arena, run_id)
+    if steps.len > 0 { step_id = steps[steps.len - 1].step_id }
+  }
+  emit_event(app.eng, run_id, step_id, "tasks", req.tasks_json)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
 fn api_sync_state_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2164,10 +2181,11 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [119]http.Route<ServerApp> = [
+  routes: [120]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
+    http.post<ServerApp>("/api/runs/:id/tasks", api_run_tasks_update),
     http.post<ServerApp>("/api/html/preview", api_html_preview),
     http.get<ServerApp>("/api/browser/status", api_browser_status),
     http.post<ServerApp>("/api/browser/command", api_browser_command),

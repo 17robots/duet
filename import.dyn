@@ -1117,7 +1117,8 @@ fn load_t3_activities_with_db(
             COALESCE(json_extract(payload_json, '$.title'), ''),
             COALESCE(json_extract(payload_json, '$.input'), ''),
             COALESCE(json_extract(payload_json, '$.toolName'), ''),
-            COALESCE(json_extract(payload_json, '$.output'), '')
+            COALESCE(json_extract(payload_json, '$.output'), ''),
+            COALESCE(json_extract(payload_json, '$.steps'), '')
      FROM (
        SELECT run_id, type, status, updated_at, payload_json, ordinal
        FROM orchestration_v2_projection_turn_items
@@ -1152,6 +1153,7 @@ fn load_t3_activities_with_db(
     p_input := bytes.trim(sqlite.text(arena, &stmt, 6))
     p_tool := bytes.trim(sqlite.text(arena, &stmt, 7))
     p_output := bytes.trim(sqlite.text(arena, &stmt, 8))
+    p_steps := bytes.trim(sqlite.text(arena, &stmt, 9))
 
     // Match item's T3 run_id to one of our imported turns
     matched_idx: i64 = -1
@@ -1220,6 +1222,9 @@ fn load_t3_activities_with_db(
         kind = "tool"
         ev_text = p_tool
       }
+    } else if bytes.equal(item_type, "todo_list") && p_steps.len > 2 {
+      kind = "tasks"
+      ev_text = p_steps
     } else {
       kind = "tool"
       if p_title.len > 0 {

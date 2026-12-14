@@ -106,6 +106,12 @@ fn handle_claude_line(eng: *Engine, run_id: []const u8, step_id: []const u8, lin
         } else if bytes.equal(item_type, "tool_use") {
           name := json_str(item, "name")
           inp := json.object_get(item, "input")
+          if bytes.equal(name, "TodoWrite") {
+            todos := json.object_get(inp, "todos")
+            if todos != nil && todos.kind == .Array {
+              emit_event(eng, run_id, step_id, "tasks", json_value_to_string(scratch, todos))
+            }
+          }
           cmd_in := json_str(inp, "command")
           if cmd_in.len > 0 {
             emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd_in))
@@ -1178,9 +1184,9 @@ fn build_duet_host_prompt(
   strings.push(&b, "- Keep responses concise and direct. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
   strings.push(&b, "- Use standard GFM Markdown, fenced code blocks with language tags, and `mermaid` blocks for diagrams.\n")
   if is_subagent {
-    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, `update_tasks`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")
   } else {
-    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`, with CLI equivalents `duet html-preview`, `duet html-render`, `duet ask`, `duet delegate`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview` (headless PNG + height check), `html_render` (inline theme-synced HTML), `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser), `delegate_task`, and `schedule_task`.\n")
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`, with CLI equivalents `duet html-preview`, `duet html-render`, `duet ask`, `duet delegate`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview` (headless PNG + height check), `html_render` (inline theme-synced HTML), `update_tasks` (live task progress checklist), `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser), `delegate_task`, and `schedule_task`.\n")
   }
   strings.push(&b, "- Interactive HTML visuals (charts, dashboards, UI mockups): verify with `html_preview` then show via `html_render` (or fenced ` ```html-render `). Use theme CSS vars (`--background`, `--foreground`, `--card`, `--border`, `--muted-foreground`, `--accent`, `--chart-1`..`--chart-6`) with transparent page background.\n")
   strings.push(&b, "- Interactive user questions: call `ask_question` / `request_secret` (or `duet ask` / fenced ` ```duet-ask ` JSON block) with `single|multi|confirm|text|textarea|secret|number`.\n")

@@ -2431,7 +2431,7 @@ fn replace_imported_steps_db(
 
   prep_ev_del := sqlite.prepare(
     eng.db,
-    "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render')",
+    "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks')",
   ) catch err {
     sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     fail err
