@@ -407,7 +407,7 @@ select {
 .ws-dot-btn.active .ws-dot-pill {
   height: 20px;
   background: var(--accent);
-  box-shadow: 0 0 10px rgba(125, 211, 252, 0.55);
+  box-shadow: 0 0 10px var(--focus-ring);
 }
 
 .ws-dot-btn.st-warn .ws-dot-pill {
@@ -427,20 +427,22 @@ select {
   margin-top: 4px;
   width: 16px;
   height: 16px;
+  padding: 0;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-dim);
   font-size: 11px;
   line-height: 1;
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
 }
 
 .ws-dot-add:hover {
-  border-color: rgba(125, 211, 252, 0.45);
+  border-color: var(--focus-ring);
   color: var(--accent);
 }
 
