@@ -1,4 +1,5 @@
 export type ThemeId =
+  | "codex"
   | "obsidian"
   | "tokyo-night"
   | "catppuccin"
@@ -19,6 +20,13 @@ export interface ThemeDef {
 }
 
 export const THEMES: ThemeDef[] = [
+  {
+    id: "codex",
+    name: "Codex Minimal",
+    tagline: "Pure neutral charcoal · crisp white chrome",
+    mode: "dark",
+    swatches: ["#0d0d0d", "#141414", "#f4f4f5", "#e4e4e7"],
+  },
   {
     id: "obsidian",
     name: "Obsidian",
@@ -115,7 +123,7 @@ export function loadAppearance(): AppearancePrefs {
       const parsed = JSON.parse(raw) as Partial<AppearancePrefs>;
       const validTheme = THEMES.some((t) => t.id === parsed.theme)
         ? (parsed.theme as ThemeId)
-        : "obsidian";
+        : "codex";
       const validAccent = ACCENTS.some((a) => a.id === parsed.accent)
         ? (parsed.accent as AccentId)
         : "default";
@@ -164,7 +172,7 @@ export function loadAppearance(): AppearancePrefs {
     }
   } catch {}
   return {
-    theme: "obsidian",
+    theme: "codex",
     accent: "default",
     motion: "smooth",
     fontScale: "default",

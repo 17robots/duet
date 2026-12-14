@@ -7,6 +7,9 @@ import type {
   CompactRunResponse,
   ConfigResponse,
   ConnectStatusResponse,
+  ComputerActionResponse,
+  ComputerScreenshotResponse,
+  ComputerStatusResponse,
   ConnectionRecord,
   ConnectionsListResponse,
   ConnectionTestResponse,
@@ -567,6 +570,40 @@ export const api = {
     jsonFetch<{ ok: boolean; synced_count: number; checked_count: number }>("/api/import/sync", {
       method: "POST",
       body: "{}",
+    }),
+  computerStatus: () => jsonFetch<ComputerStatusResponse>("/api/computer/status"),
+  computerScreenshot: (windowId = 0, showPointer = true) =>
+    jsonFetch<ComputerScreenshotResponse>("/api/computer/screenshot", {
+      method: "POST",
+      body: JSON.stringify({ window_id: windowId, show_pointer: showPointer }),
+    }),
+  computerAction: (payload: {
+    action: string;
+    window_id?: number;
+    x?: number;
+    y?: number;
+    delta_y?: number;
+    text?: string;
+    key?: string;
+    capture_after?: boolean;
+  }) =>
+    jsonFetch<ComputerActionResponse>("/api/computer/action", {
+      method: "POST",
+      body: JSON.stringify({
+        action: payload.action,
+        window_id: payload.window_id ?? 0,
+        x: payload.x ?? 0,
+        y: payload.y ?? 0,
+        delta_y: payload.delta_y ?? 0,
+        text: payload.text ?? "",
+        key: payload.key ?? "",
+        capture_after: payload.capture_after ?? false,
+      }),
+    }),
+  computerSafety: (safetyMode: string, halted: boolean) =>
+    jsonFetch<ComputerStatusResponse>("/api/computer/safety", {
+      method: "POST",
+      body: JSON.stringify({ safety_mode: safetyMode, halted }),
     }),
   connectStatus: () => jsonFetch<ConnectStatusResponse>("/api/connect/status"),
   connectPair: () =>

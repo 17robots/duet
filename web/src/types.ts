@@ -746,3 +746,62 @@ export interface ProjectVerifyResponse {
   duration_ms: number;
   output: string;
 }
+
+
+export interface ComputerOutputInfo {
+  name: string;
+  width: number;
+  height: number;
+}
+
+export interface ComputerWindowInfo {
+  id: number;
+  title: string;
+  app_id: string;
+  workspace_id: number;
+  is_focused: boolean;
+}
+
+export interface ComputerActionLog {
+  id: number;
+  ts: number;
+  action: string;
+  target: string;
+  ok: boolean;
+  detail: string;
+  screenshot_url: string;
+}
+
+export interface ComputerStatusResponse {
+  ok: boolean;
+  session_type: string;
+  desktop: string;
+  screenshot_backend: string;
+  input_backend: string;
+  clipboard_backend: string;
+  input_install_hint: string;
+  safety_mode: "observe" | "confirm" | "auto" | string;
+  halted: boolean;
+  outputs: ComputerOutputInfo[];
+  windows: ComputerWindowInfo[];
+  recent_actions: ComputerActionLog[];
+}
+
+export interface ComputerScreenshotResponse {
+  ok: boolean;
+  url: string;
+  path: string;
+  target: string;
+  ts: number;
+  error: string;
+}
+
+export interface ComputerActionResponse {
+  ok: boolean;
+  action: string;
+  detail: string;
+  output: string;
+  screenshot_url: string;
+  screenshot_path: string;
+  error: string;
+}

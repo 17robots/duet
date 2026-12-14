@@ -11,6 +11,7 @@ import {
   IconFolder,
   IconGitPr,
   IconGlobe,
+  IconSparkles,
   IconGrid,
   IconMessage,
   IconPaperclip,
@@ -42,6 +43,7 @@ import { PreviewPane } from "./PreviewPane";
 import { ConnectModal } from "./ConnectModal";
 import { ImportModal, type ImportCategory, type ImportInitialSource } from "./ImportModal";
 import { OpenThreadModal } from "./OpenThreadModal";
+import { ComputerUsePane } from "./ComputerUsePane";
 import { ProjectCreatorModal } from "./ProjectCreatorModal";
 import { SettingsModal, type SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
@@ -216,7 +218,8 @@ function isVirtualPaneId(id: string): boolean {
     id.startsWith("term-") ||
     id.startsWith("files-") ||
     id.startsWith("diff-") ||
-    id.startsWith("preview-")
+    id.startsWith("preview-") ||
+    id.startsWith("computer-")
   );
 }
 
@@ -1425,6 +1428,30 @@ export function App() {
     const paneId = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setPreviewPanesMap((prev) => ({ ...prev, [paneId]: { url } }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: appearance().defaultToolWidth,
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+  };
+
+  const spawnComputerColumn = (ws = activeWorkspace()) => {
+    ensureWorkspaceRegistered(ws);
+    const paneId = `computer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
       const curId = focusedColByWs()[ws];
@@ -2888,6 +2915,9 @@ export function App() {
         } else if (matchChord(e, kb.openPreview)) {
           e.preventDefault();
           spawnPreviewColumn();
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+          e.preventDefault();
+          spawnComputerColumn();
         } else if (matchChord(e, kb.openSettings)) {
           e.preventDefault();
           setSettingsTab("projects");
@@ -4068,6 +4098,7 @@ export function App() {
                 const isFiles = () => rid().startsWith("files-");
                 const isDiff = () => rid().startsWith("diff-");
                 const isPreview = () => rid().startsWith("preview-");
+                const isComputer = () => rid().startsWith("computer-");
                 const isActiveInCol = () => activeIdx() === paneIdx();
                 const isFocusedPane = () => isFocusedCol() && isActiveInCol();
                 const hiddenByTab = () => isTabbed() && !isActiveInCol();
@@ -4076,6 +4107,23 @@ export function App() {
                     class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
                     onMouseDown={() => focusPane(col().id, paneIdx(), ws())}
                   >
+                    <Show
+                      when={!isComputer()}
+                      fallback={
+                        <ComputerUsePane
+                          paneId={rid()}
+                          focused={isFocusedPane()}
+                          overviewMode={overviewMode()}
+                          columnWidth={col().width}
+                          onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                          onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                          onClosePane={() => closePane(col().id, rid(), ws())}
+                          onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                          onAskAgent={(promptText) => spawnDraftColumn("quick", ws(), promptText)}
+                          onNotify={(msg) => showToast(msg)}
+                        />
+                      }
+                    >
                     <Show
                       when={!isPreview()}
                       fallback={
@@ -4988,6 +5036,7 @@ export function App() {
             </Show>
             </Show>
             </Show>
+            </Show>
                   </div>
                 );
               }}
@@ -5533,6 +5582,19 @@ export function App() {
                     <span class="menu-row-label">Dev Preview</span>
                     <span class="spacer" />
                     <span class="kbd">Alt+V</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      spawnComputerColumn();
+                    }}
+                  >
+                    <IconSparkles size={13} class="menu-ico" />
+                    <span class="menu-row-label">Computer Use</span>
+                    <span class="spacer" />
+                    <span class="kbd">Alt+C</span>
                   </button>
                 </div>
 

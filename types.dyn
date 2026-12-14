@@ -907,6 +907,85 @@ struct SyncAllResponse {
   checked_count: usize,
 }
 
+struct ComputerOutputInfo {
+  name: []const u8,
+  width: i64,
+  height: i64,
+}
+
+struct ComputerWindowInfo {
+  id: i64,
+  title: []const u8,
+  app_id: []const u8,
+  workspace_id: i64,
+  is_focused: bool,
+}
+
+struct ComputerActionLog {
+  id: i64,
+  ts: i64,
+  action: []const u8,
+  target: []const u8,
+  ok: bool,
+  detail: []const u8,
+  screenshot_url: []const u8,
+}
+
+struct ComputerStatusResponse {
+  ok: bool,
+  session_type: []const u8,
+  desktop: []const u8,
+  screenshot_backend: []const u8,
+  input_backend: []const u8,
+  clipboard_backend: []const u8,
+  input_install_hint: []const u8,
+  safety_mode: []const u8,
+  halted: bool,
+  outputs: []ComputerOutputInfo,
+  windows: []ComputerWindowInfo,
+  recent_actions: []ComputerActionLog,
+}
+
+struct ComputerScreenshotRequest {
+  window_id: i64,
+  show_pointer: bool,
+}
+
+struct ComputerScreenshotResponse {
+  ok: bool,
+  url: []const u8,
+  path: []const u8,
+  target: []const u8,
+  ts: i64,
+  error: []const u8,
+}
+
+struct ComputerActionRequest {
+  action: []const u8,
+  window_id: i64,
+  x: i64,
+  y: i64,
+  delta_y: i64,
+  text: []const u8,
+  key: []const u8,
+  capture_after: bool,
+}
+
+struct ComputerActionResponse {
+  ok: bool,
+  action: []const u8,
+  detail: []const u8,
+  output: []const u8,
+  screenshot_url: []const u8,
+  screenshot_path: []const u8,
+  error: []const u8,
+}
+
+struct ComputerSafetyRequest {
+  safety_mode: []const u8,
+  halted: bool,
+}
+
 struct ImportFileRequest {
   filename: []const u8,
   content: []const u8,

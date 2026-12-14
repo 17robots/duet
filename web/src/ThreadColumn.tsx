@@ -17,7 +17,7 @@ import {
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { savePromptSnippet } from "./snippets";
 import { SubagentCard } from "./SubagentCard";
-import { VoiceInputButton } from "./VoiceInput";
+import { VoiceInputButton, speakAssistantReply } from "./VoiceInput";
 import {
   importSourceLabel,
   type ColumnWidthPreset,
@@ -763,6 +763,8 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
+  const [speakReplies, setSpeakReplies] = createSignal(false);
+  let lastSpokenStepId = "";
 
   const run = () => props.detail.run;
   const steps = () => props.detail.steps;
@@ -795,6 +797,27 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   const modelChoices = createMemo(() => MODEL_PRESETS[composerProvider()] ?? [""]);
+
+  createEffect(
+    () => {
+      const list = steps();
+      const last = list[list.length - 1];
+      return {
+        speak: speakReplies(),
+        stepId: last?.step_id || "",
+        status: last?.status || "",
+        outLen: last?.output?.length || 0,
+      };
+    },
+    (st) => {
+      if (!st.speak || st.status !== "completed" || !st.stepId || st.stepId === lastSpokenStepId) return;
+      const last = steps()[steps().length - 1];
+      if (last?.output?.trim()) {
+        lastSpokenStepId = st.stepId;
+        speakAssistantReply(last.output);
+      }
+    },
+  );
 
   // Smooth smart auto-scroll while streaming unless the user scrolled up to read earlier messages.
   const streamSignature = createMemo(() => {
@@ -2942,8 +2965,21 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
               <VoiceInputButton
                 soundEnabled={props.soundEnabled}
+                activeShortcut={props.focused && !props.overviewMode}
+                speakEnabled={speakReplies()}
+                onSpeakToggle={(en) => {
+                  setSpeakReplies(en);
+                  if (en) {
+                    const last = steps()[steps().length - 1];
+                    if (last) lastSpokenStepId = last.step_id;
+                  }
+                }}
                 onTranscript={(txt) => {
                   setComposerText((prev) => (prev.trim() ? `${prev.trim()} ${txt}` : txt));
+                }}
+                onAutoSend={(txt) => {
+                  setComposerText((prev) => (prev.trim() ? `${prev.trim()} ${txt}` : txt));
+                  queueMicrotask(() => void handleSend());
                 }}
                 onStatusChange={(st) => setVoiceInterim(st.interim)}
                 onError={(msg) => props.onNotify?.(msg)}

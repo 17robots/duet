@@ -708,6 +708,49 @@ fn api_run_sync(response: *http.Response, request: *const http.Request, app: *Se
   try send_json_value<SyncRunResponse>(response, status, res)
 }
 
+fn api_computer_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  res := computer_get_status(app.eng, arena)
+  try send_json_value<ComputerStatusResponse>(response, 200, res)
+}
+
+fn api_computer_screenshot(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ComputerScreenshotRequest>(arena, request.body) catch {
+    break ComputerScreenshotRequest{ window_id: 0, show_pointer: true }
+  }
+  res := computer_capture_screenshot(app.eng, arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ComputerScreenshotResponse>(response, status, res)
+}
+
+fn api_computer_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ComputerActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid computer action JSON")
+    return
+  }
+  res := computer_execute_action(app.eng, arena, &req)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<ComputerActionResponse>(response, status, res)
+}
+
+fn api_computer_safety(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ComputerSafetyRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid safety payload JSON")
+    return
+  }
+  res := computer_set_safety(app.eng, arena, &req)
+  try send_json_value<ComputerStatusResponse>(response, 200, res)
+}
+
 fn api_connect_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1797,7 +1840,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [98]http.Route<ServerApp> = [
+  routes: [102]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1818,6 +1861,10 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/import/apply", api_import_apply),
     http.post<ServerApp>("/api/import/file", api_import_file),
     http.post<ServerApp>("/api/import/sync", api_import_sync_all),
+    http.get<ServerApp>("/api/computer/status", api_computer_status),
+    http.post<ServerApp>("/api/computer/screenshot", api_computer_screenshot),
+    http.post<ServerApp>("/api/computer/action", api_computer_action),
+    http.post<ServerApp>("/api/computer/safety", api_computer_safety),
     http.get<ServerApp>("/api/providers", api_providers),
     http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
     http.delete<ServerApp>("/api/providers/:id", api_provider_delete),
