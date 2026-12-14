@@ -346,6 +346,17 @@ fn copy_small(dst: []u8, src: []const u8) usize {
   return n
 }
 
+fn has_local_running_child(eng: *Engine, run_id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for slot in eng.children[..] {
+    if slot.active && bytes.equal(slot.run_id_buf[..slot.run_id_len], run_id) {
+      return true
+    }
+  }
+  return false
+}
+
 fn register_child(eng: *Engine, run_id: []const u8, step_id: []const u8, child: *process.Child) {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
@@ -2248,21 +2259,35 @@ fn insert_imported_run_db(
   eng: *Engine,
   run: RunRecord,
   steps: []StepRecord,
+  activities: []EventRecord,
   external_ref: []const u8,
 ) !io.IoErr {
   try insert_run(eng, run, steps)
-  if run.session_id.len > 0 || external_ref.len > 0 || run.archived {
+  if run.session_id.len > 0 || external_ref.len > 0 || run.archived || activities.len > 0 {
     sync.lock(&eng.lock)
     defer sync.unlock(&eng.lock)
-    arch_val: i64 = 0
-    if run.archived { arch_val = 1 }
-    prep := try sqlite.prepare(
-      eng.db,
-      "UPDATE runs SET session_id = ?1, external_ref = ?2, archived = ?3, settled_at = ?4, settle_note = ?5 WHERE id = ?6",
-    )
-    stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    try sqlite.run(&stmt, run.session_id, external_ref, arch_val, run.settled_at, run.settle_note, run.id)
+    if run.session_id.len > 0 || external_ref.len > 0 || run.archived {
+      arch_val: i64 = 0
+      if run.archived { arch_val = 1 }
+      prep := try sqlite.prepare(
+        eng.db,
+        "UPDATE runs SET session_id = ?1, external_ref = ?2, archived = ?3, settled_at = ?4, settle_note = ?5 WHERE id = ?6",
+      )
+      stmt := prep.statement
+      defer sqlite.finalize(&stmt)
+      try sqlite.run(&stmt, run.session_id, external_ref, arch_val, run.settled_at, run.settle_note, run.id)
+    }
+    if activities.len > 0 {
+      prep_ev := sqlite.prepare(
+        eng.db,
+        "INSERT INTO events(run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5)",
+      ) catch { return }
+      stmt_ev := prep_ev.statement
+      defer sqlite.finalize(&stmt_ev)
+      for ev in activities {
+        sqlite.run(&stmt_ev, run.id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+      }
+    }
   }
 }
 
@@ -2289,7 +2314,7 @@ fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usiz
     `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
             COALESCE(external_ref, ''), updated_at, archived
      FROM runs
-     WHERE archived = 0 AND external_ref != '' AND status != 'running'
+     WHERE archived = 0 AND external_ref != ''
      ORDER BY updated_at DESC
      LIMIT ?1`,
   ) catch { return out[..0] }
@@ -2319,8 +2344,10 @@ fn replace_imported_steps_db(
   title: []const u8,
   prompt: []const u8,
   session_id: []const u8,
+  run_status: []const u8,
   updated_at: i64,
   steps: []StepRecord,
+  activities: []EventRecord,
 ) !io.IoErr {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
@@ -2343,6 +2370,17 @@ fn replace_imported_steps_db(
     sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     fail .InvalidInput
   }
+
+  prep_ev_del := sqlite.prepare(
+    eng.db,
+    "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool')",
+  ) catch err {
+    sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    fail err
+  }
+  stmt_ev_del := prep_ev_del.statement
+  sqlite.run(&stmt_ev_del, run_id) catch {}
+  sqlite.finalize(&stmt_ev_del)
 
   prep_step := sqlite.prepare(
     eng.db,
@@ -2392,22 +2430,41 @@ fn replace_imported_steps_db(
     fail .InvalidInput
   }
 
+  if activities.len > 0 {
+    prep_ev_ins := sqlite.prepare(
+      eng.db,
+      "INSERT INTO events(run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5)",
+    ) catch err {
+      sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_ev_ins := prep_ev_ins.statement
+    for ev in activities {
+      sqlite.run(&stmt_ev_ins, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+    }
+    sqlite.finalize(&stmt_ev_ins)
+  }
+
+  finished_val := updated_at
+  if bytes.equal(run_status, "running") { finished_val = 0 }
+
   prep_upd := sqlite.prepare(
     eng.db,
     `UPDATE runs
      SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
          prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
          session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
-         updated_at = ?4,
-         finished_at = ?4
-     WHERE id = ?5`,
+         status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,
+         updated_at = ?5,
+         finished_at = ?6
+     WHERE id = ?7`,
   ) catch err {
     sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     fail err
   }
   stmt_upd := prep_upd.statement
   upd_ok := true
-  sqlite.run(&stmt_upd, title, prompt, session_id, updated_at, run_id) catch { upd_ok = false }
+  sqlite.run(&stmt_upd, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
   sqlite.finalize(&stmt_upd)
   if !upd_ok {
     sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}

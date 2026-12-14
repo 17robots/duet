@@ -24,6 +24,8 @@ struct ImportedTurn {
   model: []const u8,
   started_at: i64,
   finished_at: i64,
+  t3_run_id: []const u8,
+  is_running: bool,
 }
 
 // Opens an external SQLite database strictly READ-ONLY (SQLITE_OPEN_READONLY = 1).
@@ -955,8 +957,8 @@ fn load_t3_thread_turns_with_db(
   }
 
   // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
-  msg_sql: []const u8 = `SELECT role, text, created_at, attachments_json FROM (
-       SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, message_id
+  msg_sql: []const u8 = `SELECT role, text, created_at, attachments_json, run_id FROM (
+       SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, '' AS run_id, message_id
        FROM projection_thread_messages
        WHERE thread_id = ?1
        ORDER BY created_at DESC, message_id DESC
@@ -964,11 +966,12 @@ fn load_t3_thread_turns_with_db(
      )
      ORDER BY created_at ASC, message_id ASC`
   if found_v2 {
-    msg_sql = `SELECT role, text, created_at, attachments_json FROM (
+    msg_sql = `SELECT role, text, created_at, attachments_json, run_id FROM (
        SELECT role,
               COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS text,
               created_at,
               COALESCE(json_extract(payload_json, '$.attachments'), '[]') AS attachments_json,
+              COALESCE(json_extract(payload_json, '$.runId'), '') AS run_id,
               message_id
        FROM orchestration_v2_projection_messages
        WHERE thread_id = ?1
@@ -989,12 +992,14 @@ fn load_t3_thread_turns_with_db(
   cur_asst := strings.make_builder(arena, 256)
   cur_started: i64 = 0
   cur_finished: i64 = 0
+  cur_t3_run_id: []const u8 = ""
 
   for sqlite.next(&q_stmt) catch false {
     role := sqlite.text(arena, &q_stmt, 0)
     raw_txt := sqlite.text(arena, &q_stmt, 1)
     ts := parse_iso_ms(sqlite.text(arena, &q_stmt, 2))
     att_json := sqlite.text(arena, &q_stmt, 3)
+    msg_run_id := sqlite.text(arena, &q_stmt, 4)
     txt := strip_leading_wrapper_blocks(raw_txt)
     att_markers: []const u8 = ""
     if bytes.equal(role, "user") {
@@ -1012,21 +1017,26 @@ fn load_t3_thread_turns_with_db(
           model: model,
           started_at: cur_started,
           finished_at: cur_finished,
+          t3_run_id: cur_t3_run_id,
+          is_running: false,
         }
         t_cnt += 1
         cur_user = strings.make_builder(arena, 256)
         cur_asst = strings.make_builder(arena, 256)
         cur_started = 0
         cur_finished = 0
+        cur_t3_run_id = ""
       }
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
       if att_markers.len > 0 { strings.push(&cur_user, att_markers) }
       if txt.len > 0 { strings.push(&cur_user, txt) }
+      if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
     } else if bytes.equal(role, "assistant") {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
+      if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
     }
@@ -1041,10 +1051,162 @@ fn load_t3_thread_turns_with_db(
       model: model,
       started_at: cur_started,
       finished_at: cur_finished,
+      t3_run_id: cur_t3_run_id,
+      is_running: false,
     }
     t_cnt += 1
   }
+
+  // Check if the latest T3 Code v2 run on this thread is actively executing (thinking / calling tools)
+  if found_v2 && t_cnt > 0 {
+    r_ok := true
+    r_prep := sqlite.prepare(
+      db,
+      `SELECT run_id, status, COALESCE(requested_at, '')
+       FROM orchestration_v2_projection_runs
+       WHERE thread_id = ?1
+       ORDER BY ordinal DESC
+       LIMIT 1`,
+    ) catch {
+      r_ok = false
+      break sqlite.Prepared{}
+    }
+    if r_ok {
+      r_stmt := r_prep.statement
+      defer sqlite.finalize(&r_stmt)
+      rq_ok := true
+      sqlite.query(&r_stmt, thread_id) catch { rq_ok = false }
+      if rq_ok {
+        if sqlite.next(&r_stmt) catch false {
+          latest_rid := sqlite.text(arena, &r_stmt, 0)
+          latest_st := sqlite.text(arena, &r_stmt, 1)
+          latest_req_ms := parse_iso_ms(sqlite.text(arena, &r_stmt, 2))
+          if bytes.equal(latest_st, "running") || bytes.equal(latest_st, "queued") {
+            last_idx := t_cnt - 1
+            if turns[last_idx].t3_run_id.len == 0 || bytes.equal(turns[last_idx].t3_run_id, latest_rid) || turns[last_idx].assistant_text.len == 0 {
+              turns[last_idx].t3_run_id = latest_rid
+              turns[last_idx].is_running = true
+              turns[last_idx].finished_at = 0
+              if latest_req_ms > 0 && turns[last_idx].started_at == 0 {
+                turns[last_idx].started_at = latest_req_ms
+              }
+            }
+          }
+        }
+        sqlite.done(&r_stmt)
+      }
+    }
+  }
   return turns[..t_cnt]
+}
+
+fn load_t3_activities_with_db(
+  arena: *mem.Arena,
+  db: sqlite.Database,
+  thread_id: []const u8,
+  duet_run_id: []const u8,
+  turns: []ImportedTurn,
+) []EventRecord {
+  empty: []EventRecord
+  if turns.len == 0 { return empty }
+  prep_ok := true
+  prep := sqlite.prepare(
+    db,
+    `SELECT run_id, type, status, updated_at,
+            COALESCE(json_extract(payload_json, '$.text'), ''),
+            COALESCE(json_extract(payload_json, '$.title'), ''),
+            COALESCE(json_extract(payload_json, '$.input'), ''),
+            COALESCE(json_extract(payload_json, '$.toolName'), '')
+     FROM (
+       SELECT run_id, type, status, updated_at, payload_json, ordinal
+       FROM orchestration_v2_projection_turn_items
+       WHERE thread_id = ?1
+         AND type IN ('reasoning', 'command_execution', 'file_change', 'dynamic_tool', 'file_search', 'todo_list')
+       ORDER BY ordinal DESC
+       LIMIT 400
+     )
+     ORDER BY ordinal ASC`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return empty }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  q_ok := true
+  sqlite.query(&stmt, thread_id) catch { q_ok = false }
+  if !q_ok { return empty }
+  defer sqlite.done(&stmt)
+
+  out := mem.push_array<EventRecord>(arena, 400)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < out.len {
+    item_rid := sqlite.text(arena, &stmt, 0)
+    item_type := sqlite.text(arena, &stmt, 1)
+    item_status := sqlite.text(arena, &stmt, 2)
+    ts := parse_iso_ms(sqlite.text(arena, &stmt, 3))
+    p_text := bytes.trim(sqlite.text(arena, &stmt, 4))
+    p_title := bytes.trim(sqlite.text(arena, &stmt, 5))
+    p_input := bytes.trim(sqlite.text(arena, &stmt, 6))
+    p_tool := bytes.trim(sqlite.text(arena, &stmt, 7))
+
+    // Match item's T3 run_id to one of our imported turns
+    matched_idx: i64 = -1
+    if item_rid.len > 0 {
+      j := turns.len
+      for j > 0 {
+        j -= 1
+        if bytes.equal(turns[j].t3_run_id, item_rid) {
+          matched_idx = #cast(i64, j)
+          break
+        }
+      }
+    }
+    if matched_idx < 0 { continue }
+
+    kind: []const u8 = "tool"
+    ev_text: []const u8 = ""
+    if bytes.equal(item_type, "reasoning") {
+      kind = "thought"
+      ev_text = p_text
+      if ev_text.len > 800 { ev_text = ev_text[..800] }
+    } else if bytes.equal(item_type, "command_execution") {
+      kind = "command"
+      if p_input.len > 0 {
+        ev_text = p_input
+      } else if p_title.len > 0 {
+        ev_text = p_title
+      } else {
+        ev_text = "Ran command"
+      }
+      if ev_text.len > 240 { ev_text = ev_text[..240] }
+    } else {
+      kind = "tool"
+      if p_title.len > 0 {
+        ev_text = p_title
+      } else if p_tool.len > 0 {
+        ev_text = p_tool
+      } else {
+        ev_text = item_type
+      }
+      if bytes.equal(item_status, "running") && !bytes.starts_with(ev_text, "Running") {
+        ev_text = strings.format(arena, "{}…", ev_text)
+      }
+      if ev_text.len > 240 { ev_text = ev_text[..240] }
+    }
+    if ev_text.len == 0 { continue }
+
+    step_id := strings.format(arena, "step-{}", #cast(usize, matched_idx) + 1)
+    out[cnt] = EventRecord{
+      run_id: duet_run_id,
+      step_id: step_id,
+      kind: kind,
+      text: ev_text,
+      ts: ts,
+    }
+    cnt += 1
+  }
+  return out[..cnt]
 }
 
 // ============================================================
@@ -2202,6 +2364,7 @@ fn create_imported_run_from_turns(
   model: []const u8,
   session_id: []const u8,
   turns: []ImportedTurn,
+  activities: []EventRecord,
   emit_sse: bool,
   settled: bool,
   settled_at: i64,
@@ -2259,6 +2422,11 @@ fn create_imported_run_from_turns(
       if st_ts == 0 { st_ts = now }
       fn_ts := t.finished_at
       if fn_ts == 0 { fn_ts = st_ts }
+      st_status: []const u8 = "completed"
+      if t.is_running {
+        st_status = "running"
+        fn_ts = 0
+      }
       steps[i] = StepRecord{
         run_id: run_id,
         step_id: step_id,
@@ -2268,7 +2436,7 @@ fn create_imported_run_from_turns(
         model: sm,
         needs: empty_needs,
         prompt: rewrite_local_markdown_images(arena, t.user_text),
-        status: "completed",
+        status: st_status,
         output: rewrite_local_markdown_images(arena, t.assistant_text),
         started_at: st_ts,
         finished_at: fn_ts,
@@ -2280,7 +2448,15 @@ fn create_imported_run_from_turns(
   created_ts := steps[0].started_at
   if created_ts == 0 { created_ts = now }
   updated_ts := steps[step_cnt - 1].finished_at
+  if updated_ts == 0 { updated_ts = steps[step_cnt - 1].started_at }
   if updated_ts == 0 { updated_ts = now }
+
+  run_status: []const u8 = "completed"
+  run_finished := updated_ts
+  if steps[step_cnt - 1].status.len > 0 && bytes.equal(steps[step_cnt - 1].status, "running") {
+    run_status = "running"
+    run_finished = 0
+  }
 
   settled_ts: i64 = 0
   settle_note: []const u8 = ""
@@ -2296,7 +2472,7 @@ fn create_imported_run_from_turns(
     workflow_name: "import",
     title: run_title,
     prompt: first_prompt,
-    status: "completed",
+    status: run_status,
     cwd: run_cwd,
     session_id: session_id,
     archived: settled,
@@ -2306,9 +2482,9 @@ fn create_imported_run_from_turns(
     interaction_mode: "default",
     created_at: created_ts,
     updated_at: updated_ts,
-    finished_at: updated_ts,
+    finished_at: run_finished,
   }
-  try insert_imported_run_db(eng, run, steps, external_ref)
+  try insert_imported_run_db(eng, run, steps, activities, external_ref)
   if emit_sse {
     emit_event(eng, run_id, "", "run_created", strings.format(arena, "Imported from {}", source_label))
   }
@@ -2427,6 +2603,12 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       if ws.len == 0 { ws = "home" }
     }
 
+    empty_acts: []EventRecord
+    acts := empty_acts
+    if bytes.equal(sel.source, "t3code") && t3_db_open {
+      acts = load_t3_activities_with_db(scratch, t3_db, sel.external_id, "", turns)
+    }
+
     info := create_imported_run_from_turns(
       eng,
       scratch,
@@ -2439,6 +2621,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       model,
       session_id,
       turns,
+      acts,
       false,
       settled,
       settled_at,
@@ -2763,6 +2946,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
   }
   if title.len == 0 { title = "Imported Thread" }
 
+  empty_file_acts: []EventRecord
   info := create_imported_run_from_turns(
     eng,
     arena,
@@ -2775,6 +2959,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
     "",
     "",
     turns,
+    empty_file_acts,
     true,
     false,
     0,
@@ -2796,13 +2981,16 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
 // ============================================================
 // 7. LIVE PULL SYNC FOR IMPORTED THREADS
 // ============================================================
-fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id: []const u8) i64 {
+fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id: []const u8, out_running: *bool) i64 {
+  out_running.* = false
   v2_ok := true
   prep := sqlite.prepare(
     db,
     `SELECT COALESCE(t.updated_at, ''),
             COALESCE((SELECT MAX(m.updated_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), ''),
-            COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), '')
+            COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), ''),
+            COALESCE((SELECT MAX(ti.updated_at) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id), ''),
+            COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), '')
      FROM orchestration_v2_projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
   ) catch {
@@ -2820,12 +3008,18 @@ fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id
         t0 := parse_iso_ms(sqlite.text(arena, &stmt, 0))
         t1 := parse_iso_ms(sqlite.text(arena, &stmt, 1))
         t2 := parse_iso_ms(sqlite.text(arena, &stmt, 2))
+        t3 := parse_iso_ms(sqlite.text(arena, &stmt, 3))
+        st := sqlite.text(arena, &stmt, 4)
+        if bytes.equal(st, "running") || bytes.equal(st, "queued") {
+          out_running.* = true
+        }
         best = t0
         if t1 > best { best = t1 }
         if t2 > best { best = t2 }
+        if t3 > best { best = t3 }
       }
       sqlite.done(&stmt)
-      if best > 0 { return best }
+      if best > 0 || out_running.* { return best }
     }
   }
   v1_ok := true
@@ -2869,6 +3063,9 @@ fn sync_imported_run_internal(
   t3_db_open: bool,
   force: bool,
 ) SyncRunResponse {
+  if has_local_running_child(eng, run_id) {
+    return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while running locally" }
+  }
   colon := bytes.find_byte(ext_ref, ':') catch {
     return SyncRunResponse{ ok: false, run_id: run_id, detail: "Not a syncable external thread" }
   }
@@ -2889,6 +3086,8 @@ fn sync_imported_run_internal(
   src_latest_ms: i64 = 0
   empty_turns: []ImportedTurn
   turns := empty_turns
+  empty_acts: []EventRecord
+  activities := empty_acts
   load_ok := false
 
   if bytes.equal(source, "t3code") {
@@ -2915,14 +3114,18 @@ fn sync_imported_run_internal(
     if !has_db {
       return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "T3 Code database unavailable" }
     }
-    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id)
-    if !force && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+    src_running := false
+    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running)
+    if !force && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
     load_ok = true
     turns = load_t3_thread_turns_with_db(eng, arena, use_db, external_id, &title, &cwd, &provider, &model, &session_id, &settled, &settled_at) catch {
       load_ok = false
       break empty_turns
+    }
+    if load_ok && turns.len > 0 {
+      activities = load_t3_activities_with_db(arena, use_db, external_id, run_id, turns)
     }
   } else if bytes.equal(source, "claude") {
     source_label = "Claude Code"
@@ -2965,6 +3168,7 @@ fn sync_imported_run_internal(
   steps := mem.push_array<StepRecord>(arena, turns.len)
   empty_needs: [][]const u8
   latest_step_ts: i64 = src_latest_ms
+  any_running := false
   for t, i in turns {
     step_id := strings.format(arena, "step-{}", i + 1)
     step_title: []const u8 = "Agent"
@@ -2976,8 +3180,16 @@ fn sync_imported_run_internal(
     st_ts := t.started_at
     if st_ts == 0 { st_ts = now }
     fn_ts := t.finished_at
-    if fn_ts == 0 { fn_ts = st_ts }
-    if fn_ts > latest_step_ts { latest_step_ts = fn_ts }
+    st_status: []const u8 = "completed"
+    if t.is_running {
+      st_status = "running"
+      fn_ts = 0
+      any_running = true
+      if st_ts > latest_step_ts { latest_step_ts = st_ts }
+    } else {
+      if fn_ts == 0 { fn_ts = st_ts }
+      if fn_ts > latest_step_ts { latest_step_ts = fn_ts }
+    }
     steps[i] = StepRecord{
       run_id: run_id,
       step_id: step_id,
@@ -2987,7 +3199,7 @@ fn sync_imported_run_internal(
       model: sm,
       needs: empty_needs,
       prompt: rewrite_local_markdown_images(arena, t.user_text),
-      status: "completed",
+      status: st_status,
       output: rewrite_local_markdown_images(arena, t.assistant_text),
       started_at: st_ts,
       finished_at: fn_ts,
@@ -2995,8 +3207,10 @@ fn sync_imported_run_internal(
     }
   }
   if latest_step_ts == 0 { latest_step_ts = now }
+  run_status: []const u8 = "completed"
+  if any_running { run_status = "running" }
 
-  // Compare against currently stored imported steps (step-1..step-N) so identical polls do zero writes.
+  // Compare against currently stored imported steps & activities so identical polls do zero writes.
   existing_steps := get_run_steps(eng, arena, run_id)
   imp_cnt: usize = 0
   for es in existing_steps {
@@ -3008,11 +3222,27 @@ fn sync_imported_run_internal(
     for es in existing_steps {
       if !bytes.starts_with(es.step_id, "step-") { continue }
       ns := steps[cur_idx]
-      if !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
+      if !bytes.equal(es.status, ns.status) || !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
         changed = true
         break
       }
       cur_idx += 1
+    }
+  }
+  if !changed {
+    existing_evs := get_run_events(eng, arena, run_id, 0, 2000)
+    ev_cnt: usize = 0
+    last_ev_text: []const u8 = ""
+    for ev in existing_evs {
+      if bytes.starts_with(ev.step_id, "step-") && (bytes.equal(ev.kind, "thought") || bytes.equal(ev.kind, "command") || bytes.equal(ev.kind, "tool")) {
+        ev_cnt += 1
+        last_ev_text = ev.text
+      }
+    }
+    if ev_cnt != activities.len {
+      changed = true
+    } else if activities.len > 0 && !bytes.equal(last_ev_text, activities[activities.len - 1].text) {
+      changed = true
     }
   }
   if !changed {
@@ -3027,7 +3257,7 @@ fn sync_imported_run_internal(
   }
 
   first_prompt := steps[0].prompt
-  replace_imported_steps_db(eng, run_id, title, first_prompt, session_id, latest_step_ts, steps) catch {
+  replace_imported_steps_db(eng, run_id, title, first_prompt, session_id, run_status, latest_step_ts, steps, activities) catch {
     return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
   }
   emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced {} turns from {}", steps.len, source_label))
@@ -3048,8 +3278,8 @@ fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, 
   if run.external_ref.len == 0 {
     return SyncRunResponse{ ok: false, run_id: run_id, detail: "Thread is native to Duet (not externally linked)" }
   }
-  if bytes.equal(run.status, "running") {
-    return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running" }
+  if has_local_running_child(eng, run.id) {
+    return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running locally" }
   }
   dummy_db: sqlite.Database
   return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.updated_at, dummy_db, false, force)
