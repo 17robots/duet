@@ -206,6 +206,12 @@ function renderProseHtml(md: string, linkifyFiles: boolean): string {
   let html = DOMPurify.sanitize(raw, {
     ADD_ATTR: ["target", "rel", "type", "checked", "disabled", "data-file-path", "data-file-line"],
   });
+  // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
+  html = html.replace(
+    /<img\s+([^>]*?)src="(\/api\/uploads\/[^"?]+\.(?:png|jpe?g|webp))"/gi,
+    (_m, pre: string, src: string) =>
+      `<img ${pre}src="${src}?w=800" data-full-src="${src}" loading="lazy" decoding="async"`,
+  );
   if (linkifyFiles) {
     html = html.replace(/<code>([^<]+)<\/code>/g, (full, inner: string) => {
       const trimmed = inner.trim();
@@ -588,7 +594,7 @@ export function RichText(props: {
     if (img && props.onPreviewImage) {
       e.preventDefault();
       e.stopPropagation();
-      props.onPreviewImage(img.src, img.alt || "Image");
+      props.onPreviewImage(img.getAttribute("data-full-src") || img.src, img.alt || "Image");
     }
   };
   return (

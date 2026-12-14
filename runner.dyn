@@ -665,15 +665,34 @@ fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
   raw_pid := fs.read_all(arena, pid_path, 64) catch empty_b
   pid_txt := bytes.trim(raw_pid)
   if pid_txt.len > 0 {
-    // Send SIGTERM to the detached headless Chrome process group.
-    neg_pid := strings.format(arena, "-{}", pid_txt)
-    argv: [3][]const u8 = ["kill", "-TERM", neg_pid]
-    _ = run_lab_cmd(arena, "kill", argv[..], ".") catch { break process.Captured{} }
-    argv2: [3][]const u8 = ["kill", "-TERM", pid_txt]
-    _ = run_lab_cmd(arena, "kill", argv2[..], ".") catch { break process.Captured{} }
+    kill_exe: []const u8 = process.find_executable(arena, "kill") catch empty_b
+    if kill_exe.len > 0 {
+      // Send SIGTERM to the detached headless Chrome process group.
+      neg_pid := strings.format(arena, "-{}", pid_txt)
+      argv: [3][]const u8 = [kill_exe, "-TERM", neg_pid]
+      _ = run_lab_cmd(arena, kill_exe, argv[..], ".") catch { break process.Captured{} }
+      argv2: [3][]const u8 = [kill_exe, "-TERM", pid_txt]
+      _ = run_lab_cmd(arena, kill_exe, argv2[..], ".") catch { break process.Captured{} }
+    }
   }
   fs.remove(pid_path) catch {}
   fs.remove(".duet/browser-last-used.txt") catch {}
+}
+
+// Prune temporary Computer Use screenshots (cu-<ms>.png) older than 24h to keep .duet/uploads lean.
+fn cleanup_stale_cu_screenshots(arena: *mem.Arena, now_ms: i64) {
+  empty_entries: []fs.DirectoryEntry
+  entries := fs.list(arena, ".duet/uploads") catch empty_entries
+  max_age_ms: i64 = 24 * 60 * 60 * 1000
+  for ent in entries {
+    name := ent.name
+    if !bytes.starts_with(name, "cu-") || !bytes.ends_with(name, ".png") { continue }
+    mid := name[3..name.len - 4]
+    ts := parse.value<i64>(mid) catch 0
+    if ts > 0 && now_ms - ts > max_age_ms {
+      fs.remove(strings.format(arena, ".duet/uploads/{}", name)) catch {}
+    }
+  }
 }
 
 fn scheduler_loop_entry(args: *SchedulerArgs) {
@@ -683,6 +702,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   last_cfg_hash: u64 = 0
   tick: u64 = 0
   cleanup_stale_secret_files(scratch, unix_ms())
+  cleanup_stale_cu_screenshots(scratch, unix_ms())
   reap_idle_shared_browser(scratch, unix_ms())
   // Warm the 30s provider detection cache on boot so initial /api/bootstrap responds in ~5ms.
   _ = detect_all_providers(eng, scratch)
@@ -692,9 +712,10 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     mem.arena_reset(scratch)
     now := unix_ms()
 
-    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min) and idle headless Chrome (>5 min).
+    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
     if tick % 90 == 0 {
       cleanup_stale_secret_files(scratch, now)
+      cleanup_stale_cu_screenshots(scratch, now)
       reap_idle_shared_browser(scratch, now)
     }
 

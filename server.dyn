@@ -12,6 +12,7 @@ use "std/fs"
 use "std/net"
 use "std/net/http"
 use "std/net/socket"
+use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
@@ -1336,7 +1337,39 @@ fn api_upload_create(response: *http.Response, request: *const http.Request, app
   try send_json_value<UploadResponse>(response, 201, res)
 }
 
+fn generate_upload_thumbnail(arena: *mem.Arena, src_path: []const u8, thumb_path: []const u8, max_px: i64) bool {
+  fs.make_directory_all(".duet/uploads/.thumbs") catch {}
+  if fs.exists(thumb_path) { return true }
+  cwd: []const u8 = process.current_directory(arena) catch ""
+  abs_src := src_path
+  abs_thumb := thumb_path
+  if cwd.len > 0 && !bytes.starts_with(thumb_path, "/") {
+    abs_src = strings.format(arena, "{}/{}", cwd, src_path)
+    abs_thumb = strings.format(arena, "{}/{}", cwd, thumb_path)
+  }
+  size_arg := strings.format(arena, "{}x{}", max_px, max_px)
+  // Prefer vipsthumbnail (~8ms, ~5 MB RAM, crisp WebP output), fall back to ffmpeg.
+  // Note: vipsthumbnail resolves relative -o paths against the input directory, so pass absolute path.
+  empty_exe: []u8
+  v_exe: []const u8 = process.find_executable(arena, "vipsthumbnail") catch empty_exe
+  if v_exe.len > 0 {
+    v_argv: [6][]const u8 = [v_exe, abs_src, "--size", size_arg, "-o", abs_thumb]
+    v_res := run_lab_cmd(arena, v_exe, v_argv[..], ".") catch { break process.Captured{} }
+    if v_res.exit.code == 0 && fs.exists(thumb_path) { return true }
+  }
+
+  f_exe: []const u8 = process.find_executable(arena, "ffmpeg") catch empty_exe
+  if f_exe.len > 0 {
+    vf_arg := strings.format(arena, "scale='min({},iw)':-2", max_px)
+    f_argv: [11][]const u8 = [f_exe, "-y", "-loglevel", "error", "-i", abs_src, "-vf", vf_arg, "-quality", "82", abs_thumb]
+    f_res := run_lab_cmd(arena, f_exe, f_argv[..], ".") catch { break process.Captured{} }
+    return f_res.exit.code == 0 && fs.exists(thumb_path)
+  }
+  return false
+}
+
 fn api_upload_serve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := try http.param(request, "name")
@@ -1345,6 +1378,40 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
     return
   }
   path := strings.format(arena, ".duet/uploads/{}", name)
+  if !fs.exists(path) {
+    try send_api_error(response, 404, "upload not found")
+    return
+  }
+
+  // Optional on-demand cached WebP thumbnail (?w=640) so inline chat images use ~10x less decoded RAM.
+  w_buf: [32]u8
+  w_str := http.query_or(request, "w", w_buf[..], "") catch ""
+  is_raster :=
+    bytes.ends_with(name, ".png") ||
+    bytes.ends_with(name, ".jpg") ||
+    bytes.ends_with(name, ".jpeg") ||
+    bytes.ends_with(name, ".webp")
+  if w_str.len > 0 && is_raster {
+    req_w := parse.value<i64>(w_str) catch 0
+    if req_w >= 128 && req_w <= 1200 {
+      // Bucket width to multiples of 160px to maximize thumbnail cache reuse.
+      bucket_w := ((req_w + 159) / 160) * 160
+      thumb_path := strings.format(arena, ".duet/uploads/.thumbs/w{}_{}.webp", bucket_w, name)
+      if generate_upload_thumbnail(arena, path, thumb_path, bucket_w) {
+        thumb_raw := fs.read_all(arena, thumb_path, 4 * mem.MiB) catch { break empty_bytes_slice() }
+        if thumb_raw.len > 0 {
+          hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" }]
+          try http.respond(response, thumb_raw, http.ResponseOptions{
+            status: 200,
+            content_type: "image/webp",
+            headers: hdrs[..],
+          })
+          return
+        }
+      }
+    }
+  }
+
   raw := fs.read_all(arena, path, 16 * mem.MiB) catch {
     try send_api_error(response, 404, "upload not found")
     return
@@ -1361,7 +1428,13 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
   else if bytes.ends_with(name, ".txt") || bytes.ends_with(name, ".md") || bytes.ends_with(name, ".log") || bytes.ends_with(name, ".csv") {
     ct = "text/plain; charset=utf-8"
   }
-  try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct })
+  hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" }]
+  try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct, headers: hdrs[..] })
+}
+
+fn empty_bytes_slice() []u8 {
+  out: []u8
+  return out
 }
 
 fn api_upload_open(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {

@@ -389,6 +389,12 @@ export interface ThreadPaneProps {
   onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
 }
 
+function toThumbUploadUrl(url: string, width = 640): string {
+  if (!url || !url.startsWith("/api/uploads/") || url.includes("?")) return url;
+  if (!/\.(png|jpe?g|webp)$/i.test(url)) return url;
+  return `${url}?w=${width}`;
+}
+
 function UserMessageBubble(props: {
   raw?: string;
   text?: string;
@@ -454,7 +460,7 @@ function UserMessageBubble(props: {
                           >
                             <img
                               class="msg-att-thumb"
-                              src={img.url}
+                              src={toThumbUploadUrl(img.url, 640)}
                               alt={img.name}
                               loading="eager"
                               decoding="async"
@@ -658,7 +664,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
-  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(12);
+  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(8);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
@@ -1044,9 +1050,28 @@ export function ThreadPane(props: ThreadPaneProps) {
     return picked;
   });
 
+  // When returning to bottom after scrolling up through history, trim mounted historical turns back
+  // to the recent window so WebKitGTK frees decoded images, markdown DOM, and old HTML iframes.
+  createEffect(
+    () => [stickBottom(), visibleTurnLimit() > 12] as const,
+    ([atBottom, isExpanded]) => {
+      if (!atBottom || !isExpanded) return;
+      const t = window.setTimeout(() => {
+        if (stickBottom() && visibleTurnLimit() > 12 && !autoLoadingHistory) {
+          setVisibleTurnLimit(10);
+          requestAnimationFrame(() => pinStreamToBottom());
+        }
+      }, 2200);
+      return () => window.clearTimeout(t);
+    },
+  );
+
   const jumpToBottom = () => {
     setStickBottom(true);
     setHasUnreadBelow(false);
+    if (visibleTurnLimit() > 12) {
+      setVisibleTurnLimit(10);
+    }
     const el = streamRef;
     if (!el) return;
     const target = el.scrollHeight - el.clientHeight;
@@ -2699,8 +2724,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <div class="turn-error">{step().error}</div>
                   </Show>
 
-                  {/* Interactive HTML Renders attached to this turn (duet html-render & T3 Code imports) */}
-                  <Show when={(htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                  {/* Interactive HTML Renders attached to this turn (skip mounting live iframes in zoomed-out Overview) */}
+                  <Show when={!props.overviewMode && (htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
                     <div class="turn-html-renders">
                       <For
                         each={htmlRendersByStep().byStep.get(step().step_id) ?? []}
