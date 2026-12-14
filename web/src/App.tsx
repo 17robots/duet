@@ -16,11 +16,8 @@ import {
   IconSettings,
   IconSmartphone,
   IconTerminal,
-  ProviderIcon,
 } from "./icons";
 import {
-  KEYBIND_DEFS,
-  KEYBIND_GROUPS,
   type KeybindActionId,
   type KeybindMap,
   defaultKeybinds,
@@ -29,6 +26,31 @@ import {
   matchChord,
   saveKeybinds,
 } from "./keybinds";
+import { CheatsheetModal } from "./CheatsheetModal";
+import { ImageLightboxModal } from "./ImageLightboxModal";
+import { MachineSwitcher } from "./MachineSwitcher";
+import { QuickLaunchModal } from "./QuickLaunchModal";
+import {
+  BASE_WORKSPACES,
+  type ClosedPaneEntry,
+  DRAFTS_STORAGE_KEY,
+  type DraftState,
+  type DragPayload,
+  HOME_WS,
+  LAYOUT_STORAGE_KEY,
+  OVERVIEW_BASE_HEIGHT,
+  OVERVIEW_SCALE,
+  WS_MODEL_PREFS_KEY,
+  type WsModelPref,
+  ensureHomeAtTop,
+  isVirtualPaneId,
+  loadSavedDrafts,
+  loadSavedLayout,
+  loadWsModelPrefs,
+  makeColId,
+  nextWidthFromPresets,
+  overviewBaseWidth,
+} from "./stripState";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
@@ -81,157 +103,6 @@ import {
   WorkflowFileInfo,
   WorkspacePreset,
 } from "./types";
-
-const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
-const HOME_WS = "home";
-const BASE_WORKSPACES = [HOME_WS, "main", "review"];
-const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
-const DRAFTS_STORAGE_KEY = "duet.niri.drafts.v1";
-const WS_MODEL_PREFS_KEY = "duet.ws.modelPrefs.v1";
-
-interface WsModelPref {
-  provider: string;
-  model: string;
-  effort: string;
-  mode: string;
-}
-
-interface ClosedPaneEntry {
-  kind: "run" | "draft";
-  id: string;
-  title: string;
-  ws: string;
-  colIndex: number;
-  width: ColumnWidthPreset;
-  draft?: DraftState;
-}
-
-function loadSavedDrafts(): Record<string, DraftState> {
-  try {
-    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, DraftState>;
-    if (!parsed || typeof parsed !== "object") return {};
-    const out: Record<string, DraftState> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (k.startsWith("draft-") && v && typeof v === "object") {
-        out[k] = {
-          workflow: v.workflow || "quick",
-          provider: v.provider || "",
-          model: v.model || "",
-          effort: v.effort || "",
-          mode: v.mode || "default",
-          useWorktree: Boolean(v.useWorktree),
-          prompt: typeof v.prompt === "string" ? v.prompt : "",
-          tags: Array.isArray(v.tags) ? v.tags : [],
-          cwd: typeof v.cwd === "string" ? v.cwd : "",
-          launching: false,
-          sideOf: v.sideOf,
-        };
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function loadWsModelPrefs(): Record<string, WsModelPref> {
-  try {
-    const raw = localStorage.getItem(WS_MODEL_PREFS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, WsModelPref>;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function ensureHomeAtTop(list: string[]): string[] {
-  const rest = Array.from(new Set(list.filter((w) => w && w !== HOME_WS)));
-  return [HOME_WS, ...(rest.length > 0 ? rest : ["main"])];
-}
-
-interface SavedLayout {
-  workspaces: string[];
-  activeWorkspace: string;
-  columnsByWs: Record<string, NiriColumn[]>;
-  focusedColByWs: Record<string, string>;
-  workspaceDirs?: Record<string, string>;
-  sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
-  minimizedSideIds?: string[];
-  minimizedThreadIds?: string[];
-}
-
-function loadSavedLayout(): SavedLayout | null {
-  try {
-    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as SavedLayout;
-    if (!Array.isArray(parsed.workspaces) || typeof parsed.columnsByWs !== "object") return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function nextWidthFromPresets(
-  current: ColumnWidthPreset,
-  presets: ColumnWidthPreset[],
-): ColumnWidthPreset {
-  const list = presets.length > 0 ? presets : WIDTH_CYCLE;
-  const idx = list.indexOf(current);
-  return list[(idx + 1) % list.length];
-}
-
-function makeColId(): string {
-  return `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function overviewBaseWidth(w: ColumnWidthPreset): number {
-  if (w === "narrow") return 420;
-  if (w === "wide") return 760;
-  if (w === "full") return 1020;
-  return 580;
-}
-
-const OVERVIEW_SCALE = 0.56;
-const OVERVIEW_BASE_HEIGHT = 620;
-
-interface DraftState {
-  workflow: string;
-  provider: string;
-  model: string;
-  effort: string;
-  mode: string;
-  useWorktree: boolean;
-  prompt: string;
-  tags: ContextTag[];
-  cwd: string;
-  launching: boolean;
-  sideOf?: {
-    parentRunId: string;
-    parentTitle: string;
-    parentContext: string;
-  };
-}
-
-interface DragPayload {
-  colId: string;
-  fromWs: string;
-}
-
-function isVirtualPaneId(id: string): boolean {
-  return (
-    id.startsWith("draft-") ||
-    id.startsWith("term-") ||
-    id.startsWith("files-") ||
-    id.startsWith("diff-") ||
-    id.startsWith("preview-") ||
-    id.startsWith("computer-") ||
-    id.startsWith("img-")
-  );
-}
 
 export function App() {
   const [connected, setConnected] = createSignal(false);
@@ -625,7 +496,6 @@ export function App() {
   const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
   const [previewPanesMap, setPreviewPanesMap] = createSignal<Record<string, { url: string }>>({});
   const [imagePanesMap, setImagePanesMap] = createSignal<Record<string, { url: string; name: string }>>({});
-  const [lightboxZoomed, setLightboxZoomed] = createSignal(false);
   const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
   const [draftVoiceInterim, setDraftVoiceInterim] = createSignal<Record<string, string>>({});
   const [soundEnabled, setSoundEnabled] = createSignal(true);
@@ -3071,7 +2941,6 @@ export function App() {
             return;
           }
           if (lightboxImage()) {
-            setLightboxZoomed(false);
             setLightboxImage(null);
             return;
           }
@@ -5540,94 +5409,23 @@ export function App() {
           <span class={connected() ? "t-dot ok" : "t-dot err"} title="Live Dyn SSE stream" />
 
           {/* Top-Bar Machine Switcher (Local ↔ Linked Remote Machines / Online Relay) */}
-          <div class="machine-menu-anchor">
-            <button
-              type="button"
-              class={`machine-pill ${activeRemote() ? "remote" : ""} ${machineMenuOpen() ? "open" : ""}`}
-              onClick={() => {
-                setWsMenuOpen(false);
-                setNewMenuOpen(false);
-                setMachineMenuOpen((v) => !v);
-                refreshLinkedRemotes();
-              }}
-              title={
-                activeRemote()
-                  ? `Viewing remote machine: ${activeRemote()!.name} (${activeRemote()!.url})`
-                  : "Switch between Local and linked remote Duet computers"
-              }
-            >
-              <span class={`machine-dot ${activeRemote() ? "remote" : "local"}`} />
-              <span class="machine-pill-name">
-                {switchingMachine()
-                  ? "Switching…"
-                  : activeRemote()
-                    ? activeRemote()!.name
-                    : "Local"}
-              </span>
-              <IconChevronDown size={11} class="pill-caret" />
-            </button>
-
-            <Show when={machineMenuOpen()}>
-              <div class="glass-menu machine-popover">
-                <div class="ws-menu-head">
-                  <span class="menu-section-label">Machines</span>
-                  <span class="ws-head-hint">{linkedRemotes().length + 1} available</span>
-                </div>
-                <div class="menu-list">
-                  <button
-                    type="button"
-                    class={`menu-row ${!activeRemote() ? "active" : ""}`}
-                    onClick={() => void switchActiveMachine(null)}
-                  >
-                    <span class="machine-dot local" />
-                    <span class="menu-row-stack">
-                      <span class="menu-row-label">This Computer (Local)</span>
-                      <span class="menu-row-path">127.0.0.1</span>
-                    </span>
-                    <span class="spacer" />
-                    <Show when={!activeRemote()}>
-                      <IconCheck size={12} />
-                    </Show>
-                  </button>
-
-                  <For each={linkedRemotes()} keyed={(r) => r.id}>
-                    {(host) => {
-                      const isCur = () => activeRemote()?.id === host().id;
-                      return (
-                        <button
-                          type="button"
-                          class={`menu-row ${isCur() ? "active" : ""}`}
-                          onClick={() => void switchActiveMachine(host().id)}
-                        >
-                          <span class="machine-dot remote" />
-                          <span class="menu-row-stack">
-                            <span class="menu-row-label">{host().name}</span>
-                            <span class="menu-row-path">{host().url}</span>
-                          </span>
-                          <span class="spacer" />
-                          <Show when={isCur()}>
-                            <IconCheck size={12} />
-                          </Show>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-                <div class="menu-divider" />
-                <button
-                  type="button"
-                  class="menu-row"
-                  onClick={() => {
-                    setMachineMenuOpen(false);
-                    setConnectModalOpen(true);
-                  }}
-                >
-                  <IconGlobe size={12} />
-                  <span class="menu-row-label">Pair Machine / Online Relay…</span>
-                </button>
-              </div>
-            </Show>
-          </div>
+          <MachineSwitcher
+            open={machineMenuOpen()}
+            switching={switchingMachine()}
+            activeRemote={activeRemote()}
+            linkedRemotes={linkedRemotes()}
+            onToggle={() => {
+              setWsMenuOpen(false);
+              setNewMenuOpen(false);
+              setMachineMenuOpen((v) => !v);
+              refreshLinkedRemotes();
+            }}
+            onSwitchMachine={(hostId) => void switchActiveMachine(hostId)}
+            onOpenConnect={() => {
+              setMachineMenuOpen(false);
+              setConnectModalOpen(true);
+            }}
+          />
 
           {/* Interactive Workspace Switcher & Creator */}
           <div class="ws-menu-anchor">
@@ -7602,192 +7400,46 @@ export function App() {
 
       {/* Quick Spin-Up Bar (Alt+X) — pick any row and fire off a chat without leaving your spot */}
       <Show when={quickLaunchOpen()}>
-        <div
-          class="ql-backdrop"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setQuickLaunchOpen(false);
+        <QuickLaunchModal
+          workspaces={workspaces()}
+          activeWorkspace={activeWorkspace()}
+          quickLaunchWs={quickLaunchWs()}
+          quickLaunchDir={workspaceDirOf(quickLaunchWs()) || "."}
+          quickLaunchPrompt={quickLaunchPrompt()}
+          quickLaunchTags={quickLaunchTags()}
+          quickLaunchProvider={quickLaunchProvider()}
+          quickLaunchModel={quickLaunchModel()}
+          quickLaunchMode={quickLaunchMode()}
+          quickLaunchEffort={quickLaunchEffort()}
+          quickLaunchBackground={quickLaunchBackground()}
+          quickLaunchSending={quickLaunchSending()}
+          quickCompareMode={quickCompareMode()}
+          quickCompareKeys={quickCompareKeys()}
+          comparePresets={comparePresets()}
+          providers={providers()}
+          defaultProvider={defaultProvider()}
+          defaultMode={defaultModeSetting()}
+          defaultEffort={defaultEffortSetting()}
+          onClose={() => setQuickLaunchOpen(false)}
+          onSelectWs={(ws) => selectQuickLaunchWs(ws)}
+          onSetCompareMode={(next) => setQuickCompareMode(next)}
+          onSetCompareKeys={(keys) => setQuickCompareKeys(keys)}
+          onToggleComparePreset={(key) => toggleComparePreset(key)}
+          onPromptChange={(val) => setQuickLaunchPrompt(val)}
+          onTagsChange={(nextTags) => setQuickLaunchTags(nextTags)}
+          onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+          onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, undefined, quickLaunchWs())}
+          onProviderModelChange={(prov, mod) => {
+            setQuickLaunchProvider(prov);
+            setQuickLaunchModel(mod);
           }}
-        >
-          <div
-            class="ql-modal"
-            role="dialog"
-            aria-label="Quick Spin-Up Chat"
-            onMouseDown={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-                e.preventDefault();
-                const list = workspaces();
-                const i = list.indexOf(quickLaunchWs());
-                const nextWs = list[(i + 1) % list.length] ?? HOME_WS;
-                selectQuickLaunchWs(nextWs);
-              }
-            }}
-          >
-            <div class="ql-head">
-              <div class="ql-ws-pills" role="tablist" aria-label="Target workspace row">
-                <For each={workspaces()} keyed={(w) => w}>
-                  {(wsName) => {
-                    const isHome = () => isHomeWorkspace(wsName());
-                    const selected = () => quickLaunchWs() === wsName();
-                    return (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={selected() ? "true" : "false"}
-                        class={`ql-ws-pill ${selected() ? "active" : ""}`}
-                        onClick={() => selectQuickLaunchWs(wsName())}
-                      >
-                        {isHome() ? "⌂ Home" : `/${wsName()}`}
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <Show when={comparePresets().length >= 2}>
-                  <button
-                    type="button"
-                    class={`ql-ws-pill compare-toggle ${quickCompareMode() ? "active" : ""}`}
-                    title="Send the same prompt to 2–3 models side-by-side"
-                    onClick={() => {
-                      const next = !quickCompareMode();
-                      setQuickCompareMode(next);
-                      if (next && quickCompareKeys().length < 2) {
-                        // Pick first 2 distinct providers by default
-                        const seenProv = new Set<string>();
-                        const picked: string[] = [];
-                        for (const p of comparePresets()) {
-                          if (!seenProv.has(p.provider)) {
-                            seenProv.add(p.provider);
-                            picked.push(p.key);
-                          }
-                          if (picked.length === 2) break;
-                        }
-                        if (picked.length < 2) {
-                          for (const p of comparePresets()) {
-                            if (!picked.includes(p.key)) picked.push(p.key);
-                            if (picked.length === 2) break;
-                          }
-                        }
-                        setQuickCompareKeys(picked);
-                      }
-                    }}
-                  >
-                    ⚔ Compare
-                  </button>
-                </Show>
-                <span class="ql-tab-hint">Tab · Esc</span>
-              </div>
-            </div>
-
-            <Show when={quickCompareMode()}>
-              <div class="ql-compare-bar">
-                <span class="ql-compare-label">Models ({quickCompareKeys().length}/3)</span>
-                <div class="ql-compare-chips">
-                  <For each={comparePresets()} keyed={(p) => p.key}>
-                    {(preset) => {
-                      const checked = () => quickCompareKeys().includes(preset().key);
-                      return (
-                        <button
-                          type="button"
-                          class={`ql-compare-chip ${checked() ? "active" : ""}`}
-                          onClick={() => toggleComparePreset(preset().key)}
-                        >
-                          <ProviderIcon
-                            provider={preset().provider}
-                            kind={preset().kind}
-                            model={preset().model}
-                            preferModel={Boolean(preset().model)}
-                            size={12}
-                          />
-                          <span>{preset().label}</span>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-              </div>
-            </Show>
-
-            <form
-              class="tp-composer ql-composer"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitQuickLaunch(false);
-              }}
-            >
-              <MentionComposer
-                dir={workspaceDirOf(quickLaunchWs()) || "."}
-                dataAttr="quick-launch"
-                rows={3}
-                placeholder={`Spin up a chat in ${isHomeWorkspace(quickLaunchWs()) ? "⌂ Home" : `/${quickLaunchWs()}`}… / for commands, @ for files`}
-                value={quickLaunchPrompt()}
-                tags={quickLaunchTags()}
-                onPreviewImage={(url, name) => setLightboxImage({ url, name })}
-                onValueChange={(val) => setQuickLaunchPrompt(val)}
-                onTagsChange={(nextTags) => setQuickLaunchTags(nextTags)}
-                onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, undefined, quickLaunchWs())}
-                onSubmit={() => void submitQuickLaunch(false)}
-              />
-              <div class="tp-composer-foot">
-                <Show when={!quickCompareMode()}>
-                  <ModelPicker
-                    providers={providers()}
-                    provider={quickLaunchProvider() || defaultProvider()}
-                    model={quickLaunchModel()}
-                    onChange={(prov, mod) => {
-                      setQuickLaunchProvider(prov);
-                      setQuickLaunchModel(mod);
-                    }}
-                  />
-                </Show>
-                <EffortModePicker
-                  mode={quickLaunchMode() || defaultModeSetting()}
-                  effort={quickLaunchEffort() || defaultEffortSetting()}
-                  onChange={(m, ef) => {
-                    setQuickLaunchMode(m);
-                    setQuickLaunchEffort(ef);
-                  }}
-                />
-                <Show when={quickLaunchWs() !== activeWorkspace()}>
-                  <button
-                    type="button"
-                    class={`composer-pill quiet ${quickLaunchBackground() ? "tinted" : ""}`}
-                    title="Toggle staying on your current row vs jumping to the new chat"
-                    onClick={() => setQuickLaunchBackground((v) => !v)}
-                  >
-                    {quickLaunchBackground() ? "Stay here" : "Jump to row"}
-                  </button>
-                </Show>
-                <span class="spacer" />
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={(!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) || quickLaunchSending()}
-                  title="Spin up and keep bar open for another"
-                  onClick={() => void submitQuickLaunch(true)}
-                >
-                  + Another
-                </button>
-                <button
-                  type="submit"
-                  class="send-btn primary"
-                  disabled={
-                    (!quickLaunchPrompt().trim() && quickLaunchTags().length === 0) ||
-                    quickLaunchSending() ||
-                    (quickCompareMode() && quickCompareKeys().length < 2)
-                  }
-                >
-                  {quickLaunchSending()
-                    ? "…"
-                    : quickCompareMode()
-                      ? `Compare ${quickCompareKeys().length} ↵`
-                      : "Spin up ↵"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          onEffortModeChange={(m, ef) => {
+            setQuickLaunchMode(m);
+            setQuickLaunchEffort(ef);
+          }}
+          onToggleBackground={() => setQuickLaunchBackground((v) => !v)}
+          onSubmit={(keepOpen) => void submitQuickLaunch(keepOpen)}
+        />
       </Show>
 
       <Show when={modalOpen()}>
@@ -7859,65 +7511,15 @@ export function App() {
 
       {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}
       <Show when={shortcutsOpen()}>
-        <div
-          class="ql-backdrop"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setShortcutsOpen(false);
+        <CheatsheetModal
+          keybinds={keybinds()}
+          onClose={() => setShortcutsOpen(false)}
+          onCustomize={() => {
+            setShortcutsOpen(false);
+            setSettingsTab("keys");
+            setSettingsOpen(true);
           }}
-        >
-          <div
-            class="ql-modal shortcuts-modal"
-            role="dialog"
-            aria-label="Keyboard Shortcuts Cheatsheet"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <div class="proj-modal-head">
-              <div style="display:flex;align-items:center;gap:8px;">
-                <strong style="font-size:13.5px;color:var(--text);">Keyboard Shortcuts</strong>
-                <span class="ql-tab-hint">Alt+0 Home · Alt+1–9 Projects · Alt+. Stop</span>
-              </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onClick={() => {
-                    setShortcutsOpen(false);
-                    setSettingsTab("keys");
-                    setSettingsOpen(true);
-                  }}
-                >
-                  Customize…
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Close (Esc)"
-                  onClick={() => setShortcutsOpen(false)}
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-
-            <div class="shortcuts-grid">
-              {KEYBIND_GROUPS.map((grp) => (
-                <div class="shortcuts-col">
-                  <div class="shortcuts-col-title">{grp}</div>
-                  <div class="shortcuts-list">
-                    <For each={KEYBIND_DEFS.filter((d) => d.group === grp)}>
-                      {(def) => (
-                        <div class="shortcuts-row">
-                          <span class="shortcuts-label">{def.label}</span>
-                          <kbd class="kbd">{formatChord(keybinds()[def.id] ?? def.defaultChord)}</kbd>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+        />
       </Show>
 
       <Show when={projectCreatorOpen()}>
@@ -8064,82 +7666,13 @@ export function App() {
       {/* Image Lightbox Modal */}
       <Show when={lightboxImage()}>
         {(img) => (
-          <div
-            class="modal-backdrop lightbox-backdrop"
-            onMouseDown={() => {
-              setLightboxZoomed(false);
-              setLightboxImage(null);
-            }}
-          >
-            <div class="lightbox-frame" onMouseDown={(e) => e.stopPropagation()}>
-              <div class="lightbox-head">
-                <span class="lightbox-title">{img().name}</span>
-                <button
-                  type="button"
-                  class={`mini-btn ${lightboxZoomed() ? "active" : ""}`}
-                  title="Toggle fit vs 100% actual pixels"
-                  onClick={() => setLightboxZoomed((v) => !v)}
-                >
-                  {lightboxZoomed() ? "Fit" : "100%"}
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  title="Open this picture in a side-by-side Niri window pane"
-                  onClick={() => {
-                    const { url, name } = img();
-                    setLightboxZoomed(false);
-                    setLightboxImage(null);
-                    spawnImageColumn(url, name);
-                  }}
-                >
-                  Open in Pane
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  title="Open in system image viewer"
-                  onClick={() => {
-                    const url = img().url;
-                    if (url.startsWith("/api/uploads/")) {
-                      void api
-                        .uploadOpen(url)
-                        .then((res) => {
-                          if (!res.ok) showError(res.error || "Could not open image externally");
-                        })
-                        .catch((err) =>
-                          showError(err instanceof Error ? err.message : "Could not open image externally"),
-                        );
-                    } else {
-                      window.open(url, "_blank", "noopener,noreferrer");
-                    }
-                  }}
-                >
-                  Open ↗
-                </button>
-                <button
-                  type="button"
-                  class="settings-close-btn"
-                  onClick={() => {
-                    setLightboxZoomed(false);
-                    setLightboxImage(null);
-                  }}
-                >
-                  ×
-                </button>
-              </div>
-              <div
-                class={`lightbox-stage ${lightboxZoomed() ? "is-zoomed" : "is-fit"}`}
-                onDblClick={() => setLightboxZoomed((v) => !v)}
-              >
-                <img
-                  class={`lightbox-img ${lightboxZoomed() ? "is-zoomed" : ""}`}
-                  src={img().url}
-                  alt={img().name}
-                />
-              </div>
-            </div>
-          </div>
+          <ImageLightboxModal
+            url={img().url}
+            name={img().name}
+            onClose={() => setLightboxImage(null)}
+            onOpenInPane={(url, name) => spawnImageColumn(url, name)}
+            onError={(msg) => showError(msg)}
+          />
         )}
       </Show>
 

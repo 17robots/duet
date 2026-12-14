@@ -1,0 +1,153 @@
+import type { ContextTag } from "./MentionMenu";
+import type { ColumnWidthPreset, NiriColumn } from "./types";
+
+export const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
+export const HOME_WS = "home";
+export const BASE_WORKSPACES = [HOME_WS, "main", "review"];
+export const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
+export const DRAFTS_STORAGE_KEY = "duet.niri.drafts.v1";
+export const WS_MODEL_PREFS_KEY = "duet.ws.modelPrefs.v1";
+
+export interface WsModelPref {
+  provider: string;
+  model: string;
+  effort: string;
+  mode: string;
+}
+
+export interface ClosedPaneEntry {
+  kind: "run" | "draft";
+  id: string;
+  title: string;
+  ws: string;
+  colIndex: number;
+  width: ColumnWidthPreset;
+  draft?: DraftState;
+}
+
+export interface SavedLayout {
+  workspaces: string[];
+  activeWorkspace: string;
+  columnsByWs: Record<string, NiriColumn[]>;
+  focusedColByWs: Record<string, string>;
+  workspaceDirs?: Record<string, string>;
+  sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
+  minimizedSideIds?: string[];
+  minimizedThreadIds?: string[];
+}
+
+export interface DraftState {
+  workflow: string;
+  provider: string;
+  model: string;
+  effort: string;
+  mode: string;
+  useWorktree: boolean;
+  prompt: string;
+  tags: ContextTag[];
+  cwd: string;
+  launching: boolean;
+  sideOf?: {
+    parentRunId: string;
+    parentTitle: string;
+    parentContext: string;
+  };
+}
+
+export interface DragPayload {
+  colId: string;
+  fromWs: string;
+}
+
+export const OVERVIEW_SCALE = 0.56;
+export const OVERVIEW_BASE_HEIGHT = 620;
+
+export function loadSavedDrafts(): Record<string, DraftState> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, DraftState>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, DraftState> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.startsWith("draft-") && v && typeof v === "object") {
+        out[k] = {
+          workflow: v.workflow || "quick",
+          provider: v.provider || "",
+          model: v.model || "",
+          effort: v.effort || "",
+          mode: v.mode || "default",
+          useWorktree: Boolean(v.useWorktree),
+          prompt: typeof v.prompt === "string" ? v.prompt : "",
+          tags: Array.isArray(v.tags) ? v.tags : [],
+          cwd: typeof v.cwd === "string" ? v.cwd : "",
+          launching: false,
+          sideOf: v.sideOf,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function loadWsModelPrefs(): Record<string, WsModelPref> {
+  try {
+    const raw = localStorage.getItem(WS_MODEL_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, WsModelPref>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function ensureHomeAtTop(list: string[]): string[] {
+  const rest = Array.from(new Set(list.filter((w) => w && w !== HOME_WS)));
+  return [HOME_WS, ...(rest.length > 0 ? rest : ["main"])];
+}
+
+export function loadSavedLayout(): SavedLayout | null {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedLayout;
+    if (!Array.isArray(parsed.workspaces) || typeof parsed.columnsByWs !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function nextWidthFromPresets(
+  current: ColumnWidthPreset,
+  presets: ColumnWidthPreset[],
+): ColumnWidthPreset {
+  const list = presets.length > 0 ? presets : WIDTH_CYCLE;
+  const idx = list.indexOf(current);
+  return list[(idx + 1) % list.length];
+}
+
+export function makeColId(): string {
+  return `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function overviewBaseWidth(w: ColumnWidthPreset): number {
+  if (w === "narrow") return 420;
+  if (w === "wide") return 760;
+  if (w === "full") return 1020;
+  return 580;
+}
+
+export function isVirtualPaneId(id: string): boolean {
+  return (
+    id.startsWith("draft-") ||
+    id.startsWith("term-") ||
+    id.startsWith("files-") ||
+    id.startsWith("diff-") ||
+    id.startsWith("preview-") ||
+    id.startsWith("computer-") ||
+    id.startsWith("img-")
+  );
+}
