@@ -633,9 +633,18 @@ export function App() {
   const [queuedByRun, setQueuedByRun] = createSignal<Record<string, string[]>>({});
 
   const colElementRefs = new Map<string, HTMLElement>();
+  const ovStripRefs = new Map<string, HTMLDivElement>();
+  const ovSlotRefs = new Map<string, HTMLDivElement>();
   let stripRef: HTMLDivElement | undefined;
   let glideRafId: number | null = null;
   let stripScrollRaf: number | null = null;
+
+  const scrollOvStrip = (ws: string, direction: -1 | 1) => {
+    const el = ovStripRefs.get(ws);
+    if (!el) return;
+    const step = Math.max(360, Math.round(el.clientWidth * 0.72));
+    el.scrollBy({ left: direction * step, behavior: "smooth" });
+  };
 
   const scheduleStripHydrate = () => {
     if (stripScrollRaf !== null) return;
@@ -922,6 +931,10 @@ export function App() {
     }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
+    } else if (overviewMode()) {
+      requestAnimationFrame(() => {
+        ovSlotRefs.get(colId)?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      });
     }
   };
 
@@ -940,6 +953,10 @@ export function App() {
     if (targetRunId) markRunRead(targetRunId);
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       glideToColumn(colId);
+    } else if (overviewMode()) {
+      requestAnimationFrame(() => {
+        ovSlotRefs.get(colId)?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      });
     }
   };
 
@@ -2613,6 +2630,72 @@ export function App() {
 
         // Ignore global shortcuts when Settings is open (so keybind recording / editing stays clean)
         if (settingsOpen()) return;
+
+        // Overview mode direct keyboard navigation: arrows / hjkl to browse all cards, Enter to open, S to settle
+        if (
+          overviewMode() &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !modalOpen() &&
+          !quickLaunchOpen() &&
+          !importModalOpen() &&
+          !connectModalOpen()
+        ) {
+          const tag = (e.target as HTMLElement | null)?.tagName;
+          const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+          if (!inInput) {
+            const ovCols = activeColumns();
+            const ovIdx = ovCols.findIndex((c) => c.id === focusedColId());
+            if (e.key === "ArrowLeft" || e.key === "h") {
+              e.preventDefault();
+              if (ovCols.length > 0) {
+                const nextIdx = ovIdx > 0 ? ovIdx - 1 : 0;
+                focusColumn(ovCols[nextIdx].id, activeWorkspace());
+              }
+              return;
+            }
+            if (e.key === "ArrowRight" || e.key === "l") {
+              e.preventDefault();
+              if (ovCols.length > 0) {
+                const nextIdx = ovIdx >= 0 ? Math.min(ovCols.length - 1, ovIdx + 1) : 0;
+                focusColumn(ovCols[nextIdx].id, activeWorkspace());
+              }
+              return;
+            }
+            if (e.key === "ArrowDown" || e.key === "j") {
+              e.preventDefault();
+              focusWindowOrWorkspace(1);
+              return;
+            }
+            if (e.key === "ArrowUp" || e.key === "k") {
+              e.preventDefault();
+              focusWindowOrWorkspace(-1);
+              return;
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              setOverviewMode(false);
+              if (ovIdx >= 0) focusColumn(ovCols[ovIdx].id, activeWorkspace());
+              return;
+            }
+            if (e.key === "s" && !e.shiftKey) {
+              if (ovIdx >= 0) {
+                const c = ovCols[ovIdx];
+                const rid = c.runIds[c.activePane] ?? c.runIds[0];
+                if (rid && !isVirtualPaneId(rid)) {
+                  e.preventDefault();
+                  void settleRunAction(rid, c.id, activeWorkspace(), {
+                    note: "",
+                    cleanupWorktree: false,
+                    commitMessage: "",
+                  }).catch((err) => showError(err instanceof Error ? err.message : "Failed settling thread"));
+                }
+              }
+              return;
+            }
+          }
+        }
 
         if (matchChord(e, kb.goHome)) {
           e.preventDefault();
@@ -5679,6 +5762,35 @@ export function App() {
                             {ws()}
                           </span>
                           <Show when={cols().length > 0}>
+                            <span class="ov-ws-count">{cols().length}</span>
+                          </Show>
+                          <Show when={cols().length > 3}>
+                            <div class="ov-scroll-nav">
+                              <button
+                                type="button"
+                                class="ov-scroll-btn"
+                                title="Scroll row left (or Shift+Wheel / ←)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  scrollOvStrip(ws(), -1);
+                                }}
+                              >
+                                ‹
+                              </button>
+                              <button
+                                type="button"
+                                class="ov-scroll-btn"
+                                title="Scroll row right (or Shift+Wheel / →)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  scrollOvStrip(ws(), 1);
+                                }}
+                              >
+                                ›
+                              </button>
+                            </div>
+                          </Show>
+                          <Show when={cols().length > 0}>
                             <button
                               type="button"
                               class="ov-sweep-btn"
@@ -5693,7 +5805,16 @@ export function App() {
                           </Show>
                         </div>
 
-                        <div class="ov-strip">
+                        <div
+                          class="ov-strip"
+                          ref={(el) => ovStripRefs.set(ws(), el)}
+                          onWheel={(e) => {
+                            if (e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
+                              e.preventDefault();
+                              e.currentTarget.scrollLeft += e.deltaY;
+                            }
+                          }}
+                        >
                           <For
                             each={cols()}
                             keyed={(c) => c.id}
@@ -5717,8 +5838,13 @@ export function App() {
                                 isActiveWs() && focusedColId() === col().id;
                               const colSt = () => columnPrimaryStatus(col());
                               const badge = () => statusMeta(colSt());
+                              const primaryRunId = () => {
+                                const cur = col().runIds[col().activePane] ?? col().runIds[0];
+                                return cur && !isVirtualPaneId(cur) ? cur : col().runIds.find((id) => !isVirtualPaneId(id)) ?? "";
+                              };
                               return (
                                 <div
+                                  ref={(el) => ovSlotRefs.set(col().id, el)}
                                   class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""}`}
                                   style={`width:${scaledW()}px; height:${scaledH}px;`}
                                   draggable="true"
@@ -5768,18 +5894,41 @@ export function App() {
                                     <span>{badge().label}</span>
                                   </span>
 
-                                  <button
-                                    type="button"
-                                    class="ov-close-chip"
-                                    title="Close column"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const rid = col().runIds[0];
-                                      if (rid) closePane(col().id, rid, ws());
-                                    }}
-                                  >
-                                    ×
-                                  </button>
+                                  <div class="ov-card-actions">
+                                    <Show when={primaryRunId()}>
+                                      {(rid) => (
+                                        <button
+                                          type="button"
+                                          class="ov-settle-chip"
+                                          title="Settle thread (moves to Settled · Undo available)"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void settleRunAction(rid(), col().id, ws(), {
+                                              note: "",
+                                              cleanupWorktree: false,
+                                              commitMessage: "",
+                                            }).catch((err) =>
+                                              showError(err instanceof Error ? err.message : "Failed settling thread"),
+                                            );
+                                          }}
+                                        >
+                                          ✓ Settle
+                                        </button>
+                                      )}
+                                    </Show>
+                                    <button
+                                      type="button"
+                                      class="ov-close-chip"
+                                      title="Close column"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const rid = col().runIds[0];
+                                        if (rid) closePane(col().id, rid, ws());
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
                                 </div>
                               );
                             }}
