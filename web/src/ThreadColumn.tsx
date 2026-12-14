@@ -675,115 +675,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [findIdx, setFindIdx] = createSignal(0);
   let findInputRef: HTMLInputElement | undefined;
 
-  // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
-  const [diffStat, setDiffStat] = createSignal<GitDiffStatResponse | null>(null);
-  createEffect(
-    () => [props.focused && !props.overviewMode, run().worktree_path || run().cwd || "", run().status, steps().length] as const,
-    ([shouldPoll, dir]) => {
-      if (!shouldPoll || !dir || dir === "." || props.projectFree || run().workspace === "home") return;
-      let cancelled = false;
-      void api
-        .gitDiffStat(dir)
-        .then((res) => {
-          if (!cancelled) setDiffStat(res.is_repo && res.files > 0 ? res : null);
-        })
-        .catch(() => {});
-      return () => {
-        cancelled = true;
-      };
-    },
-  );
-
-  // Visual multi-step .dcf workflow pipeline stages (shown for named multi-stage workflows)
-  const pipelineStages = createMemo(() => {
-    const wf = (run().workflow_name || "").trim();
-    if (!wf || wf === "quick" || wf.startsWith("import-")) return [];
-    const list = steps().filter((s) => !s.step_id.startsWith("steer_"));
-    if (list.length < 2) return [];
-    return list;
-  });
-
-  // Conductor Mode: Mission Bar, Shared Blackboard, & Persistent Project Memory
-  const isConductorThread = createMemo(
-    () => composerMode() === "conductor" || run().interaction_mode === "conductor",
-  );
-  const [boardOpen, setBoardOpen] = createSignal(false);
-  const [boardTab, setBoardTab] = createSignal<"board" | "memory">("board");
-  const [boardNotes, setBoardNotes] = createSignal<BoardNoteRecord[]>([]);
-  const [boardDraft, setBoardDraft] = createSignal("");
-  const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
-  const [memoryDraft, setMemoryDraft] = createSignal("");
-  const [memorySaving, setMemorySaving] = createSignal(false);
-  const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
-
-  const loadBoardAndMemory = async () => {
-    const rid = run().id;
-    const ws = run().workspace || "home";
-    try {
-      const [notes, mem] = await Promise.all([
-        api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]),
-        api.memoryGet(ws).catch(() => null),
-      ]);
-      setBoardNotes(notes);
-      if (mem) setMemoryDraft(mem.content || "");
-    } catch {}
-  };
-
-  createEffect(
-    () => [boardOpen(), run().id, props.detail.events.length] as const,
-    ([isOpen]) => {
-      if (!isOpen) return;
-      void loadBoardAndMemory();
-    },
-  );
-
-  // Also fetch board count quietly when in Conductor mode or subagents exist
-  createEffect(
-    () => [isConductorThread() || subagents().length > 0, run().id, subagents().length] as const,
-    ([active, rid]) => {
-      if (!active || !rid) return;
-      void api
-        .runBoardList(rid)
-        .then((notes) => setBoardNotes(notes))
-        .catch(() => {});
-    },
-  );
-
-  const submitBoardNote = async () => {
-    const text = boardDraft().trim();
-    const files = boardFilesDraft().trim();
-    if (!text && !files) return;
-    try {
-      const created = await api.runBoardPost(run().id, {
-        author: "user",
-        topic: files ? "file_claim" : "note",
-        content: text || `Claimed ${files}`,
-        files,
-      });
-      setBoardNotes((prev) => [...prev, created]);
-      setBoardDraft("");
-      setBoardFilesDraft("");
-    } catch {}
-  };
-
-  const saveProjectMemory = async () => {
-    setMemorySaving(true);
-    setMemorySavedMsg("");
-    try {
-      await api.memorySave({
-        workspace: run().workspace || "home",
-        cwd: run().cwd || "",
-        content: memoryDraft(),
-      });
-      setMemorySavedMsg("Saved");
-      window.setTimeout(() => setMemorySavedMsg(""), 1600);
-    } catch {
-      setMemorySavedMsg("Failed");
-    } finally {
-      setMemorySaving(false);
-    }
-  };
-
   const findMatches = createMemo(() => {
     const q = findQuery().trim().toLowerCase();
     if (!q) return [] as string[];
@@ -949,6 +840,115 @@ export function ThreadPane(props: ThreadPaneProps) {
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
+
+  // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
+  const [diffStat, setDiffStat] = createSignal<GitDiffStatResponse | null>(null);
+  createEffect(
+    () => [props.focused && !props.overviewMode, run().worktree_path || run().cwd || "", run().status, steps().length] as const,
+    ([shouldPoll, dir]) => {
+      if (!shouldPoll || !dir || dir === "." || props.projectFree || run().workspace === "home") return;
+      let cancelled = false;
+      void api
+        .gitDiffStat(dir)
+        .then((res) => {
+          if (!cancelled) setDiffStat(res.is_repo && res.files > 0 ? res : null);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  // Visual multi-step .dcf workflow pipeline stages (shown for named multi-stage workflows)
+  const pipelineStages = createMemo(() => {
+    const wf = (run().workflow_name || "").trim();
+    if (!wf || wf === "quick" || wf.startsWith("import-")) return [];
+    const list = steps().filter((s) => !s.step_id.startsWith("steer_"));
+    if (list.length < 2) return [];
+    return list;
+  });
+
+  // Conductor Mode: Mission Bar, Shared Blackboard, & Persistent Project Memory
+  const isConductorThread = createMemo(
+    () => composerMode() === "conductor" || run().interaction_mode === "conductor",
+  );
+  const [boardOpen, setBoardOpen] = createSignal(false);
+  const [boardTab, setBoardTab] = createSignal<"board" | "memory">("board");
+  const [boardNotes, setBoardNotes] = createSignal<BoardNoteRecord[]>([]);
+  const [boardDraft, setBoardDraft] = createSignal("");
+  const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
+  const [memoryDraft, setMemoryDraft] = createSignal("");
+  const [memorySaving, setMemorySaving] = createSignal(false);
+  const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
+
+  const loadBoardAndMemory = async () => {
+    const rid = run().id;
+    const ws = run().workspace || "home";
+    try {
+      const [notes, mem] = await Promise.all([
+        api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]),
+        api.memoryGet(ws).catch(() => null),
+      ]);
+      setBoardNotes(notes);
+      if (mem) setMemoryDraft(mem.content || "");
+    } catch {}
+  };
+
+  createEffect(
+    () => [boardOpen(), run().id, props.detail.events.length] as const,
+    ([isOpen]) => {
+      if (!isOpen) return;
+      void loadBoardAndMemory();
+    },
+  );
+
+  // Also fetch board count quietly when in Conductor mode or subagents exist
+  createEffect(
+    () => [isConductorThread() || subagents().length > 0, run().id, subagents().length] as const,
+    ([active, rid]) => {
+      if (!active || !rid) return;
+      void api
+        .runBoardList(rid)
+        .then((notes) => setBoardNotes(notes))
+        .catch(() => {});
+    },
+  );
+
+  const submitBoardNote = async () => {
+    const text = boardDraft().trim();
+    const files = boardFilesDraft().trim();
+    if (!text && !files) return;
+    try {
+      const created = await api.runBoardPost(run().id, {
+        author: "user",
+        topic: files ? "file_claim" : "note",
+        content: text || `Claimed ${files}`,
+        files,
+      });
+      setBoardNotes((prev) => [...prev, created]);
+      setBoardDraft("");
+      setBoardFilesDraft("");
+    } catch {}
+  };
+
+  const saveProjectMemory = async () => {
+    setMemorySaving(true);
+    setMemorySavedMsg("");
+    try {
+      await api.memorySave({
+        workspace: run().workspace || "home",
+        cwd: run().cwd || "",
+        content: memoryDraft(),
+      });
+      setMemorySavedMsg("Saved");
+      window.setTimeout(() => setMemorySavedMsg(""), 1600);
+    } catch {
+      setMemorySavedMsg("Failed");
+    } finally {
+      setMemorySaving(false);
+    }
+  };
 
   createEffect(
     () => {

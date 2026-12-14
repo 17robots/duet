@@ -300,6 +300,28 @@ async function run() {
       htmlStability.removals === 0 && htmlStability.srcdocChanges === 0,
       JSON.stringify(htmlStability),
     );
+
+    // 8. Open an existing thread from Vertical Tabs and verify full hydration with 0 runtime errors
+    const errBefore = pageErrors.length;
+    const threadHydrate = await cdp.eval(`
+      const vtabBtn = [...document.querySelectorAll("header button")].find((b) => (b.textContent || "").includes("Working"));
+      if (!vtabBtn) return { skipped: true };
+      vtabBtn.click();
+      await new Promise((r) => setTimeout(r, 250));
+      const firstHit = document.querySelector(".vtab-hit");
+      if (!firstHit) return { skipped: true };
+      firstHit.click();
+      await new Promise((r) => setTimeout(r, 1400));
+      const hydratedPanes = [...document.querySelectorAll(".thread-pane")].filter((p) => !p.classList.contains("virtual-shell") && !p.classList.contains("draft-pane"));
+      const turns = document.querySelectorAll(".turn-block, .turn-user-bubble, .turn-answer, .turn-group").length;
+      return { skipped: false, hydratedCount: hydratedPanes.length, turns };
+    `);
+    const newErrs = pageErrors.length - errBefore;
+    record(
+      "thread_open_and_hydrate",
+      newErrs === 0 && (threadHydrate.skipped || (threadHydrate.hydratedCount > 0 && threadHydrate.turns > 0)),
+      JSON.stringify({ ...threadHydrate, newPageErrors: newErrs }),
+    );
   } finally {
     cdp?.close();
     try {
