@@ -585,7 +585,7 @@ export function App() {
 
   // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
   const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
-  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
+  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("all");
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
@@ -5719,53 +5719,31 @@ export function App() {
             </button>
           </Show>
 
-          {/* Vertical Tabs Trigger Pill: Working & Settled threads right in the top bar */}
-          <div class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}>
-            <button
-              type="button"
-              class={`vtabs-top-seg ${settledDrawerOpen() && settledTab() !== "settled" ? "active" : ""}`}
-              title="Open vertical thread tabs (Working & All threads)"
-              onClick={(e) => {
-                e.stopPropagation();
-                setNewMenuOpen(false);
-                setWsMenuOpen(false);
-                setMachineMenuOpen(false);
-                setLayoutMenuOpen(false);
-                if (settledDrawerOpen() && settledTab() === "working") {
-                  setSettledDrawerOpen(false);
-                } else {
-                  setSettledTab("working");
-                  setSettledDrawerOpen(true);
-                }
-              }}
-            >
+          {/* Unified Vertical Tabs Trigger Pill: single click opens/closes thread tab bar */}
+          <button
+            type="button"
+            class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}
+            title="Toggle vertical thread tabs (search active & prior threads)"
+            onClick={(e) => {
+              e.stopPropagation();
+              setNewMenuOpen(false);
+              setWsMenuOpen(false);
+              setMachineMenuOpen(false);
+              setLayoutMenuOpen(false);
+              setSettledDrawerOpen((v) => !v);
+            }}
+          >
+            <span class="vtabs-top-seg">
               <span class={globalStatusCounts().running > 0 ? "t-dot running" : "t-dot ok"} />
               <span>Working</span>
               <strong>{globalStatusCounts().working}</strong>
-            </button>
+            </span>
             <span class="vtabs-top-sep" />
-            <button
-              type="button"
-              class={`vtabs-top-seg muted ${settledDrawerOpen() && settledTab() === "settled" ? "active" : ""}`}
-              title="Browse & search all prior settled threads"
-              onClick={(e) => {
-                e.stopPropagation();
-                setNewMenuOpen(false);
-                setWsMenuOpen(false);
-                setMachineMenuOpen(false);
-                setLayoutMenuOpen(false);
-                if (settledDrawerOpen() && settledTab() === "settled") {
-                  setSettledDrawerOpen(false);
-                } else {
-                  setSettledTab("settled");
-                  setSettledDrawerOpen(true);
-                }
-              }}
-            >
+            <span class="vtabs-top-seg muted">
               <span>Settled</span>
               <strong>{globalStatusCounts().settled}</strong>
-            </button>
-          </div>
+            </span>
+          </button>
 
           {/* Ambient Live Status Summary across threads */}
           <div class="chrome-status-strip">
@@ -5793,16 +5771,6 @@ export function App() {
               >
                 <span class="t-dot warn" />
                 <span>{globalStatusCounts().approval} approval</span>
-              </button>
-            </Show>
-            <Show when={globalStatusCounts().done > 0}>
-              <button
-                type="button"
-                class="status-pill st-ok subtle clickable"
-                title={`Jump to next finished or needing-attention thread (${formatChord(keybinds().jumpAttention)})`}
-                onClick={() => jumpToNextAttention()}
-              >
-                <span>✓ {globalStatusCounts().done} done</span>
               </button>
             </Show>
             <Show when={urgentAttentionCount() > 0}>
