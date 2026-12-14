@@ -25,6 +25,8 @@ extern fn main_iteration "gtk_main_iteration_do"(blocking: c.int) c.int
 extern fn object_ref "g_object_ref"(object: rawptr) rawptr
 extern fn object_unref "g_object_unref"(object: rawptr)
 extern fn web_view_new "webkit_web_view_new"() rawptr
+extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
+extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: c.string)
 extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: c.string, base_uri: c.string)
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
@@ -51,6 +53,8 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   window_set_default_size(window, 1440, 900)
 
   view := web_view_new()
+  // Use WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER (0) so local duet updates are never masked by a stale disk cache.
+  web_context_set_cache_model(web_view_context(view), 0)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   if process.environment_or(arena, "DUET_DEVTOOLS", "").len > 0 {

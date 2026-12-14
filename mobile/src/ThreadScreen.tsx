@@ -2,7 +2,7 @@ import { Audio } from "expo-av";
 import * as FileSystem from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -275,15 +275,74 @@ export function ThreadScreen({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightbox, setLightbox] = useState<{ uri: string; name: string } | null>(null);
+  const [htmlPreview, setHtmlPreview] = useState<{
+    title: string;
+    url: string;
+    html: string;
+    loading: boolean;
+    showSource: boolean;
+  } | null>(null);
+  const [queuedMsgs, setQueuedMsgs] = useState<string[]>([]);
   const [actionErr, setActionErr] = useState("");
   const scrollRef = useRef<ScrollView>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const prevPendingPromptsRef = useRef(0);
+  const prevRunningRef = useRef(false);
 
   const run = detail.run;
   const isRunning = run.status === "running";
   const isT3ReadOnly = isT3SyncedRun(run.external_ref);
   const sourceLabel = importSourceLabel(run.external_ref, run.workflow_name);
   const title = (run.title || "").trim() || parseUserTextAndImages(run.prompt).text.slice(0, 48) || "Thread";
+
+  // Haptic pulse when a new interactive prompt arrives needing user input
+  useEffect(() => {
+    const pendingCount = (detail.prompts ?? []).filter((p) => p.status === "pending").length;
+    if (pendingCount > prevPendingPromptsRef.current) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+    }
+    prevPendingPromptsRef.current = pendingCount;
+  }, [detail.prompts]);
+
+  // Auto-dispatch next queued follow-up message when the active turn finishes
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = isRunning;
+    if (wasRunning && !isRunning && queuedMsgs.length > 0 && !sending) {
+      const [nextMsg, ...rest] = queuedMsgs;
+      setQueuedMsgs(rest);
+      void dispatchSteer(nextMsg);
+    }
+  }, [isRunning, queuedMsgs, sending]);
+
+  const dispatchSteer = async (full: string) => {
+    setSending(true);
+    setActionErr("");
+    try {
+      await duetApi.steerRun(host, run.id, {
+        note: full,
+        provider: selectedProvider || undefined,
+      });
+      onRefresh();
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 140);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Failed sending reply");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const openHtmlPreview = async (titleText: string, rawUrl: string) => {
+    const fullUrl = authAssetUrl(host, rawUrl);
+    setHtmlPreview({ title: titleText, url: fullUrl, html: "", loading: true, showSource: false });
+    try {
+      const res = await fetch(fullUrl);
+      const txt = await res.text();
+      setHtmlPreview((cur) => (cur ? { ...cur, html: txt, loading: false } : null));
+    } catch {
+      setHtmlPreview((cur) => (cur ? { ...cur, html: "", loading: false } : null));
+    }
+  };
 
   const activityByStep = useMemo(() => {
     const map: Record<string, EventRecord[]> = {};
@@ -299,25 +358,27 @@ export function ThreadScreen({
     if (isT3ReadOnly) return;
     const text = reply.trim();
     if ((!text && attachments.length === 0) || sending) return;
-    setSending(true);
-    setActionErr("");
+    const attLines = attachments.map((a) => `[Attached image: ${a.name}](${a.url})`).join("\n");
+    const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    try {
-      const attLines = attachments.map((a) => `[Attached image: ${a.name}](${a.url})`).join("\n");
-      const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
-      await duetApi.steerRun(host, run.id, {
-        note: full,
-        provider: selectedProvider || undefined,
-      });
-      setReply("");
-      setAttachments([]);
-      onRefresh();
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 140);
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Failed sending reply");
-    } finally {
-      setSending(false);
+    setReply("");
+    setAttachments([]);
+    if (isRunning) {
+      setQueuedMsgs((prev) => [...prev, full]);
+      return;
     }
+    await dispatchSteer(full);
+  };
+
+  const sendQueuedNow = async (idx: number) => {
+    const msg = queuedMsgs[idx];
+    if (!msg) return;
+    setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx));
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      await duetApi.cancelRun(host, run.id);
+    } catch {}
+    await dispatchSteer(msg);
   };
 
   const handleSync = async () => {
@@ -711,13 +772,13 @@ export function ThreadScreen({
               <Pressable
                 key={`hr-${ev.id}`}
                 style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                onPress={() => void Linking.openURL(authAssetUrl(host, url))}
+                onPress={() => void openHtmlPreview(title, url)}
               >
                 <Text style={[styles.promptTitle, { color: theme.accent }]}>
                   HTML · {title} ↗
                 </Text>
                 <Text style={{ fontSize: 12, color: theme.textMuted }}>
-                  Tap to open interactive visual
+                  Tap to preview or open in browser
                 </Text>
               </Pressable>
             );
@@ -757,6 +818,41 @@ export function ThreadScreen({
         </View>
       ) : (
         <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
+          {queuedMsgs.length > 0 && (
+            <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 4 }}>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
+                Queued ({queuedMsgs.length}) · sends when turn finishes
+              </Text>
+              {queuedMsgs.map((qm, idx) => (
+                <View
+                  key={`qm-${idx}`}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.border,
+                    backgroundColor: theme.bgCard,
+                  }}
+                >
+                  <Text style={{ flex: 1, fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
+                    {qm}
+                  </Text>
+                  <Pressable onPress={() => void sendQueuedNow(idx)}>
+                    <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
+                      Send now
+                    </Text>
+                  </Pressable>
+                  <Pressable onPress={() => setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx))}>
+                    <Text style={{ fontSize: 13, color: theme.textMuted, paddingHorizontal: 4 }}>×</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
           {attachments.length > 0 && (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attStrip}>
               {attachments.map((att, idx) => (
@@ -840,7 +936,7 @@ export function ThreadScreen({
                   onPress={() => void sendReply()}
                 >
                   <Text style={[styles.sendTxt, { color: theme.accentText }]}>
-                    {sending ? "…" : "↑"}
+                    {sending ? "…" : isRunning ? "+" : "↑"}
                   </Text>
                 </Pressable>
               </View>
@@ -848,6 +944,67 @@ export function ThreadScreen({
           )}
         </View>
       )}
+
+      {/* In-App HTML Preview Sheet */}
+      <Modal visible={!!htmlPreview} transparent animationType="slide" onRequestClose={() => setHtmlPreview(null)}>
+        <View style={{ flex: 1, backgroundColor: theme.bg, paddingTop: 48 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 14,
+              paddingBottom: 10,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.border,
+              gap: 8,
+            }}
+          >
+            <Text style={{ flex: 1, fontSize: 14, fontWeight: "600", color: theme.text }} numberOfLines={1}>
+              {htmlPreview?.title || "Interactive HTML"}
+            </Text>
+            <Pressable
+              style={[styles.retryBtn, { borderColor: theme.border }]}
+              onPress={() =>
+                setHtmlPreview((cur) => (cur ? { ...cur, showSource: !cur.showSource } : null))
+              }
+            >
+              <Text style={{ fontSize: 12, color: theme.textSoft }}>
+                {htmlPreview?.showSource ? "Reader" : "Source"}
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[styles.retryBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+              onPress={() => {
+                if (htmlPreview?.url) void Linking.openURL(htmlPreview.url);
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.accentText }}>Browser ↗</Text>
+            </Pressable>
+            <Pressable onPress={() => setHtmlPreview(null)}>
+              <Text style={{ fontSize: 16, color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
+            </Pressable>
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 14 }}>
+            {htmlPreview?.loading ? (
+              <ActivityIndicator color={theme.accent} />
+            ) : htmlPreview?.showSource ? (
+              <Text selectable style={{ fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", fontSize: 11.5, color: theme.textSoft }}>
+                {htmlPreview?.html || "(empty)"}
+              </Text>
+            ) : (
+              <Text selectable style={{ fontSize: 13.5, lineHeight: 20, color: theme.text }}>
+                {(htmlPreview?.html || "")
+                  .replace(/<style[\s\S]*?<\/style>/gi, "")
+                  .replace(/<script[\s\S]*?<\/script>/gi, "")
+                  .replace(/<[^>]+>/g, "\n")
+                  .replace(/\n{3,}/g, "\n\n")
+                  .trim() || "Tap Browser ↗ above to view full interactive visuals."}
+              </Text>
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
 
       {/* Overflow Actions Sheet */}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>

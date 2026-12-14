@@ -12740,3 +12740,88 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ============================================================
+   DAYLIGHT PAPER POLISH FOR NEWER PANES & CARDS
+   ============================================================ */
+[data-theme="paper"] .cu-head,
+[data-theme="paper"] .cu-composer-wrap,
+[data-theme="paper"] .cu-float-bar,
+[data-theme="paper"] .cu-confirm-bar {
+  background: var(--surface);
+}
+
+[data-theme="paper"] .cu-viewport-wrap {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+[data-theme="paper"] .cu-target-btn,
+[data-theme="paper"] .cu-pill,
+[data-theme="paper"] .cu-tray-input,
+[data-theme="paper"] .cu-composer,
+[data-theme="paper"] .cu-log-chip {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+[data-theme="paper"] .cu-target-btn:hover,
+[data-theme="paper"] .cu-target-btn.open,
+[data-theme="paper"] .cu-pill:hover:not(:disabled),
+[data-theme="paper"] .cu-float-btn:hover:not(:disabled),
+[data-theme="paper"] .cu-foot-pill:hover,
+[data-theme="paper"] .cu-foot-pill.active {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+[data-theme="paper"] .cu-pill.mode-auto,
+[data-theme="paper"] .cu-float-btn.active {
+  color: #047857;
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.3);
+}
+
+[data-theme="paper"] .cu-pill.halt:hover,
+[data-theme="paper"] .cu-pill.halt.halted,
+[data-theme="paper"] .cu-inline-toast.err {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.28);
+}
+
+[data-theme="paper"] .cu-inline-toast.ok {
+  color: #047857;
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.26);
+}
+
+[data-theme="paper"] .cu-foot-pill.warn {
+  color: #b45309;
+}
+
+[data-theme="paper"] .cu-tray {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+[data-theme="paper"] .cu-float-bar,
+[data-theme="paper"] .cu-stage {
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+}
+
+[data-theme="paper"] .html-render-card,
+[data-theme="paper"] .prompt-card,
+[data-theme="paper"] .tasks-card,
+[data-theme="paper"] .pr-review-bar,
+[data-theme="paper"] .pr-file-card,
+[data-theme="paper"] .cp-scrubber,
+[data-theme="paper"] .shared-browser-stage,
+[data-theme="paper"] .queue-strip {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="paper"] .tasks-card.all-done {
+  border-color: rgba(5, 150, 105, 0.32);
+}
+
+[data-theme="paper"] .machine-popover {
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+}
