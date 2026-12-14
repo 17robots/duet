@@ -11,9 +11,17 @@ use "std/fs"
 use "std/process"
 
 #link("gtk-3")
+#link("gdk-3")
 #link("gobject-2.0")
 #link("glib-2.0")
 #link("webkit2gtk-4.1")
+
+struct GdkRGBA {
+  red: f64,
+  green: f64,
+  blue: f64,
+  alpha: f64,
+}
 
 extern fn set_program_name "g_set_prgname"(name: c.string)
 extern fn gtk_start "gtk_init_check"(argc: rawptr, argv: rawptr) c.int
@@ -25,10 +33,15 @@ extern fn window_get_size "gtk_window_get_size"(window: rawptr, width: *c.int, h
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
 extern fn widget_show_all "gtk_widget_show_all"(widget: rawptr)
 extern fn widget_visible "gtk_widget_get_visible"(widget: rawptr) c.int
+extern fn css_provider_new "gtk_css_provider_new"() rawptr
+extern fn css_provider_load "gtk_css_provider_load_from_data"(provider: rawptr, data: c.string, length: isize, err: rawptr) c.int
+extern fn screen_default "gdk_screen_get_default"() rawptr
+extern fn style_add_provider "gtk_style_context_add_provider_for_screen"(screen: rawptr, provider: rawptr, priority: u32)
 extern fn main_iteration "gtk_main_iteration_do"(blocking: c.int) c.int
 extern fn object_ref "g_object_ref"(object: rawptr) rawptr
 extern fn object_unref "g_object_unref"(object: rawptr)
 extern fn web_view_new "webkit_web_view_new"() rawptr
+extern fn web_view_set_bg "webkit_web_view_set_background_color"(view: rawptr, rgba: *const GdkRGBA)
 extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: c.string)
@@ -64,6 +77,55 @@ fn load_window_size(arena: *mem.Arena, out_w: *c.int, out_h: *c.int) {
   }
 }
 
+fn theme_bg_path(arena: *mem.Arena) []const u8 {
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.local/share/duet", home)
+  _ = fs.make_directory_all(dir) catch {}
+  return strings.format(arena, "{}/theme-bg.txt", dir)
+}
+
+fn hex_nibble(ch: u8) i32 {
+  if ch >= '0' && ch <= '9' { return ch - '0' }
+  if ch >= 'a' && ch <= 'f' { return (ch - 'a') + 10 }
+  if ch >= 'A' && ch <= 'F' { return (ch - 'A') + 10 }
+  return -1
+}
+
+fn load_theme_bg_hex(arena: *mem.Arena) []const u8 {
+  path := theme_bg_path(arena)
+  if path.len > 0 {
+    empty_b: []u8
+    raw := fs.read_all(arena, path, 32) catch { break empty_b }
+    trimmed := bytes.trim(raw)
+    if trimmed.len == 7 && trimmed[0] == '#' {
+      valid := true
+      for i in 1..7 {
+        if hex_nibble(trimmed[i]) < 0 { valid = false }
+      }
+      if valid { return trimmed }
+    }
+  }
+  return "#0c0c0d"
+}
+
+fn parse_hex_rgba(hex: []const u8) GdkRGBA {
+  if hex.len == 7 && hex[0] == '#' {
+    r := hex_nibble(hex[1]) * 16 + hex_nibble(hex[2])
+    g := hex_nibble(hex[3]) * 16 + hex_nibble(hex[4])
+    b := hex_nibble(hex[5]) * 16 + hex_nibble(hex[6])
+    if r >= 0 && g >= 0 && b >= 0 {
+      return GdkRGBA{
+        red: #cast(f64, r) / 255.0,
+        green: #cast(f64, g) / 255.0,
+        blue: #cast(f64, b) / 255.0,
+        alpha: 1.0,
+      }
+    }
+  }
+  return GdkRGBA{ red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0 }
+}
+
 fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
   if w < 800 || w > 7680 || h < 500 || h > 4320 { return }
   path := window_state_path(arena)
@@ -86,6 +148,20 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
     console.eprintln("duet-desktop: no display to open a window on")
     return 1
   }
+  bg_hex := load_theme_bg_hex(arena)
+  bg_rgba := parse_hex_rgba(bg_hex)
+  screen := screen_default()
+  if screen != nil {
+    prov := css_provider_new()
+    if prov != nil {
+      css := strings.format(arena, "window, .background {{ background-color: {}; }}", bg_hex)
+      _ = css_provider_load(prov, c.string_from_bytes(arena, css) catch nil, -1, nil)
+      // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION = 600
+      style_add_provider(screen, prov, 600)
+      object_unref(prov)
+    }
+  }
+
   window := window_new(0)
   window_set_title(window, c.string_from_bytes(arena, "duet") catch nil)
   window_set_icon_name(window, c.string_from_bytes(arena, "duet") catch nil)
@@ -95,6 +171,8 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   window_set_default_size(window, init_w, init_h)
 
   view := web_view_new()
+  // Paint WebKitGTK surface in the saved theme canvas color before first paint (zero white flash).
+  web_view_set_bg(view, &bg_rgba)
   // Use WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER (0) so local duet updates are never masked by a stale disk cache.
   web_context_set_cache_model(web_view_context(view), 0)
   settings := web_view_settings(view)

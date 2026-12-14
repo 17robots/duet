@@ -192,12 +192,37 @@ export function saveAndApplyAppearance(prefs: AppearancePrefs): void {
   applyAppearance(prefs);
 }
 
+export const THEME_CANVAS_HEX: Record<ThemeId, string> = {
+  codex: "#0c0c0d",
+  obsidian: "#08090c",
+  "tokyo-night": "#13141c",
+  catppuccin: "#11111b",
+  "rose-pine": "#16141f",
+  nord: "#222730",
+  paper: "#eef0f4",
+};
+
+let lastPersistedNativeBg = "";
+
 export function applyAppearance(prefs: AppearancePrefs): void {
   const root = document.documentElement;
+  const bg = THEME_CANVAS_HEX[prefs.theme] || "#0c0c0d";
   root.setAttribute("data-theme", prefs.theme);
   root.setAttribute("data-accent", prefs.accent);
   root.setAttribute("data-motion", prefs.motion);
   root.setAttribute("data-font-scale", prefs.fontScale);
   root.setAttribute("data-gaps", prefs.columnGaps);
   root.setAttribute("data-reading-width", prefs.readingWidth);
+  root.style.backgroundColor = bg;
+  root.style.colorScheme = prefs.theme === "paper" ? "light" : "dark";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", bg);
+  if (bg !== lastPersistedNativeBg && typeof fetch === "function") {
+    lastPersistedNativeBg = bg;
+    void fetch("/api/ui/theme-bg", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bg }),
+    }).catch(() => {});
+  }
 }

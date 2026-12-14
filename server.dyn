@@ -1655,6 +1655,41 @@ fn api_workspaces_list(response: *http.Response, request: *const http.Request, a
   try send_json_value<[]WorkspaceSummaryItem>(response, 200, items)
 }
 
+struct ThemeBgRequest {
+  bg: []const u8,
+}
+
+fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<ThemeBgRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid theme-bg payload")
+    return
+  }
+  bg := bytes.trim(req.bg)
+  if bg.len != 7 || bg[0] != '#' {
+    try send_api_error(response, 400, "bg must be #RRGGBB")
+    return
+  }
+  for i in 1..7 {
+    c := bg[i]
+    ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    if !ok {
+      try send_api_error(response, 400, "bg must be #RRGGBB")
+      return
+    }
+  }
+  home := process.environment_or(arena, "HOME", "")
+  if home.len > 0 {
+    dir := strings.format(arena, "{}/.local/share/duet", home)
+    _ = fs.make_directory_all(dir) catch {}
+    path := strings.format(arena, "{}/theme-bg.txt", dir)
+    _ = fs.write_all(path, strings.format(arena, "{}\n", bg)) catch {}
+  }
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: "" })
+}
+
 fn api_ui_open_pane(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -3348,7 +3383,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [149]http.Route<ServerApp> = [
+  routes: [150]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3452,6 +3487,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.put<ServerApp>("/api/memory", api_memory_upsert),
     http.get<ServerApp>("/api/workspaces", api_workspaces_list),
     http.post<ServerApp>("/api/ui/open-pane", api_ui_open_pane),
+    http.post<ServerApp>("/api/ui/theme-bg", api_ui_theme_bg),
     http.get<ServerApp>("/api/prs", api_prs_list),
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),

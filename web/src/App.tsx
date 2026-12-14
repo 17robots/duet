@@ -109,6 +109,7 @@ import {
 
 export function App() {
   const [connected, setConnected] = createSignal(false);
+  const [initialBootDone, setInitialBootDone] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
   const [hiddenProviders, setHiddenProviders] = createSignal<Set<string>>(new Set());
@@ -3000,6 +3001,8 @@ export function App() {
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to connect to duet server");
+    } finally {
+      setInitialBootDone(true);
     }
   };
 
@@ -7934,6 +7937,7 @@ export function App() {
                 each={activeColumns()}
                 keyed={(c) => c.id}
                 fallback={
+                  <Show when={initialBootDone()}>
                   <Show
                     when={isHomeWorkspace(activeWorkspace())}
                     fallback={
@@ -8222,6 +8226,7 @@ export function App() {
                         </div>
                       </div>
                     </div>
+                  </Show>
                   </Show>
                 }
               >

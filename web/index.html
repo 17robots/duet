@@ -3,10 +3,45 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b0d13" />
+    <meta name="theme-color" content="#0c0c0d" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <title>duet</title>
+    <style>
+      html, body, #app { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+      html { background: #0c0c0d; }
+      body, #app { background: inherit; }
+    </style>
+    <script>
+      !(function () {
+        try {
+          var bgByTheme = {
+            codex: "#0c0c0d",
+            obsidian: "#08090c",
+            "tokyo-night": "#13141c",
+            catppuccin: "#11111b",
+            "rose-pine": "#16141f",
+            nord: "#222730",
+            paper: "#eef0f4"
+          };
+          var raw = localStorage.getItem("duet.appearance.v1");
+          var prefs = raw ? JSON.parse(raw) : {};
+          var theme = prefs && bgByTheme[prefs.theme] ? prefs.theme : "codex";
+          var bg = bgByTheme[theme];
+          var r = document.documentElement;
+          r.setAttribute("data-theme", theme);
+          if (prefs && prefs.accent) r.setAttribute("data-accent", prefs.accent);
+          if (prefs && prefs.motion) r.setAttribute("data-motion", prefs.motion);
+          if (prefs && prefs.fontScale) r.setAttribute("data-font-scale", prefs.fontScale);
+          if (prefs && prefs.columnGaps) r.setAttribute("data-gaps", prefs.columnGaps);
+          if (prefs && prefs.readingWidth) r.setAttribute("data-reading-width", prefs.readingWidth);
+          r.style.backgroundColor = bg;
+          r.style.colorScheme = theme === "paper" ? "light" : "dark";
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", bg);
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
