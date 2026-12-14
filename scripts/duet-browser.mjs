@@ -446,7 +446,7 @@ async function cmdOpen(flags) {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1280,
       height: 820,
-      deviceScaleFactor: 1,
+      deviceScaleFactor: 2,
       mobile: false,
     });
     await cdp.send("Page.navigate", { url });

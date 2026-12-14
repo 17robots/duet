@@ -857,18 +857,64 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     return
   }
 
-  // Aggregate open GitHub issues across active workspaces (up to 4 unique repos, 20 total issues)
+  // Aggregate open issues across ALL connected trackers (GitHub CLI + GitHub API + Linear + GitLab + Jira)
   ws_list := list_workspace_summaries_db(app.eng, arena)
-  all_buf := mem.push_array<IssueSummary>(arena, 24)
+  settings := load_app_settings(app.eng, arena)
+  all_buf := mem.push_array<IssueSummary>(arena, 40)
   total: usize = 0
   seen_dirs: [8][]const u8
   seen_cnt: usize = 0
   any_avail := false
   last_err: []const u8 = ""
 
+  // 1. Connected Linear issues
+  if bytes.trim(settings.linear_api_key).len > 0 {
+    any_avail = true
+    lin := list_linear_issues(arena, settings.linear_api_key, settings.linear_team_key)
+    for it in lin {
+      if total >= 36 { break }
+      all_buf[total] = it
+      total += 1
+    }
+  }
+
+  // 2. Connected GitHub REST API repos
+  if bytes.trim(settings.github_repos).len > 0 {
+    any_avail = true
+    ghr := list_github_rest_issues(arena, settings.github_token, settings.github_repos)
+    for it in ghr {
+      if total >= 36 { break }
+      all_buf[total] = it
+      total += 1
+    }
+  }
+
+  // 3. Connected GitLab issues
+  if bytes.trim(settings.gitlab_token).len > 0 {
+    any_avail = true
+    gl := list_gitlab_issues(arena, settings.gitlab_url, settings.gitlab_token)
+    for it in gl {
+      if total >= 36 { break }
+      all_buf[total] = it
+      total += 1
+    }
+  }
+
+  // 4. Connected Jira issues
+  if bytes.trim(settings.jira_url).len > 0 && bytes.trim(settings.jira_token).len > 0 {
+    any_avail = true
+    jr := list_jira_issues(arena, settings.jira_url, settings.jira_email, settings.jira_token)
+    for it in jr {
+      if total >= 36 { break }
+      all_buf[total] = it
+      total += 1
+    }
+  }
+
+  // 5. Local workspace repos via `gh` CLI (up to 4 unique repos)
   for w in ws_list {
     if bytes.equal(w.workspace, "home") || w.cwd.len == 0 || bytes.equal(w.cwd, ".") { continue }
-    if seen_cnt >= 4 || total >= 20 { break }
+    if seen_cnt >= 4 || total >= 36 { break }
     git_dir := strings.format(arena, "{}/.git", trim_trailing_slash(w.cwd))
     jj_dir := strings.format(arena, "{}/.jj", trim_trailing_slash(w.cwd))
     if !fs.exists(git_dir) && !fs.exists(jj_dir) { continue }
@@ -886,16 +932,10 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     if r.available { any_avail = true }
     if r.error.len > 0 && last_err.len == 0 { last_err = r.error }
     for it in r.items {
-      if total >= 20 { break }
+      if total >= 36 { break }
       all_buf[total] = it
       total += 1
     }
-  }
-
-  if seen_cnt == 0 {
-    r := list_github_issues(arena, ".", "main")
-    try send_json_value<IssuesListResponse>(response, 200, r)
-    return
   }
 
   err_out: []const u8 = ""

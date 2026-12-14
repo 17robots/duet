@@ -2342,7 +2342,7 @@ export function App() {
         });
         continue;
       }
-      const r = runsById().get(id);
+      const r = runsById().get(id) ?? detailsMap()[id]?.run;
       if (!r || r.archived) continue;
       const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
       out.push({
@@ -2750,7 +2750,9 @@ export function App() {
   };
 
   const handIssueToConductor = (iss: IssueSummary) => {
-    const prompt = `Fix GitHub issue #${iss.number} ("${iss.title}") in project /${iss.workspace || "main"} (${iss.dir || "."}).\nIssue URL: ${iss.url}\n\nInspect the codebase, implement a clean fix in an isolated worktree, verify tests pass, and report back ready to ship a PR.`;
+    const src = (iss.source || "github").toUpperCase();
+    const key = iss.key || `#${iss.number}`;
+    const prompt = `Fix ${src} issue ${key} ("${iss.title}")${iss.workspace ? ` in /${iss.workspace}` : ""}${iss.dir ? ` (${iss.dir})` : ""}.\nIssue URL: ${iss.url}\n\nInspect the codebase, implement a clean fix in an isolated worktree, verify tests pass, and report back ready to ship a PR.`;
     void launchHomeQuickChat(prompt, true);
   };
 
@@ -2965,14 +2967,20 @@ export function App() {
 
       const pendingRuns = new Set<string>();
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
-      // Coalesce high-frequency streaming SSE events (~30fps) so 100+ token/sec bursts don't clone events[] on every frame
+      // Coalesce high-frequency streaming SSE events on native vsync (requestAnimationFrame)
+      // so token streaming & UI updates run at the monitor's exact refresh rate (60/120/144/240Hz).
       const pendingStreamByRun = new Map<string, EventRecord[]>();
-      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let streamFlushRaf: number | null = null;
+      let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
       const flushStreamBatch = () => {
-        if (streamFlushTimer) {
-          clearTimeout(streamFlushTimer);
-          streamFlushTimer = null;
+        if (streamFlushRaf !== null) {
+          cancelAnimationFrame(streamFlushRaf);
+          streamFlushRaf = null;
+        }
+        if (streamFlushFallbackTimer !== null) {
+          clearTimeout(streamFlushFallbackTimer);
+          streamFlushFallbackTimer = null;
         }
         if (pendingStreamByRun.size === 0) return;
         const batch = Array.from(pendingStreamByRun.entries());
@@ -3044,8 +3052,12 @@ export function App() {
         const list = pendingStreamByRun.get(ev.run_id);
         if (list) list.push(ev);
         else pendingStreamByRun.set(ev.run_id, [ev]);
-        if (!streamFlushTimer) {
-          streamFlushTimer = setTimeout(flushStreamBatch, 32);
+        if (streamFlushRaf === null && streamFlushFallbackTimer === null) {
+          if (typeof document !== "undefined" && document.hidden) {
+            streamFlushFallbackTimer = setTimeout(flushStreamBatch, 100);
+          } else {
+            streamFlushRaf = requestAnimationFrame(flushStreamBatch);
+          }
         }
       };
 
@@ -3350,7 +3362,8 @@ export function App() {
 
       return () => {
         if (flushTimer) clearTimeout(flushTimer);
-        if (streamFlushTimer) clearTimeout(streamFlushTimer);
+        if (streamFlushRaf !== null) cancelAnimationFrame(streamFlushRaf);
+        if (streamFlushFallbackTimer !== null) clearTimeout(streamFlushFallbackTimer);
         es.close();
       };
     },
@@ -7605,19 +7618,31 @@ export function App() {
                           <div class="home-lp-section">
                             <div class="home-lp-sec-head">
                               <span>
-                                Open GitHub Issues
+                                Open Issues
                                 <Show when={homeIssues().length > 0}>
                                   {" "}({homeIssues().length})
                                 </Show>
                               </span>
-                              <button
-                                type="button"
-                                class="home-lp-link"
-                                disabled={homeIssuesLoading()}
-                                onClick={() => void loadHomeIssues()}
-                              >
-                                {homeIssuesLoading() ? "Loading…" : "↻ Refresh"}
-                              </button>
+                              <div style="display:flex;align-items:center;gap:8px;">
+                                <button
+                                  type="button"
+                                  class="home-lp-link"
+                                  onClick={() => {
+                                    setSettingsTab("connections");
+                                    setSettingsOpen(true);
+                                  }}
+                                >
+                                  ⚙ Trackers
+                                </button>
+                                <button
+                                  type="button"
+                                  class="home-lp-link"
+                                  disabled={homeIssuesLoading()}
+                                  onClick={() => void loadHomeIssues()}
+                                >
+                                  {homeIssuesLoading() ? "Loading…" : "↻ Refresh"}
+                                </button>
+                              </div>
                             </div>
                             <Show
                               when={homeIssues().length > 0}
@@ -7628,35 +7653,52 @@ export function App() {
                               }
                             >
                               <div class="home-issues-list">
-                                <For each={homeIssues().slice(0, 6)} keyed={(it) => `${it.workspace}-${it.number}`}>
-                                  {(iss) => (
-                                    <div class="home-issue-row">
-                                      <span class="home-issue-num">#{iss().number}</span>
-                                      <a
-                                        class="home-issue-title"
-                                        href={iss().url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        title={iss().title}
-                                      >
-                                        {iss().title}
-                                      </a>
-                                      <Show when={iss().workspace}>
-                                        <span class="tp-tag">/{iss().workspace}</span>
-                                      </Show>
-                                      <For each={(iss().labels || []).slice(0, 2)}>
-                                        {(lbl) => <span class="tp-tag">{lbl}</span>}
-                                      </For>
-                                      <button
-                                        type="button"
-                                        class="mini-btn"
-                                        title="Hand this issue directly to the Home Conductor"
-                                        onClick={() => handIssueToConductor(iss())}
-                                      >
-                                        ✦ Hand to Conductor
-                                      </button>
-                                    </div>
-                                  )}
+                                <For
+                                  each={homeIssues().slice(0, 8)}
+                                  keyed={(it) => `${it.source || "gh"}-${it.key || it.number}-${it.url}`}
+                                >
+                                  {(iss) => {
+                                    const src = () => iss().source || "github";
+                                    const srcBadge = () =>
+                                      src() === "linear"
+                                        ? "LIN"
+                                        : src() === "gitlab"
+                                          ? "GL"
+                                          : src() === "jira"
+                                            ? "JIRA"
+                                            : "GH";
+                                    return (
+                                      <div class="home-issue-row">
+                                        <span class={`issue-src src-${src()}`}>{srcBadge()}</span>
+                                        <span class="home-issue-num">
+                                          {iss().key || `#${iss().number}`}
+                                        </span>
+                                        <a
+                                          class="home-issue-title"
+                                          href={iss().url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          title={iss().title}
+                                        >
+                                          {iss().title}
+                                        </a>
+                                        <Show when={iss().workspace}>
+                                          <span class="tp-tag">{iss().workspace}</span>
+                                        </Show>
+                                        <For each={(iss().labels || []).slice(0, 2)}>
+                                          {(lbl) => <span class="tp-tag">{lbl}</span>}
+                                        </For>
+                                        <button
+                                          type="button"
+                                          class="mini-btn"
+                                          title="Hand this issue directly to the Home Conductor"
+                                          onClick={() => handIssueToConductor(iss())}
+                                        >
+                                          ✦ Hand to Conductor
+                                        </button>
+                                      </div>
+                                    );
+                                  }}
                                 </For>
                               </div>
                             </Show>
@@ -7667,6 +7709,16 @@ export function App() {
                           <div class="home-lp-sec-head">
                             <span>Project Rows</span>
                             <div style="display:flex;align-items:center;gap:8px;">
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                onClick={() => {
+                                    setSettingsTab("connections");
+                                    setSettingsOpen(true);
+                                  }}
+                              >
+                                ⚙ Issues &amp; Bridges
+                              </button>
                               <button
                                 type="button"
                                 class="home-lp-link"
@@ -7974,13 +8026,23 @@ export function App() {
                     <button
                       type="button"
                       class={`side-dock-pill min-dock-pill ${minimizedDockOpen() ? "open" : ""}`}
+                      onMouseDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
                         setSideDockOpen(false);
                         setSettledDrawerOpen(false);
+                        const list = minimizedThreads();
+                        if (list.length === 1) {
+                          restoreMinimizedThread(list[0].id);
+                          return;
+                        }
                         setMinimizedDockOpen((v) => !v);
                       }}
-                      title="Restore minimized threads (Alt+Shift+M to minimize)"
+                      title={
+                        minimizedThreads().length === 1
+                          ? `Click to restore "${minimizedThreads()[0].title}" (Alt+Shift+M to minimize)`
+                          : "Click to view & restore minimized threads (Alt+Shift+M to minimize)"
+                      }
                     >
                       <span
                         class={
@@ -7993,8 +8055,10 @@ export function App() {
                               : "t-dot ok"
                         }
                       />
-                      <span>
-                        {minimizedThreads().length} minimized
+                      <span style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                        {minimizedThreads().length === 1
+                          ? `↗ ${minimizedThreads()[0].title}`
+                          : `${minimizedThreads().length} minimized ▴`}
                       </span>
                     </button>
                   </div>
@@ -8078,6 +8142,7 @@ export function App() {
                     <button
                       type="button"
                       class={`side-dock-pill ${sideDockOpen() ? "open" : ""}`}
+                      onMouseDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
                         setMinimizedDockOpen(false);

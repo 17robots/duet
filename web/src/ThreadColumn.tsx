@@ -886,19 +886,14 @@ export function ThreadPane(props: ThreadPaneProps) {
   let composerWrapRef: HTMLDivElement | undefined;
   let autoLoadingHistory = false;
   let lastStreamSig = -1;
-  let lastObservedScrollTop = 0;
-  let lastObservedScrollHeight = 0;
-  let lastObservedClientHeight = 0;
   let programmaticScrollUntil = 0;
+  let userScrollIntentUntil = 0;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
   const pinStreamToBottom = () => {
     if (!streamRef || props.overviewMode || !stickBottom()) return;
-    programmaticScrollUntil = performance.now() + 120;
+    programmaticScrollUntil = performance.now() + 180;
     streamRef.scrollTop = streamRef.scrollHeight;
-    lastObservedScrollTop = streamRef.scrollTop;
-    lastObservedScrollHeight = streamRef.scrollHeight;
-    lastObservedClientHeight = streamRef.clientHeight;
   };
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
@@ -1188,29 +1183,21 @@ export function ThreadPane(props: ThreadPaneProps) {
     const dist = curHeight - curTop - curClientH;
     const atBottom = dist < 72;
 
-    // Ignore passive scroll adjustments caused by programmatic pinning, downward content growth,
-    // or outer viewport shrinking (e.g. TaskProgressCard appearing) — only unstick when the user
-    // genuinely scrolls upward.
-    const inProgrammatic = performance.now() < programmaticScrollUntil;
-    const viewportShrank = curClientH < lastObservedClientHeight - 2;
-    const scrolledUpByUser =
-      !inProgrammatic &&
-      !autoLoadingHistory &&
-      !viewportShrank &&
-      curTop < lastObservedScrollTop - 6 &&
-      curHeight <= lastObservedScrollHeight + 2;
-
-    lastObservedScrollTop = curTop;
-    lastObservedScrollHeight = curHeight;
-    lastObservedClientHeight = curClientH;
+    // Only unstick from the bottom when the user genuinely initiated an upward scroll
+    // (wheel, touch drag, scrollbar thumb drag, or PageUp/ArrowUp/Home). Passive layout
+    // shifts — including ActivityWindow shrinking/expanding or TaskProgressCard changing
+    // height during live sync — must NEVER falsely unstick the viewport.
+    const now = performance.now();
+    const inProgrammatic = now < programmaticScrollUntil;
+    const hasUserScrollIntent = now < userScrollIntentUntil;
 
     if (atBottom) {
       if (!stickBottom()) setStickBottom(true);
       setHasUnreadBelow(false);
-    } else if (scrolledUpByUser) {
+    } else if (hasUserScrollIntent && !inProgrammatic && !autoLoadingHistory) {
       setStickBottom(false);
     } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
-      // Content grew or bottom tray appeared while user was pinned at bottom — keep pinned!
+      // Content grew/shrank or bottom tray changed height while pinned — stay locked to bottom!
       pinStreamToBottom();
     }
 
@@ -3054,7 +3041,28 @@ export function ThreadPane(props: ThreadPaneProps) {
           </nav>
         </Show>
 
-        <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
+        <div
+          ref={streamRef}
+          class="tp-stream"
+          onScroll={handleStreamScroll}
+          onWheel={(e) => {
+            if (e.deltaY < 0) userScrollIntentUntil = performance.now() + 450;
+          }}
+          onTouchMove={() => {
+            userScrollIntentUntil = performance.now() + 450;
+          }}
+          onPointerDown={(e) => {
+            const el = e.currentTarget;
+            if (e.clientX >= el.getBoundingClientRect().right - 24) {
+              userScrollIntentUntil = performance.now() + 1500;
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
+              userScrollIntentUntil = performance.now() + 450;
+            }
+          }}
+        >
           <div ref={streamInnerRef} class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
             <Show when={hiddenTurnCount() > 0}>
               <div class="earlier-turns-bar">

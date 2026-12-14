@@ -370,4 +370,29 @@ fn test_best_in_class_features() {
   testing.expect(bytes.equal(s2.post_edit_hook, "deck run check") && s2.auto_audit_conductor, "hooks should persist in app_settings")
   testing.expect(bytes.equal(s2.telegram_bot_token, "123:abc") && bytes.equal(s2.telegram_chat_id, "999"), "telegram settings should persist")
   testing.expect(bytes.equal(s2.discord_webhook_url, "https://discord.com/api/webhooks/test"), "discord webhook should persist")
+
+  // 4. Multi-provider issue tracker parsers (Linear, GitLab, Jira, GitHub REST)
+  lin_json := `{"data":{"issues":{"nodes":[{"identifier":"ENG-42","number":42,"title":"Add vsync streaming","url":"https://linear.app/eng/issue/ENG-42","updatedAt":"2026-12-14","state":{"name":"In Progress"},"team":{"key":"ENG"},"assignee":{"name":"Mike"},"labels":{"nodes":[{"name":"perf"}]}}]}}}`
+  lin := parse_linear_issues_json(arena, lin_json)
+  testing.expect(lin.len == 1 && bytes.equal(lin[0].source, "linear") && bytes.equal(lin[0].key, "ENG-42"), "should parse Linear issue")
+
+  gl_json := `[{"iid":9,"title":"Fix CI cache","state":"opened","web_url":"https://gitlab.com/org/repo/-/issues/9","updated_at":"2026-12-14","author":{"username":"mdray"},"labels":["ci"],"references":{"short":"#9"}}]`
+  gl := parse_gitlab_issues_json(arena, gl_json)
+  testing.expect(gl.len == 1 && bytes.equal(gl[0].source, "gitlab") && gl[0].number == 9, "should parse GitLab issue")
+
+  jira_json := `{"issues":[{"key":"DUET-7","fields":{"summary":"Support Jira inbox","status":{"name":"Open"},"assignee":{"displayName":"Mike"},"project":{"key":"DUET"},"labels":["inbox"],"updated":"2026-12-14"}}]}`
+  jr := parse_jira_issues_json(arena, jira_json, "https://org.atlassian.net")
+  testing.expect(jr.len == 1 && bytes.equal(jr[0].source, "jira") && bytes.equal(jr[0].key, "DUET-7"), "should parse Jira issue")
+
+  gh_rest := `[{"number":5,"title":"Real issue","state":"open","html_url":"https://github.com/o/r/issues/5","user":{"login":"mdray"},"labels":[{"name":"bug"}]},{"number":6,"title":"Is a PR","pull_request":{"url":"x"}}]`
+  ghr := parse_github_rest_issues_json(arena, gh_rest, "o/r")
+  testing.expect(ghr.len == 1 && ghr[0].number == 5, "should parse GitHub REST issue and skip PRs")
+
+  s2.linear_api_key = "lin_api_test"
+  s2.linear_team_key = "ENG"
+  s2.jira_url = "https://org.atlassian.net"
+  save_app_settings(eng, &s2)
+  s3 := load_app_settings(eng, arena)
+  testing.expect(bytes.equal(s3.linear_api_key, "lin_api_test") && bytes.equal(s3.linear_team_key, "ENG"), "Linear settings should persist")
+  testing.expect(bytes.equal(s3.jira_url, "https://org.atlassian.net"), "Jira settings should persist")
 }

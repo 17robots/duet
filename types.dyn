@@ -710,6 +710,15 @@ struct AppSettings {
   telegram_bot_token: []const u8,
   telegram_chat_id: []const u8,
   discord_webhook_url: []const u8,
+  github_token: []const u8,
+  github_repos: []const u8,
+  linear_api_key: []const u8,
+  linear_team_key: []const u8,
+  gitlab_url: []const u8,
+  gitlab_token: []const u8,
+  jira_url: []const u8,
+  jira_email: []const u8,
+  jira_token: []const u8,
 }
 
 struct DiscoveredTool {
@@ -1515,6 +1524,8 @@ struct RewindBranchRequest {
 // GITHUB ISSUES INBOX & TELEGRAM / DISCORD BRIDGE
 // ============================================================
 struct IssueSummary {
+  source: []const u8,
+  key: []const u8,
   number: u64,
   title: []const u8,
   state: []const u8,

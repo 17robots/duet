@@ -1977,6 +1977,15 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     telegram_bot_token: get_setting_raw(eng, arena, "telegram_bot_token", ""),
     telegram_chat_id: get_setting_raw(eng, arena, "telegram_chat_id", ""),
     discord_webhook_url: get_setting_raw(eng, arena, "discord_webhook_url", ""),
+    github_token: get_setting_raw(eng, arena, "github_token", ""),
+    github_repos: get_setting_raw(eng, arena, "github_repos", ""),
+    linear_api_key: get_setting_raw(eng, arena, "linear_api_key", ""),
+    linear_team_key: get_setting_raw(eng, arena, "linear_team_key", ""),
+    gitlab_url: get_setting_raw(eng, arena, "gitlab_url", "https://gitlab.com"),
+    gitlab_token: get_setting_raw(eng, arena, "gitlab_token", ""),
+    jira_url: get_setting_raw(eng, arena, "jira_url", ""),
+    jira_email: get_setting_raw(eng, arena, "jira_email", ""),
+    jira_token: get_setting_raw(eng, arena, "jira_token", ""),
   }
 }
 
@@ -1998,6 +2007,15 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   set_setting_raw(eng, "telegram_bot_token", s.telegram_bot_token)
   set_setting_raw(eng, "telegram_chat_id", s.telegram_chat_id)
   set_setting_raw(eng, "discord_webhook_url", s.discord_webhook_url)
+  set_setting_raw(eng, "github_token", s.github_token)
+  set_setting_raw(eng, "github_repos", s.github_repos)
+  set_setting_raw(eng, "linear_api_key", s.linear_api_key)
+  set_setting_raw(eng, "linear_team_key", s.linear_team_key)
+  set_setting_raw(eng, "gitlab_url", s.gitlab_url)
+  set_setting_raw(eng, "gitlab_token", s.gitlab_token)
+  set_setting_raw(eng, "jira_url", s.jira_url)
+  set_setting_raw(eng, "jira_email", s.jira_email)
+  set_setting_raw(eng, "jira_token", s.jira_token)
 }
 
 // ============================================================

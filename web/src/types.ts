@@ -559,6 +559,15 @@ export interface AppSettings {
   telegram_bot_token?: string;
   telegram_chat_id?: string;
   discord_webhook_url?: string;
+  github_token?: string;
+  github_repos?: string;
+  linear_api_key?: string;
+  linear_team_key?: string;
+  gitlab_url?: string;
+  gitlab_token?: string;
+  jira_url?: string;
+  jira_email?: string;
+  jira_token?: string;
 }
 
 export interface VoiceTranscribeResponse {
@@ -1006,6 +1015,8 @@ export interface DiffAuditResponse {
 }
 
 export interface IssueSummary {
+  source?: "github" | "linear" | "gitlab" | "jira" | string;
+  key?: string;
   number: number;
   title: string;
   state: string;

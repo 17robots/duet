@@ -1589,6 +1589,8 @@ fn parse_github_issues_json(
       }
     }
     out[cnt] = IssueSummary{
+      source: "github",
+      key: strings.format(arena, "#{}", num),
       number: num,
       title: title,
       state: json_str(item, "state"),
@@ -1638,4 +1640,390 @@ fn list_github_issues(arena: *mem.Arena, raw_dir: []const u8, workspace: []const
   }
   items := parse_github_issues_json(arena, cap.output, workspace, cwd)
   return IssuesListResponse{ available: true, items: items, error: "" }
+}
+
+fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: []const u8, repo: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  if !json.is_array(arr) { return empty_items }
+  n := json.count(arr)
+  if n == 0 { return empty_items }
+  out := mem.push_array<IssueSummary>(arena, n)
+  cnt: usize = 0
+  for i in 0..n {
+    item := json.at(arr, i)
+    // Skip pull requests returned by GitHub's /issues endpoint
+    pr_v := json.object_get(item, "pull_request")
+    if pr_v != nil && pr_v.kind != .Missing && pr_v.kind != .Null { continue }
+    num_v := json.object_get(item, "number")
+    num: u64 = 0
+    if num_v != nil && num_v.text.len > 0 {
+      num = parse.value<u64>(num_v.text) catch 0
+    }
+    title := json_str(item, "title")
+    if num == 0 && title.len == 0 { continue }
+    user_v := json.object_get(item, "user")
+    author: []const u8 = ""
+    if user_v != nil { author = json_str(user_v, "login") }
+    labels_v := json.object_get(item, "labels")
+    empty_lbls: [][]const u8
+    lbls := empty_lbls
+    if json.is_array(labels_v) {
+      ln := json.count(labels_v)
+      if ln > 0 {
+        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lc: usize = 0
+        for j in 0..ln {
+          nm := json_str(json.at(labels_v, j), "name")
+          if nm.len > 0 {
+            lbuf[lc] = nm
+            lc += 1
+          }
+        }
+        lbls = lbuf[..lc]
+      }
+    }
+    out[cnt] = IssueSummary{
+      source: "github",
+      key: strings.format(arena, "#{}", num),
+      number: num,
+      title: title,
+      state: json_str(item, "state"),
+      author: author,
+      labels: lbls,
+      url: json_str(item, "html_url"),
+      updated_at: json_str(item, "updated_at"),
+      workspace: repo,
+      dir: "",
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn list_github_rest_issues(arena: *mem.Arena, token: []const u8, repos_csv: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  raw_repos := bytes.trim(repos_csv)
+  if raw_repos.len == 0 { return empty_items }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return empty_items }
+
+  buf := mem.push_array<IssueSummary>(arena, 24)
+  total: usize = 0
+  start: usize = 0
+  for i in 0..raw_repos.len + 1 {
+    if i == raw_repos.len || raw_repos[i] == ',' || raw_repos[i] == '\n' {
+      repo := bytes.trim(raw_repos[start..i])
+      start = i + 1
+      if repo.len == 0 || !bytes.contains(repo, "/") || total >= 20 { continue }
+      url := strings.format(arena, "https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
+      tok := bytes.trim(token)
+      cap := process.Captured{}
+      if tok.len > 0 {
+        auth_h := strings.format(arena, "Authorization: Bearer {}", tok)
+        argv: [10][]const u8 = [
+          curl, "-sS", "--max-time", "8",
+          "-H", "Accept: application/vnd.github+json",
+          "-H", auth_h,
+          "-H", "User-Agent: duet",
+        ]
+        argv11: [11][]const u8 = [
+          argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+          argv[6], argv[7], argv[8], argv[9], url,
+        ]
+        cap = run_lab_cmd(arena, curl, argv11[..], ".") catch { break process.Captured{} }
+      } else {
+        argv9: [9][]const u8 = [
+          curl, "-sS", "--max-time", "8",
+          "-H", "Accept: application/vnd.github+json",
+          "-H", "User-Agent: duet",
+          url,
+        ]
+        cap = run_lab_cmd(arena, curl, argv9[..], ".") catch { break process.Captured{} }
+      }
+      if cap.exit.code != 0 || cap.output.len == 0 { continue }
+      items := parse_github_rest_issues_json(arena, cap.output, repo)
+      for it in items {
+        if total >= 20 { break }
+        buf[total] = it
+        total += 1
+      }
+    }
+  }
+  return buf[..total]
+}
+
+fn parse_linear_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  root := json.parse(arena, bytes.trim(raw_json)) catch nil
+  data := json.object_get(root, "data")
+  issues_obj := json.object_get(data, "issues")
+  nodes := json.object_get(issues_obj, "nodes")
+  if !json.is_array(nodes) { return empty_items }
+  n := json.count(nodes)
+  if n == 0 { return empty_items }
+  out := mem.push_array<IssueSummary>(arena, n)
+  cnt: usize = 0
+  for i in 0..n {
+    nd := json.at(nodes, i)
+    ident := json_str(nd, "identifier")
+    title := json_str(nd, "title")
+    if ident.len == 0 && title.len == 0 { continue }
+    num_v := json.object_get(nd, "number")
+    num: u64 = 0
+    if num_v != nil && num_v.text.len > 0 {
+      num = parse.value<u64>(num_v.text) catch 0
+    }
+    state_v := json.object_get(nd, "state")
+    st_name: []const u8 = "open"
+    if state_v != nil {
+      sn := json_str(state_v, "name")
+      if sn.len > 0 { st_name = sn }
+    }
+    team_v := json.object_get(nd, "team")
+    team_key: []const u8 = "linear"
+    if team_v != nil {
+      tk := json_str(team_v, "key")
+      if tk.len > 0 { team_key = tk }
+    }
+    assignee_v := json.object_get(nd, "assignee")
+    author: []const u8 = ""
+    if assignee_v != nil { author = json_str(assignee_v, "name") }
+    labels_obj := json.object_get(nd, "labels")
+    labels_nodes := json.object_get(labels_obj, "nodes")
+    empty_lbls: [][]const u8
+    lbls := empty_lbls
+    if json.is_array(labels_nodes) {
+      ln := json.count(labels_nodes)
+      if ln > 0 {
+        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lc: usize = 0
+        for j in 0..ln {
+          nm := json_str(json.at(labels_nodes, j), "name")
+          if nm.len > 0 {
+            lbuf[lc] = nm
+            lc += 1
+          }
+        }
+        lbls = lbuf[..lc]
+      }
+    }
+    out[cnt] = IssueSummary{
+      source: "linear",
+      key: ident,
+      number: num,
+      title: title,
+      state: st_name,
+      author: author,
+      labels: lbls,
+      url: json_str(nd, "url"),
+      updated_at: json_str(nd, "updatedAt"),
+      workspace: team_key,
+      dir: "",
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn list_linear_issues(arena: *mem.Arena, api_key: []const u8, team_key: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  key := bytes.trim(api_key)
+  if key.len == 0 { return empty_items }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return empty_items }
+  tk := bytes.trim(team_key)
+  gql: []const u8 = ""
+  if tk.len > 0 {
+    gql = strings.format(
+      arena,
+      `{{"query":"query {{ issues(first: 12, filter: {{ state: {{ type: {{ nin: [\"completed\", \"canceled\"] }} }}, team: {{ key: {{ eq: {} }} }} }}) {{ nodes {{ identifier number title url updatedAt state {{ name }} team {{ key }} assignee {{ name }} labels {{ nodes {{ name }} }} }} }} }}"}}`,
+      marshal_json_str(arena, tk, `""`),
+    )
+  } else {
+    gql = `{"query":"query { issues(first: 12, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier number title url updatedAt state { name } team { key } assignee { name } labels { nodes { name } } } } }"}`
+  }
+  auth_h := strings.format(arena, "Authorization: {}", key)
+  argv: [13][]const u8 = [
+    curl, "-sS", "--max-time", "8", "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "-H", auth_h,
+    "-d", gql,
+    "https://api.linear.app/graphql",
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
+  return parse_linear_issues_json(arena, cap.output)
+}
+
+fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  if !json.is_array(arr) { return empty_items }
+  n := json.count(arr)
+  if n == 0 { return empty_items }
+  out := mem.push_array<IssueSummary>(arena, n)
+  cnt: usize = 0
+  for i in 0..n {
+    item := json.at(arr, i)
+    iid_v := json.object_get(item, "iid")
+    iid: u64 = 0
+    if iid_v != nil && iid_v.text.len > 0 {
+      iid = parse.value<u64>(iid_v.text) catch 0
+    }
+    title := json_str(item, "title")
+    if iid == 0 && title.len == 0 { continue }
+    refs_v := json.object_get(item, "references")
+    key: []const u8 = strings.format(arena, "#{}", iid)
+    if refs_v != nil {
+      sh := json_str(refs_v, "short")
+      if sh.len > 0 { key = sh }
+    }
+    author_v := json.object_get(item, "author")
+    author: []const u8 = ""
+    if author_v != nil { author = json_str(author_v, "username") }
+    labels_v := json.object_get(item, "labels")
+    empty_lbls: [][]const u8
+    lbls := empty_lbls
+    if json.is_array(labels_v) {
+      ln := json.count(labels_v)
+      if ln > 0 {
+        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lc: usize = 0
+        for j in 0..ln {
+          lv := json.at(labels_v, j)
+          if lv != nil && lv.text.len > 0 {
+            lbuf[lc] = lv.text
+            lc += 1
+          }
+        }
+        lbls = lbuf[..lc]
+      }
+    }
+    out[cnt] = IssueSummary{
+      source: "gitlab",
+      key: key,
+      number: iid,
+      title: title,
+      state: json_str(item, "state"),
+      author: author,
+      labels: lbls,
+      url: json_str(item, "web_url"),
+      updated_at: json_str(item, "updated_at"),
+      workspace: "gitlab",
+      dir: "",
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn list_gitlab_issues(arena: *mem.Arena, raw_url: []const u8, token: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  tok := bytes.trim(token)
+  if tok.len == 0 { return empty_items }
+  base := trim_trailing_slash(bytes.trim(raw_url))
+  if base.len == 0 { base = "https://gitlab.com" }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return empty_items }
+  url := strings.format(arena, "{}/api/v4/issues?state=opened&per_page=12", base)
+  hdr := strings.format(arena, "PRIVATE-TOKEN: {}", tok)
+  argv: [7][]const u8 = [curl, "-sS", "--max-time", "8", "-H", hdr, url]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
+  return parse_gitlab_issues_json(arena, cap.output)
+}
+
+fn parse_jira_issues_json(arena: *mem.Arena, raw_json: []const u8, raw_base_url: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  root := json.parse(arena, bytes.trim(raw_json)) catch nil
+  arr := json.object_get(root, "issues")
+  if !json.is_array(arr) { return empty_items }
+  n := json.count(arr)
+  if n == 0 { return empty_items }
+  base := trim_trailing_slash(bytes.trim(raw_base_url))
+  out := mem.push_array<IssueSummary>(arena, n)
+  cnt: usize = 0
+  for i in 0..n {
+    item := json.at(arr, i)
+    key := json_str(item, "key")
+    fields := json.object_get(item, "fields")
+    title := json_str(fields, "summary")
+    if key.len == 0 && title.len == 0 { continue }
+    st_v := json.object_get(fields, "status")
+    st_name: []const u8 = "open"
+    if st_v != nil {
+      sn := json_str(st_v, "name")
+      if sn.len > 0 { st_name = sn }
+    }
+    asg_v := json.object_get(fields, "assignee")
+    author: []const u8 = ""
+    if asg_v != nil { author = json_str(asg_v, "displayName") }
+    proj_v := json.object_get(fields, "project")
+    ws_name: []const u8 = "jira"
+    if proj_v != nil {
+      pk := json_str(proj_v, "key")
+      if pk.len > 0 { ws_name = pk }
+    }
+    labels_v := json.object_get(fields, "labels")
+    empty_lbls: [][]const u8
+    lbls := empty_lbls
+    if json.is_array(labels_v) {
+      ln := json.count(labels_v)
+      if ln > 0 {
+        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lc: usize = 0
+        for j in 0..ln {
+          lv := json.at(labels_v, j)
+          if lv != nil && lv.text.len > 0 {
+            lbuf[lc] = lv.text
+            lc += 1
+          }
+        }
+        lbls = lbuf[..lc]
+      }
+    }
+    url := strings.format(arena, "{}/browse/{}", base, key)
+    out[cnt] = IssueSummary{
+      source: "jira",
+      key: key,
+      number: 0,
+      title: title,
+      state: st_name,
+      author: author,
+      labels: lbls,
+      url: url,
+      updated_at: json_str(fields, "updated"),
+      workspace: ws_name,
+      dir: "",
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn list_jira_issues(arena: *mem.Arena, raw_url: []const u8, email: []const u8, token: []const u8) []IssueSummary {
+  empty_items: []IssueSummary
+  base := trim_trailing_slash(bytes.trim(raw_url))
+  em := bytes.trim(email)
+  tok := bytes.trim(token)
+  if base.len == 0 || em.len == 0 || tok.len == 0 { return empty_items }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return empty_items }
+  url := strings.format(arena, "{}/rest/api/3/search/jql", base)
+  cred := strings.format(arena, "{}:{}", em, tok)
+  body := `{"jql":"statusCategory != Done ORDER BY updated DESC","maxResults":12,"fields":["summary","status","assignee","labels","project","updated"]}`
+  argv: [13][]const u8 = [
+    curl, "-sS", "--max-time", "8", "-X", "POST",
+    "-u", cred,
+    "-H", "Content-Type: application/json",
+    "-d", body, url,
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
+  return parse_jira_issues_json(arena, cap.output, base)
 }

@@ -169,12 +169,23 @@ export function SettingsModal(props: SettingsModalProps) {
     telegram_bot_token: "",
     telegram_chat_id: "",
     discord_webhook_url: "",
+    github_token: "",
+    github_repos: "",
+    linear_api_key: "",
+    linear_team_key: "",
+    gitlab_url: "https://gitlab.com",
+    gitlab_token: "",
+    jira_url: "",
+    jira_email: "",
+    jira_token: "",
   });
   const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
   const [savingPrompt, setSavingPrompt] = createSignal(false);
   const [promptSavedMsg, setPromptSavedMsg] = createSignal("");
   const [bridgeTesting, setBridgeTesting] = createSignal(false);
   const [bridgeMsg, setBridgeMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [trackerTesting, setTrackerTesting] = createSignal(false);
+  const [trackerMsg, setTrackerMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
   const parsedPresets = createMemo<Record<string, WorkspacePreset>>(() => {
     try {
@@ -2753,6 +2764,177 @@ export function SettingsModal(props: SettingsModalProps) {
                         </Show>
                       </div>
                     </Show>
+
+                    <div class="settings-section-card" style="margin-top: 14px;">
+                      <div class="menu-section-label" style="margin-bottom: 8px;">
+                        Issue Trackers · GitHub · Linear · GitLab · Jira
+                      </div>
+                      <div class="settings-prov-detail" style="margin-bottom: 10px;">
+                        Connect your issue trackers to surface open issues in the <strong>Home</strong> inbox and hand them to your Conductor in one click. Local git repos with <code>gh</code> CLI work automatically too.
+                      </div>
+                      <div style="display:flex; flex-direction:column; gap:8px;">
+                        <div class="conn-form-row2">
+                          <input
+                            class="settings-path-input slim"
+                            type="password"
+                            placeholder="GitHub PAT (optional — for private API repos)"
+                            value={appSettings().github_token || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, github_token: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="GitHub repos (comma-separated, e.g. org/repo1, org/repo2)"
+                            value={appSettings().github_repos || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, github_repos: e.currentTarget.value }))
+                            }
+                          />
+                        </div>
+                        <div class="conn-form-row2">
+                          <input
+                            class="settings-path-input slim"
+                            type="password"
+                            placeholder="Linear API Key (lin_api_…)"
+                            value={appSettings().linear_api_key || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, linear_api_key: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="Linear Team Key (optional, e.g. ENG)"
+                            value={appSettings().linear_team_key || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, linear_team_key: e.currentTarget.value }))
+                            }
+                          />
+                        </div>
+                        <div class="conn-form-row2">
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="GitLab URL (default https://gitlab.com)"
+                            value={appSettings().gitlab_url || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, gitlab_url: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="settings-path-input slim"
+                            type="password"
+                            placeholder="GitLab Personal Access Token (glpat-…)"
+                            value={appSettings().gitlab_token || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, gitlab_token: e.currentTarget.value }))
+                            }
+                          />
+                        </div>
+                        <div class="conn-form-row2">
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="Jira URL (e.g. https://org.atlassian.net)"
+                            value={appSettings().jira_url || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, jira_url: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="Jira Account Email"
+                            value={appSettings().jira_email || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, jira_email: e.currentTarget.value }))
+                            }
+                          />
+                        </div>
+                        <input
+                          class="settings-path-input slim"
+                          type="password"
+                          placeholder="Jira API Token"
+                          value={appSettings().jira_token || ""}
+                          onInput={(e) =>
+                            setAppSettings((s) => ({ ...s, jira_token: e.currentTarget.value }))
+                          }
+                        />
+                        <div style="display:flex; align-items:center; gap:8px;">
+                          <button
+                            type="button"
+                            class="primary-btn"
+                            style="height:28px;padding:0 12px;font-size:11.5px;"
+                            onClick={() => {
+                              setTrackerMsg(null);
+                              void persistAppSettings({
+                                github_token: appSettings().github_token || "",
+                                github_repos: appSettings().github_repos || "",
+                                linear_api_key: appSettings().linear_api_key || "",
+                                linear_team_key: appSettings().linear_team_key || "",
+                                gitlab_url: appSettings().gitlab_url || "https://gitlab.com",
+                                gitlab_token: appSettings().gitlab_token || "",
+                                jira_url: appSettings().jira_url || "",
+                                jira_email: appSettings().jira_email || "",
+                                jira_token: appSettings().jira_token || "",
+                              }).then(() => setTrackerMsg({ ok: true, text: "Tracker settings saved ✓" }));
+                            }}
+                          >
+                            Save Trackers
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            disabled={trackerTesting()}
+                            onClick={() => {
+                              setTrackerTesting(true);
+                              setTrackerMsg(null);
+                              void persistAppSettings({
+                                github_token: appSettings().github_token || "",
+                                github_repos: appSettings().github_repos || "",
+                                linear_api_key: appSettings().linear_api_key || "",
+                                linear_team_key: appSettings().linear_team_key || "",
+                                gitlab_url: appSettings().gitlab_url || "https://gitlab.com",
+                                gitlab_token: appSettings().gitlab_token || "",
+                                jira_url: appSettings().jira_url || "",
+                                jira_email: appSettings().jira_email || "",
+                                jira_token: appSettings().jira_token || "",
+                              })
+                                .then(() => api.issuesList())
+                                .then((r) =>
+                                  setTrackerMsg({
+                                    ok: r.items.length > 0 || !r.error,
+                                    text:
+                                      r.items.length > 0
+                                        ? `Synced ${r.items.length} open issue(s) ✓`
+                                        : r.error || "Connected — 0 open issues found",
+                                  }),
+                                )
+                                .catch((err) =>
+                                  setTrackerMsg({
+                                    ok: false,
+                                    text: err instanceof Error ? err.message : "Sync failed",
+                                  }),
+                                )
+                                .finally(() => setTrackerTesting(false));
+                            }}
+                          >
+                            {trackerTesting() ? "Syncing…" : "Test & Fetch Issues"}
+                          </button>
+                          <Show when={trackerMsg()}>
+                            {(m) => (
+                              <span
+                                style={`font-size:11.5px; color:${m().ok ? "var(--ok)" : "var(--err)"};`}
+                              >
+                                {m().text}
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      </div>
+                    </div>
 
                     <div class="settings-section-card" style="margin-top: 14px;">
                       <div class="menu-section-label" style="margin-bottom: 8px;">
