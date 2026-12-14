@@ -434,7 +434,7 @@ export function App() {
   };
 
   const handleThreadsImported = (
-    importedRuns: Array<{ run_id: string; workspace: string; title: string; source: string; resumable: boolean }>,
+    importedRuns: Array<{ run_id: string; workspace: string; title: string; source: string; resumable: boolean; settled?: boolean }>,
     openInStrip: boolean,
   ) => {
     void (async () => {
@@ -442,13 +442,15 @@ export function App() {
       for (const info of importedRuns) {
         ensureWorkspaceRegistered(info.workspace || HOME_WS);
       }
-      if (openInStrip && importedRuns.length > 0) {
+      const activeImported = importedRuns.filter((r) => !r.settled);
+      const settledCount = importedRuns.length - activeImported.length;
+      if (openInStrip && activeImported.length > 0) {
         let firstColId = "";
-        const first = importedRuns[0];
+        const first = activeImported[0];
         const firstWs = first.workspace || HOME_WS;
         setColumnsByWs((prev) => {
           const next = { ...prev };
-          for (const info of importedRuns) {
+          for (const info of activeImported) {
             const ws = info.workspace || HOME_WS;
             const list = [...(next[ws] ?? [])];
             const existing = list.find((c) => c.runIds.includes(info.run_id));
@@ -473,8 +475,9 @@ export function App() {
         setZenFocusMode(false);
         if (firstColId) focusColumn(firstColId, firstWs);
       }
+      const settledNote = settledCount > 0 ? ` (${settledCount} settled)` : "";
       showToast(
-        `Imported ${importedRuns.length} thread${importedRuns.length === 1 ? "" : "s"}`,
+        `Imported ${importedRuns.length} thread${importedRuns.length === 1 ? "" : "s"}${settledNote}`,
       );
     })();
   };

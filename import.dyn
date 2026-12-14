@@ -455,7 +455,7 @@ fn scan_t3_code(
     sqlite.done(&stmt)
   }
 
-  // Threads + sessions + message counts (latest 60)
+  // Threads + sessions + message counts (latest 250)
   t_prep := sqlite.prepare(
     db,
     `SELECT t.thread_id,
@@ -467,7 +467,11 @@ fn scan_t3_code(
             COALESCE(r.resume_cursor_json, ''),
             COALESCE(s.provider_session_id, s.provider_thread_id, ''),
             t.updated_at,
-            (SELECT COUNT(*) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt
+            (SELECT COUNT(*) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt,
+            COALESCE(t.settled_override, ''),
+            COALESCE(t.settled_at, ''),
+            COALESCE(t.unsettled_at, ''),
+            COALESCE(t.archived_at, '')
      FROM projection_threads t
      LEFT JOIN projection_projects p ON p.project_id = t.project_id
      LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
@@ -501,7 +505,15 @@ fn scan_t3_code(
     fallback_sid := sqlite.text(arena, &stmt, 7)
     updated_str := sqlite.text(arena, &stmt, 8)
     msg_cnt := sqlite.integer(&stmt, 9)
+    settled_ov := sqlite.text(arena, &stmt, 10)
+    settled_at_str := sqlite.text(arena, &stmt, 11)
+    unsettled_at_str := sqlite.text(arena, &stmt, 12)
+    archived_at_str := sqlite.text(arena, &stmt, 13)
     if msg_cnt <= 0 { continue }
+
+    is_settled := bytes.equal(settled_ov, "settled") ||
+      archived_at_str.len > 0 ||
+      (settled_at_str.len > 0 && unsettled_at_str.len == 0)
 
     model := parse_t3_model_name(arena, model_json)
     mapped_prov := map_external_provider(eng, prov_name, model)
@@ -530,6 +542,7 @@ fn scan_t3_code(
       message_count: msg_cnt,
       updated_at: parse_iso_ms(updated_str),
       already_imported: already,
+      settled: is_settled,
       source_path: db_path,
     }
     thread_count.* += 1
@@ -558,6 +571,8 @@ fn load_t3_thread_turns_with_db(
   out_provider: *[]const u8,
   out_model: *[]const u8,
   out_session_id: *[]const u8,
+  out_settled: *bool,
+  out_settled_at: *i64,
 ) []ImportedTurn!io.IoErr {
   // Metadata
   m_prep := try sqlite.prepare(
@@ -567,7 +582,11 @@ fn load_t3_thread_turns_with_db(
             COALESCE(s.provider_name, r.provider_name, ''),
             COALESCE(t.model_selection_json, ''),
             COALESCE(r.resume_cursor_json, ''),
-            COALESCE(s.provider_session_id, s.provider_thread_id, '')
+            COALESCE(s.provider_session_id, s.provider_thread_id, ''),
+            COALESCE(t.settled_override, ''),
+            COALESCE(t.settled_at, ''),
+            COALESCE(t.unsettled_at, ''),
+            COALESCE(t.archived_at, '')
      FROM projection_threads t
      LEFT JOIN projection_projects p ON p.project_id = t.project_id
      LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
@@ -587,6 +606,10 @@ fn load_t3_thread_turns_with_db(
   model_json := sqlite.text(arena, &m_stmt, 3)
   cursor_json := sqlite.text(arena, &m_stmt, 4)
   fallback_sid := sqlite.text(arena, &m_stmt, 5)
+  settled_ov := sqlite.text(arena, &m_stmt, 6)
+  settled_at_str := sqlite.text(arena, &m_stmt, 7)
+  unsettled_at_str := sqlite.text(arena, &m_stmt, 8)
+  archived_at_str := sqlite.text(arena, &m_stmt, 9)
   sqlite.done(&m_stmt)
 
   model := parse_t3_model_name(arena, model_json)
@@ -600,6 +623,15 @@ fn load_t3_thread_turns_with_db(
   out_provider.* = mapped_prov
   out_model.* = model
   out_session_id.* = sid
+  is_settled := bytes.equal(settled_ov, "settled") ||
+    archived_at_str.len > 0 ||
+    (settled_at_str.len > 0 && unsettled_at_str.len == 0)
+  out_settled.* = is_settled
+  if is_settled {
+    sts := parse_iso_ms(settled_at_str)
+    if sts == 0 { sts = parse_iso_ms(archived_at_str) }
+    out_settled_at.* = sts
+  }
 
   // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
   q_prep := try sqlite.prepare(
@@ -1562,7 +1594,8 @@ fn scan_opencode(
       s_prep := sqlite.prepare(
         db,
         `SELECT s.id, s.title, s.directory, COALESCE(s.model, ''), s.time_updated,
-                (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt
+                (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt,
+                COALESCE(s.time_archived, 0)
          FROM session s
          WHERE s.parent_id IS NULL
          ORDER BY s.time_updated DESC
@@ -1582,6 +1615,7 @@ fn scan_opencode(
           model := sqlite.text(arena, &stmt, 3)
           upd := sqlite.integer(&stmt, 4)
           msg_cnt := sqlite.integer(&stmt, 5)
+          t_arch := sqlite.integer(&stmt, 6)
           if msg_cnt <= 0 { continue }
 
           title := normalize_text_snippet(arena, raw_title, 72)
@@ -1602,6 +1636,7 @@ fn scan_opencode(
             message_count: msg_cnt,
             updated_at: upd,
             already_imported: already,
+            settled: t_arch > 0,
             source_path: db_path,
           }
           thread_count.* += 1
@@ -1631,13 +1666,15 @@ fn load_opencode_thread_turns(
   out_cwd: *[]const u8,
   out_provider: *[]const u8,
   out_model: *[]const u8,
+  out_settled: *bool,
+  out_settled_at: *i64,
 ) []ImportedTurn!io.IoErr {
   home := home_dir(arena)
   db_path := strings.format(arena, "{}/.local/share/opencode/opencode.db", home)
   db := try open_external_sqlite_ro(db_path)
   defer sqlite.close(db)
 
-  s_prep := try sqlite.prepare(db, "SELECT title, directory, COALESCE(model, '') FROM session WHERE id = ?1 LIMIT 1")
+  s_prep := try sqlite.prepare(db, "SELECT title, directory, COALESCE(model, ''), COALESCE(time_archived, 0) FROM session WHERE id = ?1 LIMIT 1")
   s_stmt := s_prep.statement
   defer sqlite.finalize(&s_stmt)
   try sqlite.query(&s_stmt, session_id)
@@ -1648,6 +1685,7 @@ fn load_opencode_thread_turns(
   title := normalize_text_snippet(arena, sqlite.text(arena, &s_stmt, 0), 72)
   cwd := sqlite.text(arena, &s_stmt, 1)
   model := sqlite.text(arena, &s_stmt, 2)
+  t_arch := sqlite.integer(&s_stmt, 3)
   sqlite.done(&s_stmt)
 
   prov := map_external_provider(eng, "", model)
@@ -1655,6 +1693,8 @@ fn load_opencode_thread_turns(
   out_cwd.* = cwd
   out_provider.* = prov
   out_model.* = model
+  out_settled.* = t_arch > 0
+  if t_arch > 0 { out_settled_at.* = t_arch }
 
   q_prep := try sqlite.prepare(
     db,
@@ -1815,6 +1855,8 @@ fn create_imported_run_from_turns(
   session_id: []const u8,
   turns: []ImportedTurn,
   emit_sse: bool,
+  settled: bool,
+  settled_at: i64,
 ) ImportedRunInfo!io.IoErr {
   now := unix_ms()
   ws := bytes.trim(workspace)
@@ -1892,6 +1934,14 @@ fn create_imported_run_from_turns(
   updated_ts := steps[step_cnt - 1].finished_at
   if updated_ts == 0 { updated_ts = now }
 
+  settled_ts: i64 = 0
+  settle_note: []const u8 = ""
+  if settled {
+    settled_ts = settled_at
+    if settled_ts == 0 { settled_ts = updated_ts }
+    settle_note = strings.format(arena, "Settled in {}", source_label)
+  }
+
   run := RunRecord{
     id: run_id,
     workspace: ws,
@@ -1901,6 +1951,9 @@ fn create_imported_run_from_turns(
     status: "completed",
     cwd: run_cwd,
     session_id: session_id,
+    archived: settled,
+    settled_at: settled_ts,
+    settle_note: settle_note,
     thread_kind: "main",
     interaction_mode: "default",
     created_at: created_ts,
@@ -1918,6 +1971,7 @@ fn create_imported_run_from_turns(
     title: run_title,
     source: source_label,
     resumable: session_id.len > 0,
+    settled: settled,
   }
 }
 
@@ -1957,6 +2011,8 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
     provider: []const u8 = ""
     model: []const u8 = ""
     session_id: []const u8 = ""
+    settled := false
+    settled_at: i64 = 0
     source_label: []const u8 = sel.source
     empty_turns: []ImportedTurn
     turns := empty_turns
@@ -1977,7 +2033,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       }
       if t3_db_open {
         load_ok = true
-        turns = load_t3_thread_turns_with_db(eng, scratch, t3_db, sel.external_id, &title, &cwd, &provider, &model, &session_id) catch {
+        turns = load_t3_thread_turns_with_db(eng, scratch, t3_db, sel.external_id, &title, &cwd, &provider, &model, &session_id, &settled, &settled_at) catch {
           load_ok = false
           break empty_turns
         }
@@ -2003,7 +2059,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
     } else if bytes.equal(sel.source, "opencode") {
       source_label = "OpenCode"
       load_ok = true
-      turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model) catch {
+      turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
         load_ok = false
         break empty_turns
       }
@@ -2036,6 +2092,8 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       session_id,
       turns,
       false,
+      settled,
+      settled_at,
     ) catch {
       if err_cnt < err_buf.len {
         err_buf[err_cnt] = strings.format(arena, "Failed saving {} thread {}", sel.source, sel.external_id)
@@ -2049,6 +2107,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       title: strings.clone(arena, info.title),
       source: strings.clone(arena, info.source),
       resumable: info.resumable,
+      settled: info.settled,
     }
     run_cnt += 1
   }
@@ -2369,6 +2428,8 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
     "",
     turns,
     true,
+    false,
+    0,
   ) catch {
     return ImportFileResponse{ ok: false, error: "Failed saving imported thread to database" }
   }

@@ -2250,16 +2250,18 @@ fn insert_imported_run_db(
   external_ref: []const u8,
 ) !io.IoErr {
   try insert_run(eng, run, steps)
-  if run.session_id.len > 0 || external_ref.len > 0 {
+  if run.session_id.len > 0 || external_ref.len > 0 || run.archived {
     sync.lock(&eng.lock)
     defer sync.unlock(&eng.lock)
+    arch_val: i64 = 0
+    if run.archived { arch_val = 1 }
     prep := try sqlite.prepare(
       eng.db,
-      "UPDATE runs SET session_id = ?1, external_ref = ?2 WHERE id = ?3",
+      "UPDATE runs SET session_id = ?1, external_ref = ?2, archived = ?3, settled_at = ?4, settle_note = ?5 WHERE id = ?6",
     )
     stmt := prep.statement
     defer sqlite.finalize(&stmt)
-    try sqlite.run(&stmt, run.session_id, external_ref, run.id)
+    try sqlite.run(&stmt, run.session_id, external_ref, arch_val, run.settled_at, run.settle_note, run.id)
   }
 }
 

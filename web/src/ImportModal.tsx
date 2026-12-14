@@ -849,6 +849,14 @@ export function ImportModal(props: ImportModalProps) {
                                     </Show>
                                   </span>
                                 </span>
+                                <Show when={thread().settled}>
+                                  <span
+                                    class="import-pill scope"
+                                    title="Settled in source app — will import into Settled"
+                                  >
+                                    Settled
+                                  </span>
+                                </Show>
                                 <Show when={thread().resumable && !thread().already_imported}>
                                   <span
                                     class="import-pill resume"

@@ -588,6 +588,7 @@ export interface ImportThreadItem {
   message_count: number;
   updated_at: number;
   already_imported: boolean;
+  settled?: boolean;
   source_path: string;
 }
 
@@ -626,6 +627,7 @@ export interface ImportedRunInfo {
   title: string;
   source: string;
   resumable: boolean;
+  settled?: boolean;
 }
 
 export interface ImportApplyResponse {
