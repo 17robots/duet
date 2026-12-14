@@ -18,12 +18,9 @@ use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
-const MaxStaticAssets: usize = 512
-
 struct ServerApp {
   eng: *Engine,
   router: http.Router<ServerApp>,
-  assets: http.Assets,
   has_assets: bool,
   port: u16,
   bind_all: bool,
@@ -3258,6 +3255,19 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
   }
 }
 
+fn static_content_type(path: []const u8) []const u8 {
+  if bytes.ends_with(path, ".html") { return "text/html; charset=utf-8" }
+  if bytes.ends_with(path, ".js") || bytes.ends_with(path, ".mjs") { return "application/javascript; charset=utf-8" }
+  if bytes.ends_with(path, ".css") { return "text/css; charset=utf-8" }
+  if bytes.ends_with(path, ".svg") { return "image/svg+xml" }
+  if bytes.ends_with(path, ".png") { return "image/png" }
+  if bytes.ends_with(path, ".webp") { return "image/webp" }
+  if bytes.ends_with(path, ".ico") { return "image/x-icon" }
+  if bytes.ends_with(path, ".json") || bytes.ends_with(path, ".webmanifest") { return "application/json; charset=utf-8" }
+  if bytes.ends_with(path, ".woff2") { return "font/woff2" }
+  return "application/octet-stream"
+}
+
 fn serve_static_fallback(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   if bytes.starts_with(request.path, "/api/") {
     try send_api_error(response, 404, "API route not found")
@@ -3271,21 +3281,42 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     )
     return
   }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
   rel := bytes.strip_prefix(request.path, "/")
   if rel.len == 0 { rel = "index.html" }
-  asset := http.find_asset(&app.assets, rel)
-  if asset == nil {
-    asset = http.find_asset(&app.assets, "index.html")
+  if !is_safe_rel_path(rel) {
+    try http.text(response, 404, "not found\n")
+    return
   }
-  if asset == nil {
+  target_rel := rel
+  full_path := strings.format(arena, "{}/{}", app.eng.web_dir, target_rel)
+  if !fs.exists(full_path) {
+    if bytes.starts_with(rel, "assets/") {
+      try http.text(response, 404, "not found\n")
+      return
+    }
+    target_rel = "index.html"
+    full_path = strings.format(arena, "{}/index.html", app.eng.web_dir)
+  }
+  body := fs.read_all(arena, full_path, 8 * mem.MiB) catch {
     try http.text(response, 404, "not found\n")
     return
   }
   cache: []const u8 = "no-store, must-revalidate"
-  if bytes.starts_with(asset.path, "assets/") {
+  if bytes.starts_with(target_rel, "assets/") {
     cache = "public, max-age=31536000, immutable"
   }
-  try http.serve_asset(response, request, asset, cache)
+  hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: cache }]
+  try http.respond(
+    response,
+    body,
+    http.ResponseOptions{
+      status: 200,
+      content_type: static_content_type(target_rel),
+      headers: hdrs[..],
+    },
+  )
 }
 
 fn parse_note_request(arena: *mem.Arena, body: []const u8) NoteRequest {
@@ -3375,21 +3406,11 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  asset_storage := mem.push_array<http.Asset>(arena, MaxStaticAssets)
-  assets := http.Assets{}
-  has_assets := false
-  if eng.web_dir.len > 0 && fs.exists(eng.web_dir) {
-    loaded := http.load_directory(arena, eng.web_dir, asset_storage, 64 * mem.MiB) catch http.Assets{}
-    if loaded.count > 0 {
-      assets = loaded
-      has_assets = true
-    }
-  }
+  has_assets := eng.web_dir.len > 0 && fs.exists(strings.format(arena, "{}/index.html", eng.web_dir))
 
   app := mem.push<ServerApp>(arena)
   app.* = ServerApp{
     eng: eng,
-    assets: assets,
     has_assets: has_assets,
     port: port,
     bind_all: true,
@@ -3560,7 +3581,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
 
   console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
   if has_assets {
-    console.println("serving Solid 2.0 UI from {} ({} assets)", eng.web_dir, assets.count)
+    console.println("serving Solid 2.0 UI on-demand from {}", eng.web_dir)
   } else {
     console.println("UI bundle not found in {}; run `deck run build-web` or `cd web && bun run dev`", eng.web_dir)
   }

@@ -28,8 +28,8 @@ struct TerminalSlot {
   cwd_len: usize,
   term: *pty.Terminal,
   arena: *mem.Arena,
-  // Monotonic byte counter + circular ring buffer for recent scrollback + live streaming.
-  ring: [TermRingSize]u8,
+  // Monotonic byte counter + lazily allocated circular ring buffer (0 bytes when slot unused).
+  ring: []u8,
   total_written: u64,
 }
 
@@ -48,25 +48,26 @@ fn find_terminal_slot_locked(eng: *Engine, id: []const u8) isize {
 }
 
 fn append_terminal_bytes_locked(slot: *TerminalSlot, data: []const u8) {
+  if slot.ring.len == 0 { return }
   for b in data {
-    pos := #cast(usize, slot.total_written % TermRingSize)
+    pos := #cast(usize, slot.total_written % slot.ring.len)
     slot.ring[pos] = b
     slot.total_written += 1
   }
 }
 
 fn read_terminal_range_locked(slot: *const TerminalSlot, cursor: u64, dst: []u8) usize {
-  if slot.total_written <= cursor { return 0 }
+  if slot.ring.len == 0 || slot.total_written <= cursor { return 0 }
   available := slot.total_written - cursor
   start := cursor
-  if available > TermRingSize {
-    start = slot.total_written - TermRingSize
-    available = TermRingSize
+  if available > slot.ring.len {
+    start = slot.total_written - slot.ring.len
+    available = slot.ring.len
   }
   count := #cast(usize, available)
   if count > dst.len { count = dst.len }
   for i in 0..count {
-    pos := #cast(usize, (start + i) % TermRingSize)
+    pos := #cast(usize, (start + i) % slot.ring.len)
     dst[i] = slot.ring[pos]
   }
   return count
@@ -209,6 +210,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   slot.cwd_len = copy_small(slot.cwd_buf[..], cwd)
   slot.term = term
   slot.arena = term_arena
+  slot.ring = mem.push_bytes(term_arena, TermRingSize)
   slot.total_written = 0
   sync.unlock(&eng.term_lock)
 
@@ -283,6 +285,8 @@ fn close_terminal_session(eng: *Engine, id: []const u8) bool {
   slot.active = false
   slot.exited = true
   slot.term = nil
+  empty_ring: []u8
+  slot.ring = empty_ring
   sync.condition_broadcast(&eng.term_cond)
   sync.unlock(&eng.term_lock)
 

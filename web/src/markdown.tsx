@@ -50,7 +50,7 @@ type Segment =
   | { kind: "markdown"; text: string }
   | { kind: "code"; lang: string; text: string; closed: boolean };
 
-const MAX_SEGMENTS_CACHE = 400;
+const MAX_SEGMENTS_CACHE = 100;
 const segmentsCache = new Map<string, Segment[]>();
 
 /**
@@ -131,7 +131,7 @@ function splitSegments(source: string): Segment[] {
   }
   flushProse();
   // Only cache reasonably sized completed/reusable sources so fast streaming doesn't churn the LRU
-  if (source.length <= 65536) {
+  if (source.length <= 24576) {
     if (segmentsCache.size >= MAX_SEGMENTS_CACHE) {
       const oldest = segmentsCache.keys().next().value;
       if (oldest !== undefined) segmentsCache.delete(oldest);
@@ -200,7 +200,7 @@ function escapeHtmlAttr(val: string): string {
     .replace(/>/g, "&gt;");
 }
 
-const MAX_PROSE_CACHE = 600;
+const MAX_PROSE_CACHE = 160;
 const proseHtmlCache = new Map<string, string>();
 
 function renderProseHtml(md: string, linkifyFiles: boolean): string {
@@ -247,7 +247,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean): string {
       return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
     });
   }
-  if (md.length <= 65536) {
+  if (md.length <= 24576) {
     if (proseHtmlCache.size >= MAX_PROSE_CACHE) {
       const oldest = proseHtmlCache.keys().next().value;
       if (oldest !== undefined) proseHtmlCache.delete(oldest);

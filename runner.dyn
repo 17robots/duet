@@ -1190,9 +1190,11 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   cleanup_stale_secret_files(scratch, unix_ms())
   cleanup_stale_cu_screenshots(scratch, unix_ms())
   reap_idle_shared_browser(scratch, unix_ms())
-  // Warm provider & workflow caches on boot so initial /api/bootstrap responds in ~1-2ms.
+  // Warm provider & workflow caches on boot, then immediately release startup scratch pages.
   _ = refresh_providers_cache(eng, scratch)
   _ = list_workflows_cached(eng, scratch)
+  mem.arena_release(scratch)
+  scratch = mem.arena_alloc(0)
   for {
     time.sleep(700 * time.Millisecond)
     tick += 1
@@ -1211,15 +1213,15 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
       reap_idle_shared_browser(scratch, now)
     }
 
-    // 0b. Periodically release peak-sync OS pages from scratch arena & SQLite page cache (~2 min).
-    if tick % 180 == 0 {
+    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).
+    sync_res := sync_active_imported_runs(eng, scratch, tick % 12 == 0, false)
+
+    // 0b. Release peak-sync OS pages immediately after a sync or periodically (~2 min).
+    if sync_res.synced_count > 0 || tick % 180 == 0 {
       mem.arena_release(scratch)
       scratch = mem.arena_alloc(0)
       shrink_db_memory(eng)
     }
-
-    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).
-    _ = sync_active_imported_runs(eng, scratch, tick % 12 == 0, false)
 
     // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2.1s).
     if tick % 3 == 0 {

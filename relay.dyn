@@ -20,6 +20,7 @@ use "std/time"
 
 const MaxRelayMachines: usize = 32
 const MaxRelayPending: usize = 48
+const MaxStaticAssets: usize = 512
 
 // ============================================================
 // BASE64 ENCODER (complements decode_base64 in files.dyn)

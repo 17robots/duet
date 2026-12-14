@@ -19,17 +19,20 @@ struct DcfResolveResult {
 // Runs `dcf json <file> --schema <schema> --resolve` and returns either the
 // resolved JSON document or exact `dcf` schema diagnostics.
 fn resolve_dcf_file(arena: *mem.Arena, file_path: []const u8, schema_path: []const u8) DcfResolveResult {
-  dcf_bin := process.find_executable(arena, "dcf") catch {
+  // Run `dcf` capture in a temporary arena so the 2 MiB capture buffer never bloats long-lived arenas.
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  dcf_bin := process.find_executable(tmp, "dcf") catch {
     return DcfResolveResult{ ok: false, error: "dcf executable not found on PATH" }
   }
   argv: [6][]const u8 = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
-  env := inherit_environment(arena)
+  env := inherit_environment(tmp)
   cap := process.capture(
-    arena,
+    tmp,
     dcf_bin,
     argv[..],
     process.Options{ environment: env, group: true },
-    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 2 * mem.MiB, error_limit: 256 * mem.KiB },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 256 * mem.KiB, error_limit: 64 * mem.KiB },
   ) catch err {
     return DcfResolveResult{ ok: false, error: strings.format(arena, "failed to invoke dcf: {}", err) }
   }
@@ -43,7 +46,7 @@ fn resolve_dcf_file(arena: *mem.Arena, file_path: []const u8, schema_path: []con
     }
     return DcfResolveResult{ ok: false, error: strings.clone(arena, msg) }
   }
-  return DcfResolveResult{ ok: true, json_text: cap.output }
+  return DcfResolveResult{ ok: true, json_text: strings.clone(arena, cap.output) }
 }
 
 fn load_config(arena: *mem.Arena, config_path: []const u8, schema_path: []const u8) DuetConfig!io.IoErr {

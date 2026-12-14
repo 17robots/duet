@@ -948,7 +948,7 @@ export function App() {
       if (overviewMode()) return new Set<string>();
       const cols = activeColumns();
       const out = new Set<string>();
-      if (cols.length <= 10) {
+      if (cols.length <= 4) {
         for (const c of cols) out.add(c.id);
         return out;
       }
@@ -957,14 +957,15 @@ export function App() {
         0,
         cols.findIndex((c) => c.id === fId),
       );
-      for (let i = Math.max(0, fIdx - 3); i <= Math.min(cols.length - 1, fIdx + 3); i++) {
+      // Pre-hydrate focused column + immediate left/right neighbors (0 flicker on glide, ~3x less DOM/GPU tile RAM)
+      for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
         out.add(cols[i].id);
       }
       const container = stripRef;
       if (container && container.clientWidth > 0) {
         const viewW = container.clientWidth;
         const scrollLeft = container.scrollLeft;
-        const margin = Math.max(560, viewW * 0.85);
+        const margin = Math.max(320, viewW * 0.4);
         const minX = scrollLeft - margin;
         const maxX = scrollLeft + viewW + margin;
         const center = scrollLeft + viewW / 2;
@@ -979,7 +980,7 @@ export function App() {
           }
         }
         near.sort((a, b) => a.dist - b.dist);
-        for (const item of near.slice(0, 8)) {
+        for (const item of near.slice(0, 4)) {
           out.add(item.id);
         }
       }
@@ -1412,7 +1413,7 @@ export function App() {
   const inFlightDetails = new Set<string>();
   const pendingRefetchDetails = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
-  const MAX_CACHED_RUN_DETAILS = 28;
+  const MAX_CACHED_RUN_DETAILS = 12;
 
   const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;
