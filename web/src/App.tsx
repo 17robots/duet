@@ -3745,29 +3745,37 @@ export function App() {
     }
     setActiveWorkspace(ws);
     setOverviewMode(false);
+    setZenFocusMode(false);
     setWsMenuOpen(false);
-    void ensureRunDetail(run.id);
+    setWsLibraryOpen(false);
+    void ensureRunDetail(run.id, false);
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
+    let targetColId = "";
     if (existing) {
-      if (existing.collapsed) {
+      targetColId = existing.id;
+      const paneIdx = Math.max(0, existing.runIds.indexOf(run.id));
+      if (existing.collapsed || existing.activePane !== paneIdx) {
         setColumnsByWs((prev) => ({
           ...prev,
-          [ws]: (prev[ws] ?? []).map((c) => (c.id === existing.id ? { ...c, collapsed: false } : c)),
+          [ws]: (prev[ws] ?? []).map((c) =>
+            c.id === existing.id ? { ...c, collapsed: false, activePane: paneIdx } : c,
+          ),
         }));
       }
-      focusColumn(existing.id, ws);
-      return;
+    } else {
+      targetColId = makeColId();
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [ws]: [
+          ...(prev[ws] ?? []),
+          { id: targetColId, runIds: [run.id], activePane: 0, width: appearance().defaultChatWidth },
+        ],
+      }));
     }
-    const newColId = makeColId();
-    setColumnsByWs((prev) => ({
-      ...prev,
-      [ws]: [
-        ...(prev[ws] ?? []),
-        { id: newColId, runIds: [run.id], activePane: 0, width: appearance().defaultChatWidth },
-      ],
-    }));
-    focusColumn(newColId, ws);
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
+    markRunRead(run.id);
+    glideToColumn(targetColId);
   };
 
   const columnPrimaryStatus = (col: NiriColumn): string => {
@@ -5098,10 +5106,20 @@ export function App() {
                     <input
                       type="text"
                       class="ws-create-input"
-                      placeholder="Filter chats in this workspace…"
+                      placeholder="Filter chats… (Enter to open)"
                       value={wsLibraryQuery()}
                       autofocus
                       onInput={(e) => setWsLibraryQuery(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const first = filteredWsLibraryRuns()[0];
+                          if (first) {
+                            e.preventDefault();
+                            setWsLibraryOpen(false);
+                            jumpToRun(first);
+                          }
+                        }
+                      }}
                     />
                   </div>
                   <div class="menu-list ws-library-list">
