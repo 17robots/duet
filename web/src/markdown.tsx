@@ -48,12 +48,21 @@ type Segment =
   | { kind: "markdown"; text: string }
   | { kind: "code"; lang: string; text: string; closed: boolean };
 
+const MAX_SEGMENTS_CACHE = 400;
+const segmentsCache = new Map<string, Segment[]>();
+
 /**
  * Splits text into markdown prose segments and fenced code/diagram blocks so
  * Mermaid diagrams, SVG previews, and syntax-highlighted code blocks can mount
  * as reactive Solid components without clobbering state during live streaming.
  */
 function splitSegments(source: string): Segment[] {
+  const cached = segmentsCache.get(source);
+  if (cached) {
+    segmentsCache.delete(source);
+    segmentsCache.set(source, cached);
+    return cached;
+  }
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const out: Segment[] = [];
   let prose: string[] = [];
@@ -94,13 +103,31 @@ function splitSegments(source: string): Segment[] {
     i += 1;
   }
   flushProse();
+  // Only cache reasonably sized completed/reusable sources so fast streaming doesn't churn the LRU
+  if (source.length <= 65536) {
+    if (segmentsCache.size >= MAX_SEGMENTS_CACHE) {
+      const oldest = segmentsCache.keys().next().value;
+      if (oldest !== undefined) segmentsCache.delete(oldest);
+    }
+    segmentsCache.set(source, out);
+  }
   return out;
 }
 
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
 
+const MAX_PROSE_CACHE = 600;
+const proseHtmlCache = new Map<string, string>();
+
 function renderProseHtml(md: string, linkifyFiles: boolean): string {
+  const key = (linkifyFiles ? "1:" : "0:") + md;
+  const cached = proseHtmlCache.get(key);
+  if (cached !== undefined) {
+    proseHtmlCache.delete(key);
+    proseHtmlCache.set(key, cached);
+    return cached;
+  }
   const raw = marked.parse(md, { async: false }) as string;
   let html = DOMPurify.sanitize(raw, {
     ADD_ATTR: ["target", "rel", "type", "checked", "disabled"],
@@ -114,6 +141,13 @@ function renderProseHtml(md: string, linkifyFiles: boolean): string {
       const lineAttr = m[2] ? ` data-file-line="${m[2]}"` : "";
       return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
     });
+  }
+  if (md.length <= 65536) {
+    if (proseHtmlCache.size >= MAX_PROSE_CACHE) {
+      const oldest = proseHtmlCache.keys().next().value;
+      if (oldest !== undefined) proseHtmlCache.delete(oldest);
+    }
+    proseHtmlCache.set(key, html);
   }
   return html;
 }
@@ -464,29 +498,45 @@ export function RichText(props: {
   };
   return (
     <div class="md-prose">
-      <For each={segments()}>
+      <For each={segments()} keyed={false}>
         {(seg) => {
-          if (seg.kind === "code") {
-            if (seg.lang === "mermaid") {
-              return <MermaidDiagram code={seg.text} closed={seg.closed} />;
-            }
-            if (seg.lang === "svg" && seg.closed) {
-              return <SvgPreview code={seg.text} />;
-            }
-            return (
-              <CodeBlock
-                lang={seg.lang}
-                text={seg.text}
-                onRunInTerminal={props.onRunInTerminal}
-              />
-            );
-          }
+          const codeSeg = () => {
+            const s = seg();
+            return s.kind === "code" ? s : null;
+          };
           return (
-            <div
-              class="md-html"
-              onClick={handleProseClick}
-              innerHTML={renderProseHtml(seg.text, Boolean(props.onOpenFile))}
-            />
+            <Show
+              when={codeSeg()}
+              fallback={
+                <div
+                  class="md-html"
+                  onClick={handleProseClick}
+                  innerHTML={renderProseHtml(seg().text, Boolean(props.onOpenFile))}
+                />
+              }
+            >
+              {(cs) => (
+                <Show
+                  when={cs().lang === "mermaid"}
+                  fallback={
+                    <Show
+                      when={cs().lang === "svg" && cs().closed}
+                      fallback={
+                        <CodeBlock
+                          lang={cs().lang}
+                          text={cs().text}
+                          onRunInTerminal={props.onRunInTerminal}
+                        />
+                      }
+                    >
+                      <SvgPreview code={cs().text} />
+                    </Show>
+                  }
+                >
+                  <MermaidDiagram code={cs().text} closed={cs().closed} />
+                </Show>
+              )}
+            </Show>
           );
         }}
       </For>

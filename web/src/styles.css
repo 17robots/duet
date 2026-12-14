@@ -4004,10 +4004,79 @@ button.msg-att-chip:hover,
   background: rgba(125, 211, 252, 0.06);
 }
 
+.keybind-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.keybind-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.keybind-conflict-summary {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--err, #f87171);
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.28);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+
 .keybind-group {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.key-desc-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.key-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.key-conflict-pill {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--err, #f87171);
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.28);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+
+.keybind-reset-one {
+  width: 22px;
+  height: 23px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.keybind-reset-one:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .keybind-btn {
@@ -4032,6 +4101,12 @@ button.msg-att-chip:hover,
 .keybind-btn.custom {
   border-color: rgba(125, 211, 252, 0.38);
   color: var(--accent);
+}
+
+.keybind-btn.conflict {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.12);
+  color: var(--err, #f87171);
 }
 
 .keybind-btn.recording {
@@ -9332,8 +9407,8 @@ kbd {
 
 /* Keyboard Shortcuts Cheatsheet Overlay (Alt+/) */
 .shortcuts-modal {
-  width: min(860px, calc(100vw - 32px));
-  max-height: min(78vh, 640px);
+  width: min(980px, calc(100vw - 32px));
+  max-height: min(80vh, 660px);
   padding: 16px 18px;
   gap: 14px;
   overflow: hidden;
@@ -9341,8 +9416,8 @@ kbd {
 
 .shortcuts-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
   overflow-y: auto;
   padding-right: 2px;
 }
@@ -10697,6 +10772,8 @@ kbd {
 /* Lightweight Virtualized Thread Shell (offscreen strip columns & Overview cards) */
 .thread-pane.virtual-shell {
   cursor: pointer;
+  content-visibility: auto;
+  contain: layout style paint;
 }
 
 .virtual-shell-body {

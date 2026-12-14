@@ -1,8 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { api } from "./api";
-import { CommandPalette } from "./CommandPalette";
-import { DiffPane } from "./DiffPane";
-import { FilesPane } from "./FilesPane";
 import {
   IconBranch,
   IconCheck,
@@ -23,6 +20,7 @@ import {
 } from "./icons";
 import {
   KEYBIND_DEFS,
+  KEYBIND_GROUPS,
   type KeybindActionId,
   type KeybindMap,
   defaultKeybinds,
@@ -39,13 +37,8 @@ import {
   cleanPromptText,
 } from "./MentionMenu";
 import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./ModelPicker";
-import { PreviewPane } from "./PreviewPane";
-import { ConnectModal } from "./ConnectModal";
-import { ImportModal, type ImportCategory, type ImportInitialSource } from "./ImportModal";
-import { OpenThreadModal } from "./OpenThreadModal";
-import { ComputerUsePane } from "./ComputerUsePane";
-import { ProjectCreatorModal } from "./ProjectCreatorModal";
-import { SettingsModal, type SettingsTabId } from "./SettingsModal";
+import type { ImportCategory, ImportInitialSource } from "./ImportModal";
+import type { SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
 import {
   ALL_WIDTH_PRESETS,
@@ -55,9 +48,21 @@ import {
   loadAppearance,
   saveAndApplyAppearance,
 } from "./themes";
-import { TerminalPane } from "./TerminalPane";
 import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
 import { VoiceInputButton } from "./VoiceInput";
+
+// Lazy-loaded heavy modals & secondary panes to cut initial JS parse/eval roughly in half
+const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
+const DiffPane = lazy(() => import("./DiffPane"), { export: "DiffPane" });
+const FilesPane = lazy(() => import("./FilesPane"), { export: "FilesPane" });
+const PreviewPane = lazy(() => import("./PreviewPane"), { export: "PreviewPane" });
+const ConnectModal = lazy(() => import("./ConnectModal"), { export: "ConnectModal" });
+const ImportModal = lazy(() => import("./ImportModal"), { export: "ImportModal" });
+const OpenThreadModal = lazy(() => import("./OpenThreadModal"), { export: "OpenThreadModal" });
+const ComputerUsePane = lazy(() => import("./ComputerUsePane"), { export: "ComputerUsePane" });
+const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export: "ProjectCreatorModal" });
+const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
+const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
 import {
   importSourceLabel,
   type ColumnWidthPreset,
@@ -834,82 +839,105 @@ export function App() {
 
   // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
   // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
-  const hydratedColIds = createMemo<Set<string>>(() => {
-    void stripScrollTick();
-    if (overviewMode()) return new Set<string>();
-    const cols = activeColumns();
-    const out = new Set<string>();
-    if (cols.length <= 8) {
-      for (const c of cols) out.add(c.id);
-      return out;
-    }
-    const fId = focusedColId();
-    const fIdx = Math.max(
-      0,
-      cols.findIndex((c) => c.id === fId),
-    );
-    for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
-      out.add(cols[i].id);
-    }
-    const container = stripRef;
-    if (container && container.clientWidth > 0) {
-      const viewW = container.clientWidth;
-      const scrollLeft = container.scrollLeft;
-      const margin = Math.max(560, viewW * 0.85);
-      const minX = scrollLeft - margin;
-      const maxX = scrollLeft + viewW + margin;
-      const center = scrollLeft + viewW / 2;
-      const near: Array<{ id: string; dist: number }> = [];
-      for (const c of cols) {
-        const el = colElementRefs.get(c.id);
-        if (!el) continue;
-        const left = el.offsetLeft;
-        const right = left + el.offsetWidth;
-        if (right >= minX && left <= maxX) {
-          near.push({ id: c.id, dist: Math.abs((left + right) / 2 - center) });
+  const hydratedColIds = createMemo<Set<string>>(
+    () => {
+      void stripScrollTick();
+      if (overviewMode()) return new Set<string>();
+      const cols = activeColumns();
+      const out = new Set<string>();
+      if (cols.length <= 8) {
+        for (const c of cols) out.add(c.id);
+        return out;
+      }
+      const fId = focusedColId();
+      const fIdx = Math.max(
+        0,
+        cols.findIndex((c) => c.id === fId),
+      );
+      for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
+        out.add(cols[i].id);
+      }
+      const container = stripRef;
+      if (container && container.clientWidth > 0) {
+        const viewW = container.clientWidth;
+        const scrollLeft = container.scrollLeft;
+        const margin = Math.max(560, viewW * 0.85);
+        const minX = scrollLeft - margin;
+        const maxX = scrollLeft + viewW + margin;
+        const center = scrollLeft + viewW / 2;
+        const near: Array<{ id: string; dist: number }> = [];
+        for (const c of cols) {
+          const el = colElementRefs.get(c.id);
+          if (!el) continue;
+          const left = el.offsetLeft;
+          const right = left + el.offsetWidth;
+          if (right >= minX && left <= maxX) {
+            near.push({ id: c.id, dist: Math.abs((left + right) / 2 - center) });
+          }
+        }
+        near.sort((a, b) => a.dist - b.dist);
+        for (const item of near.slice(0, 8)) {
+          out.add(item.id);
         }
       }
-      near.sort((a, b) => a.dist - b.dist);
-      for (const item of near.slice(0, 8)) {
-        out.add(item.id);
-      }
-    }
-    return out;
-  });
+      return out;
+    },
+    {
+      equals: (a, b) => {
+        if (a.size !== b.size) return false;
+        for (const id of a) {
+          if (!b.has(id)) return false;
+        }
+        return true;
+      },
+    },
+  );
 
   const validWorkflows = createMemo(() => workflows().filter((w) => w.valid));
 
-  // Global status counts across all open & settled threads
-  const globalStatusCounts = createMemo(() => {
-    let running = 0;
-    let approval = 0;
-    let done = 0;
-    let working = 0;
-    let settled = 0;
-    let firstRunning: RunRecord | null = null;
-    let firstApproval: RunRecord | null = null;
-    const seen = new Set<string>();
-    for (const r of runs()) {
-      if (seen.has(r.id) || r.thread_kind === "subagent") continue;
-      seen.add(r.id);
-      if (r.archived) {
-        settled += 1;
-        continue;
+  // Global status counts across all open & settled threads (equality-guarded so streaming chunks don't churn topbar)
+  const globalStatusCounts = createMemo(
+    () => {
+      let running = 0;
+      let approval = 0;
+      let done = 0;
+      let working = 0;
+      let settled = 0;
+      let firstRunning: RunRecord | null = null;
+      let firstApproval: RunRecord | null = null;
+      const seen = new Set<string>();
+      for (const r of runs()) {
+        if (seen.has(r.id) || r.thread_kind === "subagent") continue;
+        seen.add(r.id);
+        if (r.archived) {
+          settled += 1;
+          continue;
+        }
+        working += 1;
+        const liveStatus = detailsMap()[r.id]?.run.status ?? r.status;
+        if (liveStatus === "running") {
+          running += 1;
+          if (!firstRunning) firstRunning = r;
+        } else if (liveStatus === "waiting_approval") {
+          approval += 1;
+          if (!firstApproval) firstApproval = r;
+        } else if (liveStatus === "completed") {
+          done += 1;
+        }
       }
-      working += 1;
-      const liveStatus = detailsMap()[r.id]?.run.status ?? r.status;
-      if (liveStatus === "running") {
-        running += 1;
-        if (!firstRunning) firstRunning = r;
-      } else if (liveStatus === "waiting_approval") {
-        approval += 1;
-        if (!firstApproval) firstApproval = r;
-      } else if (liveStatus === "completed") {
-        done += 1;
-      }
-    }
-    return { running, approval, done, working, settled, firstRunning, firstApproval };
-  });
+      return { running, approval, done, working, settled, firstRunning, firstApproval };
+    },
+    {
+      equals: (a, b) =>
+        a.running === b.running &&
+        a.approval === b.approval &&
+        a.done === b.done &&
+        a.working === b.working &&
+        a.settled === b.settled &&
+        a.firstRunning?.id === b.firstRunning?.id &&
+        a.firstApproval?.id === b.firstApproval?.id,
+    },
+  );
 
   const drawerRuns = createMemo(() => {
     const q = settledSearch().trim().toLowerCase();
@@ -1612,7 +1640,7 @@ export function App() {
       showError("Configure a second available provider to request a cross-model second opinion.");
       return;
     }
-    const parentRec = detailsMap()[parentRunId]?.run ?? runs().find((r) => r.id === parentRunId);
+    const parentRec = detailsMap()[parentRunId]?.run ?? runsById().get(parentRunId);
     const parentTitle = (
       (parentRec?.title || "").trim() ||
       cleanPromptText(parentRec?.prompt || "", "Parent thread")
@@ -1690,7 +1718,7 @@ export function App() {
       return;
     }
     const detail = detailsMap()[resolvedParentId];
-    const runRec = detail?.run ?? runs().find((r) => r.id === resolvedParentId);
+    const runRec = detail?.run ?? runsById().get(resolvedParentId);
     const title = (
       (runRec?.title || "").trim() ||
       cleanPromptText(runRec?.prompt || "", runRec?.workflow_name || "Parent thread")
@@ -1794,26 +1822,53 @@ export function App() {
       return changed ? next : prev;
     });
 
-    const wsSet = new Set(workspaces());
+    const curWs = workspaces();
+    const wsSet = new Set(curWs);
     for (const r of activeRuns) wsSet.add(r.workspace || "main");
     const wsList = ensureHomeAtTop(Array.from(wsSet));
-    setWorkspaces(wsList);
+    if (wsList.length !== curWs.length || wsList.some((w, i) => w !== curWs[i])) {
+      setWorkspaces(wsList);
+    }
 
     let computedCols: Record<string, NiriColumn[]> = {};
     setColumnsByWs((prev) => {
+      let anyChanged = false;
       const next: Record<string, NiriColumn[]> = {};
       for (const ws of wsList) {
-        // Keep drafts, terminals, files/diff/preview views, and non-archived, non-minimized runs.
+        const prevList = prev[ws];
+        if (!prevList) {
+          next[ws] = [];
+          anyChanged = true;
+          continue;
+        }
+        let wsChanged = false;
         const cleanedCols: NiriColumn[] = [];
-        for (const col of prev[ws] ?? []) {
-          const keptIds = col.runIds.filter(
-            (id) => !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id)),
-          );
-          if (keptIds.length > 0) {
-            cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
+        for (const col of prevList) {
+          let colChanged = false;
+          for (const id of col.runIds) {
+            if (minSet.has(id) || (!isVirtualPaneId(id) && !activeIds.has(id))) {
+              colChanged = true;
+              break;
+            }
+          }
+          if (!colChanged) {
+            cleanedCols.push(col);
+          } else {
+            wsChanged = true;
+            const keptIds = col.runIds.filter(
+              (id) => !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id)),
+            );
+            if (keptIds.length > 0) {
+              cleanedCols.push({
+                ...col,
+                runIds: keptIds,
+                activePane: Math.min(col.activePane, keptIds.length - 1),
+              });
+            }
           }
         }
-        next[ws] = cleanedCols;
+        next[ws] = wsChanged ? cleanedCols : prevList;
+        if (wsChanged) anyChanged = true;
       }
       const placed = new Set<string>();
       for (const ws of wsList) {
@@ -1824,22 +1879,28 @@ export function App() {
       // Place ALL non-archived, non-minimized runs (including all imported threads) onto their workspace strip;
       // horizontal viewport virtualization keeps 100+ columns smooth at 60fps.
       const ordered = [...activeRuns].reverse();
+      const addedByWs = new Map<string, NiriColumn[]>();
       for (const r of ordered) {
         if (placed.has(r.id) || minSet.has(r.id)) continue;
         const ws = r.workspace || "main";
-        next[ws] = [
-          ...(next[ws] ?? []),
-          {
-            id: makeColId(),
-            runIds: [r.id],
-            activePane: 0,
-            width: r.thread_kind === "side" ? "narrow" : appearance().defaultChatWidth,
-          },
-        ];
+        const bucket = addedByWs.get(ws) ?? [];
+        bucket.push({
+          id: makeColId(),
+          runIds: [r.id],
+          activePane: 0,
+          width: r.thread_kind === "side" ? "narrow" : appearance().defaultChatWidth,
+        });
+        addedByWs.set(ws, bucket);
         placed.add(r.id);
       }
-      computedCols = next;
-      return next;
+      if (addedByWs.size > 0) {
+        anyChanged = true;
+        for (const [ws, extra] of addedByWs) {
+          next[ws] = [...(next[ws] ?? []), ...extra];
+        }
+      }
+      computedCols = anyChanged ? next : prev;
+      return computedCols;
     });
     return computedCols;
   };
@@ -1863,7 +1924,7 @@ export function App() {
     setMinimizedSideIds((prev) => prev.filter((id) => id !== paneId));
     setSideDockOpen(false);
     // Find which workspace this side chat belongs to (or active workspace for drafts)
-    const runRec = runs().find((r) => r.id === paneId);
+    const runRec = runsById().get(paneId);
     const ws = runRec?.workspace || activeWorkspace();
     ensureWorkspaceRegistered(ws);
     setActiveWorkspace(ws);
@@ -1997,7 +2058,7 @@ export function App() {
   const restoreMinimizedThread = (paneId: string) => {
     setMinimizedThreadIds((prev) => prev.filter((id) => id !== paneId));
     setMinimizedDockOpen(false);
-    const runRec = runs().find((r) => r.id === paneId);
+    const runRec = runsById().get(paneId);
     const ws = runRec?.workspace || activeWorkspace();
     ensureWorkspaceRegistered(ws);
     setActiveWorkspace(ws);
@@ -2048,7 +2109,7 @@ export function App() {
         });
         continue;
       }
-      const r = runs().find((x) => x.id === id);
+      const r = runsById().get(id);
       if (!r || r.archived) continue;
       const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
       out.push({
@@ -2537,11 +2598,11 @@ export function App() {
     () => true,
     () => {
       void loadBootstrap();
-      // Only tick the live duration clock when at least one run is actively running or counting down
+      // Only tick the live duration clock when at least one run is actively running or counting down (1s cadence matches displayed precision)
       const clock = setInterval(() => {
         const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
         if (active) setNowMs(Date.now());
-      }, 500);
+      }, 1000);
 
       const es = new EventSource("/api/stream");
       es.addEventListener("ready", () => setConnected(true));
@@ -2549,6 +2610,58 @@ export function App() {
 
       const pendingRuns = new Set<string>();
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      // Coalesce high-frequency streaming SSE events (~30fps) so 100+ token/sec bursts don't clone events[] on every frame
+      const pendingStreamByRun = new Map<string, EventRecord[]>();
+      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const flushStreamBatch = () => {
+        if (streamFlushTimer) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+        if (pendingStreamByRun.size === 0) return;
+        const batch = Array.from(pendingStreamByRun.entries());
+        pendingStreamByRun.clear();
+        setDetailsMap((prev) => {
+          let nextMap: Record<string, RunDetailResponse> | null = null;
+          for (const [runId, incoming] of batch) {
+            const cur = (nextMap ?? prev)[runId];
+            if (!cur || incoming.length === 0) continue;
+            const lastExistingId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
+            const fresh: EventRecord[] = [];
+            const chunkDeltas = new Map<string, string>();
+            for (const ev of incoming) {
+              if (ev.id <= lastExistingId && cur.events.some((e) => e.id === ev.id)) continue;
+              fresh.push(ev);
+              if (ev.kind === "chunk" && ev.step_id) {
+                chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
+              }
+            }
+            if (fresh.length === 0) continue;
+            const nextEvents = cur.events.concat(fresh);
+            const nextSteps =
+              chunkDeltas.size > 0
+                ? cur.steps.map((s) => {
+                    const delta = chunkDeltas.get(s.step_id);
+                    return delta ? { ...s, output: s.output + delta } : s;
+                  })
+                : cur.steps;
+            if (!nextMap) nextMap = { ...prev };
+            nextMap[runId] = { ...cur, steps: nextSteps, events: nextEvents };
+          }
+          return nextMap ?? prev;
+        });
+      };
+
+      const enqueueStreamEvent = (ev: EventRecord) => {
+        const list = pendingStreamByRun.get(ev.run_id);
+        if (list) list.push(ev);
+        else pendingStreamByRun.set(ev.run_id, [ev]);
+        if (!streamFlushTimer) {
+          streamFlushTimer = setTimeout(flushStreamBatch, 32);
+        }
+      };
+
       const scheduleRefresh = (runId: string) => {
         if (runId) pendingRuns.add(runId);
         if (flushTimer) return;
@@ -2600,20 +2713,7 @@ export function App() {
           if (ev.kind === "device_revoked") {
             return;
           }
-          setDetailsMap((prev) => {
-            const cur = prev[ev.run_id];
-            if (!cur) return prev;
-            if (cur.events.some((e) => e.id === ev.id)) return prev;
-            const nextEvents = [...cur.events, ev];
-            const nextSteps =
-              ev.kind === "chunk" && ev.step_id
-                ? cur.steps.map((s) =>
-                    s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
-                  )
-                : cur.steps;
-            return { ...prev, [ev.run_id]: { ...cur, steps: nextSteps, events: nextEvents } };
-          });
-          // Direct SSE delta patching: skip HTTP refetches for streaming content & activity lines!
+          // Direct SSE delta patching: coalesce high-frequency streaming frames at ~30fps!
           const isStreamingDelta =
             ev.kind === "chunk" ||
             ev.kind === "thought" ||
@@ -2621,9 +2721,22 @@ export function App() {
             ev.kind === "tool" ||
             ev.kind === "info" ||
             ev.kind === "log";
+          if (isStreamingDelta) {
+            enqueueStreamEvent(ev);
+            return;
+          }
+          // Flush any pending streaming tokens before lifecycle events so order stays exact
+          flushStreamBatch();
+          setDetailsMap((prev) => {
+            const cur = prev[ev.run_id];
+            if (!cur) return prev;
+            const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
+            if (ev.id <= lastId && cur.events.some((e) => e.id === ev.id)) return prev;
+            return { ...prev, [ev.run_id]: { ...cur, events: cur.events.concat(ev) } };
+          });
           if (!isStreamingDelta) {
             scheduleRefresh(ev.run_id);
-            const rec = runs().find((r) => r.id === ev.run_id);
+            const rec = runsById().get(ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
 
             // Mark unread when a thread finishes or needs attention while not focused/visible
@@ -2705,7 +2818,7 @@ export function App() {
           setModalOpen((v) => !v);
           return;
         }
-        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "o") {
+        if (matchChord(e, kb.openThread)) {
           e.preventDefault();
           if (openThreadOpen()) setOpenThreadOpen(false);
           else triggerOpenThread("", "all");
@@ -2917,7 +3030,7 @@ export function App() {
         } else if (matchChord(e, kb.openPreview)) {
           e.preventDefault();
           spawnPreviewColumn();
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+        } else if (matchChord(e, kb.openComputerUse)) {
           e.preventDefault();
           spawnComputerColumn();
         } else if (matchChord(e, kb.openSettings)) {
@@ -2986,8 +3099,8 @@ export function App() {
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) expelPane(col.id, paneRunId);
           }
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === "." || e.code === "Period")) {
-          // Alt+. immediately stops the active response in the focused thread
+        } else if (matchChord(e, kb.stopResponse)) {
+          // Stop active response in the focused thread (default Alt+.)
           if (idx >= 0) {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
@@ -3024,6 +3137,7 @@ export function App() {
       return () => {
         clearInterval(clock);
         if (flushTimer) clearTimeout(flushTimer);
+        if (streamFlushTimer) clearTimeout(streamFlushTimer);
         es.close();
         window.removeEventListener("keydown", onKeyDown);
         window.removeEventListener("focus", onWindowFocus);
@@ -3537,7 +3651,7 @@ export function App() {
         return next;
       });
     } else {
-      const rec = detailsMap()[runId]?.run ?? runs().find((r) => r.id === runId);
+      const rec = detailsMap()[runId]?.run ?? runsById().get(runId);
       const tLabel =
         (rec?.title || "").trim() ||
         cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread").slice(0, 42);
@@ -3668,7 +3782,7 @@ export function App() {
       return { ...prev, [ws]: list };
     });
     await refreshRunsAndUsage();
-    const runObj = runs().find((r) => r.id === runId);
+    const runObj = runsById().get(runId);
     const label = (
       (runObj?.title || "").trim() ||
       cleanPromptText(runObj?.prompt || "", "Thread")
@@ -3678,7 +3792,7 @@ export function App() {
       onUndo: () => {
         void api.unarchiveRun(runId).then(async () => {
           await refreshRunsAndUsage();
-          const restored = runs().find((r) => r.id === runId);
+          const restored = runsById().get(runId);
           if (restored) jumpToRun(restored);
         });
       },
@@ -3944,7 +4058,7 @@ export function App() {
         hasPreview = true;
         continue;
       }
-      const st = detailsMap()[rid]?.run.status ?? runs().find((r) => r.id === rid)?.status;
+      const st = detailsMap()[rid]?.run.status ?? runsById().get(rid)?.status;
       if (st === "waiting_approval") return "waiting_approval";
       if (st === "running") hasRunning = true;
       if (st === "completed") hasDone = true;
@@ -3990,7 +4104,7 @@ export function App() {
     }
     if (id.startsWith("diff-")) return { label: "PR & Diff", status: "diff" };
     if (id.startsWith("preview-")) return { label: "Preview", status: "preview" };
-    const r = detailsMap()[id]?.run ?? runs().find((x) => x.id === id);
+    const r = detailsMap()[id]?.run ?? runsById().get(id);
     const label =
       (r?.title || "").trim() ||
       cleanPromptText(r?.prompt || "", r?.workflow_name || "Thread");
@@ -4112,18 +4226,20 @@ export function App() {
                     <Show
                       when={!isComputer()}
                       fallback={
-                        <ComputerUsePane
-                          paneId={rid()}
-                          focused={isFocusedPane()}
-                          overviewMode={overviewMode()}
-                          columnWidth={col().width}
-                          onFocus={() => focusPane(col().id, paneIdx(), ws())}
-                          onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                          onClosePane={() => closePane(col().id, rid(), ws())}
-                          onPreviewImage={(url, name) => setLightboxImage({ url, name })}
-                          onAskAgent={(promptText) => spawnDraftColumn("quick", ws(), promptText)}
-                          onNotify={(msg) => showToast(msg)}
-                        />
+                        <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                          <ComputerUsePane
+                            paneId={rid()}
+                            focused={isFocusedPane()}
+                            overviewMode={overviewMode()}
+                            columnWidth={col().width}
+                            onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                            onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                            onClosePane={() => closePane(col().id, rid(), ws())}
+                            onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                            onAskAgent={(promptText) => spawnDraftColumn("quick", ws(), promptText)}
+                            onNotify={(msg) => showToast(msg)}
+                          />
+                        </Loading>
                       }
                     >
                     <Show
@@ -4131,28 +4247,30 @@ export function App() {
                       fallback={
                         <Show when={previewPanesMap()[rid()]}>
                           {(pinfo) => (
-                            <PreviewPane
-                              initialUrl={pinfo().url}
-                              focused={isFocusedPane()}
-                              zenFocused={isZen}
-                              overviewMode={overviewMode()}
-                              columnWidth={col().width}
-                              isStacked={col().runIds.length > 1}
-                              canConsumeRight={colIndex() < totalCols() - 1}
-                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
-                              onToggleZenFocus={() => {
-                                focusPane(col().id, paneIdx(), ws());
-                                setOverviewMode(false);
-                                setZenFocusMode((v) => !v);
-                              }}
-                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                              onExpel={() => expelPane(col().id, rid(), ws())}
-                              onClosePane={() => {
-                                setZenFocusMode(false);
-                                closePane(col().id, rid(), ws());
-                              }}
-                            />
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <PreviewPane
+                                initialUrl={pinfo().url}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                              />
+                            </Loading>
                           )}
                         </Show>
                       }
@@ -4162,53 +4280,55 @@ export function App() {
                       fallback={
                         <Show when={filesPanesMap()[rid()]}>
                           {(finfo) => (
-                            <FilesPane
-                              dir={finfo().dir}
-                              initialPath={finfo().path}
-                              initialLine={finfo().line}
-                              focused={isFocusedPane()}
-                              zenFocused={isZen}
-                              overviewMode={overviewMode()}
-                              columnWidth={col().width}
-                              isStacked={col().runIds.length > 1}
-                              canConsumeRight={colIndex() < totalCols() - 1}
-                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
-                              onToggleZenFocus={() => {
-                                focusPane(col().id, paneIdx(), ws());
-                                setOverviewMode(false);
-                                setZenFocusMode((v) => !v);
-                              }}
-                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                              onExpel={() => expelPane(col().id, rid(), ws())}
-                              onSpawnChatWithPrompt={(prompt) => {
-                                setZenFocusMode(false);
-                                // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
-                                const wsCols = columnsByWs()[ws()] ?? [];
-                                const targetRunId = wsCols
-                                  .flatMap((c) => c.runIds)
-                                  .find((id) => !isVirtualPaneId(id));
-                                if (targetRunId) {
-                                  void api
-                                    .steerRun(
-                                      targetRunId,
-                                      prompt,
-                                      wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                    )
-                                    .then(() => {
-                                      showToast("Sent diff review comment to active thread");
-                                      void ensureRunDetail(targetRunId);
-                                    })
-                                    .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                } else {
-                                  spawnDraftColumn("quick", ws(), prompt);
-                                }
-                              }}
-                              onClosePane={() => {
-                                setZenFocusMode(false);
-                                closePane(col().id, rid(), ws());
-                              }}
-                            />
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <FilesPane
+                                dir={finfo().dir}
+                                initialPath={finfo().path}
+                                initialLine={finfo().line}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onSpawnChatWithPrompt={(prompt) => {
+                                  setZenFocusMode(false);
+                                  // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
+                                  const wsCols = columnsByWs()[ws()] ?? [];
+                                  const targetRunId = wsCols
+                                    .flatMap((c) => c.runIds)
+                                    .find((id) => !isVirtualPaneId(id));
+                                  if (targetRunId) {
+                                    void api
+                                      .steerRun(
+                                        targetRunId,
+                                        prompt,
+                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                      )
+                                      .then(() => {
+                                        showToast("Sent diff review comment to active thread");
+                                        void ensureRunDetail(targetRunId);
+                                      })
+                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
+                                  } else {
+                                    spawnDraftColumn("quick", ws(), prompt);
+                                  }
+                                }}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                              />
+                            </Loading>
                           )}
                         </Show>
                       }
@@ -4218,51 +4338,53 @@ export function App() {
                       fallback={
                         <Show when={diffPanesMap()[rid()]}>
                           {(dinfo) => (
-                            <DiffPane
-                              dir={dinfo().dir}
-                              focused={isFocusedPane()}
-                              zenFocused={isZen}
-                              overviewMode={overviewMode()}
-                              columnWidth={col().width}
-                              isStacked={col().runIds.length > 1}
-                              canConsumeRight={colIndex() < totalCols() - 1}
-                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
-                              onToggleZenFocus={() => {
-                                focusPane(col().id, paneIdx(), ws());
-                                setOverviewMode(false);
-                                setZenFocusMode((v) => !v);
-                              }}
-                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                              onExpel={() => expelPane(col().id, rid(), ws())}
-                              onSpawnChatWithPrompt={(prompt) => {
-                                setZenFocusMode(false);
-                                // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
-                                const wsCols = columnsByWs()[ws()] ?? [];
-                                const targetRunId = wsCols
-                                  .flatMap((c) => c.runIds)
-                                  .find((id) => !isVirtualPaneId(id));
-                                if (targetRunId) {
-                                  void api
-                                    .steerRun(
-                                      targetRunId,
-                                      prompt,
-                                      wsDefaultModelPref(ws()).provider || defaultProvider(),
-                                    )
-                                    .then(() => {
-                                      showToast("Sent diff review comment to active thread");
-                                      void ensureRunDetail(targetRunId);
-                                    })
-                                    .catch(() => spawnDraftColumn("quick", ws(), prompt));
-                                } else {
-                                  spawnDraftColumn("quick", ws(), prompt);
-                                }
-                              }}
-                              onClosePane={() => {
-                                setZenFocusMode(false);
-                                closePane(col().id, rid(), ws());
-                              }}
-                            />
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <DiffPane
+                                dir={dinfo().dir}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onSpawnChatWithPrompt={(prompt) => {
+                                  setZenFocusMode(false);
+                                  // If an open thread exists in this workspace, steer it directly; otherwise open a draft.
+                                  const wsCols = columnsByWs()[ws()] ?? [];
+                                  const targetRunId = wsCols
+                                    .flatMap((c) => c.runIds)
+                                    .find((id) => !isVirtualPaneId(id));
+                                  if (targetRunId) {
+                                    void api
+                                      .steerRun(
+                                        targetRunId,
+                                        prompt,
+                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                      )
+                                      .then(() => {
+                                        showToast("Sent diff review comment to active thread");
+                                        void ensureRunDetail(targetRunId);
+                                      })
+                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
+                                  } else {
+                                    spawnDraftColumn("quick", ws(), prompt);
+                                  }
+                                }}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                              />
+                            </Loading>
                           )}
                         </Show>
                       }
@@ -4272,36 +4394,38 @@ export function App() {
                       fallback={
                         <Show when={terminalsMap()[rid()]}>
                           {(tinfo) => (
-                            <TerminalPane
-                              info={tinfo()}
-                              focused={isFocusedPane()}
-                              zenFocused={isZen}
-                              overviewMode={overviewMode()}
-                              columnWidth={col().width}
-                              isStacked={col().runIds.length > 1}
-                              canConsumeRight={colIndex() < totalCols() - 1}
-                              onFocus={() => focusPane(col().id, paneIdx(), ws())}
-                              onToggleZenFocus={() => {
-                                focusPane(col().id, paneIdx(), ws());
-                                setOverviewMode(false);
-                                setZenFocusMode((v) => !v);
-                              }}
-                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                              onConsumeRight={() => consumeRightColumn(col().id, ws())}
-                              onExpel={() => expelPane(col().id, rid(), ws())}
-                              onSpawnChatRight={() => {
-                                setZenFocusMode(false);
-                                spawnDraftColumn("quick", ws());
-                              }}
-                              onClosePane={() => {
-                                setZenFocusMode(false);
-                                closePane(col().id, rid(), ws());
-                              }}
-                              onExited={() => {
-                                setZenFocusMode(false);
-                                closePane(col().id, rid(), ws());
-                              }}
-                            />
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <TerminalPane
+                                info={tinfo()}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onSpawnChatRight={() => {
+                                  setZenFocusMode(false);
+                                  spawnDraftColumn("quick", ws());
+                                }}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                                onExited={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                              />
+                            </Loading>
                           )}
                         </Show>
                       }
@@ -4356,7 +4480,7 @@ export function App() {
                                   }
                                   onClick={() => {
                                     if (side().parentRunId) {
-                                      const parent = runs().find((r) => r.id === side().parentRunId);
+                                      const parent = runsById().get(side().parentRunId);
                                       if (parent) jumpToRun(parent);
                                     }
                                   }}
@@ -4669,6 +4793,8 @@ export function App() {
                               </button>
                               <VoiceInputButton
                                 soundEnabled={soundEnabled()}
+                                activeShortcut={isFocusedPane() && !overviewMode()}
+                                shortcutChord={keybinds().toggleVoice}
                                 onTranscript={(txt) =>
                                   setDrafts((p) => ({
                                     ...p,
@@ -4829,6 +4955,7 @@ export function App() {
                     queuedMessages={queuedByRun()[rid()] ?? []}
                     usageSummary={usageSummary()}
                     soundEnabled={soundEnabled()}
+                    keybinds={keybinds()}
                     onRefreshUsage={() =>
                       void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {})
                     }
@@ -4896,11 +5023,11 @@ export function App() {
                     onRestoreSideChat={(sideId) => restoreSideChat(sideId)}
                     onMinimizeSpecificSideChat={(sideId) => minimizeSideChat(sideId, ws())}
                     onJumpToParent={(parentRunId) => {
-                      const parent = runs().find((r) => r.id === parentRunId);
+                      const parent = runsById().get(parentRunId);
                       if (parent) jumpToRun(parent);
                     }}
                     onFoldIntoParent={(parentRunId, summary) => {
-                      const parent = runs().find((r) => r.id === parentRunId);
+                      const parent = runsById().get(parentRunId);
                       const note = `Summary from Side Chat:\n\n${summary.slice(0, 6000)}`;
                       void api
                         .steerRun(parentRunId, note, defaultProvider(), "")
@@ -5416,7 +5543,7 @@ export function App() {
           <button
             type="button"
             class={`chrome-btn open-thread-btn ${openThreadOpen() ? "active" : ""}`}
-            title="Open any thread across workspaces or external apps (Ctrl+O)"
+            title={`Open any thread across workspaces or external apps (${formatChord(keybinds().openThread)})`}
             onClick={(e) => {
               e.stopPropagation();
               setNewMenuOpen(false);
@@ -5428,7 +5555,7 @@ export function App() {
           >
             <IconMessage size={12} />
             <span>Open</span>
-            <span class="kbd subtle">Ctrl+O</span>
+            <span class="kbd subtle">{formatChord(keybinds().openThread)}</span>
           </button>
 
           {/* Sleek Split "+ New" Menu (Chat, Terminal, Files, PR/Diff, Preview, Code Lab) */}
@@ -5477,7 +5604,7 @@ export function App() {
                     <IconMessage size={13} class="menu-ico" />
                     <span class="menu-row-label">Open Thread…</span>
                     <span class="spacer" />
-                    <span class="kbd">Ctrl+O</span>
+                    <span class="kbd">{formatChord(keybinds().openThread)}</span>
                   </button>
                   <button
                     type="button"
@@ -5544,7 +5671,7 @@ export function App() {
                     <IconTerminal size={13} class="menu-ico" />
                     <span class="menu-row-label">Terminal</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+T</span>
+                    <span class="kbd">{formatChord(keybinds().newTerminal)}</span>
                   </button>
                   <button
                     type="button"
@@ -5557,7 +5684,7 @@ export function App() {
                     <IconFolder size={13} class="menu-ico" />
                     <span class="menu-row-label">Files</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+P</span>
+                    <span class="kbd">{formatChord(keybinds().openFiles)}</span>
                   </button>
                   <button
                     type="button"
@@ -5570,7 +5697,7 @@ export function App() {
                     <IconGitPr size={13} class="menu-ico" />
                     <span class="menu-row-label">PR &amp; Diff</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+D</span>
+                    <span class="kbd">{formatChord(keybinds().openDiff)}</span>
                   </button>
                   <button
                     type="button"
@@ -5583,7 +5710,7 @@ export function App() {
                     <IconGlobe size={13} class="menu-ico" />
                     <span class="menu-row-label">Dev Preview</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+V</span>
+                    <span class="kbd">{formatChord(keybinds().openPreview)}</span>
                   </button>
                   <button
                     type="button"
@@ -5596,7 +5723,7 @@ export function App() {
                     <IconSparkles size={13} class="menu-ico" />
                     <span class="menu-row-label">Computer Use</span>
                     <span class="spacer" />
-                    <span class="kbd">Alt+C</span>
+                    <span class="kbd">{formatChord(keybinds().openComputerUse)}</span>
                   </button>
                 </div>
 
@@ -7206,68 +7333,72 @@ export function App() {
         </div>
       </Show>
 
-      <CommandPalette
-        open={modalOpen()}
-        mode={modalMode()}
-        runs={runs()}
-        workflows={workflows()}
-        workspaces={visibleWorkspaces()}
-        onClose={() => setModalOpen(false)}
-        onSelectRun={jumpToRun}
-        onGoHome={() => goHome()}
-        onToggleCollapse={() => {
-          const c = focusedCol();
-          if (c) toggleCollapseColumn(c.id);
-        }}
-        onMinimizeToDock={() => {
-          const c = focusedCol();
-          if (c) {
-            const pid = c.runIds[c.activePane] ?? c.runIds[0];
-            if (pid) minimizeThreadToDock(pid);
-          }
-        }}
-        onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
-        onOpenProjectCreator={() => openProjectCreator("open")}
-        onOpenImport={() => openImportModal()}
-        onOpenThreadPicker={(q, tab) => triggerOpenThread(q ?? "", tab ?? "all")}
-        onOpenConnect={() => setConnectModalOpen(true)}
-        onReopenClosed={() => reopenLastClosed()}
-        onShowShortcuts={() => setShortcutsOpen(true)}
-        onJumpAttention={() => jumpToNextAttention()}
-        onSpawnDraft={(wf, prefill) => {
-          setZenFocusMode(false);
-          spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
-        }}
-        onSpawnSideChat={() => spawnSideChatForRun()}
-        onSpawnTerminal={() => void spawnTerminalColumn()}
-        onSpawnFiles={() => spawnFilesColumn()}
-        onSpawnDiff={() => spawnDiffColumn()}
-        onSpawnPreview={() => spawnPreviewColumn()}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onSwitchWorkspace={(ws) => {
-          ensureWorkspaceRegistered(ws);
-          setActiveWorkspace(ws);
-          setOverviewMode(false);
-          setZenFocusMode(false);
-        }}
-        onToggleOverview={() => {
-          setZenFocusMode(false);
-          setOverviewMode((v) => !v);
-        }}
-        onCycleWidth={() => {
-          const id = focusedColId();
-          if (id) cycleColumnWidth(id);
-        }}
-        onOpenLab={() => {
-          setModalMode("lab");
-          setModalOpen(true);
-        }}
-        onSettleAll={() => void settleAllAction(activeWorkspace())}
-        onOpenSettledDrawer={() => {
-          setSettledTab("settled");
-          setSettledDrawerOpen(true);
-        }}
-      />
+      <Show when={modalOpen()}>
+        <Loading fallback={null}>
+          <CommandPalette
+            open={modalOpen()}
+            mode={modalMode()}
+            runs={runs()}
+            workflows={workflows()}
+            workspaces={visibleWorkspaces()}
+            onClose={() => setModalOpen(false)}
+            onSelectRun={jumpToRun}
+            onGoHome={() => goHome()}
+            onToggleCollapse={() => {
+              const c = focusedCol();
+              if (c) toggleCollapseColumn(c.id);
+            }}
+            onMinimizeToDock={() => {
+              const c = focusedCol();
+              if (c) {
+                const pid = c.runIds[c.activePane] ?? c.runIds[0];
+                if (pid) minimizeThreadToDock(pid);
+              }
+            }}
+            onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
+            onOpenProjectCreator={() => openProjectCreator("open")}
+            onOpenImport={() => openImportModal()}
+            onOpenThreadPicker={(q, tab) => triggerOpenThread(q ?? "", tab ?? "all")}
+            onOpenConnect={() => setConnectModalOpen(true)}
+            onReopenClosed={() => reopenLastClosed()}
+            onShowShortcuts={() => setShortcutsOpen(true)}
+            onJumpAttention={() => jumpToNextAttention()}
+            onSpawnDraft={(wf, prefill) => {
+              setZenFocusMode(false);
+              spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
+            }}
+            onSpawnSideChat={() => spawnSideChatForRun()}
+            onSpawnTerminal={() => void spawnTerminalColumn()}
+            onSpawnFiles={() => spawnFilesColumn()}
+            onSpawnDiff={() => spawnDiffColumn()}
+            onSpawnPreview={() => spawnPreviewColumn()}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onSwitchWorkspace={(ws) => {
+              ensureWorkspaceRegistered(ws);
+              setActiveWorkspace(ws);
+              setOverviewMode(false);
+              setZenFocusMode(false);
+            }}
+            onToggleOverview={() => {
+              setZenFocusMode(false);
+              setOverviewMode((v) => !v);
+            }}
+            onCycleWidth={() => {
+              const id = focusedColId();
+              if (id) cycleColumnWidth(id);
+            }}
+            onOpenLab={() => {
+              setModalMode("lab");
+              setModalOpen(true);
+            }}
+            onSettleAll={() => void settleAllAction(activeWorkspace())}
+            onOpenSettledDrawer={() => {
+              setSettledTab("settled");
+              setSettledDrawerOpen(true);
+            }}
+          />
+        </Loading>
+      </Show>
 
       {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}
       <Show when={shortcutsOpen()}>
@@ -7312,7 +7443,7 @@ export function App() {
             </div>
 
             <div class="shortcuts-grid">
-              {(["Workspaces", "Columns", "Open & Views"] as const).map((grp) => (
+              {KEYBIND_GROUPS.map((grp) => (
                 <div class="shortcuts-col">
                   <div class="shortcuts-col-title">{grp}</div>
                   <div class="shortcuts-list">
@@ -7332,119 +7463,139 @@ export function App() {
         </div>
       </Show>
 
-      <ProjectCreatorModal
-        open={projectCreatorOpen()}
-        initialTab={projectCreatorTab()}
-        workspaces={workspaces()}
-        workspaceDirs={workspaceDirs()}
-        onClose={() => setProjectCreatorOpen(false)}
-        onOpenProject={(name, dir) => createAndSwitchWorkspace(name, dir)}
-        onSwitchWorkspace={(ws) => goToWorkspace(ws)}
-        onOpenImport={() => openImportModal("projects")}
-      />
+      <Show when={projectCreatorOpen()}>
+        <Loading fallback={null}>
+          <ProjectCreatorModal
+            open={projectCreatorOpen()}
+            initialTab={projectCreatorTab()}
+            workspaces={workspaces()}
+            workspaceDirs={workspaceDirs()}
+            onClose={() => setProjectCreatorOpen(false)}
+            onOpenProject={(name, dir) => createAndSwitchWorkspace(name, dir)}
+            onSwitchWorkspace={(ws) => goToWorkspace(ws)}
+            onOpenImport={() => openImportModal("projects")}
+          />
+        </Loading>
+      </Show>
 
-      <ImportModal
-        open={importModalOpen()}
-        initialSource={importModalSource()}
-        initialCategory={importModalCategory()}
-        workspaces={workspaces()}
-        workspaceDirs={workspaceDirs()}
-        activeWorkspace={activeWorkspace()}
-        defaultProvider={defaultProvider()}
-        onClose={() => setImportModalOpen(false)}
-        onImportProjects={(projs) => handleImportProjects(projs)}
-        onThreadsImported={(runsInfo, openInStrip) => handleThreadsImported(runsInfo, openInStrip)}
-        onOpenByExternalRef={(extRef) => openRunByExternalRef(extRef)}
-        onQuickOpenThread={(info) => handleImportAndOpen(info)}
-        onMcpsImported={(count) => {
-          showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
-        }}
-      />
+      <Show when={importModalOpen()}>
+        <Loading fallback={null}>
+          <ImportModal
+            open={importModalOpen()}
+            initialSource={importModalSource()}
+            initialCategory={importModalCategory()}
+            workspaces={workspaces()}
+            workspaceDirs={workspaceDirs()}
+            activeWorkspace={activeWorkspace()}
+            defaultProvider={defaultProvider()}
+            onClose={() => setImportModalOpen(false)}
+            onImportProjects={(projs) => handleImportProjects(projs)}
+            onThreadsImported={(runsInfo, openInStrip) => handleThreadsImported(runsInfo, openInStrip)}
+            onOpenByExternalRef={(extRef) => openRunByExternalRef(extRef)}
+            onQuickOpenThread={(info) => handleImportAndOpen(info)}
+            onMcpsImported={(count) => {
+              showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
+            }}
+          />
+        </Loading>
+      </Show>
 
-      <OpenThreadModal
-        open={openThreadOpen()}
-        initialQuery={openThreadQuery()}
-        initialTab={openThreadTab()}
-        runs={runs()}
-        workspaces={workspaces()}
-        workspaceDirs={workspaceDirs()}
-        activeWorkspace={activeWorkspace()}
-        openRunIds={activeWsOpenRunIds()}
-        onClose={() => setOpenThreadOpen(false)}
-        onOpenRun={(run) => jumpToRun(run)}
-        onStackRun={(run) => openRunStackedBelow(run)}
-        onImportProjects={(projs) => handleImportProjects(projs)}
-        onImportAndOpen={(info) => handleImportAndOpen(info)}
-      />
+      <Show when={openThreadOpen()}>
+        <Loading fallback={null}>
+          <OpenThreadModal
+            open={openThreadOpen()}
+            initialQuery={openThreadQuery()}
+            initialTab={openThreadTab()}
+            runs={runs()}
+            workspaces={workspaces()}
+            workspaceDirs={workspaceDirs()}
+            activeWorkspace={activeWorkspace()}
+            openRunIds={activeWsOpenRunIds()}
+            onClose={() => setOpenThreadOpen(false)}
+            onOpenRun={(run) => jumpToRun(run)}
+            onStackRun={(run) => openRunStackedBelow(run)}
+            onImportProjects={(projs) => handleImportProjects(projs)}
+            onImportAndOpen={(info) => handleImportAndOpen(info)}
+          />
+        </Loading>
+      </Show>
 
-      <ConnectModal
-        open={connectModalOpen()}
-        onClose={() => setConnectModalOpen(false)}
-        onToast={(msg) => showToast(msg)}
-      />
+      <Show when={connectModalOpen()}>
+        <Loading fallback={null}>
+          <ConnectModal
+            open={connectModalOpen()}
+            onClose={() => setConnectModalOpen(false)}
+            onToast={(msg) => showToast(msg)}
+          />
+        </Loading>
+      </Show>
 
-      <SettingsModal
-        open={settingsOpen()}
-        initialTab={settingsTab()}
-        providers={providers()}
-        defaultProvider={defaultProvider()}
-        workspaces={workspaces()}
-        workspaceDirs={workspaceDirs()}
-        keybinds={keybinds()}
-        appearance={appearance()}
-        notifyEnabled={notifyEnabled()}
-        onOpenImport={(cat) => openImportModal(cat)}
-        onUpdateAppearance={(patch) => updateAppearance(patch)}
-        onToggleNotify={(enabled) => {
-          setNotifyEnabled(enabled);
-          localStorage.setItem("duet.notify", enabled ? "1" : "0");
-          if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
-            void Notification.requestPermission();
-          }
-        }}
-        onClose={() => setSettingsOpen(false)}
-        onSetWorkspaceDir={(ws, dir) =>
-          setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
-        }
-        onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
-        onRemoveWorkspace={(ws) => removeWorkspace(ws)}
-        onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
-        onUpdateKeybind={(action, chord) => updateKeybind(action, chord)}
-        onResetKeybinds={() => resetKeybinds()}
-        onConfigReloaded={(defProv, provs) => {
-          setDefaultProvider(defProv);
-          setProviders(provs);
-        }}
-        onOpenSshTerminal={(target, remotePath) =>
-          void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
-        }
-        onRunTerminalCommand={(cmd) =>
-          void spawnTerminalColumn(activeWorkspace(), workspaceDirOf(activeWorkspace()), "", cmd)
-        }
-        onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
-        onApplyWidthToOpenChats={(w) => {
-          applyWidthToOpenChats(w);
-          showToast(`Resized open chats to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`);
-        }}
-        onSettingsChanged={(s) => {
-          setDefaultEffortSetting(s.default_effort || "");
-          setDefaultModeSetting(s.default_mode || "default");
-          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
-          setSoundEnabled(s.sound_enabled !== false);
-          if (s.workspace_presets_json) {
-            try {
-              const p = JSON.parse(s.workspace_presets_json);
-              if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
-            } catch {}
-          }
-          void api
-            .connectionsList()
-            .then((res) =>
-              setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
-            )
-            .catch(() => {});
-        }}
-      />
+      <Show when={settingsOpen()}>
+        <Loading fallback={null}>
+          <SettingsModal
+            open={settingsOpen()}
+            initialTab={settingsTab()}
+            providers={providers()}
+            defaultProvider={defaultProvider()}
+            workspaces={workspaces()}
+            workspaceDirs={workspaceDirs()}
+            keybinds={keybinds()}
+            appearance={appearance()}
+            notifyEnabled={notifyEnabled()}
+            onOpenImport={(cat) => openImportModal(cat)}
+            onUpdateAppearance={(patch) => updateAppearance(patch)}
+            onToggleNotify={(enabled) => {
+              setNotifyEnabled(enabled);
+              localStorage.setItem("duet.notify", enabled ? "1" : "0");
+              if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
+                void Notification.requestPermission();
+              }
+            }}
+            onClose={() => setSettingsOpen(false)}
+            onSetWorkspaceDir={(ws, dir) =>
+              setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
+            }
+            onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
+            onRemoveWorkspace={(ws) => removeWorkspace(ws)}
+            onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
+            onUpdateKeybind={(action, chord) => updateKeybind(action, chord)}
+            onResetKeybinds={() => resetKeybinds()}
+            onConfigReloaded={(defProv, provs) => {
+              setDefaultProvider(defProv);
+              setProviders(provs);
+            }}
+            onOpenSshTerminal={(target, remotePath) =>
+              void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
+            }
+            onRunTerminalCommand={(cmd) =>
+              void spawnTerminalColumn(activeWorkspace(), workspaceDirOf(activeWorkspace()), "", cmd)
+            }
+            onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
+            onApplyWidthToOpenChats={(w) => {
+              applyWidthToOpenChats(w);
+              showToast(`Resized open chats to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`);
+            }}
+            onSettingsChanged={(s) => {
+              setDefaultEffortSetting(s.default_effort || "");
+              setDefaultModeSetting(s.default_mode || "default");
+              setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+              setSoundEnabled(s.sound_enabled !== false);
+              if (s.workspace_presets_json) {
+                try {
+                  const p = JSON.parse(s.workspace_presets_json);
+                  if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
+                } catch {}
+              }
+              void api
+                .connectionsList()
+                .then((res) =>
+                  setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
+                )
+                .catch(() => {});
+            }}
+          />
+        </Loading>
+      </Show>
 
       {/* Image Lightbox Modal */}
       <Show when={lightboxImage()}>

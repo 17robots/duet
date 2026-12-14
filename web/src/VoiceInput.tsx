@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
+import { formatChord, matchChord } from "./keybinds";
 import { IconMic } from "./icons";
 import { playVoiceTick } from "./sound";
 
@@ -66,6 +67,7 @@ export function stopSpeakingReply(): void {
 export interface VoiceInputButtonProps {
   soundEnabled?: boolean;
   activeShortcut?: boolean;
+  shortcutChord?: string;
   onTranscript: (text: string) => void;
   onAutoSend?: (text: string) => void;
   onSpeakToggle?: (enabled: boolean) => void;
@@ -402,13 +404,14 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     else startVoice();
   };
 
-  // Alt+Space shortcut when focused: toggle Codex Voice Mode, Esc cancels while recording
+  // Voice shortcut when focused (default Alt+Space): toggle Codex Voice Mode, Esc cancels while recording
   createEffect(
     () => Boolean(props.activeShortcut),
     (enabled) => {
       if (!enabled) return;
       const onKey = (e: KeyboardEvent) => {
-        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "Space") {
+        const chord = props.shortcutChord || "Alt+Space";
+        if (matchChord(e, chord)) {
           e.preventDefault();
           toggleVoice();
           return;
@@ -446,7 +449,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
           <button
             type="button"
             class="composer-pill quiet voice-btn"
-            title="Codex Voice Mode — Click or Alt+Space (hold to push-to-talk)"
+            title={`Codex Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Space")} (hold to push-to-talk)`}
             onPointerDown={() => {
               holdStartedAt = Date.now();
             }}

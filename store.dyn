@@ -63,7 +63,11 @@ fn init_engine(
   errdefer sqlite.close(db)
 
   schema_buf: [2048]u8
-  try sqlite.execute(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", schema_buf[..])
+  try sqlite.execute(
+    db,
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
+    schema_buf[..],
+  )
   try sqlite.execute(
     db,
     `CREATE TABLE IF NOT EXISTS runs (
@@ -263,6 +267,13 @@ fn init_engine(
     );`,
     schema_buf[..],
   )
+  // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_order ON runs(pinned DESC, created_at DESC);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_external_ref ON runs(external_ref);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace, archived);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_order ON run_steps(run_id, started_at, seq);", schema_buf[..]) catch {}
   // Startup crash recovery: mark any orphaned running runs/steps from a previous server exit as interrupted.
   sqlite.execute(
     db,
@@ -1043,7 +1054,7 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
   rows := mem.push_array<RunRecord>(arena, total)
   prep := sqlite.prepare(
     eng.db,
-    `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
+    `SELECT id, workspace, workflow_name, title, SUBSTR(prompt, 1, 320), status, cwd, session_id, archived,
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,

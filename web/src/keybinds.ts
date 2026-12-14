@@ -31,16 +31,31 @@ export type KeybindActionId =
   | "openFiles"
   | "openDiff"
   | "openPreview"
+  | "openComputerUse"
   | "openLab"
+  | "openThread"
   | "toggleFocus"
   | "toggleOverview"
   | "openPalette"
   | "showShortcuts"
-  | "openSettings";
+  | "openSettings"
+  | "toggleVoice"
+  | "stopResponse"
+  | "prevTurn"
+  | "nextTurn";
+
+export type KeybindGroup = "Workspaces" | "Columns" | "Open & Views" | "Chat & Input";
+
+export const KEYBIND_GROUPS: KeybindGroup[] = [
+  "Workspaces",
+  "Columns",
+  "Open & Views",
+  "Chat & Input",
+];
 
 export interface KeybindMeta {
   id: KeybindActionId;
-  group: "Workspaces" | "Columns" | "Open & Views";
+  group: KeybindGroup;
   label: string;
   defaultChord: string;
 }
@@ -83,12 +98,20 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
   { id: "openPreview", group: "Open & Views", label: "Open Dev Preview", defaultChord: "Alt+V" },
+  { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
   { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+B" },
+  { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
   { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },
   { id: "showShortcuts", group: "Open & Views", label: "Keyboard Shortcuts Cheatsheet", defaultChord: "Alt+/" },
   { id: "openSettings", group: "Open & Views", label: "Open Settings", defaultChord: "Alt+," },
+
+  // Chat & Input
+  { id: "toggleVoice", group: "Chat & Input", label: "Voice Mode (toggle / hold)", defaultChord: "Alt+Space" },
+  { id: "stopResponse", group: "Chat & Input", label: "Stop active agent response", defaultChord: "Alt+." },
+  { id: "prevTurn", group: "Chat & Input", label: "Jump to previous turn", defaultChord: "Alt+Shift+[" },
+  { id: "nextTurn", group: "Chat & Input", label: "Jump to next turn", defaultChord: "Alt+Shift+]" },
 ];
 
 export type KeybindMap = Record<KeybindActionId, string>;
@@ -128,12 +151,20 @@ export function saveKeybinds(map: KeybindMap): void {
   }
 }
 
-function normalizeKeyName(key: string): string {
-  if (key === " ") return "Space";
+function normalizeKeyName(key: string, code?: string): string {
+  if (key === " " || code === "Space") return "Space";
   if (key === "ArrowUp") return "Up";
   if (key === "ArrowDown") return "Down";
   if (key === "ArrowLeft") return "Left";
   if (key === "ArrowRight") return "Right";
+  if (code === "BracketLeft") return "[";
+  if (code === "BracketRight") return "]";
+  if (code === "Period") return ".";
+  if (code === "Comma") return ",";
+  if (code === "Slash") return "/";
+  if (code === "Backquote") return "`";
+  if (code === "Minus") return "-";
+  if (code === "Equal") return "=";
   if (key.length === 1) return key.toUpperCase();
   return key;
 }
@@ -149,10 +180,35 @@ export function eventToChord(e: KeyboardEvent): string | null {
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   // Require at least one modifier (or function key) so normal typing never gets hijacked.
-  const k = normalizeKeyName(e.key);
+  const k = normalizeKeyName(e.key, e.code);
   if (parts.length === 0 && !/^F\d+$/.test(k)) return null;
   parts.push(k);
   return parts.join("+");
+}
+
+/** Returns canonical chord strings that are bound to more than one action. */
+export function findKeybindConflicts(map: KeybindMap): Map<string, KeybindActionId[]> {
+  const buckets = new Map<string, KeybindActionId[]>();
+  for (const def of KEYBIND_DEFS) {
+    const raw = (map[def.id] ?? def.defaultChord).trim();
+    if (!raw) continue;
+    const norm = raw
+      .split("+")
+      .map((t) => t.trim().toLowerCase())
+      .map((t) => (t === "ctrl" || t === "meta" || t === "cmd" ? "mod" : t))
+      .sort()
+      .join("+");
+    const list = buckets.get(norm);
+    if (list) list.push(def.id);
+    else buckets.set(norm, [def.id]);
+  }
+  const conflicts = new Map<string, KeybindActionId[]>();
+  for (const [k, ids] of buckets) {
+    if (ids.length > 1) {
+      for (const id of ids) conflicts.set(id, ids.filter((x) => x !== id));
+    }
+  }
+  return conflicts;
 }
 
 export function matchChord(e: KeyboardEvent, chord: string): boolean {
@@ -187,8 +243,9 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   if (e.altKey !== wantAlt) return false;
   if (e.shiftKey !== wantShift) return false;
 
-  const actualKey = normalizeKeyName(e.key);
+  const actualKey = normalizeKeyName(e.key, e.code);
   if (actualKey.toLowerCase() === keyToken.toLowerCase()) return true;
+  if (keyToken.toLowerCase() === "space" && e.code === "Space") return true;
   // Also match physical KeyA..KeyZ and punctuation codes when Shift/Alt alters e.key on some layouts
   if (keyToken.length === 1 && /^[a-zA-Z]$/.test(keyToken) && e.code === `Key${keyToken.toUpperCase()}`) return true;
   if (keyToken.length === 1 && /^[0-9]$/.test(keyToken) && e.code === `Digit${keyToken}`) return true;

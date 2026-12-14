@@ -24,9 +24,11 @@ import {
 } from "./themes";
 import {
   KEYBIND_DEFS,
+  KEYBIND_GROUPS,
   type KeybindActionId,
   type KeybindMap,
   eventToChord,
+  findKeybindConflicts,
   formatChord,
 } from "./keybinds";
 import type {
@@ -49,12 +51,6 @@ export type SettingsTabId =
   | "connections"
   | "schedules"
   | "keys";
-
-const KEYBIND_GROUPS: Array<"Workspaces" | "Columns" | "Open & Views"> = [
-  "Workspaces",
-  "Columns",
-  "Open & Views",
-];
 
 function ToggleSwitch(props: {
   checked: boolean;
@@ -115,8 +111,10 @@ export function SettingsModal(props: SettingsModalProps) {
   const [wsAddOpen, setWsAddOpen] = createSignal(false);
   const [expandedWsPreset, setExpandedWsPreset] = createSignal<string | null>(null);
 
-  // Keybinds recorder
+  // Keybinds recorder & search filter
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
+  const [keyFilter, setKeyFilter] = createSignal("");
+  const keyConflicts = createMemo(() => findKeybindConflicts(props.keybinds));
 
   // Schedules
   const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
@@ -2740,34 +2738,93 @@ export function SettingsModal(props: SettingsModalProps) {
               {/* Tab 6: Interactive Keybind Recorder */}
               <Show when={tab() === "keys"}>
                 <div class="settings-scroll">
+                  <div class="keybind-toolbar">
+                    <input
+                      type="text"
+                      class="settings-input keybind-search"
+                      placeholder="Filter keybinds by action or key (e.g. voice, turn, Alt+N)…"
+                      value={keyFilter()}
+                      onInput={(e) => setKeyFilter(e.currentTarget.value)}
+                    />
+                    <Show when={keyConflicts().size > 0}>
+                      <span class="keybind-conflict-summary">
+                        {keyConflicts().size} conflicting
+                      </span>
+                    </Show>
+                  </div>
                   <For each={KEYBIND_GROUPS}>
-                    {(group) => (
-                      <div class="keybind-group">
-                        <div class="menu-section-label">{group}</div>
-                        <div class="keys-grid">
-                          <For each={KEYBIND_DEFS.filter((d) => d.group === group)}>
-                            {(def) => {
-                              const isRec = () => recordingId() === def.id;
-                              const chord = () => props.keybinds[def.id] ?? def.defaultChord;
-                              const isCustom = () => chord() !== def.defaultChord;
-                              return (
-                                <div class={`key-row ${isRec() ? "recording" : ""}`}>
-                                  <span class="key-desc">{def.label}</span>
-                                  <button
-                                    type="button"
-                                    class={`keybind-btn ${isRec() ? "recording" : ""} ${isCustom() ? "custom" : ""}`}
-                                    title="Click and press a new key combination"
-                                    onClick={() => setRecordingId(isRec() ? null : def.id)}
-                                  >
-                                    {isRec() ? "Press keys…" : formatChord(chord())}
-                                  </button>
-                                </div>
-                              );
-                            }}
-                          </For>
-                        </div>
-                      </div>
-                    )}
+                    {(group) => {
+                      const items = createMemo(() => {
+                        const q = keyFilter().trim().toLowerCase();
+                        return KEYBIND_DEFS.filter((d) => {
+                          if (d.group !== group) return false;
+                          if (!q) return true;
+                          const ch = (props.keybinds[d.id] ?? d.defaultChord).toLowerCase();
+                          return (
+                            d.label.toLowerCase().includes(q) ||
+                            ch.includes(q) ||
+                            formatChord(ch).toLowerCase().includes(q)
+                          );
+                        });
+                      });
+                      return (
+                        <Show when={items().length > 0}>
+                          <div class="keybind-group">
+                            <div class="menu-section-label">{group}</div>
+                            <div class="keys-grid">
+                              <For each={items()}>
+                                {(def) => {
+                                  const isRec = () => recordingId() === def.id;
+                                  const chord = () => props.keybinds[def.id] ?? def.defaultChord;
+                                  const isCustom = () => chord() !== def.defaultChord;
+                                  const conflictIds = () => keyConflicts().get(def.id) ?? [];
+                                  const hasConflict = () => conflictIds().length > 0;
+                                  return (
+                                    <div
+                                      class={`key-row ${isRec() ? "recording" : ""} ${hasConflict() ? "conflict" : ""}`}
+                                    >
+                                      <div class="key-desc-wrap">
+                                        <span class="key-desc">{def.label}</span>
+                                        <Show when={hasConflict()}>
+                                          <span
+                                            class="key-conflict-pill"
+                                            title={`Conflicts with: ${conflictIds()
+                                              .map((cid) => KEYBIND_DEFS.find((x) => x.id === cid)?.label || cid)
+                                              .join(", ")}`}
+                                          >
+                                            Conflict
+                                          </span>
+                                        </Show>
+                                      </div>
+                                      <div class="key-actions">
+                                        <Show when={isCustom()}>
+                                          <button
+                                            type="button"
+                                            class="keybind-reset-one"
+                                            title={`Reset to default (${formatChord(def.defaultChord)})`}
+                                            onClick={() => props.onUpdateKeybind(def.id, def.defaultChord)}
+                                          >
+                                            ↺
+                                          </button>
+                                        </Show>
+                                        <button
+                                          type="button"
+                                          class={`keybind-btn ${isRec() ? "recording" : ""} ${isCustom() ? "custom" : ""} ${hasConflict() ? "conflict" : ""}`}
+                                          title="Click and press a new key combination"
+                                          onClick={() => setRecordingId(isRec() ? null : def.id)}
+                                        >
+                                          {isRec() ? "Press keys…" : formatChord(chord())}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                }}
+                              </For>
+                            </div>
+                          </div>
+                        </Show>
+                      );
+                    }}
                   </For>
                 </div>
               </Show>

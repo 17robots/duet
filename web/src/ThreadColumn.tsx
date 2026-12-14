@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
 import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
+import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
   type BuiltinSlashCommand,
@@ -322,6 +323,7 @@ export interface ThreadPaneProps {
   queuedMessages?: string[];
   usageSummary?: UsageSummaryResponse | null;
   soundEnabled?: boolean;
+  keybinds?: KeybindMap;
   onRefreshUsage?: () => void;
   onOpenFileRef?: (path: string, line?: number) => void;
   onOpenProjectFiles?: (dir: string) => void;
@@ -860,21 +862,24 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Keyboard turn-by-turn navigation: Alt+[ (previous turn) and Alt+] (next turn)
+  // Keyboard turn-by-turn navigation (default Alt+Shift+[ / Alt+Shift+], customizable in Keybinds)
   createEffect(
     () => props.focused && !props.overviewMode,
     (isFocused) => {
       if (!isFocused) return;
       const onTurnNav = (e: KeyboardEvent) => {
-        if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-        if (e.key !== "[" && e.key !== "]") return;
+        const prevChord = props.keybinds?.prevTurn || "Alt+Shift+[";
+        const nextChord = props.keybinds?.nextTurn || "Alt+Shift+]";
+        const isPrev = matchChord(e, prevChord);
+        const isNext = !isPrev && matchChord(e, nextChord);
+        if (!isPrev && !isNext) return;
         const list = steps();
         if (list.length < 2) return;
         e.preventDefault();
         const curId = activeTurnId() || list[list.length - 1]?.step_id || "";
         let idx = list.findIndex((s) => s.step_id === curId);
         if (idx < 0) idx = list.length - 1;
-        const nextIdx = e.key === "[" ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
+        const nextIdx = isPrev ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
         const target = list[nextIdx];
         if (target) {
           setActiveTurnId(target.step_id);
@@ -1710,7 +1715,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <button
                 type="button"
                 class="icon-btn danger stop-header-btn"
-                title="Stop current response (Alt+.)"
+                title={`Stop current response (${formatChord(props.keybinds?.stopResponse || "Alt+.")})`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setOptimisticMsg(null);
@@ -2966,6 +2971,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <VoiceInputButton
                 soundEnabled={props.soundEnabled}
                 activeShortcut={props.focused && !props.overviewMode}
+                shortcutChord={props.keybinds?.toggleVoice || "Alt+Space"}
                 speakEnabled={speakReplies()}
                 onSpeakToggle={(en) => {
                   setSpeakReplies(en);
@@ -3139,7 +3145,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 <button
                   type="button"
                   class="stop-btn"
-                  title="Stop current response (Alt+.)"
+                  title={`Stop current response (${formatChord(props.keybinds?.stopResponse || "Alt+.")})`}
                   onClick={(e) => {
                     e.stopPropagation();
                     setOptimisticMsg(null);
