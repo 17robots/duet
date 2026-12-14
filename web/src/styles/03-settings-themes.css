@@ -1106,6 +1106,46 @@
   color: #fdba74;
 }
 
+.integ-glyph {
+  width: 22px;
+  height: 18px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text);
+}
+
+.integ-glyph.src-linear {
+  background: rgba(129, 140, 248, 0.2);
+  color: #a5b4fc;
+}
+
+.integ-glyph.src-gitlab {
+  background: rgba(251, 146, 60, 0.2);
+  color: #fdba74;
+}
+
+.integ-glyph.src-jira {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
+.integ-glyph.src-telegram {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.integ-glyph.src-discord {
+  background: rgba(99, 102, 241, 0.22);
+  color: #a5b4fc;
+}
+
 .subagent-body {
   border-top: 1px solid rgba(255, 255, 255, 0.055);
   padding: 11px 12px;

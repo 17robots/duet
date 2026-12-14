@@ -182,10 +182,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
   const [savingPrompt, setSavingPrompt] = createSignal(false);
   const [promptSavedMsg, setPromptSavedMsg] = createSignal("");
-  const [bridgeTesting, setBridgeTesting] = createSignal(false);
-  const [bridgeMsg, setBridgeMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
-  const [trackerTesting, setTrackerTesting] = createSignal(false);
-  const [trackerMsg, setTrackerMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [integBusyId, setIntegBusyId] = createSignal("");
 
   const parsedPresets = createMemo<Record<string, WorkspacePreset>>(() => {
     try {
@@ -216,7 +213,9 @@ export function SettingsModal(props: SettingsModalProps) {
     ssh_available: false,
     tailscale_available: false,
   });
-  const [connFilter, setConnFilter] = createSignal<"all" | "detected" | ConnectionKind>("all");
+  const [connFilter, setConnFilter] = createSignal<"all" | "issues" | "bridges" | "detected" | ConnectionKind>("all");
+  const [editingIntegId, setEditingIntegId] = createSignal("");
+  const [integNote, setIntegNote] = createSignal<Record<string, { ok: boolean; text: string }>>({});
   const [addingConn, setAddingConn] = createSignal(false);
   const [addMenuOpen, setAddMenuOpen] = createSignal(false);
   const [showSystemClis, setShowSystemClis] = createSignal(false);
@@ -609,7 +608,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const filteredConnections = createMemo(() => {
     const f = connFilter();
-    if (f === "detected") return [];
+    if (f === "detected" || f === "issues" || f === "bridges") return [];
     if (f === "all") return connections();
     return connections().filter((c) => c.kind === f);
   });
@@ -630,14 +629,77 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const connCounts = createMemo(() => {
     const all = connections();
+    const s = appSettings();
+    const ghOn = Boolean(tools().gh_available || s.github_token?.trim() || s.github_repos?.trim());
+    const linOn = Boolean(s.linear_api_key?.trim());
+    const glOn = Boolean(s.gitlab_token?.trim());
+    const jrOn = Boolean(s.jira_url?.trim() && s.jira_token?.trim());
+    const tgOn = Boolean(s.telegram_bot_token?.trim());
+    const dcOn = Boolean(s.discord_webhook_url?.trim());
     return {
       provider: builtinProviders().length + all.filter((c) => c.kind === "provider").length,
       mcp: all.filter((c) => c.kind === "mcp").length,
       remote: all.filter((c) => c.kind === "remote").length,
       webhook: all.filter((c) => c.kind === "webhook").length,
+      issues: (ghOn ? 1 : 0) + (linOn ? 1 : 0) + (glOn ? 1 : 0) + (jrOn ? 1 : 0),
+      bridges: (tgOn ? 1 : 0) + (dcOn ? 1 : 0),
       detected: detectedAgents().length + detectedSystemClis().length,
     };
   });
+
+  const setIntegStatus = (id: string, ok: boolean, text: string) => {
+    setIntegNote((prev) => ({ ...prev, [id]: { ok, text } }));
+  };
+
+  const saveIntegrationPatch = async (id: string, patch: Partial<AppSettings>, note = "Saved ✓") => {
+    setIntegBusyId(id);
+    try {
+      await persistAppSettings(patch);
+      setIntegStatus(id, true, note);
+      setEditingIntegId("");
+    } catch (err) {
+      setIntegStatus(id, false, err instanceof Error ? err.message : "Save failed");
+    } finally {
+      setIntegBusyId("");
+    }
+  };
+
+  const syncIssueTracker = async (id: string, patch?: Partial<AppSettings>) => {
+    setIntegBusyId(id);
+    try {
+      if (patch) await persistAppSettings(patch);
+      const res = await api.issuesList();
+      const matched = res.items.filter((it) => (it.source || "github") === id);
+      if (matched.length > 0) {
+        setIntegStatus(id, true, `Synced ${matched.length} open issue(s) ✓`);
+      } else if (res.items.length > 0) {
+        setIntegStatus(id, true, `Connected — 0 open issues for ${id} (${res.items.length} total)`);
+      } else {
+        setIntegStatus(id, !res.error, res.error || "Connected — 0 open issues found");
+      }
+    } catch (err) {
+      setIntegStatus(id, false, err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setIntegBusyId("");
+    }
+  };
+
+  const testMessagingBridge = async (id: string, patch?: Partial<AppSettings>) => {
+    setIntegBusyId(id);
+    try {
+      if (patch) await persistAppSettings(patch);
+      const r = await api.bridgeTest();
+      setIntegStatus(
+        id,
+        r.ok,
+        r.ok ? r.detail || "Test ping delivered ✓" : r.error || "Delivery failed",
+      );
+    } catch (err) {
+      setIntegStatus(id, false, err instanceof Error ? err.message : "Test failed");
+    } finally {
+      setIntegBusyId("");
+    }
+  };
 
   const openAddForm = (kind: ConnectionKind) => {
     resetConnForm();
@@ -1937,6 +1999,8 @@ export function SettingsModal(props: SettingsModalProps) {
                           { id: "mcp", label: "MCP", count: connCounts().mcp },
                           { id: "remote", label: "Remote", count: connCounts().remote },
                           { id: "webhook", label: "Webhooks", count: connCounts().webhook },
+                          { id: "issues", label: "Issues", count: connCounts().issues },
+                          { id: "bridges", label: "Bridges", count: connCounts().bridges },
                           { id: "detected", label: "CLIs", count: connCounts().detected },
                         ] as const
                       ).map((pill) => (
@@ -2764,280 +2828,845 @@ export function SettingsModal(props: SettingsModalProps) {
                         </Show>
                       </div>
                     </Show>
+                  </Show>
 
-                    <div class="settings-section-card" style="margin-top: 14px;">
-                      <div class="menu-section-label" style="margin-bottom: 8px;">
-                        Issue Trackers · GitHub · Linear · GitLab · Jira
+                  {/* Issue Trackers — Slim Hairline List (matching Providers) */}
+                  <Show when={connFilter() === "all" || connFilter() === "issues"}>
+                    <div class="conn-group">
+                      <div class="conn-group-head">
+                        <span>Issue Trackers</span>
+                        <span class="conn-group-meta">Home Inbox · {connCounts().issues}/4 connected</span>
                       </div>
-                      <div class="settings-prov-detail" style="margin-bottom: 10px;">
-                        Connect your issue trackers to surface open issues in the <strong>Home</strong> inbox and hand them to your Conductor in one click. Local git repos with <code>gh</code> CLI work automatically too.
-                      </div>
-                      <div style="display:flex; flex-direction:column; gap:8px;">
-                        <div class="conn-form-row2">
-                          <input
-                            class="settings-path-input slim"
-                            type="password"
-                            placeholder="GitHub PAT (optional — for private API repos)"
-                            value={appSettings().github_token || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, github_token: e.currentTarget.value }))
+                      <div class="conn-list-card">
+                        {/* GitHub */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const hasApi = () => Boolean(s().github_token?.trim() || s().github_repos?.trim());
+                          const isOn = () => Boolean(tools().gh_available || hasApi());
+                          const isEditing = () => editingIntegId() === "github";
+                          const note = () => integNote().github;
+                          const repoCount = () =>
+                            (s().github_repos || "")
+                              .split(/[,\n]/)
+                              .map((x) => x.trim())
+                              .filter(Boolean).length;
+                          const meta = () => {
+                            if (repoCount() > 0) {
+                              return `${repoCount()} API repo(s)${tools().gh_available ? " + local gh CLI" : ""}`;
                             }
-                          />
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="GitHub repos (comma-separated, e.g. org/repo1, org/repo2)"
-                            value={appSettings().github_repos || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, github_repos: e.currentTarget.value }))
-                            }
-                          />
-                        </div>
-                        <div class="conn-form-row2">
-                          <input
-                            class="settings-path-input slim"
-                            type="password"
-                            placeholder="Linear API Key (lin_api_…)"
-                            value={appSettings().linear_api_key || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, linear_api_key: e.currentTarget.value }))
-                            }
-                          />
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="Linear Team Key (optional, e.g. ENG)"
-                            value={appSettings().linear_team_key || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, linear_team_key: e.currentTarget.value }))
-                            }
-                          />
-                        </div>
-                        <div class="conn-form-row2">
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="GitLab URL (default https://gitlab.com)"
-                            value={appSettings().gitlab_url || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, gitlab_url: e.currentTarget.value }))
-                            }
-                          />
-                          <input
-                            class="settings-path-input slim"
-                            type="password"
-                            placeholder="GitLab Personal Access Token (glpat-…)"
-                            value={appSettings().gitlab_token || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, gitlab_token: e.currentTarget.value }))
-                            }
-                          />
-                        </div>
-                        <div class="conn-form-row2">
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="Jira URL (e.g. https://org.atlassian.net)"
-                            value={appSettings().jira_url || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, jira_url: e.currentTarget.value }))
-                            }
-                          />
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="Jira Account Email"
-                            value={appSettings().jira_email || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({ ...s, jira_email: e.currentTarget.value }))
-                            }
-                          />
-                        </div>
-                        <input
-                          class="settings-path-input slim"
-                          type="password"
-                          placeholder="Jira API Token"
-                          value={appSettings().jira_token || ""}
-                          onInput={(e) =>
-                            setAppSettings((s) => ({ ...s, jira_token: e.currentTarget.value }))
-                          }
-                        />
-                        <div style="display:flex; align-items:center; gap:8px;">
-                          <button
-                            type="button"
-                            class="primary-btn"
-                            style="height:28px;padding:0 12px;font-size:11.5px;"
-                            onClick={() => {
-                              setTrackerMsg(null);
-                              void persistAppSettings({
-                                github_token: appSettings().github_token || "",
-                                github_repos: appSettings().github_repos || "",
-                                linear_api_key: appSettings().linear_api_key || "",
-                                linear_team_key: appSettings().linear_team_key || "",
-                                gitlab_url: appSettings().gitlab_url || "https://gitlab.com",
-                                gitlab_token: appSettings().gitlab_token || "",
-                                jira_url: appSettings().jira_url || "",
-                                jira_email: appSettings().jira_email || "",
-                                jira_token: appSettings().jira_token || "",
-                              }).then(() => setTrackerMsg({ ok: true, text: "Tracker settings saved ✓" }));
-                            }}
-                          >
-                            Save Trackers
-                          </button>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            disabled={trackerTesting()}
-                            onClick={() => {
-                              setTrackerTesting(true);
-                              setTrackerMsg(null);
-                              void persistAppSettings({
-                                github_token: appSettings().github_token || "",
-                                github_repos: appSettings().github_repos || "",
-                                linear_api_key: appSettings().linear_api_key || "",
-                                linear_team_key: appSettings().linear_team_key || "",
-                                gitlab_url: appSettings().gitlab_url || "https://gitlab.com",
-                                gitlab_token: appSettings().gitlab_token || "",
-                                jira_url: appSettings().jira_url || "",
-                                jira_email: appSettings().jira_email || "",
-                                jira_token: appSettings().jira_token || "",
-                              })
-                                .then(() => api.issuesList())
-                                .then((r) =>
-                                  setTrackerMsg({
-                                    ok: r.items.length > 0 || !r.error,
-                                    text:
-                                      r.items.length > 0
-                                        ? `Synced ${r.items.length} open issue(s) ✓`
-                                        : r.error || "Connected — 0 open issues found",
-                                  }),
-                                )
-                                .catch((err) =>
-                                  setTrackerMsg({
-                                    ok: false,
-                                    text: err instanceof Error ? err.message : "Sync failed",
-                                  }),
-                                )
-                                .finally(() => setTrackerTesting(false));
-                            }}
-                          >
-                            {trackerTesting() ? "Syncing…" : "Test & Fetch Issues"}
-                          </button>
-                          <Show when={trackerMsg()}>
-                            {(m) => (
-                              <span
-                                style={`font-size:11.5px; color:${m().ok ? "var(--ok)" : "var(--err)"};`}
-                              >
-                                {m().text}
-                              </span>
-                            )}
-                          </Show>
-                        </div>
+                            if (tools().gh_available) return "Local git repos via gh CLI";
+                            return "Not connected";
+                          };
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-github">GH</span>
+                                <strong class="conn-name">GitHub</strong>
+                                <span class="conn-pill">gh CLI + API</span>
+                                <span class="conn-meta" title={meta()}>
+                                  {meta()}
+                                </span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : ""}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "github")}
+                                  >
+                                    {isEditing() ? "Done" : hasApi() ? "Edit" : "Configure"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "github"}
+                                      onClick={() => void syncIssueTracker("github")}
+                                    >
+                                      {integBusyId() === "github" ? "…" : "Sync"}
+                                    </button>
+                                  </Show>
+                                  <Show when={hasApi()}>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Clear GitHub API credentials"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "github",
+                                          { github_token: "", github_repos: "" },
+                                          "Cleared API config",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("github", {
+                                      github_token: s().github_token || "",
+                                      github_repos: s().github_repos || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="conn-form-row2">
+                                    <label class="ws-preset-field">
+                                      <span>Personal Access Token (optional)</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="ghp_… (for private repos or without gh CLI)"
+                                        value={s().github_token || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            github_token: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Repositories (comma-separated)</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="owner/repo1, owner/repo2"
+                                        value={s().github_repos || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            github_repos: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Local workspace git repos with <code>gh</code> CLI are detected automatically.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "github"}
+                                      onClick={() =>
+                                        void syncIssueTracker("github", {
+                                          github_token: s().github_token || "",
+                                          github_repos: s().github_repos || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "github" ? "Syncing…" : "Save & Sync"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Linear */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isOn = () => Boolean(s().linear_api_key?.trim());
+                          const isEditing = () => editingIntegId() === "linear";
+                          const note = () => integNote().linear;
+                          const meta = () =>
+                            isOn()
+                              ? s().linear_team_key?.trim()
+                                ? `Team ${s().linear_team_key!.trim()} · Connected`
+                                : "All teams · Connected"
+                              : "Not connected";
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-linear">LIN</span>
+                                <strong class="conn-name">Linear</strong>
+                                <span class="conn-pill">graphql</span>
+                                <Show when={s().linear_team_key?.trim()}>
+                                  <span class="conn-pill mono">{s().linear_team_key!.trim()}</span>
+                                </Show>
+                                <span class="conn-meta">{meta()}</span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "linear")}
+                                  >
+                                    {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "linear"}
+                                      onClick={() => void syncIssueTracker("linear")}
+                                    >
+                                      {integBusyId() === "linear" ? "…" : "Sync"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Disconnect Linear"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "linear",
+                                          { linear_api_key: "", linear_team_key: "" },
+                                          "Disconnected",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("linear", {
+                                      linear_api_key: s().linear_api_key || "",
+                                      linear_team_key: s().linear_team_key || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="conn-form-row2">
+                                    <label class="ws-preset-field">
+                                      <span>Personal API Key</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="lin_api_…"
+                                        value={s().linear_api_key || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            linear_api_key: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Team Key (optional)</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="e.g. ENG"
+                                        value={s().linear_team_key || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            linear_team_key: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Create a Personal API Key in Linear Settings → Account → API.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "linear"}
+                                      onClick={() =>
+                                        void syncIssueTracker("linear", {
+                                          linear_api_key: s().linear_api_key || "",
+                                          linear_team_key: s().linear_team_key || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "linear" ? "Syncing…" : "Save & Sync"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
+
+                        {/* GitLab */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isOn = () => Boolean(s().gitlab_token?.trim());
+                          const isEditing = () => editingIntegId() === "gitlab";
+                          const note = () => integNote().gitlab;
+                          const host = () =>
+                            (s().gitlab_url || "https://gitlab.com").replace(/^https?:\/\//, "");
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-gitlab">GL</span>
+                                <strong class="conn-name">GitLab</strong>
+                                <span class="conn-pill">rest v4</span>
+                                <span class="conn-meta">
+                                  {isOn() ? `${host()} · Connected` : "Not connected"}
+                                </span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "gitlab")}
+                                  >
+                                    {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "gitlab"}
+                                      onClick={() => void syncIssueTracker("gitlab")}
+                                    >
+                                      {integBusyId() === "gitlab" ? "…" : "Sync"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Disconnect GitLab"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "gitlab",
+                                          { gitlab_token: "" },
+                                          "Disconnected",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("gitlab", {
+                                      gitlab_url: s().gitlab_url || "https://gitlab.com",
+                                      gitlab_token: s().gitlab_token || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="conn-form-row2">
+                                    <label class="ws-preset-field">
+                                      <span>Instance URL</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="https://gitlab.com"
+                                        value={s().gitlab_url || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            gitlab_url: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Personal Access Token</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="glpat-… (read_api scope)"
+                                        value={s().gitlab_token || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            gitlab_token: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Supports gitlab.com or self-hosted instances with <code>read_api</code> scope.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "gitlab"}
+                                      onClick={() =>
+                                        void syncIssueTracker("gitlab", {
+                                          gitlab_url: s().gitlab_url || "https://gitlab.com",
+                                          gitlab_token: s().gitlab_token || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "gitlab" ? "Syncing…" : "Save & Sync"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Jira */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isOn = () => Boolean(s().jira_url?.trim() && s().jira_token?.trim());
+                          const isEditing = () => editingIntegId() === "jira";
+                          const note = () => integNote().jira;
+                          const host = () => (s().jira_url || "").replace(/^https?:\/\//, "");
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-jira">JR</span>
+                                <strong class="conn-name">Jira</strong>
+                                <span class="conn-pill">atlassian</span>
+                                <span class="conn-meta">
+                                  {isOn() ? `${host()} · Connected` : "Not connected"}
+                                </span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "jira")}
+                                  >
+                                    {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "jira"}
+                                      onClick={() => void syncIssueTracker("jira")}
+                                    >
+                                      {integBusyId() === "jira" ? "…" : "Sync"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Disconnect Jira"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "jira",
+                                          { jira_url: "", jira_email: "", jira_token: "" },
+                                          "Disconnected",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("jira", {
+                                      jira_url: s().jira_url || "",
+                                      jira_email: s().jira_email || "",
+                                      jira_token: s().jira_token || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="conn-form-row3">
+                                    <label class="ws-preset-field">
+                                      <span>Site URL</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="https://org.atlassian.net"
+                                        value={s().jira_url || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            jira_url: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Account Email</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="you@company.com"
+                                        value={s().jira_email || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            jira_email: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>API Token</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="Atlassian API token"
+                                        value={s().jira_token || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            jira_token: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Generate an API token at id.atlassian.com/manage-profile/security/api-tokens.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "jira"}
+                                      onClick={() =>
+                                        void syncIssueTracker("jira", {
+                                          jira_url: s().jira_url || "",
+                                          jira_email: s().jira_email || "",
+                                          jira_token: s().jira_token || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "jira" ? "Syncing…" : "Save & Sync"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
+                  </Show>
 
-                    <div class="settings-section-card" style="margin-top: 14px;">
-                      <div class="menu-section-label" style="margin-bottom: 8px;">
-                        Messaging Bridge · Telegram &amp; Discord → Home Conductor
+                  {/* Messaging Bridges — Slim Hairline List (matching Providers) */}
+                  <Show when={connFilter() === "all" || connFilter() === "bridges"}>
+                    <div class="conn-group">
+                      <div class="conn-group-head">
+                        <span>Messaging Bridges</span>
+                        <span class="conn-group-meta">Home Conductor · {connCounts().bridges}/2 connected</span>
                       </div>
-                      <div class="settings-prov-detail" style="margin-bottom: 10px;">
-                        Message your persistent <strong>Home Conductor</strong> from Telegram and receive replies in Telegram or Discord. Zero background load when left empty.
-                      </div>
-                      <div style="display:flex; flex-direction:column; gap:8px;">
-                        <div class="conn-form-row2">
-                          <input
-                            class="settings-path-input slim"
-                            type="password"
-                            placeholder="Telegram Bot Token (from @BotFather)"
-                            value={appSettings().telegram_bot_token || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({
-                                ...s,
-                                telegram_bot_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                          <input
-                            class="settings-path-input slim"
-                            type="text"
-                            placeholder="Allowed Telegram Chat ID (optional — auto-learns first chat)"
-                            value={appSettings().telegram_chat_id || ""}
-                            onInput={(e) =>
-                              setAppSettings((s) => ({
-                                ...s,
-                                telegram_chat_id: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </div>
-                        <input
-                          class="settings-path-input slim"
-                          type="text"
-                          placeholder="Discord Webhook URL (optional reply mirror)"
-                          value={appSettings().discord_webhook_url || ""}
-                          onInput={(e) =>
-                            setAppSettings((s) => ({
-                              ...s,
-                              discord_webhook_url: e.currentTarget.value,
-                            }))
-                          }
-                        />
-                        <div style="display:flex; align-items:center; gap:8px;">
-                          <button
-                            type="button"
-                            class="primary-btn"
-                            style="height:28px;padding:0 12px;font-size:11.5px;"
-                            onClick={() => {
-                              setBridgeMsg(null);
-                              void persistAppSettings({
-                                telegram_bot_token: appSettings().telegram_bot_token || "",
-                                telegram_chat_id: appSettings().telegram_chat_id || "",
-                                discord_webhook_url: appSettings().discord_webhook_url || "",
-                              }).then(() => setBridgeMsg({ ok: true, text: "Bridge settings saved ✓" }));
-                            }}
-                          >
-                            Save Bridge
-                          </button>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            disabled={bridgeTesting()}
-                            onClick={() => {
-                              setBridgeTesting(true);
-                              setBridgeMsg(null);
-                              void persistAppSettings({
-                                telegram_bot_token: appSettings().telegram_bot_token || "",
-                                telegram_chat_id: appSettings().telegram_chat_id || "",
-                                discord_webhook_url: appSettings().discord_webhook_url || "",
-                              })
-                                .then(() => api.bridgeTest())
-                                .then((r) =>
-                                  setBridgeMsg({
-                                    ok: r.ok,
-                                    text: r.ok ? r.detail || "Test ping delivered ✓" : r.error || "Test failed",
-                                  }),
-                                )
-                                .catch((err) =>
-                                  setBridgeMsg({
-                                    ok: false,
-                                    text: err instanceof Error ? err.message : "Test failed",
-                                  }),
-                                )
-                                .finally(() => setBridgeTesting(false));
-                            }}
-                          >
-                            {bridgeTesting() ? "Sending…" : "Send Test Ping"}
-                          </button>
-                          <Show when={bridgeMsg()}>
-                            {(m) => (
-                              <span
-                                style={`font-size:11.5px; color:${m().ok ? "var(--ok)" : "var(--err)"};`}
-                              >
-                                {m().text}
-                              </span>
-                            )}
-                          </Show>
-                        </div>
+                      <div class="conn-list-card">
+                        {/* Telegram */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isOn = () => Boolean(s().telegram_bot_token?.trim());
+                          const isEditing = () => editingIntegId() === "telegram";
+                          const note = () => integNote().telegram;
+                          const meta = () =>
+                            isOn()
+                              ? s().telegram_chat_id?.trim()
+                                ? `Chat ${s().telegram_chat_id!.trim()} · 2-way polling`
+                                : "Auto-locks chat ID on first message"
+                              : "Not connected";
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-telegram">TG</span>
+                                <strong class="conn-name">Telegram</strong>
+                                <span class="conn-pill">2-way bot</span>
+                                <span class="conn-meta">{meta()}</span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "telegram")}
+                                  >
+                                    {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "telegram"}
+                                      onClick={() => void testMessagingBridge("telegram")}
+                                    >
+                                      {integBusyId() === "telegram" ? "…" : "Test"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Disconnect Telegram"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "telegram",
+                                          { telegram_bot_token: "", telegram_chat_id: "" },
+                                          "Disconnected",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("telegram", {
+                                      telegram_bot_token: s().telegram_bot_token || "",
+                                      telegram_chat_id: s().telegram_chat_id || "",
+                                    });
+                                  }}
+                                >
+                                  <div class="conn-form-row2">
+                                    <label class="ws-preset-field">
+                                      <span>Bot Token</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="password"
+                                        placeholder="123456:ABC… (from @BotFather)"
+                                        value={s().telegram_bot_token || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            telegram_bot_token: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                    <label class="ws-preset-field">
+                                      <span>Allowed Chat ID (optional)</span>
+                                      <input
+                                        class="ws-slim-input"
+                                        type="text"
+                                        placeholder="Auto-learns on first message if blank"
+                                        value={s().telegram_chat_id || ""}
+                                        onInput={(e) =>
+                                          setAppSettings((prev) => ({
+                                            ...prev,
+                                            telegram_chat_id: e.currentTarget.value,
+                                          }))
+                                        }
+                                      />
+                                    </label>
+                                  </div>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Messages to your bot steer your persistent Home Conductor and reply back here.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "telegram"}
+                                      onClick={() =>
+                                        void testMessagingBridge("telegram", {
+                                          telegram_bot_token: s().telegram_bot_token || "",
+                                          telegram_chat_id: s().telegram_chat_id || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "telegram" ? "Testing…" : "Save & Test"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Discord */}
+                        {(() => {
+                          const s = () => appSettings();
+                          const isOn = () => Boolean(s().discord_webhook_url?.trim());
+                          const isEditing = () => editingIntegId() === "discord";
+                          const note = () => integNote().discord;
+                          return (
+                            <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+                              <div class="conn-row">
+                                <span class={isOn() ? "t-dot ok" : "t-dot"} />
+                                <span class="integ-glyph src-discord">DC</span>
+                                <strong class="conn-name">Discord</strong>
+                                <span class="conn-pill">webhook</span>
+                                <span class="conn-meta">
+                                  {isOn() ? "Mirrors Home Conductor replies" : "Not connected"}
+                                </span>
+                                <div class="conn-actions">
+                                  <button
+                                    type="button"
+                                    class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
+                                    onClick={() => setEditingIntegId(isEditing() ? "" : "discord")}
+                                  >
+                                    {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
+                                  </button>
+                                  <Show when={isOn()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      disabled={integBusyId() === "discord"}
+                                      onClick={() => void testMessagingBridge("discord")}
+                                    >
+                                      {integBusyId() === "discord" ? "…" : "Test"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="conn-del-btn"
+                                      title="Disconnect Discord"
+                                      onClick={() =>
+                                        void saveIntegrationPatch(
+                                          "discord",
+                                          { discord_webhook_url: "" },
+                                          "Disconnected",
+                                        )
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </Show>
+                                </div>
+                              </div>
+                              <Show when={note()}>
+                                {(n) => (
+                                  <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
+                                )}
+                              </Show>
+                              <Show when={isEditing()}>
+                                <form
+                                  class="prov-edit-drawer"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void saveIntegrationPatch("discord", {
+                                      discord_webhook_url: s().discord_webhook_url || "",
+                                    });
+                                  }}
+                                >
+                                  <label class="ws-preset-field">
+                                    <span>Channel Webhook URL</span>
+                                    <input
+                                      class="ws-slim-input"
+                                      type="text"
+                                      placeholder="https://discord.com/api/webhooks/…"
+                                      value={s().discord_webhook_url || ""}
+                                      onInput={(e) =>
+                                        setAppSettings((prev) => ({
+                                          ...prev,
+                                          discord_webhook_url: e.currentTarget.value,
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <div class="prov-edit-foot">
+                                    <span class="conn-sec-note">
+                                      Posts finished Home Conductor summaries automatically to your Discord channel.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setEditingIntegId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      disabled={integBusyId() === "discord"}
+                                      onClick={() =>
+                                        void testMessagingBridge("discord", {
+                                          discord_webhook_url: s().discord_webhook_url || "",
+                                        })
+                                      }
+                                    >
+                                      {integBusyId() === "discord" ? "Testing…" : "Save & Test"}
+                                    </button>
+                                    <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
+                                      Save
+                                    </button>
+                                  </div>
+                                </form>
+                              </Show>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
                   </Show>
