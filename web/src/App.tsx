@@ -933,7 +933,7 @@ export function App() {
         if (liveStatus === "running") {
           running += 1;
           if (!firstRunning) firstRunning = r;
-        } else if (liveStatus === "waiting_approval") {
+        } else if (liveStatus === "waiting_approval" || liveStatus === "waiting_input") {
           approval += 1;
           if (!firstApproval) firstApproval = r;
         } else if (liveStatus === "completed") {
@@ -2939,6 +2939,7 @@ export function App() {
               (ev.kind === "run_completed" ||
                 ev.kind === "run_failed" ||
                 ev.kind === "approval_needed" ||
+                ev.kind === "prompt_needed" ||
                 ev.kind === "rate_limited")
             ) {
               const curC = focusedCol();
@@ -2956,7 +2957,11 @@ export function App() {
             // Gentle glass completion/attention chimes (Web Audio API)
             if (soundEnabled()) {
               if (ev.kind === "run_completed") playDoneChime();
-              else if (ev.kind === "approval_needed" || ev.kind === "rate_limited") {
+              else if (
+                ev.kind === "approval_needed" ||
+                ev.kind === "prompt_needed" ||
+                ev.kind === "rate_limited"
+              ) {
                 playAttentionChime();
               }
             }

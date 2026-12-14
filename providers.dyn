@@ -1170,6 +1170,8 @@ fn build_duet_host_prompt(
   }
   strings.push(&b, "- Keep responses concise and direct. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
   strings.push(&b, "- Use standard GFM Markdown, fenced code blocks with language tags, and `mermaid` blocks for diagrams.\n")
+  strings.push(&b, "- Interactive HTML visuals (charts, dashboards, UI mockups): render inline via `duet html-render --title \"<title>\" --file <path.html> [--height 520]` or a fenced ` ```html-render ` block. Use theme CSS vars (`--background`, `--foreground`, `--card`, `--border`, `--muted-foreground`, `--accent`, `--chart-1`..`--chart-6`) with transparent page background.\n")
+  strings.push(&b, "- Interactive user questions: when a decision is needed mid-turn, call `duet ask --json '{\"title\":\"...\",\"questions\":[{\"id\":\"q1\",\"type\":\"single|multi|confirm|text|textarea|secret|number\",\"question\":\"...\",\"options\":[\"(Recommended) Option A\",\"Option B\"]}]}'` (blocks until answered and prints JSON) or emit a fenced ` ```duet-ask ` JSON block.\n")
   strings.push(&b, "</duet_context>")
   return strings.bytes(&b)
 }

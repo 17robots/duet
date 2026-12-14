@@ -20,6 +20,7 @@ import type {
   FileTreeEntry,
   GitOverviewResponse,
   HandoffRunResponse,
+  HtmlRenderResponse,
   ImportApplyResponse,
   ImportFileResponse,
   ImportScanResponse,
@@ -40,6 +41,7 @@ import type {
   RemoteSessionResponse,
   RunDetailResponse,
   RunExportResponse,
+  RunPromptRecord,
   RunRecord,
   RunSearchHit,
   SaveConfigResponse,
@@ -306,6 +308,58 @@ export const api = {
     }),
   exportRun: (id: string) =>
     jsonFetch<RunExportResponse>(`/api/runs/${encodeURIComponent(id)}/export`),
+  runHtmlRender: (
+    id: string,
+    payload: { title?: string; html?: string; path?: string; height?: number; step_id?: string },
+  ) =>
+    jsonFetch<HtmlRenderResponse>(`/api/runs/${encodeURIComponent(id)}/html-render`, {
+      method: "POST",
+      body: JSON.stringify({
+        step_id: payload.step_id ?? "",
+        title: payload.title ?? "Interactive HTML",
+        html: payload.html ?? "",
+        path: payload.path ?? "",
+        height: payload.height ?? 480,
+      }),
+    }),
+  runPromptsList: (id: string) =>
+    jsonFetch<RunPromptRecord[]>(`/api/runs/${encodeURIComponent(id)}/prompts`),
+  runPromptCreate: (
+    id: string,
+    payload: {
+      title?: string;
+      description?: string;
+      spec_json: string;
+      is_secret?: boolean;
+      step_id?: string;
+    },
+  ) =>
+    jsonFetch<RunPromptRecord>(`/api/runs/${encodeURIComponent(id)}/prompts`, {
+      method: "POST",
+      body: JSON.stringify({
+        step_id: payload.step_id ?? "",
+        title: payload.title ?? "",
+        description: payload.description ?? "",
+        spec_json: payload.spec_json,
+        is_secret: Boolean(payload.is_secret),
+      }),
+    }),
+  runPromptAnswer: (runId: string, promptId: string, responseJson: string) =>
+    jsonFetch<RunPromptRecord>(
+      `/api/runs/${encodeURIComponent(runId)}/prompts/${encodeURIComponent(promptId)}/answer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ response_json: responseJson }),
+      },
+    ),
+  runPromptDismiss: (runId: string, promptId: string) =>
+    jsonFetch<RunPromptRecord>(
+      `/api/runs/${encodeURIComponent(runId)}/prompts/${encodeURIComponent(promptId)}/dismiss`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    ),
   searchRuns: (q: string) =>
     jsonFetch<RunSearchHit[]>(`/api/runs/search?q=${encodeURIComponent(q)}`),
   usageSummary: () => jsonFetch<UsageSummaryResponse>("/api/usage"),

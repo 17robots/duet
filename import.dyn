@@ -1116,7 +1116,8 @@ fn load_t3_activities_with_db(
             COALESCE(json_extract(payload_json, '$.text'), ''),
             COALESCE(json_extract(payload_json, '$.title'), ''),
             COALESCE(json_extract(payload_json, '$.input'), ''),
-            COALESCE(json_extract(payload_json, '$.toolName'), '')
+            COALESCE(json_extract(payload_json, '$.toolName'), ''),
+            COALESCE(json_extract(payload_json, '$.output'), '')
      FROM (
        SELECT run_id, type, status, updated_at, payload_json, ordinal
        FROM orchestration_v2_projection_turn_items
@@ -1138,6 +1139,7 @@ fn load_t3_activities_with_db(
   if !q_ok { return empty }
   defer sqlite.done(&stmt)
 
+  home := home_dir(arena)
   out := mem.push_array<EventRecord>(arena, 400)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
@@ -1149,6 +1151,7 @@ fn load_t3_activities_with_db(
     p_title := bytes.trim(sqlite.text(arena, &stmt, 5))
     p_input := bytes.trim(sqlite.text(arena, &stmt, 6))
     p_tool := bytes.trim(sqlite.text(arena, &stmt, 7))
+    p_output := bytes.trim(sqlite.text(arena, &stmt, 8))
 
     // Match item's T3 run_id to one of our imported turns
     matched_idx: i64 = -1
@@ -1180,6 +1183,43 @@ fn load_t3_activities_with_db(
         ev_text = "Ran command"
       }
       if ev_text.len > 240 { ev_text = ev_text[..240] }
+    } else if bytes.equal(item_type, "dynamic_tool") && bytes.contains(p_tool, "html_render") && p_output.len > 0 {
+      // Import T3 Code html_render attachments into native Duet interactive HTML cards
+      out_val := json.parse(arena, p_output) catch nil
+      hr := json.object_get(out_val, "htmlRender")
+      att_id := json_str(hr, "attachmentId")
+      hr_title := json_str(hr, "title")
+      if hr_title.len == 0 { hr_title = "Interactive HTML" }
+      hr_h: i64 = 480
+      hv := json.object_get(hr, "height")
+      if hv != nil && hv.text.len > 0 {
+        hr_h = parse.value<i64>(hv.text) catch 480
+      }
+      if hr_h < 120 { hr_h = 480 }
+      if hr_h > 2000 { hr_h = 2000 }
+      if att_id.len > 0 && home.len > 0 {
+        src_html := strings.format(arena, "{}/.t3/userdata/attachments/{}.html", home, att_id)
+        if fs.exists(src_html) {
+          safe_id := sanitize_upload_name(arena, att_id)
+          dest_name := strings.format(arena, "t3_{}.html", safe_id)
+          copied := copy_local_image_to_uploads(arena, src_html, dest_name)
+          if copied.len > 0 {
+            kind = "html_render"
+            ev_text = strings.format(
+              arena,
+              `{{"id":{},"title":{},"url":{},"height":{}}}`,
+              marshal_json_str(arena, safe_id, `""`),
+              marshal_json_str(arena, hr_title, `"Interactive HTML"`),
+              marshal_json_str(arena, strings.format(arena, "/api/uploads/{}", copied), `""`),
+              hr_h,
+            )
+          }
+        }
+      }
+      if ev_text.len == 0 {
+        kind = "tool"
+        ev_text = p_tool
+      }
     } else {
       kind = "tool"
       if p_title.len > 0 {

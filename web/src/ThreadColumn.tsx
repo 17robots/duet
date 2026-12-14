@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
+import { HtmlRenderCard } from "./HtmlRenderCard";
 import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
+import { PromptInputCard } from "./PromptInputCard";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
@@ -24,10 +26,12 @@ import {
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
+  type HtmlRenderEventPayload,
   ProjectContextResponse,
   ProjectVerifyResponse,
   ProviderStatus,
   RunDetailResponse,
+  type RunPromptRecord,
   SettleInfoResponse,
   UsageSummaryResponse,
   VcsShipStatusResponse,
@@ -64,6 +68,7 @@ const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
 export function statusMeta(status: string): { label: string; cls: string; icon: string } {
   if (status === "running") return { label: "Running", cls: "running", icon: "" };
   if (status === "waiting_approval") return { label: "Approval", cls: "warn", icon: "" };
+  if (status === "waiting_input") return { label: "Input", cls: "warn", icon: "?" };
   if (status === "rate_limited") return { label: "Rate Limited", cls: "warn", icon: "⏳" };
   if (status === "completed") return { label: "Done", cls: "ok", icon: "✓" };
   if (status === "failed") return { label: "Failed", cls: "err", icon: "✕" };
@@ -79,7 +84,7 @@ export function statusMeta(status: string): { label: string; cls: string; icon: 
 function statusDotClass(status: string): string {
   if (status === "running") return "t-dot running";
   if (status === "completed") return "t-dot ok";
-  if (status === "waiting_approval" || status === "rate_limited") return "t-dot warn";
+  if (status === "waiting_approval" || status === "waiting_input" || status === "rate_limited") return "t-dot warn";
   if (status === "failed" || status === "rejected" || status === "cancelled") return "t-dot err";
   return "t-dot";
 }
@@ -991,6 +996,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     () =>
       run().status === "running" ||
       run().status === "waiting_approval" ||
+      run().status === "waiting_input" ||
       steps().some((s) => s.status === "running" || s.status === "pending"),
   );
 
@@ -1005,12 +1011,65 @@ export function ThreadPane(props: ThreadPaneProps) {
     const map = new Map<string, EventRecord[]>();
     for (const ev of events()) {
       if (ev.kind === "chunk" || !ev.step_id) continue;
-      if (ev.kind === "step_started" || ev.kind === "step_completed") continue;
+      if (
+        ev.kind === "step_started" ||
+        ev.kind === "step_completed" ||
+        ev.kind === "html_render" ||
+        ev.kind === "prompt_needed" ||
+        ev.kind === "prompt_answered" ||
+        ev.kind === "prompt_dismissed"
+      ) {
+        continue;
+      }
       const list = map.get(ev.step_id) ?? [];
       list.push(ev);
       map.set(ev.step_id, list);
     }
     return map;
+  });
+
+  const htmlRendersByStep = createMemo(() => {
+    const map = new Map<string, HtmlRenderEventPayload[]>();
+    const stepIds = new Set(steps().map((s) => s.step_id));
+    const orphans: HtmlRenderEventPayload[] = [];
+    const seen = new Set<string>();
+    for (const ev of events()) {
+      if (ev.kind !== "html_render") continue;
+      try {
+        const parsed = JSON.parse(ev.text) as HtmlRenderEventPayload;
+        if (!parsed?.url) continue;
+        const dedupeKey = `${ev.step_id || ""}|${parsed.url}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        if (ev.step_id && stepIds.has(ev.step_id)) {
+          const list = map.get(ev.step_id) ?? [];
+          list.push(parsed);
+          map.set(ev.step_id, list);
+        } else {
+          orphans.push(parsed);
+        }
+      } catch {
+        // ignore malformed html_render event
+      }
+    }
+    return { byStep: map, orphans };
+  });
+
+  const promptsByStep = createMemo(() => {
+    const all = props.detail.prompts ?? [];
+    const stepIds = new Set(steps().map((s) => s.step_id));
+    const byStep = new Map<string, RunPromptRecord[]>();
+    const orphans: RunPromptRecord[] = [];
+    for (const p of all) {
+      if (p.step_id && stepIds.has(p.step_id)) {
+        const list = byStep.get(p.step_id) ?? [];
+        list.push(p);
+        byStep.set(p.step_id, list);
+      } else {
+        orphans.push(p);
+      }
+    }
+    return { byStep, orphans };
   });
 
   const primaryTag = createMemo(() => {
@@ -2514,6 +2573,56 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <div class="turn-error">{step().error}</div>
                   </Show>
 
+                  {/* Interactive HTML Renders attached to this turn (duet html-render & T3 Code imports) */}
+                  <Show when={(htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <div class="turn-html-renders">
+                      <For
+                        each={htmlRendersByStep().byStep.get(step().step_id) ?? []}
+                        keyed={(hr) => hr.id || hr.url}
+                      >
+                        {(hr) => (
+                          <HtmlRenderCard
+                            id={hr().id}
+                            title={hr().title}
+                            url={hr().url}
+                            initialHeight={hr().height}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
+                  {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask) */}
+                  <Show when={(promptsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <div class="turn-prompts-stack">
+                      <For
+                        each={promptsByStep().byStep.get(step().step_id) ?? []}
+                        keyed={(p) => p.id}
+                      >
+                        {(prm) => (
+                          <PromptInputCard
+                            title={prm().title}
+                            description={prm().description}
+                            specJson={prm().spec_json}
+                            status={prm().status}
+                            responseJson={prm().response_json}
+                            isSecret={prm().is_secret}
+                            onSubmit={async (ans) => {
+                              await api.runPromptAnswer(
+                                run().id,
+                                prm().id,
+                                JSON.stringify({ answers: ans }),
+                              );
+                            }}
+                            onDismiss={async () => {
+                              await api.runPromptDismiss(run().id, prm().id);
+                            }}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
                   <Show when={step().output}>
                     <div class="turn-output-wrap">
                       <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
@@ -2523,6 +2632,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                           onOpenFile={props.onOpenFileRef}
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
+                          onSubmitInlinePrompt={(formatted) => {
+                            props.onSteer(
+                              formatted,
+                              composerProvider(),
+                              composerModel(),
+                              composerEffort(),
+                              composerMode(),
+                            );
+                          }}
                         />
                       </div>
                       <Show when={!props.overviewMode && step().status !== "running"}>
@@ -2593,6 +2711,48 @@ export function ThreadPane(props: ThreadPaneProps) {
               );
             }}
           </For>
+
+          {/* Orphan / top-level HTML renders & active prompts not bound to a specific step */}
+          <Show when={htmlRendersByStep().orphans.length > 0}>
+            <div class="turn-html-renders">
+              <For each={htmlRendersByStep().orphans} keyed={(hr) => hr.id || hr.url}>
+                {(hr) => (
+                  <HtmlRenderCard
+                    id={hr().id}
+                    title={hr().title}
+                    url={hr().url}
+                    initialHeight={hr().height}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={promptsByStep().orphans.length > 0}>
+            <div class="turn-prompts-stack">
+              <For each={promptsByStep().orphans} keyed={(p) => p.id}>
+                {(prm) => (
+                  <PromptInputCard
+                    title={prm().title}
+                    description={prm().description}
+                    specJson={prm().spec_json}
+                    status={prm().status}
+                    responseJson={prm().response_json}
+                    isSecret={prm().is_secret}
+                    onSubmit={async (ans) => {
+                      await api.runPromptAnswer(
+                        run().id,
+                        prm().id,
+                        JSON.stringify({ answers: ans }),
+                      );
+                    }}
+                    onDismiss={async () => {
+                      await api.runPromptDismiss(run().id, prm().id);
+                    }}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
 
           {/* Instant Optimistic User Message + Thinking Shimmer (zero perceived send lag) */}
           <Show when={optimisticMsg()}>

@@ -551,6 +551,7 @@ fn build_run_detail(eng: *Engine, arena: *mem.Arena, run: RunRecord) RunDetailRe
     steps: get_run_steps(eng, arena, run.id),
     events: get_run_events(eng, arena, run.id, 0, 2000),
     children: children,
+    prompts: list_run_prompts_db(eng, arena, run.id),
   }
 }
 
@@ -912,6 +913,167 @@ fn api_connect_relay_save(response: *http.Response, request: *const http.Request
   try send_json_value<RelayStatusResponse>(response, 200, st)
 }
 
+// ============================================================
+// INTERACTIVE HTML RENDER & MULTI-TYPE AGENT PROMPT ENDPOINTS
+// ============================================================
+fn api_run_html_render(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<HtmlRenderRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  html_src := req.html
+  if html_src.len == 0 && req.path.len > 0 {
+    html_src = fs.read_all(arena, req.path, 2 * mem.MiB) catch {
+      try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
+        ok: false,
+        error: strings.format(arena, "Could not read HTML file: {}", req.path),
+      })
+      return
+    }
+  }
+  if bytes.trim(html_src).len == 0 {
+    try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
+      ok: false,
+      error: "Either html or path is required",
+    })
+    return
+  }
+
+  fs.make_directory_all(".duet/uploads") catch {}
+  rid := strings.format(arena, "html_{}", unix_ms())
+  fname := strings.format(arena, "{}_{}.html", sanitize_upload_name(arena, run_id), rid)
+  dest := strings.format(arena, ".duet/uploads/{}", fname)
+  fs.write_all(dest, html_src) catch {
+    try send_api_error(response, 500, "failed writing html render artifact")
+    return
+  }
+
+  step_id := req.step_id
+  if step_id.len == 0 {
+    steps := get_run_steps(app.eng, arena, run_id)
+    if steps.len > 0 {
+      step_id = steps[steps.len - 1].step_id
+    }
+  }
+  title := bytes.trim(req.title)
+  if title.len == 0 { title = "Interactive HTML" }
+  h := req.height
+  if h < 120 { h = 420 }
+  if h > 2000 { h = 2000 }
+  url := strings.format(arena, "/api/uploads/{}", fname)
+
+  ev_payload := strings.format(
+    arena,
+    `{{"id":{},"title":{},"url":{},"height":{}}}`,
+    marshal_json_str(arena, rid, `""`),
+    marshal_json_str(arena, title, `"Interactive HTML"`),
+    marshal_json_str(arena, url, `""`),
+    h,
+  )
+  emit_event(app.eng, run_id, step_id, "html_render", ev_payload)
+
+  try send_json_value<HtmlRenderResponse>(response, 201, HtmlRenderResponse{
+    ok: true,
+    id: rid,
+    title: title,
+    url: url,
+    height: h,
+    error: "",
+  })
+}
+
+fn api_run_prompts_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  list := list_run_prompts_db(app.eng, arena, run_id)
+  try send_json_value<[]RunPromptRecord>(response, 200, list)
+}
+
+fn api_run_prompts_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<CreatePromptRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  eff := req
+  if eff.step_id.len == 0 {
+    steps := get_run_steps(app.eng, arena, run_id)
+    if steps.len > 0 {
+      eff.step_id = steps[steps.len - 1].step_id
+    }
+  }
+  rec := create_run_prompt_db(app.eng, arena, run_id, &eff)
+  run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
+  if bytes.equal(run.status, "running") {
+    update_run_status(app.eng, run_id, "waiting_input", "", false)
+  }
+  emit_event(app.eng, run_id, eff.step_id, "prompt_needed", rec.title)
+  try send_json_value<RunPromptRecord>(response, 201, rec)
+}
+
+fn api_run_prompt_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  pid := try http.param(request, "pid")
+  rec := get_run_prompt_db(app.eng, arena, run_id, pid)
+  if rec.id.len == 0 {
+    try send_api_error(response, 404, "prompt not found")
+    return
+  }
+  try send_json_value<RunPromptRecord>(response, 200, rec)
+}
+
+fn api_run_prompt_answer(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  pid := try http.param(request, "pid")
+  req := json.unmarshal<AnswerPromptRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  rec := answer_run_prompt_db(app.eng, arena, run_id, pid, "answered", req.response_json)
+  if rec.id.len == 0 {
+    try send_api_error(response, 404, "prompt not found")
+    return
+  }
+  if !has_pending_run_prompts_db(app.eng, run_id) {
+    run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
+    if bytes.equal(run.status, "waiting_input") {
+      update_run_status(app.eng, run_id, "running", "", false)
+    }
+  }
+  emit_event(app.eng, run_id, rec.step_id, "prompt_answered", rec.id)
+  try send_json_value<RunPromptRecord>(response, 200, rec)
+}
+
+fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  pid := try http.param(request, "pid")
+  rec := answer_run_prompt_db(app.eng, arena, run_id, pid, "dismissed", "{}")
+  if rec.id.len == 0 {
+    try send_api_error(response, 404, "prompt not found")
+    return
+  }
+  if !has_pending_run_prompts_db(app.eng, run_id) {
+    run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
+    if bytes.equal(run.status, "waiting_input") {
+      update_run_status(app.eng, run_id, "running", "", false)
+    }
+  }
+  emit_event(app.eng, run_id, rec.step_id, "prompt_dismissed", rec.id)
+  try send_json_value<RunPromptRecord>(response, 200, rec)
+}
+
 fn api_sync_state_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1080,6 +1242,7 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
   else if bytes.ends_with(name, ".webp") { ct = "image/webp" }
   else if bytes.ends_with(name, ".gif") { ct = "image/gif" }
   else if bytes.ends_with(name, ".svg") { ct = "image/svg+xml" }
+  else if bytes.ends_with(name, ".html") || bytes.ends_with(name, ".htm") { ct = "text/html; charset=utf-8" }
   else if bytes.ends_with(name, ".pdf") { ct = "application/pdf" }
   else if bytes.ends_with(name, ".json") { ct = "application/json" }
   else if bytes.ends_with(name, ".txt") || bytes.ends_with(name, ".md") || bytes.ends_with(name, ".log") || bytes.ends_with(name, ".csv") {
@@ -1908,10 +2071,16 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [106]http.Route<ServerApp> = [
+  routes: [112]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
+    http.post<ServerApp>("/api/runs/:id/html-render", api_run_html_render),
+    http.get<ServerApp>("/api/runs/:id/prompts", api_run_prompts_list),
+    http.post<ServerApp>("/api/runs/:id/prompts", api_run_prompts_create),
+    http.get<ServerApp>("/api/runs/:id/prompts/:pid", api_run_prompt_get),
+    http.post<ServerApp>("/api/runs/:id/prompts/:pid/answer", api_run_prompt_answer),
+    http.post<ServerApp>("/api/runs/:id/prompts/:pid/dismiss", api_run_prompt_dismiss),
     http.get<ServerApp>("/api/connect/status", api_connect_status),
     http.post<ServerApp>("/api/connect/pair", api_connect_pair),
     http.post<ServerApp>("/api/connect/claim", api_connect_claim),

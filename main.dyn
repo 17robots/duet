@@ -9,10 +9,12 @@
 
 use "core/bytes"
 use "core/parse"
+use "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
+use "std/net/http"
 use "std/process"
 use "std/thread"
 use "std/thread/posix"
@@ -111,6 +113,8 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--app | --open]")
   console.println("  duet relay [--port 8443] [--secret TOKEN] [--web web/dist]")
+  console.println("  duet html-render --title <t> --file <path.html> [--height 520]")
+  console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"]")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -297,6 +301,281 @@ fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+fn cmd_html_render(arena: *mem.Arena, args: [][]const u8) i32 {
+  run_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
+  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  title: []const u8 = "Interactive HTML"
+  file_path: []const u8 = ""
+  html_inline: []const u8 = ""
+  height: i64 = 480
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--run") && i + 1 < args.len {
+      run_id = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+      base_url = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--title") && i + 1 < args.len {
+      title = args[i + 1]
+      i += 2
+    } else if (bytes.equal(a, "--file") || bytes.equal(a, "--path") || bytes.equal(a, "-f")) && i + 1 < args.len {
+      file_path = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--html") && i + 1 < args.len {
+      html_inline = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--height") && i + 1 < args.len {
+      h := parse.value<i64>(args[i + 1]) catch 480
+      if h >= 120 && h <= 2000 { height = h }
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  if run_id.len == 0 {
+    console.eprintln("duet html-render: --run or DUET_RUN_ID is required")
+    return 2
+  }
+  if html_inline.len == 0 && file_path.len > 0 {
+    html_inline = fs.read_all(arena, file_path, 2 * mem.MiB) catch {
+      console.eprintln("duet html-render: could not read {}", file_path)
+      return 1
+    }
+  }
+  if bytes.trim(html_inline).len == 0 {
+    console.eprintln("duet html-render: --file or --html is required")
+    return 2
+  }
+
+  req_body := json.marshal<HtmlRenderRequest>(arena, HtmlRenderRequest{
+    title: title,
+    html: html_inline,
+    path: file_path,
+    height: height,
+  }) catch {
+    console.eprintln("duet html-render: failed to encode request")
+    return 1
+  }
+  url := strings.format(arena, "{}/api/runs/{}/html-render", trim_trailing_slash(base_url), run_id)
+  pool := http.ClientPool{ timeout_ns: 15 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+    console.eprintln("duet html-render: HTTP error: {}", err)
+    return 1
+  }
+  if resp.status >= 300 {
+    console.eprintln("duet html-render: server returned {}: {}", resp.status, resp.body)
+    return 1
+  }
+  console.println("{}", resp.body)
+  return 0
+}
+
+fn build_shorthand_ask_spec(
+  arena: *mem.Arena,
+  question: []const u8,
+  qtype: []const u8,
+  options_csv: []const u8,
+  placeholder: []const u8,
+) []const u8 {
+  eff_type := qtype
+  if eff_type.len == 0 {
+    if options_csv.len > 0 { eff_type = "single" } else { eff_type = "text" }
+  }
+  b := strings.make_builder(arena, 512)
+  strings.push(&b, `{"questions":[{"id":"q1","type":`)
+  strings.push(&b, marshal_json_str(arena, eff_type, `"text"`))
+  strings.push(&b, `,"question":`)
+  strings.push(&b, marshal_json_str(arena, question, `"Please answer"`))
+  if placeholder.len > 0 {
+    strings.push(&b, `,"placeholder":`)
+    strings.push(&b, marshal_json_str(arena, placeholder, `""`))
+  }
+  if options_csv.len > 0 {
+    strings.push(&b, `,"options":[`)
+    pos: usize = 0
+    first := true
+    for pos <= options_csv.len {
+      next_comma := options_csv.len
+      k := pos
+      for k < options_csv.len {
+        if options_csv[k] == ',' {
+          next_comma = k
+          break
+        }
+        k += 1
+      }
+      tok := bytes.trim(options_csv[pos..next_comma])
+      if tok.len > 0 {
+        if !first { strings.push_byte(&b, ',') }
+        first = false
+        strings.push(&b, marshal_json_str(arena, tok, `""`))
+      }
+      if next_comma >= options_csv.len { break }
+      pos = next_comma + 1
+    }
+    strings.push(&b, `],"allowOther":true`)
+  }
+  strings.push(&b, `}]}`)
+  return strings.bytes(&b)
+}
+
+fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
+  run_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
+  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  title: []const u8 = ""
+  description: []const u8 = ""
+  spec_json: []const u8 = ""
+  spec_file: []const u8 = ""
+  question: []const u8 = ""
+  qtype: []const u8 = ""
+  options_csv: []const u8 = ""
+  placeholder: []const u8 = ""
+  is_secret := false
+  timeout_sec: i64 = 600
+
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--run") && i + 1 < args.len {
+      run_id = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+      base_url = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--json") && i + 1 < args.len {
+      spec_json = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--file") && i + 1 < args.len {
+      spec_file = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--title") && i + 1 < args.len {
+      title = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--description") && i + 1 < args.len {
+      description = args[i + 1]
+      i += 2
+    } else if (bytes.equal(a, "--question") || bytes.equal(a, "-q")) && i + 1 < args.len {
+      question = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--type") && i + 1 < args.len {
+      qtype = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--options") && i + 1 < args.len {
+      options_csv = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--placeholder") && i + 1 < args.len {
+      placeholder = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--multi") {
+      qtype = "multi"
+      i += 1
+    } else if bytes.equal(a, "--confirm") {
+      qtype = "confirm"
+      i += 1
+    } else if bytes.equal(a, "--secret") {
+      is_secret = true
+      if qtype.len == 0 { qtype = "secret" }
+      i += 1
+    } else if bytes.equal(a, "--timeout") && i + 1 < args.len {
+      t := parse.value<i64>(args[i + 1]) catch 600
+      if t >= 5 && t <= 3600 { timeout_sec = t }
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  if run_id.len == 0 {
+    console.eprintln("duet ask: --run or DUET_RUN_ID is required")
+    return 2
+  }
+  if spec_json.len == 0 && spec_file.len > 0 {
+    spec_json = fs.read_all(arena, spec_file, 256 * mem.KiB) catch {
+      console.eprintln("duet ask: could not read {}", spec_file)
+      return 1
+    }
+  }
+  if spec_json.len == 0 {
+    if question.len == 0 {
+      console.eprintln("duet ask: provide --json '<spec>' or --question '<prompt>'")
+      return 2
+    }
+    spec_json = build_shorthand_ask_spec(arena, question, qtype, options_csv, placeholder)
+  }
+  if title.len == 0 {
+    parsed := json.parse(arena, spec_json) catch nil
+    if parsed != nil && json.is_object(parsed) {
+      t := json_str(parsed, "title")
+      if t.len > 0 { title = t }
+      d := json_str(parsed, "description")
+      if description.len == 0 && d.len > 0 { description = d }
+      if bytes.contains(spec_json, `"secret"`) { is_secret = true }
+    }
+  }
+  if title.len == 0 {
+    if question.len > 0 { title = question } else { title = "Input Needed" }
+  }
+
+  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+    title: title,
+    description: description,
+    spec_json: spec_json,
+    is_secret: is_secret,
+  }) catch {
+    console.eprintln("duet ask: failed to encode request")
+    return 1
+  }
+  create_url := strings.format(arena, "{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
+  pool := http.ClientPool{ timeout_ns: 10 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], req_body, 0) catch err {
+    console.eprintln("duet ask: failed contacting duet server: {}", err)
+    return 1
+  }
+  if c_resp.status >= 300 {
+    console.eprintln("duet ask: server returned {}: {}", c_resp.status, c_resp.body)
+    return 1
+  }
+  created := json.unmarshal<RunPromptRecord>(arena, c_resp.body) catch {
+    console.eprintln("duet ask: invalid server response")
+    return 1
+  }
+
+  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
+  deadline := unix_ms() + timeout_sec * 1000
+  poll_arena := mem.arena_alloc(0)
+  defer mem.arena_release(poll_arena)
+  no_hdrs: []http.Header
+  for unix_ms() < deadline {
+    mem.arena_reset(poll_arena)
+    p_resp := http.client_fetch(poll_arena, &pool, poll_url, "GET", no_hdrs, "", 0) catch {
+      time.sleep(300 * time.Millisecond)
+      continue
+    }
+    if p_resp.status == 200 {
+      cur := json.unmarshal<RunPromptRecord>(poll_arena, p_resp.body) catch {
+        time.sleep(250 * time.Millisecond)
+        continue
+      }
+      if bytes.equal(cur.status, "answered") {
+        console.println("{}", cur.response_json)
+        return 0
+      }
+      if bytes.equal(cur.status, "dismissed") {
+        console.println("{}", `{"dismissed":true}`)
+        return 3
+      }
+    }
+    time.sleep(250 * time.Millisecond)
+  }
+  console.eprintln("duet ask: timed out waiting for user response")
+  return 4
+}
+
 fn main() i32 {
   program := process.start()
   arena := mem.arena_alloc(0)
@@ -357,6 +636,12 @@ fn main() i32 {
       return 1
     }
     return 0
+  }
+  if bytes.equal(sub, "html-render") {
+    return cmd_html_render(arena, program.args[2..])
+  }
+  if bytes.equal(sub, "ask") {
+    return cmd_ask(arena, program.args[2..])
   }
 
   eng := init_engine(

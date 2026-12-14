@@ -204,6 +204,7 @@ struct RunDetailResponse {
   steps: []StepRecord,
   events: []EventRecord,
   children: []SubagentSummary,
+  prompts: []RunPromptRecord,
 }
 
 struct BootstrapResponse {
@@ -1204,4 +1205,50 @@ struct RemoteSessionResponse {
   url: []const u8,
   token: []const u8,
   error: []const u8,
+}
+
+// ============================================================
+// INTERACTIVE HTML RENDERS & MULTI-TYPE AGENT PROMPT INPUTS
+// ============================================================
+struct HtmlRenderRequest {
+  step_id: []const u8,
+  title: []const u8,
+  html: []const u8,
+  path: []const u8,
+  height: i64,
+}
+
+struct HtmlRenderResponse {
+  ok: bool,
+  id: []const u8,
+  title: []const u8,
+  url: []const u8,
+  height: i64,
+  error: []const u8,
+}
+
+struct RunPromptRecord {
+  id: []const u8,
+  run_id: []const u8,
+  step_id: []const u8,
+  title: []const u8,
+  description: []const u8,
+  spec_json: []const u8,
+  status: []const u8,
+  response_json: []const u8,
+  is_secret: bool,
+  created_at: i64,
+  answered_at: i64,
+}
+
+struct CreatePromptRequest {
+  step_id: []const u8,
+  title: []const u8,
+  description: []const u8,
+  spec_json: []const u8,
+  is_secret: bool,
+}
+
+struct AnswerPromptRequest {
+  response_json: []const u8,
 }

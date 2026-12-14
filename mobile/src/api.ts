@@ -9,6 +9,7 @@ import type {
   PairedHost,
   PrListResponse,
   RunDetailResponse,
+  RunPromptRecord,
   RunRecord,
   SyncStatePayload,
   TerminalInfo,
@@ -205,6 +206,24 @@ export const duetApi = {
     hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  answerPrompt: (host: PairedHost, runId: string, promptId: string, responseJson: string) =>
+    hostFetch<RunPromptRecord>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/prompts/${encodeURIComponent(promptId)}/answer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ response_json: responseJson }),
+      },
+    ),
+  dismissPrompt: (host: PairedHost, runId: string, promptId: string) =>
+    hostFetch<RunPromptRecord>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/prompts/${encodeURIComponent(promptId)}/dismiss`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    ),
 };
 
 export function subscribeTerminalStream(

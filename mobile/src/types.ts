@@ -77,11 +77,26 @@ export interface EventRecord {
   ts: number;
 }
 
+export interface RunPromptRecord {
+  id: string;
+  run_id: string;
+  step_id: string;
+  title: string;
+  description: string;
+  spec_json: string;
+  status: string;
+  response_json: string;
+  is_secret: boolean;
+  created_at: number;
+  answered_at: number;
+}
+
 export interface RunDetailResponse {
   run: RunRecord;
   steps: StepRecord[];
   events: EventRecord[];
   children?: Array<{ run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>;
+  prompts?: RunPromptRecord[];
 }
 
 export interface BootstrapResponse {

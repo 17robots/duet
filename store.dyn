@@ -267,8 +267,26 @@ fn init_engine(
     );`,
     schema_buf[..],
   )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS run_prompts (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      step_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      spec_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      response_json TEXT NOT NULL DEFAULT '',
+      is_secret INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      answered_at INTEGER NOT NULL DEFAULT 0
+    );`,
+    schema_buf[..],
+  )
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_run_prompts_run_id ON run_prompts(run_id, created_at);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_order ON runs(pinned DESC, created_at DESC);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_external_ref ON runs(external_ref);", schema_buf[..]) catch {}
@@ -282,7 +300,12 @@ fn init_engine(
   ) catch {}
   sqlite.execute(
     db,
-    "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status = 'running';",
+    "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'waiting_input');",
+    schema_buf[..],
+  ) catch {}
+  sqlite.execute(
+    db,
+    "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending';",
     schema_buf[..],
   ) catch {}
   sqlite.execute(
@@ -971,6 +994,11 @@ fn delete_run_db(eng: *Engine, run_id: []const u8) bool {
   s2 := p2.statement
   sqlite.run(&s2, run_id) catch {}
   sqlite.finalize(&s2)
+
+  pp := sqlite.prepare(eng.db, "DELETE FROM run_prompts WHERE run_id = ?1") catch { return false }
+  sp := pp.statement
+  sqlite.run(&sp, run_id) catch {}
+  sqlite.finalize(&sp)
 
   p3 := sqlite.prepare(eng.db, "DELETE FROM runs WHERE id = ?1") catch { return false }
   s3 := p3.statement
@@ -2392,7 +2420,7 @@ fn replace_imported_steps_db(
 
   prep_ev_del := sqlite.prepare(
     eng.db,
-    "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool')",
+    "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render')",
   ) catch err {
     sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     fail err
@@ -2904,4 +2932,165 @@ fn delete_linked_host_db(eng: *Engine, id: []const u8) bool {
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, id) catch { return false }
   return true
+}
+
+// ============================================================
+// INTERACTIVE AGENT PROMPT INPUTS (run_prompts)
+// ============================================================
+fn create_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8, req: *const CreatePromptRequest) RunPromptRecord {
+  now := unix_ms()
+  pid := strings.format(arena, "prm_{}", now)
+  title := bytes.trim(req.title)
+  if title.len == 0 { title = "Agent Question" }
+  spec := bytes.trim(req.spec_json)
+  if spec.len == 0 { spec = `{"questions":[]}` }
+  sec_int: i64 = 0
+  if req.is_secret { sec_int = 1 }
+
+  sync.lock(&eng.lock)
+  prep_ok := true
+  prep := sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_prompts (id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '', ?7, ?8, 0)`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if prep_ok {
+    stmt := prep.statement
+    sqlite.run(&stmt, pid, run_id, req.step_id, title, req.description, spec, sec_int, now) catch {}
+    sqlite.finalize(&stmt)
+  }
+  sync.unlock(&eng.lock)
+
+  return RunPromptRecord{
+    id: pid,
+    run_id: run_id,
+    step_id: req.step_id,
+    title: title,
+    description: req.description,
+    spec_json: spec,
+    status: "pending",
+    response_json: "",
+    is_secret: req.is_secret,
+    created_at: now,
+    answered_at: 0,
+  }
+}
+
+fn get_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8, prompt_id: []const u8) RunPromptRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
+     FROM run_prompts WHERE id = ?1 AND run_id = ?2 LIMIT 1`,
+  ) catch { return RunPromptRecord{} }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, prompt_id, run_id) catch { return RunPromptRecord{} }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return RunPromptRecord{
+      id: sqlite.text(arena, &stmt, 0),
+      run_id: sqlite.text(arena, &stmt, 1),
+      step_id: sqlite.text(arena, &stmt, 2),
+      title: sqlite.text(arena, &stmt, 3),
+      description: sqlite.text(arena, &stmt, 4),
+      spec_json: sqlite.text(arena, &stmt, 5),
+      status: sqlite.text(arena, &stmt, 6),
+      response_json: sqlite.text(arena, &stmt, 7),
+      is_secret: sqlite.integer(&stmt, 8) != 0,
+      created_at: sqlite.integer(&stmt, 9),
+      answered_at: sqlite.integer(&stmt, 10),
+    }
+  }
+  return RunPromptRecord{}
+}
+
+fn list_run_prompts_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8) []RunPromptRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<RunPromptRecord>(arena, 64)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
+     FROM run_prompts WHERE run_id = ?1 ORDER BY created_at ASC LIMIT 64`,
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    is_sec := sqlite.integer(&stmt, 8) != 0
+    st := sqlite.text(arena, &stmt, 6)
+    resp := sqlite.text(arena, &stmt, 7)
+    // Never echo answered secrets back to UI/chat history lists
+    if is_sec && bytes.equal(st, "answered") {
+      resp = `{"redacted":true}`
+    }
+    buf[cnt] = RunPromptRecord{
+      id: sqlite.text(arena, &stmt, 0),
+      run_id: sqlite.text(arena, &stmt, 1),
+      step_id: sqlite.text(arena, &stmt, 2),
+      title: sqlite.text(arena, &stmt, 3),
+      description: sqlite.text(arena, &stmt, 4),
+      spec_json: sqlite.text(arena, &stmt, 5),
+      status: st,
+      response_json: resp,
+      is_secret: is_sec,
+      created_at: sqlite.integer(&stmt, 9),
+      answered_at: sqlite.integer(&stmt, 10),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn answer_run_prompt_db(
+  eng: *Engine,
+  arena: *mem.Arena,
+  run_id: []const u8,
+  prompt_id: []const u8,
+  status: []const u8,
+  response_json: []const u8,
+) RunPromptRecord {
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  prep_ok := true
+  prep := sqlite.prepare(
+    eng.db,
+    `UPDATE run_prompts SET status = ?1, response_json = ?2, answered_at = ?3
+     WHERE id = ?4 AND run_id = ?5 AND status = 'pending'`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if prep_ok {
+    stmt := prep.statement
+    sqlite.run(&stmt, status, response_json, now, prompt_id, run_id) catch {}
+    sqlite.finalize(&stmt)
+  }
+  sync.unlock(&eng.lock)
+  rec := get_run_prompt_db(eng, arena, run_id, prompt_id)
+  if rec.is_secret && bytes.equal(rec.status, "answered") {
+    rec.response_json = `{"redacted":true}`
+  }
+  return rec
+}
+
+fn has_pending_run_prompts_db(eng: *Engine, run_id: []const u8) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT 1 FROM run_prompts WHERE run_id = ?1 AND status = 'pending' LIMIT 1",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return false }
+  defer sqlite.done(&stmt)
+  return sqlite.next(&stmt) catch false
 }

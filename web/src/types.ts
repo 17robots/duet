@@ -131,11 +131,42 @@ export interface SubagentSummary {
   events: EventRecord[];
 }
 
+export interface RunPromptRecord {
+  id: string;
+  run_id: string;
+  step_id: string;
+  title: string;
+  description: string;
+  spec_json: string;
+  status: string;
+  response_json: string;
+  is_secret: boolean;
+  created_at: number;
+  answered_at: number;
+}
+
+export interface HtmlRenderResponse {
+  ok: boolean;
+  id: string;
+  title: string;
+  url: string;
+  height: number;
+  error?: string;
+}
+
+export interface HtmlRenderEventPayload {
+  id: string;
+  title: string;
+  url: string;
+  height?: number;
+}
+
 export interface RunDetailResponse {
   run: RunRecord;
   steps: StepRecord[];
   events: EventRecord[];
   children?: SubagentSummary[];
+  prompts?: RunPromptRecord[];
 }
 
 export interface BootstrapResponse {

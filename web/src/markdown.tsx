@@ -2,6 +2,8 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api } from "./api";
+import { HtmlRenderCard } from "./HtmlRenderCard";
+import { PromptInputCard, parsePromptSpec } from "./PromptInputCard";
 import type { LabRunResponse } from "./types";
 
 let hlLoader: Promise<typeof import("./highlighter")> | null = null;
@@ -416,6 +418,7 @@ function CodeBlock(props: {
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
   const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
+  const [htmlPreviewOpen, setHtmlPreviewOpen] = createSignal(false);
 
   createEffect(
     () => hlReady(),
@@ -427,6 +430,10 @@ function CodeBlock(props: {
 
   const labLang = () => RUNNABLE_LANG_MAP[props.lang.toLowerCase()] ?? "";
   const isShell = () => SHELL_LANGS.has(props.lang.toLowerCase());
+  const isHtmlLang = () => {
+    const l = props.lang.toLowerCase();
+    return l === "html" || l === "htm";
+  };
 
   const highlightedHtml = createMemo(() => {
     if (!hlReady() || !cachedHl) return "";
@@ -466,6 +473,16 @@ function CodeBlock(props: {
       <div class="md-code-bar">
         <span class="md-lang-tag">{props.lang || "code"}</span>
         <div class="md-bar-actions">
+          <Show when={isHtmlLang()}>
+            <button
+              type="button"
+              class={`md-tab-btn ${htmlPreviewOpen() ? "active" : ""}`}
+              onClick={() => setHtmlPreviewOpen((v) => !v)}
+              title="Render interactive HTML preview inline"
+            >
+              {htmlPreviewOpen() ? "Code" : "▶ Preview"}
+            </button>
+          </Show>
           <Show when={isShell() && props.onRunInTerminal}>
             <button
               type="button"
@@ -493,16 +510,21 @@ function CodeBlock(props: {
         </div>
       </div>
       <Show
-        when={highlightedHtml()}
-        fallback={
-          <pre class="md-code-pre">
-            <code>{props.text}</code>
-          </pre>
-        }
+        when={!htmlPreviewOpen()}
+        fallback={<HtmlRenderCard title="HTML Preview" html={props.text} />}
       >
-        <pre class="md-code-pre">
-          <code class="hljs" innerHTML={highlightedHtml()} />
-        </pre>
+        <Show
+          when={highlightedHtml()}
+          fallback={
+            <pre class="md-code-pre">
+              <code>{props.text}</code>
+            </pre>
+          }
+        >
+          <pre class="md-code-pre">
+            <code class="hljs" innerHTML={highlightedHtml()} />
+          </pre>
+        </Show>
       </Show>
       <Show when={runResult()}>
         {(res) => (
@@ -540,6 +562,7 @@ export function RichText(props: {
   onOpenFile?: (path: string, line?: number) => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onRunInTerminal?: (cmd: string) => void;
+  onSubmitInlinePrompt?: (formattedText: string) => void;
 }) {
   if (props.mono) {
     return (
@@ -594,11 +617,42 @@ export function RichText(props: {
                     <Show
                       when={cs().lang === "svg" && cs().closed}
                       fallback={
-                        <CodeBlock
-                          lang={cs().lang}
-                          text={cs().text}
-                          onRunInTerminal={props.onRunInTerminal}
-                        />
+                        <Show
+                          when={
+                            (cs().lang === "html-render" ||
+                              cs().lang === "html-preview" ||
+                              cs().lang === "duet-html") &&
+                            cs().closed
+                          }
+                          fallback={
+                            <Show
+                              when={
+                                (cs().lang === "duet-ask" ||
+                                  cs().lang === "question" ||
+                                  cs().lang === "ask-question") &&
+                                cs().closed &&
+                                Boolean(parsePromptSpec(cs().text))
+                              }
+                              fallback={
+                                <CodeBlock
+                                  lang={cs().lang}
+                                  text={cs().text}
+                                  onRunInTerminal={props.onRunInTerminal}
+                                />
+                              }
+                            >
+                              <PromptInputCard
+                                specJson={cs().text}
+                                inlineMode
+                                onSubmit={(_, formatted) => {
+                                  props.onSubmitInlinePrompt?.(formatted);
+                                }}
+                              />
+                            </Show>
+                          }
+                        >
+                          <HtmlRenderCard title="Interactive HTML" html={cs().text} />
+                        </Show>
                       }
                     >
                       <SvgPreview code={cs().text} />

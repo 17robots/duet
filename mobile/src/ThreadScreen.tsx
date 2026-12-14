@@ -7,6 +7,7 @@ import {
   ActivityIndicator,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -26,6 +27,7 @@ import {
   type PairedHost,
   type ProviderStatus,
   type RunDetailResponse,
+  type RunPromptRecord,
 } from "./types";
 
 interface ThreadScreenProps {
@@ -62,6 +64,194 @@ function formatDuration(startMs: number, endMs: number): string {
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   return `${mins}m ${secs % 60}s`;
+}
+
+function MobilePromptCard({
+  prompt,
+  onSubmit,
+  onDismiss,
+}: {
+  prompt: RunPromptRecord;
+  onSubmit: (answers: Record<string, unknown>) => Promise<void>;
+  onDismiss: () => Promise<void>;
+}) {
+  const { theme } = useTheme();
+  const parsed = useMemo(() => {
+    try {
+      const obj = JSON.parse(prompt.spec_json) as {
+        questions?: Array<{
+          id?: string;
+          type?: string;
+          question?: string;
+          options?: Array<string | { value?: string; label?: string }>;
+          placeholder?: string;
+          yesLabel?: string;
+          noLabel?: string;
+        }>;
+      };
+      return Array.isArray(obj?.questions) ? obj.questions : [];
+    } catch {
+      return [];
+    }
+  }, [prompt.spec_json]);
+
+  const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [busy, setBusy] = useState(false);
+
+  if (prompt.status !== "pending") {
+    return (
+      <View
+        style={[
+          styles.promptCard,
+          { borderColor: theme.border, backgroundColor: theme.bgCard },
+        ]}
+      >
+        <Text style={[styles.promptTitle, { color: theme.textMuted }]}>
+          {prompt.status === "answered" ? "✓ Answered · " : "Dismissed · "}
+          {prompt.title}
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <View
+      style={[
+        styles.promptCard,
+        {
+          borderColor: prompt.is_secret ? theme.warn : theme.accent,
+          backgroundColor: theme.bgCard,
+        },
+      ]}
+    >
+      <Text style={[styles.promptTitle, { color: theme.text }]}>
+        {prompt.is_secret ? "🔒 " : ""}
+        {prompt.title || "Question"}
+      </Text>
+      {parsed.map((q, idx) => {
+        const qid = q.id || `q${idx + 1}`;
+        const opts = (q.options ?? []).map((o) =>
+          typeof o === "string"
+            ? { value: o.replace(/^\(recommended\)\s*/i, ""), label: o.replace(/^\(recommended\)\s*/i, "") }
+            : { value: o.value || o.label || "", label: o.label || o.value || "" },
+        );
+        const qtype = (q.type || (opts.length > 0 ? "single" : "text")).toLowerCase();
+        return (
+          <View key={qid} style={{ gap: 6 }}>
+            <Text style={[styles.promptQ, { color: theme.text }]}>{q.question}</Text>
+            {qtype === "single" || qtype === "multi" ? (
+              <View style={{ gap: 6 }}>
+                {opts.map((opt) => {
+                  const cur = answers[qid];
+                  const selected =
+                    qtype === "multi"
+                      ? Array.isArray(cur) && cur.includes(opt.value)
+                      : cur === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      style={[
+                        styles.promptOpt,
+                        {
+                          borderColor: selected ? theme.accent : theme.border,
+                          backgroundColor: selected ? theme.accentBg : theme.bgInput,
+                        },
+                      ]}
+                      onPress={() => {
+                        if (qtype === "multi") {
+                          const arr = Array.isArray(cur) ? [...(cur as string[])] : [];
+                          const i = arr.indexOf(opt.value);
+                          if (i >= 0) arr.splice(i, 1);
+                          else arr.push(opt.value);
+                          setAnswers((p) => ({ ...p, [qid]: arr }));
+                        } else {
+                          setAnswers((p) => ({ ...p, [qid]: opt.value }));
+                        }
+                      }}
+                    >
+                      <Text style={{ color: theme.text, fontSize: 13 }}>{opt.label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : qtype === "confirm" ? (
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  style={[
+                    styles.promptOpt,
+                    {
+                      flex: 1,
+                      alignItems: "center",
+                      borderColor: answers[qid] === true ? theme.ok : theme.border,
+                      backgroundColor: answers[qid] === true ? theme.okBg : theme.bgInput,
+                    },
+                  ]}
+                  onPress={() => setAnswers((p) => ({ ...p, [qid]: true }))}
+                >
+                  <Text style={{ color: theme.text, fontWeight: "600" }}>
+                    {q.yesLabel || "Yes"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.promptOpt,
+                    {
+                      flex: 1,
+                      alignItems: "center",
+                      borderColor: answers[qid] === false ? theme.err : theme.border,
+                      backgroundColor: answers[qid] === false ? theme.errBg : theme.bgInput,
+                    },
+                  ]}
+                  onPress={() => setAnswers((p) => ({ ...p, [qid]: false }))}
+                >
+                  <Text style={{ color: theme.text, fontWeight: "600" }}>
+                    {q.noLabel || "No"}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <TextInput
+                style={[
+                  styles.promptInput,
+                  { borderColor: theme.borderStrong, backgroundColor: theme.bgInput, color: theme.text },
+                ]}
+                secureTextEntry={qtype === "secret"}
+                keyboardType={qtype === "number" ? "numeric" : "default"}
+                placeholder={q.placeholder || "Type answer…"}
+                placeholderTextColor={theme.textDim}
+                value={String(answers[qid] ?? "")}
+                onChangeText={(txt) => setAnswers((p) => ({ ...p, [qid]: txt }))}
+              />
+            )}
+          </View>
+        );
+      })}
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+        <Pressable
+          style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
+          disabled={busy}
+          onPress={() => {
+            setBusy(true);
+            void onDismiss().finally(() => setBusy(false));
+          }}
+        >
+          <Text style={[styles.retryTxt, { color: theme.textMuted }]}>Dismiss</Text>
+        </Pressable>
+        <Pressable
+          style={[styles.approveBtn, { backgroundColor: theme.accent }]}
+          disabled={busy}
+          onPress={() => {
+            setBusy(true);
+            void onSubmit(answers).finally(() => setBusy(false));
+          }}
+        >
+          <Text style={[styles.approveTxt, { color: theme.accentText }]}>
+            {busy ? "Sending…" : "Submit"}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
 }
 
 export function ThreadScreen({
@@ -454,6 +644,52 @@ export function ThreadScreen({
             </View>
           );
         })}
+
+        {/* HTML Render Cards (tap to open interactive page) */}
+        {(detail.events ?? [])
+          .filter((e) => e.kind === "html_render")
+          .map((ev) => {
+            let title = "Interactive HTML";
+            let url = "";
+            try {
+              const p = JSON.parse(ev.text) as { title?: string; url?: string };
+              if (p.title) title = p.title;
+              if (p.url) url = p.url;
+            } catch {
+              // ignore
+            }
+            if (!url) return null;
+            return (
+              <Pressable
+                key={`hr-${ev.id}`}
+                style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                onPress={() => void Linking.openURL(authAssetUrl(host, url))}
+              >
+                <Text style={[styles.promptTitle, { color: theme.accent }]}>
+                  HTML · {title} ↗
+                </Text>
+                <Text style={{ fontSize: 12, color: theme.textMuted }}>
+                  Tap to open interactive visual
+                </Text>
+              </Pressable>
+            );
+          })}
+
+        {/* Interactive Multi-Type Prompt Cards */}
+        {(detail.prompts ?? []).map((prm) => (
+          <MobilePromptCard
+            key={prm.id}
+            prompt={prm}
+            onSubmit={async (ans) => {
+              await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
+              onRefresh();
+            }}
+            onDismiss={async () => {
+              await duetApi.dismissPrompt(host, run.id, prm.id);
+              onRefresh();
+            }}
+          />
+        ))}
       </ScrollView>
 
       {/* Bottom Composer or Read-Only Sync Notice */}
@@ -868,4 +1104,32 @@ const styles = StyleSheet.create({
   },
   lightboxCloseTxt: { color: "#ffffff", fontSize: 13, fontWeight: "600" },
   lightboxImg: { width: "100%", height: "78%" },
+  promptCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+    marginVertical: 6,
+  },
+  promptTitle: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  promptQ: {
+    fontSize: 13.5,
+    fontWeight: "500",
+  },
+  promptOpt: {
+    borderRadius: 9,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  promptInput: {
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13.5,
+  },
 });
