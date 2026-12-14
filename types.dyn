@@ -574,6 +574,7 @@ struct AppSettings {
   notify_enabled: bool,
   sound_enabled: bool,
   workspace_presets_json: []const u8,
+  system_prompt: []const u8,
 }
 
 struct DiscoveredTool {

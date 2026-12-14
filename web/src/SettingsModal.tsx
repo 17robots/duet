@@ -135,7 +135,11 @@ export function SettingsModal(props: SettingsModalProps) {
     notify_enabled: false,
     sound_enabled: true,
     workspace_presets_json: "{}",
+    system_prompt: "",
   });
+  const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
+  const [savingPrompt, setSavingPrompt] = createSignal(false);
+  const [promptSavedMsg, setPromptSavedMsg] = createSignal("");
 
   const parsedPresets = createMemo<Record<string, WorkspacePreset>>(() => {
     try {
@@ -265,6 +269,7 @@ export function SettingsModal(props: SettingsModalProps) {
     try {
       const s = await api.settingsGet();
       setAppSettings(s);
+      setGlobalPromptDraft(s.system_prompt || "");
     } catch {}
   };
 
@@ -1039,6 +1044,71 @@ export function SettingsModal(props: SettingsModalProps) {
                           })
                         }
                       />
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Global System Instructions</div>
+                  <div class="settings-section-card sys-prompt-card">
+                    <div class="settings-prov-detail" style="margin-bottom:8px;">
+                      Appended to every agent run alongside duet&apos;s lightweight host context (interaction mode,
+                      project verify command, file links) and repo <code>AGENTS.md</code> / <code>CLAUDE.md</code>{" "}
+                      rules — never replaces native CLI prompts.
+                    </div>
+                    <textarea
+                      class="sys-prompt-textarea"
+                      rows={4}
+                      placeholder="e.g. Keep responses ultra-concise. Always run deck run check before committing. Prefer explicit types over implicit conversions."
+                      value={globalPromptDraft()}
+                      onInput={(e) => {
+                        setGlobalPromptDraft(e.currentTarget.value);
+                        setPromptSavedMsg("");
+                      }}
+                    />
+                    <div class="sys-prompt-foot">
+                      <div class="conn-presets">
+                        {[
+                          { label: "+ Concise", text: "Keep replies concise and direct with no fluff." },
+                          {
+                            label: "+ Verify first",
+                            text: "Run the project's check/test command before concluding any code change.",
+                          },
+                          {
+                            label: "+ Prefer deck",
+                            text: "Use deck.dcf (`deck run ...`) for repo tasks when present.",
+                          },
+                        ].map((chip) => (
+                          <button
+                            type="button"
+                            class="preset-chip"
+                            onClick={() => {
+                              const cur = globalPromptDraft().trim();
+                              setGlobalPromptDraft(cur ? `${cur}\n${chip.text}` : chip.text);
+                              setPromptSavedMsg("");
+                            }}
+                          >
+                            {chip.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span class="spacer" />
+                      <Show when={promptSavedMsg()}>
+                        <span class="sys-prompt-saved">{promptSavedMsg()}</span>
+                      </Show>
+                      <button
+                        type="button"
+                        class="primary-btn"
+                        style="height:28px;padding:0 12px;font-size:11.5px;"
+                        disabled={savingPrompt() || globalPromptDraft() === (appSettings().system_prompt || "")}
+                        onClick={() => {
+                          setSavingPrompt(true);
+                          void persistAppSettings({ system_prompt: globalPromptDraft() }).finally(() => {
+                            setSavingPrompt(false);
+                            setPromptSavedMsg("Saved ✓");
+                          });
+                        }}
+                      >
+                        {savingPrompt() ? "Saving…" : "Save"}
+                      </button>
                     </div>
                   </div>
                 </div>

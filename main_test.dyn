@@ -169,3 +169,17 @@ fn test_connect_pairing_helpers() {
   testing.expect(bytes.contains(pairing.qr_payload, code), "QR payload should include pairing code")
   testing.expect(bytes.contains(pairing.qr_payload, "100.117.224.103:4321"), "QR payload should include Tailscale URL")
 }
+
+fn test_duet_host_system_prompt() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  def_p := build_duet_host_prompt(arena, "default", "/home/mdray/17robots/duet", "git", "deck run check && deck run test", false)
+  testing.expect(bytes.contains(def_p, "Interaction Mode: Default"), "default prompt should state default mode")
+  testing.expect(bytes.contains(def_p, "deck run check && deck run test"), "default prompt should include verify command")
+  testing.expect(bytes.contains(def_p, "duet delegate"), "top-level prompt should include delegation hint")
+
+  sub_p := build_duet_host_prompt(arena, "plan", "/repo", "jj", "", true)
+  testing.expect(bytes.contains(sub_p, "Interaction Mode: Plan"), "plan prompt should state plan mode")
+  testing.expect(!bytes.contains(sub_p, "duet delegate"), "subagent prompt should not tell subagent to spawn subagents")
+}

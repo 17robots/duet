@@ -393,6 +393,7 @@ export interface AppSettings {
   notify_enabled: boolean;
   sound_enabled?: boolean;
   workspace_presets_json?: string;
+  system_prompt?: string;
 }
 
 export interface VoiceTranscribeResponse {

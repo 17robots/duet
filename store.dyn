@@ -1651,6 +1651,7 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     notify_enabled: bytes.equal(get_setting_raw(eng, arena, "notify_enabled", "false"), "true"),
     sound_enabled: bytes.equal(get_setting_raw(eng, arena, "sound_enabled", "true"), "true"),
     workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
+    system_prompt: get_setting_raw(eng, arena, "system_prompt", ""),
   }
 }
 
@@ -1666,6 +1667,7 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   if s.workspace_presets_json.len > 0 {
     set_setting_raw(eng, "workspace_presets_json", s.workspace_presets_json)
   }
+  set_setting_raw(eng, "system_prompt", s.system_prompt)
 }
 
 // ============================================================
