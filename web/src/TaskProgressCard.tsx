@@ -41,7 +41,7 @@ export function parseTaskStepsJson(rawJson: string): TaskStepItem[] {
 }
 
 export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boolean }) {
-  const [expanded, setExpanded] = createSignal(true);
+  const [userExpanded, setUserExpanded] = createSignal<boolean | null>(null);
   const doneCount = createMemo(
     () => props.tasks.filter((t) => t.status === "done" || t.status === "skipped").length,
   );
@@ -54,6 +54,11 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
   const allDone = createMemo(
     () => props.tasks.length > 0 && doneCount() === props.tasks.length,
   );
+  const expanded = createMemo(() => {
+    const u = userExpanded();
+    if (u !== null) return u;
+    return !allDone();
+  });
 
   return (
     <Show when={props.tasks.length > 0}>
@@ -61,7 +66,7 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
         <button
           type="button"
           class="tasks-card-head"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => setUserExpanded(!expanded())}
         >
           <span class={`tasks-head-dot ${allDone() ? "ok" : activeTask() ? "live" : ""}`} />
           <span class="tasks-head-title">

@@ -640,28 +640,30 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   last_cfg_hash: u64 = 0
   tick: u64 = 0
   for {
-    time.sleep(2 * time.Second)
+    time.sleep(700 * time.Millisecond)
     tick += 1
     mem.arena_reset(scratch)
     now := unix_ms()
 
-    // 1. Auto-resume any runs whose rate-limit / usage reset time has arrived!
-    due_ids := list_due_rate_limited_runs(eng, scratch, now)
-    for rid in due_ids {
-      if clear_run_rate_limit(eng, rid, "", "") {
-        emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
-        spawn_run_coordinator(eng, rid) catch {}
+    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).
+    _ = sync_active_imported_runs(eng, scratch, tick % 12 == 0, false)
+
+    // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2.1s).
+    if tick % 3 == 0 {
+      due_ids := list_due_rate_limited_runs(eng, scratch, now)
+      for rid in due_ids {
+        if clear_run_rate_limit(eng, rid, "", "") {
+          emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
+          spawn_run_coordinator(eng, rid) catch {}
+        }
       }
+
+      // Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
+      check_config_hot_reload(eng, scratch, &last_cfg_hash)
     }
 
-    // 2. Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
-    check_config_hot_reload(eng, scratch, &last_cfg_hash)
-
-    // 2b. Live-sync active imported threads from T3 Code / OpenCode (every 2s) and Claude / Codex (every 8s).
-    _ = sync_active_imported_runs(eng, scratch, tick % 4 == 0, false)
-
     // 3. Evaluate recurring schedules every ~10 seconds.
-    if tick % 5 == 0 {
+    if tick % 14 == 0 {
       scheds := list_schedules(eng, scratch)
       for s in scheds {
         if !s.enabled { continue }

@@ -826,9 +826,12 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   // Smooth smart auto-scroll while streaming unless the user scrolled up to read earlier messages.
   const streamSignature = createMemo(() => {
-    let total = 0;
-    for (const s of steps()) total += s.output.length + s.status.length;
-    return total + events().length;
+    const list = steps();
+    let total = list.length * 31;
+    for (const s of list) total += s.prompt.length + s.output.length + s.status.length;
+    const evs = events();
+    const lastEv = evs.length > 0 ? evs[evs.length - 1] : null;
+    return total + evs.length * 7 + (lastEv?.id ?? 0) * 13 + (lastEv?.text.length ?? 0);
   });
 
   createEffect(
@@ -2543,13 +2546,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  <ActivityWindow
-                    events={stepEvs()}
-                    running={step().status === "running"}
-                    startedAt={step().started_at}
-                    finishedAt={step().finished_at}
-                    nowMs={props.nowMs}
-                  />
+                  <Show when={step().status !== "running"}>
+                    <ActivityWindow
+                      events={stepEvs()}
+                      running={false}
+                      startedAt={step().started_at}
+                      finishedAt={step().finished_at}
+                      nowMs={props.nowMs}
+                    />
+                  </Show>
 
                   <Show when={step().status === "waiting_approval"}>
                     {(() => {
@@ -2740,6 +2745,17 @@ export function ThreadPane(props: ThreadPaneProps) {
                         </div>
                       </Show>
                     </div>
+                  </Show>
+
+                  {/* While actively running, keep the live thinking/command bar pinned at the bottom of the turn */}
+                  <Show when={step().status === "running"}>
+                    <ActivityWindow
+                      events={stepEvs()}
+                      running={true}
+                      startedAt={step().started_at}
+                      finishedAt={step().finished_at}
+                      nowMs={props.nowMs}
+                    />
                   </Show>
 
                   <Show when={step().diff_snapshot}>

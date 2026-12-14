@@ -976,7 +976,7 @@ fn load_t3_thread_turns_with_db(
        FROM orchestration_v2_projection_messages
        WHERE thread_id = ?1
        ORDER BY created_at DESC, message_id DESC
-       LIMIT 160
+       LIMIT 240
      )
      ORDER BY created_at ASC, message_id ASC`
   }
@@ -986,7 +986,9 @@ fn load_t3_thread_turns_with_db(
   try sqlite.query(&q_stmt, thread_id)
 
   home := home_dir(arena)
-  turns := mem.push_array<ImportedTurn>(arena, 80)
+  // Up to 240 messages can produce up to 240 turns (e.g. consecutive user messages);
+  // allocate 260 slots so newest turns at the tail are NEVER dropped.
+  turns := mem.push_array<ImportedTurn>(arena, 260)
   t_cnt: usize = 0
   cur_user := strings.make_builder(arena, 256)
   cur_asst := strings.make_builder(arena, 256)
@@ -1090,6 +1092,19 @@ fn load_t3_thread_turns_with_db(
               if latest_req_ms > 0 && turns[last_idx].started_at == 0 {
                 turns[last_idx].started_at = latest_req_ms
               }
+            } else if t_cnt < turns.len {
+              // Latest run started before its message row landed — append a live tail turn so the thought bar sits at the bottom.
+              turns[t_cnt] = ImportedTurn{
+                user_text: "",
+                assistant_text: "",
+                provider: mapped_prov,
+                model: model,
+                started_at: latest_req_ms,
+                finished_at: 0,
+                t3_run_id: latest_rid,
+                is_running: true,
+              }
+              t_cnt += 1
             }
           }
         }
@@ -3032,9 +3047,9 @@ fn t3_thread_latest_ms_with_db(arena: *mem.Arena, db: sqlite.Database, thread_id
   prep := sqlite.prepare(
     db,
     `SELECT COALESCE(t.updated_at, ''),
-            COALESCE((SELECT MAX(m.updated_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), ''),
-            COALESCE((SELECT MAX(m.created_at) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id), ''),
-            COALESCE((SELECT MAX(ti.updated_at) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id), ''),
+            COALESCE((SELECT m.updated_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
+            COALESCE((SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
+            COALESCE((SELECT ti.updated_at FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), ''),
             COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), '')
      FROM orchestration_v2_projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
@@ -3279,7 +3294,13 @@ fn sync_imported_run_internal(
     ev_cnt: usize = 0
     last_ev_text: []const u8 = ""
     for ev in existing_evs {
-      if bytes.starts_with(ev.step_id, "step-") && (bytes.equal(ev.kind, "thought") || bytes.equal(ev.kind, "command") || bytes.equal(ev.kind, "tool")) {
+      if bytes.starts_with(ev.step_id, "step-") && (
+        bytes.equal(ev.kind, "thought") ||
+        bytes.equal(ev.kind, "command") ||
+        bytes.equal(ev.kind, "tool") ||
+        bytes.equal(ev.kind, "html_render") ||
+        bytes.equal(ev.kind, "tasks")
+      ) {
         ev_cnt += 1
         last_ev_text = ev.text
       }
