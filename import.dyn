@@ -62,6 +62,200 @@ fn antigravity_cli_has_conversation(arena: *mem.Arena, sid: []const u8) bool {
   return fs.exists(conv_db)
 }
 
+fn ends_with_ascii_ci(s: []const u8, suf: []const u8) bool {
+  if s.len < suf.len { return false }
+  off := s.len - suf.len
+  for i in 0..suf.len {
+    a := s[off + i]
+    b := suf[i]
+    if a >= 'A' && a <= 'Z' { a += 32 }
+    if b >= 'A' && b <= 'Z' { b += 32 }
+    if a != b { return false }
+  }
+  return true
+}
+
+fn is_image_ext(path: []const u8) bool {
+  return ends_with_ascii_ci(path, ".png") ||
+    ends_with_ascii_ci(path, ".jpg") ||
+    ends_with_ascii_ci(path, ".jpeg") ||
+    ends_with_ascii_ci(path, ".webp") ||
+    ends_with_ascii_ci(path, ".gif") ||
+    ends_with_ascii_ci(path, ".svg")
+}
+
+fn image_ext_from_mime(mime: []const u8) []const u8 {
+  if contains_ascii_ci(mime, "png") { return ".png" }
+  if contains_ascii_ci(mime, "jpeg") || contains_ascii_ci(mime, "jpg") { return ".jpg" }
+  if contains_ascii_ci(mime, "webp") { return ".webp" }
+  if contains_ascii_ci(mime, "gif") { return ".gif" }
+  if contains_ascii_ci(mime, "svg") { return ".svg" }
+  return ".png"
+}
+
+fn fnv1a64_hex(arena: *mem.Arena, data: []const u8) []const u8 {
+  h: u64 = 0xcbf29ce484222325
+  for i in 0..data.len {
+    b: u64 = data[i]
+    h = h ^ b
+    h = ((h & 0x07ffffffffffffff) << 5) ^ (h >> 59) ^ ((h & 0x0000ffffffffffff) << 13) ^ (h >> 7) ^ b
+  }
+  hex_chars := "0123456789abcdef"
+  buf := mem.push_array<u8>(arena, 16)
+  for j in 0..16 {
+    shift := #cast(u64, (15 - j) * 4)
+    buf[j] = hex_chars[#cast(usize, (h >> shift) & 15)]
+  }
+  return buf[..]
+}
+
+fn copy_local_image_to_uploads(arena: *mem.Arena, src_path: []const u8, dest_fname: []const u8) []const u8 {
+  if src_path.len == 0 || dest_fname.len == 0 { return "" }
+  rel_path := strings.format(arena, ".duet/uploads/{}", dest_fname)
+  if fs.exists(rel_path) {
+    return dest_fname
+  }
+  if !fs.exists(src_path) { return "" }
+  fs.make_directory_all(".duet/uploads") catch {}
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  raw := fs.read_all(tmp, src_path, 16 * mem.MiB) catch { return "" }
+  if raw.len == 0 { return "" }
+  fs.write_all(rel_path, raw) catch { return "" }
+  return dest_fname
+}
+
+fn strip_t3_context_images(arena: *mem.Arena, text: []const u8) []const u8 {
+  if !bytes.contains(text, "t3-context://") { return text }
+  b := strings.make_builder(arena, text.len)
+  i: usize = 0
+  for i < text.len {
+    if i + 2 < text.len && text[i] == '!' && text[i + 1] == '[' {
+      close_br := bytes.find_byte(text[i + 2..], ']') catch {
+        strings.push_byte(&b, text[i])
+        i += 1
+        continue
+      }
+      after_br := i + 2 + close_br + 1
+      if after_br < text.len && text[after_br] == '(' {
+        close_pr := bytes.find_byte(text[after_br + 1..], ')') catch {
+          strings.push_byte(&b, text[i])
+          i += 1
+          continue
+        }
+        url := text[after_br + 1..after_br + 1 + close_pr]
+        if bytes.starts_with(url, "t3-context://") {
+          i = after_br + 1 + close_pr + 1
+          // Skip a single trailing newline left behind by the stripped placeholder
+          if i < text.len && text[i] == '\r' { i += 1 }
+          if i < text.len && text[i] == '\n' { i += 1 }
+          continue
+        }
+      }
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  return bytes.trim(strings.bytes(&b))
+}
+
+fn extract_t3_attachment_markers(arena: *mem.Arena, home: []const u8, attachments_json: []const u8) []const u8 {
+  if home.len == 0 || attachments_json.len < 4 { return "" }
+  arr := json.parse(arena, attachments_json) catch { return "" }
+  if !json.is_array(arr) { return "" }
+  n := json.count(arr)
+  if n == 0 { return "" }
+
+  b := strings.make_builder(arena, 256)
+  exts: [6][]const u8 = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
+  for i in 0..n {
+    item := json.at(arr, i)
+    if !json.is_object(item) { continue }
+    att_id := json_str(item, "id")
+    if att_id.len == 0 { continue }
+    att_type := json_str(item, "type")
+    att_mime := json_str(item, "mimeType")
+    att_name := json_str(item, "name")
+    is_img := bytes.equal(att_type, "image") || bytes.starts_with(att_mime, "image/") || is_image_ext(att_name)
+    if !is_img { continue }
+
+    pref_ext := image_ext_from_mime(att_mime)
+    src_path: []const u8 = ""
+    matched_ext: []const u8 = pref_ext
+    cand0 := strings.format(arena, "{}/.t3/userdata/attachments/{}{}", home, att_id, pref_ext)
+    if fs.exists(cand0) {
+      src_path = cand0
+    } else {
+      for ex in exts {
+        cand := strings.format(arena, "{}/.t3/userdata/attachments/{}{}", home, att_id, ex)
+        if fs.exists(cand) {
+          src_path = cand
+          matched_ext = ex
+          break
+        }
+      }
+    }
+    if src_path.len == 0 { continue }
+
+    safe_id := sanitize_upload_name(arena, att_id)
+    dest_fname := strings.format(arena, "t3_{}{}", safe_id, matched_ext)
+    copied := copy_local_image_to_uploads(arena, src_path, dest_fname)
+    if copied.len == 0 { continue }
+
+    disp_name := att_name
+    if disp_name.len == 0 { disp_name = strings.format(arena, "image{}", matched_ext) }
+    strings.push_format(&b, "[Attached image \"{}\" saved at: .duet/uploads/{}]\n\n", disp_name, copied)
+  }
+  return strings.bytes(&b)
+}
+
+fn rewrite_local_markdown_images(arena: *mem.Arena, text: []const u8) []const u8 {
+  if !bytes.contains(text, "![") { return text }
+  b := strings.make_builder(arena, text.len + 64)
+  changed := false
+  i: usize = 0
+  for i < text.len {
+    if i + 2 < text.len && text[i] == '!' && text[i + 1] == '[' {
+      close_br := bytes.find_byte(text[i + 2..], ']') catch {
+        strings.push_byte(&b, text[i])
+        i += 1
+        continue
+      }
+      after_br := i + 2 + close_br + 1
+      if after_br < text.len && text[after_br] == '(' {
+        close_pr := bytes.find_byte(text[after_br + 1..], ')') catch {
+          strings.push_byte(&b, text[i])
+          i += 1
+          continue
+        }
+        alt := text[i + 2..i + 2 + close_br]
+        raw_url := bytes.trim(text[after_br + 1..after_br + 1 + close_pr])
+        local_path := raw_url
+        if bytes.starts_with(local_path, "file://") {
+          local_path = local_path[7..]
+        }
+        if bytes.starts_with(local_path, "/") && !bytes.starts_with(local_path, "/api/") && is_image_ext(local_path) {
+          h := fnv1a64_hex(arena, local_path)
+          base := sanitize_upload_name(arena, path_basename(local_path))
+          if base.len > 48 { base = base[base.len - 48..] }
+          dest_fname := strings.format(arena, "imp_{}_{}", h, base)
+          copied := copy_local_image_to_uploads(arena, local_path, dest_fname)
+          if copied.len > 0 {
+            strings.push_format(&b, "![{}](/api/uploads/{})", alt, copied)
+            changed = true
+            i = after_br + 1 + close_pr + 1
+            continue
+          }
+        }
+      }
+    }
+    strings.push_byte(&b, text[i])
+    i += 1
+  }
+  if !changed { return text }
+  return strings.bytes(&b)
+}
+
 fn parse_uint_slice(s: []const u8) i64 {
   v: i64 = 0
   for i in 0..s.len {
@@ -749,8 +943,8 @@ fn load_t3_thread_turns_with_db(
   }
 
   // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
-  msg_sql: []const u8 = `SELECT role, text, created_at FROM (
-       SELECT role, text, created_at, message_id
+  msg_sql: []const u8 = `SELECT role, text, created_at, attachments_json FROM (
+       SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, message_id
        FROM projection_thread_messages
        WHERE thread_id = ?1
        ORDER BY created_at DESC, message_id DESC
@@ -758,10 +952,11 @@ fn load_t3_thread_turns_with_db(
      )
      ORDER BY created_at ASC, message_id ASC`
   if found_v2 {
-    msg_sql = `SELECT role, text, created_at FROM (
+    msg_sql = `SELECT role, text, created_at, attachments_json FROM (
        SELECT role,
               COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS text,
               created_at,
+              COALESCE(json_extract(payload_json, '$.attachments'), '[]') AS attachments_json,
               message_id
        FROM orchestration_v2_projection_messages
        WHERE thread_id = ?1
@@ -775,6 +970,7 @@ fn load_t3_thread_turns_with_db(
   defer sqlite.finalize(&q_stmt)
   try sqlite.query(&q_stmt, thread_id)
 
+  home := home_dir(arena)
   turns := mem.push_array<ImportedTurn>(arena, 80)
   t_cnt: usize = 0
   cur_user := strings.make_builder(arena, 256)
@@ -786,8 +982,14 @@ fn load_t3_thread_turns_with_db(
     role := sqlite.text(arena, &q_stmt, 0)
     raw_txt := sqlite.text(arena, &q_stmt, 1)
     ts := parse_iso_ms(sqlite.text(arena, &q_stmt, 2))
+    att_json := sqlite.text(arena, &q_stmt, 3)
     txt := strip_leading_wrapper_blocks(raw_txt)
-    if txt.len == 0 { continue }
+    att_markers: []const u8 = ""
+    if bytes.equal(role, "user") {
+      txt = strip_t3_context_images(arena, txt)
+      att_markers = extract_t3_attachment_markers(arena, home, att_json)
+    }
+    if txt.len == 0 && att_markers.len == 0 { continue }
 
     if bytes.equal(role, "user") {
       if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
@@ -806,7 +1008,8 @@ fn load_t3_thread_turns_with_db(
         cur_finished = 0
       }
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
-      strings.push(&cur_user, txt)
+      if att_markers.len > 0 { strings.push(&cur_user, att_markers) }
+      if txt.len > 0 { strings.push(&cur_user, txt) }
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
     } else if bytes.equal(role, "assistant") {
@@ -2052,9 +2255,9 @@ fn create_imported_run_from_turns(
         provider: sp,
         model: sm,
         needs: empty_needs,
-        prompt: t.user_text,
+        prompt: rewrite_local_markdown_images(arena, t.user_text),
         status: "completed",
-        output: t.assistant_text,
+        output: rewrite_local_markdown_images(arena, t.assistant_text),
         started_at: st_ts,
         finished_at: fn_ts,
         seq: #cast(i64, i + 1),
