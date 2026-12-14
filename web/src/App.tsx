@@ -701,6 +701,7 @@ export function App() {
   let ovContainerRef: HTMLDivElement | undefined;
   let stripRef: HTMLDivElement | undefined;
   let glideRafId: number | null = null;
+  let glideSeq = 0;
   let stripScrollRaf: number | null = null;
 
   const scrollOvStrip = (ws: string, direction: -1 | 1) => {
@@ -994,18 +995,24 @@ export function App() {
   });
 
   const glideToColumn = (colId: string) => {
+    const token = ++glideSeq;
+    cancelStripGlide();
     const runGlide = (attempt = 0) => {
+      if (token !== glideSeq) return;
       const el = colElementRefs.get(colId);
       const container = stripRef;
-      if (!el || !el.isConnected || el.offsetWidth === 0) {
-        if (attempt < 5) requestAnimationFrame(() => runGlide(attempt + 1));
+      if (
+        !container ||
+        !container.isConnected ||
+        container.clientWidth === 0 ||
+        !el ||
+        !el.isConnected ||
+        el.offsetWidth === 0
+      ) {
+        if (attempt < 14) requestAnimationFrame(() => runGlide(attempt + 1));
         return;
       }
       const mode = appearance().centerFocused;
-      if (!container) {
-        el.scrollIntoView({ behavior: "auto", inline: mode === "always" ? "center" : "nearest", block: "nearest" });
-        return;
-      }
       const cRect = container.getBoundingClientRect();
       const eRect = el.getBoundingClientRect();
       const relLeft = eRect.left - cRect.left + container.scrollLeft;
@@ -1016,14 +1023,15 @@ export function App() {
       const visRight = visLeft + viewW;
 
       let targetLeft: number | null = null;
-      if (mode === "always") {
+      if (colW >= viewW - pad * 2) {
+        // Full-width columns always snap flush & centered into the viewport
+        targetLeft = relLeft - (viewW - colW) / 2;
+      } else if (mode === "always") {
         targetLeft = relLeft - (viewW - colW) / 2;
       } else if (mode === "on-overflow") {
         const fits = relLeft >= visLeft + 4 && relLeft + colW <= visRight - 4;
         if (!fits) {
-          if (colW >= viewW - pad * 2) {
-            targetLeft = relLeft - (viewW - colW) / 2;
-          } else if (relLeft < visLeft + pad) {
+          if (relLeft < visLeft + pad) {
             targetLeft = relLeft - pad;
           } else {
             targetLeft = relLeft + colW - viewW + pad;
@@ -1058,22 +1066,41 @@ export function App() {
     },
   );
 
-  const focusColumn = (colId: string, ws = activeWorkspace()) => {
-    setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+  // When returning from Zen Focus Mode to the Niri strip, immediately snap to the focused column
+  createEffect(
+    () => zenFocusMode(),
+    (isZen, prevZen) => {
+      if (prevZen && !isZen && !overviewMode()) {
+        const cur = focusedColId();
+        if (cur) glideToColumn(cur);
+      }
+    },
+  );
+
+  const focusColumn = (colId: string, ws = activeWorkspace(), forceGlide = false) => {
+    const alreadyFocused = ws === activeWorkspace() && focusedColByWs()[ws] === colId;
+    if (!alreadyFocused) {
+      setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    }
     const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId);
     if (col && !col.collapsed) {
       const activeId = col.runIds[col.activePane] ?? col.runIds[0];
       if (activeId) markRunRead(activeId);
     }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
-      glideToColumn(colId);
+      if (!alreadyFocused || forceGlide) {
+        glideToColumn(colId);
+      }
     } else if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     }
   };
 
-  const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace()) => {
-    setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+  const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace(), forceGlide = false) => {
+    const alreadyFocused = ws === activeWorkspace() && focusedColByWs()[ws] === colId;
+    if (!alreadyFocused) {
+      setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+    }
     let targetRunId = "";
     setColumnsByWs((prev) => ({
       ...prev,
@@ -1081,12 +1108,14 @@ export function App() {
         if (c.id !== colId) return c;
         const clamped = Math.max(0, Math.min(paneIdx, c.runIds.length - 1));
         if (!c.collapsed) targetRunId = c.runIds[clamped] ?? "";
-        return { ...c, activePane: clamped };
+        return c.activePane === clamped ? c : { ...c, activePane: clamped };
       }),
     }));
     if (targetRunId) markRunRead(targetRunId);
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
-      glideToColumn(colId);
+      if (!alreadyFocused || forceGlide) {
+        glideToColumn(colId);
+      }
     } else if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     }
@@ -1442,7 +1471,10 @@ export function App() {
             ...prev,
             [hitId]: { dir: resolvedDir, path: initialPath, line: initialLine || undefined },
           }));
-          focusPane(col.id, hitIdx, ws);
+          setActiveWorkspace(ws);
+          setOverviewMode(false);
+          setZenFocusMode(false);
+          focusPane(col.id, hitIdx, ws, true);
           return;
         }
       }
@@ -1534,9 +1566,10 @@ export function App() {
         (id) => id.startsWith("img-") && curMap[id]?.url === url,
       );
       if (hitIdx >= 0) {
+        setActiveWorkspace(ws);
         setOverviewMode(false);
         setZenFocusMode(false);
-        focusPane(col.id, hitIdx, ws);
+        focusPane(col.id, hitIdx, ws, true);
         return;
       }
     }
@@ -1773,7 +1806,10 @@ export function App() {
         });
         return { ...prev, [ws]: list };
       });
-      focusColumn(colId, ws);
+      setActiveWorkspace(ws);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      focusColumn(colId, ws, true);
       showToast(`Asked ${chosen.label} for a second opinion`);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed launching second opinion");
@@ -6901,7 +6937,7 @@ export function App() {
                             draggable="true"
                             class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
                             title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
-                            onClick={() => focusColumn(col().id)}
+                            onClick={() => focusColumn(col().id, activeWorkspace(), true)}
                             onDragStart={(e) => {
                               setStripDragColId(col().id);
                               e.dataTransfer?.setData("text/plain", col().id);

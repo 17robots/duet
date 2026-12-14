@@ -371,8 +371,7 @@ select {
   display: grid;
   grid-template-columns: 28px 1fr;
   overflow: hidden;
-  background: radial-gradient(900px 520px at 50% -15%, rgba(125, 211, 252, 0.04), transparent 65%),
-    var(--canvas);
+  background: var(--canvas);
 }
 
 /* Far-Left Minimal Niri Workspace Dots Gutter */
@@ -449,9 +448,10 @@ select {
 .zen-stage {
   height: 100%;
   min-width: 0;
-  padding: 12px 24px 16px 6px;
+  padding: 8px 10px 10px 10px;
   display: flex;
   justify-content: center;
+  background: var(--canvas);
   animation: zen-in 120ms var(--ease-snap);
 }
 
@@ -474,15 +474,15 @@ select {
 }
 
 .zen-pane {
-  border-color: rgba(255, 255, 255, 0.08) !important;
-  background: #0d0f14 !important;
+  border-color: var(--border);
+  background: var(--surface);
 }
 
 .zen-inner-col,
 .zen-inner-row,
 .zen-composer-wrap {
   width: 100%;
-  max-width: 820px;
+  max-width: var(--reading-max-w, 768px);
   margin: 0 auto;
 }
 
@@ -501,7 +501,7 @@ select {
   gap: 6px;
 }
 
-/* Normal Mode: Full-Bleed Horizontal Scrollable Strip */
+/* Normal Mode: Full-Bleed Horizontal Scrollable Strip (hidden native scrollbar) */
 .niri-strip {
   --strip-gap: 12px;
   height: 100%;
@@ -512,7 +512,14 @@ select {
   padding: 8px 10px 10px 10px;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: none;
   contain: strict;
+}
+
+.niri-strip::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .niri-col {
@@ -1930,7 +1937,7 @@ button.msg-att-chip:hover,
 }
 
 .tp-composer:focus-within {
-  border-color: rgba(125, 211, 252, 0.45);
+  border-color: var(--focus-ring);
 }
 
 .tp-input {
