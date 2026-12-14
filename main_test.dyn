@@ -276,4 +276,37 @@ fn test_store_prompts_pr_viewed_and_event_windowing() {
     testing.expect(!bytes.equal(e.kind, "chunk"), "completed step should have all chunk events pruned")
   }
   testing.expect(after_chunks.len >= 3, "non-chunk events should remain intact after chunk pruning")
+
+  // 5. Conductor shared blackboard & persistent project memory
+  _ = add_board_note_db(eng, arena, "lead-1", "backend", "file_claim", "Owns auth routes", "server.dyn,store.dyn")
+  _ = add_board_note_db(eng, arena, "lead-1", "conductor", "contract", "JWT header is X-Duet-Token", "")
+  bnotes := list_board_notes_db(eng, arena, "lead-1")
+  testing.expect(bnotes.len == 2, "should list 2 board notes")
+  testing.expect(bytes.equal(bnotes[0].topic, "file_claim") && bytes.equal(bnotes[0].files, "server.dyn,store.dyn"), "should preserve file_claim files")
+
+  _ = upsert_project_memory_db(eng, "duet", "/home/mdray/17robots/duet", "Always run deck run check and avoid backdrop-filter.")
+  mem_r := get_project_memory_db(eng, arena, "duet")
+  testing.expect(bytes.contains(mem_r.content, "deck run check"), "project memory should persist and load")
+}
+
+fn test_conductor_prompt_and_mcp_tools() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  cp := build_duet_host_prompt(arena, "conductor", "/repo", "git", "deck run test", false)
+  testing.expect(bytes.contains(cp, "Interaction Mode: Conductor"), "conductor prompt should activate conductor instructions")
+  testing.expect(bytes.contains(cp, "list_providers"), "conductor prompt should mention list_providers")
+  testing.expect(bytes.contains(cp, "open_pane"), "conductor prompt should mention open_pane")
+
+  manifest := mcp_tools_manifest(arena)
+  testing.expect(bytes.contains(manifest, `"list_providers"`), "manifest should expose list_providers")
+  testing.expect(bytes.contains(manifest, `"list_workspaces"`), "manifest should expose list_workspaces")
+  testing.expect(bytes.contains(manifest, `"steer_worker"`), "manifest should expose steer_worker")
+  testing.expect(bytes.contains(manifest, `"cancel_worker"`), "manifest should expose cancel_worker")
+  testing.expect(bytes.contains(manifest, `"board_post"`), "manifest should expose board_post")
+  testing.expect(bytes.contains(manifest, `"board_read"`), "manifest should expose board_read")
+  testing.expect(bytes.contains(manifest, `"verify_project"`), "manifest should expose verify_project")
+  testing.expect(bytes.contains(manifest, `"open_pane"`), "manifest should expose open_pane")
+  testing.expect(bytes.contains(manifest, `"memory_read"`), "manifest should expose memory_read")
+  testing.expect(bytes.contains(manifest, `"memory_write"`), "manifest should expose memory_write")
 }

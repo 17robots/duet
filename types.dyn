@@ -169,6 +169,54 @@ struct DelegateRequest {
   model: []const u8,
   use_worktree: bool,
   effort: []const u8,
+  workspace: []const u8,
+  cwd: []const u8,
+  files_owned: []const u8,
+}
+
+struct BoardNoteRecord {
+  id: i64,
+  run_id: []const u8,
+  author: []const u8,
+  topic: []const u8,
+  content: []const u8,
+  files: []const u8,
+  created_at: i64,
+}
+
+struct PostBoardNoteRequest {
+  author: []const u8,
+  topic: []const u8,
+  content: []const u8,
+  files: []const u8,
+}
+
+struct ProjectMemoryRecord {
+  workspace: []const u8,
+  cwd: []const u8,
+  content: []const u8,
+  updated_at: i64,
+}
+
+struct UpsertProjectMemoryRequest {
+  workspace: []const u8,
+  cwd: []const u8,
+  content: []const u8,
+}
+
+struct OpenPaneRequest {
+  kind: []const u8,
+  workspace: []const u8,
+  dir: []const u8,
+  target: []const u8,
+}
+
+struct WorkspaceSummaryItem {
+  workspace: []const u8,
+  cwd: []const u8,
+  active_runs: u64,
+  running_runs: u64,
+  settled_runs: u64,
 }
 
 struct WorkspaceMoveRequest {

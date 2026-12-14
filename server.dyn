@@ -836,6 +836,87 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
   try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, child))
 }
 
+fn api_run_board_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  // If called from a subagent run_id, resolve up to its parent Lead's board automatically.
+  board_id := run_id
+  rec := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
+  if bytes.equal(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
+    board_id = rec.parent_run_id
+  }
+  notes := list_board_notes_db(app.eng, arena, board_id)
+  try send_json_value<[]BoardNoteRecord>(response, 200, notes)
+}
+
+fn api_run_board_post(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<PostBoardNoteRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid board note payload")
+    return
+  }
+  if bytes.trim(req.content).len == 0 && bytes.trim(req.files).len == 0 {
+    try send_api_error(response, 400, "content or files is required")
+    return
+  }
+  board_id := run_id
+  author := req.author
+  rec := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
+  if bytes.equal(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
+    board_id = rec.parent_run_id
+    if author.len == 0 && rec.role.len > 0 { author = rec.role }
+  }
+  note := add_board_note_db(app.eng, arena, board_id, author, req.topic, req.content, req.files)
+  try send_json_value<BoardNoteRecord>(response, 201, note)
+}
+
+fn api_memory_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ws_buf: [128]u8
+  ws := http.query_or(request, "workspace", ws_buf[..], "home") catch "home"
+  rec := get_project_memory_db(app.eng, arena, ws)
+  try send_json_value<ProjectMemoryRecord>(response, 200, rec)
+}
+
+fn api_memory_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<UpsertProjectMemoryRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid project memory payload")
+    return
+  }
+  rec := upsert_project_memory_db(app.eng, req.workspace, req.cwd, req.content)
+  try send_json_value<ProjectMemoryRecord>(response, 200, rec)
+}
+
+fn api_workspaces_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  items := list_workspace_summaries_db(app.eng, arena)
+  try send_json_value<[]WorkspaceSummaryItem>(response, 200, items)
+}
+
+fn api_ui_open_pane(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<OpenPaneRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid open-pane payload")
+    return
+  }
+  kind := bytes.trim(req.kind)
+  if kind.len == 0 { kind = "diff" }
+  payload: []const u8 = json.marshal<OpenPaneRequest>(
+    arena,
+    OpenPaneRequest{ kind: kind, workspace: req.workspace, dir: req.dir, target: req.target },
+  ) catch "{}"
+  emit_event(app.eng, "", "", "open_pane", payload)
+  try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true, workspace: req.workspace, dir: req.dir })
+}
+
 fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2383,7 +2464,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [126]http.Route<ServerApp> = [
+  routes: [132]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -2468,6 +2549,10 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
     http.post<ServerApp>("/api/notify", api_desktop_notify),
     http.post<ServerApp>("/api/open-dir", api_open_dir),
+    http.get<ServerApp>("/api/memory", api_memory_get),
+    http.put<ServerApp>("/api/memory", api_memory_upsert),
+    http.get<ServerApp>("/api/workspaces", api_workspaces_list),
+    http.post<ServerApp>("/api/ui/open-pane", api_ui_open_pane),
     http.get<ServerApp>("/api/prs", api_prs_list),
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),
@@ -2492,6 +2577,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/runs/:id/export", api_run_export),
     http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
     http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+    http.get<ServerApp>("/api/runs/:id/board", api_run_board_list),
+    http.post<ServerApp>("/api/runs/:id/board", api_run_board_post),
     http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
     http.post<ServerApp>("/api/runs/:id/sync", api_run_sync),
     http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),

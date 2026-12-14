@@ -530,6 +530,22 @@ export function App() {
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
   const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
   const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
+  const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
+    localStorage.getItem("duet.home.mode") === "default" ? "default" : "conductor",
+  );
+  const [autoTileWorkers, setAutoTileWorkers] = createSignal<boolean>(
+    localStorage.getItem("duet.conductor.autoTile") === "1",
+  );
+  const toggleAutoTileWorkers = () => {
+    setAutoTileWorkers((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("duet.conductor.autoTile", next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  };
+  const autoTiledRunIds = new Set<string>();
 
   // Per-draft inline folder editor toggle & @ / tag trigger
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
@@ -2585,6 +2601,7 @@ export function App() {
     setHomeQuickSending(true);
     try {
       const pref = wsDefaultModelPref(HOME_WS);
+      const chosenMode = homeMode();
       const res = await api.createRun({
         workspace: HOME_WS,
         workflow: "quick",
@@ -2594,7 +2611,7 @@ export function App() {
         cwd: ".",
         thread_kind: "main",
         effort: pref.effort,
-        mode: pref.mode,
+        mode: chosenMode === "conductor" ? "conductor" : pref.mode,
       });
       setHomeQuickPrompt("");
       setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
@@ -2933,6 +2950,45 @@ export function App() {
           if (ev.kind === "device_revoked") {
             return;
           }
+          if (ev.kind === "open_pane" && ev.text) {
+            try {
+              const req = JSON.parse(ev.text) as {
+                kind?: string;
+                workspace?: string;
+                dir?: string;
+                target?: string;
+              };
+              const targetWs = (req.workspace || activeWorkspace()).trim() || activeWorkspace();
+              const targetDir = (req.dir || workspaceDirOf(targetWs) || ".").trim();
+              const k = (req.kind || "diff").trim();
+              setZenFocusMode(false);
+              setOverviewMode(false);
+              if (k === "diff") {
+                spawnDiffColumn(targetWs, targetDir);
+                showToast("Conductor opened Git Diff");
+              } else if (k === "files") {
+                spawnFilesColumn(targetWs, targetDir, req.target || "", 0);
+                showToast(`Conductor opened ${req.target || "Files"}`);
+              } else if (k === "preview") {
+                spawnPreviewColumn(targetWs, req.target || "");
+                showToast("Conductor opened Preview");
+              } else if (k === "terminal") {
+                void spawnTerminalColumn(targetWs, targetDir, "", req.target || "");
+                showToast("Conductor opened Terminal");
+              } else if (k === "thread" && req.target) {
+                const found = runsById().get(req.target);
+                if (found) {
+                  jumpToRun(found);
+                } else {
+                  void api.runDetail(req.target).then((d) => {
+                    setDetailsMap((prev) => ({ ...prev, [d.run.id]: d }));
+                    jumpToRun(d.run);
+                  }).catch(() => {});
+                }
+              }
+            } catch {}
+            return;
+          }
           if (ev.kind === "open_workspace" && ev.text) {
             const parts = ev.text.split("\t");
             const targetWs = (parts[0] || "main").trim();
@@ -2981,6 +3037,42 @@ export function App() {
             scheduleRefresh(ev.run_id);
             const rec = runsById().get(ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
+
+            // Auto-tile newly spawned Conductor worker columns right beside the Lead when enabled
+            if (
+              ev.kind === "run_created" &&
+              autoTileWorkers() &&
+              ev.run_id &&
+              !autoTiledRunIds.has(ev.run_id)
+            ) {
+              autoTiledRunIds.add(ev.run_id);
+              void api
+                .runDetail(ev.run_id)
+                .then((d) => {
+                  const parentId = d.run.parent_run_id;
+                  if (d.run.thread_kind !== "subagent" || !parentId) return;
+                  const ws = activeWorkspace();
+                  const curCols = columnsByWs()[ws] ?? [];
+                  const parentColIdx = curCols.findIndex((c) => c.runIds.includes(parentId));
+                  if (parentColIdx < 0) return;
+                  if (curCols.some((c) => c.runIds.includes(d.run.id))) return;
+                  setDetailsMap((prev) => ({ ...prev, [d.run.id]: d }));
+                  const newColId = makeColId();
+                  setColumnsByWs((prev) => {
+                    const list = [...(prev[ws] ?? [])];
+                    const pIdx = list.findIndex((c) => c.runIds.includes(parentId));
+                    const ins = pIdx >= 0 ? pIdx + 1 : resolveInsertIndex(ws, list);
+                    list.splice(ins, 0, {
+                      id: newColId,
+                      runIds: [d.run.id],
+                      activePane: 0,
+                      width: "narrow",
+                    });
+                    return { ...prev, [ws]: list };
+                  });
+                })
+                .catch(() => {});
+            }
 
             // Mark unread when a thread finishes or needs attention while not focused/visible
             if (
@@ -5365,6 +5457,8 @@ export function App() {
                       setZenFocusMode(false);
                       spawnDiffColumn(ws(), dir);
                     }}
+                    autoTileWorkers={autoTileWorkers()}
+                    onToggleAutoTileWorkers={toggleAutoTileWorkers}
                     onRunInTerminal={(cmd) => {
                       setZenFocusMode(false);
                       const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws()) || ".";
@@ -7003,12 +7097,44 @@ export function App() {
                     <div class="home-launchpad">
                       <div class="home-lp-card">
                         <div class="home-lp-head">
-                          <span class="home-lp-glyph">⌂</span>
-                          <div>
-                            <h2 class="home-lp-title">Home</h2>
+                          <span class="home-lp-glyph">
+                            {homeMode() === "conductor" ? "✦" : "⌂"}
+                          </span>
+                          <div style="flex:1;min-width:0;">
+                            <h2 class="home-lp-title">
+                              {homeMode() === "conductor" ? "Home · Conductor" : "Home"}
+                            </h2>
                             <p class="home-lp-sub">
-                              Project-free general chats, quick questions, and scratch work
+                              {homeMode() === "conductor"
+                                ? "Global Lead Orchestrator — describe a goal and let it route, delegate, and verify across all your project rows"
+                                : "Project-free general chats, quick questions, and scratch work"}
                             </p>
+                          </div>
+                          <div class="seg-group slim">
+                            <button
+                              type="button"
+                              class={`seg-btn ${homeMode() === "conductor" ? "active" : ""}`}
+                              onClick={() => {
+                                setHomeMode("conductor");
+                                try {
+                                  localStorage.setItem("duet.home.mode", "conductor");
+                                } catch {}
+                              }}
+                            >
+                              ✦ Conductor
+                            </button>
+                            <button
+                              type="button"
+                              class={`seg-btn ${homeMode() === "default" ? "active" : ""}`}
+                              onClick={() => {
+                                setHomeMode("default");
+                                try {
+                                  localStorage.setItem("duet.home.mode", "default");
+                                } catch {}
+                              }}
+                            >
+                              Chat
+                            </button>
                           </div>
                         </div>
 
@@ -7022,7 +7148,11 @@ export function App() {
                           <input
                             class="home-lp-input"
                             type="text"
-                            placeholder="Ask anything without a project… (Enter to start)"
+                            placeholder={
+                              homeMode() === "conductor"
+                                ? "Tell your Conductor what to build, fix, or check across any project… (Enter to launch)"
+                                : "Ask anything without a project… (Enter to start)"
+                            }
                             value={homeQuickPrompt()}
                             onInput={(e) => setHomeQuickPrompt(e.currentTarget.value)}
                           />
@@ -7031,7 +7161,7 @@ export function App() {
                             class="send-btn primary home-lp-send"
                             disabled={!homeQuickPrompt().trim() || homeQuickSending()}
                           >
-                            {homeQuickSending() ? "…" : "Start ↵"}
+                            {homeQuickSending() ? "…" : homeMode() === "conductor" ? "Dispatch ↵" : "Start ↵"}
                           </button>
                         </form>
 

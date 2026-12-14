@@ -315,7 +315,31 @@ fn init_engine_with_db_path(
     );`,
     schema_buf[..],
   )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS board_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL,
+      author TEXT NOT NULL,
+      topic TEXT NOT NULL,
+      content TEXT NOT NULL,
+      files TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );`,
+    schema_buf[..],
+  )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS project_memory (
+      workspace TEXT PRIMARY KEY,
+      cwd TEXT NOT NULL,
+      content TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );`,
+    schema_buf[..],
+  )
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
+  sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_board_notes_run_id ON board_notes(run_id, id);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_run_prompts_run_id ON run_prompts(run_id, created_at);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_order ON runs(pinned DESC, created_at DESC);", schema_buf[..]) catch {}
@@ -3314,4 +3338,188 @@ fn set_pr_file_viewed_db(eng: *Engine, repo_dir: []const u8, pr_number: []const 
       sqlite.finalize(&stmt)
     }
   }
+}
+
+// ============================================================
+// CONDUCTOR SHARED BLACKBOARD (board_notes) & PROJECT MEMORY
+// ============================================================
+fn list_board_notes_db(eng: *Engine, arena: *mem.Arena, run_id: []const u8) []BoardNoteRecord {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<BoardNoteRecord>(arena, 128)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, run_id, author, topic, content, files, created_at FROM board_notes WHERE run_id = ?1 ORDER BY id ASC LIMIT 128",
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = BoardNoteRecord{
+      id: sqlite.integer(&stmt, 0),
+      run_id: sqlite.text(arena, &stmt, 1),
+      author: sqlite.text(arena, &stmt, 2),
+      topic: sqlite.text(arena, &stmt, 3),
+      content: sqlite.text(arena, &stmt, 4),
+      files: sqlite.text(arena, &stmt, 5),
+      created_at: sqlite.integer(&stmt, 6),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn add_board_note_db(
+  eng: *Engine,
+  arena: *mem.Arena,
+  run_id: []const u8,
+  author: []const u8,
+  topic: []const u8,
+  content: []const u8,
+  files: []const u8,
+) BoardNoteRecord {
+  now := unix_ms()
+  a := bytes.trim(author)
+  if a.len == 0 { a = "conductor" }
+  t := bytes.trim(topic)
+  if t.len == 0 { t = "note" }
+  sync.lock(&eng.lock)
+  prep_ok := true
+  prep := sqlite.prepare(
+    eng.db,
+    "INSERT INTO board_notes (run_id, author, topic, content, files, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if prep_ok {
+    stmt := prep.statement
+    sqlite.run(&stmt, run_id, a, t, content, files, now) catch {}
+    sqlite.finalize(&stmt)
+  }
+  sync.unlock(&eng.lock)
+  emit_event(eng, run_id, "", "board_updated", strings.format(arena, "{}: {}", t, a))
+  return BoardNoteRecord{
+    id: now,
+    run_id: run_id,
+    author: a,
+    topic: t,
+    content: content,
+    files: files,
+    created_at: now,
+  }
+}
+
+fn get_project_memory_db(eng: *Engine, arena: *mem.Arena, workspace: []const u8) ProjectMemoryRecord {
+  ws := bytes.trim(workspace)
+  if ws.len == 0 { ws = "home" }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT workspace, cwd, content, updated_at FROM project_memory WHERE workspace = ?1 LIMIT 1",
+  ) catch { return ProjectMemoryRecord{ workspace: ws } }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, ws) catch { return ProjectMemoryRecord{ workspace: ws } }
+  defer sqlite.done(&stmt)
+  if !(sqlite.next(&stmt) catch false) {
+    return ProjectMemoryRecord{ workspace: ws }
+  }
+  return ProjectMemoryRecord{
+    workspace: sqlite.text(arena, &stmt, 0),
+    cwd: sqlite.text(arena, &stmt, 1),
+    content: sqlite.text(arena, &stmt, 2),
+    updated_at: sqlite.integer(&stmt, 3),
+  }
+}
+
+fn upsert_project_memory_db(
+  eng: *Engine,
+  workspace: []const u8,
+  cwd: []const u8,
+  content: []const u8,
+) ProjectMemoryRecord {
+  ws := bytes.trim(workspace)
+  if ws.len == 0 { ws = "home" }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  prep_ok := true
+  prep := sqlite.prepare(
+    eng.db,
+    `INSERT INTO project_memory (workspace, cwd, content, updated_at)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(workspace) DO UPDATE SET
+       cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE project_memory.cwd END,
+       content = excluded.content,
+       updated_at = excluded.updated_at`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if prep_ok {
+    stmt := prep.statement
+    sqlite.run(&stmt, ws, cwd, content, now) catch {}
+    sqlite.finalize(&stmt)
+  }
+  sync.unlock(&eng.lock)
+  return ProjectMemoryRecord{
+    workspace: ws,
+    cwd: cwd,
+    content: content,
+    updated_at: now,
+  }
+}
+
+fn count_active_subagents_db(eng: *Engine, parent_id: []const u8) i64 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1 AND thread_kind = 'subagent' AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input')",
+  ) catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_id) catch { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.integer(&stmt, 0)
+  }
+  return 0
+}
+
+fn list_workspace_summaries_db(eng: *Engine, arena: *mem.Arena) []WorkspaceSummaryItem {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<WorkspaceSummaryItem>(arena, 64)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    `SELECT workspace,
+            MAX(CASE WHEN cwd != '' AND cwd != '.' THEN cwd ELSE '' END) AS cwd,
+            SUM(CASE WHEN archived = 0 AND thread_kind != 'subagent' THEN 1 ELSE 0 END) AS active_runs,
+            SUM(CASE WHEN archived = 0 AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input') THEN 1 ELSE 0 END) AS running_runs,
+            SUM(CASE WHEN archived = 1 AND thread_kind != 'subagent' THEN 1 ELSE 0 END) AS settled_runs
+     FROM runs
+     GROUP BY workspace
+     ORDER BY MAX(updated_at) DESC
+     LIMIT 64`,
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = WorkspaceSummaryItem{
+      workspace: sqlite.text(arena, &stmt, 0),
+      cwd: sqlite.text(arena, &stmt, 1),
+      active_runs: #cast(u64, sqlite.integer(&stmt, 2)),
+      running_runs: #cast(u64, sqlite.integer(&stmt, 3)),
+      settled_runs: #cast(u64, sqlite.integer(&stmt, 4)),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
 }

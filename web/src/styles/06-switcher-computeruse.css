@@ -1711,3 +1711,170 @@
   min-width: 48px;
   text-align: right;
 }
+
+/* ===== Conductor Mode: Mission Bar, Shared Blackboard & Project Memory ===== */
+.conductor-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+.conductor-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(125, 211, 252, 0.25);
+  flex: 0 0 auto;
+}
+.conductor-workers {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.conductor-idle-hint {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.conductor-worker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-soft);
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 240px;
+}
+.conductor-worker-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.conductor-worker-pill .cw-role {
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conductor-worker-pill .cw-meta {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.conductor-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+.conductor-drawer {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  padding: 8px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.conductor-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.conductor-board-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.conductor-empty {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 6px 2px;
+}
+.board-note-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-soft);
+}
+.board-topic {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.board-topic.claim {
+  background: rgba(251, 191, 36, 0.14);
+  color: var(--warn);
+}
+.board-author {
+  font-weight: 600;
+  color: var(--text-soft);
+  font-size: 11px;
+}
+.board-files {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.board-text {
+  color: var(--text);
+  flex: 1 1 160px;
+}
+.board-post-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.board-files-in {
+  max-width: 170px;
+}
+.memory-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-ta {
+  height: auto;
+  min-height: 76px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.memory-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.memory-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}

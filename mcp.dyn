@@ -78,8 +78,18 @@ fn mcp_tools_manifest(arena: *mem.Arena) []const u8 {
   strings.push(&b, `{"name":"request_secret","description":"Prompt the user for a password, token, API key, or sudo secret with a masked input that is never echoed into chat history. Set delivery='file' to write the secret to a 0600 temp file and return its path.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"question":{"type":"string"},"placeholder":{"type":"string"},"delivery":{"type":"string","enum":["value","file"]}},"required":["question"]}},`)
   strings.push(&b, `{"name":"html_preview","description":"Render an HTML file or inline HTML string headlessly at a target width and dark/light appearance. Returns width, contentHeight, screenshotPath, screenshotUrl, and consoleMessages.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"html":{"type":"string"},"width":{"type":"integer"},"appearance":{"type":"string","enum":["dark","light"]}}}},`)
   strings.push(&b, `{"name":"html_render","description":"Render interactive HTML (charts, dashboards, diagrams, UI mockups) inline inside the active Duet thread with automatic theme variables and auto-resizing.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"path":{"type":"string"},"html":{"type":"string"},"height":{"type":"integer"}},"required":["title"]}},`)
-  strings.push(&b, `{"name":"delegate_task","description":"Spawn a subagent on the active Duet thread (optionally using another provider/model or an isolated git/jj worktree). Set wait=true to block until completion.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"prompt":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"use_worktree":{"type":"boolean"},"wait":{"type":"boolean"}},"required":["prompt"]}},`)
+  strings.push(&b, `{"name":"delegate_task","description":"Spawn a subagent on the active Duet thread (optionally using another provider/model, target workspace/cwd, an isolated git/jj worktree, and files_owned claim). Set wait=true to block until completion.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"prompt":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"workspace":{"type":"string"},"cwd":{"type":"string"},"files_owned":{"type":"string"},"use_worktree":{"type":"boolean"},"wait":{"type":"boolean"}},"required":["prompt"]}},`)
   strings.push(&b, `{"name":"task_status","description":"Check the status and latest output of a delegated subagent run.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}},`)
+  strings.push(&b, `{"name":"list_providers","description":"List configured AI providers/models in Duet and which ones are currently available.","inputSchema":{"type":"object","properties":{}}},`)
+  strings.push(&b, `{"name":"list_workspaces","description":"List all project workspaces/rows in Duet with their directories and active/running thread counts.","inputSchema":{"type":"object","properties":{}}},`)
+  strings.push(&b, `{"name":"steer_worker","description":"Send a follow-up instruction or course correction to a spawned worker thread.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"},"note":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}},"required":["run_id","note"]}},`)
+  strings.push(&b, `{"name":"cancel_worker","description":"Cancel a running delegated worker thread.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}},`)
+  strings.push(&b, `{"name":"board_post","description":"Post a shared contract, finding, or file-ownership claim to the active Conductor blackboard.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"author":{"type":"string"},"content":{"type":"string"},"files":{"type":"string"}},"required":["content"]}},`)
+  strings.push(&b, `{"name":"board_read","description":"Read all notes, contracts, and file-ownership claims on the active Conductor blackboard.","inputSchema":{"type":"object","properties":{}}},`)
+  strings.push(&b, `{"name":"verify_project","description":"Run the project verification/check/test command in a directory and return structured pass/fail output.","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"command":{"type":"string"}}}},`)
+  strings.push(&b, `{"name":"open_pane","description":"Open a Niri pane (diff, files, preview, terminal, or thread) right beside the user's current column.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["diff","files","preview","terminal","thread"]},"workspace":{"type":"string"},"dir":{"type":"string"},"target":{"type":"string"}},"required":["kind"]}},`)
+  strings.push(&b, `{"name":"memory_read","description":"Read saved persistent Project Memory for a workspace.","inputSchema":{"type":"object","properties":{"workspace":{"type":"string"}}}},`)
+  strings.push(&b, `{"name":"memory_write","description":"Save durable Project Memory (conventions, verify commands, pitfalls) for a workspace.","inputSchema":{"type":"object","properties":{"workspace":{"type":"string"},"cwd":{"type":"string"},"content":{"type":"string"}},"required":["workspace","content"]}},`)
   strings.push(&b, `{"name":"preview_status","description":"Check whether Duet's shared automated browser is open and which URL/title is active.","inputSchema":{"type":"object","properties":{}}},`)
   strings.push(&b, `{"name":"preview_open","description":"Open or navigate Duet's shared automated browser to a URL and sync it live to the user's Preview pane.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},`)
   strings.push(&b, `{"name":"preview_snapshot","description":"Return interactive element ref locators (@e1, @e2, ...) and visible text from the shared browser tab.","inputSchema":{"type":"object","properties":{}}},`)
@@ -124,6 +134,16 @@ fn mcp_http_post(arena: *mem.Arena, url: []const u8, body: []const u8, timeout_s
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch {
+    return `{"ok":false,"error":"Failed contacting Duet server"}`
+  }
+  return resp.body
+}
+
+fn mcp_http_put(arena: *mem.Arena, url: []const u8, body: []const u8, timeout_s: i64) []const u8 {
+  pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "PUT", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
   return resp.body
@@ -304,6 +324,9 @@ fn mcp_handle_tool_call(
       prompt: json_str(args, "prompt"),
       provider: json_str(args, "provider"),
       model: json_str(args, "model"),
+      workspace: json_str(args, "workspace"),
+      cwd: json_str(args, "cwd"),
+      files_owned: json_str(args, "files_owned"),
       use_worktree: use_wt,
     }) catch { return mcp_tool_text_result(arena, "Failed encoding delegate_task", true) }
     body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/delegate", base_url, run_id), req_body, 20)
@@ -334,6 +357,102 @@ fn mcp_handle_tool_call(
   if bytes.equal(name, "task_status") {
     rid := json_str(args, "run_id")
     body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}", base_url, rid), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "list_providers") {
+    body := mcp_http_get(arena, strings.format(arena, "{}/api/providers", base_url), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "list_workspaces") {
+    body := mcp_http_get(arena, strings.format(arena, "{}/api/workspaces", base_url), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "steer_worker") {
+    rid := json_str(args, "run_id")
+    if rid.len == 0 {
+      return mcp_tool_text_result(arena, "run_id is required", true)
+    }
+    req_body := json.marshal<NoteRequest>(arena, NoteRequest{
+      note: json_str(args, "note"),
+      provider: json_str(args, "provider"),
+      model: json_str(args, "model"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding steer_worker", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/steer", base_url, rid), req_body, 15)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "cancel_worker") {
+    rid := json_str(args, "run_id")
+    if rid.len == 0 {
+      return mcp_tool_text_result(arena, "run_id is required", true)
+    }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/cancel", base_url, rid), "{}", 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "board_post") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    req_body := json.marshal<PostBoardNoteRequest>(arena, PostBoardNoteRequest{
+      author: json_str(args, "author"),
+      topic: json_str(args, "topic"),
+      content: json_str(args, "content"),
+      files: json_str(args, "files"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding board_post", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/board", base_url, run_id), req_body, 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "board_read") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}/board", base_url, run_id), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "verify_project") {
+    dir := json_str(args, "dir")
+    if dir.len == 0 { dir = "." }
+    req_body := json.marshal<ProjectVerifyRequest>(arena, ProjectVerifyRequest{
+      cwd: dir,
+      command: json_str(args, "command"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding verify_project", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/projects/verify", base_url), req_body, 120)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "open_pane") {
+    req_body := json.marshal<OpenPaneRequest>(arena, OpenPaneRequest{
+      kind: json_str(args, "kind"),
+      workspace: json_str(args, "workspace"),
+      dir: json_str(args, "dir"),
+      target: json_str(args, "target"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding open_pane", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/ui/open-pane", base_url), req_body, 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "memory_read") {
+    ws := json_str(args, "workspace")
+    if ws.len == 0 { ws = "home" }
+    body := mcp_http_get(arena, strings.format(arena, "{}/api/memory?workspace={}", base_url, ws), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "memory_write") {
+    ws := json_str(args, "workspace")
+    if ws.len == 0 { ws = "home" }
+    req_body := json.marshal<UpsertProjectMemoryRequest>(arena, UpsertProjectMemoryRequest{
+      workspace: ws,
+      cwd: json_str(args, "cwd"),
+      content: json_str(args, "content"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding memory_write", true) }
+    body := mcp_http_put(arena, strings.format(arena, "{}/api/memory", base_url), req_body, 10)
     return mcp_tool_text_result(arena, body, false)
   }
 

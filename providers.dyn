@@ -1161,6 +1161,8 @@ fn build_duet_host_prompt(
   strings.push(&b, "<duet_context>\n")
   if bytes.equal(eff_mode, "plan") {
     strings.push(&b, "## Interaction Mode: Plan\nResearch thoroughly and present a clear, actionable plan without editing files until the user approves.\n")
+  } else if bytes.equal(eff_mode, "conductor") && !is_subagent {
+    strings.push(&b, "## Interaction Mode: Conductor (Lead Orchestrator)\nYou are the Lead Conductor orchestrating work for the user inside Duet.\n- **Triage first**: handle small, focused 1-file tasks directly yourself (no unnecessary subagents). For multi-part, parallel, cross-provider, or multi-repo requests, decompose into clean non-overlapping slices and publish your plan with `update_tasks`.\n- **Inspect before dispatching**: call `list_providers` to see available models/providers and `list_workspaces` to see project rows and active runs.\n- **Coordinate cleanly**: when spawning workers with `delegate_task`, pass `workspace`, `cwd`, `use_worktree: true` for isolated parallel edits, and `files_owned` so no two workers collide. Use `board_post` / `board_read` to share contracts & findings. Use `task_status`, `steer_worker`, and `cancel_worker` to manage workers (cap at 3–4 active workers unless the user asks for more).\n- **Verify & surface results**: run `verify_project` before declaring done; for substantial changes consider a fresh cross-model review; save durable repo lessons via `memory_write`; and call `open_pane` (`diff`, `files`, `preview`, `terminal`, or `thread`) when you want the user to visually inspect a diff, file, or running app right beside your chat.\n")
   } else {
     strings.push(&b, "## Interaction Mode: Default\nPrefer making reasonable assumptions and carrying out the user's request directly. Ask a concise question only when a missing user decision would materially change the outcome.\n")
   }
@@ -1184,9 +1186,9 @@ fn build_duet_host_prompt(
   strings.push(&b, "- Keep responses concise and direct. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
   strings.push(&b, "- Use standard GFM Markdown, fenced code blocks with language tags, and `mermaid` blocks for diagrams.\n")
   if is_subagent {
-    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, `update_tasks`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, `update_tasks`, `board_post`, `board_read`, `verify_project`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")
   } else {
-    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`, with CLI equivalents `duet html-preview`, `duet html-render`, `duet ask`, `duet delegate`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview` (headless PNG + height check), `html_render` (inline theme-synced HTML), `update_tasks` (live task progress checklist), `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser), `delegate_task`, and `schedule_task`.\n")
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`, with CLI equivalents `duet html-preview`, `duet html-render`, `duet ask`, `duet delegate`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, `update_tasks`, `preview_*` (shared browser), `list_providers`, `list_workspaces`, `delegate_task`, `task_status`, `steer_worker`, `cancel_worker`, `board_post`, `board_read`, `verify_project`, `open_pane`, `memory_read`, `memory_write`, and `schedule_task`.\n")
   }
   strings.push(&b, "- Interactive HTML visuals (charts, dashboards, UI mockups): verify with `html_preview` then show via `html_render` (or fenced ` ```html-render `). Use theme CSS vars (`--background`, `--foreground`, `--card`, `--border`, `--muted-foreground`, `--accent`, `--chart-1`..`--chart-6`) with transparent page background.\n")
   strings.push(&b, "- Interactive user questions: call `ask_question` / `request_secret` (or `duet ask` / fenced ` ```duet-ask ` JSON block) with `single|multi|confirm|text|textarea|secret|number`.\n")
@@ -1251,6 +1253,40 @@ fn compose_duet_system_prompt(
   user_instr := bytes.trim(app_set.system_prompt)
   if user_instr.len > 0 {
     strings.push_format(&b, "\n\n<user_instructions>\n{}\n</user_instructions>", user_instr)
+  }
+
+  // Layer 4: Persistent Project Memory (saved per workspace by user or Conductor)
+  if has_run && run_rec.workspace.len > 0 {
+    mem_rec := get_project_memory_db(eng, arena, run_rec.workspace)
+    trimmed_mem := bytes.trim(mem_rec.content)
+    if trimmed_mem.len > 0 {
+      if trimmed_mem.len > 4000 { trimmed_mem = trimmed_mem[..4000] }
+      strings.push_format(
+        &b,
+        "\n\n<project_memory workspace=\"{}\">\n{}\n</project_memory>",
+        run_rec.workspace,
+        trimmed_mem,
+      )
+    }
+  }
+
+  // Layer 5: Shared Conductor Blackboard snapshot for delegated workers (contracts & file claims)
+  if has_run && is_subagent && run_rec.parent_run_id.len > 0 {
+    notes := list_board_notes_db(eng, arena, run_rec.parent_run_id)
+    if notes.len > 0 {
+      strings.push(&b, "\n\n<conductor_board>\n")
+      start_idx: usize = 0
+      if notes.len > 12 { start_idx = notes.len - 12 }
+      for ni in start_idx..notes.len {
+        n := notes[ni]
+        if n.files.len > 0 {
+          strings.push_format(&b, "- [{}] ({}) files=[{}]: {}\n", n.topic, n.author, n.files, n.content)
+        } else {
+          strings.push_format(&b, "- [{}] ({}): {}\n", n.topic, n.author, n.content)
+        }
+      }
+      strings.push(&b, "</conductor_board>")
+    }
   }
 
   // Step-specific workflow / Plan-mode system prompt

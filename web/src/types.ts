@@ -411,6 +411,38 @@ export interface TerminalTailResponse {
   output: string;
 }
 
+export interface BoardNoteRecord {
+  id: number;
+  run_id: string;
+  author: string;
+  topic: string;
+  content: string;
+  files: string;
+  created_at: number;
+}
+
+export interface ProjectMemoryRecord {
+  workspace: string;
+  cwd: string;
+  content: string;
+  updated_at: number;
+}
+
+export interface WorkspaceSummaryItem {
+  workspace: string;
+  cwd: string;
+  active_runs: number;
+  running_runs: number;
+  settled_runs: number;
+}
+
+export interface OpenPanePayload {
+  kind: "diff" | "files" | "preview" | "terminal" | "thread" | string;
+  workspace?: string;
+  dir?: string;
+  target?: string;
+}
+
 export interface ScheduleRecord {
   id: string;
   name: string;

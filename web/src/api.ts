@@ -1,6 +1,7 @@
 import type {
   ActivePairingCode,
   AppSettings,
+  BoardNoteRecord,
   BootstrapResponse,
   BrowserCommandResponse,
   CommandInfo,
@@ -41,6 +42,7 @@ import type {
   PrRerunResponse,
   PrViewedFilesResponse,
   ProjectContextResponse,
+  ProjectMemoryRecord,
   ProjectVerifyResponse,
   ProviderMutationResponse,
   ProviderStatus,
@@ -62,6 +64,7 @@ import type {
   SyncStatePayload,
   TailscaleServeResponse,
   TerminalTailResponse,
+  WorkspaceSummaryItem,
   TerminalInfo,
   UploadResponse,
   UsageSummaryResponse,
@@ -864,4 +867,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ title, body, urgency }),
     }).catch(() => ({ ok: false })),
+  runBoardList: (runId: string) =>
+    jsonFetch<BoardNoteRecord[]>(`/api/runs/${encodeURIComponent(runId)}/board`),
+  runBoardPost: (
+    runId: string,
+    payload: { author?: string; topic?: string; content: string; files?: string },
+  ) =>
+    jsonFetch<BoardNoteRecord>(`/api/runs/${encodeURIComponent(runId)}/board`, {
+      method: "POST",
+      body: JSON.stringify({
+        author: payload.author ?? "user",
+        topic: payload.topic ?? "note",
+        content: payload.content,
+        files: payload.files ?? "",
+      }),
+    }),
+  memoryGet: (workspace: string) =>
+    jsonFetch<ProjectMemoryRecord>(`/api/memory?workspace=${encodeURIComponent(workspace || "home")}`),
+  memorySave: (payload: { workspace: string; cwd?: string; content: string }) =>
+    jsonFetch<ProjectMemoryRecord>("/api/memory", {
+      method: "PUT",
+      body: JSON.stringify({
+        workspace: payload.workspace || "home",
+        cwd: payload.cwd ?? "",
+        content: payload.content,
+      }),
+    }),
+  workspacesList: () => jsonFetch<WorkspaceSummaryItem[]>("/api/workspaces"),
 };

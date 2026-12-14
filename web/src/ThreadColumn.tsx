@@ -24,6 +24,7 @@ import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskP
 import { VoiceInputButton, speakAssistantReply } from "./VoiceInput";
 import {
   importSourceLabel,
+  type BoardNoteRecord,
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
@@ -336,6 +337,8 @@ export interface ThreadPaneProps {
   onOpenProjectFiles?: (dir: string) => void;
   onOpenDiff?: (dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
+  autoTileWorkers?: boolean;
+  onToggleAutoTileWorkers?: () => void;
   isCompareCandidate?: boolean;
   onKeepCompareWinner?: () => void;
   onPreviewImage?: (url: string, alt: string) => void;
@@ -699,6 +702,87 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (list.length < 2) return [];
     return list;
   });
+
+  // Conductor Mode: Mission Bar, Shared Blackboard, & Persistent Project Memory
+  const isConductorThread = createMemo(
+    () => composerMode() === "conductor" || run().interaction_mode === "conductor",
+  );
+  const [boardOpen, setBoardOpen] = createSignal(false);
+  const [boardTab, setBoardTab] = createSignal<"board" | "memory">("board");
+  const [boardNotes, setBoardNotes] = createSignal<BoardNoteRecord[]>([]);
+  const [boardDraft, setBoardDraft] = createSignal("");
+  const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
+  const [memoryDraft, setMemoryDraft] = createSignal("");
+  const [memorySaving, setMemorySaving] = createSignal(false);
+  const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
+
+  const loadBoardAndMemory = async () => {
+    const rid = run().id;
+    const ws = run().workspace || "home";
+    try {
+      const [notes, mem] = await Promise.all([
+        api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]),
+        api.memoryGet(ws).catch(() => null),
+      ]);
+      setBoardNotes(notes);
+      if (mem) setMemoryDraft(mem.content || "");
+    } catch {}
+  };
+
+  createEffect(
+    () => [boardOpen(), run().id, props.detail.events.length] as const,
+    ([isOpen]) => {
+      if (!isOpen) return;
+      void loadBoardAndMemory();
+    },
+  );
+
+  // Also fetch board count quietly when in Conductor mode or subagents exist
+  createEffect(
+    () => [isConductorThread() || subagents().length > 0, run().id, subagents().length] as const,
+    ([active, rid]) => {
+      if (!active || !rid) return;
+      void api
+        .runBoardList(rid)
+        .then((notes) => setBoardNotes(notes))
+        .catch(() => {});
+    },
+  );
+
+  const submitBoardNote = async () => {
+    const text = boardDraft().trim();
+    const files = boardFilesDraft().trim();
+    if (!text && !files) return;
+    try {
+      const created = await api.runBoardPost(run().id, {
+        author: "user",
+        topic: files ? "file_claim" : "note",
+        content: text || `Claimed ${files}`,
+        files,
+      });
+      setBoardNotes((prev) => [...prev, created]);
+      setBoardDraft("");
+      setBoardFilesDraft("");
+    } catch {}
+  };
+
+  const saveProjectMemory = async () => {
+    setMemorySaving(true);
+    setMemorySavedMsg("");
+    try {
+      await api.memorySave({
+        workspace: run().workspace || "home",
+        cwd: run().cwd || "",
+        content: memoryDraft(),
+      });
+      setMemorySavedMsg("Saved");
+      window.setTimeout(() => setMemorySavedMsg(""), 1600);
+    } catch {
+      setMemorySavedMsg("Failed");
+    } finally {
+      setMemorySaving(false);
+    }
+  };
 
   const findMatches = createMemo(() => {
     const q = findQuery().trim().toLowerCase();
@@ -2361,6 +2445,192 @@ export function ThreadPane(props: ThreadPaneProps) {
               )}
             </For>
           </div>
+        </div>
+      </Show>
+
+      {/* Conductor Mission Bar (visible in Conductor mode or whenever workers exist) */}
+      <Show when={(isConductorThread() || subagents().length > 0) && !props.overviewMode}>
+        <div class="conductor-bar">
+          <Show when={isConductorThread()}>
+            <span class="conductor-badge" title="Lead Orchestrator Mode — plans, delegates across providers/workspaces & verifies">
+              ✦ Conductor
+            </span>
+          </Show>
+          <div class="conductor-workers">
+            <For each={subagents()} keyed={(s) => s.run.id}>
+              {(sub) => {
+                const st = () => sub().run.status;
+                const role = () => sub().run.role || "Worker";
+                const prov = () => sub().steps[0]?.provider || "";
+                const targetWs = () => sub().run.workspace || "";
+                const showWs = () => targetWs() && targetWs() !== (run().workspace || "");
+                return (
+                  <button
+                    type="button"
+                    class={`conductor-worker-pill st-${st()}`}
+                    title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()}) — click to pop open beside this column`}
+                    onClick={() => props.onOpenSubagentColumn?.(sub().run.id)}
+                  >
+                    <span class={statusDotClass(st())} />
+                    <span class="cw-role">{role()}</span>
+                    <Show when={showWs()}>
+                      <span class="cw-meta">/{targetWs()}</span>
+                    </Show>
+                    <Show when={prov()}>
+                      <span class="cw-meta">{prov()}</span>
+                    </Show>
+                    <Show when={st() === "running" && sub().run.created_at > 0}>
+                      <span class="cw-meta">
+                        {formatDuration(sub().run.created_at, 0, props.nowMs)}
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+            <Show when={subagents().length === 0 && isConductorThread()}>
+              <span class="conductor-idle-hint">
+                Lead ready · delegates across providers &amp; workspaces when needed
+              </span>
+            </Show>
+          </div>
+          <div class="conductor-controls">
+            <Show when={props.onToggleAutoTileWorkers}>
+              <button
+                type="button"
+                class={`mini-btn ${props.autoTileWorkers ? "active" : ""}`}
+                title="Automatically glide spawned worker columns open beside this Conductor"
+                onClick={() => props.onToggleAutoTileWorkers?.()}
+              >
+                {props.autoTileWorkers ? "⊟ Auto-tile ✓" : "⊟ Auto-tile"}
+              </button>
+            </Show>
+            <button
+              type="button"
+              class={`mini-btn ${boardOpen() ? "active" : ""}`}
+              title="Open shared Conductor Blackboard & Project Memory"
+              onClick={() => setBoardOpen((v) => !v)}
+            >
+              Board{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
+            </button>
+          </div>
+        </div>
+      </Show>
+
+      {/* Collapsible Shared Blackboard & Persistent Project Memory Drawer */}
+      <Show when={boardOpen() && !props.overviewMode}>
+        <div class="conductor-drawer">
+          <div class="conductor-drawer-head">
+            <div class="seg-group slim">
+              <button
+                type="button"
+                class={`seg-btn ${boardTab() === "board" ? "active" : ""}`}
+                onClick={() => setBoardTab("board")}
+              >
+                Blackboard ({boardNotes().length})
+              </button>
+              <button
+                type="button"
+                class={`seg-btn ${boardTab() === "memory" ? "active" : ""}`}
+                onClick={() => {
+                  setBoardTab("memory");
+                  void loadBoardAndMemory();
+                }}
+              >
+                Project Memory (/{run().workspace || "home"})
+              </button>
+            </div>
+            <button type="button" class="icon-btn" onClick={() => setBoardOpen(false)}>
+              ×
+            </button>
+          </div>
+
+          <Show when={boardTab() === "board"}>
+            <div class="conductor-board-list">
+              <Show
+                when={boardNotes().length > 0}
+                fallback={
+                  <div class="conductor-empty">
+                    No shared notes or file-ownership claims yet. The Conductor and workers post contracts and claimed files here.
+                  </div>
+                }
+              >
+                <For each={boardNotes()} keyed={(n) => n.id}>
+                  {(note) => (
+                    <div class="board-note-row">
+                      <span class={`board-topic ${note().topic === "file_claim" ? "claim" : ""}`}>
+                        {note().topic}
+                      </span>
+                      <span class="board-author">{note().author}</span>
+                      <Show when={note().files}>
+                        <span class="board-files">{note().files}</span>
+                      </Show>
+                      <span class="board-text">{note().content}</span>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </div>
+            <form
+              class="board-post-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitBoardNote();
+              }}
+            >
+              <input
+                class="settings-path-input slim"
+                type="text"
+                placeholder="Post a shared note or contract for workers…"
+                value={boardDraft()}
+                onInput={(e) => setBoardDraft(e.currentTarget.value)}
+              />
+              <input
+                class="settings-path-input slim board-files-in"
+                type="text"
+                placeholder="Files (optional)"
+                value={boardFilesDraft()}
+                onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
+              />
+              <button
+                type="submit"
+                class="primary-btn"
+                disabled={!boardDraft().trim() && !boardFilesDraft().trim()}
+              >
+                Post
+              </button>
+            </form>
+          </Show>
+
+          <Show when={boardTab() === "memory"}>
+            <div class="memory-editor-wrap">
+              <textarea
+                class="settings-path-input memory-ta"
+                rows={4}
+                placeholder="Durable repo conventions, build/test commands, architecture notes, and recurring pitfalls (auto-injected into every agent in this workspace)…"
+                value={memoryDraft()}
+                onInput={(e) => setMemoryDraft(e.currentTarget.value)}
+              />
+              <div class="memory-foot">
+                <span class="memory-hint">
+                  Auto-injected into prompts for /{run().workspace || "home"}
+                </span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <Show when={memorySavedMsg()}>
+                    <span class="tp-tag">{memorySavedMsg()}</span>
+                  </Show>
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    disabled={memorySaving()}
+                    onClick={() => void saveProjectMemory()}
+                  >
+                    {memorySaving() ? "Saving…" : "Save Memory"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </Show>
         </div>
       </Show>
 

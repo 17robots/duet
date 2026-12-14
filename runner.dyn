@@ -574,23 +574,46 @@ fn spawn_subagent_run(
   req: DelegateRequest,
 ) []const u8!io.IoErr {
   parent := try get_run(eng, arena, parent_id)
+  if count_active_subagents_db(eng, parent_id) >= 6 {
+    fail .InvalidInput
+  }
   role := req.role
   if role.len == 0 { role = "Subagent" }
   prov := req.provider
   if prov.len == 0 { prov = eng.config.default_provider }
+  target_ws := bytes.trim(req.workspace)
+  if target_ws.len == 0 { target_ws = parent.workspace }
+  target_cwd := bytes.trim(req.cwd)
+  if target_cwd.len == 0 { target_cwd = parent.cwd }
+  // Subagents execute their assigned slice directly rather than recursively entering Conductor mode.
+  child_mode := parent.interaction_mode
+  if bytes.equal(child_mode, "conductor") {
+    child_mode = "default"
+  }
+  if bytes.trim(req.files_owned).len > 0 {
+    _ = add_board_note_db(
+      eng,
+      arena,
+      parent_id,
+      role,
+      "file_claim",
+      strings.format(arena, "Claimed files for worker {}", role),
+      bytes.trim(req.files_owned),
+    )
+  }
   create := CreateRunRequest{
-    workspace: parent.workspace,
+    workspace: target_ws,
     workflow: "quick",
     prompt: req.prompt,
     provider: prov,
     model: req.model,
-    cwd: parent.cwd,
+    cwd: target_cwd,
     parent_run_id: parent_id,
     thread_kind: "subagent",
     role: role,
     use_worktree: req.use_worktree,
     effort: req.effort,
-    mode: parent.interaction_mode,
+    mode: child_mode,
   }
   return try start_run(eng, arena, create, true)
 }

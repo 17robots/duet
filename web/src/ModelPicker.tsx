@@ -364,7 +364,8 @@ export function ModePicker(props: ModePickerProps) {
 }
 
 const INTERACTION_MODES = [
-  { id: "default", label: "Default", hint: "Standard" },
+  { id: "default", label: "Default", hint: "Direct coding" },
+  { id: "conductor", label: "Conductor", hint: "Orchestrate & delegate" },
   { id: "plan", label: "Plan", hint: "Read-only plan" },
   { id: "auto", label: "Auto", hint: "Full auto" },
 ];
@@ -420,7 +421,7 @@ export function EffortModePicker(props: EffortModePickerProps) {
         type="button"
         class={`composer-pill quiet ${open() ? "open" : ""} ${props.mode !== "default" || props.effort ? "tinted" : ""}`}
         onClick={() => setOpen((v) => !v)}
-        title="Interaction mode (Default / Plan / Auto) & reasoning effort"
+        title="Interaction mode (Default / Conductor / Plan / Auto) & reasoning effort"
       >
         <span>{label()}</span>
         <IconChevronDown size={11} class="pill-caret" />
