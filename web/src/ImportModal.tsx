@@ -324,6 +324,15 @@ export function ImportModal(props: ImportModalProps) {
     return base || props.activeWorkspace || "home";
   };
 
+  const selectedSummary = createMemo(() => {
+    const c = selectedCounts();
+    const parts: string[] = [];
+    if (c.projects > 0) parts.push(`${c.projects} project${c.projects === 1 ? "" : "s"}`);
+    if (c.threads > 0) parts.push(`${c.threads} thread${c.threads === 1 ? "" : "s"}`);
+    if (c.mcps > 0) parts.push(`${c.mcps} MCP${c.mcps === 1 ? "" : "s"}`);
+    return parts.join(", ");
+  });
+
   const handleApplySelected = async () => {
     const data = scan();
     if (!data) return;
@@ -598,7 +607,25 @@ export function ImportModal(props: ImportModalProps) {
             <div class="import-banner error">{errorMsg()}</div>
           </Show>
           <Show when={statusMsg()}>
-            <div class="import-banner ok">{statusMsg()}</div>
+            <div class="import-banner ok" style="display:flex;align-items:center;gap:10px;">
+              <span style="flex:1">{statusMsg()}</span>
+              <Show when={sourceTab() !== "file" && category() === "projects" && (currentSource()?.thread_count ?? 0) > 0}>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setCategory("threads")}
+                >
+                  Import Threads ({currentSource()?.thread_count}) →
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => props.onClose()}
+              >
+                Done
+              </button>
+            </div>
           </Show>
 
           {/* Local app source body */}
@@ -843,7 +870,7 @@ export function ImportModal(props: ImportModalProps) {
                 {applying()
                   ? "Importing…"
                   : selectedCounts().total > 0
-                    ? `Import Selected (${selectedCounts().total})`
+                    ? `Import ${selectedSummary()}`
                     : "Select items to import"}
               </button>
             </div>

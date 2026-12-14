@@ -1412,7 +1412,13 @@ fn load_codex_thread_turns(
           }
         } else if bytes.equal(typ, "event_msg") {
           etyp := json_str(payload, "type")
-          if bytes.equal(etyp, "task_complete") {
+          if bytes.equal(etyp, "agent_message") {
+            amsg := bytes.trim(json_str(payload, "message"))
+            if amsg.len > 0 {
+              if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+              strings.push(&cur_asst, amsg)
+            }
+          } else if bytes.equal(etyp, "task_complete") {
             last_msg := bytes.trim(json_str(payload, "last_agent_message"))
             if last_msg.len > 0 && strings.len(&cur_asst) == 0 {
               strings.push(&cur_asst, last_msg)

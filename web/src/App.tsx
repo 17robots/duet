@@ -135,7 +135,7 @@ function loadWsModelPrefs(): Record<string, WsModelPref> {
 }
 
 function ensureHomeAtTop(list: string[]): string[] {
-  const rest = list.filter((w) => w && w !== HOME_WS);
+  const rest = Array.from(new Set(list.filter((w) => w && w !== HOME_WS)));
   return [HOME_WS, ...(rest.length > 0 ? rest : ["main"])];
 }
 
