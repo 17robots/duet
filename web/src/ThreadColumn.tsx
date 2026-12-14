@@ -860,11 +860,13 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Visual multi-step .dcf workflow pipeline stages (shown for named multi-stage workflows)
+  // Visual multi-step .dcf workflow pipeline stages (only for named multi-stage workflows like plan-build-review)
   const pipelineStages = createMemo(() => {
-    const wf = (run().workflow_name || "").trim();
-    if (!wf || wf === "quick" || wf.startsWith("import-")) return [];
-    const list = steps().filter((s) => !s.step_id.startsWith("steer_"));
+    const wf = (run().workflow_name || "").trim().toLowerCase();
+    if (!wf || wf === "quick" || wf === "import" || wf.startsWith("import")) return [];
+    const list = steps().filter(
+      (s) => !s.step_id.startsWith("steer_") && !s.step_id.startsWith("step-"),
+    );
     if (list.length < 2) return [];
     return list;
   });
