@@ -1125,7 +1125,7 @@ fn load_t3_activities_with_db(
        WHERE thread_id = ?1
          AND type IN ('reasoning', 'command_execution', 'file_change', 'dynamic_tool', 'file_search', 'todo_list')
        ORDER BY ordinal DESC
-       LIMIT 400
+       LIMIT 600
      )
      ORDER BY ordinal ASC`,
   ) catch {
@@ -1141,7 +1141,7 @@ fn load_t3_activities_with_db(
   defer sqlite.done(&stmt)
 
   home := home_dir(arena)
-  out := mem.push_array<EventRecord>(arena, 400)
+  out := mem.push_array<EventRecord>(arena, 600)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
     item_rid := sqlite.text(arena, &stmt, 0)

@@ -1237,6 +1237,64 @@ fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: []const u8) []StepReco
 fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: []const u8, after_id: i64, limit: i64) []EventRecord {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
+
+  // When loading full run detail (after_id == 0), return the most recent `limit`
+  // non-chunk events in chronological order so long threads with thousands of
+  // historical streaming token chunks never truncate recent html_render/tasks/thoughts.
+  if after_id == 0 {
+    prep_cnt := sqlite.prepare(
+      eng.db,
+      "SELECT COUNT(*) FROM (SELECT id FROM events WHERE run_id = ?1 AND kind != 'chunk' ORDER BY id DESC LIMIT ?2)",
+    ) catch {
+      empty: []EventRecord
+      return empty
+    }
+    stmt_cnt := prep_cnt.statement
+    total: usize = 0
+    if sqlite.first(&stmt_cnt, run_id, limit) catch false {
+      total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+    }
+    sqlite.finalize(&stmt_cnt)
+    if total == 0 {
+      empty: []EventRecord
+      return empty
+    }
+    rows := mem.push_array<EventRecord>(arena, total)
+    prep := sqlite.prepare(
+      eng.db,
+      `SELECT id, run_id, step_id, kind, text, ts FROM (
+         SELECT id, run_id, step_id, kind, text, ts
+         FROM events
+         WHERE run_id = ?1 AND kind != 'chunk'
+         ORDER BY id DESC
+         LIMIT ?2
+       ) ORDER BY id ASC`,
+    ) catch {
+      empty: []EventRecord
+      return empty
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, run_id, limit) catch {
+      empty: []EventRecord
+      return empty
+    }
+    defer sqlite.done(&stmt)
+    idx: usize = 0
+    for (sqlite.next(&stmt) catch false) && idx < total {
+      rows[idx] = EventRecord{
+        id: sqlite.integer(&stmt, 0),
+        run_id: sqlite.text(arena, &stmt, 1),
+        step_id: sqlite.text(arena, &stmt, 2),
+        kind: sqlite.text(arena, &stmt, 3),
+        text: sqlite.text(arena, &stmt, 4),
+        ts: sqlite.integer(&stmt, 5),
+      }
+      idx += 1
+    }
+    return rows[..idx]
+  }
+
   prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3)") catch {
     empty: []EventRecord
     return empty

@@ -99,14 +99,15 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
   var lastH = 0;
   function measure() {
     var body = document.body;
-    var doc = document.documentElement;
-    if (!body || !doc) return;
-    var h = Math.max(
-      body.scrollHeight || 0,
-      body.offsetHeight || 0,
-      Math.ceil(body.getBoundingClientRect().height || 0)
-    );
-    if (h > 40 && Math.abs(h - lastH) >= 2) {
+    if (!body) return;
+    var bottom = 0;
+    var kids = body.children;
+    for (var i = 0; i < kids.length; i++) {
+      var r = kids[i].getBoundingClientRect();
+      if (r.bottom > bottom) bottom = r.bottom;
+    }
+    var h = Math.ceil(bottom > 40 ? bottom + 12 : (body.scrollHeight || 0));
+    if (h > 40 && Math.abs(h - lastH) >= 3) {
       lastH = h;
       try { window.parent.postMessage({ type: "duet:html-height", id: FID, height: h }, "*"); } catch (e) {}
     }
@@ -238,7 +239,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         if (!d || d.type !== "duet:html-height" || d.id !== frameId) return;
         const nextH = Number(d.height);
         if (Number.isFinite(nextH) && nextH >= 60) {
-          const clamped = Math.max(80, Math.min(2400, Math.ceil(nextH) + 8));
+          const clamped = Math.max(80, Math.min(2400, Math.ceil(nextH)));
           if (Math.abs(clamped - height()) >= 4) {
             setHeight(clamped);
             const ck = cacheKey();
