@@ -579,16 +579,81 @@
   border-color: rgba(125, 211, 252, 0.25);
 }
 
+.subagent-link-bar {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
 .subagent-head {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
-  padding: 9px 11px;
+  padding: 9px 10px 9px 11px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   text-align: left;
   cursor: pointer;
+}
+
+.subagent-link-row:hover .subagent-link-title {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.subagent-open-arrow {
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+
+.subagent-link-row:hover .subagent-open-arrow {
+  color: var(--accent);
+  transform: translate(1px, -1px);
+}
+
+.subagent-peek-btn {
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.06);
+  background: transparent;
+  width: 30px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.subagent-peek-btn:hover,
+.subagent-peek-btn.open {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text);
+}
+
+.tp-parent-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.25);
+  background: rgba(125, 211, 252, 0.08);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.tp-parent-pill:hover {
+  background: rgba(125, 211, 252, 0.16);
+  border-color: rgba(125, 211, 252, 0.42);
 }
 
 .subagent-head-top {

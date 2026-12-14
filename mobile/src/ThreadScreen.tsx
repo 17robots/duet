@@ -1321,7 +1321,7 @@ export function ThreadScreen({
               const cid = child.run.id;
               const cRun = child.run;
               const cRunning = cRun.status === "running";
-              const isOpen = expandedChildren[cid] ?? cRunning;
+              const isOpen = expandedChildren[cid] ?? false;
               const cActs = (child.events ?? []).filter(
                 (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
               );
@@ -1348,20 +1348,30 @@ export function ThreadScreen({
                     },
                   ]}
                 >
-                  <Pressable
-                    style={styles.subHead}
-                    onPress={() =>
-                      setExpandedChildren((prev) => ({ ...prev, [cid]: !isOpen }))
-                    }
-                  >
-                    <View style={[styles.subDot, { backgroundColor: dotCol }]} />
-                    <Text style={[styles.subTitle, { color: theme.text }]} numberOfLines={1}>
-                      {cRun.role || cRun.title || "Subagent"}
-                    </Text>
-                    <Text style={[styles.subMeta, { color: theme.textMuted }]}>
-                      {child.steps[0]?.provider || ""} · {cRun.status} {isOpen ? "▾" : "›"}
-                    </Text>
-                  </Pressable>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Pressable
+                      style={[styles.subHead, { flex: 1 }]}
+                      onPress={() => onSelectColumn(cRun)}
+                    >
+                      <View style={[styles.subDot, { backgroundColor: dotCol }]} />
+                      <Text style={[styles.subTitle, { color: theme.accent }]} numberOfLines={1}>
+                        {cRun.role || cRun.title || "Subagent"}
+                      </Text>
+                      <Text style={[styles.subMeta, { color: theme.textMuted }]}>
+                        {child.steps[0]?.provider || ""} · {cRun.status} ↗
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={{ paddingHorizontal: 10, paddingVertical: 8 }}
+                      onPress={() =>
+                        setExpandedChildren((prev) => ({ ...prev, [cid]: !isOpen }))
+                      }
+                    >
+                      <Text style={{ color: theme.textMuted, fontSize: 12 }}>
+                        {isOpen ? "▾" : "▸"}
+                      </Text>
+                    </Pressable>
+                  </View>
                   {isOpen && (
                     <View style={styles.subBody}>
                       {cActs.length > 0 && (

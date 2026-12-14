@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Show, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
@@ -31,10 +31,9 @@ export interface SubagentCardProps {
 }
 
 export function SubagentCard(props: SubagentCardProps) {
-  const [expanded, setExpanded] = createSignal(
-    props.defaultExpanded ?? props.subagent.run.status === "running",
-  );
-  const [userToggled, setUserToggled] = createSignal(false);
+  // Default to compact T3-style link row; clicking opens the subagent in the next chat column,
+  // while the inline peek button lets you expand output/controls in-place if desired.
+  const [expanded, setExpanded] = createSignal(props.defaultExpanded ?? false);
   const [steerOpen, setSteerOpen] = createSignal(false);
   const [steerText, setSteerText] = createSignal("");
 
@@ -42,16 +41,6 @@ export function SubagentCard(props: SubagentCardProps) {
   const steps = () => props.subagent.steps;
   const events = () => props.subagent.events;
   const isExternalT3 = () => (run().external_ref || "").startsWith("t3code:");
-
-  // Auto-expand when a subagent transitions into running unless user explicitly collapsed it
-  createEffect(
-    () => run().status,
-    (st) => {
-      if (st === "running" && !userToggled()) {
-        setExpanded(true);
-      }
-    },
-  );
 
   const modelBadge = createMemo(() => {
     const first = steps()[0];
@@ -143,60 +132,82 @@ export function SubagentCard(props: SubagentCardProps) {
     setSteerOpen(false);
   };
 
+  const displayLabel = createMemo(() => {
+    const role = (run().role || "").trim();
+    const title = (run().title || "").trim();
+    if (role && title && title.toLowerCase() !== role.toLowerCase()) {
+      return `${role} — ${title}`;
+    }
+    return role || title || "Subagent";
+  });
+
   return (
     <div
-      class={`subagent-card st-${statusCls()} ${expanded() ? "expanded" : ""}`}
+      class={`subagent-card subagent-link-card st-${statusCls()} ${expanded() ? "expanded" : ""}`}
       data-subagent-id={run().id}
     >
-      <button
-        type="button"
-        class="subagent-head"
-        onClick={() => {
-          setUserToggled(true);
-          setExpanded((v) => !v);
-        }}
-      >
-        <div class="subagent-head-top">
-          <span class="subagent-ico">
-            <Show
-              when={run().status === "running"}
-              fallback={
-                <ProviderIcon
-                  provider={steps()[0]?.provider}
-                  model={steps()[0]?.model}
-                  preferModel={Boolean(steps()[0]?.model)}
-                  size={13}
-                />
-              }
-            >
-              <span class="mini-spinner" />
+      <div class="subagent-link-bar">
+        <button
+          type="button"
+          class="subagent-head subagent-link-row"
+          title={`Open ${displayLabel()} in the next chat column`}
+          onClick={() => props.onOpenColumn(run().id)}
+        >
+          <div class="subagent-head-top">
+            <span class="subagent-ico">
+              <Show
+                when={run().status === "running"}
+                fallback={
+                  <ProviderIcon
+                    provider={steps()[0]?.provider}
+                    model={steps()[0]?.model}
+                    preferModel={Boolean(steps()[0]?.model)}
+                    size={13}
+                  />
+                }
+              >
+                <span class="mini-spinner" />
+              </Show>
+            </span>
+            <span class="subagent-role subagent-link-title">{displayLabel()}</span>
+            <span class="tp-tag">{modelBadge()}</span>
+            <Show when={run().workspace && run().workspace !== "home"}>
+              <span class="tp-tag">/{run().workspace}</span>
             </Show>
-          </span>
-          <span class="subagent-role">{run().role || "Subagent"}</span>
-          <span class="tp-tag">{modelBadge()}</span>
-          <Show when={run().workspace && run().workspace !== "home"}>
-            <span class="tp-tag">/{run().workspace}</span>
-          </Show>
-          <Show when={run().worktree_branch}>
-            <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
-          </Show>
-          <span class="spacer" />
-          <span class={`subagent-state st-${statusCls()}`}>
-            {statusLabel()}
-            <Show when={run().created_at > 0}>
-              {" · "}
-              {formatDur(run().created_at, run().finished_at, props.nowMs)}
+            <Show when={run().worktree_branch}>
+              <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
             </Show>
-          </span>
+            <span class="spacer" />
+            <span class={`subagent-state st-${statusCls()}`}>
+              {statusLabel()}
+              <Show when={run().created_at > 0}>
+                {" · "}
+                {formatDur(run().created_at, run().finished_at, props.nowMs)}
+              </Show>
+            </span>
+            <span class="subagent-open-arrow" aria-hidden="true">↗</span>
+          </div>
+
+          <Show when={!expanded()}>
+            <div class="subagent-preview">{summaryLine()}</div>
+          </Show>
+        </button>
+
+        <button
+          type="button"
+          class={`subagent-peek-btn ${expanded() ? "open" : ""}`}
+          title={expanded() ? "Hide inline preview" : "Peek inline without leaving this chat"}
+          aria-label={expanded() ? "Hide inline preview" : "Peek inline"}
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+        >
           <span class={`subagent-chev ${expanded() ? "open" : ""}`}>
             <IconChevronDown size={12} />
           </span>
-        </div>
-
-        <Show when={!expanded()}>
-          <div class="subagent-preview">{summaryLine()}</div>
-        </Show>
-      </button>
+        </button>
+      </div>
 
       <Show when={expanded()}>
         <div class="subagent-body">
@@ -335,7 +346,6 @@ export function SubagentCard(props: SubagentCardProps) {
               class="mini-btn"
               onClick={(e) => {
                 e.stopPropagation();
-                setUserToggled(true);
                 setExpanded(false);
               }}
             >

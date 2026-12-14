@@ -2104,8 +2104,10 @@ export function App() {
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]): Record<string, NiriColumn[]> => {
     const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
+    // Auto-place only primary & side threads, but retain any non-archived subagent columns
+    // the user explicitly opened beside their parent thread.
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
-    const activeIds = new Set(activeRuns.map((r) => r.id));
+    const activeIds = new Set(allRuns.filter((r) => !r.archived).map((r) => r.id));
 
     // Hydrate sideMeta from backend parent_run_id/thread_kind so Side Chats persist cleanly across devices/reloads
     setSideMeta((prev) => {
@@ -6171,6 +6173,22 @@ export function App() {
                       if (parent) jumpToRun(parent);
                     }}
                     onOpenSubagentColumn={(subRunId) => {
+                      // Pre-seed detailsMap from parent.children[] so the next chat column mounts at 0ms
+                      const childSummary = detailsMap()[rid()]?.children?.find(
+                        (c) => c.run.id === subRunId,
+                      );
+                      if (childSummary && !detailsMap()[subRunId]) {
+                        setDetailsMap((prev) => ({
+                          ...prev,
+                          [subRunId]: {
+                            run: childSummary.run,
+                            steps: childSummary.steps,
+                            events: childSummary.events,
+                            children: [],
+                            prompts: [],
+                          },
+                        }));
+                      }
                       void ensureRunDetail(subRunId);
                       const existing = (columnsByWs()[ws()] ?? []).find((c) =>
                         c.runIds.includes(subRunId),
@@ -6187,6 +6205,46 @@ export function App() {
                         list.splice(insertAt, 0, {
                           id: newColId,
                           runIds: [subRunId],
+                          activePane: 0,
+                          width: appearance().defaultChatWidth,
+                        });
+                        return { ...prev, [ws()]: list };
+                      });
+                      setZenFocusMode(false);
+                      focusColumn(newColId, ws());
+                    }}
+                    onOpenThreadRef={(refId) => {
+                      const clean = refId.trim();
+                      if (!clean) return;
+                      const match = runs().find(
+                        (r) =>
+                          r.id === clean ||
+                          r.external_ref === clean ||
+                          r.external_ref === `t3code:${clean}` ||
+                          (r.external_ref || "").endsWith(`:${clean}`) ||
+                          r.session_id === clean,
+                      );
+                      const targetId = match?.id ?? (clean.startsWith("run-") ? clean : "");
+                      if (!targetId) {
+                        showToast(`Thread ${clean} not found locally`);
+                        return;
+                      }
+                      void ensureRunDetail(targetId);
+                      const existing = (columnsByWs()[ws()] ?? []).find((c) =>
+                        c.runIds.includes(targetId),
+                      );
+                      if (existing) {
+                        focusColumn(existing.id, ws());
+                        return;
+                      }
+                      const newColId = makeColId();
+                      setColumnsByWs((prev) => {
+                        const list = [...(prev[ws()] ?? [])];
+                        const pIdx = list.findIndex((c) => c.id === col().id);
+                        const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
+                        list.splice(insertAt, 0, {
+                          id: newColId,
+                          runIds: [targetId],
                           activePane: 0,
                           width: appearance().defaultChatWidth,
                         });

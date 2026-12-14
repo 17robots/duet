@@ -366,6 +366,7 @@ export interface ThreadPaneProps {
   onJumpToParent?: (parentRunId: string) => void;
   onFoldIntoParent?: (parentRunId: string, summary: string) => void;
   onOpenSubagentColumn: (subRunId: string) => void;
+  onOpenThreadRef?: (threadRef: string) => void;
   onCancelSubagent: (subRunId: string) => void;
   onSteerSubagent?: (subRunId: string, note: string) => void;
   onDelegateSubagent: (payload: {
@@ -1926,6 +1927,19 @@ export function ThreadPane(props: ThreadPaneProps) {
               ⎇ {run().worktree_branch}
             </span>
           </Show>
+          <Show when={run().thread_kind === "subagent" && run().parent_run_id && props.onJumpToParent}>
+            <button
+              type="button"
+              class="tp-parent-pill"
+              title="Jump back to parent thread"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (run().parent_run_id) props.onJumpToParent?.(run().parent_run_id!);
+              }}
+            >
+              ← Parent
+            </button>
+          </Show>
           <Show when={run().thread_kind === "subagent" && props.onPromoteWorker}>
             <button
               type="button"
@@ -3349,6 +3363,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                           text={step().output}
                           mono={step().kind === "shell"}
                           onOpenFile={props.onOpenFileRef}
+                          onOpenThreadRef={(refId) => {
+                            const directSub = subagents().find(
+                              (s) =>
+                                s.run.id === refId ||
+                                s.run.external_ref === refId ||
+                                s.run.external_ref === `t3code:${refId}` ||
+                                (s.run.external_ref || "").endsWith(`:${refId}`),
+                            );
+                            if (directSub) {
+                              props.onOpenSubagentColumn(directSub.run.id);
+                              return;
+                            }
+                            props.onOpenThreadRef?.(refId);
+                          }}
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
                           onSubmitInlinePrompt={(formatted) => {

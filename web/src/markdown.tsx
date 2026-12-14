@@ -144,6 +144,21 @@ function splitSegments(source: string): Segment[] {
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
 
+/** Parses a markdown link href pointing to a subagent/thread (t3://thread/..., duet://thread/..., conversation://..., thread:...). */
+function parseThreadRefHref(rawHref: string): string | null {
+  const href = rawHref.trim();
+  if (!href) return null;
+  const m = href.match(
+    /^(?:t3(?:code)?:\/\/thread\/|duet:\/\/(?:thread|run)\/|conversation:\/\/|thread:|subagent:)([^\s?#]+)/i,
+  );
+  if (!m || !m[1]) return null;
+  try {
+    return decodeURIComponent(m[1]).trim() || null;
+  } catch {
+    return m[1].trim() || null;
+  }
+}
+
 /** Parses a markdown link href pointing to a local file (file://, /abs/path, or rel/file.ext) into { path, line }. */
 function parseLocalFileHref(rawHref: string): { path: string; line: string } | null {
   const href = rawHref.trim();
@@ -203,8 +218,8 @@ function escapeHtmlAttr(val: string): string {
 const MAX_PROSE_CACHE = 160;
 const proseHtmlCache = new Map<string, string>();
 
-function renderProseHtml(md: string, linkifyFiles: boolean): string {
-  const key = (linkifyFiles ? "1:" : "0:") + md;
+function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = false): string {
+  const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1:" : "0:") + md;
   const cached = proseHtmlCache.get(key);
   if (cached !== undefined) {
     proseHtmlCache.delete(key);
@@ -212,24 +227,44 @@ function renderProseHtml(md: string, linkifyFiles: boolean): string {
     return cached;
   }
   let raw = marked.parse(md, { async: false }) as string;
-  // Convert markdown file links ([store.dyn](file:///...), [App.tsx:42](/abs/App.tsx:42)) BEFORE DOMPurify
-  // strips non-http(s) file:// hrefs, turning them into clickable Files-pane buttons.
-  if (linkifyFiles) {
+  // Convert markdown thread/subagent links (t3://thread/..., duet://thread/..., conversation://...)
+  // and local file links BEFORE DOMPurify strips non-http(s) custom schemes.
+  if (linkifyFiles || linkifyThreads) {
     raw = raw.replace(
       /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
       (full, href: string, inner: string) => {
-        const parsed = parseLocalFileHref(href);
-        if (!parsed) return full;
-        const safePath = escapeHtmlAttr(parsed.path);
-        const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
-        const lineSuffix = parsed.line ? `:${parsed.line}` : "";
-        const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
-        return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${lineSuffix} in Files pane">${cleanInner}</button>`;
+        if (linkifyThreads) {
+          const threadRef = parseThreadRefHref(href);
+          if (threadRef) {
+            const safeRef = escapeHtmlAttr(threadRef);
+            const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
+            return `<button type="button" class="md-thread-ref" data-thread-ref="${safeRef}" title="Open thread in the next chat column">${cleanInner}<span class="md-thread-ref-arrow" aria-hidden="true">↗</span></button>`;
+          }
+        }
+        if (linkifyFiles) {
+          const parsed = parseLocalFileHref(href);
+          if (!parsed) return full;
+          const safePath = escapeHtmlAttr(parsed.path);
+          const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
+          const lineSuffix = parsed.line ? `:${parsed.line}` : "";
+          const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
+          return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${lineSuffix} in Files pane">${cleanInner}</button>`;
+        }
+        return full;
       },
     );
   }
   let html = DOMPurify.sanitize(raw, {
-    ADD_ATTR: ["target", "rel", "type", "checked", "disabled", "data-file-path", "data-file-line"],
+    ADD_ATTR: [
+      "target",
+      "rel",
+      "type",
+      "checked",
+      "disabled",
+      "data-file-path",
+      "data-file-line",
+      "data-thread-ref",
+    ],
   });
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
   html = html.replace(
@@ -594,6 +629,7 @@ export function RichText(props: {
   text: string;
   mono?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
+  onOpenThreadRef?: (threadRef: string) => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void;
@@ -609,6 +645,14 @@ export function RichText(props: {
   const handleProseClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    const threadBtn = target.closest(".md-thread-ref") as HTMLElement | null;
+    if (threadBtn && props.onOpenThreadRef) {
+      e.preventDefault();
+      e.stopPropagation();
+      const refId = threadBtn.getAttribute("data-thread-ref") || "";
+      if (refId) props.onOpenThreadRef(refId);
+      return;
+    }
     const refBtn = target.closest(".md-file-ref") as HTMLElement | null;
     if (refBtn && props.onOpenFile) {
       e.preventDefault();
@@ -640,7 +684,11 @@ export function RichText(props: {
                 <div
                   class="md-html"
                   onClick={handleProseClick}
-                  innerHTML={renderProseHtml(seg().text, Boolean(props.onOpenFile))}
+                  innerHTML={renderProseHtml(
+                    seg().text,
+                    Boolean(props.onOpenFile),
+                    Boolean(props.onOpenThreadRef),
+                  )}
                 />
               }
             >
