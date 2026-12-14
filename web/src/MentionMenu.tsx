@@ -7,6 +7,7 @@ import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 export type BuiltinSlashCommand =
   | "side"
   | "delegate"
+  | "loop"
   | "settle"
   | "compact"
   | "ship"
@@ -33,6 +34,7 @@ export interface BuiltinCommandDef {
 
 export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "settle", name: "settle", desc: "Settle this thread, optionally commit & clean up worktree" },
+  { id: "loop", name: "loop", desc: "Loop until verify/tests pass — /loop [rounds] [cmd] (or /loop 0 to disable)" },
   { id: "ship", name: "ship", desc: "Commit changes or open a GitHub Pull Request" },
   { id: "compact", name: "compact", desc: "Compact earlier turns into a concise context summary" },
   { id: "fork", name: "fork", desc: "Fork a new independent thread from this conversation" },

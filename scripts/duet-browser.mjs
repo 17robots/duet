@@ -11,6 +11,69 @@ const CDP_PORT = Number(process.env.DUET_BROWSER_PORT || 9229);
 const PROFILE_DIR = process.env.DUET_BROWSER_PROFILE || path.resolve(".duet/browser-profile");
 const PID_FILE = path.resolve(".duet/browser.pid");
 const LAST_USED_FILE = path.resolve(".duet/browser-last-used.txt");
+const ERRORS_FILE = path.resolve(".duet/browser-errors.json");
+
+function loadStoredErrors() {
+  try {
+    if (!fs.existsSync(ERRORS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(ERRORS_FILE, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredErrors(list) {
+  try {
+    fs.mkdirSync(path.dirname(ERRORS_FILE), { recursive: true });
+    fs.writeFileSync(ERRORS_FILE, JSON.stringify(list.slice(-30)));
+  } catch {}
+}
+
+function appendErrors(existing, incoming) {
+  const out = [...existing];
+  const seen = new Set(out.map((e) => `${e.source}|${e.message}`));
+  for (const item of incoming) {
+    if (!item || !item.message) continue;
+    const key = `${item.source || "console"}|${item.message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      source: item.source || "console",
+      message: String(item.message).slice(0, 400),
+      url: item.url || "",
+      ts: item.ts || Date.now(),
+    });
+  }
+  return out.slice(-30);
+}
+
+const ERROR_HOOK_SCRIPT = `(() => {
+  if (window.__duetErrHooked) return;
+  window.__duetErrHooked = true;
+  window.__duetErrors = window.__duetErrors || [];
+  const pushErr = (source, msg) => {
+    const text = String(msg || "").trim().slice(0, 400);
+    if (!text) return;
+    window.__duetErrors.push({ source, message: text, url: location.href, ts: Date.now() });
+    if (window.__duetErrors.length > 30) window.__duetErrors.shift();
+  };
+  window.addEventListener("error", (ev) => {
+    const loc = ev.filename ? " (" + ev.filename + ":" + ev.lineno + ")" : "";
+    pushErr("exception", (ev.message || "Uncaught error") + loc);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const r = ev.reason;
+    pushErr("promise", (r && (r.stack || r.message)) ? String(r.stack || r.message) : String(r || "Unhandled rejection"));
+  });
+  const origErr = console.error;
+  console.error = function(...args) {
+    try {
+      pushErr("console", args.map((a) => (typeof a === "object" ? JSON.stringify(a) : String(a))).join(" "));
+    } catch {}
+    return origErr.apply(this, args);
+  };
+})();`;
 
 function touchLastUsed() {
   try {
@@ -229,7 +292,43 @@ async function openTargetPage(pages) {
   await cdp.connect();
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
+  await cdp.send("Network.enable").catch(() => {});
   return { cdp, target };
+}
+
+function attachErrorListeners(cdp, bucket) {
+  cdp.on("Runtime.consoleAPICalled", (p) => {
+    if (p.type !== "error") return;
+    const txt = (p.args || []).map((a) => a.value ?? a.description ?? "").join(" ").trim();
+    if (txt) bucket.push({ source: "console", message: txt, ts: Date.now() });
+  });
+  cdp.on("Runtime.exceptionThrown", (p) => {
+    const txt = p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || "JS exception";
+    bucket.push({ source: "exception", message: txt, ts: Date.now() });
+  });
+  cdp.on("Network.responseReceived", (p) => {
+    const st = p.response?.status || 0;
+    if (st >= 400) {
+      bucket.push({
+        source: "network",
+        message: `HTTP ${st} ${p.response?.statusText || ""} — ${p.response?.url || ""}`.trim(),
+        url: p.response?.url || "",
+        ts: Date.now(),
+      });
+    }
+  });
+}
+
+async function readPageErrors(cdp) {
+  try {
+    const r = await cdp.send("Runtime.evaluate", {
+      expression: `Array.isArray(window.__duetErrors) ? window.__duetErrors.slice(-30) : []`,
+      returnByValue: true,
+    });
+    return Array.isArray(r?.result?.value) ? r.result.value : [];
+  } catch {
+    return [];
+  }
 }
 
 async function cmdHtmlPreview(flags) {
@@ -336,7 +435,10 @@ async function cmdOpen(flags) {
   if (!url) throw new Error("open requires --url <url>");
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
+  const liveErrs = [];
+  attachErrorListeners(cdp, liveErrs);
   try {
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: ERROR_HOOK_SCRIPT }).catch(() => {});
     const loaded = new Promise((resolve) => {
       cdp.on("Page.loadEventFired", () => resolve());
       setTimeout(resolve, 6000);
@@ -349,7 +451,10 @@ async function cmdOpen(flags) {
     });
     await cdp.send("Page.navigate", { url });
     await loaded;
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 300));
+    const pageErrs = await readPageErrors(cdp);
+    const mergedErrs = appendErrors([], [...liveErrs, ...pageErrs]);
+    saveStoredErrors(mergedErrs);
     const meta = await cdp.send("Runtime.evaluate", {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
@@ -365,6 +470,124 @@ async function cmdOpen(flags) {
       url: meta?.result?.value?.url || url,
       title: meta?.result?.value?.title || "",
       screenshotPath: shotPath,
+      value: { errors: mergedErrs },
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdErrors() {
+  const pages = await getPages();
+  const stored = loadStoredErrors();
+  if (!pages || pages.length === 0) {
+    return { ok: true, running: false, url: "", title: "", value: { errors: stored } };
+  }
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const pageErrs = await readPageErrors(cdp);
+    const merged = appendErrors(stored, pageErrs);
+    saveStoredErrors(merged);
+    const meta = await cdp.send("Runtime.evaluate", {
+      expression: `({ url: location.href, title: document.title || "" })`,
+      returnByValue: true,
+    });
+    return {
+      ok: true,
+      running: true,
+      url: meta?.result?.value?.url || "",
+      title: meta?.result?.value?.title || "",
+      value: { errors: merged },
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdInspectAt(flags) {
+  const rawTarget = String(flags.target || "0.5,0.5");
+  const parts = rawTarget.split(",").map((s) => Number(s.trim()));
+  const xPct = Math.max(0, Math.min(1, Number.isFinite(parts[0]) ? parts[0] : 0.5));
+  const yPct = Math.max(0, Math.min(1, Number.isFinite(parts[1]) ? parts[1] : 0.5));
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const evalRes = await cdp.send("Runtime.evaluate", {
+      expression: `((xp, yp) => {
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 820;
+        const px = Math.round(xp * vw);
+        const py = Math.round(yp * vh);
+        let el = document.elementFromPoint(px, py);
+        if (!el) return { ok: false, error: "No element at point" };
+        if (el.nodeType !== 1 && el.parentElement) el = el.parentElement;
+        const cssPath = (node) => {
+          const segs = [];
+          let cur = node;
+          for (let d = 0; cur && cur.nodeType === 1 && d < 4; d++) {
+            let s = cur.tagName.toLowerCase();
+            if (cur.id) { segs.unshift("#" + cur.id); break; }
+            const cls = Array.from(cur.classList || []).filter((c) => !c.startsWith("duet-")).slice(0, 2);
+            if (cls.length) s += "." + cls.join(".");
+            segs.unshift(s);
+            cur = cur.parentElement;
+          }
+          return segs.join(" > ");
+        };
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return {
+          ok: true,
+          url: location.href,
+          title: document.title || "",
+          element: {
+            tag: el.tagName.toLowerCase(),
+            id: el.id || "",
+            selector: cssPath(el),
+            text: (el.innerText || el.getAttribute("aria-label") || el.value || "").trim().replace(/\\s+/g, " ").slice(0, 180),
+            html: (el.outerHTML || "").slice(0, 360),
+            rect: {
+              xPct: Math.max(0, Math.min(1, r.left / vw)),
+              yPct: Math.max(0, Math.min(1, r.top / vh)),
+              wPct: Math.max(0.01, Math.min(1, r.width / vw)),
+              hPct: Math.max(0.01, Math.min(1, r.height / vh)),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+            },
+            styles: {
+              display: st.display,
+              position: st.position,
+              fontSize: st.fontSize,
+              color: st.color,
+              backgroundColor: st.backgroundColor,
+              padding: st.padding,
+              margin: st.margin,
+              borderRadius: st.borderRadius,
+            },
+          },
+        };
+      })(${xPct}, ${yPct})`,
+      returnByValue: true,
+    });
+    const info = evalRes?.result?.value;
+    if (!info?.ok) {
+      return { ok: false, error: info?.error || "Inspect failed" };
+    }
+    let shotPath = flags.out || "";
+    if (shotPath) {
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+    }
+    const pageErrs = await readPageErrors(cdp);
+    const mergedErrs = appendErrors(loadStoredErrors(), pageErrs);
+    saveStoredErrors(mergedErrs);
+    return {
+      ok: true,
+      url: info.url || "",
+      title: info.title || "",
+      screenshotPath: shotPath,
+      value: { element: info.element, errors: mergedErrs },
     };
   } finally {
     cdp.close();
@@ -510,11 +733,15 @@ async function cmdScreenshot(flags) {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
     });
+    const pageErrs = await readPageErrors(cdp);
+    const mergedErrs = appendErrors(loadStoredErrors(), pageErrs);
+    saveStoredErrors(mergedErrs);
     return {
       ok: true,
       url: meta?.result?.value?.url || "",
       title: meta?.result?.value?.title || "",
       screenshotPath: outPng,
+      value: { errors: mergedErrs },
     };
   } finally {
     cdp.close();
@@ -565,6 +792,8 @@ async function main() {
   else if (cmd === "click" || cmd === "fill" || cmd === "press") res = await cmdAction(cmd, flags);
   else if (cmd === "evaluate") res = await cmdEvaluate(flags);
   else if (cmd === "screenshot") res = await cmdScreenshot(flags);
+  else if (cmd === "inspect_at") res = await cmdInspectAt(flags);
+  else if (cmd === "errors") res = await cmdErrors();
   else if (cmd === "close") res = await cmdClose();
   else throw new Error(`Unknown command: ${cmd}`);
   process.stdout.write(JSON.stringify(res) + "\n");

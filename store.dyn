@@ -145,6 +145,8 @@ fn init_engine_with_db_path(
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
   sqlite.execute(db, "ALTER TABLE runs ADD COLUMN external_ref TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN verify_loop_max INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sqlite.execute(db, "ALTER TABLE runs ADD COLUMN verify_loop_cmd TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
   try sqlite.execute(
     db,
     `CREATE TABLE IF NOT EXISTS run_steps (
@@ -637,8 +639,8 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
     `INSERT INTO runs(
       id, workspace, workflow_name, title, prompt, status, cwd,
       parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
-      created_at, updated_at, finished_at, error
-    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`,
+      created_at, updated_at, finished_at, error, verify_loop_max, verify_loop_cmd
+    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)`,
   )
   stmt_run := prep_run.statement
   defer sqlite.finalize(&stmt_run)
@@ -669,6 +671,8 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
     run.updated_at,
     run.finished_at,
     run.error,
+    run.verify_loop_max,
+    run.verify_loop_cmd,
   )
 
   prep_step := try sqlite.prepare(
@@ -1095,6 +1099,72 @@ fn append_steer_step(eng: *Engine, run_id: []const u8, note: []const u8, provide
   return strings.clone(eng.arena, step_id)
 }
 
+fn append_verify_loop_step(
+  eng: *Engine,
+  run_id: []const u8,
+  iter: i64,
+  prompt: []const u8,
+  provider: []const u8,
+  model: []const u8,
+) []const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  prep_cnt := sqlite.prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch { return "" }
+  stmt_cnt := prep_cnt.statement
+  cnt: i64 = 0
+  max_seq: i64 = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    cnt = sqlite.integer(&stmt_cnt, 0)
+    max_seq = sqlite.integer(&stmt_cnt, 1)
+  }
+  sqlite.finalize(&stmt_cnt)
+
+  next_seq := max_seq + 1
+  if next_seq <= cnt { next_seq = cnt + 1 }
+  now := unix_ms()
+
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  step_id := strings.format(scratch, "loop_{}_{}", iter, next_seq)
+  title := strings.format(scratch, "Verify Fix #{}", iter)
+  prov := provider
+  if prov.len == 0 { prov = eng.config.default_provider }
+
+  prep_ins := sqlite.prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, ?3, 'agent', ?4, ?5, '[]', ?6, '', '', 'pending', 0, 1, 0, 0, '', '', ?7, 0, ?8)`,
+  ) catch { return "" }
+  stmt_ins := prep_ins.statement
+  defer sqlite.finalize(&stmt_ins)
+  sqlite.run(&stmt_ins, run_id, step_id, title, prov, model, prompt, now, next_seq) catch { return "" }
+
+  sync.condition_broadcast(&eng.event_cond)
+  return strings.clone(eng.arena, step_id)
+}
+
+fn set_run_verify_loop_db(eng: *Engine, run_id: []const u8, max_iters: i64, cmd: []const u8) bool {
+  clamped := max_iters
+  if clamped < 0 { clamped = 0 }
+  if clamped > 12 { clamped = 12 }
+  now := unix_ms()
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET verify_loop_max = ?1, verify_loop_cmd = ?2, updated_at = ?3 WHERE id = ?4",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, clamped, bytes.trim(cmd), now, run_id) catch { return false }
+  sync.condition_broadcast(&eng.event_cond)
+  return true
+}
+
 fn move_run_workspace(eng: *Engine, run_id: []const u8, workspace: []const u8) bool {
   ws := workspace
   if ws.len == 0 { ws = "main" }
@@ -1168,6 +1238,8 @@ fn read_run_row(arena: *mem.Arena, stmt: *sqlite.Statement) RunRecord {
     finished_at: sqlite.integer(stmt, 27),
     error: sqlite.text(arena, stmt, 28),
     external_ref: sqlite.text(arena, stmt, 29),
+    verify_loop_max: sqlite.integer(stmt, 30),
+    verify_loop_cmd: sqlite.text(arena, stmt, 31),
   }
 }
 
@@ -1180,7 +1252,8 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: []const u8) RunRecord!io.IoE
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, '')
      FROM runs WHERE id = ?1`,
   )
   stmt := prep.statement
@@ -1214,7 +1287,8 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, '')
      FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
   ) catch {
     empty: []RunRecord
@@ -1259,7 +1333,8 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: []const u8) []Run
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
-            created_at, updated_at, finished_at, error, COALESCE(external_ref, '')
+            created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, '')
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
   ) catch {
     empty: []RunRecord
@@ -1897,6 +1972,11 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     sound_enabled: bytes.equal(get_setting_raw(eng, arena, "sound_enabled", "true"), "true"),
     workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
     system_prompt: get_setting_raw(eng, arena, "system_prompt", ""),
+    post_edit_hook: get_setting_raw(eng, arena, "post_edit_hook", ""),
+    auto_audit_conductor: bytes.equal(get_setting_raw(eng, arena, "auto_audit_conductor", "false"), "true"),
+    telegram_bot_token: get_setting_raw(eng, arena, "telegram_bot_token", ""),
+    telegram_chat_id: get_setting_raw(eng, arena, "telegram_chat_id", ""),
+    discord_webhook_url: get_setting_raw(eng, arena, "discord_webhook_url", ""),
   }
 }
 
@@ -1913,6 +1993,11 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
     set_setting_raw(eng, "workspace_presets_json", s.workspace_presets_json)
   }
   set_setting_raw(eng, "system_prompt", s.system_prompt)
+  set_setting_raw(eng, "post_edit_hook", s.post_edit_hook)
+  if s.auto_audit_conductor { set_setting_raw(eng, "auto_audit_conductor", "true") } else { set_setting_raw(eng, "auto_audit_conductor", "false") }
+  set_setting_raw(eng, "telegram_bot_token", s.telegram_bot_token)
+  set_setting_raw(eng, "telegram_chat_id", s.telegram_chat_id)
+  set_setting_raw(eng, "discord_webhook_url", s.discord_webhook_url)
 }
 
 // ============================================================
@@ -2083,6 +2168,7 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: []const u8, limit:
             r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
             r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
             r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
+            COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''),
             COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1) LIMIT 1), '') AS matched_step
      FROM runs r
      WHERE r.thread_kind != 'subagent'
@@ -2104,7 +2190,7 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: []const u8, limit:
 
   for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
     run := read_run_row(arena, &stmt)
-    matched_step := sqlite.text(arena, &stmt, 30)
+    matched_step := sqlite.text(arena, &stmt, 32)
     src: []const u8 = "prompt"
     snip := make_snippet(arena, run.prompt, q_low)
     if matched_step.len > 0 {

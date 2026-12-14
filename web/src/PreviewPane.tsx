@@ -1,6 +1,39 @@
-import { Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal } from "solid-js";
 import { api, resolveAssetUrl } from "./api";
 import type { ColumnWidthPreset } from "./types";
+
+interface BrowserConsoleError {
+  source: string;
+  message: string;
+  url?: string;
+  ts?: number;
+}
+
+interface InspectedElementInfo {
+  tag: string;
+  id: string;
+  selector: string;
+  text: string;
+  html: string;
+  rect: {
+    xPct: number;
+    yPct: number;
+    wPct: number;
+    hPct: number;
+    width: number;
+    height: number;
+  };
+  styles: {
+    display?: string;
+    position?: string;
+    fontSize?: string;
+    color?: string;
+    backgroundColor?: string;
+    padding?: string;
+    margin?: string;
+    borderRadius?: string;
+  };
+}
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   narrow: "⅓",
@@ -57,6 +90,7 @@ export interface PreviewPaneProps {
   onCycleWidth: () => void;
   onConsumeRight: () => void;
   onExpel: () => void;
+  onSpawnChatWithPrompt?: (prompt: string) => void;
   onClosePane: () => void;
 }
 
@@ -72,6 +106,22 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [agentTitle, setAgentTitle] = createSignal("");
   const [agentSnapshot, setAgentSnapshot] = createSignal("");
   const [agentErr, setAgentErr] = createSignal("");
+  const [inspectMode, setInspectMode] = createSignal(false);
+  const [inspectedEl, setInspectedEl] = createSignal<InspectedElementInfo | null>(null);
+  const [consoleErrors, setConsoleErrors] = createSignal<BrowserConsoleError[]>([]);
+  const [errorsOpen, setErrorsOpen] = createSignal(false);
+
+  const parseValueJson = (raw?: string) => {
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as {
+        errors?: BrowserConsoleError[];
+        element?: InspectedElementInfo;
+      };
+      if (Array.isArray(parsed.errors)) setConsoleErrors(parsed.errors);
+      if (parsed.element) setInspectedEl(parsed.element);
+    } catch {}
+  };
 
   createEffect(
     () => props.sharedBrowser,
@@ -104,6 +154,7 @@ export function PreviewPane(props: PreviewPaneProps) {
       } else {
         if (res.title) setAgentTitle(res.title);
         if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+        parseValueJson(res.value_json);
       }
     } catch (err) {
       setAgentErr(err instanceof Error ? err.message : "Shared browser unavailable");
@@ -132,12 +183,70 @@ export function PreviewPane(props: PreviewPaneProps) {
     try {
       const res = await api.browserCommand({ action: "screenshot" });
       if (!res.ok) setAgentErr(res.error || "Screenshot failed");
-      else if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+      else {
+        if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+        parseValueJson(res.value_json);
+      }
     } catch (err) {
       setAgentErr(err instanceof Error ? err.message : "Screenshot failed");
     } finally {
       setAgentBusy(false);
     }
+  };
+
+  const refreshBrowserErrors = async () => {
+    setAgentBusy(true);
+    try {
+      const res = await api.browserCommand({ action: "errors" });
+      if (res.ok) parseValueJson(res.value_json);
+    } catch {} finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const handleInspectClick = async (ev: MouseEvent) => {
+    if (!inspectMode() || agentBusy()) return;
+    const img = ev.currentTarget as HTMLImageElement;
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const xPct = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const yPct = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    setAgentBusy(true);
+    setAgentErr("");
+    try {
+      const res = await api.browserCommand({
+        action: "inspect_at",
+        target: `${xPct.toFixed(4)},${yPct.toFixed(4)}`,
+      });
+      if (!res.ok) setAgentErr(res.error || "Inspect failed");
+      else {
+        if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+        parseValueJson(res.value_json);
+      }
+    } catch (err) {
+      setAgentErr(err instanceof Error ? err.message : "Inspect failed");
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const sendInspectedToAgent = () => {
+    const el = inspectedEl();
+    if (!el || !props.onSpawnChatWithPrompt) return;
+    const styleLines = Object.entries(el.styles || {})
+      .filter(([, v]) => v)
+      .map(([k, v]) => `  ${k}: ${v}`)
+      .join("\n");
+    props.onSpawnChatWithPrompt(
+      `Inspecting element on ${activeUrl() || "preview"}:\n- Selector: \`${el.selector}\` (<${el.tag}> ${el.rect.width}×${el.rect.height}px)\n${el.text ? `- Text: "${el.text}"\n` : ""}- Computed styles:\n\`\`\`css\n${styleLines}\n\`\`\`\n- HTML:\n\`\`\`html\n${el.html}\n\`\`\`\n\nPlease inspect/update this element:`,
+    );
+  };
+
+  const sendErrorToAgent = (err: BrowserConsoleError) => {
+    if (!props.onSpawnChatWithPrompt) return;
+    props.onSpawnChatWithPrompt(
+      `Fix this browser ${err.source} error on ${err.url || activeUrl() || "preview"}:\n\`\`\`\n${err.message}\n\`\`\``,
+    );
   };
 
   const navigate = (raw: string) => {
@@ -393,6 +502,32 @@ export function PreviewPane(props: PreviewPaneProps) {
                 >
                   Snapshot @refs
                 </button>
+                <button
+                  type="button"
+                  class={`mini-btn ${inspectMode() ? "primary" : ""}`}
+                  title="Click any element on the preview screenshot to inspect its selector & styles and send to agent"
+                  onClick={() => {
+                    const next = !inspectMode();
+                    setInspectMode(next);
+                    if (!next) setInspectedEl(null);
+                  }}
+                >
+                  ⌖ {inspectMode() ? "Inspecting" : "Inspect"}
+                </button>
+                <button
+                  type="button"
+                  class={`mini-btn ${consoleErrors().length > 0 ? "danger-text" : ""}`}
+                  title="Show captured browser console, exception & HTTP >=400 errors"
+                  onClick={() => {
+                    const next = !errorsOpen();
+                    setErrorsOpen(next);
+                    if (next) void refreshBrowserErrors();
+                  }}
+                >
+                  {consoleErrors().length > 0
+                    ? `✕ ${consoleErrors().length} ${consoleErrors().length === 1 ? "error" : "errors"}`
+                    : "Console"}
+                </button>
                 <Show when={agentSnapshot()}>
                   <button
                     type="button"
@@ -407,6 +542,97 @@ export function PreviewPane(props: PreviewPaneProps) {
               </div>
               <Show when={agentErr()}>
                 <div class="turn-error">{agentErr()}</div>
+              </Show>
+              <Show when={errorsOpen()}>
+                <div class="browser-errors-tray">
+                  <div class="browser-errors-head">
+                    <strong>Browser Console &amp; Network Errors ({consoleErrors().length})</strong>
+                    <span class="spacer" />
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => void refreshBrowserErrors()}
+                    >
+                      ↻ Refresh
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => setErrorsOpen(false)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <Show
+                    when={consoleErrors().length > 0}
+                    fallback={<div class="browser-errors-empty">No console or network errors captured.</div>}
+                  >
+                    <For each={consoleErrors()}>
+                      {(err) => (
+                        <div class="browser-err-row">
+                          <span class="browser-err-src">{err.source}</span>
+                          <span class="browser-err-msg">{err.message}</span>
+                          <Show when={props.onSpawnChatWithPrompt}>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => sendErrorToAgent(err)}
+                            >
+                              Fix error →
+                            </button>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </Show>
+              <Show when={inspectedEl()}>
+                {(el) => (
+                  <div class="browser-inspect-card">
+                    <div class="browser-inspect-top">
+                      <code class="browser-inspect-sel">{el().selector}</code>
+                      <span class="tp-tag">
+                        {el().rect.width}×{el().rect.height}px
+                      </span>
+                      <span class="spacer" />
+                      <Show when={props.onSpawnChatWithPrompt}>
+                        <button
+                          type="button"
+                          class="primary-btn"
+                          style="height:24px;padding:0 9px;font-size:11px;"
+                          onClick={sendInspectedToAgent}
+                        >
+                          ✦ Send to agent
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => setInspectedEl(null)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div class="browser-inspect-meta">
+                      <Show when={el().styles.fontSize}>
+                        <span class="tp-tag">font {el().styles.fontSize}</span>
+                      </Show>
+                      <Show when={el().styles.color}>
+                        <span class="tp-tag">color {el().styles.color}</span>
+                      </Show>
+                      <Show when={el().styles.padding && el().styles.padding !== "0px"}>
+                        <span class="tp-tag">pad {el().styles.padding}</span>
+                      </Show>
+                      <Show when={el().styles.borderRadius && el().styles.borderRadius !== "0px"}>
+                        <span class="tp-tag">radius {el().styles.borderRadius}</span>
+                      </Show>
+                    </div>
+                    <Show when={el().text}>
+                      <div class="browser-inspect-text">"{el().text}"</div>
+                    </Show>
+                  </div>
+                )}
               </Show>
               <Show when={agentSnapshot()}>
                 <pre class="shared-browser-snap">{agentSnapshot()}</pre>
@@ -424,11 +650,27 @@ export function PreviewPane(props: PreviewPaneProps) {
                   </div>
                 }
               >
-                <img
-                  class="shared-browser-img"
-                  src={resolveAssetUrl(agentShotUrl())}
-                  alt={agentTitle() || "Shared Browser"}
-                />
+                <div class={`browser-img-wrap ${inspectMode() ? "inspect-active" : ""}`}>
+                  <img
+                    class="shared-browser-img"
+                    src={resolveAssetUrl(agentShotUrl())}
+                    alt={agentTitle() || "Shared Browser"}
+                    onClick={(e) => void handleInspectClick(e)}
+                  />
+                  <Show when={inspectedEl()}>
+                    {(el) => (
+                      <div
+                        class="browser-inspect-box"
+                        style={{
+                          left: `${(el().rect.xPct * 100).toFixed(2)}%`,
+                          top: `${(el().rect.yPct * 100).toFixed(2)}%`,
+                          width: `${(el().rect.wPct * 100).toFixed(2)}%`,
+                          height: `${(el().rect.hPct * 100).toFixed(2)}%`,
+                        }}
+                      />
+                    )}
+                  </Show>
+                </div>
               </Show>
             </div>
           }

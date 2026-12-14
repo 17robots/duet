@@ -3,6 +3,7 @@ import type {
   AppSettings,
   BoardNoteRecord,
   BootstrapResponse,
+  BridgeTestResponse,
   BrowserCommandResponse,
   CommandInfo,
   CommandReadResponse,
@@ -16,6 +17,7 @@ import type {
   ConnectionsListResponse,
   ConnectionTestResponse,
   CreateProjectResponse,
+  DiffAuditResponse,
   DiscoveryResponse,
   ProjectDiscoverResponse,
   FileReadResponse,
@@ -30,6 +32,7 @@ import type {
   ImportApplyResponse,
   ImportFileResponse,
   ImportScanResponse,
+  IssuesListResponse,
   JjActionResponse,
   JjStatusResponse,
   LabLanguageInfo,
@@ -519,7 +522,7 @@ export const api = {
     }),
   browserStatus: () => jsonFetch<BrowserCommandResponse>("/api/browser/status"),
   browserCommand: (payload: {
-    action: "status" | "open" | "snapshot" | "click" | "fill" | "press" | "evaluate" | "screenshot" | "close";
+    action: "status" | "open" | "snapshot" | "click" | "fill" | "press" | "evaluate" | "screenshot" | "inspect_at" | "errors" | "close";
     url?: string;
     target?: string;
     value?: string;
@@ -676,6 +679,11 @@ export const api = {
     jsonFetch<AppSettings>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
+    }),
+  setRunLoop: (id: string, maxIters: number, command = "") =>
+    jsonFetch<{ ok: boolean; run_id: string }>(`/api/runs/${encodeURIComponent(id)}/loop`, {
+      method: "POST",
+      body: JSON.stringify({ max_iters: maxIters, command }),
     }),
   projectsDiscover: (q = "") =>
     jsonFetch<ProjectDiscoverResponse>(
@@ -898,5 +906,53 @@ export const api = {
     jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}/promote`, {
       method: "POST",
       body: JSON.stringify({ workspace, cwd }),
+    }),
+  diffAudit: (payload: { dir: string; diff?: string; author_provider?: string; provider?: string }) =>
+    jsonFetch<DiffAuditResponse>("/api/diff/audit", {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        diff: payload.diff ?? "",
+        author_provider: payload.author_provider ?? "",
+        provider: payload.provider ?? "",
+      }),
+    }),
+  rewindBranchRun: (
+    id: string,
+    payload: {
+      step_id?: string;
+      prev_step_id?: string;
+      prompt: string;
+      rewind_code: boolean;
+      op_id?: string;
+      provider?: string;
+      model?: string;
+      workspace?: string;
+    },
+  ) =>
+    jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}/rewind-branch`, {
+      method: "POST",
+      body: JSON.stringify({
+        step_id: payload.step_id ?? "",
+        prev_step_id: payload.prev_step_id ?? "",
+        prompt: payload.prompt,
+        rewind_code: payload.rewind_code,
+        op_id: payload.op_id ?? "",
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        workspace: payload.workspace ?? "",
+      }),
+    }),
+  issuesList: (dir = "", workspace = "") => {
+    const qs = new URLSearchParams();
+    if (dir) qs.set("dir", dir);
+    if (workspace) qs.set("workspace", workspace);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return jsonFetch<IssuesListResponse>(`/api/issues${suffix}`);
+  },
+  bridgeTest: (message = "") =>
+    jsonFetch<BridgeTestResponse>("/api/bridge/test", {
+      method: "POST",
+      body: JSON.stringify({ message }),
     }),
 };

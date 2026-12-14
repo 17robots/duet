@@ -78,6 +78,8 @@ export interface RunRecord {
   finished_at: number;
   error: string;
   external_ref?: string;
+  verify_loop_max?: number;
+  verify_loop_cmd?: string;
 }
 
 export function importSourceLabel(externalRef?: string, workflowName?: string): string {
@@ -552,6 +554,11 @@ export interface AppSettings {
   sound_enabled?: boolean;
   workspace_presets_json?: string;
   system_prompt?: string;
+  post_edit_hook?: string;
+  auto_audit_conductor?: boolean;
+  telegram_bot_token?: string;
+  telegram_chat_id?: string;
+  discord_webhook_url?: string;
 }
 
 export interface VoiceTranscribeResponse {
@@ -978,5 +985,46 @@ export interface RemoteSessionResponse {
   name: string;
   url: string;
   token: string;
+  error: string;
+}
+
+export interface DiffAuditFinding {
+  file: string;
+  line: number;
+  severity: "bug" | "edge" | "nit" | string;
+  title: string;
+  comment: string;
+}
+
+export interface DiffAuditResponse {
+  ok: boolean;
+  reviewer_provider: string;
+  reviewer_model: string;
+  summary: string;
+  findings: DiffAuditFinding[];
+  error: string;
+}
+
+export interface IssueSummary {
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  labels: string[];
+  url: string;
+  updated_at: string;
+  workspace: string;
+  dir: string;
+}
+
+export interface IssuesListResponse {
+  available: boolean;
+  items: IssueSummary[];
+  error: string;
+}
+
+export interface BridgeTestResponse {
+  ok: boolean;
+  detail: string;
   error: string;
 }

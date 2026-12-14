@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal } from "solid-js";
+import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
@@ -26,14 +26,31 @@ export interface SubagentCardProps {
   defaultExpanded?: boolean;
   onOpenColumn: (runId: string) => void;
   onCancel: (runId: string) => void;
+  onSteer?: (runId: string, note: string) => void;
+  onPromote?: (runId: string, targetWorkspace?: string) => void;
 }
 
 export function SubagentCard(props: SubagentCardProps) {
-  const [expanded, setExpanded] = createSignal(props.defaultExpanded ?? false);
+  const [expanded, setExpanded] = createSignal(
+    props.defaultExpanded ?? props.subagent.run.status === "running",
+  );
+  const [userToggled, setUserToggled] = createSignal(false);
+  const [steerOpen, setSteerOpen] = createSignal(false);
+  const [steerText, setSteerText] = createSignal("");
 
   const run = () => props.subagent.run;
   const steps = () => props.subagent.steps;
   const events = () => props.subagent.events;
+
+  // Auto-expand when a subagent transitions into running unless user explicitly collapsed it
+  createEffect(
+    () => run().status,
+    (st) => {
+      if (st === "running" && !userToggled()) {
+        setExpanded(true);
+      }
+    },
+  );
 
   const modelBadge = createMemo(() => {
     const first = steps()[0];
@@ -52,18 +69,45 @@ export function SubagentCard(props: SubagentCardProps) {
     ),
   );
 
-  const outputText = createMemo(() =>
-    steps()
+  const latestLiveAction = createMemo(() => {
+    const evs = activityEvents();
+    if (evs.length === 0) return null;
+    const last = evs[evs.length - 1];
+    const prefix =
+      last.kind === "command"
+        ? "$"
+        : last.kind === "tool"
+          ? "⚙"
+          : last.kind === "thought"
+            ? "💭"
+            : "•";
+    const text = (last.text || "").replace(/\s+/g, " ").trim().slice(0, 110);
+    return text ? { prefix, text, kind: last.kind } : null;
+  });
+
+  const outputText = createMemo(() => {
+    const fromSteps = steps()
       .map((s) => s.output)
       .filter(Boolean)
-      .join("\n\n"),
-  );
+      .join("\n\n");
+    if (fromSteps) return fromSteps;
+    // Fallback to live streamed chunks before step output catches up
+    const chunks = events()
+      .filter((e) => e.kind === "chunk" && e.text)
+      .map((e) => e.text)
+      .join("");
+    return chunks;
+  });
 
   const summaryLine = createMemo(() => {
+    if (run().status === "running") {
+      const act = latestLiveAction();
+      if (act) return `${act.prefix} ${act.text}`;
+    }
     const out = firstPreviewLine(outputText());
     if (out) return out;
-    const evs = activityEvents();
-    if (evs.length > 0) return evs[evs.length - 1].text;
+    const act = latestLiveAction();
+    if (act) return `${act.prefix} ${act.text}`;
     return run().prompt.slice(0, 110);
   });
 
@@ -77,11 +121,25 @@ export function SubagentCard(props: SubagentCardProps) {
 
   const statusLabel = () => {
     const s = run().status;
-    if (s === "running") return "Running";
+    if (s === "running") return "Live";
     if (s === "completed") return "Done";
     if (s === "failed") return "Failed";
     if (s === "cancelled") return "Stopped";
     return s;
+  };
+
+  const promoteWs = () => {
+    const w = (run().workspace || "").trim();
+    return w && w !== "home" ? w : "main";
+  };
+
+  const submitSteer = (e: SubmitEvent) => {
+    e.preventDefault();
+    const note = steerText().trim();
+    if (!note || !props.onSteer) return;
+    props.onSteer(run().id, note);
+    setSteerText("");
+    setSteerOpen(false);
   };
 
   return (
@@ -92,7 +150,10 @@ export function SubagentCard(props: SubagentCardProps) {
       <button
         type="button"
         class="subagent-head"
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => {
+          setUserToggled(true);
+          setExpanded((v) => !v);
+        }}
       >
         <div class="subagent-head-top">
           <span class="subagent-ico">
@@ -112,6 +173,9 @@ export function SubagentCard(props: SubagentCardProps) {
           </span>
           <span class="subagent-role">{run().role || "Subagent"}</span>
           <span class="tp-tag">{modelBadge()}</span>
+          <Show when={run().workspace && run().workspace !== "home"}>
+            <span class="tp-tag">/{run().workspace}</span>
+          </Show>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
           </Show>
@@ -140,6 +204,16 @@ export function SubagentCard(props: SubagentCardProps) {
             <span>{run().prompt}</span>
           </div>
 
+          <Show when={run().status === "running" && latestLiveAction()}>
+            {(act) => (
+              <div class={`subagent-live-line kind-${act().kind}`}>
+                <span class="subagent-live-dot" />
+                <span class="subagent-live-prefix">{act().prefix}</span>
+                <span class="subagent-live-text">{act().text}</span>
+              </div>
+            )}
+          </Show>
+
           <Show when={activityEvents().length > 0}>
             <ActivityWindow
               events={activityEvents()}
@@ -161,7 +235,9 @@ export function SubagentCard(props: SubagentCardProps) {
                     <span />
                     <span />
                   </span>
-                  <span class="shimmer-text">Subagent thinking…</span>
+                  <span class="shimmer-text">
+                    {latestLiveAction() ? "Streaming subagent activity…" : "Subagent thinking…"}
+                  </span>
                 </Show>
               </div>
             }
@@ -169,6 +245,36 @@ export function SubagentCard(props: SubagentCardProps) {
             <div class="subagent-output">
               <RichText text={outputText()} />
             </div>
+          </Show>
+
+          <Show when={steerOpen() && props.onSteer}>
+            <form class="subagent-steer-row" onSubmit={submitSteer}>
+              <input
+                type="text"
+                class="subagent-steer-input"
+                placeholder={
+                  run().status === "running"
+                    ? "Redirect or add guidance to this running subagent…"
+                    : "Send a follow-up to this subagent…"
+                }
+                value={steerText()}
+                onInput={(e) => setSteerText(e.currentTarget.value)}
+                onClick={(e) => e.stopPropagation()}
+              />
+              <button type="submit" class="mini-btn primary" disabled={!steerText().trim()}>
+                Send
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSteerOpen(false);
+                }}
+              >
+                Cancel
+              </button>
+            </form>
           </Show>
 
           <div class="subagent-foot">
@@ -182,6 +288,31 @@ export function SubagentCard(props: SubagentCardProps) {
             >
               Open in column ↗
             </button>
+            <Show when={props.onSteer}>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSteerOpen((v) => !v);
+                }}
+              >
+                {run().status === "running" ? "Steer" : "Follow up"}
+              </button>
+            </Show>
+            <Show when={props.onPromote}>
+              <button
+                type="button"
+                class="mini-btn"
+                title={`Move to /${promoteWs()} project row`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onPromote?.(run().id, promoteWs());
+                }}
+              >
+                ↗ /{promoteWs()}
+              </button>
+            </Show>
             <Show when={run().status === "running"}>
               <button
                 type="button"
@@ -200,6 +331,7 @@ export function SubagentCard(props: SubagentCardProps) {
               class="mini-btn"
               onClick={(e) => {
                 e.stopPropagation();
+                setUserToggled(true);
                 setExpanded(false);
               }}
             >

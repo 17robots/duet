@@ -1543,3 +1543,99 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []c
     error: "",
   }
 }
+
+fn parse_github_issues_json(
+  arena: *mem.Arena,
+  raw_json: []const u8,
+  workspace: []const u8,
+  dir: []const u8,
+) []IssueSummary {
+  empty_items: []IssueSummary
+  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  if !json.is_array(arr) { return empty_items }
+  n := json.count(arr)
+  if n == 0 { return empty_items }
+  out := mem.push_array<IssueSummary>(arena, n)
+  cnt: usize = 0
+  for i in 0..n {
+    item := json.at(arr, i)
+    num_v := json.object_get(item, "number")
+    num: u64 = 0
+    if num_v != nil && num_v.text.len > 0 {
+      num = parse.value<u64>(num_v.text) catch 0
+    }
+    title := json_str(item, "title")
+    if num == 0 && title.len == 0 { continue }
+    author_v := json.object_get(item, "author")
+    author: []const u8 = ""
+    if author_v != nil { author = json_str(author_v, "login") }
+    labels_v := json.object_get(item, "labels")
+    empty_lbls: [][]const u8
+    lbls := empty_lbls
+    if json.is_array(labels_v) {
+      ln := json.count(labels_v)
+      if ln > 0 {
+        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lc: usize = 0
+        for j in 0..ln {
+          lv := json.at(labels_v, j)
+          nm := json_str(lv, "name")
+          if nm.len > 0 {
+            lbuf[lc] = nm
+            lc += 1
+          }
+        }
+        lbls = lbuf[..lc]
+      }
+    }
+    out[cnt] = IssueSummary{
+      number: num,
+      title: title,
+      state: json_str(item, "state"),
+      author: author,
+      labels: lbls,
+      url: json_str(item, "url"),
+      updated_at: json_str(item, "updatedAt"),
+      workspace: workspace,
+      dir: dir,
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn list_github_issues(arena: *mem.Arena, raw_dir: []const u8, workspace: []const u8) IssuesListResponse {
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  empty_b: []u8
+  empty_items: []IssueSummary
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return IssuesListResponse{ available: false, items: empty_items, error: "`gh` CLI not found on PATH" }
+  }
+  argv: [9][]const u8 = [
+    gh,
+    "issue",
+    "list",
+    "--state",
+    "open",
+    "--limit",
+    "12",
+    "--json",
+    "number,title,state,author,labels,url,updatedAt",
+  ]
+  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
+    return IssuesListResponse{
+      available: false,
+      items: empty_items,
+      error: strings.format(arena, "gh issue list failed: {}", err),
+    }
+  }
+  if cap.exit.code != 0 {
+    msg := bytes.trim(cap.errors)
+    if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
+    return IssuesListResponse{ available: true, items: empty_items, error: msg }
+  }
+  items := parse_github_issues_json(arena, cap.output, workspace, cwd)
+  return IssuesListResponse{ available: true, items: items, error: "" }
+}

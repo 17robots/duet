@@ -312,3 +312,62 @@ fn test_conductor_prompt_and_mcp_tools() {
   testing.expect(bytes.contains(manifest, `"memory_read"`), "manifest should expose memory_read")
   testing.expect(bytes.contains(manifest, `"memory_write"`), "manifest should expose memory_write")
 }
+
+fn test_best_in_class_features() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Cross-model AI diff audit parser (markdown fenced JSON + fallback)
+  fenced := "```json\n{\"summary\":\"1 race condition found\",\"findings\":[{\"file\":\"server.dyn\",\"line\":42,\"severity\":\"bug\",\"title\":\"Missing lock\",\"comment\":\"Guard map access with mutex\"}]}\n```"
+  parsed := parse_diff_audit_output(arena, fenced)
+  testing.expect(bytes.equal(parsed.summary, "1 race condition found"), "should parse fenced audit summary")
+  testing.expect(parsed.findings.len == 1, "should parse 1 audit finding")
+  testing.expect(bytes.equal(parsed.findings[0].severity, "bug") && parsed.findings[0].line == 42, "should preserve severity and line")
+
+  plain := parse_diff_audit_output(arena, "Looks clean overall!")
+  testing.expect(bytes.equal(plain.summary, "Looks clean overall!") && plain.findings.len == 0, "should fallback cleanly on non-JSON prose")
+
+  // 2. GitHub issues JSON parser
+  gh_json := `[{"number":17,"title":"Fix streaming subagents","state":"OPEN","author":{"login":"mdray"},"labels":[{"name":"bug"},{"name":"ux"}],"url":"https://github.com/org/repo/issues/17","updatedAt":"2026-12-14T10:00:00Z"}]`
+  issues := parse_github_issues_json(arena, gh_json, "duet", "/home/mdray/17robots/duet")
+  testing.expect(issues.len == 1, "should parse 1 GitHub issue")
+  testing.expect(issues[0].number == 17 && bytes.equal(issues[0].author, "mdray"), "should parse issue number and author")
+  testing.expect(issues[0].labels.len == 2 && bytes.equal(issues[0].labels[0], "bug"), "should parse issue labels")
+  testing.expect(bytes.equal(issues[0].workspace, "duet"), "should tag workspace")
+
+  // 3. Verify-loop & AppSettings hooks/bridge persistence
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "init_engine_with_db_path should succeed")
+    return
+  }
+  defer close_engine(eng)
+
+  rid := start_run(eng, arena, CreateRunRequest{
+    workspace: "duet",
+    workflow: "quick",
+    prompt: "test verify loop",
+    provider: "mock",
+    cwd: ".",
+    verify_loop_max: 3,
+    verify_loop_cmd: "echo ok",
+  }, false) catch ""
+  testing.expect(rid.len > 0, "start_run with verify_loop should succeed")
+  rec := get_run(eng, arena, rid) catch { break RunRecord{} }
+  testing.expect(rec.verify_loop_max == 3 && bytes.equal(rec.verify_loop_cmd, "echo ok"), "should persist verify_loop columns")
+
+  testing.expect(set_run_verify_loop_db(eng, rid, 5, "deck run test"), "set_run_verify_loop_db should update run")
+  rec2 := get_run(eng, arena, rid) catch { break RunRecord{} }
+  testing.expect(rec2.verify_loop_max == 5 && bytes.equal(rec2.verify_loop_cmd, "deck run test"), "updated verify_loop should persist")
+
+  s := load_app_settings(eng, arena)
+  s.post_edit_hook = "deck run check"
+  s.auto_audit_conductor = true
+  s.telegram_bot_token = "123:abc"
+  s.telegram_chat_id = "999"
+  s.discord_webhook_url = "https://discord.com/api/webhooks/test"
+  save_app_settings(eng, &s)
+  s2 := load_app_settings(eng, arena)
+  testing.expect(bytes.equal(s2.post_edit_hook, "deck run check") && s2.auto_audit_conductor, "hooks should persist in app_settings")
+  testing.expect(bytes.equal(s2.telegram_bot_token, "123:abc") && bytes.equal(s2.telegram_chat_id, "999"), "telegram settings should persist")
+  testing.expect(bytes.equal(s2.discord_webhook_url, "https://discord.com/api/webhooks/test"), "discord webhook should persist")
+}

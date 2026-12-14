@@ -213,6 +213,16 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
     argv[argc] = shot_rel
     argc += 1
     shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+  } else if bytes.equal(cmd, "inspect_at") {
+    argv[argc] = "--target"
+    argc += 1
+    argv[argc] = req.target
+    argc += 1
+    argv[argc] = "--out"
+    argc += 1
+    argv[argc] = shot_rel
+    argc += 1
+    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
   }
 
   raw := run_browser_script(arena, argv[..argc])

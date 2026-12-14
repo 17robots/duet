@@ -4,6 +4,7 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -232,6 +233,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
   defer mem.arena_release(scratch)
 
   emit_event(eng, run_id, "", "run_started", "Run started")
+  last_hook_step_count: usize = 0
 
   for {
     mem.arena_reset(scratch)
@@ -343,8 +345,89 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         if has_end {
           fire_webhooks(eng, "failed", &r_end)
           fire_mobile_push(eng, "failed", &r_end)
+          notify_messaging_bridge(eng, scratch, &r_end, false)
         }
       } else {
+        // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
+        settings := load_app_settings(eng, scratch)
+        hook_cmd := bytes.trim(settings.post_edit_hook)
+        if hook_cmd.len > 0 && run.cwd.len > 0 && !bytes.equal(run.workflow_name, "import") && steps.len > last_hook_step_count {
+          last_hook_step_count = steps.len
+          hres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
+          if hres.ok {
+            emit_event(eng, run_id, "", "info", strings.format(scratch, "✓ Post-edit hook passed ({} · {}ms)", hook_cmd, hres.duration_ms))
+          } else {
+            emit_event(eng, run_id, "", "info", strings.format(scratch, "⚠ Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
+          }
+        }
+
+        // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
+        if run.verify_loop_max > 0 && !bytes.equal(run.workflow_name, "import") {
+          loop_count: i64 = 0
+          last_prov: []const u8 = ""
+          last_model: []const u8 = ""
+          for st in steps {
+            if bytes.starts_with(st.step_id, "loop_") {
+              loop_count += 1
+            }
+            if bytes.equal(st.kind, "agent") {
+              if st.provider.len > 0 { last_prov = st.provider }
+              if st.model.len > 0 { last_model = st.model }
+            }
+          }
+          vres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: run.verify_loop_cmd })
+          if vres.ok {
+            emit_event(
+              eng,
+              run_id,
+              "",
+              "info",
+              strings.format(scratch, "✓ Verify loop passed: `{}` ({}ms)", vres.command, vres.duration_ms),
+            )
+          } else if loop_count < run.verify_loop_max {
+            next_iter := loop_count + 1
+            emit_event(
+              eng,
+              run_id,
+              "",
+              "info",
+              strings.format(
+                scratch,
+                "↻ Verify loop {}/{} failed (`{}` exit {}) — feeding errors back to agent…",
+                next_iter,
+                run.verify_loop_max,
+                vres.command,
+                vres.exit_code,
+              ),
+            )
+            tail := vres.output
+            if tail.len > 6144 {
+              tail = tail[tail.len - 6144..]
+            }
+            fix_prompt := strings.format(
+              scratch,
+              "Auto-verify loop {}/{} failed.\nCommand: `{}`\nExit code: {}\n\nOutput:\n```\n{}\n```\n\nFix the root cause cleanly and verify your fix passes.",
+              next_iter,
+              run.verify_loop_max,
+              vres.command,
+              vres.exit_code,
+              tail,
+            )
+            lid := append_verify_loop_step(eng, run_id, next_iter, fix_prompt, last_prov, last_model)
+            if lid.len > 0 {
+              continue
+            }
+          } else {
+            emit_event(
+              eng,
+              run_id,
+              "",
+              "info",
+              strings.format(scratch, "✗ Verify loop reached max ({}) attempts (`{}` still failing, exit {})", run.verify_loop_max, vres.command, vres.exit_code),
+            )
+          }
+        }
+
         update_run_status(eng, run_id, "completed", "", true)
         emit_event(eng, run_id, "", "run_completed", "Run completed")
         has_end := true
@@ -355,6 +438,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         if has_end {
           fire_webhooks(eng, "completed", &r_end)
           fire_mobile_push(eng, "completed", &r_end)
+          notify_messaging_bridge(eng, scratch, &r_end, true)
         }
       }
       if run.parent_run_id.len > 0 {
@@ -535,6 +619,9 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     }
   }
 
+  vloop_max := req.verify_loop_max
+  if vloop_max < 0 { vloop_max = 0 }
+  if vloop_max > 12 { vloop_max = 12 }
   run := RunRecord{
     id: run_id,
     workspace: ws,
@@ -550,6 +637,8 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     vcs_kind: vcs_kind,
     effort: req.effort,
     interaction_mode: imode,
+    verify_loop_max: vloop_max,
+    verify_loop_cmd: bytes.trim(req.verify_loop_cmd),
     created_at: now,
     updated_at: now,
   }
@@ -702,6 +791,179 @@ fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
   fs.remove(".duet/browser-last-used.txt") catch {}
 }
 
+// ============================================================
+// TELEGRAM & DISCORD BRIDGE TO PERSISTENT HOME CONDUCTOR
+// (0 CPU / 0 network overhead when unconfigured)
+// ============================================================
+fn send_telegram_message(arena: *mem.Arena, bot_token: []const u8, chat_id: []const u8, text: []const u8) bool {
+  tok := bytes.trim(bot_token)
+  cid := bytes.trim(chat_id)
+  if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return false }
+  clipped := text
+  if clipped.len > 3500 { clipped = clipped[..3500] }
+  url := strings.format(arena, "https://api.telegram.org/bot{}/sendMessage", tok)
+  body := strings.format(
+    arena,
+    `{{"chat_id":{},"text":{}}}`,
+    marshal_json_str(arena, cid, `""`),
+    marshal_json_str(arena, clipped, `""`),
+  )
+  argv: [10][]const u8 = [
+    curl, "-sS", "--max-time", "8", "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "-d", body,
+  ]
+  // Note: pass url as 11th arg cleanly
+  argv11: [11][]const u8 = [
+    argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+    argv[6], argv[7], argv[8], argv[9], url,
+  ]
+  cap := run_lab_cmd(arena, curl, argv11[..], ".") catch { return false }
+  return cap.exit.code == 0 && bytes.contains(cap.output, `"ok":true`)
+}
+
+fn send_discord_webhook(arena: *mem.Arena, webhook_url: []const u8, text: []const u8) bool {
+  url := bytes.trim(webhook_url)
+  if url.len == 0 || text.len == 0 { return false }
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return false }
+  clipped := text
+  if clipped.len > 1800 { clipped = clipped[..1800] }
+  body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
+  argv: [11][]const u8 = [
+    curl, "-sS", "--max-time", "8", "-X", "POST",
+    "-H", "Content-Type: application/json",
+    "-d", body, url,
+  ]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return false }
+  return cap.exit.code == 0
+}
+
+fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, succeeded: bool) {
+  if !bytes.equal(run.workspace, "home") || !bytes.equal(run.interaction_mode, "conductor") {
+    return
+  }
+  settings := load_app_settings(eng, arena)
+  has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
+  has_dc := bytes.trim(settings.discord_webhook_url).len > 0
+  if !has_tg && !has_dc { return }
+
+  steps := get_run_steps(eng, arena, run.id)
+  reply: []const u8 = ""
+  for s in steps {
+    if bytes.trim(s.output).len > 0 { reply = bytes.trim(s.output) }
+  }
+  if reply.len == 0 {
+    if succeeded { reply = "Done." } else { reply = run.error }
+  }
+  if reply.len > 1500 { reply = reply[..1500] }
+  prefix: []const u8 = "✦ Home Conductor"
+  if !succeeded { prefix = "✗ Home Conductor (failed)" }
+  msg := strings.format(arena, "{}\n\n{}", prefix, reply)
+  if has_tg {
+    _ = send_telegram_message(arena, settings.telegram_bot_token, settings.telegram_chat_id, msg)
+  }
+  if has_dc {
+    _ = send_discord_webhook(arena, settings.discord_webhook_url, msg)
+  }
+}
+
+fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) []const u8 {
+  all := list_runs(eng, arena, 40)
+  for r in all {
+    if bytes.equal(r.workspace, "home") && !r.archived && bytes.equal(r.interaction_mode, "conductor") && !bytes.equal(r.thread_kind, "subagent") {
+      return r.id
+    }
+  }
+  return ""
+}
+
+fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
+  tok := bytes.trim(get_setting_raw(eng, arena, "telegram_bot_token", ""))
+  if tok.len == 0 { return }
+
+  if last_update_id.* == 0 {
+    saved := get_setting_raw(eng, arena, "telegram_last_update_id", "0")
+    last_update_id.* = parse.value<i64>(saved) catch 0
+  }
+
+  empty_b: []u8
+  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  if curl.len == 0 { return }
+
+  offset := last_update_id.* + 1
+  url := strings.format(arena, "https://api.telegram.org/bot{}/getUpdates?timeout=0&limit=5&offset={}", tok, offset)
+  argv: [5][]const u8 = [curl, "-sS", "--max-time", "6", url]
+  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+  if cap.exit.code != 0 || cap.output.len == 0 { return }
+
+  root := json.parse(arena, cap.output) catch nil
+  res_arr := json.object_get(root, "result")
+  if !json.is_array(res_arr) { return }
+  cnt := json.count(res_arr)
+  if cnt == 0 { return }
+
+  allowed_chat := bytes.trim(get_setting_raw(eng, arena, "telegram_chat_id", ""))
+  advanced := false
+
+  for i in 0..cnt {
+    upd := json.at(res_arr, i)
+    uid_v := json.object_get(upd, "update_id")
+    if uid_v != nil && uid_v.text.len > 0 {
+      uid := parse.value<i64>(uid_v.text) catch 0
+      if uid > last_update_id.* {
+        last_update_id.* = uid
+        advanced = true
+      }
+    }
+    msg_v := json.object_get(upd, "message")
+    if msg_v == nil { continue }
+    txt := bytes.trim(json_str(msg_v, "text"))
+    if txt.len == 0 { continue }
+    chat_v := json.object_get(msg_v, "chat")
+    chat_id_v := json.object_get(chat_v, "id")
+    if chat_id_v == nil || chat_id_v.text.len == 0 { continue }
+    cid := chat_id_v.text
+    if allowed_chat.len == 0 {
+      allowed_chat = cid
+      set_setting_raw(eng, "telegram_chat_id", cid)
+    } else if !bytes.equal(allowed_chat, cid) {
+      continue
+    }
+
+    // Route incoming Telegram message directly into the persistent Home Conductor
+    home_id := find_latest_home_conductor_run(eng, arena)
+    if home_id.len > 0 {
+      sid := append_steer_step(eng, home_id, txt, eng.config.default_provider, "")
+      if sid.len > 0 {
+        emit_event(eng, home_id, sid, "steer", txt)
+        resume_run_if_stopped(eng, home_id)
+      }
+    } else {
+      _ = start_run(eng, arena, CreateRunRequest{
+        workspace: "home",
+        workflow: "quick",
+        prompt: txt,
+        provider: eng.config.default_provider,
+        cwd: ".",
+        thread_kind: "main",
+        mode: "conductor",
+      }, true) catch {
+        continue
+      }
+    }
+    _ = send_telegram_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
+  }
+
+  if advanced {
+    set_setting_raw(eng, "telegram_last_update_id", strings.format(arena, "{}", last_update_id.*))
+  }
+}
+
 // Prune temporary Computer Use screenshots (cu-<ms>.png) older than 24h to keep .duet/uploads lean.
 fn cleanup_stale_cu_screenshots(arena: *mem.Arena, now_ms: i64) {
   empty_entries: []fs.DirectoryEntry
@@ -723,6 +985,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
   last_cfg_hash: u64 = 0
+  last_tg_update_id: i64 = 0
   tick: u64 = 0
   cleanup_stale_secret_files(scratch, unix_ms())
   cleanup_stale_cu_screenshots(scratch, unix_ms())
@@ -764,6 +1027,11 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
 
       // Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
       check_config_hot_reload(eng, scratch, &last_cfg_hash)
+    }
+
+    // 2b. Poll optional Telegram bridge (~3.5s) — instant NO-OP when telegram_bot_token is empty.
+    if tick % 5 == 0 {
+      poll_telegram_bridge(eng, scratch, &last_tg_update_id)
     }
 
     // 3. Evaluate recurring schedules every ~10 seconds.

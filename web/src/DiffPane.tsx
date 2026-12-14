@@ -3,6 +3,8 @@ import { api } from "./api";
 import { RichText } from "./markdown";
 import type {
   ColumnWidthPreset,
+  DiffAuditFinding,
+  DiffAuditResponse,
   GitOverviewResponse,
   JjStatusResponse,
   PrChecksResponse,
@@ -118,6 +120,7 @@ function buildSplitRows(diff: string): SplitDiffRow[] {
 function UnifiedDiffView(props: {
   diff: string;
   mode?: "unified" | "split";
+  auditFindings?: DiffAuditFinding[];
   onCommentLine?: (file: string, lineText: string, note: string) => void;
   onQueueComment?: (file: string, lineText: string, note: string) => void;
 }) {
@@ -127,13 +130,34 @@ function UnifiedDiffView(props: {
   const parsedLines = createMemo(() => {
     const raw = props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : [];
     let currentFile = "";
+    let newLn = 0;
     return raw.map((text, idx) => {
       if (text.startsWith("+++ b/")) currentFile = text.slice(6).trim();
       else if (text.startsWith("+++ ")) currentFile = text.slice(4).trim();
       const cls = classifyDiffLine(text);
+      let lineNum = 0;
+      if (cls === "dl-hunk") {
+        const m = text.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (m) newLn = Number(m[1]);
+      } else if (cls === "dl-add" || cls === "dl-ctx") {
+        lineNum = newLn++;
+      }
       const commentable = cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx";
-      return { idx, text, cls, file: currentFile, commentable };
+      return { idx, text, cls, file: currentFile, lineNum, commentable };
     });
+  });
+
+  const findingsByFileLine = createMemo(() => {
+    const map = new Map<string, DiffAuditFinding[]>();
+    for (const f of props.auditFindings ?? []) {
+      const normFile = (f.file || "").replace(/^\.?\//, "");
+      if (!normFile || !f.line) continue;
+      const key = `${normFile}:${f.line}`;
+      const list = map.get(key);
+      if (list) list.push(f);
+      else map.set(key, [f]);
+    }
+    return map;
   });
 
   const splitRows = createMemo(() => (props.mode === "split" ? buildSplitRows(props.diff) : []));
@@ -186,6 +210,41 @@ function UnifiedDiffView(props: {
                       </Show>
                       <span class="diff-line-text">{row.text || " "}</span>
                     </div>
+                    <Show
+                      when={
+                        row.lineNum > 0 &&
+                        findingsByFileLine().get(`${row.file.replace(/^\.?\//, "")}:${row.lineNum}`)
+                      }
+                    >
+                      {(matches) => (
+                        <For each={matches()}>
+                          {(f) => (
+                            <div class={`diff-inline-audit sev-${f.severity || "nit"}`}>
+                              <span class={`audit-sev sev-${f.severity || "nit"}`}>
+                                ✦ {(f.severity || "nit").toUpperCase()}
+                              </span>
+                              <strong>{f.title}</strong>
+                              <span class="diff-inline-audit-msg">{f.comment}</span>
+                              <Show when={props.onQueueComment}>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() =>
+                                    props.onQueueComment?.(
+                                      f.file || row.file,
+                                      row.text,
+                                      `[${(f.severity || "nit").toUpperCase()}] ${f.title}: ${f.comment}`,
+                                    )
+                                  }
+                                >
+                                  + Queue
+                                </button>
+                              </Show>
+                            </div>
+                          )}
+                        </For>
+                      )}
+                    </Show>
                     <Show when={activeKey() === key}>
                       <form
                         class="diff-inline-comment"
@@ -408,6 +467,57 @@ export function DiffPane(props: DiffPaneProps) {
   );
   const [reviewQueue, setReviewQueue] = createSignal<QueuedReviewComment[]>([]);
   const [reviewedFiles, setReviewedFiles] = createSignal<Record<string, boolean>>({});
+  const [auditBusy, setAuditBusy] = createSignal(false);
+  const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
+  const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
+
+  const runAiAudit = async () => {
+    if (auditBusy()) return;
+    setAuditBusy(true);
+    try {
+      const diffText =
+        tab() === "prs" && selectedPr() ? selectedPr()!.diff : activeDiffText();
+      const res = await api.diffAudit({ dir: props.dir, diff: diffText });
+      setAuditRes(res);
+      const initChecked: Record<number, boolean> = {};
+      (res.findings || []).forEach((f, idx) => {
+        if (f.severity !== "nit") initChecked[idx] = true;
+      });
+      setAuditChecked(initChecked);
+    } catch (err) {
+      setAuditRes({
+        ok: false,
+        reviewer_provider: "",
+        reviewer_model: "",
+        summary: "",
+        findings: [],
+        error: err instanceof Error ? err.message : "AI audit failed",
+      });
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const selectedAuditCount = createMemo(() => {
+    const res = auditRes();
+    if (!res?.findings?.length) return 0;
+    const chk = auditChecked();
+    return res.findings.filter((_, i) => Boolean(chk[i])).length;
+  });
+
+  const queueSelectedAuditFindings = () => {
+    const res = auditRes();
+    if (!res?.findings?.length) return;
+    const chk = auditChecked();
+    res.findings.forEach((f, idx) => {
+      if (!chk[idx]) return;
+      handleQueueComment(
+        f.file || selectedFile() || "diff",
+        f.line ? `L${f.line}` : f.title,
+        `[${(f.severity || "bug").toUpperCase()}] ${f.title}: ${f.comment}`,
+      );
+    });
+  };
 
   const reviewedStorageKey = () =>
     `duet.diff.reviewed.${props.dir}::${git()?.branch || "HEAD"}`;
@@ -701,6 +811,18 @@ export function DiffPane(props: DiffPaneProps) {
               }}
             >
               Ship ↗
+            </button>
+            <button
+              type="button"
+              class={`icon-btn ${auditBusy() ? "active" : ""}`}
+              disabled={auditBusy()}
+              title="Run a cross-model AI code audit (BugBot) on this diff"
+              onClick={(e) => {
+                e.stopPropagation();
+                void runAiAudit();
+              }}
+            >
+              {auditBusy() ? "Auditing…" : "✦ Audit"}
             </button>
             <button
               type="button"
@@ -1183,6 +1305,93 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </Show>
 
+      {/* Cross-Model AI Diff Audit (BugBot) Panel */}
+      <Show when={auditRes()}>
+        {(res) => (
+          <div class={`audit-panel ${res().ok ? "" : "err"}`}>
+            <div class="audit-panel-head">
+              <span class="audit-badge">✦ AI Audit</span>
+              <Show when={res().reviewer_provider}>
+                <span class="tp-tag">
+                  {res().reviewer_provider}
+                  {res().reviewer_model ? ` · ${res().reviewer_model}` : ""}
+                </span>
+              </Show>
+              <span class="audit-summary">
+                {res().ok ? res().summary || "Audit complete." : res().error || "Audit failed."}
+              </span>
+              <span class="spacer" />
+              <Show when={selectedAuditCount() > 0}>
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:24px;padding:0 9px;font-size:11px;"
+                  onClick={queueSelectedAuditFindings}
+                >
+                  + Queue selected ({selectedAuditCount()})
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Dismiss audit"
+                onClick={() => setAuditRes(null)}
+              >
+                ×
+              </button>
+            </div>
+            <Show when={res().findings && res().findings.length > 0}>
+              <div class="audit-findings-list">
+                <For each={res().findings}>
+                  {(f, idx) => (
+                    <div class={`audit-finding sev-${f.severity || "nit"}`}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(auditChecked()[idx()])}
+                        onChange={(e) =>
+                          setAuditChecked((prev) => ({
+                            ...prev,
+                            [idx()]: e.currentTarget.checked,
+                          }))
+                        }
+                      />
+                      <span class={`audit-sev sev-${f.severity || "nit"}`}>
+                        {(f.severity || "nit").toUpperCase()}
+                      </span>
+                      <div class="audit-finding-body">
+                        <div class="audit-finding-top">
+                          <strong>{f.title}</strong>
+                          <Show when={f.file}>
+                            <span class="tp-tag mono">
+                              {f.file}
+                              {f.line ? `:${f.line}` : ""}
+                            </span>
+                          </Show>
+                        </div>
+                        <div class="audit-finding-msg">{f.comment}</div>
+                      </div>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() =>
+                          handleQueueComment(
+                            f.file || selectedFile() || "diff",
+                            f.line ? `L${f.line}` : f.title,
+                            `[${(f.severity || "bug").toUpperCase()}] ${f.title}: ${f.comment}`,
+                          )
+                        }
+                      >
+                        + Queue
+                      </button>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
+        )}
+      </Show>
+
       {/* Tab 1: Local Git Diff + Changed Files + Recent Commits */}
       <Show when={tab() === "diff"}>
         <Show
@@ -1230,6 +1439,7 @@ export function DiffPane(props: DiffPaneProps) {
             <UnifiedDiffView
               diff={activeDiffText()}
               mode={diffMode()}
+              auditFindings={auditRes()?.findings}
               onCommentLine={handleLineComment}
               onQueueComment={handleQueueComment}
             />

@@ -93,6 +93,7 @@ import {
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
+  type IssueSummary,
   type LinkedRemoteHost,
   NiriColumn,
   ProviderStatus,
@@ -160,6 +161,10 @@ export function App() {
   const [quickCompareKeys, setQuickCompareKeys] = createSignal<string[]>([]);
   const [compareGroups, setCompareGroups] = createSignal<Record<string, string[]>>({});
   const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
+  const [homeIssues, setHomeIssues] = createSignal<IssueSummary[]>([]);
+  const [homeIssuesLoading, setHomeIssuesLoading] = createSignal(false);
+  const [homeIssuesLoaded, setHomeIssuesLoaded] = createSignal(false);
+  const [homeIssuesErr, setHomeIssuesErr] = createSignal("");
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
@@ -2686,13 +2691,38 @@ export function App() {
     }
   };
 
-  const launchHomeQuickChat = async () => {
-    const text = homeQuickPrompt().trim();
+  const loadHomeIssues = async () => {
+    if (homeIssuesLoading()) return;
+    setHomeIssuesLoading(true);
+    setHomeIssuesErr("");
+    try {
+      const res = await api.issuesList();
+      setHomeIssues(res.items || []);
+      if (res.error && (!res.items || res.items.length === 0)) setHomeIssuesErr(res.error);
+      setHomeIssuesLoaded(true);
+    } catch (err) {
+      setHomeIssuesErr(err instanceof Error ? err.message : "Could not load GitHub issues");
+    } finally {
+      setHomeIssuesLoading(false);
+    }
+  };
+
+  createEffect(
+    () => activeWorkspace(),
+    (ws) => {
+      if (ws === HOME_WS && !homeIssuesLoaded() && !homeIssuesLoading()) {
+        void loadHomeIssues();
+      }
+    },
+  );
+
+  const launchHomeQuickChat = async (overridePrompt?: string, forceConductor = false) => {
+    const text = (overridePrompt ?? homeQuickPrompt()).trim();
     if (!text || homeQuickSending()) return;
     setHomeQuickSending(true);
     try {
       const pref = wsDefaultModelPref(HOME_WS);
-      const chosenMode = homeMode();
+      const chosenMode = forceConductor ? "conductor" : homeMode();
       const res = await api.createRun({
         workspace: HOME_WS,
         workflow: "quick",
@@ -2704,7 +2734,7 @@ export function App() {
         effort: pref.effort,
         mode: chosenMode === "conductor" ? "conductor" : pref.mode,
       });
-      setHomeQuickPrompt("");
+      if (!overridePrompt) setHomeQuickPrompt("");
       setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
       const newColId = makeColId();
       insertColumnsAfterFocused(HOME_WS, [
@@ -2717,6 +2747,11 @@ export function App() {
     } finally {
       setHomeQuickSending(false);
     }
+  };
+
+  const handIssueToConductor = (iss: IssueSummary) => {
+    const prompt = `Fix GitHub issue #${iss.number} ("${iss.title}") in project /${iss.workspace || "main"} (${iss.dir || "."}).\nIssue URL: ${iss.url}\n\nInspect the codebase, implement a clean fix in an isolated worktree, verify tests pass, and report back ready to ship a PR.`;
+    void launchHomeQuickChat(prompt, true);
   };
 
   // Debounced Niri layout persistence so focusing/spawning/gliding never blocks a paint frame.
@@ -2942,32 +2977,64 @@ export function App() {
         if (pendingStreamByRun.size === 0) return;
         const batch = Array.from(pendingStreamByRun.entries());
         pendingStreamByRun.clear();
+        const mergeIntoEventsAndSteps = (
+          events: EventRecord[],
+          steps: RunDetailResponse["steps"],
+          incoming: EventRecord[],
+        ) => {
+          const lastExistingId = events.length > 0 ? events[events.length - 1].id : -1;
+          const fresh: EventRecord[] = [];
+          const chunkDeltas = new Map<string, string>();
+          for (const ev of incoming) {
+            if (ev.id <= lastExistingId && events.some((e) => e.id === ev.id)) continue;
+            fresh.push(ev);
+            if (ev.kind === "chunk" && ev.step_id) {
+              chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
+            }
+          }
+          if (fresh.length === 0) return null;
+          const nextEvents = events.concat(fresh);
+          const nextSteps =
+            chunkDeltas.size > 0
+              ? steps.map((s) => {
+                  const delta = chunkDeltas.get(s.step_id);
+                  return delta ? { ...s, output: s.output + delta } : s;
+                })
+              : steps;
+          return { nextEvents, nextSteps };
+        };
         setDetailsMap((prev) => {
           let nextMap: Record<string, RunDetailResponse> | null = null;
           for (const [runId, incoming] of batch) {
-            const cur = (nextMap ?? prev)[runId];
-            if (!cur || incoming.length === 0) continue;
-            const lastExistingId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
-            const fresh: EventRecord[] = [];
-            const chunkDeltas = new Map<string, string>();
-            for (const ev of incoming) {
-              if (ev.id <= lastExistingId && cur.events.some((e) => e.id === ev.id)) continue;
-              fresh.push(ev);
-              if (ev.kind === "chunk" && ev.step_id) {
-                chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
+            if (incoming.length === 0) continue;
+            const mapNow = nextMap ?? prev;
+            const cur = mapNow[runId];
+            if (cur) {
+              const merged = mergeIntoEventsAndSteps(cur.events, cur.steps, incoming);
+              if (merged) {
+                if (!nextMap) nextMap = { ...prev };
+                nextMap[runId] = { ...cur, steps: merged.nextSteps, events: merged.nextEvents };
               }
             }
-            if (fresh.length === 0) continue;
-            const nextEvents = cur.events.concat(fresh);
-            const nextSteps =
-              chunkDeltas.size > 0
-                ? cur.steps.map((s) => {
-                    const delta = chunkDeltas.get(s.step_id);
-                    return delta ? { ...s, output: s.output + delta } : s;
-                  })
-                : cur.steps;
-            if (!nextMap) nextMap = { ...prev };
-            nextMap[runId] = { ...cur, steps: nextSteps, events: nextEvents };
+            // Also live-patch any loaded parent thread whose children[] contains this subagent
+            const currentMap = nextMap ?? prev;
+            for (const parentId of Object.keys(currentMap)) {
+              const parent = currentMap[parentId];
+              if (!parent.children || parent.children.length === 0) continue;
+              const childIdx = parent.children.findIndex((c) => c.run.id === runId);
+              if (childIdx < 0) continue;
+              const child = parent.children[childIdx];
+              const merged = mergeIntoEventsAndSteps(child.events, child.steps, incoming);
+              if (!merged) continue;
+              if (!nextMap) nextMap = { ...prev };
+              const nextChildren = parent.children.slice();
+              nextChildren[childIdx] = {
+                ...child,
+                steps: merged.nextSteps,
+                events: merged.nextEvents,
+              };
+              nextMap[parentId] = { ...parent, children: nextChildren };
+            }
           }
           return nextMap ?? prev;
         });
@@ -3118,16 +3185,41 @@ export function App() {
           // Flush any pending streaming tokens before lifecycle events so order stays exact
           flushStreamBatch();
           setDetailsMap((prev) => {
+            let next: Record<string, RunDetailResponse> | null = null;
             const cur = prev[ev.run_id];
-            if (!cur) return prev;
-            const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
-            if (ev.id <= lastId && cur.events.some((e) => e.id === ev.id)) return prev;
-            return { ...prev, [ev.run_id]: { ...cur, events: cur.events.concat(ev) } };
+            if (cur) {
+              const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
+              if (!(ev.id <= lastId && cur.events.some((e) => e.id === ev.id))) {
+                next = { ...prev, [ev.run_id]: { ...cur, events: cur.events.concat(ev) } };
+              }
+            }
+            const curMap = next ?? prev;
+            for (const pid of Object.keys(curMap)) {
+              const p = curMap[pid];
+              if (!p.children || p.children.length === 0) continue;
+              const cIdx = p.children.findIndex((c) => c.run.id === ev.run_id);
+              if (cIdx < 0) continue;
+              const ch = p.children[cIdx];
+              const lastCid = ch.events.length > 0 ? ch.events[ch.events.length - 1].id : -1;
+              if (ev.id <= lastCid && ch.events.some((e) => e.id === ev.id)) continue;
+              if (!next) next = { ...prev };
+              const nextChildren = p.children.slice();
+              nextChildren[cIdx] = { ...ch, events: ch.events.concat(ev) };
+              next[pid] = { ...p, children: nextChildren };
+            }
+            return next ?? prev;
           });
           if (!isStreamingDelta) {
             scheduleRefresh(ev.run_id);
             const rec = runsById().get(ev.run_id);
             if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
+            // Also refresh any currently loaded parent whose children[] includes ev.run_id
+            const loadedDetails = detailsMap();
+            for (const pid of Object.keys(loadedDetails)) {
+              if (loadedDetails[pid]?.children?.some((c) => c.run.id === ev.run_id)) {
+                scheduleRefresh(pid, false);
+              }
+            }
 
             // Auto-tile newly spawned Conductor worker columns right beside the Lead when enabled
             if (
@@ -4830,6 +4922,28 @@ export function App() {
                                 onCycleWidth={() => cycleColumnWidth(col().id, ws())}
                                 onConsumeRight={() => consumeRightColumn(col().id, ws())}
                                 onExpel={() => expelPane(col().id, rid(), ws())}
+                                onSpawnChatWithPrompt={(prompt) => {
+                                  setZenFocusMode(false);
+                                  const wsCols = columnsByWs()[ws()] ?? [];
+                                  const targetRunId = wsCols
+                                    .flatMap((c) => c.runIds)
+                                    .find((id) => !isVirtualPaneId(id));
+                                  if (targetRunId) {
+                                    void api
+                                      .steerRun(
+                                        targetRunId,
+                                        prompt,
+                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                      )
+                                      .then(() => {
+                                        showToast("Sent preview context to active thread");
+                                        void ensureRunDetail(targetRunId, true);
+                                      })
+                                      .catch(() => spawnDraftColumn(ws(), prompt));
+                                  } else {
+                                    spawnDraftColumn(ws(), prompt);
+                                  }
+                                }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
                                   closePane(col().id, rid(), ws());
@@ -5698,6 +5812,20 @@ export function App() {
                     onCancelSubagent={(subRunId) =>
                       void api.cancelRun(subRunId).then(() => ensureRunDetail(rid()))
                     }
+                    onSteerSubagent={(subRunId, note) =>
+                      void api
+                        .steerRun(
+                          subRunId,
+                          note,
+                          wsDefaultModelPref(ws()).provider || defaultProvider(),
+                        )
+                        .then(() => {
+                          void ensureRunDetail(rid(), true);
+                          if (detailsMap()[subRunId]) void ensureRunDetail(subRunId, true);
+                          showToast("Sent guidance to subagent");
+                        })
+                        .catch((err) => showToast(`Steer failed: ${String(err)}`))
+                    }
                     onDelegateSubagent={(payload) =>
                       void api
                         .delegateRun(rid(), {
@@ -5722,6 +5850,7 @@ export function App() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
+                    onRefreshDetail={() => void ensureRunDetail(rid(), true)}
                     onSyncRun={() =>
                       api
                         .syncRun(rid())
@@ -5738,7 +5867,56 @@ export function App() {
                     onSettleRun={(payload) => settleRunAction(rid(), col().id, ws(), payload)}
                     onUpdateMeta={(patch) => updateRunMetaAction(rid(), patch)}
                     onForkRun={(stepId) => void forkRunAction(rid(), stepId ?? "", ws())}
+                    onEditRewind={(payload) => {
+                      void api
+                        .rewindBranchRun(rid(), {
+                          step_id: payload.stepId,
+                          prev_step_id: payload.prevStepId,
+                          prompt: payload.prompt,
+                          rewind_code: payload.rewindCode,
+                          op_id: payload.opId,
+                          provider: payload.provider,
+                          model: payload.model,
+                          workspace: ws(),
+                        })
+                        .then((detail) => {
+                          setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
+                          setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
+                          const newColId = makeColId();
+                          setColumnsByWs((prev) => {
+                            const list = [...(prev[ws()] ?? [])];
+                            const idx = list.findIndex((c) => c.id === col().id);
+                            const ins = idx >= 0 ? idx + 1 : list.length;
+                            list.splice(ins, 0, {
+                              id: newColId,
+                              runIds: [detail.run.id],
+                              activePane: 0,
+                              width: appearance().defaultChatWidth,
+                            });
+                            return { ...prev, [ws()]: list };
+                          });
+                          setZenFocusMode(false);
+                          focusColumn(newColId, ws());
+                          showToast(
+                            payload.rewindCode
+                              ? "↺ Rewound code & branched thread"
+                              : "Branched edited turn into new thread",
+                          );
+                        })
+                        .catch((err) => showError(err instanceof Error ? err.message : "Rewind branch failed"));
+                    }}
                     onCompactRun={() => void compactRunAction(rid())}
+                    onAutoHandoff={() => {
+                      void api
+                        .compactRun(rid())
+                        .then((res) => {
+                          const srcTitle = detailsMap()[rid()]?.run.title || "Previous thread";
+                          const handoffPrompt = `Continuing from "${srcTitle}" (fresh context window).\n\nSummary of prior progress:\n${res.summary || "See prior thread."}\n\nNext step: `;
+                          spawnDraftColumn(ws(), handoffPrompt);
+                          showToast("Opened fresh thread with compacted handoff summary");
+                        })
+                        .catch((err) => showError(err instanceof Error ? err.message : "Auto-handoff failed"));
+                    }}
                     onExportRun={() => void exportRunAction(rid())}
                     onHandoffRun={(connId) => void handoffRunAction(rid(), connId, ws())}
                     onQueueMessage={(txt) => enqueueMessage(rid(), txt)}
@@ -7420,6 +7598,68 @@ export function App() {
                                 }}
                               </For>
                             </div>
+                          </div>
+                        </Show>
+
+                        <Show when={homeIssues().length > 0 || homeIssuesLoading()}>
+                          <div class="home-lp-section">
+                            <div class="home-lp-sec-head">
+                              <span>
+                                Open GitHub Issues
+                                <Show when={homeIssues().length > 0}>
+                                  {" "}({homeIssues().length})
+                                </Show>
+                              </span>
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                disabled={homeIssuesLoading()}
+                                onClick={() => void loadHomeIssues()}
+                              >
+                                {homeIssuesLoading() ? "Loading…" : "↻ Refresh"}
+                              </button>
+                            </div>
+                            <Show
+                              when={homeIssues().length > 0}
+                              fallback={
+                                <Show when={homeIssuesErr()}>
+                                  <div class="home-issue-empty">{homeIssuesErr()}</div>
+                                </Show>
+                              }
+                            >
+                              <div class="home-issues-list">
+                                <For each={homeIssues().slice(0, 6)} keyed={(it) => `${it.workspace}-${it.number}`}>
+                                  {(iss) => (
+                                    <div class="home-issue-row">
+                                      <span class="home-issue-num">#{iss().number}</span>
+                                      <a
+                                        class="home-issue-title"
+                                        href={iss().url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        title={iss().title}
+                                      >
+                                        {iss().title}
+                                      </a>
+                                      <Show when={iss().workspace}>
+                                        <span class="tp-tag">/{iss().workspace}</span>
+                                      </Show>
+                                      <For each={(iss().labels || []).slice(0, 2)}>
+                                        {(lbl) => <span class="tp-tag">{lbl}</span>}
+                                      </For>
+                                      <button
+                                        type="button"
+                                        class="mini-btn"
+                                        title="Hand this issue directly to the Home Conductor"
+                                        onClick={() => handIssueToConductor(iss())}
+                                      >
+                                        ✦ Hand to Conductor
+                                      </button>
+                                    </div>
+                                  )}
+                                </For>
+                              </div>
+                            </Show>
                           </div>
                         </Show>
 

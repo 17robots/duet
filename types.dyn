@@ -111,6 +111,8 @@ struct RunRecord {
   finished_at: i64,
   error: []const u8,
   external_ref: []const u8,
+  verify_loop_max: i64,
+  verify_loop_cmd: []const u8,
 }
 
 struct StepRecord {
@@ -160,6 +162,13 @@ struct CreateRunRequest {
   use_worktree: bool,
   effort: []const u8,
   mode: []const u8,
+  verify_loop_max: i64,
+  verify_loop_cmd: []const u8,
+}
+
+struct RunLoopRequest {
+  max_iters: i64,
+  command: []const u8,
 }
 
 struct DelegateRequest {
@@ -696,6 +705,11 @@ struct AppSettings {
   sound_enabled: bool,
   workspace_presets_json: []const u8,
   system_prompt: []const u8,
+  post_edit_hook: []const u8,
+  auto_audit_conductor: bool,
+  telegram_bot_token: []const u8,
+  telegram_chat_id: []const u8,
+  discord_webhook_url: []const u8,
 }
 
 struct DiscoveredTool {
@@ -1451,5 +1465,79 @@ struct PrChecksResponse {
 struct PrRerunResponse {
   ok: bool,
   message: []const u8,
+  error: []const u8,
+}
+
+// ============================================================
+// CROSS-MODEL AI DIFF AUDIT (INLINE BUGBOT)
+// ============================================================
+struct DiffAuditRequest {
+  dir: []const u8,
+  diff: []const u8,
+  author_provider: []const u8,
+  provider: []const u8,
+}
+
+struct DiffAuditFinding {
+  file: []const u8,
+  line: i64,
+  severity: []const u8,
+  title: []const u8,
+  comment: []const u8,
+}
+
+struct DiffAuditJsonPayload {
+  summary: []const u8,
+  findings: []DiffAuditFinding,
+}
+
+struct DiffAuditResponse {
+  ok: bool,
+  reviewer_provider: []const u8,
+  reviewer_model: []const u8,
+  summary: []const u8,
+  findings: []DiffAuditFinding,
+  error: []const u8,
+}
+
+struct RewindBranchRequest {
+  step_id: []const u8,
+  prev_step_id: []const u8,
+  prompt: []const u8,
+  rewind_code: bool,
+  op_id: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  workspace: []const u8,
+}
+
+// ============================================================
+// GITHUB ISSUES INBOX & TELEGRAM / DISCORD BRIDGE
+// ============================================================
+struct IssueSummary {
+  number: u64,
+  title: []const u8,
+  state: []const u8,
+  author: []const u8,
+  labels: [][]const u8,
+  url: []const u8,
+  updated_at: []const u8,
+  workspace: []const u8,
+  dir: []const u8,
+}
+
+struct IssuesListResponse {
+  available: bool,
+  items: []IssueSummary,
+  error: []const u8,
+}
+
+struct BridgeTestRequest {
+  message: []const u8,
+}
+
+struct BridgeTestResponse {
+  ok: bool,
+  detail: []const u8,
   error: []const u8,
 }

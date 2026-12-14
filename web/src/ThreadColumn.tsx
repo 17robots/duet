@@ -367,6 +367,7 @@ export interface ThreadPaneProps {
   onFoldIntoParent?: (parentRunId: string, summary: string) => void;
   onOpenSubagentColumn: (subRunId: string) => void;
   onCancelSubagent: (subRunId: string) => void;
+  onSteerSubagent?: (subRunId: string, note: string) => void;
   onDelegateSubagent: (payload: {
     role: string;
     prompt: string;
@@ -376,11 +377,22 @@ export interface ThreadPaneProps {
   }) => void;
   onRewind: (opId?: string) => void;
   onResumeRun: (provider?: string, model?: string) => void;
+  onRefreshDetail?: () => void;
   onSyncRun?: () => Promise<void> | void;
   onSettleRun: (payload: { note: string; cleanupWorktree: boolean; commitMessage: string }) => Promise<void>;
   onUpdateMeta: (patch: { title?: string; pinned?: boolean }) => void;
   onForkRun: (stepId?: string) => void;
+  onEditRewind?: (payload: {
+    stepId: string;
+    prevStepId: string;
+    prompt: string;
+    rewindCode: boolean;
+    opId: string;
+    provider: string;
+    model: string;
+  }) => void;
   onCompactRun: () => void;
+  onAutoHandoff?: () => void;
   onExportRun: () => void;
   onHandoffRun: (connectionId: string) => void;
   onQueueMessage: (text: string) => void;
@@ -409,10 +421,15 @@ function UserMessageBubble(props: {
   onOpenFile?: (path: string, line: number) => void;
   onOpenImage?: (src: string, alt?: string) => void;
   onSaveSnippet?: (name: string, body: string) => void;
+  hasCodeCheckpoint?: boolean;
+  onEditRewind?: (newPrompt: string, rewindCode: boolean) => void;
 }) {
   const [expandedPasteIdx, setExpandedPasteIdx] = createSignal<number | null>(null);
   const [savingSnippet, setSavingSnippet] = createSignal(false);
   const [snippetName, setSnippetName] = createSignal("");
+  const [editingTurn, setEditingTurn] = createSignal(false);
+  const [editDraft, setEditDraft] = createSignal("");
+  const [rewindCodeChk, setRewindCodeChk] = createSignal(Boolean(props.hasCodeCheckpoint));
   const parsed = createMemo(
     () => {
       if (props.raw !== undefined) {
@@ -564,7 +581,23 @@ function UserMessageBubble(props: {
 
         <Show when={parsed().text.length > 0}>
           <div class="msg-user-row">
-            <Show when={props.onSaveSnippet && !savingSnippet()}>
+            <Show when={props.onEditRewind && !editingTurn()}>
+              <button
+                type="button"
+                class="msg-snippet-btn"
+                title="Edit this prompt & optionally rewind code back to this turn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditDraft(parsed().text);
+                  setRewindCodeChk(Boolean(props.hasCodeCheckpoint));
+                  setSavingSnippet(false);
+                  setEditingTurn(true);
+                }}
+              >
+                ✎ Edit
+              </button>
+            </Show>
+            <Show when={props.onSaveSnippet && !savingSnippet() && !editingTurn()}>
               <button
                 type="button"
                 class="msg-snippet-btn"
@@ -587,6 +620,65 @@ function UserMessageBubble(props: {
             </Show>
             <div class="msg-user-bubble">{parsed().text}</div>
           </div>
+          <Show when={editingTurn() && props.onEditRewind}>
+            <form
+              class="msg-rewind-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const next = editDraft().trim();
+                if (!next) return;
+                props.onEditRewind?.(next, rewindCodeChk());
+                setEditingTurn(false);
+              }}
+            >
+              <textarea
+                class="msg-rewind-textarea"
+                rows={3}
+                autofocus
+                value={editDraft()}
+                onInput={(e) => setEditDraft(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setEditingTurn(false);
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    const next = editDraft().trim();
+                    if (next) {
+                      props.onEditRewind?.(next, rewindCodeChk());
+                      setEditingTurn(false);
+                    }
+                  }
+                }}
+              />
+              <div class="msg-rewind-foot">
+                <label class="msg-rewind-chk">
+                  <input
+                    type="checkbox"
+                    checked={rewindCodeChk()}
+                    onChange={(e) => setRewindCodeChk(e.currentTarget.checked)}
+                  />
+                  <span>
+                    ↺ Rewind code{props.hasCodeCheckpoint ? " to checkpoint" : " (working tree)"}
+                  </span>
+                </label>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setEditingTurn(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  class="primary-btn"
+                  style="height:26px;padding:0 10px;font-size:11.5px;"
+                  disabled={!editDraft().trim()}
+                >
+                  Re-run from here
+                </button>
+              </div>
+            </form>
+          </Show>
           <Show when={savingSnippet()}>
             <form
               class="msg-snippet-form"
@@ -1440,10 +1532,16 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const contextBudget = createMemo(() => {
     const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
-    const maxCtx = prov.includes("gemini") || prov.includes("antigravity") ? 1_000_000 : 200_000;
+    const mod = (composerModel() || steps()[0]?.model || "").toLowerCase();
+    const maxCtx =
+      prov.includes("gemini") || prov.includes("antigravity") || mod.includes("gemini")
+        ? 1_000_000
+        : prov.includes("claude") || prov.includes("codex") || mod.includes("claude") || mod.includes("gpt-5")
+          ? 200_000
+          : 128_000;
     const used = threadUsage().inTok;
     const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
-    const level: "ok" | "warn" | "err" = pct >= 82 ? "err" : pct >= 65 ? "warn" : "ok";
+    const level: "ok" | "warn" | "err" = pct >= 85 ? "err" : pct >= 70 ? "warn" : "ok";
     return { used, maxCtx, pct, level };
   });
 
@@ -2488,12 +2586,22 @@ export function ThreadPane(props: ThreadPaneProps) {
                 const targetWs = () => sub().run.workspace || "";
                 const showWs = () => targetWs() && targetWs() !== (run().workspace || "");
                 const promoteWs = () => (targetWs() && targetWs() !== "home" ? targetWs() : "main");
+                const lastEv = () => {
+                  const evs = sub().events;
+                  for (let i = evs.length - 1; i >= 0; i--) {
+                    const k = evs[i].kind;
+                    if (k === "command" || k === "tool" || k === "thought" || k === "info") {
+                      return (evs[i].text || "").replace(/\s+/g, " ").trim().slice(0, 72);
+                    }
+                  }
+                  return "";
+                };
                 return (
                   <span class={`conductor-worker-chip st-${st()}`}>
                     <button
                       type="button"
                       class="conductor-worker-pill"
-                      title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()}) — click to peek beside this column`}
+                      title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()})${lastEv() ? ` — ${lastEv()}` : ""} — click to inspect live beside this column`}
                       onClick={() => props.onOpenSubagentColumn?.(sub().run.id)}
                     >
                       <span class={statusDotClass(st())} />
@@ -2975,6 +3083,21 @@ export function ThreadPane(props: ThreadPaneProps) {
               onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
               onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
               onSaveSnippet={handleSaveSnippet}
+              hasCodeCheckpoint={Boolean(steps()[0]?.op_id)}
+              onEditRewind={
+                props.onEditRewind
+                  ? (nextPrompt, rewindCode) =>
+                      props.onEditRewind?.({
+                        stepId: steps()[0]?.step_id || "",
+                        prevStepId: "",
+                        prompt: nextPrompt,
+                        rewindCode,
+                        opId: steps()[0]?.op_id || "",
+                        provider: composerProvider(),
+                        model: composerModel(),
+                      })
+                  : undefined
+              }
             />
           </Show>
 
@@ -3018,6 +3141,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                       onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
                       onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
                       onSaveSnippet={handleSaveSnippet}
+                      hasCodeCheckpoint={Boolean(step().op_id)}
+                      onEditRewind={
+                        props.onEditRewind
+                          ? (nextPrompt, rewindCode) => {
+                              const list = steps();
+                              const curIdx = list.findIndex((s) => s.step_id === step().step_id);
+                              const prev = curIdx > 0 ? list[curIdx - 1] : null;
+                              props.onEditRewind?.({
+                                stepId: step().step_id,
+                                prevStepId: prev?.step_id || "",
+                                prompt: nextPrompt,
+                                rewindCode,
+                                opId: prev?.op_id || step().op_id || "",
+                                provider: step().provider || composerProvider(),
+                                model: step().model || composerModel(),
+                              });
+                            }
+                          : undefined
+                      }
                     />
                   </Show>
 
@@ -3404,7 +3546,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
-          {/* Inline Collapsible / Expandable Subagent Cards */}
+          {/* Inline Collapsible / Expandable Live Subagent Cards */}
           <Show when={subagents().length > 0}>
             <div class="subagents-section">
               <div class="subagents-label">
@@ -3412,6 +3554,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                 <span>
                   Subagents ({subagents().length})
                 </span>
+                <Show when={subagents().some((s) => s.run.status === "running")}>
+                  <span class="subagent-running-badge">
+                    <span class="subagent-live-dot" />
+                    {subagents().filter((s) => s.run.status === "running").length} live
+                  </span>
+                </Show>
               </div>
               <For each={subagents()} keyed={(s) => s.run.id}>
                 {(sub) => (
@@ -3420,6 +3568,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                     nowMs={props.nowMs}
                     onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
                     onCancel={(id) => props.onCancelSubagent(id)}
+                    onSteer={props.onSteerSubagent}
+                    onPromote={props.onPromoteWorker}
                   />
                 )}
               </For>
@@ -3651,6 +3801,32 @@ export function ThreadPane(props: ThreadPaneProps) {
                   props.onCompactRun();
                   return;
                 }
+                if (cmd === "loop") {
+                  const raw = arg.trim();
+                  if (raw === "0" || raw === "off") {
+                    void api
+                      .setRunLoop(run().id, 0, "")
+                      .then(() => {
+                        props.onNotify?.("Verify loop disabled");
+                        props.onRefreshDetail?.();
+                      })
+                      .catch((e) => props.onNotify?.(`Loop update failed: ${String(e)}`));
+                    return;
+                  }
+                  const m = raw.match(/^(\d+)(?:\s+(.*))?$/);
+                  const maxIters = m ? Math.min(12, Math.max(1, Number(m[1]))) : 4;
+                  const customCmd = m ? (m[2] || "").trim() : raw;
+                  void api
+                    .setRunLoop(run().id, maxIters, customCmd)
+                    .then(() => {
+                      props.onNotify?.(
+                        `↻ Loop until green armed (${maxIters} rounds${customCmd ? ` · ${customCmd}` : ""})`,
+                      );
+                      props.onRefreshDetail?.();
+                    })
+                    .catch((e) => props.onNotify?.(`Loop update failed: ${String(e)}`));
+                  return;
+                }
                 if (cmd === "fork") {
                   props.onForkRun();
                   return;
@@ -3722,14 +3898,42 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <IconCheck size={11} />
                   <span>{verifyBusy() ? "Checking…" : "Verify"}</span>
                 </button>
+                <button
+                  type="button"
+                  class={`composer-pill quiet ${(run().verify_loop_max ?? 0) > 0 ? "tinted" : ""}`}
+                  title={
+                    (run().verify_loop_max ?? 0) > 0
+                      ? `Loop until green armed (${run().verify_loop_max} rounds · ${run().verify_loop_cmd || projCtx()?.verify_cmd}) — click to disable`
+                      : `Loop until green: auto-run ${projCtx()?.verify_cmd} after turns and iterate up to 4× until green`
+                  }
+                  onClick={() => {
+                    const active = (run().verify_loop_max ?? 0) > 0;
+                    const nextMax = active ? 0 : 4;
+                    void api
+                      .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
+                      .then(() => {
+                        props.onNotify?.(
+                          active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
+                        );
+                        props.onRefreshDetail?.();
+                      })
+                      .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
+                  }}
+                >
+                  <span>
+                    {(run().verify_loop_max ?? 0) > 0
+                      ? `↻ Loop (${run().verify_loop_max})`
+                      : "↻ Loop"}
+                  </span>
+                </button>
               </Show>
               <div class="spacer" />
-              <Show when={contextBudget().pct >= 35 || threadUsageOpen()}>
+              <Show when={threadUsage().totalTok > 0 || threadUsageOpen()}>
                 <div class="menu-anchor">
                   <button
                     type="button"
                     class={`usage-pill clickable ctx-${contextBudget().level} ${threadUsageOpen() ? "open" : ""}`}
-                    title="Inspect context budget, token usage & spend breakdown"
+                    title={`Context window: ${contextBudget().pct}% (${fmtTok(contextBudget().used)} / ${fmtTok(contextBudget().maxCtx)}) — click to inspect, compact, or hand off to a fresh thread`}
                     onClick={(e) => {
                       e.stopPropagation();
                       const next = !threadUsageOpen();
@@ -3746,7 +3950,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                       </span>
                     </Show>
                     <span>
-                      {usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
+                      {contextBudget().used > 0
+                        ? `${contextBudget().pct}% · ${fmtTok(contextBudget().used)}/${fmtTok(contextBudget().maxCtx)}`
+                        : usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
                     </span>
                   </button>
                   <Show when={threadUsageOpen()}>
@@ -3789,7 +3995,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             />
                           </div>
                         </div>
-                        <Show when={contextBudget().pct >= 50}>
+                        <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
                           <button
                             type="button"
                             class="mini-btn"
@@ -3799,9 +4005,22 @@ export function ThreadPane(props: ThreadPaneProps) {
                               props.onCompactRun();
                             }}
                           >
-                            Compact context now
+                            Compact context in place
                           </button>
-                        </Show>
+                          <Show when={props.onAutoHandoff}>
+                            <button
+                              type="button"
+                              class={contextBudget().pct >= 70 ? "primary-btn" : "mini-btn"}
+                              style="width:100%;justify-content:center;height:27px;font-size:11.5px;"
+                              onClick={() => {
+                                setThreadUsageOpen(false);
+                                props.onAutoHandoff?.();
+                              }}
+                            >
+                              ↗ Fresh thread with summary
+                            </button>
+                          </Show>
+                        </div>
                       </Show>
                       <div class="usage-ws-line">
                         <span>Provider</span>

@@ -164,10 +164,17 @@ export function SettingsModal(props: SettingsModalProps) {
     sound_enabled: true,
     workspace_presets_json: "{}",
     system_prompt: "",
+    post_edit_hook: "",
+    auto_audit_conductor: false,
+    telegram_bot_token: "",
+    telegram_chat_id: "",
+    discord_webhook_url: "",
   });
   const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
   const [savingPrompt, setSavingPrompt] = createSignal(false);
   const [promptSavedMsg, setPromptSavedMsg] = createSignal("");
+  const [bridgeTesting, setBridgeTesting] = createSignal(false);
+  const [bridgeMsg, setBridgeMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
   const parsedPresets = createMemo<Record<string, WorkspacePreset>>(() => {
     try {
@@ -1151,6 +1158,63 @@ export function SettingsModal(props: SettingsModalProps) {
                         }}
                       >
                         {savingPrompt() ? "Saving…" : "Save"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label" style="margin-top: 14px;">
+                    Lifecycle Hooks
+                  </div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row" style="flex-direction:column; align-items:stretch; gap:8px;">
+                      <div>
+                        <strong>Post-Edit Hook Command</strong>
+                        <div class="settings-prov-detail">
+                          Optional shell command run automatically in the project directory after an agent turn completes (e.g. <code>prettier --write .</code> or <code>deck run check</code>). Leave empty to disable.
+                        </div>
+                      </div>
+                      <div style="display:flex; gap:8px; align-items:center;">
+                        <input
+                          type="text"
+                          class="field-input mono"
+                          style="flex:1;"
+                          placeholder="e.g. deck run check"
+                          value={appSettings().post_edit_hook || ""}
+                          onInput={(e) =>
+                            setAppSettings((s) => ({ ...s, post_edit_hook: e.currentTarget.value }))
+                          }
+                          onBlur={() =>
+                            void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
+                          }
+                        />
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() =>
+                            void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
+                          }
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-Audit Conductor Diffs</strong>
+                        <div class="settings-prov-detail">
+                          Suggest a cross-model AI diff audit badge when a Conductor finishes edits.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`toggle-pill ${appSettings().auto_audit_conductor ? "on" : ""}`}
+                        onClick={() =>
+                          void persistAppSettings({
+                            auto_audit_conductor: !appSettings().auto_audit_conductor,
+                          })
+                        }
+                      >
+                        {appSettings().auto_audit_conductor ? "On" : "Off"}
                       </button>
                     </div>
                   </div>
@@ -2689,6 +2753,111 @@ export function SettingsModal(props: SettingsModalProps) {
                         </Show>
                       </div>
                     </Show>
+
+                    <div class="settings-section-card" style="margin-top: 14px;">
+                      <div class="menu-section-label" style="margin-bottom: 8px;">
+                        Messaging Bridge · Telegram &amp; Discord → Home Conductor
+                      </div>
+                      <div class="settings-prov-detail" style="margin-bottom: 10px;">
+                        Message your persistent <strong>Home Conductor</strong> from Telegram and receive replies in Telegram or Discord. Zero background load when left empty.
+                      </div>
+                      <div style="display:flex; flex-direction:column; gap:8px;">
+                        <div class="conn-form-row2">
+                          <input
+                            class="settings-path-input slim"
+                            type="password"
+                            placeholder="Telegram Bot Token (from @BotFather)"
+                            value={appSettings().telegram_bot_token || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({
+                                ...s,
+                                telegram_bot_token: e.currentTarget.value,
+                              }))
+                            }
+                          />
+                          <input
+                            class="settings-path-input slim"
+                            type="text"
+                            placeholder="Allowed Telegram Chat ID (optional — auto-learns first chat)"
+                            value={appSettings().telegram_chat_id || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({
+                                ...s,
+                                telegram_chat_id: e.currentTarget.value,
+                              }))
+                            }
+                          />
+                        </div>
+                        <input
+                          class="settings-path-input slim"
+                          type="text"
+                          placeholder="Discord Webhook URL (optional reply mirror)"
+                          value={appSettings().discord_webhook_url || ""}
+                          onInput={(e) =>
+                            setAppSettings((s) => ({
+                              ...s,
+                              discord_webhook_url: e.currentTarget.value,
+                            }))
+                          }
+                        />
+                        <div style="display:flex; align-items:center; gap:8px;">
+                          <button
+                            type="button"
+                            class="primary-btn"
+                            style="height:28px;padding:0 12px;font-size:11.5px;"
+                            onClick={() => {
+                              setBridgeMsg(null);
+                              void persistAppSettings({
+                                telegram_bot_token: appSettings().telegram_bot_token || "",
+                                telegram_chat_id: appSettings().telegram_chat_id || "",
+                                discord_webhook_url: appSettings().discord_webhook_url || "",
+                              }).then(() => setBridgeMsg({ ok: true, text: "Bridge settings saved ✓" }));
+                            }}
+                          >
+                            Save Bridge
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            disabled={bridgeTesting()}
+                            onClick={() => {
+                              setBridgeTesting(true);
+                              setBridgeMsg(null);
+                              void persistAppSettings({
+                                telegram_bot_token: appSettings().telegram_bot_token || "",
+                                telegram_chat_id: appSettings().telegram_chat_id || "",
+                                discord_webhook_url: appSettings().discord_webhook_url || "",
+                              })
+                                .then(() => api.bridgeTest())
+                                .then((r) =>
+                                  setBridgeMsg({
+                                    ok: r.ok,
+                                    text: r.ok ? r.detail || "Test ping delivered ✓" : r.error || "Test failed",
+                                  }),
+                                )
+                                .catch((err) =>
+                                  setBridgeMsg({
+                                    ok: false,
+                                    text: err instanceof Error ? err.message : "Test failed",
+                                  }),
+                                )
+                                .finally(() => setBridgeTesting(false));
+                            }}
+                          >
+                            {bridgeTesting() ? "Sending…" : "Send Test Ping"}
+                          </button>
+                          <Show when={bridgeMsg()}>
+                            {(m) => (
+                              <span
+                                style={`font-size:11.5px; color:${m().ok ? "var(--ok)" : "var(--err)"};`}
+                              >
+                                {m().text}
+                              </span>
+                            )}
+                          </Show>
+                        </div>
+                      </div>
+                    </div>
                   </Show>
                 </div>
               </Show>

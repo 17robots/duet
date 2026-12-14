@@ -498,6 +498,163 @@ fn api_git_overview(response: *http.Response, request: *const http.Request, app:
   try send_json_value<GitOverviewResponse>(response, 200, res)
 }
 
+fn parse_diff_audit_output(arena: *mem.Arena, raw_text: []const u8) DiffAuditJsonPayload {
+  trimmed := bytes.trim(raw_text)
+  empty_findings: []DiffAuditFinding
+  if trimmed.len == 0 {
+    return DiffAuditJsonPayload{ summary: "No findings reported.", findings: empty_findings }
+  }
+  // Extract outer JSON object `{ ... }` if model wrapped it in markdown fences or prose
+  has_obj := true
+  s_obj := bytes.find_byte(trimmed, '{') catch {
+    has_obj = false
+    break 0
+  }
+  e_obj := bytes.find_last_byte(trimmed, '}') catch {
+    has_obj = false
+    break 0
+  }
+  if has_obj && e_obj > s_obj {
+    cand := trimmed[s_obj..e_obj + 1]
+    parsed_ok := true
+    parsed := json.unmarshal<DiffAuditJsonPayload>(arena, cand) catch {
+      parsed_ok = false
+      break DiffAuditJsonPayload{}
+    }
+    if parsed_ok && (parsed.summary.len > 0 || parsed.findings.len > 0) {
+      return parsed
+    }
+  }
+  // Also accept raw JSON array `[ ... ]`
+  has_arr := true
+  s_arr := bytes.find_byte(trimmed, '[') catch {
+    has_arr = false
+    break 0
+  }
+  e_arr := bytes.find_last_byte(trimmed, ']') catch {
+    has_arr = false
+    break 0
+  }
+  if has_arr && e_arr > s_arr {
+    cand := trimmed[s_arr..e_arr + 1]
+    parsed_ok := true
+    items := json.unmarshal<[]DiffAuditFinding>(arena, cand) catch {
+      parsed_ok = false
+      break empty_findings
+    }
+    if parsed_ok {
+      return DiffAuditJsonPayload{
+        summary: strings.format(arena, "Found {} review item(s).", items.len),
+        findings: items,
+      }
+    }
+  }
+  // Fallback: return clipped prose as summary
+  clipped := trimmed
+  if clipped.len > 420 { clipped = clipped[..420] }
+  return DiffAuditJsonPayload{ summary: clipped, findings: empty_findings }
+}
+
+fn pick_audit_provider(
+  eng: *Engine,
+  arena: *mem.Arena,
+  author_provider: []const u8,
+  requested: []const u8,
+) ProviderStatus {
+  all := detect_all_providers(eng, arena)
+  if requested.len > 0 {
+    for p in all {
+      if bytes.equal(p.id, requested) { return p }
+    }
+  }
+  // Prefer an available non-mock provider DIFFERENT from the author for genuine cross-model review
+  for p in all {
+    if p.available && !bytes.equal(p.kind, "mock") && !bytes.equal(p.id, author_provider) {
+      return p
+    }
+  }
+  // Fallback: any available non-mock provider
+  for p in all {
+    if p.available && !bytes.equal(p.kind, "mock") {
+      return p
+    }
+  }
+  // Final fallback: any available provider (e.g. mock in test env)
+  for p in all {
+    if p.available { return p }
+  }
+  return ProviderStatus{ id: eng.config.default_provider, model: "" }
+}
+
+fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<DiffAuditRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  cwd := bytes.trim(req.dir)
+  if cwd.len == 0 { cwd = "." }
+  diff := bytes.trim(req.diff)
+  if diff.len == 0 {
+    ov := get_git_overview(arena, cwd)
+    diff = bytes.trim(ov.diff)
+  }
+  empty_findings: []DiffAuditFinding
+  if diff.len == 0 {
+    try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+      ok: true,
+      reviewer_provider: "",
+      reviewer_model: "",
+      summary: "Working tree has no diff to audit.",
+      findings: empty_findings,
+      error: "",
+    })
+    return
+  }
+  if diff.len > 20480 {
+    diff = diff[..20480]
+  }
+  reviewer := pick_audit_provider(app.eng, arena, bytes.trim(req.author_provider), bytes.trim(req.provider))
+  audit_prompt := strings.format(
+    arena,
+    "Perform a concise, high-signal code review audit of this unified diff. Focus ONLY on real bugs, logic errors, security/race issues, regressions, and tricky edge cases. Ignore formatting nits unless clearly broken.\n\nReturn ONLY raw JSON matching this exact schema (no markdown prose outside JSON):\n{{\"summary\":\"1-sentence overall verdict\",\"findings\":[{{\"file\":\"relative/path\",\"line\":42,\"severity\":\"bug|edge|nit\",\"title\":\"Short title\",\"comment\":\"Concrete explanation and exact fix\"}}]}}\n\nIf the diff looks clean, return {{\"summary\":\"Clean diff — no bugs found.\",\"findings\":[]}}.\n\n```diff\n{}\n```",
+    diff,
+  )
+  step := StepRecord{
+    step_id: "diff_audit",
+    title: "AI Diff Audit",
+    kind: "agent",
+    provider: reviewer.id,
+    model: reviewer.model,
+    prompt: audit_prompt,
+    system: "You are a strict cross-model code reviewer. Output ONLY valid JSON matching the requested schema.",
+  }
+  res := execute_step_adapter(arena, app.eng, "", "", "low", "plan", &step, audit_prompt, "", cwd)
+  if !res.ok {
+    err_msg := res.error
+    if err_msg.len == 0 { err_msg = "audit provider failed" }
+    try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+      ok: false,
+      reviewer_provider: reviewer.id,
+      reviewer_model: reviewer.model,
+      summary: "",
+      findings: empty_findings,
+      error: err_msg,
+    })
+    return
+  }
+  parsed := parse_diff_audit_output(arena, res.output)
+  try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+    ok: true,
+    reviewer_provider: reviewer.id,
+    reviewer_model: reviewer.model,
+    summary: parsed.summary,
+    findings: parsed.findings,
+    error: "",
+  })
+}
+
 fn api_git_file_diff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -685,6 +842,117 @@ fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *S
   st: u16 = 200
   if !res.ok { st = 400 }
   try send_json_value<PrRerunResponse>(response, st, res)
+}
+
+fn api_issues_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  ws_buf: [128]u8
+  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], "") catch "")
+  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+  if dir.len > 0 {
+    res := list_github_issues(arena, dir, ws)
+    try send_json_value<IssuesListResponse>(response, 200, res)
+    return
+  }
+
+  // Aggregate open GitHub issues across active workspaces (up to 4 unique repos, 20 total issues)
+  ws_list := list_workspace_summaries_db(app.eng, arena)
+  all_buf := mem.push_array<IssueSummary>(arena, 24)
+  total: usize = 0
+  seen_dirs: [8][]const u8
+  seen_cnt: usize = 0
+  any_avail := false
+  last_err: []const u8 = ""
+
+  for w in ws_list {
+    if bytes.equal(w.workspace, "home") || w.cwd.len == 0 || bytes.equal(w.cwd, ".") { continue }
+    if seen_cnt >= 4 || total >= 20 { break }
+    git_dir := strings.format(arena, "{}/.git", trim_trailing_slash(w.cwd))
+    jj_dir := strings.format(arena, "{}/.jj", trim_trailing_slash(w.cwd))
+    if !fs.exists(git_dir) && !fs.exists(jj_dir) { continue }
+    dup := false
+    for j in 0..seen_cnt {
+      if bytes.equal(seen_dirs[j], w.cwd) {
+        dup = true
+        break
+      }
+    }
+    if dup { continue }
+    seen_dirs[seen_cnt] = w.cwd
+    seen_cnt += 1
+    r := list_github_issues(arena, w.cwd, w.workspace)
+    if r.available { any_avail = true }
+    if r.error.len > 0 && last_err.len == 0 { last_err = r.error }
+    for it in r.items {
+      if total >= 20 { break }
+      all_buf[total] = it
+      total += 1
+    }
+  }
+
+  if seen_cnt == 0 {
+    r := list_github_issues(arena, ".", "main")
+    try send_json_value<IssuesListResponse>(response, 200, r)
+    return
+  }
+
+  err_out: []const u8 = ""
+  if total == 0 { err_out = last_err }
+  try send_json_value<IssuesListResponse>(response, 200, IssuesListResponse{
+    available: any_avail,
+    items: all_buf[..total],
+    error: err_out,
+  })
+}
+
+fn api_bridge_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<BridgeTestRequest>(arena, request.body) catch {
+    break BridgeTestRequest{}
+  }
+  msg := bytes.trim(req.message)
+  if msg.len == 0 {
+    msg = "✦ Duet Home Conductor bridge connected!"
+  }
+  settings := load_app_settings(app.eng, arena)
+  has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
+  has_dc := bytes.trim(settings.discord_webhook_url).len > 0
+  if !has_tg && !has_dc {
+    try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
+      ok: false,
+      detail: "",
+      error: "Configure a Telegram Bot Token + Chat ID or a Discord Webhook URL first.",
+    })
+    return
+  }
+  tg_ok := false
+  dc_ok := false
+  if has_tg {
+    tg_ok = send_telegram_message(arena, settings.telegram_bot_token, settings.telegram_chat_id, msg)
+  }
+  if has_dc {
+    dc_ok = send_discord_webhook(arena, settings.discord_webhook_url, msg)
+  }
+  ok := (!has_tg || tg_ok) && (!has_dc || dc_ok)
+  tg_part: []const u8 = ""
+  if has_tg {
+    if tg_ok { tg_part = "Telegram ✓  " } else { tg_part = "Telegram ✗  " }
+  }
+  dc_part: []const u8 = ""
+  if has_dc {
+    if dc_ok { dc_part = "Discord ✓" } else { dc_part = "Discord ✗" }
+  }
+  detail := bytes.trim(strings.format(arena, "{}{}", tg_part, dc_part))
+  err_out: []const u8 = ""
+  if !ok { err_out = "One or more bridge channels failed to deliver." }
+  try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
+    ok: ok,
+    detail: detail,
+    error: err_out,
+  })
 }
 
 fn api_html_preview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -1003,6 +1271,86 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
   }
   emit_event(app.eng, run_id, "", "info", msg)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
+fn api_run_rewind_branch(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  run := get_run(app.eng, arena, run_id) catch {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  req := json.unmarshal<RewindBranchRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  prompt := bytes.trim(req.prompt)
+  if prompt.len == 0 {
+    try send_api_error(response, 400, "edited prompt is required")
+    return
+  }
+
+  rewound_ok := false
+  if req.rewind_code {
+    rewound_ok = rewind_vcs_workspace(arena, run.cwd, bytes.trim(req.op_id))
+  }
+
+  ws := bytes.trim(req.workspace)
+  if ws.len == 0 { ws = run.workspace }
+  if ws.len == 0 { ws = "main" }
+  prov := bytes.trim(req.provider)
+  if prov.len == 0 { prov = app.eng.config.default_provider }
+  mod := bytes.trim(req.model)
+
+  prev_step := bytes.trim(req.prev_step_id)
+  new_id: []const u8 = ""
+  if prev_step.len > 0 {
+    new_id = fork_run_db(app.eng, arena, run_id, prev_step, ws) catch {
+      try send_api_error(response, 400, "failed to branch from prior step")
+      return
+    }
+    sid := append_steer_step(app.eng, new_id, prompt, prov, mod)
+    if sid.len == 0 {
+      try send_api_error(response, 500, "failed to enqueue edited turn")
+      return
+    }
+    emit_event(app.eng, new_id, sid, "steer", prompt)
+    if rewound_ok {
+      emit_event(app.eng, new_id, "", "info", "↺ Rewound code checkpoint and branched turn")
+    }
+    resume_run_if_stopped(app.eng, new_id)
+  } else {
+    new_id = start_run(
+      app.eng,
+      arena,
+      CreateRunRequest{
+        workspace: ws,
+        workflow: "quick",
+        prompt: prompt,
+        provider: prov,
+        model: mod,
+        cwd: run.cwd,
+        effort: run.effort,
+        mode: run.interaction_mode,
+        verify_loop_max: run.verify_loop_max,
+        verify_loop_cmd: run.verify_loop_cmd,
+      },
+      true,
+    ) catch {
+      try send_api_error(response, 500, "failed to start rewound branch run")
+      return
+    }
+    if rewound_ok {
+      emit_event(app.eng, new_id, "", "info", "↺ Rewound code checkpoint and restarted thread")
+    }
+  }
+
+  new_run := get_run(app.eng, arena, new_id) catch {
+    try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+    return
+  }
+  try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, arena, new_run))
 }
 
 fn api_jj_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2154,6 +2502,34 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
 }
 
+fn api_run_loop(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run_id := try http.param(request, "id")
+  req := json.unmarshal<RunLoopRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON body")
+    return
+  }
+  if !set_run_verify_loop_db(app.eng, run_id, req.max_iters, req.command) {
+    try send_api_error(response, 404, "run not found")
+    return
+  }
+  if req.max_iters > 0 {
+    cmd_desc := bytes.trim(req.command)
+    if cmd_desc.len == 0 { cmd_desc = "auto-detect" }
+    emit_event(
+      app.eng,
+      run_id,
+      "",
+      "info",
+      strings.format(arena, "↻ Verify loop armed (max {} rounds · {})", req.max_iters, cmd_desc),
+    )
+  } else {
+    emit_event(app.eng, run_id, "", "info", "Verify loop disarmed")
+  }
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+}
+
 fn api_step_approve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2528,11 +2904,16 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [134]http.Route<ServerApp> = [
+  routes: [139]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
     http.post<ServerApp>("/api/runs/:id/tasks", api_run_tasks_update),
+    http.post<ServerApp>("/api/runs/:id/loop", api_run_loop),
+    http.post<ServerApp>("/api/diff/audit", api_diff_audit),
+    http.post<ServerApp>("/api/runs/:id/rewind-branch", api_run_rewind_branch),
+    http.get<ServerApp>("/api/issues", api_issues_list),
+    http.post<ServerApp>("/api/bridge/test", api_bridge_test),
     http.post<ServerApp>("/api/html/preview", api_html_preview),
     http.get<ServerApp>("/api/browser/status", api_browser_status),
     http.post<ServerApp>("/api/browser/command", api_browser_command),
