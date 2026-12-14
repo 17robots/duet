@@ -376,6 +376,7 @@ export function App() {
         }
         setColumnsByWs((prev) => {
           const next = { ...prev };
+          const insertCursorByWs = new Map<string, number>();
           for (const info of activeImported) {
             const ws = info.workspace || HOME_WS;
             const list = [...(next[ws] ?? [])];
@@ -385,12 +386,14 @@ export function App() {
             } else {
               const cid = makeColId();
               if (info.run_id === first.run_id) firstColId = cid;
-              list.push({
+              const insertAt = insertCursorByWs.get(ws) ?? resolveInsertIndex(ws, list);
+              list.splice(insertAt, 0, {
                 id: cid,
                 runIds: [info.run_id],
                 activePane: 0,
                 width: appearance().defaultChatWidth,
               });
+              insertCursorByWs.set(ws, insertAt + 1);
             }
             next[ws] = list;
           }
@@ -751,6 +754,56 @@ export function App() {
     return cols[cols.length - 1]?.id ?? "";
   });
   const focusedCol = createMemo(() => activeColumns().find((c) => c.id === focusedColId()) ?? null);
+
+  // Determine the Niri insertion index immediately to the right of the currently viewed/focused thread.
+  // If the user horizontally scrolled away from the previously focused column, anchor to the column
+  // currently centered in the viewport so "+ New" always opens right beside what you're looking at.
+  const resolveInsertIndex = (ws: string, list: NiriColumn[]): number => {
+    if (list.length === 0) return 0;
+    const curId = focusedColByWs()[ws];
+    const curIdx = curId ? list.findIndex((c) => c.id === curId) : -1;
+
+    if (ws === activeWorkspace() && stripRef) {
+      const stripRect = stripRef.getBoundingClientRect();
+      if (stripRect.width > 0) {
+        if (curIdx >= 0) {
+          const curEl = colElementRefs.get(list[curIdx].id);
+          if (curEl) {
+            const r = curEl.getBoundingClientRect();
+            const visibleOverlap = Math.min(r.right, stripRect.right) - Math.max(r.left, stripRect.left);
+            if (visibleOverlap > 40) return curIdx + 1;
+          }
+        }
+        const centerX = stripRect.left + stripRect.width / 2;
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < list.length; i++) {
+          const el = colElementRefs.get(list[i].id);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          const overlap = Math.min(r.right, stripRect.right) - Math.max(r.left, stripRect.left);
+          if (overlap <= 0) continue;
+          const dist = Math.abs((r.left + r.right) / 2 - centerX);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) return bestIdx + 1;
+      }
+    }
+    return curIdx >= 0 ? curIdx + 1 : list.length;
+  };
+
+  const insertColumnsAfterFocused = (ws: string, newCols: NiriColumn[]) => {
+    if (newCols.length === 0) return;
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const insertAt = resolveInsertIndex(ws, list);
+      list.splice(insertAt, 0, ...newCols);
+      return { ...prev, [ws]: list };
+    });
+  };
 
   // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
   // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
@@ -1357,19 +1410,14 @@ export function App() {
       const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30, ssh_target: sshTarget });
       const colId = makeColId();
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
-      setColumnsByWs((prev) => {
-        const list = [...(prev[ws] ?? [])];
-        const curId = focusedColByWs()[ws];
-        const curIdx = list.findIndex((c) => c.id === curId);
-        const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-        list.splice(insertAt, 0, {
+      insertColumnsAfterFocused(ws, [
+        {
           id: colId,
           runIds: [info.id],
           activePane: 0,
           width: appearance().defaultToolWidth,
-        });
-        return { ...prev, [ws]: list };
-      });
+        },
+      ]);
       setActiveWorkspace(ws);
       setOverviewMode(false);
       setZenFocusMode(false);
@@ -1455,19 +1503,14 @@ export function App() {
       ...prev,
       [paneId]: { dir: resolvedDir, path: initialPath || undefined, line: initialLine || undefined },
     }));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
+    insertColumnsAfterFocused(ws, [
+      {
         id: colId,
         runIds: [paneId],
         activePane: 0,
         width: appearance().defaultToolWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+      },
+    ]);
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1481,19 +1524,14 @@ export function App() {
     const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
+    insertColumnsAfterFocused(ws, [
+      {
         id: colId,
         runIds: [paneId],
         activePane: 0,
         width: appearance().defaultToolWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+      },
+    ]);
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1506,19 +1544,14 @@ export function App() {
     const paneId = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setPreviewPanesMap((prev) => ({ ...prev, [paneId]: { url } }));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
+    insertColumnsAfterFocused(ws, [
+      {
         id: colId,
         runIds: [paneId],
         activePane: 0,
         width: appearance().defaultToolWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+      },
+    ]);
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1546,19 +1579,14 @@ export function App() {
     const paneId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setImagePanesMap((prev) => ({ ...prev, [paneId]: { url, name } }));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
+    insertColumnsAfterFocused(ws, [
+      {
         id: colId,
         runIds: [paneId],
         activePane: 0,
         width: appearance().defaultToolWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+      },
+    ]);
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1570,19 +1598,14 @@ export function App() {
     ensureWorkspaceRegistered(ws);
     const paneId = `computer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
+    insertColumnsAfterFocused(ws, [
+      {
         id: colId,
         runIds: [paneId],
         activePane: 0,
         width: appearance().defaultToolWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+      },
+    ]);
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1617,19 +1640,29 @@ export function App() {
         sideOf,
       },
     }));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const curId = focusedColByWs()[ws];
-      const curIdx = list.findIndex((c) => c.id === curId);
-      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
-      list.splice(insertAt, 0, {
-        id: colId,
-        runIds: [draftId],
-        activePane: 0,
-        width: sideOf ? "narrow" : appearance().defaultChatWidth,
+    if (sideOf?.parentRunId) {
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const pIdx = list.findIndex((c) => c.runIds.includes(sideOf.parentRunId));
+        const insertAt = pIdx >= 0 ? pIdx + 1 : resolveInsertIndex(ws, list);
+        list.splice(insertAt, 0, {
+          id: colId,
+          runIds: [draftId],
+          activePane: 0,
+          width: "narrow",
+        });
+        return { ...prev, [ws]: list };
       });
-      return { ...prev, [ws]: list };
-    });
+    } else {
+      insertColumnsAfterFocused(ws, [
+        {
+          id: colId,
+          runIds: [draftId],
+          activePane: 0,
+          width: sideOf ? "narrow" : appearance().defaultChatWidth,
+        },
+      ]);
+    }
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -1637,7 +1670,7 @@ export function App() {
     focusColumn(colId, ws);
     requestAnimationFrame(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
-      el?.focus();
+      el?.focus({ preventScroll: true });
     });
   };
 
@@ -2034,7 +2067,7 @@ export function App() {
     const newColId = makeColId();
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
-      let insertAt = list.length;
+      let insertAt = resolveInsertIndex(ws, list);
       if (parentId) {
         const pIdx = list.findIndex((c) => c.runIds.includes(parentId));
         if (pIdx >= 0) insertAt = pIdx + 1;
@@ -2169,13 +2202,9 @@ export function App() {
       return;
     }
     const newColId = makeColId();
-    setColumnsByWs((prev) => ({
-      ...prev,
-      [ws]: [
-        ...(prev[ws] ?? []),
-        { id: newColId, runIds: [paneId], activePane: 0, width: appearance().defaultChatWidth },
-      ],
-    }));
+    insertColumnsAfterFocused(ws, [
+      { id: newColId, runIds: [paneId], activePane: 0, width: appearance().defaultChatWidth },
+    ]);
     focusColumn(newColId, ws);
   };
 
@@ -2453,10 +2482,7 @@ export function App() {
         for (const r of created) {
           newCols.push({ id: makeColId(), runIds: [r.run.id], activePane: 0, width: colW });
         }
-        setColumnsByWs((prev) => ({
-          ...prev,
-          [targetWs]: [...(prev[targetWs] ?? []), ...newCols],
-        }));
+        insertColumnsAfterFocused(targetWs, newCols);
         const gid = `cmp-${Date.now()}`;
         setCompareGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
         setQuickLaunchPrompt("");
@@ -2492,13 +2518,9 @@ export function App() {
       setQuickLaunchTags([]);
       setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
       const newColId = makeColId();
-      setColumnsByWs((prev) => ({
-        ...prev,
-        [targetWs]: [
-          ...(prev[targetWs] ?? []),
-          { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
-        ],
-      }));
+      insertColumnsAfterFocused(targetWs, [
+        { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
+      ]);
       if (!keepOpen) setQuickLaunchOpen(false);
       if (inBg && targetWs !== activeWorkspace()) {
         showToast(
@@ -2548,13 +2570,9 @@ export function App() {
       setHomeQuickPrompt("");
       setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
       const newColId = makeColId();
-      setColumnsByWs((prev) => ({
-        ...prev,
-        [HOME_WS]: [
-          ...(prev[HOME_WS] ?? []),
-          { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
-        ],
-      }));
+      insertColumnsAfterFocused(HOME_WS, [
+        { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
+      ]);
       focusColumn(newColId, HOME_WS);
       await refreshRunsAndUsage();
     } catch (err) {
@@ -4214,13 +4232,9 @@ export function App() {
       }
     } else {
       targetColId = makeColId();
-      setColumnsByWs((prev) => ({
-        ...prev,
-        [ws]: [
-          ...(prev[ws] ?? []),
-          { id: targetColId, runIds: [run.id], activePane: 0, width: appearance().defaultChatWidth },
-        ],
-      }));
+      insertColumnsAfterFocused(ws, [
+        { id: targetColId, runIds: [run.id], activePane: 0, width: appearance().defaultChatWidth },
+      ]);
     }
     setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
     markRunRead(run.id);
