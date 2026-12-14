@@ -1,8 +1,11 @@
 // Linux desktop shell: GTK 3 + WebKitGTK 4.1 (matching Trackr's native Dyn window).
 #target(kernel: linux)
 
+use "core/bytes"
+use "core/parse"
 use "heap/c"
 use "heap/mem"
+use "heap/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -18,6 +21,7 @@ extern fn window_new "gtk_window_new"(kind: c.int) rawptr
 extern fn window_set_title "gtk_window_set_title"(window: rawptr, title: c.string)
 extern fn window_set_icon_name "gtk_window_set_icon_name"(window: rawptr, name: c.string)
 extern fn window_set_default_size "gtk_window_set_default_size"(window: rawptr, width: c.int, height: c.int)
+extern fn window_get_size "gtk_window_get_size"(window: rawptr, width: *c.int, height: *c.int)
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
 extern fn widget_show_all "gtk_widget_show_all"(widget: rawptr)
 extern fn widget_visible "gtk_widget_get_visible"(widget: rawptr) c.int
@@ -32,6 +36,39 @@ extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: 
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
+
+fn window_state_path(arena: *mem.Arena) []const u8 {
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.local/share/duet", home)
+  _ = fs.make_directory_all(dir) catch {}
+  return strings.format(arena, "{}/window.txt", dir)
+}
+
+fn load_window_size(arena: *mem.Arena, out_w: *c.int, out_h: *c.int) {
+  out_w.* = 1440
+  out_h.* = 900
+  path := window_state_path(arena)
+  if path.len == 0 { return }
+  raw := fs.read_all(arena, path, 64) catch { return }
+  trimmed := bytes.trim(raw)
+  x_pos := bytes.find_byte(trimmed, 'x') catch { return }
+  if x_pos == 0 || x_pos + 1 >= trimmed.len { return }
+  w := parse.value<u64>(trimmed[..x_pos]) catch 0
+  h := parse.value<u64>(trimmed[x_pos + 1..]) catch 0
+  if w >= 800 && w <= 3840 && h >= 500 && h <= 2160 {
+    out_w.* = #cast(c.int, w)
+    out_h.* = #cast(c.int, h)
+  }
+}
+
+fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
+  if w < 800 || w > 3840 || h < 500 || h > 2160 { return }
+  path := window_state_path(arena)
+  if path.len == 0 { return }
+  txt := strings.format(arena, "{}x{}\n", w, h)
+  _ = fs.write_all(path, txt) catch {}
+}
 
 fn platform_self_exe(arena: *mem.Arena, argv0: []const u8) []const u8 {
   exe: []const u8 = fs.read_link(arena, "/proc/self/exe") catch ""
@@ -50,7 +87,10 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   window := window_new(0)
   window_set_title(window, c.string_from_bytes(arena, "duet") catch nil)
   window_set_icon_name(window, c.string_from_bytes(arena, "duet") catch nil)
-  window_set_default_size(window, 1440, 900)
+  init_w: c.int = 1440
+  init_h: c.int = 900
+  load_window_size(arena, &init_w, &init_h)
+  window_set_default_size(window, init_w, init_h)
 
   view := web_view_new()
   // Use WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER (0) so local duet updates are never masked by a stale disk cache.
@@ -73,9 +113,19 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   _ = object_ref(window)
   defer object_unref(window)
 
+  last_w := init_w
+  last_h := init_h
   for widget_visible(window) != 0 {
     _ = main_iteration(1)
+    cur_w: c.int = 0
+    cur_h: c.int = 0
+    window_get_size(window, &cur_w, &cur_h)
+    if cur_w >= 800 && cur_h >= 500 && (cur_w != last_w || cur_h != last_h) {
+      last_w = cur_w
+      last_h = cur_h
+    }
     if server_has_exited(server) { return 1 }
   }
+  save_window_size(arena, last_w, last_h)
   return 0
 }

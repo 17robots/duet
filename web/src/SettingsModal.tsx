@@ -2,6 +2,12 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { playDoneChime } from "./sound";
 import {
+  type PromptSnippet,
+  deletePromptSnippet,
+  loadPromptSnippets,
+  savePromptSnippet,
+} from "./snippets";
+import {
   IconBranch,
   IconChevronDown,
   IconFileCode,
@@ -39,6 +45,7 @@ import type {
   DiscoveredTool,
   ProviderStatus,
   ScheduleRecord,
+  UsageSummaryResponse,
   VcsToolsStatus,
   WorkspacePreset,
 } from "./types";
@@ -47,6 +54,7 @@ export type SettingsTabId =
   | "general"
   | "appearance"
   | "projects"
+  | "prompts"
   | "vcs"
   | "connections"
   | "schedules"
@@ -116,6 +124,27 @@ export function SettingsModal(props: SettingsModalProps) {
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
   const [keyFilter, setKeyFilter] = createSignal("");
   const keyConflicts = createMemo(() => findKeybindConflicts(props.keybinds));
+
+  // Prompts library & Analytics state
+  const [snippets, setSnippets] = createSignal<PromptSnippet[]>(loadPromptSnippets());
+  const [snipName, setSnipName] = createSignal("");
+  const [snipBody, setSnipBody] = createSignal("");
+  const [usage, setUsage] = createSignal<UsageSummaryResponse | null>(null);
+  const [arenaStats, setArenaStats] = createSignal<Record<string, { wins: number; matches: number }>>({});
+
+  const loadAnalyticsAndPrompts = () => {
+    setSnippets(loadPromptSnippets());
+    try {
+      const raw = localStorage.getItem("duet.arena.stats.v1");
+      setArenaStats(raw ? (JSON.parse(raw) as Record<string, { wins: number; matches: number }>) : {});
+    } catch {
+      setArenaStats({});
+    }
+    void api
+      .usageSummary()
+      .then((u) => setUsage(u))
+      .catch(() => {});
+  };
 
   // Schedules
   const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
@@ -665,6 +694,10 @@ export function SettingsModal(props: SettingsModalProps) {
       title: "Workspaces & Projects",
       sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
     },
+    prompts: {
+      title: "Prompts & Analytics",
+      sub: "Manage reusable /slash prompt templates and inspect token usage & Compare Arena win rates.",
+    },
     vcs: {
       title: "VCS",
       sub: "Configure version control isolation workspaces, base revisions, and per-turn rewind.",
@@ -740,6 +773,17 @@ export function SettingsModal(props: SettingsModalProps) {
               >
                 <IconFolder size={13} />
                 <span>Workspaces</span>
+              </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "prompts" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("prompts");
+                  loadAnalyticsAndPrompts();
+                }}
+              >
+                <IconFlask size={13} />
+                <span>Prompts &amp; Stats</span>
               </button>
               <button
                 type="button"
@@ -2841,6 +2885,189 @@ export function SettingsModal(props: SettingsModalProps) {
                   </For>
                 </div>
               </Show>
+              <Show when={tab() === "prompts"}>
+                <div class="settings-section-stack">
+                  <div class="settings-card-group">
+                    <div class="settings-group-title">Custom /slash Prompt Templates</div>
+                    <div class="settings-group-desc">
+                      Type <code>/name</code> in any chat composer to expand and run your saved checklists &amp; prompts.
+                    </div>
+                    <form
+                      class="prompt-lib-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const saved = savePromptSnippet(snipName(), snipBody());
+                        if (saved) {
+                          setSnippets(loadPromptSnippets());
+                          setSnipName("");
+                          setSnipBody("");
+                          setSaveMsg({ ok: true, text: `Saved /${saved.name}` });
+                        }
+                      }}
+                    >
+                      <input
+                        class="settings-path-input"
+                        type="text"
+                        placeholder="Command name (e.g. review, perf, ship)"
+                        value={snipName()}
+                        onInput={(e) => setSnipName(e.currentTarget.value)}
+                      />
+                      <textarea
+                        class="settings-path-input prompt-lib-ta"
+                        rows={3}
+                        placeholder="Prompt template body…"
+                        value={snipBody()}
+                        onInput={(e) => setSnipBody(e.currentTarget.value)}
+                      />
+                      <div style="display:flex;justify-content:flex-end;">
+                        <button
+                          type="submit"
+                          class="primary-btn"
+                          disabled={!snipName().trim() || !snipBody().trim()}
+                        >
+                          Save /prompt
+                        </button>
+                      </div>
+                    </form>
+                    <Show
+                      when={snippets().length > 0}
+                      fallback={
+                        <div class="settings-empty-hint">
+                          No custom /slash templates yet. Add one above to reuse it across every thread.
+                        </div>
+                      }
+                    >
+                      <div class="prompt-lib-list">
+                        <For each={snippets()} keyed={(s) => s.name}>
+                          {(sn) => (
+                            <div class="prompt-lib-row">
+                              <div class="prompt-lib-copy">
+                                <span class="prompt-lib-cmd">/{sn().name}</span>
+                                <span class="prompt-lib-body">{sn().body}</span>
+                              </div>
+                              <div class="prompt-lib-acts">
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => {
+                                    setSnipName(sn().name);
+                                    setSnipBody(sn().body);
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => {
+                                    deletePromptSnippet(sn().name);
+                                    setSnippets(loadPromptSnippets());
+                                  }}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+
+                  <div class="settings-card-group">
+                    <div class="settings-group-title">Model Usage &amp; Cost</div>
+                    <Show
+                      when={usage()}
+                      fallback={<div class="settings-empty-hint">Loading usage telemetry…</div>}
+                    >
+                      {(u) => (
+                        <>
+                          <div class="analytics-kpi-row">
+                            <div class="analytics-kpi">
+                              <span class="analytics-kpi-label">Total Turns</span>
+                              <strong class="analytics-kpi-val">{u().total_runs}</strong>
+                            </div>
+                            <div class="analytics-kpi">
+                              <span class="analytics-kpi-label">Total Tokens</span>
+                              <strong class="analytics-kpi-val">
+                                {((u().input_tokens + u().output_tokens) / 1000).toFixed(1)}k
+                              </strong>
+                            </div>
+                            <div class="analytics-kpi">
+                              <span class="analytics-kpi-label">Est. Cost</span>
+                              <strong class="analytics-kpi-val">
+                                ${((u().cost_micros || 0) / 1_000_000).toFixed(2)}
+                              </strong>
+                            </div>
+                          </div>
+                          <Show when={(u().by_provider?.length ?? 0) > 0}>
+                            <div class="analytics-list">
+                              <For each={u().by_provider} keyed={(p) => p.key}>
+                                {(p) => (
+                                  <div class="analytics-row">
+                                    <ProviderIcon provider={p().key} size={13} />
+                                    <span class="analytics-name">{p().key}</span>
+                                    <span class="analytics-meta">
+                                      {p().runs} runs · {((p().input_tokens + p().output_tokens) / 1000).toFixed(1)}k tok
+                                    </span>
+                                    <span class="analytics-cost">
+                                      ${((p().cost_micros || 0) / 1_000_000).toFixed(2)}
+                                    </span>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                        </>
+                      )}
+                    </Show>
+                  </div>
+
+                  <div class="settings-card-group">
+                    <div class="settings-group-title">Compare Arena Win Rates</div>
+                    <div class="settings-group-desc">
+                      Automatically tracked whenever you pick <strong>Keep Winner</strong> in a side-by-side comparison.
+                    </div>
+                    {(() => {
+                      const rows = createMemo(() =>
+                        Object.entries(arenaStats())
+                          .map(([label, st]) => ({
+                            label,
+                            wins: st.wins,
+                            matches: st.matches,
+                            pct: st.matches > 0 ? Math.round((st.wins / st.matches) * 100) : 0,
+                          }))
+                          .sort((a, b) => b.wins - a.wins || b.pct - a.pct),
+                      );
+                      return (
+                        <Show
+                          when={rows().length > 0}
+                          fallback={
+                            <div class="settings-empty-hint">
+                              Run a 2- or 3-model comparison (Alt+X → Compare) and click Keep Winner to build your personal model leaderboard.
+                            </div>
+                          }
+                        >
+                          <div class="analytics-list">
+                            <For each={rows()} keyed={(r) => r.label}>
+                              {(r) => (
+                                <div class="analytics-row">
+                                  <span class="analytics-name">{r().label}</span>
+                                  <span class="analytics-meta">
+                                    {r().wins}W / {r().matches} matches
+                                  </span>
+                                  <span class="analytics-cost">{r().pct}%</span>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      );
+                    })()}
+                  </div>
+                </div>
+              </Show>
+
             </section>
           </div>
         </div>

@@ -105,6 +105,155 @@ fn read_project_file(arena: *mem.Arena, root: []const u8, rel_path: []const u8) 
   }
 }
 
+fn write_project_file(
+  arena: *mem.Arena,
+  root: []const u8,
+  rel_path: []const u8,
+  content: []const u8,
+) FileWriteResponse {
+  if !is_safe_rel_path(rel_path) {
+    return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid relative file path" }
+  }
+  base := root
+  if base.len == 0 { base = "." }
+  full := strings.format(arena, "{}/{}", base, rel_path)
+  fs.write_all(full, content) catch err {
+    return FileWriteResponse{
+      ok: false,
+      path: rel_path,
+      error: strings.format(arena, "Failed writing file: {}", err),
+    }
+  }
+  return FileWriteResponse{
+    ok: true,
+    path: rel_path,
+    size: content.len,
+    error: "",
+  }
+}
+
+fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) FileSearchResponse {
+  q := bytes.trim(query)
+  if q.len == 0 {
+    return FileSearchResponse{ query: "", truncated: false }
+  }
+  dir := root
+  if dir.len == 0 { dir = "." }
+
+  empty_b: []u8
+  rg_exe := process.find_executable(arena, "rg") catch { break empty_b }
+  raw_out: []const u8 = ""
+  if rg_exe.len > 0 {
+    argv: [11][]const u8 = [
+      rg_exe,
+      "--line-number",
+      "--no-heading",
+      "--color=never",
+      "--fixed-strings",
+      "--smart-case",
+      "--max-count=8",
+      "--max-filesize=512K",
+      "--",
+      q,
+      ".",
+    ]
+    cap := run_lab_cmd(arena, rg_exe, argv[..], dir) catch { break process.Captured{} }
+    raw_out = cap.output
+  } else {
+    grep_exe := process.find_executable(arena, "grep") catch { break empty_b }
+    if grep_exe.len > 0 {
+      argv: [8][]const u8 = [
+        grep_exe,
+        "-rnI",
+        "-F",
+        "-i",
+        "--exclude-dir=.git",
+        "--exclude-dir=node_modules",
+        q,
+        ".",
+      ]
+      cap := run_lab_cmd(arena, grep_exe, argv[..], dir) catch { break process.Captured{} }
+      raw_out = cap.output
+    }
+  }
+
+  max_hits: usize = 80
+  hits_buf := mem.push_array<FileSearchHit>(arena, max_hits)
+  hit_count: usize = 0
+  truncated := false
+
+  for line in bytes.lines(raw_out) {
+    if line.len == 0 { continue }
+    if hit_count >= max_hits {
+      truncated = true
+      break
+    }
+    first_colon := bytes.find_byte(line, ':') catch { continue }
+    if first_colon == 0 || first_colon + 1 >= line.len { continue }
+    rest := line[first_colon + 1..]
+    second_colon := bytes.find_byte(rest, ':') catch { continue }
+    if second_colon == 0 || second_colon + 1 > rest.len { continue }
+    rel := line[..first_colon]
+    if bytes.starts_with(rel, "./") { rel = rel[2..] }
+    ln_str := rest[..second_colon]
+    ln := parse_u64_simple(ln_str)
+    snippet := bytes.trim(rest[second_colon + 1..])
+    if snippet.len > 220 { snippet = snippet[..220] }
+    hits_buf[hit_count] = FileSearchHit{
+      path: rel,
+      line: ln,
+      text: snippet,
+    }
+    hit_count += 1
+  }
+
+  return FileSearchResponse{
+    query: q,
+    hits: hits_buf[..hit_count],
+    truncated: truncated,
+  }
+}
+
+fn parse_u64_simple(s: []const u8) u64 {
+  val: u64 = 0
+  for b in s {
+    if b < '0' || b > '9' { break }
+    val = val * 10 + (b - '0')
+  }
+  return val
+}
+
+fn get_git_diffstat(arena: *mem.Arena, cwd: []const u8) GitDiffStatResponse {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  branch_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
+  branch := bytes.trim(run_git_capture(arena, dir, branch_args[..]))
+  if branch.len == 0 {
+    return GitDiffStatResponse{ is_repo: false }
+  }
+  num_args: [3][]const u8 = ["diff", "HEAD", "--numstat"]
+  num_raw := run_git_capture(arena, dir, num_args[..])
+  files: u64 = 0
+  ins: u64 = 0
+  del: u64 = 0
+  for line in bytes.lines(num_raw) {
+    if line.len == 0 { continue }
+    parts := strings.split(arena, line, "\t")
+    if parts.len >= 3 {
+      files += 1
+      if !bytes.equal(parts[0], "-") { ins += parse_u64_simple(parts[0]) }
+      if !bytes.equal(parts[1], "-") { del += parse_u64_simple(parts[1]) }
+    }
+  }
+  return GitDiffStatResponse{
+    is_repo: true,
+    branch: branch,
+    files: files,
+    insertions: ins,
+    deletions: del,
+  }
+}
+
 fn run_git_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []const u8 {
   empty_b: []u8
   git_b := process.find_executable(arena, "git") catch { break empty_b }

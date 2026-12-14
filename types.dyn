@@ -302,6 +302,61 @@ struct FileReadResponse {
   content: []const u8,
 }
 
+struct FileWriteRequest {
+  dir: []const u8,
+  path: []const u8,
+  content: []const u8,
+}
+
+struct FileWriteResponse {
+  ok: bool,
+  path: []const u8,
+  size: usize,
+  error: []const u8,
+}
+
+struct FileSearchHit {
+  path: []const u8,
+  line: u64,
+  text: []const u8,
+}
+
+struct FileSearchResponse {
+  query: []const u8,
+  hits: []FileSearchHit,
+  truncated: bool,
+}
+
+struct GitDiffStatResponse {
+  is_repo: bool,
+  branch: []const u8,
+  files: u64,
+  insertions: u64,
+  deletions: u64,
+}
+
+struct TerminalTailResponse {
+  id: []const u8,
+  cwd: []const u8,
+  output: []const u8,
+}
+
+struct DesktopNotifyRequest {
+  title: []const u8,
+  body: []const u8,
+  urgency: []const u8,
+}
+
+struct OpenDirRequest {
+  dir: []const u8,
+}
+
+struct OpenDirResponse {
+  ok: bool,
+  workspace: []const u8,
+  dir: []const u8,
+}
+
 struct GitChangedFile {
   status: []const u8,
   path: []const u8,

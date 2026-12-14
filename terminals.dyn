@@ -291,3 +291,105 @@ fn close_terminal_session(eng: *Engine, id: []const u8) bool {
   }
   return true
 }
+
+fn strip_ansi_bytes(arena: *mem.Arena, raw: []const u8) []const u8 {
+  out := mem.push_array<u8>(arena, raw.len)
+  n: usize = 0
+  i: usize = 0
+  for i < raw.len {
+    b := raw[i]
+    if b == 27 && i + 1 < raw.len {
+      next := raw[i + 1]
+      if next == '[' {
+        // CSI sequence: ESC [ ... final byte 0x40..0x7E
+        i += 2
+        for i < raw.len {
+          c := raw[i]
+          i += 1
+          if c >= 0x40 && c <= 0x7E { break }
+        }
+        continue
+      } else if next == ']' {
+        // OSC sequence: ESC ] ... BEL or ESC \
+        i += 2
+        for i < raw.len {
+          c := raw[i]
+          i += 1
+          if c == 7 { break }
+          if c == 27 && i < raw.len && raw[i] == '\\' {
+            i += 1
+            break
+          }
+        }
+        continue
+      } else {
+        i += 2
+        continue
+      }
+    }
+    if b == '\r' {
+      i += 1
+      continue
+    }
+    if b >= 32 || b == '\n' || b == '\t' {
+      out[n] = b
+      n += 1
+    }
+    i += 1
+  }
+  return out[..n]
+}
+
+fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: []const u8, dir: []const u8, max_bytes: usize) TerminalTailResponse {
+  limit := max_bytes
+  if limit == 0 || limit > 16384 { limit = 6000 }
+  sync.lock(&eng.term_lock)
+  target_idx: isize = -1
+  if id.len > 0 {
+    target_idx = find_terminal_slot_locked(eng, id)
+  }
+  if target_idx < 0 {
+    // Pick the active terminal matching `dir` with the most recent output, or any active terminal
+    best_written: u64 = 0
+    for *slot, i in eng.terminals[..] {
+      if !slot.active { continue }
+      cwd_s := slot.cwd_buf[..slot.cwd_len]
+      matches_dir := dir.len == 0 || bytes.equal(cwd_s, dir)
+      if matches_dir && (target_idx < 0 || slot.total_written >= best_written) {
+        target_idx = #cast(isize, i)
+        best_written = slot.total_written
+      }
+    }
+  }
+  if target_idx < 0 {
+    // Fallback to any active terminal regardless of cwd
+    for *slot, i in eng.terminals[..] {
+      if slot.active {
+        target_idx = #cast(isize, i)
+        break
+      }
+    }
+  }
+  if target_idx < 0 {
+    sync.unlock(&eng.term_lock)
+    return TerminalTailResponse{}
+  }
+  slot := &eng.terminals[#cast(usize, target_idx)]
+  tid := strings.clone(arena, slot.id_buf[..slot.id_len])
+  tcwd := strings.clone(arena, slot.cwd_buf[..slot.cwd_len])
+  total := slot.total_written
+  start: u64 = 0
+  if total > limit {
+    start = total - limit
+  }
+  raw_buf := mem.push_array<u8>(arena, limit)
+  got := read_terminal_range_locked(slot, start, raw_buf)
+  sync.unlock(&eng.term_lock)
+
+  clean := strip_ansi_bytes(arena, raw_buf[..got])
+  return TerminalTailResponse{
+    id: tid,
+    cwd: tcwd,
+    output: clean,
+  }
+}

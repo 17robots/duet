@@ -27,6 +27,7 @@ export interface ThreadTabsSidebarProps {
   onSettleRun: (runId: string) => void;
   onSweepAll: () => void;
   onDeleteRun: (runId: string) => void;
+  onReorderRunColumns?: (dragRunId: string, targetRunId: string) => void;
 }
 
 function relativeTimeShort(ts: number): string {
@@ -46,6 +47,8 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const [wsOnly, setWsOnly] = createSignal(false);
   const [activeIdx, setActiveIdx] = createSignal(0);
   const [showAll, setShowAll] = createSignal(false);
+  const [dragRunId, setDragRunId] = createSignal("");
+  const [dragOverRunId, setDragOverRunId] = createSignal("");
   let searchRef: HTMLInputElement | undefined;
 
   createEffect(
@@ -271,9 +274,37 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               const relTime = () => relativeTimeShort(r().updated_at || r().created_at);
               return (
                 <div
-                  class={`vtab-row ${isFocused() ? "focused" : ""} ${isOpenInStrip() ? "in-strip" : ""} ${isHighlighted() ? "kb-active" : ""} ${r().archived ? "is-settled" : ""}`}
+                  class={`vtab-row ${isFocused() ? "focused" : ""} ${isOpenInStrip() ? "in-strip" : ""} ${isHighlighted() ? "kb-active" : ""} ${r().archived ? "is-settled" : ""} ${dragOverRunId() === r().id ? "drag-over" : ""}`}
                   role="option"
                   aria-selected={isFocused() ? "true" : "false"}
+                  draggable={isOpenInStrip() && Boolean(props.onReorderRunColumns) ? "true" : "false"}
+                  onDragStart={(e) => {
+                    if (!isOpenInStrip()) return;
+                    setDragRunId(r().id);
+                    e.dataTransfer?.setData("text/plain", r().id);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDragOver={(e) => {
+                    if (!dragRunId() || dragRunId() === r().id || !isOpenInStrip()) return;
+                    e.preventDefault();
+                    setDragOverRunId(r().id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverRunId() === r().id) setDragOverRunId("");
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const src = dragRunId();
+                    setDragRunId("");
+                    setDragOverRunId("");
+                    if (src && src !== r().id && isOpenInStrip()) {
+                      props.onReorderRunColumns?.(src, r().id);
+                    }
+                  }}
+                  onDragEnd={() => {
+                    setDragRunId("");
+                    setDragOverRunId("");
+                  }}
                   onMouseEnter={() => setActiveIdx(idx())}
                 >
                   <button

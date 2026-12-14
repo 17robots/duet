@@ -526,9 +526,10 @@ export function App() {
   const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
 
-  // Sleek "+ New" split dropdown menu & Niri Layout menu
+  // Sleek "+ New" split dropdown menu, Niri Layout menu, & Attention Inbox
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
   const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
+  const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
 
   // Per-draft inline folder editor toggle & @ / tag trigger
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
@@ -2361,6 +2362,34 @@ export function App() {
     if (!gid) return;
     const members = compareGroups()[gid] ?? [];
     const losers = members.filter((id) => id !== winnerRunId);
+    try {
+      const winnerDetail = detailsMap()[winnerRunId];
+      const winnerRec = winnerDetail?.run ?? runsById().get(winnerRunId);
+      const wProv = winnerDetail?.steps[0]?.provider || winnerRec?.workflow_name || "unknown";
+      const wMod = winnerDetail?.steps[0]?.model || "";
+      const wKey = wMod ? `${wProv} · ${wMod}` : wProv;
+      const statsRaw = localStorage.getItem("duet.arena.stats.v1");
+      const stats: Record<string, { wins: number; matches: number }> = statsRaw
+        ? (JSON.parse(statsRaw) as Record<string, { wins: number; matches: number }>)
+        : {};
+      stats[wKey] = {
+        wins: (stats[wKey]?.wins ?? 0) + 1,
+        matches: (stats[wKey]?.matches ?? 0) + 1,
+      };
+      for (const lid of losers) {
+        const ld = detailsMap()[lid];
+        const lProv = ld?.steps[0]?.provider || "unknown";
+        const lMod = ld?.steps[0]?.model || "";
+        const lKey = lMod ? `${lProv} · ${lMod}` : lProv;
+        if (lKey !== wKey) {
+          stats[lKey] = {
+            wins: stats[lKey]?.wins ?? 0,
+            matches: (stats[lKey]?.matches ?? 0) + 1,
+          };
+        }
+      }
+      localStorage.setItem("duet.arena.stats.v1", JSON.stringify(stats));
+    } catch {}
     for (const lid of losers) {
       void api.archiveRun(lid).catch(() => {});
       markRunRead(lid);
@@ -2904,6 +2933,22 @@ export function App() {
           if (ev.kind === "device_revoked") {
             return;
           }
+          if (ev.kind === "open_workspace" && ev.text) {
+            const parts = ev.text.split("\t");
+            const targetWs = (parts[0] || "main").trim();
+            const targetDir = (parts[1] || "").trim();
+            if (targetWs) {
+              ensureWorkspaceRegistered(targetWs);
+              if (targetDir) {
+                setWorkspaceDirs((prev) => ({ ...prev, [targetWs]: targetDir }));
+              }
+              setActiveWorkspace(targetWs);
+              setOverviewMode(false);
+              setZenFocusMode(false);
+              showToast(`Opened /${targetWs}${targetDir ? ` (${targetDir})` : ""}`);
+            }
+            return;
+          }
           if (ev.kind === "browser_updated") {
             try {
               const b = JSON.parse(ev.text) as SharedBrowserUpdate;
@@ -2988,24 +3033,39 @@ export function App() {
             }
             if (
               notifyEnabled() &&
-              typeof Notification !== "undefined" &&
-              Notification.permission === "granted" &&
               (ev.kind === "run_completed" ||
+                ev.kind === "run_failed" ||
                 ev.kind === "approval_needed" ||
+                ev.kind === "prompt_needed" ||
                 ev.kind === "rate_limited" ||
                 ev.kind === "rate_limit_resumed")
             ) {
               const title =
                 ev.kind === "approval_needed"
                   ? "duet · Approval needed"
-                  : ev.kind === "rate_limited"
-                    ? "duet · Usage limit hit (auto-resume armed)"
-                    : ev.kind === "rate_limit_resumed"
-                      ? "duet · Usage reset — resumed"
-                      : "duet · Thread done";
-              new Notification(title, {
-                body: (cleanPromptText(rec?.prompt || "") || ev.text || "Run updated").slice(0, 100),
-              });
+                  : ev.kind === "prompt_needed"
+                    ? "duet · Input requested"
+                    : ev.kind === "run_failed"
+                      ? "duet · Thread error"
+                      : ev.kind === "rate_limited"
+                        ? "duet · Usage limit hit (auto-resume armed)"
+                        : ev.kind === "rate_limit_resumed"
+                          ? "duet · Usage reset — resumed"
+                          : "duet · Thread done";
+              const body = (
+                (rec?.title || "").trim() ||
+                cleanPromptText(rec?.prompt || "") ||
+                ev.text ||
+                "Run updated"
+              ).slice(0, 120);
+              const urg =
+                ev.kind === "approval_needed" || ev.kind === "prompt_needed" || ev.kind === "run_failed"
+                  ? "critical"
+                  : "normal";
+              void api.desktopNotify(title, body, urg);
+              if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+                new Notification(title, { body });
+              }
             }
           }
         } catch {
@@ -3078,6 +3138,10 @@ export function App() {
           }
           if (settingsOpen()) {
             setSettingsOpen(false);
+            return;
+          }
+          if (attentionInboxOpen()) {
+            setAttentionInboxOpen(false);
             return;
           }
           if (layoutMenuOpen()) {
@@ -3214,6 +3278,9 @@ export function App() {
         } else if (matchChord(e, kb.jumpAttention)) {
           e.preventDefault();
           jumpToNextAttention();
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "a") {
+          e.preventDefault();
+          setAttentionInboxOpen((v) => !v);
         } else if (matchChord(e, kb.toggleCollapse)) {
           e.preventDefault();
           if (idx >= 0) toggleCollapseColumn(cols[idx].id);
@@ -5294,6 +5361,10 @@ export function App() {
                       setZenFocusMode(false);
                       spawnFilesColumn(ws(), dir);
                     }}
+                    onOpenDiff={(dir) => {
+                      setZenFocusMode(false);
+                      spawnDiffColumn(ws(), dir);
+                    }}
                     onRunInTerminal={(cmd) => {
                       setZenFocusMode(false);
                       const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws()) || ".";
@@ -5788,15 +5859,98 @@ export function App() {
                 <span>{globalStatusCounts().approval} approval</span>
               </button>
             </Show>
-            <Show when={urgentAttentionCount() > 0}>
-              <button
-                type="button"
-                class="status-pill st-warn clickable"
-                title={`Jump to next thread needing attention (${formatChord(keybinds().jumpAttention)})`}
-                onClick={() => jumpToNextAttention()}
-              >
-                <span>⚡ {urgentAttentionCount()} needs you</span>
-              </button>
+            <Show when={urgentAttentionCount() > 0 || attentionInboxOpen()}>
+              <div class="menu-anchor">
+                <button
+                  type="button"
+                  class={`status-pill ${urgentAttentionCount() > 0 ? "st-warn" : "st-muted"} clickable`}
+                  title={`Attention Inbox (Alt+A) · Next (${formatChord(keybinds().jumpAttention)})`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setNewMenuOpen(false);
+                    setWsMenuOpen(false);
+                    setLayoutMenuOpen(false);
+                    setAttentionInboxOpen((v) => !v);
+                  }}
+                >
+                  <span>⚡ {urgentAttentionCount()} needs you</span>
+                </button>
+                <Show when={attentionInboxOpen()}>
+                  <div
+                    class="glass-menu attention-inbox-pop"
+                    onMouseDown={(e) => e.stopPropagation()}
+                  >
+                    <div class="ws-menu-head">
+                      <span class="menu-section-label">Attention Inbox</span>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <Show when={unreadRunIds().length > 0}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => setUnreadRunIds([])}
+                          >
+                            Mark all read
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => {
+                            setAttentionInboxOpen(false);
+                            jumpToNextAttention();
+                          }}
+                        >
+                          Next ({formatChord(keybinds().jumpAttention)})
+                        </button>
+                      </div>
+                    </div>
+                    <Show
+                      when={attentionRuns().length > 0}
+                      fallback={
+                        <div class="inbox-empty">All clear — no threads waiting on you.</div>
+                      }
+                    >
+                      <div class="menu-list inbox-list">
+                        <For each={attentionRuns().slice(0, 12)} keyed={(x) => x.run.id}>
+                          {(item) => {
+                            const label = () =>
+                              (item().run.title || "").trim() ||
+                              cleanPromptText(item().run.prompt, "Thread");
+                            const badge = () =>
+                              item().status === "waiting_approval"
+                                ? { text: "Approval", cls: "warn" }
+                                : item().status === "rate_limited"
+                                  ? { text: "Limit", cls: "warn" }
+                                  : item().status === "failed"
+                                    ? { text: "Failed", cls: "err" }
+                                    : item().prio === 3
+                                      ? { text: "New reply", cls: "ok" }
+                                      : { text: "Done", cls: "muted" };
+                            return (
+                              <button
+                                type="button"
+                                class="menu-row inbox-row"
+                                onClick={() => {
+                                  setAttentionInboxOpen(false);
+                                  jumpToRun(item().run);
+                                }}
+                              >
+                                <span class={`t-dot ${badge().cls}`} />
+                                <span class="inbox-copy">
+                                  <span class="menu-row-label">{label()}</span>
+                                  <span class="menu-row-path">
+                                    /{item().run.workspace || "main"} · {badge().text}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
+              </div>
             </Show>
           </div>
         </div>
@@ -6075,6 +6229,58 @@ export function App() {
                             </button>
                           );
                         })}
+                      </div>
+                      <div class="menu-divider" />
+                      <div class="menu-section-label">Pair Presets (50 / 50)</div>
+                      <div class="menu-list">
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setColumnWidth(col().id, "half");
+                            spawnDiffColumn(activeWorkspace());
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">±</span>
+                          <span class="menu-row-label">Chat + Git Diff</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setColumnWidth(col().id, "half");
+                            void spawnTerminalColumn(activeWorkspace());
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">&gt;_</span>
+                          <span class="menu-row-label">Chat + Terminal</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setColumnWidth(col().id, "half");
+                            spawnFilesColumn(activeWorkspace());
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">▤</span>
+                          <span class="menu-row-label">Chat + Files</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setColumnWidth(col().id, "half");
+                            spawnPreviewColumn(activeWorkspace());
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">◻</span>
+                          <span class="menu-row-label">Chat + Live Preview</span>
+                        </button>
                       </div>
                       <div class="menu-divider" />
                       <div class="menu-section-label">Stack &amp; Overlap</div>
@@ -6507,6 +6713,18 @@ export function App() {
           onDeleteRun={(id) =>
             void api.deleteRun(id).then(() => refreshRunsAndUsage())
           }
+          onReorderRunColumns={(dragRunId, targetRunId) => {
+            const ws = activeWorkspace();
+            setColumnsByWs((prev) => {
+              const list = [...(prev[ws] ?? [])];
+              const fromIdx = list.findIndex((c) => c.runIds.includes(dragRunId));
+              const toIdx = list.findIndex((c) => c.runIds.includes(targetRunId));
+              if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+              const [moved] = list.splice(fromIdx, 1);
+              list.splice(toIdx, 0, moved);
+              return { ...prev, [ws]: list };
+            });
+          }}
         />
 
         {/* View 1: Frameless Niri Expanded-Out Overview */}

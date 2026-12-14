@@ -1,6 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import type { ColumnWidthPreset, FileReadResponse, FileTreeEntry, LabRunResponse } from "./types";
+import type {
+  ColumnWidthPreset,
+  FileReadResponse,
+  FileSearchHit,
+  FileTreeEntry,
+  LabRunResponse,
+} from "./types";
 
 let filesHlMod: (typeof import("./highlighter")) | null = null;
 let filesHlPromise: Promise<typeof import("./highlighter")> | null = null;
@@ -99,6 +105,90 @@ export function FilesPane(props: FilesPaneProps) {
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
+  const [railMode, setRailMode] = createSignal<"tree" | "search">("tree");
+  const [searchQuery, setSearchQuery] = createSignal("");
+  const [searchHits, setSearchHits] = createSignal<FileSearchHit[]>([]);
+  const [searchTruncated, setSearchTruncated] = createSignal(false);
+  const [searching, setSearching] = createSignal(false);
+  let searchTimer: number | undefined;
+  let searchInputRef: HTMLInputElement | undefined;
+  const [editing, setEditing] = createSignal(false);
+  const [editDraft, setEditDraft] = createSignal("");
+  const [saving, setSaving] = createSignal(false);
+  const [saveNote, setSaveNote] = createSignal("");
+  const [selectedSnippet, setSelectedSnippet] = createSignal<{ text: string; lineRange: string } | null>(null);
+
+  const isDirty = createMemo(() => editing() && editDraft() !== (fileData()?.content ?? ""));
+
+  const runSearch = (q: string) => {
+    setSearchQuery(q);
+    if (searchTimer) window.clearTimeout(searchTimer);
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setSearchHits([]);
+      setSearchTruncated(false);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    searchTimer = window.setTimeout(() => {
+      void api
+        .filesSearch(props.dir, trimmed)
+        .then((res) => {
+          if (searchQuery().trim() === trimmed) {
+            setSearchHits(res.hits ?? []);
+            setSearchTruncated(Boolean(res.truncated));
+          }
+        })
+        .catch(() => {
+          setSearchHits([]);
+        })
+        .finally(() => setSearching(false));
+    }, 180);
+  };
+
+  const saveEdit = async () => {
+    const fd = fileData();
+    if (!fd || saving()) return;
+    setSaving(true);
+    setSaveNote("");
+    try {
+      const res = await api.filesWrite(props.dir, fd.path, editDraft());
+      if (!res.ok) {
+        setSaveNote(res.error || "Save failed");
+      } else {
+        setFileData({ ...fd, content: editDraft(), size: res.size });
+        setSaveNote("Saved");
+        window.setTimeout(() => setSaveNote(""), 1800);
+      }
+    } catch (err) {
+      setSaveNote(err instanceof Error ? err.message : "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const captureCodeSelection = () => {
+    const sel = window.getSelection();
+    const text = sel?.toString().trim() ?? "";
+    if (!text || text.length < 3 || !codeScrollRef || !sel?.anchorNode || !codeScrollRef.contains(sel.anchorNode)) {
+      setSelectedSnippet(null);
+      return;
+    }
+    const anchorTr = (sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement)?.closest("tr[data-ln]");
+    const focusTr = (sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement)?.closest("tr[data-ln]");
+    const lnA = Number(anchorTr?.getAttribute("data-ln") || 0);
+    const lnB = Number(focusTr?.getAttribute("data-ln") || 0);
+    let lineRange = "";
+    if (lnA > 0 && lnB > 0) {
+      const lo = Math.min(lnA, lnB);
+      const hi = Math.max(lnA, lnB);
+      lineRange = lo === hi ? `:${lo}` : `:${lo}-${hi}`;
+    } else if (lnA > 0) {
+      lineRange = `:${lnA}`;
+    }
+    setSelectedSnippet({ text: text.slice(0, 4500), lineRange });
+  };
 
   const loadTree = async () => {
     try {
@@ -121,6 +211,9 @@ export function FilesPane(props: FilesPaneProps) {
   const openFile = async (path: string, line = 0) => {
     setSelectedPath(path);
     setHighlightLine(line);
+    setEditing(false);
+    setSaveNote("");
+    setSelectedSnippet(null);
     setRunResult(null);
     setLoading(true);
     try {
@@ -221,6 +314,14 @@ export function FilesPane(props: FilesPaneProps) {
     const fd = fileData();
     if (!fd) return;
     const ext = extOf(fd.path);
+    const sel = selectedSnippet();
+    if (sel) {
+      props.onSpawnChatWithPrompt(
+        `Inspect \`${fd.path}${sel.lineRange}\`:\n\n\`\`\`${ext}\n${sel.text}\n\`\`\``,
+      );
+      setSelectedSnippet(null);
+      return;
+    }
     const snippet = fd.content.slice(0, 6000);
     props.onSpawnChatWithPrompt(
       `Inspect \`${fd.path}\`:\n\n\`\`\`${ext}\n${snippet}\n\`\`\``,
@@ -231,12 +332,28 @@ export function FilesPane(props: FilesPaneProps) {
     <article
       class={`thread-pane files-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
       onMouseDown={() => props.onFocus()}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          setRailMode("search");
+          requestAnimationFrame(() => searchInputRef?.focus());
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editing()) {
+          e.preventDefault();
+          void saveEdit();
+        }
+      }}
     >
       <header class="tp-header">
         <div class="tp-header-left">
           <span class="status-pill st-muted">Files</span>
-          <span class="tp-title">{selectedPath() || props.dir}</span>
-          <Show when={fileData()}>
+          <span class="tp-title">
+            {selectedPath() || props.dir}
+            <Show when={isDirty()}> •</Show>
+          </span>
+          <Show when={saveNote()}>
+            <span class="tp-tag">{saveNote()}</span>
+          </Show>
+          <Show when={!saveNote() && fileData()}>
             {(fd) => <span class="tp-tag">{(fd().size / 1024).toFixed(1)} KB</span>}
           </Show>
         </div>
@@ -258,16 +375,50 @@ export function FilesPane(props: FilesPaneProps) {
               </button>
             </Show>
             <Show when={fileData() && !fileData()!.binary}>
+              <Show when={editing()}>
+                <button
+                  type="button"
+                  class="icon-btn run"
+                  disabled={saving() || !isDirty()}
+                  title="Save file (Ctrl+S)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void saveEdit();
+                  }}
+                >
+                  {saving() ? "…" : "Save"}
+                </button>
+              </Show>
               <button
                 type="button"
-                class="icon-btn"
-                title="Ask a chat agent about this file"
+                class={`icon-btn ${editing() ? "active" : ""}`}
+                title={editing() ? "Return to read view" : "Quick-edit this file (Ctrl+S to save)"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!editing()) {
+                    setEditDraft(fileData()!.content);
+                    setEditing(true);
+                  } else {
+                    setEditing(false);
+                  }
+                }}
+              >
+                {editing() ? "View" : "Edit"}
+              </button>
+              <button
+                type="button"
+                class={`icon-btn ${selectedSnippet() ? "active" : ""}`}
+                title={
+                  selectedSnippet()
+                    ? `Send selected lines (${selectedPath()}${selectedSnippet()!.lineRange}) to agent`
+                    : "Ask a chat agent about this file"
+                }
                 onClick={(e) => {
                   e.stopPropagation();
                   askAboutFile();
                 }}
               >
-                Ask
+                {selectedSnippet() ? "Send sel" : "Ask"}
               </button>
               <button
                 type="button"
@@ -351,33 +502,95 @@ export function FilesPane(props: FilesPaneProps) {
 
       <div class="files-split">
         <aside class="files-tree-rail">
-          <input
-            class="files-filter"
-            type="text"
-            placeholder="Filter files…"
-            value={filter()}
-            onInput={(e) => setFilter(e.currentTarget.value)}
-          />
-          <div class="files-tree-list">
-            <For each={filteredTree()} keyed={(e) => e.path}>
-              {(entry) => (
-                <button
-                  type="button"
-                  class={`tree-row ${entry().is_dir ? "dir" : "file"} ${selectedPath() === entry().path ? "active" : ""}`}
-                  style={`padding-left: ${10 + entry().depth * 12}px;`}
-                  onClick={() => {
-                    if (entry().is_dir) toggleDir(entry().path);
-                    else void openFile(entry().path);
-                  }}
-                >
-                  <span class="tree-icon">
-                    {entry().is_dir ? (collapsedDirs()[entry().path] ? "▸" : "▾") : "·"}
-                  </span>
-                  <span class="tree-name">{entry().name}</span>
-                </button>
-              )}
-            </For>
+          <div class="files-rail-tabs">
+            <button
+              type="button"
+              class={`files-rail-tab ${railMode() === "tree" ? "active" : ""}`}
+              onClick={() => setRailMode("tree")}
+            >
+              Tree
+            </button>
+            <button
+              type="button"
+              class={`files-rail-tab ${railMode() === "search" ? "active" : ""}`}
+              title="Project-wide ripgrep search (Ctrl+Shift+F)"
+              onClick={() => {
+                setRailMode("search");
+                requestAnimationFrame(() => searchInputRef?.focus());
+              }}
+            >
+              Search
+            </button>
           </div>
+          <Show
+            when={railMode() === "search"}
+            fallback={
+              <>
+                <input
+                  class="files-filter"
+                  type="text"
+                  placeholder="Filter files…"
+                  value={filter()}
+                  onInput={(e) => setFilter(e.currentTarget.value)}
+                />
+                <div class="files-tree-list">
+                  <For each={filteredTree()} keyed={(e) => e.path}>
+                    {(entry) => (
+                      <button
+                        type="button"
+                        class={`tree-row ${entry().is_dir ? "dir" : "file"} ${selectedPath() === entry().path ? "active" : ""}`}
+                        style={`padding-left: ${10 + entry().depth * 12}px;`}
+                        onClick={() => {
+                          if (entry().is_dir) toggleDir(entry().path);
+                          else void openFile(entry().path);
+                        }}
+                      >
+                        <span class="tree-icon">
+                          {entry().is_dir ? (collapsedDirs()[entry().path] ? "▸" : "▾") : "·"}
+                        </span>
+                        <span class="tree-name">{entry().name}</span>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </>
+            }
+          >
+            <input
+              ref={searchInputRef}
+              class="files-filter"
+              type="text"
+              placeholder="Search in project (rg)…"
+              value={searchQuery()}
+              onInput={(e) => runSearch(e.currentTarget.value)}
+            />
+            <div class="files-search-list">
+              <Show when={searching()}>
+                <div class="files-search-hint">Searching…</div>
+              </Show>
+              <Show when={!searching() && searchQuery().trim() && searchHits().length === 0}>
+                <div class="files-search-hint">No matches</div>
+              </Show>
+              <For each={searchHits()}>
+                {(hit) => (
+                  <button
+                    type="button"
+                    class={`files-search-hit ${selectedPath() === hit.path && highlightLine() === hit.line ? "active" : ""}`}
+                    onClick={() => void openFile(hit.path, hit.line)}
+                  >
+                    <div class="files-search-loc">
+                      <span class="files-search-path">{hit.path}</span>
+                      <span class="files-search-ln">:{hit.line}</span>
+                    </div>
+                    <div class="files-search-line">{hit.text}</div>
+                  </button>
+                )}
+              </For>
+              <Show when={searchTruncated()}>
+                <div class="files-search-hint">Showing first 80 matches</div>
+              </Show>
+            </div>
+          </Show>
         </aside>
 
         <section class="files-code-pane">
@@ -398,30 +611,63 @@ export function FilesPane(props: FilesPaneProps) {
                   when={!fd().binary}
                   fallback={<div class="files-empty">Binary file ({fd().size} bytes)</div>}
                 >
-                  <div ref={codeScrollRef} class="code-lines-scroll">
-                    <table class="code-table">
-                      <tbody>
-                        <For each={highlightedLines()}>
-                          {(line, idx) => (
-                            <tr
-                              data-ln={idx() + 1}
-                              class={highlightLine() === idx() + 1 ? "hl-target" : ""}
-                            >
-                              <td class="code-ln">{idx() + 1}</td>
-                              <td class="code-cell">
-                                <Show
-                                  when={line.html}
-                                  fallback={<code>{line.raw || " "}</code>}
-                                >
-                                  <code class="hljs" innerHTML={line.html || " "} />
-                                </Show>
-                              </td>
-                            </tr>
-                          )}
-                        </For>
-                      </tbody>
-                    </table>
-                  </div>
+                  <Show
+                    when={!editing()}
+                    fallback={
+                      <textarea
+                        class="files-editor-area"
+                        spellcheck={false}
+                        value={editDraft()}
+                        onInput={(e) => setEditDraft(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                            e.preventDefault();
+                            void saveEdit();
+                          } else if (e.key === "Tab") {
+                            e.preventDefault();
+                            const el = e.currentTarget;
+                            const s = el.selectionStart;
+                            const end = el.selectionEnd;
+                            const next = editDraft().slice(0, s) + "  " + editDraft().slice(end);
+                            setEditDraft(next);
+                            requestAnimationFrame(() => {
+                              el.selectionStart = el.selectionEnd = s + 2;
+                            });
+                          }
+                        }}
+                      />
+                    }
+                  >
+                    <div
+                      ref={codeScrollRef}
+                      class="code-lines-scroll"
+                      onMouseUp={captureCodeSelection}
+                      onKeyUp={captureCodeSelection}
+                    >
+                      <table class="code-table">
+                        <tbody>
+                          <For each={highlightedLines()}>
+                            {(line, idx) => (
+                              <tr
+                                data-ln={idx() + 1}
+                                class={highlightLine() === idx() + 1 ? "hl-target" : ""}
+                              >
+                                <td class="code-ln">{idx() + 1}</td>
+                                <td class="code-cell">
+                                  <Show
+                                    when={line.html}
+                                    fallback={<code>{line.raw || " "}</code>}
+                                  >
+                                    <code class="hljs" innerHTML={line.html || " "} />
+                                  </Show>
+                                </td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
+                    </div>
+                  </Show>
                 </Show>
               )}
             </Show>

@@ -18,7 +18,10 @@ import type {
   DiscoveryResponse,
   ProjectDiscoverResponse,
   FileReadResponse,
+  FileSearchResponse,
   FileTreeEntry,
+  FileWriteResponse,
+  GitDiffStatResponse,
   GitOverviewResponse,
   HandoffRunResponse,
   HtmlPreviewResponse,
@@ -58,6 +61,7 @@ import type {
   SkillReadResponse,
   SyncStatePayload,
   TailscaleServeResponse,
+  TerminalTailResponse,
   TerminalInfo,
   UploadResponse,
   UsageSummaryResponse,
@@ -840,4 +844,24 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ ...payload, updated_at: 0 }),
     }),
+  filesWrite: (dir: string, path: string, content: string) =>
+    jsonFetch<FileWriteResponse>("/api/files/write", {
+      method: "POST",
+      body: JSON.stringify({ dir, path, content }),
+    }),
+  filesSearch: (dir: string, q: string) =>
+    jsonFetch<FileSearchResponse>(
+      `/api/files/search?dir=${encodeURIComponent(dir)}&q=${encodeURIComponent(q)}`,
+    ),
+  gitDiffStat: (dir = ".") =>
+    jsonFetch<GitDiffStatResponse>(`/api/git/diffstat?dir=${encodeURIComponent(dir)}`),
+  terminalTail: (opts?: { id?: string; dir?: string }) =>
+    jsonFetch<TerminalTailResponse>(
+      `/api/terminals/tail?id=${encodeURIComponent(opts?.id ?? "")}&dir=${encodeURIComponent(opts?.dir ?? "")}`,
+    ),
+  desktopNotify: (title: string, body: string, urgency: "low" | "normal" | "critical" = "normal") =>
+    localJsonFetch<{ ok: boolean }>("/api/notify", {
+      method: "POST",
+      body: JSON.stringify({ title, body, urgency }),
+    }).catch(() => ({ ok: false })),
 };

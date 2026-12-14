@@ -27,6 +27,7 @@ import {
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
+  type GitDiffStatResponse,
   type HtmlRenderEventPayload,
   ProjectContextResponse,
   ProjectVerifyResponse,
@@ -333,6 +334,7 @@ export interface ThreadPaneProps {
   onRefreshUsage?: () => void;
   onOpenFileRef?: (path: string, line?: number) => void;
   onOpenProjectFiles?: (dir: string) => void;
+  onOpenDiff?: (dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   isCompareCandidate?: boolean;
   onKeepCompareWinner?: () => void;
@@ -669,6 +671,34 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [findQuery, setFindQuery] = createSignal("");
   const [findIdx, setFindIdx] = createSignal(0);
   let findInputRef: HTMLInputElement | undefined;
+
+  // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
+  const [diffStat, setDiffStat] = createSignal<GitDiffStatResponse | null>(null);
+  createEffect(
+    () => [props.focused && !props.overviewMode, run().worktree_path || run().cwd || "", run().status, steps().length] as const,
+    ([shouldPoll, dir]) => {
+      if (!shouldPoll || !dir || dir === "." || props.projectFree || run().workspace === "home") return;
+      let cancelled = false;
+      void api
+        .gitDiffStat(dir)
+        .then((res) => {
+          if (!cancelled) setDiffStat(res.is_repo && res.files > 0 ? res : null);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  // Visual multi-step .dcf workflow pipeline stages (shown for named multi-stage workflows)
+  const pipelineStages = createMemo(() => {
+    const wf = (run().workflow_name || "").trim();
+    if (!wf || wf === "quick" || wf.startsWith("import-")) return [];
+    const list = steps().filter((s) => !s.step_id.startsWith("steer_"));
+    if (list.length < 2) return [];
+    return list;
+  });
 
   const findMatches = createMemo(() => {
     const q = findQuery().trim().toLowerCase();
@@ -1718,6 +1748,24 @@ export function ThreadPane(props: ThreadPaneProps) {
               ⎇ {run().worktree_branch}
             </span>
           </Show>
+          <Show when={diffStat()}>
+            {(ds) => (
+              <button
+                type="button"
+                class="tp-diffstat-pill"
+                title={`${ds().files} modified ${ds().files === 1 ? "file" : "files"} on ${ds().branch} — click to open Git Diff beside this thread`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const dir = run().worktree_path || run().cwd || ".";
+                  props.onOpenDiff?.(dir);
+                }}
+              >
+                <span class="ds-add">+{ds().insertions}</span>
+                <span class="ds-del">-{ds().deletions}</span>
+                <span class="ds-files">{ds().files}f</span>
+              </button>
+            )}
+          </Show>
           <Show when={(props.sideChats?.length ?? 0) > 0}>
             <div class="menu-anchor">
               <button
@@ -2279,6 +2327,42 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
         </Show>
       </header>
+
+      {/* Visual Multi-Step Workflow Pipeline Strip (plan -> build -> review) */}
+      <Show when={pipelineStages().length > 0 && !props.overviewMode}>
+        <div class="wf-pipeline-strip" aria-label="Workflow stages">
+          <span class="wf-pipe-name">{run().workflow_name}</span>
+          <div class="wf-pipe-nodes">
+            <For each={pipelineStages()} keyed={(s) => s.step_id}>
+              {(st, idx) => (
+                <>
+                  <Show when={idx() > 0}>
+                    <span class="wf-pipe-arrow">→</span>
+                  </Show>
+                  <button
+                    type="button"
+                    class={`wf-pipe-node st-${st().status}`}
+                    title={`${st().step_id} · ${st().provider}${st().model ? ` (${st().model})` : ""} · ${st().status} — click to jump`}
+                    onClick={() => scrollToTurn(st().step_id)}
+                  >
+                    <span class={statusDotClass(st().status)} />
+                    <span class="wf-pipe-label">{st().step_id}</span>
+                    <Show when={st().started_at > 0}>
+                      <span class="wf-pipe-dur">
+                        {formatDuration(
+                          st().started_at,
+                          st().finished_at,
+                          st().finished_at > 0 ? 0 : props.nowMs,
+                        )}
+                      </span>
+                    </Show>
+                  </button>
+                </>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
 
       {/* Inline Ship Drawer (Commit / Describe / Pull Request + Live CI Checks) */}
       <Show when={shipOpen() && !props.overviewMode}>

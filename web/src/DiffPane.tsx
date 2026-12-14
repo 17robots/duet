@@ -29,11 +29,99 @@ function classifyDiffLine(line: string): string {
   return "dl-ctx";
 }
 
+interface QueuedReviewComment {
+  id: string;
+  file: string;
+  lineText: string;
+  note: string;
+}
+
+interface SplitDiffRow {
+  idx: number;
+  kind: "meta" | "hunk" | "pair";
+  file: string;
+  metaText?: string;
+  metaCls?: string;
+  left?: { text: string; cls: string; num: number };
+  right?: { text: string; cls: string; num: number };
+}
+
+function buildSplitRows(diff: string): SplitDiffRow[] {
+  const raw = diff ? diff.replace(/\r\n/g, "\n").split("\n") : [];
+  const rows: SplitDiffRow[] = [];
+  let currentFile = "";
+  let oldLn = 0;
+  let newLn = 0;
+  let i = 0;
+  let seq = 0;
+
+  while (i < raw.length) {
+    const line = raw[i];
+    if (line.startsWith("+++ b/")) currentFile = line.slice(6).trim();
+    else if (line.startsWith("+++ ")) currentFile = line.slice(4).trim();
+    const cls = classifyDiffLine(line);
+
+    if (cls === "dl-hunk") {
+      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) {
+        oldLn = Number(m[1]);
+        newLn = Number(m[2]);
+      }
+      rows.push({ idx: seq++, kind: "hunk", file: currentFile, metaText: line, metaCls: cls });
+      i += 1;
+      continue;
+    }
+
+    if (cls === "dl-meta" || cls === "dl-file") {
+      rows.push({ idx: seq++, kind: "meta", file: currentFile, metaText: line, metaCls: cls });
+      i += 1;
+      continue;
+    }
+
+    if (cls === "dl-del" || cls === "dl-add") {
+      const dels: Array<{ text: string; num: number }> = [];
+      const adds: Array<{ text: string; num: number }> = [];
+      while (i < raw.length && classifyDiffLine(raw[i]) === "dl-del") {
+        dels.push({ text: raw[i], num: oldLn++ });
+        i += 1;
+      }
+      while (i < raw.length && classifyDiffLine(raw[i]) === "dl-add") {
+        adds.push({ text: raw[i], num: newLn++ });
+        i += 1;
+      }
+      const pairs = Math.max(dels.length, adds.length);
+      for (let p = 0; p < pairs; p++) {
+        rows.push({
+          idx: seq++,
+          kind: "pair",
+          file: currentFile,
+          left: dels[p] ? { text: dels[p].text, cls: "dl-del", num: dels[p].num } : undefined,
+          right: adds[p] ? { text: adds[p].text, cls: "dl-add", num: adds[p].num } : undefined,
+        });
+      }
+      continue;
+    }
+
+    // Context line
+    rows.push({
+      idx: seq++,
+      kind: "pair",
+      file: currentFile,
+      left: { text: line, cls: "dl-ctx", num: oldLn++ },
+      right: { text: line, cls: "dl-ctx", num: newLn++ },
+    });
+    i += 1;
+  }
+  return rows;
+}
+
 function UnifiedDiffView(props: {
   diff: string;
+  mode?: "unified" | "split";
   onCommentLine?: (file: string, lineText: string, note: string) => void;
+  onQueueComment?: (file: string, lineText: string, note: string) => void;
 }) {
-  const [activeIdx, setActiveIdx] = createSignal<number | null>(null);
+  const [activeKey, setActiveKey] = createSignal<string | null>(null);
   const [commentText, setCommentText] = createSignal("");
 
   const parsedLines = createMemo(() => {
@@ -48,74 +136,189 @@ function UnifiedDiffView(props: {
     });
   });
 
-  const submitComment = (file: string, lineText: string) => {
+  const splitRows = createMemo(() => (props.mode === "split" ? buildSplitRows(props.diff) : []));
+
+  const submitComment = (file: string, lineText: string, sendNow = false) => {
     const note = commentText().trim();
-    if (!note || !props.onCommentLine) return;
-    props.onCommentLine(file, lineText, note);
+    if (!note) return;
+    if (!sendNow && props.onQueueComment) {
+      props.onQueueComment(file, lineText, note);
+    } else if (props.onCommentLine) {
+      props.onCommentLine(file, lineText, note);
+    }
     setCommentText("");
-    setActiveIdx(null);
+    setActiveKey(null);
   };
+
+  const canComment = () => Boolean(props.onCommentLine || props.onQueueComment);
 
   return (
     <Show
-      when={parsedLines().length > 0 && props.diff.trim().length > 0}
+      when={props.diff.trim().length > 0}
       fallback={<div class="files-empty">No diff changes to display.</div>}
     >
-      <div class="diff-scroll">
-        <For each={parsedLines()}>
-          {(row) => (
-            <>
-              <div class={`diff-line ${row.cls} ${row.commentable && props.onCommentLine ? "commentable" : ""}`}>
-                <Show when={row.commentable && props.onCommentLine}>
-                  <button
-                    type="button"
-                    class="diff-comment-btn"
-                    title="Comment on this line & send to agent"
-                    onClick={() => {
-                      if (activeIdx() === row.idx) {
-                        setActiveIdx(null);
-                      } else {
-                        setActiveIdx(row.idx);
-                        setCommentText("");
-                      }
-                    }}
+      <Show
+        when={props.mode === "split"}
+        fallback={
+          <div class="diff-scroll">
+            <For each={parsedLines()}>
+              {(row) => {
+                const key = `u-${row.idx}`;
+                return (
+                  <>
+                    <div class={`diff-line ${row.cls} ${row.commentable && canComment() ? "commentable" : ""}`}>
+                      <Show when={row.commentable && canComment()}>
+                        <button
+                          type="button"
+                          class="diff-comment-btn"
+                          title="Add review comment on this line"
+                          onClick={() => {
+                            if (activeKey() === key) {
+                              setActiveKey(null);
+                            } else {
+                              setActiveKey(key);
+                              setCommentText("");
+                            }
+                          }}
+                        >
+                          +
+                        </button>
+                      </Show>
+                      <span class="diff-line-text">{row.text || " "}</span>
+                    </div>
+                    <Show when={activeKey() === key}>
+                      <form
+                        class="diff-inline-comment"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          submitComment(row.file, row.text, false);
+                        }}
+                      >
+                        <input
+                          class="settings-path-input slim"
+                          type="text"
+                          autofocus
+                          placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
+                          value={commentText()}
+                          onInput={(e) => setCommentText(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setActiveKey(null);
+                          }}
+                        />
+                        <button type="button" class="mini-btn" onClick={() => setActiveKey(null)}>
+                          Cancel
+                        </button>
+                        <Show when={props.onQueueComment}>
+                          <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
+                            + Queue
+                          </button>
+                        </Show>
+                        <Show when={props.onCommentLine}>
+                          <button
+                            type="button"
+                            class={props.onQueueComment ? "mini-btn" : "primary-btn"}
+                            disabled={!commentText().trim()}
+                            onClick={() => submitComment(row.file, row.text, true)}
+                          >
+                            Send now
+                          </button>
+                        </Show>
+                      </form>
+                    </Show>
+                  </>
+                );
+              }}
+            </For>
+          </div>
+        }
+      >
+        <div class="diff-scroll diff-split-scroll">
+          <For each={splitRows()}>
+            {(row) => {
+              const key = `s-${row.idx}`;
+              const commentLineText = () => row.right?.text ?? row.left?.text ?? "";
+              return (
+                <>
+                  <Show
+                    when={row.kind === "pair"}
+                    fallback={
+                      <div class={`diff-line ${row.metaCls || "dl-meta"}`}>
+                        <span class="diff-line-text">{row.metaText || " "}</span>
+                      </div>
+                    }
                   >
-                    +
-                  </button>
-                </Show>
-                <span class="diff-line-text">{row.text || " "}</span>
-              </div>
-              <Show when={activeIdx() === row.idx}>
-                <form
-                  class="diff-inline-comment"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    submitComment(row.file, row.text);
-                  }}
-                >
-                  <input
-                    class="settings-path-input slim"
-                    type="text"
-                    autofocus
-                    placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
-                    value={commentText()}
-                    onInput={(e) => setCommentText(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") setActiveIdx(null);
-                    }}
-                  />
-                  <button type="button" class="mini-btn" onClick={() => setActiveIdx(null)}>
-                    Cancel
-                  </button>
-                  <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
-                    Send to Agent
-                  </button>
-                </form>
-              </Show>
-            </>
-          )}
-        </For>
-      </div>
+                    <div class="diff-split-row">
+                      <div class={`diff-split-cell ${row.left?.cls || "dl-empty"}`}>
+                        <span class="diff-ln">{row.left?.num ? row.left.num : ""}</span>
+                        <span class="diff-line-text">{row.left?.text ?? ""}</span>
+                      </div>
+                      <div class={`diff-split-cell right ${row.right?.cls || "dl-empty"} ${canComment() ? "commentable" : ""}`}>
+                        <Show when={canComment()}>
+                          <button
+                            type="button"
+                            class="diff-comment-btn"
+                            title="Add review comment on this line"
+                            onClick={() => {
+                              if (activeKey() === key) setActiveKey(null);
+                              else {
+                                setActiveKey(key);
+                                setCommentText("");
+                              }
+                            }}
+                          >
+                            +
+                          </button>
+                        </Show>
+                        <span class="diff-ln">{row.right?.num ? row.right.num : ""}</span>
+                        <span class="diff-line-text">{row.right?.text ?? ""}</span>
+                      </div>
+                    </div>
+                    <Show when={activeKey() === key}>
+                      <form
+                        class="diff-inline-comment"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          submitComment(row.file, commentLineText(), false);
+                        }}
+                      >
+                        <input
+                          class="settings-path-input slim"
+                          type="text"
+                          autofocus
+                          placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
+                          value={commentText()}
+                          onInput={(e) => setCommentText(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setActiveKey(null);
+                          }}
+                        />
+                        <button type="button" class="mini-btn" onClick={() => setActiveKey(null)}>
+                          Cancel
+                        </button>
+                        <Show when={props.onQueueComment}>
+                          <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
+                            + Queue
+                          </button>
+                        </Show>
+                        <Show when={props.onCommentLine}>
+                          <button
+                            type="button"
+                            class={props.onQueueComment ? "mini-btn" : "primary-btn"}
+                            disabled={!commentText().trim()}
+                            onClick={() => submitComment(row.file, commentLineText(), true)}
+                          >
+                            Send now
+                          </button>
+                        </Show>
+                      </form>
+                    </Show>
+                  </Show>
+                </>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
     </Show>
   );
 }
@@ -200,6 +403,49 @@ export function DiffPane(props: DiffPaneProps) {
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipFeedback, setShipFeedback] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+  const [diffMode, setDiffMode] = createSignal<"unified" | "split">(
+    localStorage.getItem("duet.diff.mode") === "split" ? "split" : "unified",
+  );
+  const [reviewQueue, setReviewQueue] = createSignal<QueuedReviewComment[]>([]);
+  const [reviewedFiles, setReviewedFiles] = createSignal<Record<string, boolean>>({});
+
+  const reviewedStorageKey = () =>
+    `duet.diff.reviewed.${props.dir}::${git()?.branch || "HEAD"}`;
+
+  createEffect(
+    () => reviewedStorageKey(),
+    (k) => {
+      try {
+        const raw = localStorage.getItem(k);
+        setReviewedFiles(raw ? (JSON.parse(raw) as Record<string, boolean>) : {});
+      } catch {
+        setReviewedFiles({});
+      }
+    },
+  );
+
+  const toggleReviewedFile = (filePath: string) => {
+    setReviewedFiles((prev) => {
+      const next = { ...prev, [filePath]: !prev[filePath] };
+      if (!next[filePath]) delete next[filePath];
+      try {
+        localStorage.setItem(reviewedStorageKey(), JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const reviewedCount = createMemo(() => {
+    const map = reviewedFiles();
+    return (git()?.changed ?? []).filter((c) => Boolean(map[c.path])).length;
+  });
+
+  const toggleDiffMode = (m: "unified" | "split") => {
+    setDiffMode(m);
+    try {
+      localStorage.setItem("duet.diff.mode", m);
+    } catch {}
+  };
 
   const loadShip = async () => {
     try {
@@ -214,6 +460,33 @@ export function DiffPane(props: DiffPaneProps) {
     props.onSpawnChatWithPrompt(
       `Review comment on \`${loc}\`:\n\`\`\`diff\n${lineText}\n\`\`\`\n\n${note}`,
     );
+  };
+
+  const handleQueueComment = (file: string, lineText: string, note: string) => {
+    const loc = file || selectedFile() || git()?.branch || "diff";
+    setReviewQueue((prev) => [
+      ...prev,
+      {
+        id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        file: loc,
+        lineText,
+        note,
+      },
+    ]);
+  };
+
+  const sendQueuedReviewBatch = () => {
+    const items = reviewQueue();
+    if (items.length === 0) return;
+    const sections = items.map(
+      (item, i) =>
+        `${i + 1}. **\`${item.file}\`**\n\`\`\`diff\n${item.lineText}\n\`\`\`\n${item.note}`,
+    );
+    const branchLabel = git()?.branch ? ` on \`${git()!.branch}\`` : "";
+    props.onSpawnChatWithPrompt(
+      `Please address these ${items.length} code review ${items.length === 1 ? "comment" : "comments"}${branchLabel}:\n\n${sections.join("\n\n")}`,
+    );
+    setReviewQueue([]);
   };
 
   const loadJj = async (rev = selectedRev(), autoSwitch = false) => {
@@ -562,11 +835,29 @@ export function DiffPane(props: DiffPaneProps) {
           </button>
         </Show>
         <div class="spacer" />
+        <div class="diff-mode-toggle" title="Toggle Unified / Split side-by-side diff">
+          <button
+            type="button"
+            class={`diff-mode-btn ${diffMode() === "unified" ? "active" : ""}`}
+            onClick={() => toggleDiffMode("unified")}
+          >
+            Unified
+          </button>
+          <button
+            type="button"
+            class={`diff-mode-btn ${diffMode() === "split" ? "active" : ""}`}
+            onClick={() => toggleDiffMode("split")}
+          >
+            Split
+          </button>
+        </div>
         <Show when={tab() === "jj"}>
           <span class="tp-tag">rev {selectedRev()}</span>
         </Show>
-        <Show when={tab() === "diff" && git()?.diff_label}>
-          <span class="tp-tag">{selectedFile() || git()!.diff_label}</span>
+        <Show when={tab() === "diff" && (git()?.changed.length ?? 0) > 0}>
+          <span class="tp-tag" title="Files marked reviewed">
+            ✓ {reviewedCount()}/{git()!.changed.length}
+          </span>
         </Show>
         <Show when={tab() === "prs" && selectedPr()}>
           <button
@@ -867,7 +1158,12 @@ export function DiffPane(props: DiffPaneProps) {
               </For>
             </div>
 
-            <UnifiedDiffView diff={jj()?.diff ?? ""} onCommentLine={handleLineComment} />
+            <UnifiedDiffView
+              diff={jj()?.diff ?? ""}
+              mode={diffMode()}
+              onCommentLine={handleLineComment}
+              onQueueComment={handleQueueComment}
+            />
 
             <Show when={(jj()?.workspaces.length ?? 0) > 0}>
               <div class="commits-strip">
@@ -901,21 +1197,42 @@ export function DiffPane(props: DiffPaneProps) {
             <Show when={(git()?.changed.length ?? 0) > 0}>
               <div class="diff-chip-strip">
                 <For each={git()!.changed} keyed={(c) => c.path}>
-                  {(ch) => (
-                    <button
-                      type="button"
-                      class={`diff-file-chip ${selectedFile() === ch().path ? "active" : ""}`}
-                      onClick={() => void selectChangedFile(ch().path)}
-                    >
-                      <span class="diff-stat-code">{ch().status || "M"}</span>
-                      <span>{ch().path}</span>
-                    </button>
-                  )}
+                  {(ch) => {
+                    const isRev = () => Boolean(reviewedFiles()[ch().path]);
+                    return (
+                      <div class={`diff-file-chip-wrap ${isRev() ? "reviewed" : ""}`}>
+                        <button
+                          type="button"
+                          class={`diff-rev-check ${isRev() ? "checked" : ""}`}
+                          title={isRev() ? "Unmark file as reviewed" : "Mark file as reviewed"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleReviewedFile(ch().path);
+                          }}
+                        >
+                          {isRev() ? "✓" : ""}
+                        </button>
+                        <button
+                          type="button"
+                          class={`diff-file-chip ${selectedFile() === ch().path ? "active" : ""}`}
+                          onClick={() => void selectChangedFile(ch().path)}
+                        >
+                          <span class="diff-stat-code">{ch().status || "M"}</span>
+                          <span>{ch().path}</span>
+                        </button>
+                      </div>
+                    );
+                  }}
                 </For>
               </div>
             </Show>
 
-            <UnifiedDiffView diff={activeDiffText()} onCommentLine={handleLineComment} />
+            <UnifiedDiffView
+              diff={activeDiffText()}
+              mode={diffMode()}
+              onCommentLine={handleLineComment}
+              onQueueComment={handleQueueComment}
+            />
 
             <Show when={(git()?.commits.length ?? 0) > 0}>
               <div class="commits-strip">
@@ -1047,7 +1364,14 @@ export function DiffPane(props: DiffPaneProps) {
                       return (
                         <Show
                           when={chunks().length > 0}
-                          fallback={<UnifiedDiffView diff={pr().diff} onCommentLine={handleLineComment} />}
+                          fallback={
+                            <UnifiedDiffView
+                              diff={pr().diff}
+                              mode={diffMode()}
+                              onCommentLine={handleLineComment}
+                              onQueueComment={handleQueueComment}
+                            />
+                          }
                         >
                           <div class="pr-viewed-bar">
                             <span class="tp-tag">
@@ -1085,7 +1409,9 @@ export function DiffPane(props: DiffPaneProps) {
                                     <Show when={!isViewed()}>
                                       <UnifiedDiffView
                                         diff={chunk().diff}
+                                        mode={diffMode()}
                                         onCommentLine={handleLineComment}
+                                        onQueueComment={handleQueueComment}
                                       />
                                     </Show>
                                   </div>
@@ -1208,10 +1534,55 @@ export function DiffPane(props: DiffPaneProps) {
                     </For>
                   </div>
                 </div>
-                <UnifiedDiffView diff={cur()!.diff} onCommentLine={handleLineComment} />
+                <UnifiedDiffView
+                  diff={cur()!.diff}
+                  mode={diffMode()}
+                  onCommentLine={handleLineComment}
+                  onQueueComment={handleQueueComment}
+                />
               </Show>
             );
           })()}
+        </div>
+      </Show>
+
+      {/* Batched Code Review Queue Dock */}
+      <Show when={reviewQueue().length > 0 && !props.overviewMode}>
+        <div class="diff-batch-dock">
+          <div class="diff-batch-head">
+            <span class="diff-batch-title">
+              Review Queue · <strong>{reviewQueue().length}</strong>{" "}
+              {reviewQueue().length === 1 ? "comment" : "comments"}
+            </span>
+            <div class="diff-batch-actions">
+              <button type="button" class="mini-btn" onClick={() => setReviewQueue([])}>
+                Clear
+              </button>
+              <button type="button" class="primary-btn" onClick={sendQueuedReviewBatch}>
+                Send all to agent →
+              </button>
+            </div>
+          </div>
+          <div class="diff-batch-list">
+            <For each={reviewQueue()} keyed={(c) => c.id}>
+              {(item) => (
+                <div class="diff-batch-item">
+                  <span class="diff-batch-file">{item().file}</span>
+                  <span class="diff-batch-note">{item().note}</span>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    title="Remove comment"
+                    onClick={() =>
+                      setReviewQueue((prev) => prev.filter((x) => x.id !== item().id))
+                    }
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
         </div>
       </Show>
     </article>

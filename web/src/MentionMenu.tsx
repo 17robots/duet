@@ -63,11 +63,18 @@ BUILTIN_MAP.set("term", "terminal");
 
 export type ContextTag =
   | { kind: "file"; key: string; path: string; label: string }
+  | { kind: "context"; key: string; source: "diff" | "terminal" | "pr"; label: string; description: string }
   | { kind: "skill"; key: string; name: string; description: string; source: string }
   | { kind: "command"; key: string; name: string; description: string; source: string }
   | { kind: "image"; key: string; name: string; path: string; url: string }
   | { kind: "attachment"; key: string; name: string; path: string; url: string; size: number; mime: string }
   | { kind: "paste"; key: string; label: string; lines: number; content: string };
+
+const LIVE_CONTEXT_MENTIONS: Array<{ source: "diff" | "terminal" | "pr"; name: string; desc: string }> = [
+  { source: "diff", name: "diff", desc: "Attach current Git working diff (staged & unstaged)" },
+  { source: "terminal", name: "terminal", desc: "Attach recent output from your open PTY terminal" },
+  { source: "pr", name: "pr", desc: "Attach current branch & open GitHub PR summary" },
+];
 
 const PROMPT_HISTORY_KEY = "duet.prompt.history.v1";
 
@@ -173,6 +180,40 @@ export async function buildTaggedPrompt(
       );
     } else if (tag.kind === "paste") {
       blocks.push(`<pasted_snippet lines="${tag.lines}">\n${tag.content}\n</pasted_snippet>`);
+    } else if (tag.kind === "context") {
+      if (tag.source === "diff") {
+        try {
+          const ov = await api.gitOverview(dir);
+          const diffBody = (ov.diff || "").slice(0, 14000);
+          blocks.push(
+            `<git_diff branch="${ov.branch || "HEAD"}">\n${diffBody || "(no local changes)"}\n</git_diff>`,
+          );
+        } catch {
+          blocks.push(`<git_diff branch="HEAD" />`);
+        }
+      } else if (tag.source === "terminal") {
+        try {
+          const tail = await api.terminalTail({ dir });
+          const outText = (tail.output || "").trim().slice(-6000);
+          blocks.push(
+            `<terminal_output cwd="${tail.cwd || dir}">\n${outText || "(no active terminal output)"}\n</terminal_output>`,
+          );
+        } catch {
+          blocks.push(`<terminal_output />`);
+        }
+      } else if (tag.source === "pr") {
+        try {
+          const prRes = await api.prsList(dir);
+          const lines = (prRes.prs ?? [])
+            .slice(0, 10)
+            .map((p) => `#${p.number} [${p.state}] ${p.title} (${p.head_ref} -> ${p.base_ref}) by @${p.author}`);
+          blocks.push(
+            `<pull_requests>\n${lines.join("\n") || "(no open pull requests)"}\n</pull_requests>`,
+          );
+        } catch {
+          blocks.push(`<pull_requests />`);
+        }
+      }
     } else {
       try {
         const res = await api.filesRead(tag.path, dir);
@@ -292,6 +333,18 @@ export function parseUserMessage(raw: string): ParsedUserMessage {
       continue;
     }
 
+    // 8. Injected live context blocks (<git_diff>, <terminal_output>, <pull_requests>)
+    const ctxMatch =
+      rest.match(/^<(git_diff|terminal_output|pull_requests)[^>]*\/>\s*/) ||
+      rest.match(/^<(git_diff|terminal_output|pull_requests)[^>]*>[\s\S]*?<\/\1>\s*/);
+    if (ctxMatch) {
+      const tag = ctxMatch[1];
+      const lbl = tag === "git_diff" ? "@diff" : tag === "terminal_output" ? "@terminal" : "@pr";
+      attachments.push({ kind: "file", path: lbl, label: lbl });
+      rest = rest.slice(ctxMatch[0].length);
+      continue;
+    }
+
     break;
   }
 
@@ -317,6 +370,7 @@ export function cleanPromptText(raw: string, fallback = ""): string {
 export function tagsToParsedAttachments(tags: ContextTag[]): ParsedAttachment[] {
   return tags.map((t): ParsedAttachment => {
     if (t.kind === "file") return { kind: "file", path: t.path, label: t.label };
+    if (t.kind === "context") return { kind: "file", path: t.label, label: t.label };
     if (t.kind === "skill") return { kind: "skill", name: t.name, label: `/${t.name}` };
     if (t.kind === "command") return { kind: "command", name: t.name, label: `/${t.name}` };
     if (t.kind === "image") return { kind: "image", name: t.name, path: t.path, url: t.url };
@@ -354,6 +408,7 @@ type MentionItem =
   | { kind: "snippet"; key: string; name: string; sub: string; snippet: PromptSnippet }
   | { kind: "command"; key: string; name: string; sub: string; source: string; cmd: CommandInfo }
   | { kind: "skill"; key: string; name: string; sub: string; source: string; skill: SkillInfo }
+  | { kind: "context"; key: string; name: string; sub: string; source: "diff" | "terminal" | "pr" }
   | { kind: "file"; key: string; name: string; sub: string; file: FileTreeEntry };
 
 export interface MentionComposerProps {
@@ -535,6 +590,18 @@ export function MentionComposer(props: MentionComposerProps) {
         });
       }
     } else {
+      const matchedCtx = LIVE_CONTEXT_MENTIONS.filter(
+        (c) => !q || c.name.includes(q) || c.desc.toLowerCase().includes(q),
+      );
+      for (const c of matchedCtx) {
+        out.push({
+          kind: "context",
+          key: `ctx:${c.source}`,
+          name: `@${c.name}`,
+          sub: c.desc,
+          source: c.source,
+        });
+      }
       const matchedFiles = files().filter(
         (f) => !q || f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q),
       );
@@ -632,9 +699,11 @@ export function MentionComposer(props: MentionComposerProps) {
     const token =
       item.kind === "file"
         ? `@${item.file.path} `
-        : item.kind === "command"
-          ? `/${item.cmd.name} `
-          : `/${item.skill.name} `;
+        : item.kind === "context"
+          ? `@${item.source} `
+          : item.kind === "command"
+            ? `/${item.cmd.name} `
+            : `/${item.skill.name} `;
 
     if (tr) {
       const next = cur.slice(0, tr.start) + token + cur.slice(tr.end);
@@ -651,21 +720,29 @@ export function MentionComposer(props: MentionComposerProps) {
     const newTag: ContextTag =
       item.kind === "file"
         ? { kind: "file", key: `file:${item.file.path}`, path: item.file.path, label: item.file.name }
-        : item.kind === "command"
+        : item.kind === "context"
           ? {
-              kind: "command",
-              key: `cmd:${item.cmd.name}`,
-              name: item.cmd.name,
-              description: item.cmd.description,
-              source: item.cmd.source,
+              kind: "context",
+              key: `ctx:${item.source}`,
+              source: item.source,
+              label: `@${item.source}`,
+              description: item.sub,
             }
-          : {
-              kind: "skill",
-              key: `skill:${item.skill.name}`,
-              name: item.skill.name,
-              description: item.skill.description,
-              source: item.skill.source,
-            };
+          : item.kind === "command"
+            ? {
+                kind: "command",
+                key: `cmd:${item.cmd.name}`,
+                name: item.cmd.name,
+                description: item.cmd.description,
+                source: item.cmd.source,
+              }
+            : {
+                kind: "skill",
+                key: `skill:${item.skill.name}`,
+                name: item.skill.name,
+                description: item.skill.description,
+                source: item.skill.source,
+              };
 
     if (!props.tags.some((t) => t.key === newTag.key)) {
       props.onTagsChange([...props.tags, newTag]);
@@ -849,11 +926,13 @@ export function MentionComposer(props: MentionComposerProps) {
                   <span class="ctx-chip-label">
                     {tag().kind === "file"
                       ? (tag() as { label: string }).label
-                      : tag().kind === "attachment"
-                        ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
-                        : tag().kind === "paste"
-                          ? (tag() as { label: string }).label
-                          : `/${(tag() as { name: string }).name}`}
+                      : tag().kind === "context"
+                        ? (tag() as { label: string }).label
+                        : tag().kind === "attachment"
+                          ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
+                          : tag().kind === "paste"
+                            ? (tag() as { label: string }).label
+                            : `/${(tag() as { name: string }).name}`}
                   </span>
                   <button
                     type="button"

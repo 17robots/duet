@@ -377,6 +377,30 @@ fn api_files_read(response: *http.Response, request: *const http.Request, app: *
   try send_json_value<FileReadResponse>(response, 200, res)
 }
 
+fn api_files_write(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<FileWriteRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid file write payload")
+    return
+  }
+  res := write_project_file(arena, req.dir, req.path, req.content)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<FileWriteResponse>(response, st, res)
+}
+
+fn api_files_search(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  q_buf: [256]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  q := http.query_or(request, "q", q_buf[..], "") catch ""
+  res := search_project_files(arena, dir, q)
+  try send_json_value<FileSearchResponse>(response, 200, res)
+}
+
 fn api_skills_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -483,6 +507,108 @@ fn api_git_file_diff(response: *http.Response, request: *const http.Request, app
   rel := http.query_or(request, "path", path_buf[..], "") catch ""
   diff := get_git_file_diff(arena, dir, rel)
   try send_json_value<FileDiffResponse>(response, 200, FileDiffResponse{ path: rel, diff: diff })
+}
+
+fn api_git_diffstat(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  res := get_git_diffstat(arena, dir)
+  try send_json_value<GitDiffStatResponse>(response, 200, res)
+}
+
+fn api_terminals_tail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id_buf: [128]u8
+  dir_buf: [512]u8
+  tid := http.query_or(request, "id", id_buf[..], "") catch ""
+  dir := http.query_or(request, "dir", dir_buf[..], "") catch ""
+  res := read_terminal_tail(app.eng, arena, tid, dir, 6000)
+  try send_json_value<TerminalTailResponse>(response, 200, res)
+}
+
+fn api_desktop_notify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<DesktopNotifyRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid notify payload")
+    return
+  }
+  title := bytes.trim(req.title)
+  if title.len == 0 { title = "duet" }
+  body := bytes.trim(req.body)
+  urg := bytes.trim(req.urgency)
+  if !bytes.equal(urg, "low") && !bytes.equal(urg, "critical") {
+    urg = "normal"
+  }
+  empty_b: []u8
+  ns := process.find_executable(arena, "notify-send") catch { break empty_b }
+  if ns.len > 0 {
+    argv: [8][]const u8 = [
+      ns,
+      "--app-name=duet",
+      "--icon=duet",
+      "-u",
+      urg,
+      "--",
+      title,
+      body,
+    ]
+    _ = run_lab_cmd(arena, ns, argv[..], ".") catch { break process.Captured{} }
+  }
+  try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+}
+
+fn sanitize_ws_name_from_dir(arena: *mem.Arena, dir: []const u8) []const u8 {
+  trimmed := bytes.trim(dir)
+  for trimmed.len > 1 && trimmed[trimmed.len - 1] == '/' {
+    trimmed = trimmed[..trimmed.len - 1]
+  }
+  base := trimmed
+  slash := bytes.find_last_byte(trimmed, '/') catch trimmed.len
+  if slash < trimmed.len && slash + 1 < trimmed.len {
+    base = trimmed[slash + 1..]
+  }
+  out := mem.push_array<u8>(arena, base.len)
+  n: usize = 0
+  for b in base {
+    c := b
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+      out[n] = c
+      n += 1
+    } else if c == ' ' || c == '.' {
+      if n > 0 && out[n - 1] != '-' {
+        out[n] = '-'
+        n += 1
+      }
+    }
+  }
+  if n == 0 { return "main" }
+  return out[..n]
+}
+
+fn api_open_dir(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<OpenDirRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid open-dir payload")
+    return
+  }
+  dir := bytes.trim(req.dir)
+  if dir.len == 0 || bytes.equal(dir, ".") {
+    dir = process.environment_or(arena, "PWD", ".")
+  }
+  ws := sanitize_ws_name_from_dir(arena, dir)
+  payload := strings.format(arena, "{}\t{}", ws, dir)
+  emit_event(app.eng, "", "", "open_workspace", payload)
+  try send_json_value<OpenDirResponse>(
+    response,
+    200,
+    OpenDirResponse{ ok: true, workspace: ws, dir: dir },
+  )
 }
 
 fn api_prs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2257,7 +2383,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [120]http.Route<ServerApp> = [
+  routes: [126]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -2327,6 +2453,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/lab/run", api_lab_run),
     http.get<ServerApp>("/api/files/tree", api_files_tree),
     http.get<ServerApp>("/api/files/read", api_files_read),
+    http.post<ServerApp>("/api/files/write", api_files_write),
+    http.get<ServerApp>("/api/files/search", api_files_search),
     http.get<ServerApp>("/api/projects/discover", api_projects_discover),
     http.post<ServerApp>("/api/projects/create", api_projects_create),
     http.get<ServerApp>("/api/projects/context", api_projects_context),
@@ -2337,6 +2465,9 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/commands/read", api_commands_read),
     http.get<ServerApp>("/api/git/overview", api_git_overview),
     http.get<ServerApp>("/api/git/diff", api_git_file_diff),
+    http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
+    http.post<ServerApp>("/api/notify", api_desktop_notify),
+    http.post<ServerApp>("/api/open-dir", api_open_dir),
     http.get<ServerApp>("/api/prs", api_prs_list),
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),
@@ -2374,6 +2505,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/runs/:id/steps/:step/retry", api_step_retry),
     http.get<ServerApp>("/api/stream", api_stream),
     http.post<ServerApp>("/api/terminals", api_terminals_create),
+    http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
     http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
     http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
     http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),

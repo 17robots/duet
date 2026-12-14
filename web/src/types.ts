@@ -378,6 +378,39 @@ export interface UploadResponse {
   size: number;
 }
 
+export interface FileWriteResponse {
+  ok: boolean;
+  path: string;
+  size: number;
+  error: string;
+}
+
+export interface FileSearchHit {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface FileSearchResponse {
+  query: string;
+  hits: FileSearchHit[];
+  truncated: boolean;
+}
+
+export interface GitDiffStatResponse {
+  is_repo: boolean;
+  branch: string;
+  files: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface TerminalTailResponse {
+  id: string;
+  cwd: string;
+  output: string;
+}
+
 export interface ScheduleRecord {
   id: string;
   name: string;

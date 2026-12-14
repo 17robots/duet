@@ -117,6 +117,7 @@ fn print_usage() {
   console.println("  duet html-preview --file <f> [--width 728]   Headless PNG preview + height check")
   console.println("  duet html-render --title <t> --file <path.html> [--height 520]")
   console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"] [--secret --delivery file]")
+  console.println("  duet open [dir]                              Open/focus a folder workspace in running Duet")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -640,6 +641,41 @@ fn cmd_html_preview(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+fn cmd_open(arena: *mem.Arena, args: [][]const u8, port_override: u16) i32 {
+  target_dir: []const u8 = "."
+  for a in args {
+    if bytes.starts_with(a, "--") { continue }
+    target_dir = a
+    break
+  }
+  pwd := process.environment_or(arena, "PWD", ".")
+  resolved := target_dir
+  if bytes.equal(target_dir, ".") || target_dir.len == 0 {
+    resolved = pwd
+  } else if target_dir[0] != '/' {
+    resolved = strings.format(arena, "{}/{}", pwd, target_dir)
+  }
+  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  if port_override > 0 {
+    base_url = strings.format(arena, "http://127.0.0.1:{}", port_override)
+  }
+  url := strings.format(arena, "{}/api/open-dir", base_url)
+  req_body: []const u8 = json.marshal<OpenDirRequest>(arena, OpenDirRequest{ dir: resolved }) catch "{}"
+  pool := http.ClientPool{ timeout_ns: 5 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+    console.eprintln("duet open: could not reach Duet at {} ({}). Start with `duet serve`.", base_url, err)
+    return 1
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    console.eprintln("duet open: server returned HTTP {}", resp.status)
+    return 1
+  }
+  console.println("Opened {} in Duet ({})", resolved, base_url)
+  return 0
+}
+
 fn main() i32 {
   program := process.start()
   arena := mem.arena_alloc(0)
@@ -712,6 +748,9 @@ fn main() i32 {
   }
   if bytes.equal(sub, "ask") {
     return cmd_ask(arena, program.args[2..])
+  }
+  if bytes.equal(sub, "open") {
+    return cmd_open(arena, program.args[2..], port_override)
   }
 
   eng := init_engine(
