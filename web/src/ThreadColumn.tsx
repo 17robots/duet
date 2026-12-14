@@ -416,17 +416,25 @@ function UserMessageBubble(props: {
                       return (
                         <button
                           type="button"
-                          class="msg-att-chip msg-att-image"
-                          title={img.name}
+                          class={`msg-att-chip msg-att-image ${img.url ? "has-preview" : ""}`}
+                          title={`${img.name} — Click to zoom`}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (img.url) props.onOpenImage?.(img.url, img.name);
                           }}
                         >
-                          <Show when={img.url}>
-                            <img class="msg-att-thumb" src={img.url} alt={img.name} />
+                          <Show
+                            when={img.url}
+                            fallback={<span class="msg-att-name">{img.name}</span>}
+                          >
+                            <img
+                              class="msg-att-thumb"
+                              src={img.url}
+                              alt={img.name}
+                              loading="lazy"
+                              decoding="async"
+                            />
                           </Show>
-                          <span class="msg-att-name">{img.name}</span>
                         </button>
                       );
                     })()}

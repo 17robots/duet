@@ -1447,8 +1447,8 @@ select {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 5px;
-  max-width: 84%;
+  gap: 8px;
+  max-width: min(92%, 680px);
 }
 
 .msg-att-chip {
@@ -1465,7 +1465,7 @@ select {
   font-family: var(--sans);
   line-height: 1;
   max-width: 240px;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 button.msg-att-chip {
@@ -1484,13 +1484,52 @@ button.msg-att-chip:hover,
   padding: 2px 8px 2px 3px;
 }
 
+.msg-att-chip.msg-att-image.has-preview {
+  height: auto;
+  max-width: min(440px, 100%);
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  cursor: zoom-in;
+}
+
+.msg-att-chip.msg-att-image.has-preview:hover {
+  border-color: var(--accent);
+  background: rgba(0, 0, 0, 0.34);
+}
+
 .msg-att-thumb {
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  object-fit: cover;
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(440px, 100%);
+  max-height: 300px;
+  min-width: 120px;
+  min-height: 72px;
+  object-fit: contain;
   flex-shrink: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: none;
+  border-radius: 0;
+}
+
+.md-prose img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 480px;
+  margin: 10px 0;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.24);
+  cursor: zoom-in;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.md-prose img:hover {
+  border-color: var(--accent);
 }
 
 .msg-att-sym {
