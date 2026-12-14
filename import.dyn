@@ -548,9 +548,10 @@ fn scan_t3_code(
   }
 }
 
-fn load_t3_thread_turns(
+fn load_t3_thread_turns_with_db(
   eng: *Engine,
   arena: *mem.Arena,
+  db: sqlite.Database,
   thread_id: []const u8,
   out_title: *[]const u8,
   out_cwd: *[]const u8,
@@ -558,11 +559,6 @@ fn load_t3_thread_turns(
   out_model: *[]const u8,
   out_session_id: *[]const u8,
 ) []ImportedTurn!io.IoErr {
-  db_path := t3_db_path(arena)
-  if db_path.len == 0 { fail .NotFound }
-  db := try open_external_sqlite_ro(db_path)
-  defer sqlite.close(db)
-
   // Metadata
   m_prep := try sqlite.prepare(
     db,
@@ -605,20 +601,23 @@ fn load_t3_thread_turns(
   out_model.* = model
   out_session_id.* = sid
 
-  // Messages
+  // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
   q_prep := try sqlite.prepare(
     db,
-    `SELECT role, text, created_at
-     FROM projection_thread_messages
-     WHERE thread_id = ?1
-     ORDER BY created_at ASC, message_id ASC
-     LIMIT 400`,
+    `SELECT role, text, created_at FROM (
+       SELECT role, text, created_at, message_id
+       FROM projection_thread_messages
+       WHERE thread_id = ?1
+       ORDER BY created_at DESC, message_id DESC
+       LIMIT 160
+     )
+     ORDER BY created_at ASC, message_id ASC`,
   )
   q_stmt := q_prep.statement
   defer sqlite.finalize(&q_stmt)
   try sqlite.query(&q_stmt, thread_id)
 
-  turns := mem.push_array<ImportedTurn>(arena, 200)
+  turns := mem.push_array<ImportedTurn>(arena, 80)
   t_cnt: usize = 0
   cur_user := strings.make_builder(arena, 256)
   cur_asst := strings.make_builder(arena, 256)
@@ -1815,6 +1814,7 @@ fn create_imported_run_from_turns(
   model: []const u8,
   session_id: []const u8,
   turns: []ImportedTurn,
+  emit_sse: bool,
 ) ImportedRunInfo!io.IoErr {
   now := unix_ms()
   ws := bytes.trim(workspace)
@@ -1908,7 +1908,9 @@ fn create_imported_run_from_turns(
     finished_at: updated_ts,
   }
   try insert_imported_run_db(eng, run, steps, external_ref)
-  emit_event(eng, run_id, "", "run_created", strings.format(arena, "Imported from {}", source_label))
+  if emit_sse {
+    emit_event(eng, run_id, "", "run_created", strings.format(arena, "Imported from {}", source_label))
+  }
 
   return ImportedRunInfo{
     run_id: run_id,
@@ -1930,8 +1932,21 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
   err_buf := mem.push_array<[]const u8>(arena, max_runs + req.mcps.len + 1)
   err_cnt: usize = 0
 
+  // Reuse a single scratch arena per imported thread so bulk imports stay low-memory,
+  // and open the external T3 Code SQLite database at most once per batch.
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+
+  t3_db: sqlite.Database
+  t3_db_open := false
+  t3_db_tried := false
+  defer {
+    if t3_db_open { sqlite.close(t3_db) }
+  }
+
   for sel in req.threads {
-    ext_ref := strings.format(arena, "{}:{}", sel.source, sel.external_id)
+    mem.arena_reset(scratch)
+    ext_ref := strings.format(scratch, "{}:{}", sel.source, sel.external_id)
     if has_imported_external_ref_db(eng, ext_ref, "") {
       skipped_threads += 1
       continue
@@ -1949,17 +1964,30 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
 
     if bytes.equal(sel.source, "t3code") {
       source_label = "T3 Code"
-      load_ok = true
-      turns = load_t3_thread_turns(eng, arena, sel.external_id, &title, &cwd, &provider, &model, &session_id) catch {
-        load_ok = false
-        break empty_turns
+      if !t3_db_tried {
+        t3_db_tried = true
+        db_path := t3_db_path(arena)
+        if db_path.len > 0 {
+          t3_db_open = true
+          t3_db = open_external_sqlite_ro(db_path) catch {
+            t3_db_open = false
+            break t3_db
+          }
+        }
+      }
+      if t3_db_open {
+        load_ok = true
+        turns = load_t3_thread_turns_with_db(eng, scratch, t3_db, sel.external_id, &title, &cwd, &provider, &model, &session_id) catch {
+          load_ok = false
+          break empty_turns
+        }
       }
     } else if bytes.equal(sel.source, "claude") {
       source_label = "Claude Code"
       provider = "claude"
       session_id = sel.external_id
       load_ok = true
-      turns = load_claude_thread_turns(arena, sel.external_id, sel.source_path, &title, &cwd, &model) catch {
+      turns = load_claude_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd, &model) catch {
         load_ok = false
         break empty_turns
       }
@@ -1968,14 +1996,14 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       provider = "codex"
       session_id = sel.external_id
       load_ok = true
-      turns = load_codex_thread_turns(arena, sel.external_id, sel.source_path, &title, &cwd) catch {
+      turns = load_codex_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd) catch {
         load_ok = false
         break empty_turns
       }
     } else if bytes.equal(sel.source, "opencode") {
       source_label = "OpenCode"
       load_ok = true
-      turns = load_opencode_thread_turns(eng, arena, sel.external_id, &title, &cwd, &provider, &model) catch {
+      turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model) catch {
         load_ok = false
         break empty_turns
       }
@@ -1997,7 +2025,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
 
     info := create_imported_run_from_turns(
       eng,
-      arena,
+      scratch,
       source_label,
       ext_ref,
       title,
@@ -2007,6 +2035,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       model,
       session_id,
       turns,
+      false,
     ) catch {
       if err_cnt < err_buf.len {
         err_buf[err_cnt] = strings.format(arena, "Failed saving {} thread {}", sel.source, sel.external_id)
@@ -2014,8 +2043,18 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       }
       continue
     }
-    imported_runs[run_cnt] = info
+    imported_runs[run_cnt] = ImportedRunInfo{
+      run_id: strings.clone(arena, info.run_id),
+      workspace: strings.clone(arena, info.workspace),
+      title: strings.clone(arena, info.title),
+      source: strings.clone(arena, info.source),
+      resumable: info.resumable,
+    }
     run_cnt += 1
+  }
+
+  if run_cnt > 0 {
+    emit_event(eng, "", "", "runs_imported", strings.format(arena, "Imported {} threads", run_cnt))
   }
 
   for mcp in req.mcps {
@@ -2329,6 +2368,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
     "",
     "",
     turns,
+    true,
   ) catch {
     return ImportFileResponse{ ok: false, error: "Failed saving imported thread to database" }
   }

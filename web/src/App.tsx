@@ -246,6 +246,8 @@ export function App() {
   );
   const [sideDockOpen, setSideDockOpen] = createSignal(false);
   const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
+  const [wsLibraryOpen, setWsLibraryOpen] = createSignal(false);
+  const [wsLibraryQuery, setWsLibraryQuery] = createSignal("");
 
   // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
   const [quickLaunchOpen, setQuickLaunchOpen] = createSignal(false);
@@ -428,7 +430,6 @@ export function App() {
       await refreshRunsAndUsage();
       for (const info of importedRuns) {
         ensureWorkspaceRegistered(info.workspace || HOME_WS);
-        void ensureRunDetail(info.run_id);
       }
       if (openInStrip && importedRuns.length > 0) {
         setColumnsByWs((prev) => {
@@ -436,9 +437,9 @@ export function App() {
           const openedPerWs: Record<string, number> = {};
           for (const info of importedRuns) {
             const ws = info.workspace || HOME_WS;
-            // Open up to the 3 newest imported threads per workspace on the strip;
-            // all remaining imported threads stay searchable via ⌘K without flooding the strip.
-            if ((openedPerWs[ws] ?? 0) >= 3) continue;
+            // Open up to the 2 newest imported threads per workspace on the strip;
+            // all remaining imported threads stay instant-access in the workspace Chats picker & ⌘K.
+            if ((openedPerWs[ws] ?? 0) >= 2) continue;
             const list = [...(next[ws] ?? [])];
             if (!list.some((c) => c.runIds.includes(info.run_id))) {
               list.push({
@@ -746,6 +747,47 @@ export function App() {
 
   const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
+  // All non-archived threads belonging to the currently active workspace (for the instant Workspace Chats picker)
+  const activeWsRuns = createMemo(() => {
+    const ws = activeWorkspace();
+    return runs()
+      .filter((r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "main") === ws)
+      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  });
+
+  const activeWsOpenRunIds = createMemo(() => {
+    const s = new Set<string>();
+    for (const c of activeColumns()) {
+      for (const id of c.runIds) {
+        if (!isVirtualPaneId(id)) s.add(id);
+      }
+    }
+    return s;
+  });
+
+  const activeWsOffStripCount = createMemo(() => {
+    const open = activeWsOpenRunIds();
+    let cnt = 0;
+    for (const r of activeWsRuns()) {
+      if (!open.has(r.id)) cnt += 1;
+    }
+    return cnt;
+  });
+
+  const filteredWsLibraryRuns = createMemo(() => {
+    const q = wsLibraryQuery().trim().toLowerCase();
+    const list = activeWsRuns();
+    if (!q) return list.slice(0, 50);
+    return list
+      .filter(
+        (r) =>
+          (r.title || "").toLowerCase().includes(q) ||
+          (r.prompt || "").toLowerCase().includes(q) ||
+          (r.workflow_name || "").toLowerCase().includes(q),
+      )
+      .slice(0, 50);
+  });
+
   const glideToColumn = (colId: string) => {
     requestAnimationFrame(() => {
       const el = colElementRefs.get(colId);
@@ -847,6 +889,7 @@ export function App() {
     setActiveWorkspace(ws);
     setWsMenuOpen(false);
     setWsCreateOpen(false);
+    setWsLibraryOpen(false);
     setOverviewMode(false);
     setZenFocusMode(false);
     const cols = columnsByWs()[ws] ?? [];
@@ -1033,15 +1076,46 @@ export function App() {
     id.startsWith("diff-") ||
     id.startsWith("preview-");
 
-  const ensureRunDetail = async (runId: string) => {
+  const inFlightDetails = new Set<string>();
+
+  const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;
+    if (!force && detailsMap()[runId]) return;
+    if (inFlightDetails.has(runId)) return;
+    inFlightDetails.add(runId);
     try {
       const detail = await api.runDetail(runId);
       setDetailsMap((prev) => ({ ...prev, [runId]: detail }));
     } catch {
       // Ignore transient misses
+    } finally {
+      inFlightDetails.delete(runId);
     }
   };
+
+  // Lazily fetch thread details ONLY for columns currently visible in the active workspace.
+  // Switching workspaces loads just that row's open panes on demand — never 100 offscreen threads.
+  createEffect(
+    () => {
+      const cols = activeColumns();
+      const ids: string[] = [];
+      for (const c of cols) {
+        if (c.collapsed) continue;
+        for (const id of c.runIds) {
+          if (!isVirtualPaneId(id)) ids.push(id);
+        }
+      }
+      return ids;
+    },
+    (ids) => {
+      const curDetails = detailsMap();
+      for (const id of ids) {
+        if (!curDetails[id]) {
+          void ensureRunDetail(id, false);
+        }
+      }
+    },
+  );
 
   const spawnTerminalColumn = async (
     ws = activeWorkspace(),
@@ -1475,6 +1549,8 @@ export function App() {
     const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
     const activeIds = new Set(activeRuns.map((r) => r.id));
+    const runById = new Map<string, RunRecord>();
+    for (const r of activeRuns) runById.set(r.id, r);
 
     // Hydrate sideMeta from backend parent_run_id/thread_kind so Side Chats persist cleanly across devices/reloads
     setSideMeta((prev) => {
@@ -1501,6 +1577,7 @@ export function App() {
     const wsList = ensureHomeAtTop(Array.from(wsSet));
     setWorkspaces(wsList);
 
+    const focusedMap = focusedColByWs();
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = {};
       for (const ws of wsList) {
@@ -1514,7 +1591,36 @@ export function App() {
             cleanedCols.push({ ...col, runIds: keptIds, activePane: Math.min(col.activePane, keptIds.length - 1) });
           }
         }
-        next[ws] = cleanedCols;
+
+        // Guard against strip bloat from historical bulk imports: if a workspace has > 4 pure completed
+        // imported columns saved on its strip, keep the focused column + 2 newest imported columns;
+        // all other imported threads remain 1-click away in the Workspace Chats picker & ⌘K.
+        const pureImportedCols = cleanedCols.filter((c) =>
+          c.runIds.every((id) => {
+            const rec = runById.get(id);
+            return rec && rec.workflow_name === "import" && rec.status === "completed";
+          }),
+        );
+        if (pureImportedCols.length > 4) {
+          const focusedId = focusedMap[ws] ?? "";
+          const sortedImp = [...pureImportedCols].sort((a, b) => {
+            const ta = runById.get(a.runIds[0])?.updated_at ?? 0;
+            const tb = runById.get(b.runIds[0])?.updated_at ?? 0;
+            return tb - ta;
+          });
+          const keepImpIds = new Set<string>();
+          if (focusedId && pureImportedCols.some((c) => c.id === focusedId)) {
+            keepImpIds.add(focusedId);
+          }
+          for (const c of sortedImp) {
+            if (keepImpIds.size >= 2) break;
+            keepImpIds.add(c.id);
+          }
+          const pureImpSet = new Set(pureImportedCols.map((c) => c.id));
+          next[ws] = cleanedCols.filter((c) => !pureImpSet.has(c.id) || keepImpIds.has(c.id));
+        } else {
+          next[ws] = cleanedCols;
+        }
       }
       const placed = new Set<string>();
       for (const ws of wsList) {
@@ -1525,9 +1631,17 @@ export function App() {
       const ordered = [...activeRuns].reverse();
       for (const r of ordered) {
         if (placed.has(r.id) || minSet.has(r.id)) continue;
+        // Never blindly flood the strip with historical imported library threads;
+        // handleThreadsImported explicitly opens up to 2, and users can open any thread on demand.
+        if (r.workflow_name === "import" && r.status !== "running" && r.status !== "waiting_approval") {
+          continue;
+        }
         const ws = r.workspace || "main";
+        const curWsCols = next[ws] ?? [];
+        const isLive = r.status === "running" || r.status === "waiting_approval" || r.status === "rate_limited";
+        if (!isLive && curWsCols.length >= 8) continue;
         next[ws] = [
-          ...(next[ws] ?? []),
+          ...curWsCols,
           {
             id: makeColId(),
             runIds: [r.id],
@@ -2199,9 +2313,15 @@ export function App() {
         .then((u) => setUsageSummary(u))
         .catch(() => {});
 
-      await Promise.all(data.runs.slice(0, 14).map((r) => ensureRunDetail(r.id)));
-
       const mainCols = columnsByWs()[activeWorkspace()] ?? [];
+      const initialRunIds = mainCols
+        .flatMap((c) => c.runIds)
+        .filter((id) => !isVirtualPaneId(id))
+        .slice(0, 8);
+      if (initialRunIds.length > 0) {
+        await Promise.all(initialRunIds.map((id) => ensureRunDetail(id, false)));
+      }
+
       if (mainCols.length > 0) {
         focusColumn(focusedColByWs()[activeWorkspace()] ?? mainCols[mainCols.length - 1].id, activeWorkspace());
       } else {
@@ -2237,7 +2357,7 @@ export function App() {
       const pendingRuns = new Set<string>();
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
       const scheduleRefresh = (runId: string) => {
-        pendingRuns.add(runId);
+        if (runId) pendingRuns.add(runId);
         if (flushTimer) return;
         flushTimer = setTimeout(() => {
           flushTimer = null;
@@ -2250,8 +2370,14 @@ export function App() {
               syncRunsIntoColumns(all);
             })
             .catch(() => {});
-          for (const id of ids) void ensureRunDetail(id);
-        }, 65);
+          const loaded = detailsMap();
+          const openNow = activeWsOpenRunIds();
+          for (const id of ids) {
+            if (loaded[id] || openNow.has(id)) {
+              void ensureRunDetail(id, true);
+            }
+          }
+        }, 85);
       };
 
       es.addEventListener("duet", (msg) => {
@@ -2260,6 +2386,10 @@ export function App() {
           const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
           if (ev.kind === "config_reloaded") {
             void api.providers().then((p) => setProviders(p)).catch(() => {});
+            return;
+          }
+          if (ev.kind === "runs_imported") {
+            scheduleRefresh("");
             return;
           }
           if (ev.kind === "sync_state") {
@@ -2413,6 +2543,10 @@ export function App() {
           }
           if (newMenuOpen()) {
             setNewMenuOpen(false);
+            return;
+          }
+          if (wsLibraryOpen()) {
+            setWsLibraryOpen(false);
             return;
           }
           if (wsMenuOpen()) {
@@ -4672,6 +4806,86 @@ export function App() {
             </Show>
           </div>
 
+          {/* Workspace Chats / Imported Library Picker (appears when row has off-strip chats) */}
+          <Show when={activeWsOffStripCount() > 0}>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class={`chrome-btn ws-library-btn ${wsLibraryOpen() ? "active" : ""}`}
+                title={`Browse all ${activeWsRuns().length} threads in ${activeWorkspace() === HOME_WS ? "Home" : `/${activeWorkspace()}`}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setWsMenuOpen(false);
+                  setNewMenuOpen(false);
+                  setLayoutMenuOpen(false);
+                  setWsLibraryQuery("");
+                  setWsLibraryOpen((v) => !v);
+                }}
+              >
+                <span>{activeWsRuns().length} chats</span>
+                <IconChevronDown size={11} />
+              </button>
+              <Show when={wsLibraryOpen()}>
+                <div
+                  class="glass-menu ws-library-popover"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <div class="ws-menu-head">
+                    <span class="menu-section-label">
+                      {activeWorkspace() === HOME_WS ? "Home" : `/${activeWorkspace()}`} Threads
+                    </span>
+                    <span class="ws-head-hint">{activeWsRuns().length} total</span>
+                  </div>
+                  <div class="ws-library-search-wrap">
+                    <input
+                      type="text"
+                      class="ws-create-input"
+                      placeholder="Filter chats in this workspace…"
+                      value={wsLibraryQuery()}
+                      autofocus
+                      onInput={(e) => setWsLibraryQuery(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="menu-list ws-library-list">
+                    <Show
+                      when={filteredWsLibraryRuns().length > 0}
+                      fallback={<div class="ws-library-empty">No matching threads</div>}
+                    >
+                      <For each={filteredWsLibraryRuns()} keyed={(r) => r.id}>
+                        {(r) => {
+                          const onStrip = () => activeWsOpenRunIds().has(r().id);
+                          const title = () =>
+                            (r().title || "").trim() ||
+                            cleanPromptText(r().prompt || "", "Thread").slice(0, 68) ||
+                            "Thread";
+                          return (
+                            <button
+                              type="button"
+                              class={`menu-row ${onStrip() ? "active" : ""}`}
+                              onClick={() => {
+                                setWsLibraryOpen(false);
+                                jumpToRun(r());
+                              }}
+                            >
+                              <span class={`t-dot ${r().status === "running" ? "running" : r().status === "failed" ? "err" : "ok"}`} />
+                              <span class="menu-row-label">{title()}</span>
+                              <Show when={onStrip()}>
+                                <span class="tp-tag">open</span>
+                              </Show>
+                              <Show when={!onStrip() && r().workflow_name === "import"}>
+                                <span class="tp-tag">imported</span>
+                              </Show>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
+
           {/* One-click Workspace Dev Preset Launcher (when dev_cmd or preview_url is configured) */}
           <Show when={activeWsPreset()?.dev_cmd || activeWsPreset()?.preview_url}>
             <button
@@ -5205,6 +5419,7 @@ export function App() {
             setWsMenuOpen(false);
             setWsCreateOpen(false);
           }
+          if (wsLibraryOpen()) setWsLibraryOpen(false);
           if (newMenuOpen()) setNewMenuOpen(false);
           if (layoutMenuOpen()) setLayoutMenuOpen(false);
           if (settledDrawerOpen()) setSettledDrawerOpen(false);

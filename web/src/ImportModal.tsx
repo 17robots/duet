@@ -81,6 +81,7 @@ export function ImportModal(props: ImportModalProps) {
   const [scan, setScan] = createSignal<ImportScanResponse | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [applying, setApplying] = createSignal(false);
+  const [importProgress, setImportProgress] = createSignal<{ done: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = createSignal("");
   const [statusMsg, setStatusMsg] = createSignal("");
 
@@ -416,26 +417,48 @@ export function ImportModal(props: ImportModalProps) {
       let skippedThreads = 0;
 
       if (chosenThreads.length > 0 || chosenMcps.length > 0) {
-        const res = await api.importApply({
-          threads: chosenThreads.map((t) => ({
-            source: t.source,
-            external_id: t.external_id,
-            workspace: resolveWorkspaceForCwd(t.cwd, t.project_name),
-            source_path: t.source_path,
-          })),
-          mcps: chosenMcps.map((m) => ({
-            name: m.name,
-            command: m.command,
-            args: m.args,
-            endpoint: m.endpoint,
-            scope: m.scope,
-          })),
-        });
-        importedRuns = res.imported_runs ?? [];
-        importedMcps = res.imported_mcps ?? 0;
-        skippedThreads = res.skipped_threads ?? 0;
-        if (res.errors?.length) {
-          setErrorMsg(res.errors[0]);
+        const BATCH_SIZE = 6;
+        const totalThreads = chosenThreads.length;
+        const batches = Math.max(1, Math.ceil(totalThreads / BATCH_SIZE));
+        let firstErr = "";
+
+        if (totalThreads > 0) {
+          setImportProgress({ done: 0, total: totalThreads });
+        }
+
+        for (let b = 0; b < batches; b++) {
+          const slice = chosenThreads.slice(b * BATCH_SIZE, (b + 1) * BATCH_SIZE);
+          const mcpSlice = b === 0 ? chosenMcps : [];
+          const res = await api.importApply({
+            threads: slice.map((t) => ({
+              source: t.source,
+              external_id: t.external_id,
+              workspace: resolveWorkspaceForCwd(t.cwd, t.project_name),
+              source_path: t.source_path,
+            })),
+            mcps: mcpSlice.map((m) => ({
+              name: m.name,
+              command: m.command,
+              args: m.args,
+              endpoint: m.endpoint,
+              scope: m.scope,
+            })),
+          });
+          if (res.imported_runs?.length) {
+            importedRuns = importedRuns.concat(res.imported_runs);
+          }
+          importedMcps += res.imported_mcps ?? 0;
+          skippedThreads += res.skipped_threads ?? 0;
+          if (!firstErr && res.errors?.length) {
+            firstErr = res.errors[0];
+          }
+          if (totalThreads > 0) {
+            setImportProgress({ done: Math.min((b + 1) * BATCH_SIZE, totalThreads), total: totalThreads });
+          }
+        }
+
+        if (firstErr) {
+          setErrorMsg(firstErr);
         }
         if (importedRuns.length > 0) {
           props.onThreadsImported(importedRuns, openAfterImport());
@@ -467,6 +490,7 @@ export function ImportModal(props: ImportModalProps) {
       setErrorMsg(err instanceof Error ? err.message : "Import failed");
     } finally {
       setApplying(false);
+      setImportProgress(null);
     }
   };
 
@@ -542,6 +566,7 @@ export function ImportModal(props: ImportModalProps) {
       setErrorMsg(err instanceof Error ? err.message : "File import failed");
     } finally {
       setApplying(false);
+      setImportProgress(null);
     }
   };
 
@@ -920,7 +945,9 @@ export function ImportModal(props: ImportModalProps) {
                 onClick={() => void handleApplySelected()}
               >
                 {applying()
-                  ? "Importing…"
+                  ? importProgress()
+                    ? `Importing ${importProgress()!.done} / ${importProgress()!.total}…`
+                    : "Importing…"
                   : selectedCounts().total > 0
                     ? `Import ${selectedSummary()}`
                     : "Select items to import"}

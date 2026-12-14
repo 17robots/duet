@@ -39,6 +39,19 @@ export const MODEL_PRESETS: Record<string, string[]> = {
   antigravity: ["", "gemini-4-neon", "gemini-4-argon", "gemini-2.5-pro", "claude-sonnet-4-6", "claude-opus-4-6"],
 };
 
+// Shared 30s cache for project context checks so multiple columns in the same workspace
+// do not fire duplicate /api/projects/context requests on mount or workspace switch.
+const projectCtxCache = new Map<string, { ts: number; promise: Promise<ProjectContextResponse | null> }>();
+
+function getCachedProjectContext(dir: string): Promise<ProjectContextResponse | null> {
+  const now = Date.now();
+  const hit = projectCtxCache.get(dir);
+  if (hit && now - hit.ts < 30_000) return hit.promise;
+  const promise = api.projectsContext(dir).catch(() => null);
+  projectCtxCache.set(dir, { ts: now, promise });
+  return promise;
+}
+
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   narrow: "⅓",
   half: "½",
@@ -610,6 +623,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
+  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(12);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
@@ -641,6 +655,16 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const scrollToTurn = (stepId: string) => {
     if (!streamRef || !stepId) return;
+    const all = steps();
+    const idx = all.findIndex((s) => s.step_id === stepId);
+    if (idx >= 0 && all.length - idx > visibleTurnLimit()) {
+      setVisibleTurnLimit(all.length);
+      requestAnimationFrame(() => {
+        const el = streamRef?.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null;
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      return;
+    }
     const el = streamRef.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null;
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -727,6 +751,29 @@ export function ThreadPane(props: ThreadPaneProps) {
   const run = () => props.detail.run;
   const steps = () => props.detail.steps;
   const events = () => props.detail.events;
+
+  createEffect(
+    () => run().id,
+    () => {
+      setVisibleTurnLimit(12);
+      setFocusedStepId("");
+    },
+  );
+
+  const displayedSteps = createMemo(() => {
+    const list = steps();
+    const focused = focusedStepId();
+    if (focused) return list.filter((s) => s.step_id === focused);
+    if (findQuery().trim()) return list;
+    const lim = visibleTurnLimit();
+    if (list.length <= lim) return list;
+    return list.slice(list.length - lim);
+  });
+
+  const hiddenTurnCount = createMemo(() => {
+    if (focusedStepId() || findQuery().trim()) return 0;
+    return Math.max(0, steps().length - displayedSteps().length);
+  });
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
@@ -791,7 +838,11 @@ export function ThreadPane(props: ThreadPaneProps) {
       steps().some((s) => s.status === "running" || s.status === "pending"),
   );
 
-  const isWorkflow = createMemo(() => steps().length > 1 || run().workflow_name !== "quick");
+  const isWorkflow = createMemo(() => {
+    const wf = run().workflow_name;
+    if (wf === "import") return false;
+    return steps().length > 1 || wf !== "quick";
+  });
   const stMeta = createMemo(() => statusMeta(run().status));
 
   const eventsByStep = createMemo(() => {
@@ -827,10 +878,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         setProjCtx(null);
         return;
       }
-      void api
-        .projectsContext(dir)
-        .then((ctx) => setProjCtx(ctx))
-        .catch(() => setProjCtx(null));
+      void getCachedProjectContext(dir).then((ctx) => setProjCtx(ctx));
     },
   );
 
@@ -2039,7 +2087,28 @@ export function ThreadPane(props: ThreadPaneProps) {
       {/* Calm Conversational Stream */}
       <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
         <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
-          <Show when={run().prompt}>
+          <Show when={hiddenTurnCount() > 0}>
+            <div class="earlier-turns-bar">
+              <button
+                type="button"
+                class="earlier-turns-btn"
+                onClick={() => setVisibleTurnLimit((v) => v + 20)}
+              >
+                ↑ Load earlier turns ({hiddenTurnCount()} hidden)
+              </button>
+              <Show when={hiddenTurnCount() > 20}>
+                <button
+                  type="button"
+                  class="earlier-turns-all-btn"
+                  onClick={() => setVisibleTurnLimit(steps().length)}
+                >
+                  Show all {steps().length}
+                </button>
+              </Show>
+            </div>
+          </Show>
+
+          <Show when={run().prompt && hiddenTurnCount() === 0}>
             <UserMessageBubble
               raw={run().prompt}
               onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
@@ -2049,11 +2118,16 @@ export function ThreadPane(props: ThreadPaneProps) {
           </Show>
 
           <For
-            each={steps().filter((s) => !focusedStepId() || s.step_id === focusedStepId())}
+            each={displayedSteps()}
             keyed={(s) => s.step_id}
           >
             {(step) => {
               const isSteer = () => step().step_id.startsWith("steer_");
+              const showTurnUserBubble = () =>
+                isSteer() ||
+                (run().workflow_name === "import" &&
+                  step().seq > 1 &&
+                  Boolean(step().prompt?.trim()));
               const showStepHead = () =>
                 isWorkflow() ||
                 step().status === "failed" ||
@@ -2077,7 +2151,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   data-turn-id={step().step_id}
                   class={`turn-block st-${step().status} ${isFindHit() ? "find-hit-active" : ""}`}
                 >
-                  <Show when={isSteer()}>
+                  <Show when={showTurnUserBubble()}>
                     <UserMessageBubble
                       raw={step().prompt}
                       onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
