@@ -268,4 +268,12 @@ fn test_store_prompts_pr_viewed_and_event_windowing() {
   testing.expect(bytes.equal(evs[0].kind, "tool"), "oldest of newest-3 window should be tool")
   testing.expect(bytes.equal(evs[1].kind, "html_render"), "second should be html_render")
   testing.expect(bytes.equal(evs[2].kind, "tasks"), "newest should be tasks")
+
+  // 4. Completing a step prunes its transient 'chunk' rows while preserving structured events
+  update_step_state(eng, "run-ev-1", "step-1", "completed", 1, "final output", "", false, true)
+  after_chunks := get_run_events(eng, arena, "run-ev-1", 1, 20)
+  for e in after_chunks {
+    testing.expect(!bytes.equal(e.kind, "chunk"), "completed step should have all chunk events pruned")
+  }
+  testing.expect(after_chunks.len >= 3, "non-chunk events should remain intact after chunk pruning")
 }

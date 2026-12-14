@@ -1,0 +1,34 @@
+# Self-Hosting Duet Online Relay
+
+Run your own `duet.example.com` site so any browser, desktop, or phone can switch between all of your computers over HTTPS — even behind NAT or firewalls, without opening inbound ports on your dev boxes.
+
+## 1. Build & copy the `duet` binary to your VPS
+
+```bash
+deck run release
+scp build/duet root@your-vps:/opt/duet/duet
+```
+
+## 2. Install the systemd service & Caddy reverse proxy
+
+```bash
+sudo useradd -r -s /usr/sbin/nologin duet || true
+sudo mkdir -p /opt/duet
+sudo chown -R duet:duet /opt/duet
+
+sudo cp deploy/relay/duet-relay.service /etc/systemd/system/duet-relay.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now duet-relay.service
+
+# Install Caddy, replace duet.example.com in Caddyfile, and reload
+sudo cp deploy/relay/Caddyfile /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+## 3. Connect your computers
+
+On each workstation running Duet:
+
+1. Open **Connect → Online Relay** (or click **`● Local ▾`** in the top bar → **Pair Machine / Online Relay…**).
+2. Enter your relay URL (`https://duet.example.com`), a machine slug (e.g. `arch-desktop`), and click **Connect Relay** (or pass `--relay https://duet.example.com --machine arch-desktop` when starting `duet serve`).
+3. Visit `https://duet.example.com/m/arch-desktop/` from any browser or pair it in Duet Desktop / Duet Mobile!

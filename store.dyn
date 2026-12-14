@@ -33,6 +33,7 @@ nocopy struct Engine {
   lock: sync.Mutex,
   event_cond: sync.Condition,
   last_event_id: i64,
+  boot_id: i64,
   run_seq: u64,
   children: [MaxActiveChildren]ActiveChild,
   term_lock: sync.Mutex,
@@ -354,6 +355,13 @@ fn init_engine_with_db_path(
     schema_buf[..],
   ) catch {}
 
+  // Storage hygiene: prune persisted streaming token chunks from finished runs (final output is already in run_steps.output).
+  sqlite.execute(
+    db,
+    "DELETE FROM events WHERE kind = 'chunk' AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+    schema_buf[..],
+  ) catch {}
+
   eng := mem.push<Engine>(arena)
   eng.* = Engine{
     arena: arena,
@@ -366,6 +374,7 @@ fn init_engine_with_db_path(
     lock: sync.mutex(),
     event_cond: sync.condition(),
     last_event_id: 0,
+    boot_id: unix_ms(),
     run_seq: 0,
     term_lock: sync.mutex(),
     term_cond: sync.condition(),
@@ -704,6 +713,20 @@ fn update_step_state(
   stmt := prep.statement
   sqlite.run(&stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
   sqlite.finalize(&stmt)
+  // Once a step finishes, its final output is persisted in run_steps.output — prune transient streaming chunk rows.
+  if bytes.equal(status, "completed") || bytes.equal(status, "failed") || bytes.equal(status, "cancelled") || bytes.equal(status, "rejected") {
+    p_clean := sqlite.prepare(
+      eng.db,
+      "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
+    ) catch {
+      sync.condition_broadcast(&eng.event_cond)
+      sync.unlock(&eng.lock)
+      return
+    }
+    s_clean := p_clean.statement
+    sqlite.run(&s_clean, run_id, step_id) catch {}
+    sqlite.finalize(&s_clean)
+  }
   sync.condition_broadcast(&eng.event_cond)
   sync.unlock(&eng.lock)
 }

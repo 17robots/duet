@@ -3,8 +3,10 @@
 
 use "core/bytes"
 use "core/io"
+use "core/parse"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
@@ -633,17 +635,39 @@ fn check_config_hot_reload(eng: *Engine, scratch: *mem.Arena, last_hash: *u64) {
   }
 }
 
+fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
+  empty_entries: []fs.DirectoryEntry
+  entries := fs.list(arena, "/tmp") catch empty_entries
+  max_age_ms: i64 = 5 * 60 * 1000
+  for ent in entries {
+    name := ent.name
+    if !bytes.starts_with(name, "duet-secret-") || !bytes.ends_with(name, ".txt") { continue }
+    mid := name[12..name.len - 4]
+    ts := parse.value<i64>(mid) catch 0
+    if ts > 0 && now_ms - ts > max_age_ms {
+      full := strings.format(arena, "/tmp/{}", name)
+      fs.remove(full) catch {}
+    }
+  }
+}
+
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
   last_cfg_hash: u64 = 0
   tick: u64 = 0
+  cleanup_stale_secret_files(scratch, unix_ms())
   for {
     time.sleep(700 * time.Millisecond)
     tick += 1
     mem.arena_reset(scratch)
     now := unix_ms()
+
+    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min).
+    if tick % 90 == 0 {
+      cleanup_stale_secret_files(scratch, now)
+    }
 
     // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).
     _ = sync_active_imported_runs(eng, scratch, tick % 12 == 0, false)

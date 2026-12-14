@@ -1,0 +1,12 @@
+# Automatic HTTPS reverse proxy for Duet Online Relay.
+# Replace duet.example.com with your domain pointed at this VPS.
+
+duet.example.com {
+	encode zstd gzip
+
+	# Flush Server-Sent Events (/api/events) immediately with zero buffering
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+	}
+}

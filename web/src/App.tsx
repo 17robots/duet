@@ -235,6 +235,7 @@ function isVirtualPaneId(id: string): boolean {
 
 export function App() {
   const [connected, setConnected] = createSignal(false);
+  const [serverUpdated, setServerUpdated] = createSignal(false);
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
   const [workflows, setWorkflows] = createSignal<WorkflowFileInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = createSignal("claude");
@@ -2802,7 +2803,18 @@ export function App() {
     () => streamEpoch(),
     () => {
       const es = new EventSource(resolveStreamUrl("/api/stream"));
-      es.addEventListener("ready", () => setConnected(true));
+      let seenBootId = 0;
+      es.addEventListener("ready", () => {
+        setConnected(true);
+        void api
+          .health()
+          .then((h) => {
+            if (!h.boot_id) return;
+            if (seenBootId === 0) seenBootId = h.boot_id;
+            else if (h.boot_id !== seenBootId) setServerUpdated(true);
+          })
+          .catch(() => {});
+      });
       es.onerror = () => setConnected(false);
 
       const pendingRuns = new Set<string>();
@@ -5960,6 +5972,16 @@ export function App() {
         </div>
 
         <div class="chrome-right">
+          <Show when={serverUpdated()}>
+            <button
+              type="button"
+              class="status-pill st-info clickable"
+              title="Duet server restarted with a newer build — click to reload UI"
+              onClick={() => window.location.reload()}
+            >
+              <span>↻ Update ready · Reload</span>
+            </button>
+          </Show>
           <Show when={zenFocusMode()}>
             <button
               type="button"

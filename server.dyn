@@ -59,7 +59,10 @@ fn send_api_error(response: *http.Response, status: u16, msg: []const u8) !io.Io
 }
 
 fn api_health(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  try http.json(response, 200, `{"ok":true,"service":"duet"}`)
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  body := strings.format(arena, `{{"ok":true,"service":"duet","boot_id":{}}}`, app.eng.boot_id)
+  try http.json(response, 200, body)
 }
 
 fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2067,7 +2070,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     try http.text(response, 404, "not found\n")
     return
   }
-  cache: []const u8 = "no-cache"
+  cache: []const u8 = "no-store, must-revalidate"
   if bytes.starts_with(asset.path, "assets/") {
     cache = "public, max-age=31536000, immutable"
   }

@@ -141,6 +141,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  health: () => jsonFetch<{ ok: boolean; service: string; boot_id?: number }>("/api/health"),
   bootstrap: () => jsonFetch<BootstrapResponse>("/api/bootstrap"),
   providers: () => jsonFetch<ProviderStatus[]>("/api/providers"),
   providerUpsert: (payload: {
