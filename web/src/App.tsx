@@ -60,6 +60,7 @@ const ConnectModal = lazy(() => import("./ConnectModal"), { export: "ConnectModa
 const ImportModal = lazy(() => import("./ImportModal"), { export: "ImportModal" });
 const OpenThreadModal = lazy(() => import("./OpenThreadModal"), { export: "OpenThreadModal" });
 const ComputerUsePane = lazy(() => import("./ComputerUsePane"), { export: "ComputerUsePane" });
+const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export: "ProjectCreatorModal" });
 const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
 const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
@@ -224,7 +225,8 @@ function isVirtualPaneId(id: string): boolean {
     id.startsWith("files-") ||
     id.startsWith("diff-") ||
     id.startsWith("preview-") ||
-    id.startsWith("computer-")
+    id.startsWith("computer-") ||
+    id.startsWith("img-")
   );
 }
 
@@ -608,6 +610,8 @@ export function App() {
   >({});
   const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
   const [previewPanesMap, setPreviewPanesMap] = createSignal<Record<string, { url: string }>>({});
+  const [imagePanesMap, setImagePanesMap] = createSignal<Record<string, { url: string; name: string }>>({});
+  const [lightboxZoomed, setLightboxZoomed] = createSignal(false);
   const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
   const [draftVoiceInterim, setDraftVoiceInterim] = createSignal<Record<string, string>>({});
   const [soundEnabled, setSoundEnabled] = createSignal(true);
@@ -1198,6 +1202,12 @@ export function App() {
             delete next[id];
             return next;
           });
+        } else if (id.startsWith("img-")) {
+          setImagePanesMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
         } else if (!activeRunIds.includes(id)) {
           activeRunIds.push(id);
         }
@@ -1494,6 +1504,45 @@ export function App() {
     const paneId = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setPreviewPanesMap((prev) => ({ ...prev, [paneId]: { url } }));
+    setColumnsByWs((prev) => {
+      const list = [...(prev[ws] ?? [])];
+      const curId = focusedColByWs()[ws];
+      const curIdx = list.findIndex((c) => c.id === curId);
+      const insertAt = curIdx >= 0 ? curIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: appearance().defaultToolWidth,
+      });
+      return { ...prev, [ws]: list };
+    });
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+  };
+
+  const spawnImageColumn = (url: string, name = "Image", ws = activeWorkspace()) => {
+    ensureWorkspaceRegistered(ws);
+    // Reuse if the same image is already open in this workspace
+    const existingCols = columnsByWs()[ws] ?? [];
+    const curMap = imagePanesMap();
+    for (const col of existingCols) {
+      const hitIdx = col.runIds.findIndex(
+        (id) => id.startsWith("img-") && curMap[id]?.url === url,
+      );
+      if (hitIdx >= 0) {
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        focusPane(col.id, hitIdx, ws);
+        return;
+      }
+    }
+    const paneId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setImagePanesMap((prev) => ({ ...prev, [paneId]: { url, name } }));
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
       const curId = focusedColByWs()[ws];
@@ -2866,6 +2915,7 @@ export function App() {
             return;
           }
           if (lightboxImage()) {
+            setLightboxZoomed(false);
             setLightboxImage(null);
             return;
           }
@@ -3381,7 +3431,8 @@ export function App() {
     id.startsWith("files-") ||
     id.startsWith("diff-") ||
     id.startsWith("preview-") ||
-    id.startsWith("computer-");
+    id.startsWith("computer-") ||
+    id.startsWith("img-");
 
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
     setColumnsByWs((prev) => {
@@ -3700,6 +3751,12 @@ export function App() {
       });
     } else if (runId.startsWith("preview-")) {
       setPreviewPanesMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    } else if (runId.startsWith("img-")) {
+      setImagePanesMap((prev) => {
         const next = { ...prev };
         delete next[runId];
         return next;
@@ -4158,6 +4215,7 @@ export function App() {
     }
     if (id.startsWith("diff-")) return { label: "PR & Diff", status: "diff" };
     if (id.startsWith("preview-")) return { label: "Preview", status: "preview" };
+    if (id.startsWith("img-")) return { label: imagePanesMap()[id]?.name || "Image", status: "preview" };
     const r = detailsMap()[id]?.run ?? runsById().get(id);
     const label =
       (r?.title || "").trim() ||
@@ -4269,6 +4327,7 @@ export function App() {
                 const isDiff = () => rid().startsWith("diff-");
                 const isPreview = () => rid().startsWith("preview-");
                 const isComputer = () => rid().startsWith("computer-");
+                const isImage = () => rid().startsWith("img-");
                 const isActiveInCol = () => activeIdx() === paneIdx();
                 const isFocusedPane = () => isFocusedCol() && isActiveInCol();
                 const hiddenByTab = () => isTabbed() && !isActiveInCol();
@@ -4277,6 +4336,41 @@ export function App() {
                     class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
                     onMouseDown={() => focusPane(col().id, paneIdx(), ws())}
                   >
+                    <Show
+                      when={!isImage()}
+                      fallback={
+                        <Show when={imagePanesMap()[rid()]}>
+                          {(imgInfo) => (
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <ImagePane
+                                url={imgInfo().url}
+                                name={imgInfo().name}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                                onNotify={(msg) => showToast(msg)}
+                              />
+                            </Loading>
+                          )}
+                        </Show>
+                      }
+                    >
                     <Show
                       when={!isComputer()}
                       fallback={
@@ -5215,6 +5309,7 @@ export function App() {
               </Show>
                 );
               })()}
+            </Show>
             </Show>
             </Show>
             </Show>
@@ -7661,23 +7756,78 @@ export function App() {
         {(img) => (
           <div
             class="modal-backdrop lightbox-backdrop"
-            onMouseDown={() => setLightboxImage(null)}
+            onMouseDown={() => {
+              setLightboxZoomed(false);
+              setLightboxImage(null);
+            }}
           >
             <div class="lightbox-frame" onMouseDown={(e) => e.stopPropagation()}>
               <div class="lightbox-head">
                 <span class="lightbox-title">{img().name}</span>
-                <a class="mini-btn" href={img().url} target="_blank" rel="noreferrer">
+                <button
+                  type="button"
+                  class={`mini-btn ${lightboxZoomed() ? "active" : ""}`}
+                  title="Toggle fit vs 100% actual pixels"
+                  onClick={() => setLightboxZoomed((v) => !v)}
+                >
+                  {lightboxZoomed() ? "Fit" : "100%"}
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Open this picture in a side-by-side Niri window pane"
+                  onClick={() => {
+                    const { url, name } = img();
+                    setLightboxZoomed(false);
+                    setLightboxImage(null);
+                    spawnImageColumn(url, name);
+                  }}
+                >
+                  Open in Pane
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Open in system image viewer"
+                  onClick={() => {
+                    const url = img().url;
+                    if (url.startsWith("/api/uploads/")) {
+                      void api
+                        .uploadOpen(url)
+                        .then((res) => {
+                          if (!res.ok) showError(res.error || "Could not open image externally");
+                        })
+                        .catch((err) =>
+                          showError(err instanceof Error ? err.message : "Could not open image externally"),
+                        );
+                    } else {
+                      window.open(url, "_blank", "noopener,noreferrer");
+                    }
+                  }}
+                >
                   Open ↗
-                </a>
+                </button>
                 <button
                   type="button"
                   class="settings-close-btn"
-                  onClick={() => setLightboxImage(null)}
+                  onClick={() => {
+                    setLightboxZoomed(false);
+                    setLightboxImage(null);
+                  }}
                 >
                   ×
                 </button>
               </div>
-              <img class="lightbox-img" src={img().url} alt={img().name} />
+              <div
+                class={`lightbox-stage ${lightboxZoomed() ? "is-zoomed" : "is-fit"}`}
+                onDblClick={() => setLightboxZoomed((v) => !v)}
+              >
+                <img
+                  class={`lightbox-img ${lightboxZoomed() ? "is-zoomed" : ""}`}
+                  src={img().url}
+                  alt={img().name}
+                />
+              </div>
             </div>
           </div>
         )}

@@ -1040,6 +1040,26 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
   try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct })
 }
 
+fn api_upload_open(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := try http.param(request, "name")
+  if !is_safe_rel_path(name) || bytes.contains(name, "/") {
+    try send_api_error(response, 400, "invalid upload name")
+    return
+  }
+  rel := strings.format(arena, ".duet/uploads/{}", name)
+  if !fs.exists(rel) {
+    try send_api_error(response, 404, "upload not found")
+    return
+  }
+  res := open_file_external(arena, rel)
+  status: u16 = 200
+  if !res.ok { status = 400 }
+  try send_json_value<OpenConfigResponse>(response, status, res)
+}
+
 fn api_voice_transcribe(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1840,7 +1860,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [102]http.Route<ServerApp> = [
+  routes: [103]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1907,6 +1927,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),
     http.get<ServerApp>("/api/uploads/:name", api_upload_serve),
+    http.post<ServerApp>("/api/uploads/:name/open", api_upload_open),
     http.post<ServerApp>("/api/voice/transcribe", api_voice_transcribe),
     http.get<ServerApp>("/api/schedules", api_schedules_list),
     http.post<ServerApp>("/api/schedules", api_schedules_create),

@@ -835,6 +835,73 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResp
   }
 }
 
+fn open_file_external(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResponse {
+  target := rel_or_abs
+  if !bytes.starts_with(target, "/") {
+    cwd := cu_resolve_abs_cwd(arena)
+    if cwd.len > 0 && bytes.starts_with(cwd, "/") {
+      target = strings.format(arena, "{}/{}", cwd, target)
+    }
+  }
+  candidates: [2][]const u8 = ["xdg-open", "open"]
+  chosen_exe: []const u8 = ""
+  chosen_name: []const u8 = ""
+  for cand in candidates {
+    empty_b: []u8
+    found := process.find_executable(arena, cand) catch { break empty_b }
+    if found.len > 0 {
+      chosen_exe = found
+      chosen_name = cand
+      break
+    }
+  }
+  if chosen_exe.len == 0 {
+    return OpenConfigResponse{
+      ok: false,
+      path: target,
+      error: "no desktop opener (xdg-open/open) found on PATH",
+    }
+  }
+  argv: [2][]const u8 = [chosen_exe, target]
+  spawn_arena := mem.arena_alloc(0)
+  env := inherit_environment(spawn_arena)
+  dev_null := fs.open("/dev/null") catch {
+    break fs.File{}
+  }
+  redir := process.Redirect{}
+  if fs.is_open(&dev_null) {
+    redir = process.redirect(dev_null.descriptor)
+  }
+  defer {
+    if fs.is_open(&dev_null) { fs.close(&dev_null) }
+  }
+  _ = process.spawn(
+    spawn_arena,
+    chosen_exe,
+    argv[..],
+    process.Options{
+      input: redir,
+      output: redir,
+      error: redir,
+      environment: env,
+      group: true,
+    },
+  ) catch err {
+    mem.arena_release(spawn_arena)
+    return OpenConfigResponse{
+      ok: false,
+      editor: chosen_name,
+      path: target,
+      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+    }
+  }
+  return OpenConfigResponse{
+    ok: true,
+    editor: chosen_name,
+    path: target,
+  }
+}
+
 fn ascii_lower_byte(c: u8) u8 {
   if c >= 'A' && c <= 'Z' { return c + 32 }
   return c

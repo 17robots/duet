@@ -797,9 +797,9 @@ select {
 [data-reading-width="wide"] {
   --reading-max-w: 1040px;
 }
-.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .stream-inner-col,
-.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .strip-composer-wrap,
-.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane) .ribbon-inner-row {
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane):not(.img-pane) .stream-inner-col,
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane):not(.img-pane) .strip-composer-wrap,
+.thread-pane:not(.files-pane):not(.diff-pane):not(.terminal-pane):not(.preview-pane):not(.cu-pane):not(.img-pane) .ribbon-inner-row {
   max-width: var(--reading-max-w, 768px);
   width: 100%;
   margin-left: auto;
@@ -7779,11 +7779,91 @@ kbd {
   text-overflow: ellipsis;
 }
 
+.lightbox-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  max-width: calc(92vw - 24px);
+  max-height: calc(88vh - 64px);
+}
+
+.lightbox-stage.is-zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
 .lightbox-img {
+  display: block;
   max-width: 100%;
   max-height: calc(88vh - 68px);
   border-radius: 8px;
   object-fit: contain;
+  cursor: zoom-in;
+}
+
+.lightbox-img.is-zoomed {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+/* Dedicated Niri Image Pane */
+.img-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+.img-zoom-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.img-zoom-pct {
+  min-width: 36px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.img-pane-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.img-pane-stage.is-fit {
+  align-items: center;
+  justify-content: center;
+}
+
+.img-pane-stage.is-zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+  cursor: grab;
+  user-select: none;
+}
+
+.img-pane-stage.is-zoomed.dragging {
+  cursor: grabbing;
+}
+
+.img-pane-img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #080a0f;
+}
+
+.img-pane-stage.is-fit .img-pane-img {
+  cursor: zoom-in;
 }
 
 /* Glass Toast with Optional Undo Button */

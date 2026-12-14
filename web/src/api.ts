@@ -394,6 +394,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name, data_base64 }),
     }),
+  uploadOpen: (url: string) => {
+    const name = url.replace(/^\/api\/uploads\//, "").split("?")[0];
+    return jsonFetch<{ ok: boolean; editor: string; path: string; error: string }>(
+      `/api/uploads/${encodeURIComponent(name)}/open`,
+      { method: "POST", body: "{}" },
+    );
+  },
   transcribeVoice: (mime_type: string, data_base64: string) =>
     jsonFetch<VoiceTranscribeResponse>("/api/voice/transcribe", {
       method: "POST",
