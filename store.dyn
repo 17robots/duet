@@ -2734,6 +2734,40 @@ fn has_imported_external_ref_db(eng: *Engine, ext_ref: []const u8, session_id: [
   return false
 }
 
+fn find_run_id_by_external_ref_db(eng: *Engine, arena: *mem.Arena, ext_ref: []const u8) []const u8 {
+  if ext_ref.len == 0 { return "" }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT id FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, ext_ref) catch { return "" }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.text(arena, &stmt, 0)
+  }
+  return ""
+}
+
+fn count_child_runs_db(eng: *Engine, parent_id: []const u8) i64 {
+  if parent_id.len == 0 { return 0 }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(eng.db, "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1 AND thread_kind = 'subagent'") catch {
+    return 0
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_id) catch { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.integer(&stmt, 0)
+  }
+  return 0
+}
+
 fn has_mcp_connection_name_db(eng: *Engine, name: []const u8) bool {
   if name.len == 0 { return false }
   sync.lock(&eng.lock)
@@ -2810,7 +2844,7 @@ fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usiz
     `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
             COALESCE(external_ref, ''), updated_at, archived
      FROM runs
-     WHERE archived = 0 AND external_ref != ''
+     WHERE archived = 0 AND external_ref != '' AND thread_kind != 'subagent'
      ORDER BY updated_at DESC
      LIMIT ?1`,
   ) catch { return out[..0] }
@@ -2949,6 +2983,7 @@ fn replace_imported_steps_db(
     eng.db,
     `UPDATE runs
      SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+         role = CASE WHEN thread_kind = 'subagent' AND ?1 != '' THEN ?1 ELSE role END,
          prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
          session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
          status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,

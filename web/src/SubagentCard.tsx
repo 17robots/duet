@@ -41,6 +41,7 @@ export function SubagentCard(props: SubagentCardProps) {
   const run = () => props.subagent.run;
   const steps = () => props.subagent.steps;
   const events = () => props.subagent.events;
+  const isExternalT3 = () => (run().external_ref || "").startsWith("t3code:");
 
   // Auto-expand when a subagent transitions into running unless user explicitly collapsed it
   createEffect(
@@ -288,7 +289,7 @@ export function SubagentCard(props: SubagentCardProps) {
             >
               Open in column ↗
             </button>
-            <Show when={props.onSteer}>
+            <Show when={props.onSteer && !isExternalT3()}>
               <button
                 type="button"
                 class="mini-btn"
@@ -300,7 +301,7 @@ export function SubagentCard(props: SubagentCardProps) {
                 {run().status === "running" ? "Steer" : "Follow up"}
               </button>
             </Show>
-            <Show when={props.onPromote}>
+            <Show when={props.onPromote && !isExternalT3()}>
               <button
                 type="button"
                 class="mini-btn"
@@ -313,7 +314,7 @@ export function SubagentCard(props: SubagentCardProps) {
                 ↗ /{promoteWs()}
               </button>
             </Show>
-            <Show when={run().status === "running"}>
+            <Show when={run().status === "running" && !isExternalT3()}>
               <button
                 type="button"
                 class="mini-btn danger-text"
@@ -324,6 +325,9 @@ export function SubagentCard(props: SubagentCardProps) {
               >
                 Stop
               </button>
+            </Show>
+            <Show when={isExternalT3()}>
+              <span class="tp-tag">Synced from T3 Code</span>
             </Show>
             <span class="spacer" />
             <button

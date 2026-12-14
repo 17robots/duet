@@ -2607,7 +2607,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         </span>
                       </Show>
                     </button>
-                    <Show when={props.onPromoteWorker}>
+                    <Show when={props.onPromoteWorker && !(sub().run.external_ref || "").startsWith("t3code:")}>
                       <button
                         type="button"
                         class="cw-promote-btn"

@@ -1011,6 +1011,13 @@ fn load_t3_thread_turns_with_db(
     if txt.len == 0 && att_markers.len == 0 { continue }
 
     if bytes.equal(role, "user") {
+      // T3 Code provider-native subagents write both a prompt message and a step:0:user
+      // transcript message with identical text; skip consecutive duplicate user prompts.
+      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && bytes.equal(txt, strings.bytes(&cur_user)) {
+        if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
+        if ts > cur_finished { cur_finished = ts }
+        continue
+      }
       if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
           user_text: strings.bytes(&cur_user),
@@ -1059,8 +1066,9 @@ fn load_t3_thread_turns_with_db(
     t_cnt += 1
   }
 
-  // Check if the latest T3 Code v2 run on this thread is actively executing (thinking / calling tools)
+  // Check if the latest T3 Code v2 run (or provider-native subagent node) on this thread is actively executing.
   if found_v2 && t_cnt > 0 {
+    found_run_row := false
     r_ok := true
     r_prep := sqlite.prepare(
       db,
@@ -1080,6 +1088,7 @@ fn load_t3_thread_turns_with_db(
       sqlite.query(&r_stmt, thread_id) catch { rq_ok = false }
       if rq_ok {
         if sqlite.next(&r_stmt) catch false {
+          found_run_row = true
           latest_rid := sqlite.text(arena, &r_stmt, 0)
           latest_st := sqlite.text(arena, &r_stmt, 1)
           latest_req_ms := parse_iso_ms(sqlite.text(arena, &r_stmt, 2))
@@ -1109,6 +1118,45 @@ fn load_t3_thread_turns_with_db(
           }
         }
         sqlite.done(&r_stmt)
+      }
+    }
+    if !found_run_row {
+      n_ok := true
+      n_prep := sqlite.prepare(
+        db,
+        `SELECT COALESCE(n.status, ''), COALESCE(n.started_at, ''), COALESCE(n.completed_at, '')
+         FROM orchestration_v2_projection_threads t
+         LEFT JOIN orchestration_v2_projection_nodes n
+           ON n.node_id = json_extract(t.payload_json, '$.forkedFrom.nodeId')
+         WHERE t.thread_id = ?1
+         LIMIT 1`,
+      ) catch {
+        n_ok = false
+        break sqlite.Prepared{}
+      }
+      if n_ok {
+        n_stmt := n_prep.statement
+        defer sqlite.finalize(&n_stmt)
+        nq_ok := true
+        sqlite.query(&n_stmt, thread_id) catch { nq_ok = false }
+        if nq_ok {
+          if sqlite.next(&n_stmt) catch false {
+            n_st := sqlite.text(arena, &n_stmt, 0)
+            n_start := parse_iso_ms(sqlite.text(arena, &n_stmt, 1))
+            n_done := parse_iso_ms(sqlite.text(arena, &n_stmt, 2))
+            last_idx := t_cnt - 1
+            if bytes.equal(n_st, "running") {
+              turns[last_idx].is_running = true
+              turns[last_idx].finished_at = 0
+              if n_start > 0 && turns[last_idx].started_at == 0 {
+                turns[last_idx].started_at = n_start
+              }
+            } else if n_done > 0 && turns[last_idx].finished_at < n_done {
+              turns[last_idx].finished_at = n_done
+            }
+          }
+          sqlite.done(&n_stmt)
+        }
       }
     }
   }
@@ -1187,13 +1235,24 @@ fn load_t3_activities_with_db(
     p_output := bytes.trim(sqlite.text(arena, &stmt, 8))
     p_steps := bytes.trim(sqlite.text(arena, &stmt, 9))
 
-    // Match item's T3 run_id to one of our imported turns
+    // Match item's T3 run_id to one of our imported turns; for provider-native
+    // subagents (where turn_items.run_id is empty), match by timestamp.
     matched_idx: i64 = -1
     if item_rid.len > 0 {
       j := turns.len
       for j > 0 {
         j -= 1
         if bytes.equal(turns[j].t3_run_id, item_rid) {
+          matched_idx = #cast(i64, j)
+          break
+        }
+      }
+    } else if turns.len > 0 {
+      matched_idx = 0
+      j := turns.len
+      for j > 0 {
+        j -= 1
+        if turns[j].started_at == 0 || ts == 0 || turns[j].started_at <= ts {
           matched_idx = #cast(i64, j)
           break
         }
@@ -2717,6 +2776,9 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       resumable: info.resumable,
       settled: info.settled,
     }
+    if bytes.equal(sel.source, "t3code") && t3_db_open {
+      _ = sync_t3_subagents_for_parent(eng, scratch, t3_db, sel.external_id, info.run_id, ws, cwd, true)
+    }
     run_cnt += 1
   }
 
@@ -3058,7 +3120,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
 // ============================================================
 // 7. LIVE PULL SYNC FOR IMPORTED THREADS
 // ============================================================
-const MaxT3SigCache: usize = 32
+const MaxT3SigCache: usize = 256
 
 struct T3SigEntry {
   used: bool,
@@ -3122,7 +3184,11 @@ fn t3_thread_latest_ms_with_db(
             COALESCE((SELECT m.updated_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
             COALESCE((SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
             COALESCE((SELECT ti.updated_at FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), ''),
-            COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), ''),
+            COALESCE(
+              (SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1),
+              (SELECT n.status FROM orchestration_v2_projection_nodes n WHERE n.node_id = json_extract(t.payload_json, '$.forkedFrom.nodeId') LIMIT 1),
+              ''
+            ),
             (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id),
             COALESCE((SELECT LENGTH(m.payload_json) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1), 0),
             COALESCE((SELECT ti.ordinal FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
@@ -3201,11 +3267,360 @@ fn t3_thread_latest_ms_with_db(
   return 0
 }
 
+fn t3_subagents_rollup_with_db(
+  arena: *mem.Arena,
+  db: sqlite.Database,
+  parent_t3_id: []const u8,
+  out_count: *i64,
+  out_running: *bool,
+  out_sig: *u64,
+) i64 {
+  out_count.* = 0
+  out_running.* = false
+  out_sig.* = 0
+  prep_ok := true
+  prep := sqlite.prepare(
+    db,
+    `SELECT COUNT(*),
+            COALESCE(MAX(c.updated_at), ''),
+            COALESCE(SUM(CASE WHEN COALESCE(
+              (SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = c.thread_id ORDER BY r.ordinal DESC LIMIT 1),
+              n.status, ''
+            ) IN ('running', 'queued') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM((SELECT COUNT(*) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = c.thread_id)), 0),
+            COALESCE(SUM((SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = c.thread_id)), 0)
+     FROM orchestration_v2_projection_threads c
+     LEFT JOIN orchestration_v2_projection_nodes n
+       ON n.node_id = json_extract(c.payload_json, '$.forkedFrom.nodeId')
+     WHERE c.deleted_at IS NULL
+       AND (
+         json_extract(c.payload_json, '$.lineage.parentThreadId') = ?1
+         OR json_extract(c.payload_json, '$.delegatedFrom.parentThreadId') = ?1
+       )
+       AND (
+         COALESCE(json_extract(c.payload_json, '$.lineage.relationshipToParent'), '') = 'subagent'
+         OR COALESCE(json_type(c.payload_json, '$.delegatedFrom'), '') = 'object'
+       )`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  q_ok := true
+  sqlite.query(&stmt, parent_t3_id) catch { q_ok = false }
+  if !q_ok { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    cnt := sqlite.integer(&stmt, 0)
+    max_ms := parse_iso_ms(sqlite.text(arena, &stmt, 1))
+    run_cnt := sqlite.integer(&stmt, 2)
+    item_cnt := sqlite.integer(&stmt, 3)
+    msg_cnt := sqlite.integer(&stmt, 4)
+    out_count.* = cnt
+    if run_cnt > 0 { out_running.* = true }
+    if cnt > 0 {
+      h: u64 = 1099511628211
+      h = fnv_mix_u64(h, #cast(u64, cnt))
+      h = fnv_mix_u64(h, #cast(u64, max_ms))
+      h = fnv_mix_u64(h, #cast(u64, run_cnt))
+      h = fnv_mix_u64(h, #cast(u64, item_cnt))
+      h = fnv_mix_u64(h, #cast(u64, msg_cnt))
+      out_sig.* = h
+    }
+    return max_ms
+  }
+  return 0
+}
+
+struct T3SubagentMeta {
+  thread_id: []const u8,
+  title: []const u8,
+  provider: []const u8,
+  model: []const u8,
+  created_ms: i64,
+  updated_ms: i64,
+  status: []const u8,
+  started_ms: i64,
+  completed_ms: i64,
+}
+
+fn map_t3_subagent_status(run_st: []const u8, node_st: []const u8) []const u8 {
+  st := run_st
+  if st.len == 0 { st = node_st }
+  if bytes.equal(st, "running") || bytes.equal(st, "queued") { return "running" }
+  if bytes.equal(st, "failed") || bytes.equal(st, "error") { return "failed" }
+  if bytes.equal(st, "cancelled") || bytes.equal(st, "interrupted") { return "cancelled" }
+  return "completed"
+}
+
+fn sync_t3_subagents_for_parent(
+  eng: *Engine,
+  arena: *mem.Arena,
+  db: sqlite.Database,
+  parent_t3_id: []const u8,
+  parent_duet_id: []const u8,
+  parent_workspace: []const u8,
+  parent_cwd: []const u8,
+  force: bool,
+) bool {
+  if parent_t3_id.len == 0 || parent_duet_id.len == 0 { return false }
+  prep_ok := true
+  prep := sqlite.prepare(
+    db,
+    `SELECT c.thread_id,
+            c.title,
+            COALESCE(c.default_provider, ''),
+            COALESCE(json_extract(c.payload_json, '$.modelSelection.model'), ''),
+            COALESCE(c.created_at, ''),
+            COALESCE(c.updated_at, ''),
+            COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = c.thread_id ORDER BY r.ordinal DESC LIMIT 1), ''),
+            COALESCE(n.status, ''),
+            COALESCE(n.started_at, ''),
+            COALESCE(n.completed_at, '')
+     FROM orchestration_v2_projection_threads c
+     LEFT JOIN orchestration_v2_projection_nodes n
+       ON n.node_id = json_extract(c.payload_json, '$.forkedFrom.nodeId')
+     WHERE c.deleted_at IS NULL
+       AND (
+         json_extract(c.payload_json, '$.lineage.parentThreadId') = ?1
+         OR json_extract(c.payload_json, '$.delegatedFrom.parentThreadId') = ?1
+       )
+       AND (
+         COALESCE(json_extract(c.payload_json, '$.lineage.relationshipToParent'), '') = 'subagent'
+         OR COALESCE(json_type(c.payload_json, '$.delegatedFrom'), '') = 'object'
+       )
+     ORDER BY c.created_at ASC
+     LIMIT 64`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return false }
+
+  list := mem.push_array<T3SubagentMeta>(arena, 64)
+  cnt: usize = 0
+  {
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    q_ok := true
+    sqlite.query(&stmt, parent_t3_id) catch { q_ok = false }
+    if !q_ok { return false }
+    defer sqlite.done(&stmt)
+    for (sqlite.next(&stmt) catch false) && cnt < list.len {
+      raw_title := sqlite.text(arena, &stmt, 1)
+      t := normalize_text_snippet(arena, raw_title, 72)
+      if t.len == 0 { t = "Subagent" }
+      run_st := sqlite.text(arena, &stmt, 6)
+      node_st := sqlite.text(arena, &stmt, 7)
+      list[cnt] = T3SubagentMeta{
+        thread_id: sqlite.text(arena, &stmt, 0),
+        title: t,
+        provider: sqlite.text(arena, &stmt, 2),
+        model: sqlite.text(arena, &stmt, 3),
+        created_ms: parse_iso_ms(sqlite.text(arena, &stmt, 4)),
+        updated_ms: parse_iso_ms(sqlite.text(arena, &stmt, 5)),
+        status: map_t3_subagent_status(run_st, node_st),
+        started_ms: parse_iso_ms(sqlite.text(arena, &stmt, 8)),
+        completed_ms: parse_iso_ms(sqlite.text(arena, &stmt, 9)),
+      }
+      cnt += 1
+    }
+  }
+  if cnt == 0 { return false }
+
+  ws := bytes.trim(parent_workspace)
+  if ws.len == 0 { ws = "home" }
+  fallback_cwd := bytes.trim(parent_cwd)
+  if fallback_cwd.len == 0 { fallback_cwd = "." }
+
+  sub_arena := mem.arena_alloc(0)
+  defer mem.arena_release(sub_arena)
+
+  any_changed := false
+  now := unix_ms()
+  for i in 0..cnt {
+    mem.arena_reset(sub_arena)
+    meta := list[i]
+    child_ext_ref := strings.format(sub_arena, "t3code:{}", meta.thread_id)
+    existing_id := find_run_id_by_external_ref_db(eng, sub_arena, child_ext_ref)
+
+    c_running := false
+    c_sig: u64 = 0
+    c_latest_ms := t3_thread_latest_ms_with_db(sub_arena, db, meta.thread_id, &c_running, &c_sig)
+    st_code: u64 = 1
+    if bytes.equal(meta.status, "running") { st_code = 2 }
+    else if bytes.equal(meta.status, "failed") { st_code = 3 }
+    else if bytes.equal(meta.status, "cancelled") { st_code = 4 }
+    c_sig = fnv_mix_u64(c_sig, st_code)
+    c_sig = fnv_mix_u64(c_sig, #cast(u64, meta.completed_ms))
+
+    if existing_id.len > 0 && !force && c_sig != 0 && t3_sig_matches(existing_id, c_sig) {
+      continue
+    }
+
+    c_title: []const u8 = ""
+    c_cwd: []const u8 = "."
+    c_prov: []const u8 = ""
+    c_model: []const u8 = ""
+    c_sid: []const u8 = ""
+    c_settled := false
+    c_settled_at: i64 = 0
+    empty_turns: []ImportedTurn
+    turns := load_t3_thread_turns_with_db(
+      eng,
+      sub_arena,
+      db,
+      meta.thread_id,
+      &c_title,
+      &c_cwd,
+      &c_prov,
+      &c_model,
+      &c_sid,
+      &c_settled,
+      &c_settled_at,
+    ) catch empty_turns
+
+    if c_title.len == 0 { c_title = meta.title }
+    if c_cwd.len == 0 || bytes.equal(c_cwd, ".") { c_cwd = fallback_cwd }
+    if c_prov.len == 0 { c_prov = map_external_provider(eng, meta.provider, meta.model) }
+    if c_prov.len == 0 { c_prov = eng.config.default_provider }
+    if c_prov.len == 0 { c_prov = "antigravity" }
+    if c_model.len == 0 { c_model = meta.model }
+
+    is_running := bytes.equal(meta.status, "running")
+    start_ts := meta.started_ms
+    if start_ts == 0 { start_ts = meta.created_ms }
+    if start_ts == 0 { start_ts = now }
+
+    done_ts := meta.completed_ms
+    if done_ts == 0 { done_ts = c_latest_ms }
+    if done_ts == 0 { done_ts = meta.updated_ms }
+    if done_ts == 0 { done_ts = start_ts }
+    if is_running { done_ts = 0 }
+
+    target_id := existing_id
+    if target_id.len == 0 {
+      target_id = next_run_id(eng, sub_arena)
+    }
+
+    empty_acts: []EventRecord
+    activities := empty_acts
+    if turns.len > 0 {
+      activities = load_t3_activities_with_db(sub_arena, db, meta.thread_id, target_id, turns)
+    }
+
+    step_cnt := turns.len
+    if step_cnt == 0 { step_cnt = 1 }
+    steps := mem.push_array<StepRecord>(sub_arena, step_cnt)
+    empty_needs: [][]const u8
+    if turns.len == 0 {
+      steps[0] = StepRecord{
+        run_id: target_id,
+        step_id: "step-1",
+        title: "Subagent",
+        kind: "agent",
+        provider: c_prov,
+        model: c_model,
+        needs: empty_needs,
+        prompt: c_title,
+        status: meta.status,
+        output: "",
+        started_at: start_ts,
+        finished_at: done_ts,
+        seq: 1,
+      }
+    } else {
+      for t, ti in turns {
+        step_id := imported_turn_step_id(sub_arena, turns, ti)
+        step_title: []const u8 = "Subagent"
+        if ti > 0 { step_title = "Reply" }
+        sp := t.provider
+        if sp.len == 0 { sp = c_prov }
+        sm := t.model
+        if sm.len == 0 { sm = c_model }
+        st_ts := t.started_at
+        if st_ts == 0 { st_ts = start_ts }
+        fn_ts := t.finished_at
+        st_status: []const u8 = "completed"
+        if ti == turns.len - 1 {
+          st_status = meta.status
+          if is_running {
+            fn_ts = 0
+          } else if fn_ts == 0 {
+            fn_ts = done_ts
+          }
+        } else if fn_ts == 0 {
+          fn_ts = st_ts
+        }
+        steps[ti] = StepRecord{
+          run_id: target_id,
+          step_id: step_id,
+          title: step_title,
+          kind: "agent",
+          provider: sp,
+          model: sm,
+          needs: empty_needs,
+          prompt: rewrite_local_markdown_images(sub_arena, t.user_text),
+          status: st_status,
+          output: rewrite_local_markdown_images(sub_arena, t.assistant_text),
+          started_at: st_ts,
+          finished_at: fn_ts,
+          seq: #cast(i64, ti + 1),
+        }
+      }
+    }
+
+    first_prompt := steps[0].prompt
+    if first_prompt.len == 0 { first_prompt = c_title }
+    upd_ts := c_latest_ms
+    if upd_ts == 0 { upd_ts = meta.updated_ms }
+    if upd_ts == 0 { upd_ts = now }
+
+    if existing_id.len == 0 {
+      sub_run := RunRecord{
+        id: target_id,
+        workspace: ws,
+        workflow_name: "import",
+        title: c_title,
+        prompt: first_prompt,
+        status: meta.status,
+        cwd: c_cwd,
+        session_id: c_sid,
+        parent_run_id: parent_duet_id,
+        thread_kind: "subagent",
+        role: c_title,
+        interaction_mode: "default",
+        created_at: start_ts,
+        updated_at: upd_ts,
+        finished_at: done_ts,
+        external_ref: child_ext_ref,
+      }
+      insert_imported_run_db(eng, sub_run, steps, activities, child_ext_ref) catch {
+        continue
+      }
+      if c_sig != 0 { t3_sig_store(target_id, c_sig) }
+      any_changed = true
+    } else {
+      replace_imported_steps_db(eng, existing_id, c_title, first_prompt, c_sid, meta.status, upd_ts, steps, activities) catch {
+        continue
+      }
+      if c_sig != 0 { t3_sig_store(existing_id, c_sig) }
+      emit_event(eng, existing_id, "", "run_synced", strings.format(sub_arena, "Synced subagent {} from T3 Code", c_title))
+      any_changed = true
+    }
+  }
+  return any_changed
+}
+
 fn sync_imported_run_internal(
   eng: *Engine,
   arena: *mem.Arena,
   run_id: []const u8,
   ext_ref: []const u8,
+  parent_workspace: []const u8,
+  parent_cwd: []const u8,
   existing_updated: i64,
   t3_db: sqlite.Database,
   t3_db_open: bool,
@@ -3237,6 +3652,7 @@ fn sync_imported_run_internal(
   empty_acts: []EventRecord
   activities := empty_acts
   load_ok := false
+  subagents_changed := false
 
   if bytes.equal(source, "t3code") {
     source_label = "T3 Code"
@@ -3265,10 +3681,18 @@ fn sync_imported_run_internal(
     src_running := false
     src_sig: u64 = 0
     src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running, &src_sig)
-    if !force && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
+    sub_cnt: i64 = 0
+    sub_running := false
+    sub_sig: u64 = 0
+    sub_latest_ms := t3_subagents_rollup_with_db(arena, use_db, external_id, &sub_cnt, &sub_running, &sub_sig)
+    if sub_running { src_running = true }
+    if sub_latest_ms > src_latest_ms { src_latest_ms = sub_latest_ms }
+    if sub_sig != 0 { src_sig = fnv_mix_u64(src_sig, sub_sig) }
+    missing_subagents := sub_cnt > 0 && count_child_runs_db(eng, run_id) < sub_cnt
+    if !force && !missing_subagents && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
-    if !force && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+    if !force && !missing_subagents && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
       if src_sig != 0 { t3_sig_store(run_id, src_sig) }
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -3280,7 +3704,12 @@ fn sync_imported_run_internal(
     if load_ok && turns.len > 0 {
       activities = load_t3_activities_with_db(arena, use_db, external_id, run_id, turns)
     }
-    if load_ok && src_sig != 0 {
+    if sub_cnt > 0 {
+      eff_cwd := cwd
+      if eff_cwd.len == 0 || bytes.equal(eff_cwd, ".") { eff_cwd = parent_cwd }
+      subagents_changed = sync_t3_subagents_for_parent(eng, arena, use_db, external_id, run_id, parent_workspace, eff_cwd, force)
+    }
+    if (load_ok || subagents_changed) && src_sig != 0 {
       t3_sig_store(run_id, src_sig)
     }
   } else if bytes.equal(source, "claude") {
@@ -3408,6 +3837,17 @@ fn sync_imported_run_internal(
     }
   }
   if !changed {
+    if subagents_changed {
+      emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced subagents from {}", source_label))
+      return SyncRunResponse{
+        ok: true,
+        changed: true,
+        run_id: run_id,
+        source: source_label,
+        step_count: steps.len,
+        detail: strings.format(arena, "Synced subagents from {}", source_label),
+      }
+    }
     return SyncRunResponse{
       ok: true,
       changed: false,
@@ -3444,7 +3884,7 @@ fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, 
     return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running locally" }
   }
   dummy_db: sqlite.Database
-  return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.updated_at, dummy_db, false, force)
+  return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.workspace, run.cwd, run.updated_at, dummy_db, false, force)
 }
 
 fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: bool, force: bool) SyncAllResponse {
@@ -3487,7 +3927,7 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
 
     mem.arena_reset(scratch)
     checked += 1
-    res := sync_imported_run_internal(eng, scratch, c.id, c.external_ref, c.updated_at, t3_db, t3_db_open, force)
+    res := sync_imported_run_internal(eng, scratch, c.id, c.external_ref, c.workspace, c.cwd, c.updated_at, t3_db, t3_db_open, force)
     if res.ok && res.changed {
       synced += 1
     }
