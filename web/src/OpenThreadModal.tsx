@@ -11,6 +11,8 @@ import {
 
 export interface OpenThreadModalProps {
   open: boolean;
+  initialQuery?: string;
+  initialTab?: "all" | "working" | "settled" | "external";
   runs: RunRecord[];
   workspaces: string[];
   workspaceDirs: Record<string, string>;
@@ -51,9 +53,16 @@ function formatRelTime(ms: number): string {
 }
 
 function cleanTitle(run: RunRecord): string {
-  const t = (run.title || "").trim();
+  const stripXml = (raw: string) =>
+    raw
+      .replace(/<command-message>([\s\S]*?)<\/command-message>/gi, "/$1")
+      .replace(/<command-name>([\s\S]*?)<\/command-name>/gi, "$1")
+      .replace(/<\/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s[^>]*)?>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const t = stripXml(run.title || "");
   if (t) return t;
-  const p = (run.prompt || "").replace(/\s+/g, " ").trim();
+  const p = stripXml(run.prompt || "");
   return p ? p.slice(0, 76) : "Untitled thread";
 }
 
@@ -86,8 +95,8 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
     () => props.open,
     (isOpen) => {
       if (!isOpen) return;
-      setQuery("");
-      setTab("all");
+      setQuery(props.initialQuery || "");
+      setTab(props.initialTab || "all");
       setWsFilter("__all__");
       setSelectedIdx(0);
       setOpeningKey("");
@@ -95,7 +104,7 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
       void loadExternalScan();
       queueMicrotask(() => {
         inputRef?.focus();
-        inputRef?.select();
+        if (!props.initialQuery) inputRef?.select();
       });
     },
   );

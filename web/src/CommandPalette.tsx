@@ -142,6 +142,7 @@ export interface CommandPaletteProps {
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
   onOpenImport?: () => void;
+  onOpenThreadPicker?: (initialQuery?: string, initialTab?: "all" | "working" | "settled" | "external") => void;
   onOpenConnect?: () => void;
   onReopenClosed?: () => void;
   onShowShortcuts?: () => void;
@@ -271,6 +272,21 @@ export function CommandPalette(props: CommandPaletteProps) {
       shortcut?: string;
       run: () => void;
     }> = [
+      ...(props.onOpenThreadPicker
+        ? [
+            {
+              id: "act-open-thread",
+              group: "Actions",
+              title: "Open Thread…",
+              sub: "Search and open any Working, Settled, or External App thread (T3 Code, Codex, Claude)",
+              shortcut: "Ctrl+O",
+              run: () => {
+                props.onClose();
+                props.onOpenThreadPicker?.("", "all");
+              },
+            },
+          ]
+        : []),
       {
         id: "act-new",
         group: "Actions",
@@ -582,7 +598,9 @@ export function CommandPalette(props: CommandPaletteProps) {
       });
     }
 
-    for (const r of props.runs.slice(0, 25)) {
+    const runPool = q ? props.runs : props.runs.slice(0, 25);
+    for (const r of runPool) {
+      if (r.thread_kind === "subagent") continue;
       list.push({
         id: `run-${r.id}`,
         group: r.archived ? "Settled Threads" : "Threads",
@@ -597,12 +615,14 @@ export function CommandPalette(props: CommandPaletteProps) {
 
     if (!q) return list;
 
-    const filtered = list.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.sub.toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q),
-    );
+    const filtered = list
+      .filter(
+        (item) =>
+          item.title.toLowerCase().includes(q) ||
+          item.sub.toLowerCase().includes(q) ||
+          item.group.toLowerCase().includes(q),
+      )
+      .slice(0, 50);
 
     // Append full-text SQLite transcript hits not already listed
     const seenIds = new Set(filtered.map((x) => x.id));
@@ -618,6 +638,21 @@ export function CommandPalette(props: CommandPaletteProps) {
         run: () => {
           props.onClose();
           props.onSelectRun(hit.run);
+        },
+      });
+    }
+
+    if (props.onOpenThreadPicker && q.length > 0) {
+      const rawQ = query().trim();
+      filtered.push({
+        id: "act-search-external-threads",
+        group: "External Apps",
+        title: `Search T3 Code, Codex, Claude & OpenCode for "${rawQ}"`,
+        sub: "Open Thread switcher — import & open matching external threads in one click",
+        shortcut: "Ctrl+O",
+        run: () => {
+          props.onClose();
+          props.onOpenThreadPicker?.(rawQ, "external");
         },
       });
     }

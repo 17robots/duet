@@ -284,6 +284,16 @@ export function App() {
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
   const [openThreadOpen, setOpenThreadOpen] = createSignal(false);
+  const [openThreadQuery, setOpenThreadQuery] = createSignal("");
+  const [openThreadTab, setOpenThreadTab] = createSignal<"all" | "working" | "settled" | "external">("all");
+  const triggerOpenThread = (
+    initialQ = "",
+    initialTab: "all" | "working" | "settled" | "external" = "all",
+  ) => {
+    setOpenThreadQuery(initialQ);
+    setOpenThreadTab(initialTab);
+    setOpenThreadOpen(true);
+  };
   const [importModalSource, setImportModalSource] = createSignal<ImportInitialSource | undefined>(
     undefined,
   );
@@ -2664,7 +2674,8 @@ export function App() {
         }
         if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "o") {
           e.preventDefault();
-          setOpenThreadOpen((v) => !v);
+          if (openThreadOpen()) setOpenThreadOpen(false);
+          else triggerOpenThread("", "all");
           return;
         }
         if (e.key === "Escape") {
@@ -5344,7 +5355,7 @@ export function App() {
               setWsMenuOpen(false);
               setWsLibraryOpen(false);
               setLayoutMenuOpen(false);
-              setOpenThreadOpen(true);
+              triggerOpenThread("", "all");
             }}
           >
             <IconMessage size={12} />
@@ -5392,7 +5403,7 @@ export function App() {
                     class="menu-row"
                     onClick={() => {
                       setNewMenuOpen(false);
-                      setOpenThreadOpen(true);
+                      triggerOpenThread("", "all");
                     }}
                   >
                     <IconMessage size={13} class="menu-ico" />
@@ -7137,6 +7148,7 @@ export function App() {
         onQuickLaunch={() => openQuickLaunch(activeWorkspace())}
         onOpenProjectCreator={() => openProjectCreator("open")}
         onOpenImport={() => openImportModal()}
+        onOpenThreadPicker={(q, tab) => triggerOpenThread(q ?? "", tab ?? "all")}
         onOpenConnect={() => setConnectModalOpen(true)}
         onReopenClosed={() => reopenLastClosed()}
         onShowShortcuts={() => setShortcutsOpen(true)}
@@ -7270,6 +7282,8 @@ export function App() {
 
       <OpenThreadModal
         open={openThreadOpen()}
+        initialQuery={openThreadQuery()}
+        initialTab={openThreadTab()}
         runs={runs()}
         workspaces={workspaces()}
         workspaceDirs={workspaceDirs()}
