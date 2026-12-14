@@ -1529,7 +1529,7 @@
   top: 0;
   bottom: 0;
   left: 0;
-  width: 332px;
+  width: 320px;
   max-width: calc(100vw - 24px);
   z-index: 65;
   display: flex;
@@ -1539,6 +1539,21 @@
   background: var(--surface);
   border-right: 1px solid var(--border-strong);
   box-shadow: 12px 0 36px rgba(0, 0, 0, 0.42);
+}
+
+.vtabs-sidebar.is-pinned {
+  position: relative;
+  width: 300px;
+  max-width: 300px;
+  min-height: 0;
+  z-index: 20;
+  border-right: 1px solid var(--border);
+  box-shadow: none;
+}
+
+.vtabs-pin-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .vtabs-head {

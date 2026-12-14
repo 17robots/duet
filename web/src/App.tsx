@@ -14,7 +14,6 @@ import {
   IconPaperclip,
   IconPlus,
   IconSettings,
-  IconSmartphone,
   IconTerminal,
 } from "./icons";
 import {
@@ -144,8 +143,6 @@ export function App() {
   );
   const [sideDockOpen, setSideDockOpen] = createSignal(false);
   const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
-  const [wsLibraryOpen, setWsLibraryOpen] = createSignal(false);
-  const [wsLibraryQuery, setWsLibraryQuery] = createSignal("");
   const [stripScrollTick, setStripScrollTick] = createSignal(0);
 
   // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
@@ -584,7 +581,22 @@ export function App() {
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
-  const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
+  const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(
+    localStorage.getItem("duet.ui.vtabsPinned") === "1",
+  );
+  const [vtabsPinned, setVtabsPinned] = createSignal(
+    localStorage.getItem("duet.ui.vtabsPinned") === "1",
+  );
+  const toggleVtabsPinned = () => {
+    setVtabsPinned((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("duet.ui.vtabsPinned", next ? "1" : "0");
+      } catch {}
+      if (next) setSettledDrawerOpen(true);
+      return next;
+    });
+  };
   const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("all");
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
@@ -844,14 +856,6 @@ export function App() {
 
   const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
-  // All non-archived threads belonging to the currently active workspace (for the instant Workspace Chats picker)
-  const activeWsRuns = createMemo(() => {
-    const ws = activeWorkspace();
-    return runs()
-      .filter((r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "main") === ws)
-      .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-  });
-
   const activeWsOpenRunIds = createMemo(() => {
     const s = new Set<string>();
     for (const c of activeColumns()) {
@@ -860,20 +864,6 @@ export function App() {
       }
     }
     return s;
-  });
-
-  const filteredWsLibraryRuns = createMemo(() => {
-    const q = wsLibraryQuery().trim().toLowerCase();
-    const list = activeWsRuns();
-    if (!q) return list.slice(0, 50);
-    return list
-      .filter(
-        (r) =>
-          (r.title || "").toLowerCase().includes(q) ||
-          (r.prompt || "").toLowerCase().includes(q) ||
-          (r.workflow_name || "").toLowerCase().includes(q),
-      )
-      .slice(0, 50);
   });
 
   const glideToColumn = (colId: string) => {
@@ -1020,7 +1010,6 @@ export function App() {
     setActiveWorkspace(ws);
     setWsMenuOpen(false);
     setWsCreateOpen(false);
-    setWsLibraryOpen(false);
     setOverviewMode(false);
     setZenFocusMode(false);
     const cols = columnsByWs()[ws] ?? [];
@@ -3081,10 +3070,6 @@ export function App() {
             setNewMenuOpen(false);
             return;
           }
-          if (wsLibraryOpen()) {
-            setWsLibraryOpen(false);
-            return;
-          }
           if (machineMenuOpen()) {
             setMachineMenuOpen(false);
             return;
@@ -4212,7 +4197,6 @@ export function App() {
     setOverviewMode(false);
     setZenFocusMode(false);
     setWsMenuOpen(false);
-    setWsLibraryOpen(false);
     void ensureRunDetail(run.id, false);
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
@@ -5721,96 +5705,6 @@ export function App() {
             </Show>
           </div>
 
-          {/* Workspace Chats Quick-Jump Picker (appears when workspace has 4+ threads) */}
-          <Show when={activeWsRuns().length > 3}>
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class={`chrome-btn ws-library-btn ${wsLibraryOpen() ? "active" : ""}`}
-                title={`Browse all ${activeWsRuns().length} threads in ${activeWorkspace() === HOME_WS ? "Home" : `/${activeWorkspace()}`}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setWsMenuOpen(false);
-                  setNewMenuOpen(false);
-                  setLayoutMenuOpen(false);
-                  setWsLibraryQuery("");
-                  setWsLibraryOpen((v) => !v);
-                }}
-              >
-                <span>{activeWsRuns().length} chats</span>
-                <IconChevronDown size={11} />
-              </button>
-              <Show when={wsLibraryOpen()}>
-                <div
-                  class="glass-menu ws-library-popover"
-                  onMouseDown={(e) => e.stopPropagation()}
-                >
-                  <div class="ws-menu-head">
-                    <span class="menu-section-label">
-                      {activeWorkspace() === HOME_WS ? "Home" : `/${activeWorkspace()}`} Threads
-                    </span>
-                    <span class="ws-head-hint">{activeWsRuns().length} total</span>
-                  </div>
-                  <div class="ws-library-search-wrap">
-                    <input
-                      type="text"
-                      class="ws-create-input"
-                      placeholder="Filter chats… (Enter to open)"
-                      value={wsLibraryQuery()}
-                      autofocus
-                      onInput={(e) => setWsLibraryQuery(e.currentTarget.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          const first = filteredWsLibraryRuns()[0];
-                          if (first) {
-                            e.preventDefault();
-                            setWsLibraryOpen(false);
-                            jumpToRun(first);
-                          }
-                        }
-                      }}
-                    />
-                  </div>
-                  <div class="menu-list ws-library-list">
-                    <Show
-                      when={filteredWsLibraryRuns().length > 0}
-                      fallback={<div class="ws-library-empty">No matching threads</div>}
-                    >
-                      <For each={filteredWsLibraryRuns()} keyed={(r) => r.id}>
-                        {(r) => {
-                          const onStrip = () => activeWsOpenRunIds().has(r().id);
-                          const title = () =>
-                            (r().title || "").trim() ||
-                            cleanPromptText(r().prompt || "", "Thread").slice(0, 68) ||
-                            "Thread";
-                          return (
-                            <button
-                              type="button"
-                              class={`menu-row ${onStrip() ? "active" : ""}`}
-                              onClick={() => {
-                                setWsLibraryOpen(false);
-                                jumpToRun(r());
-                              }}
-                            >
-                              <span class={`t-dot ${r().status === "running" ? "running" : r().status === "failed" ? "err" : "ok"}`} />
-                              <span class="menu-row-label">{title()}</span>
-                              <Show when={importSourceLabel(r().external_ref, r().workflow_name)}>
-                                {(src) => <span class="tp-tag">{src()}</span>}
-                              </Show>
-                              <Show when={onStrip() && !importSourceLabel(r().external_ref, r().workflow_name)}>
-                                <span class="tp-tag">open</span>
-                              </Show>
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </Show>
-                  </div>
-                </div>
-              </Show>
-            </div>
-          </Show>
-
           {/* One-click Workspace Dev Preset Launcher (when dev_cmd or preview_url is configured) */}
           <Show when={activeWsPreset()?.dev_cmd || activeWsPreset()?.preview_url}>
             <button
@@ -5914,24 +5808,6 @@ export function App() {
               ← Strip
             </button>
           </Show>
-
-          <button
-            type="button"
-            class={`chrome-btn open-thread-btn ${openThreadOpen() ? "active" : ""}`}
-            title={`Open any thread across workspaces or external apps (${formatChord(keybinds().openThread)})`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setNewMenuOpen(false);
-              setWsMenuOpen(false);
-              setWsLibraryOpen(false);
-              setLayoutMenuOpen(false);
-              triggerOpenThread("", "all");
-            }}
-          >
-            <IconMessage size={12} />
-            <span>Open</span>
-            <span class="kbd subtle">{formatChord(keybinds().openThread)}</span>
-          </button>
 
           {/* Sleek Split "+ New" Menu (Chat, Terminal, Files, PR/Diff, Preview, Code Lab) */}
           <div class="menu-anchor">
@@ -6398,17 +6274,6 @@ export function App() {
           </button>
           <button
             type="button"
-            class={`chrome-btn icon-only ${connectModalOpen() ? "active" : ""}`}
-            onClick={() => {
-              setNewMenuOpen(false);
-              setConnectModalOpen((v) => !v);
-            }}
-            title="Duet Connect — Pair Phone & Live Sync"
-          >
-            <IconSmartphone size={14} />
-          </button>
-          <button
-            type="button"
             class={`chrome-btn icon-only ${settingsOpen() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
@@ -6423,7 +6288,7 @@ export function App() {
 
       {/* Main Niri Canvas */}
       <main
-        class={`niri-stage ${railHidden() ? "rail-hidden" : ""}`}
+        class={`niri-stage ${railHidden() ? "rail-hidden" : ""} ${settledDrawerOpen() && vtabsPinned() ? "vtabs-pinned" : ""}`}
         onMouseDown={() => {
           if (machineMenuOpen()) {
             setMachineMenuOpen(false);
@@ -6433,10 +6298,9 @@ export function App() {
             setWsMenuOpen(false);
             setWsCreateOpen(false);
           }
-          if (wsLibraryOpen()) setWsLibraryOpen(false);
           if (newMenuOpen()) setNewMenuOpen(false);
           if (layoutMenuOpen()) setLayoutMenuOpen(false);
-          if (settledDrawerOpen()) setSettledDrawerOpen(false);
+          if (settledDrawerOpen() && !vtabsPinned()) setSettledDrawerOpen(false);
           if (minimizedDockOpen()) setMinimizedDockOpen(false);
           if (sideDockOpen()) setSideDockOpen(false);
           if (draftProjMenuId()) setDraftProjMenuId(null);
@@ -6586,6 +6450,7 @@ export function App() {
         {/* Left Vertical Tabs Sidebar — search & jump across all working and prior settled threads */}
         <ThreadTabsSidebar
           open={settledDrawerOpen()}
+          pinned={vtabsPinned()}
           tab={settledTab()}
           search={settledSearch()}
           runs={runs()}
@@ -6597,13 +6462,22 @@ export function App() {
           doneWorkingCount={globalStatusCounts().done}
           onTabChange={(t) => setSettledTab(t)}
           onSearchChange={(q) => setSettledSearch(q)}
-          onClose={() => setSettledDrawerOpen(false)}
-          onOpenRun={(r) => {
+          onTogglePin={() => toggleVtabsPinned()}
+          onClose={() => {
+            if (vtabsPinned()) {
+              setVtabsPinned(false);
+              try {
+                localStorage.setItem("duet.ui.vtabsPinned", "0");
+              } catch {}
+            }
             setSettledDrawerOpen(false);
+          }}
+          onOpenRun={(r) => {
+            if (!vtabsPinned()) setSettledDrawerOpen(false);
             jumpToRun(r);
           }}
           onStackRun={(r) => {
-            setSettledDrawerOpen(false);
+            if (!vtabsPinned()) setSettledDrawerOpen(false);
             openRunStackedBelow(r);
           }}
           onNewThread={() => {
@@ -7177,8 +7051,8 @@ export function App() {
                         class="mini-counter-pill"
                         title="Browse & filter all threads in this workspace"
                         onClick={() => {
-                          setWsLibraryQuery("");
-                          setWsLibraryOpen((v) => !v);
+                          setSettledTab("working");
+                          setSettledDrawerOpen((v) => !v);
                         }}
                       >
                         {minimapSlice().focusedPos + 1} / {minimapSlice().total}

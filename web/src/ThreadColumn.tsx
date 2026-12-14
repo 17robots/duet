@@ -635,10 +635,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     text: string;
     attachments: ParsedAttachment[];
   } | null>(null);
-  const [tagPulse, setTagPulse] = createSignal<{ mode: "all" | "slash"; seq: number }>({
-    mode: "all",
-    seq: 0,
-  });
 
   // Persist unsent per-thread draft automatically & clear optimistic bubble once server step arrives
   createEffect(
@@ -1513,23 +1509,28 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             )}
           </Show>
-          <span class={`status-pill st-${stMeta().cls}`}>
-            <Show when={run().status === "running"}>
-              <span class="mini-spinner" />
-            </Show>
-            <Show when={run().status === "waiting_approval"}>
-              <span class="t-dot warn" />
-            </Show>
-            <Show when={stMeta().icon}>
-              <span class="status-icon">{stMeta().icon}</span>
-            </Show>
-            <span>{stMeta().label}</span>
-            <Show when={run().status === "running" && run().created_at > 0}>
-              <span class="status-dur">
-                {formatDuration(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
-              </span>
-            </Show>
-          </span>
+          <Show
+            when={run().status !== "completed"}
+            fallback={<span class="t-dot ok" title="Done" />}
+          >
+            <span class={`status-pill st-${stMeta().cls}`}>
+              <Show when={run().status === "running"}>
+                <span class="mini-spinner" />
+              </Show>
+              <Show when={run().status === "waiting_approval"}>
+                <span class="t-dot warn" />
+              </Show>
+              <Show when={stMeta().icon}>
+                <span class="status-icon">{stMeta().icon}</span>
+              </Show>
+              <span>{stMeta().label}</span>
+              <Show when={run().status === "running" && run().created_at > 0}>
+                <span class="status-dur">
+                  {formatDuration(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
+                </span>
+              </Show>
+            </span>
+          </Show>
 
           <Show when={run().pinned}>
             <button
@@ -1676,7 +1677,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               </div>
             );
           })()}
-          <span class="tp-tag prov-tag">
+          <span class="tp-tag prov-tag tp-quiet-meta">
             <ProviderIcon
               provider={steps()[0]?.provider || props.defaultProvider}
               model={steps()[0]?.model}
@@ -1689,14 +1690,14 @@ export function ThreadPane(props: ThreadPaneProps) {
             <Show
               when={canLiveSync() && props.onSyncRun}
               fallback={
-                <span class="tp-tag" title={`Imported from ${sourceAppTag()}`}>
+                <span class="tp-tag tp-quiet-meta" title={`Imported from ${sourceAppTag()}`}>
                   {sourceAppTag()}
                 </span>
               }
             >
               <button
                 type="button"
-                class={`tp-tag live-sync-tag ${syncingNow() ? "syncing" : ""}`}
+                class={`tp-tag live-sync-tag tp-quiet-meta ${syncingNow() ? "syncing" : ""}`}
                 disabled={syncingNow()}
                 title={`Live-synced from ${sourceAppTag()} (auto-checks every 2s) · Click to sync now`}
                 onClick={(e) => {
@@ -3211,7 +3212,6 @@ export function ThreadPane(props: ThreadPaneProps) {
               }
               value={composerText()}
               tags={composerTags()}
-              forceOpenSignal={tagPulse()}
               attachPulse={attachPulse()}
               voiceInterim={voiceInterim()}
               onPreviewImage={props.onPreviewImage}
@@ -3268,22 +3268,6 @@ export function ThreadPane(props: ThreadPaneProps) {
               />
               <button
                 type="button"
-                class="composer-pill quiet mono"
-                title="Tag a file (@)"
-                onClick={() => setTagPulse((p) => ({ mode: "all", seq: p.seq + 1 }))}
-              >
-                @
-              </button>
-              <button
-                type="button"
-                class="composer-pill quiet mono"
-                title="Commands & skills (/)"
-                onClick={() => setTagPulse((p) => ({ mode: "slash", seq: p.seq + 1 }))}
-              >
-                /
-              </button>
-              <button
-                type="button"
                 class="composer-pill quiet"
                 title="Attach any file or image from disk (or drag & drop)"
                 onClick={() => setAttachPulse((n) => n + 1)}
@@ -3315,7 +3299,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <Show when={!props.projectFree && projCtx()?.verify_cmd}>
                 <button
                   type="button"
-                  class={`composer-pill verify-pill ${verifyBusy() ? "busy" : ""}`}
+                  class={`composer-pill quiet verify-pill ${verifyBusy() ? "busy" : ""}`}
                   disabled={verifyBusy()}
                   title={`Run ${projCtx()?.verify_cmd}`}
                   onClick={() => void runVerifyCheck()}
@@ -3324,21 +3308,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <span>{verifyBusy() ? "Checking…" : "Verify"}</span>
                 </button>
               </Show>
-              <Show when={!props.projectFree && (projCtx()?.rules_files?.length ?? 0) > 0}>
-                <button
-                  type="button"
-                  class="composer-pill quiet rules-pill"
-                  title={`Active project rules: ${projCtx()?.rules_files?.join(", ")} — click to view`}
-                  onClick={() => {
-                    const first = projCtx()?.rules_files?.[0];
-                    if (first) props.onOpenFileRef?.(first, 0);
-                  }}
-                >
-                  <span>{projCtx()?.rules_files?.[0]}</span>
-                </button>
-              </Show>
               <div class="spacer" />
-              <Show when={usageLabel() || steps().length > 0}>
+              <Show when={contextBudget().pct >= 35 || threadUsageOpen()}>
                 <div class="menu-anchor">
                   <button
                     type="button"

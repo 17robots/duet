@@ -7,6 +7,7 @@ export type VerticalTabsFilter = "all" | "working" | "settled";
 
 export interface ThreadTabsSidebarProps {
   open: boolean;
+  pinned?: boolean;
   tab: VerticalTabsFilter;
   search: string;
   runs: RunRecord[];
@@ -18,6 +19,7 @@ export interface ThreadTabsSidebarProps {
   doneWorkingCount: number;
   onTabChange: (tab: VerticalTabsFilter) => void;
   onSearchChange: (q: string) => void;
+  onTogglePin?: () => void;
   onClose: () => void;
   onOpenRun: (run: RunRecord) => void;
   onStackRun: (run: RunRecord) => void;
@@ -126,7 +128,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   return (
     <Show when={props.open}>
       <aside
-        class="vtabs-sidebar"
+        class={`vtabs-sidebar ${props.pinned ? "is-pinned" : ""}`}
         aria-label="Threads Vertical Tabs"
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
@@ -159,6 +161,17 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               <IconPlus size={11} />
               <span>New</span>
             </button>
+            <Show when={props.onTogglePin}>
+              <button
+                type="button"
+                class={`icon-btn vtabs-pin-btn ${props.pinned ? "active" : ""}`}
+                title={props.pinned ? "Unpin sidebar (return to overlay drawer)" : "Pin sidebar open alongside threads"}
+                aria-label={props.pinned ? "Unpin threads sidebar" : "Pin threads sidebar"}
+                onClick={() => props.onTogglePin?.()}
+              >
+                {props.pinned ? "⇤" : "⇥"}
+              </button>
+            </Show>
             <button
               type="button"
               class="icon-btn"

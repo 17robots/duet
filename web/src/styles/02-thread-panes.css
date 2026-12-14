@@ -91,16 +91,27 @@
   background: rgba(255, 255, 255, 0.035);
 }
 
+.tp-quiet-meta {
+  opacity: 0.45;
+  transition: opacity var(--dur-ui) var(--ease);
+}
+
+.tp-header:hover .tp-quiet-meta,
+.tp-header.has-menu .tp-quiet-meta,
+.tp-quiet-meta.syncing {
+  opacity: 1;
+}
+
 .tp-actions {
   display: flex;
   align-items: center;
   gap: 3px;
-  opacity: 0.3;
+  opacity: 0.22;
   transition: opacity var(--dur-ui) var(--ease);
 }
 
-.thread-pane.focused .tp-actions,
-.thread-pane:hover .tp-actions,
+.tp-header:hover .tp-actions,
+.tp-header.has-menu .tp-actions,
 .tp-actions.has-menu {
   opacity: 1;
 }

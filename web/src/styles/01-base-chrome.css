@@ -378,6 +378,14 @@ select {
   grid-template-columns: 1fr;
 }
 
+.niri-stage.vtabs-pinned {
+  grid-template-columns: 28px 300px 1fr;
+}
+
+.niri-stage.rail-hidden.vtabs-pinned {
+  grid-template-columns: 300px 1fr;
+}
+
 /* Far-Left Minimal Niri Workspace Dots Gutter */
 .ws-dots-rail {
   display: flex;
