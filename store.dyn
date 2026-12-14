@@ -85,7 +85,7 @@ fn init_engine_with_db_path(
   schema_buf: [2048]u8
   try sqlite.execute(
     db,
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=16777216;",
     schema_buf[..],
   )
   try sqlite.execute(
@@ -375,7 +375,7 @@ fn init_engine_with_db_path(
     "DELETE FROM events WHERE kind = 'sync_state' AND id NOT IN (SELECT id FROM events WHERE kind = 'sync_state' ORDER BY id DESC LIMIT 1);",
     schema_buf[..],
   ) catch {}
-  sqlite.execute(db, "PRAGMA optimize;", schema_buf[..]) catch {}
+  sqlite.execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
 
   eng := mem.push<Engine>(arena)
   eng.* = Engine{
@@ -407,6 +407,13 @@ fn invalidate_providers_cache(eng: *Engine) {
   sync.lock(&eng.providers_lock)
   eng.providers_cache_at = 0
   sync.unlock(&eng.providers_lock)
+}
+
+fn shrink_db_memory(eng: *Engine) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf: [128]u8
+  sqlite.execute(eng.db, "PRAGMA shrink_memory;", buf[..]) catch {}
 }
 
 fn close_engine(eng: *Engine) {

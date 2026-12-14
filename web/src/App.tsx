@@ -1207,60 +1207,93 @@ export function App() {
   };
 
   const inFlightDetails = new Set<string>();
+  const detailAccessOrder = new Map<string, number>();
+  const MAX_CACHED_RUN_DETAILS = 12;
 
   const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;
-    if (!force && detailsMap()[runId]) return;
+    if (!force && detailsMap()[runId]) {
+      detailAccessOrder.set(runId, Date.now());
+      return;
+    }
     if (inFlightDetails.has(runId)) return;
     inFlightDetails.add(runId);
     try {
       const incoming = await api.runDetail(runId);
+      detailAccessOrder.set(runId, Date.now());
       setDetailsMap((prev) => {
         const cur = prev[runId];
-        if (!cur) return { ...prev, [runId]: incoming };
+        let nextMap: Record<string, RunDetailResponse>;
+        if (!cur) {
+          nextMap = { ...prev, [runId]: incoming };
+        } else {
+          // Structural sharing: preserve identical StepRecord and EventRecord object references
+          // so SolidJS skips re-rendering RichText / ActivityWindow on unchanged historical turns.
+          const prevStepMap = new Map(cur.steps.map((s) => [s.step_id, s]));
+          let stepsChanged = cur.steps.length !== incoming.steps.length;
+          const mergedSteps = incoming.steps.map((ns, idx) => {
+            const os = prevStepMap.get(ns.step_id);
+            if (
+              os &&
+              os.status === ns.status &&
+              os.prompt === ns.prompt &&
+              os.output === ns.output &&
+              os.error === ns.error &&
+              os.finished_at === ns.finished_at &&
+              os.started_at === ns.started_at &&
+              os.attempt === ns.attempt &&
+              os.diff_snapshot === ns.diff_snapshot
+            ) {
+              if (cur.steps[idx] !== os) stepsChanged = true;
+              return os;
+            }
+            stepsChanged = true;
+            return ns;
+          });
 
-        // Structural sharing: preserve identical StepRecord and EventRecord object references
-        // so SolidJS skips re-rendering RichText / ActivityWindow on unchanged historical turns.
-        const prevStepMap = new Map(cur.steps.map((s) => [s.step_id, s]));
-        let stepsChanged = cur.steps.length !== incoming.steps.length;
-        const mergedSteps = incoming.steps.map((ns, idx) => {
-          const os = prevStepMap.get(ns.step_id);
-          if (
-            os &&
-            os.status === ns.status &&
-            os.prompt === ns.prompt &&
-            os.output === ns.output &&
-            os.error === ns.error &&
-            os.finished_at === ns.finished_at &&
-            os.started_at === ns.started_at &&
-            os.attempt === ns.attempt &&
-            os.diff_snapshot === ns.diff_snapshot
-          ) {
-            if (cur.steps[idx] !== os) stepsChanged = true;
-            return os;
+          const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
+          let evsChanged = cur.events.length !== incoming.events.length;
+          const mergedEvents = incoming.events.map((ne, idx) => {
+            const oe = prevEvMap.get(ne.id);
+            if (oe && oe.kind === ne.kind && oe.step_id === ne.step_id && oe.text === ne.text) {
+              if (cur.events[idx] !== oe) evsChanged = true;
+              return oe;
+            }
+            evsChanged = true;
+            return ne;
+          });
+
+          const nextDetail: RunDetailResponse = {
+            ...incoming,
+            steps: stepsChanged ? mergedSteps : cur.steps,
+            events: evsChanged ? mergedEvents : cur.events,
+          };
+          nextMap = { ...prev, [runId]: nextDetail };
+        }
+
+        // Bounded LRU eviction: cap retained thread details in JS heap while preserving all
+        // currently open columns and actively running threads.
+        const keys = Object.keys(nextMap);
+        if (keys.length > MAX_CACHED_RUN_DETAILS) {
+          const keep = activeWsOpenRunIds();
+          const evictable = keys
+            .filter(
+              (k) =>
+                k !== runId &&
+                !keep.has(k) &&
+                nextMap[k]?.run.status !== "running" &&
+                nextMap[k]?.run.status !== "waiting_approval",
+            )
+            .sort((a, b) => (detailAccessOrder.get(a) ?? 0) - (detailAccessOrder.get(b) ?? 0));
+          let overflow = keys.length - MAX_CACHED_RUN_DETAILS;
+          for (const k of evictable) {
+            if (overflow <= 0) break;
+            delete nextMap[k];
+            detailAccessOrder.delete(k);
+            overflow -= 1;
           }
-          stepsChanged = true;
-          return ns;
-        });
-
-        const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
-        let evsChanged = cur.events.length !== incoming.events.length;
-        const mergedEvents = incoming.events.map((ne, idx) => {
-          const oe = prevEvMap.get(ne.id);
-          if (oe && oe.kind === ne.kind && oe.step_id === ne.step_id && oe.text === ne.text) {
-            if (cur.events[idx] !== oe) evsChanged = true;
-            return oe;
-          }
-          evsChanged = true;
-          return ne;
-        });
-
-        const nextDetail: RunDetailResponse = {
-          ...incoming,
-          steps: stepsChanged ? mergedSteps : cur.steps,
-          events: evsChanged ? mergedEvents : cur.events,
-        };
-        return { ...prev, [runId]: nextDetail };
+        }
+        return nextMap;
       });
 
       // Keep top-level runs() list metadata fresh for this run without re-fetching all 300+ runs.

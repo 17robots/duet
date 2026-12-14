@@ -7,6 +7,7 @@ use "core/parse"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/process"
 use "std/sync"
 use "std/thread"
 use "std/thread/posix"
@@ -651,6 +652,30 @@ fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
   }
 }
 
+// Auto-shutdown idle headless Chrome (port 9229) after 5 minutes of inactivity (~750 MB RAM reclaimed).
+fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
+  pid_path := ".duet/browser.pid"
+  if !fs.exists(pid_path) { return }
+  empty_b: []u8
+  raw_ts := fs.read_all(arena, ".duet/browser-last-used.txt", 128) catch empty_b
+  last_ms := parse.value<i64>(bytes.trim(raw_ts)) catch 0
+  idle_limit_ms: i64 = 5 * 60 * 1000
+  if last_ms > 0 && now_ms - last_ms < idle_limit_ms { return }
+
+  raw_pid := fs.read_all(arena, pid_path, 64) catch empty_b
+  pid_txt := bytes.trim(raw_pid)
+  if pid_txt.len > 0 {
+    // Send SIGTERM to the detached headless Chrome process group.
+    neg_pid := strings.format(arena, "-{}", pid_txt)
+    argv: [3][]const u8 = ["kill", "-TERM", neg_pid]
+    _ = run_lab_cmd(arena, "kill", argv[..], ".") catch { break process.Captured{} }
+    argv2: [3][]const u8 = ["kill", "-TERM", pid_txt]
+    _ = run_lab_cmd(arena, "kill", argv2[..], ".") catch { break process.Captured{} }
+  }
+  fs.remove(pid_path) catch {}
+  fs.remove(".duet/browser-last-used.txt") catch {}
+}
+
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
   scratch := mem.arena_alloc(0)
@@ -658,6 +683,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   last_cfg_hash: u64 = 0
   tick: u64 = 0
   cleanup_stale_secret_files(scratch, unix_ms())
+  reap_idle_shared_browser(scratch, unix_ms())
   // Warm the 30s provider detection cache on boot so initial /api/bootstrap responds in ~5ms.
   _ = detect_all_providers(eng, scratch)
   for {
@@ -666,9 +692,17 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     mem.arena_reset(scratch)
     now := unix_ms()
 
-    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min).
+    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min) and idle headless Chrome (>5 min).
     if tick % 90 == 0 {
       cleanup_stale_secret_files(scratch, now)
+      reap_idle_shared_browser(scratch, now)
+    }
+
+    // 0b. Periodically release peak-sync OS pages from scratch arena & SQLite page cache (~2 min).
+    if tick % 180 == 0 {
+      mem.arena_release(scratch)
+      scratch = mem.arena_alloc(0)
+      shrink_db_memory(eng)
     }
 
     // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).

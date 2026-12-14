@@ -11,8 +11,20 @@ export interface HtmlRenderCardProps {
 }
 
 let frameSeq = 0;
+const MAX_HTML_DOC_CACHE = 24;
+const MAX_HTML_HEIGHT_CACHE = 48;
 const htmlDocCache = new Map<string, string>();
 const htmlHeightCache = new Map<string, number>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 function readThemeVars(): Record<string, string> {
   const root = document.documentElement;
@@ -214,7 +226,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         })
         .then((txt) => {
           if (cancelled) return;
-          htmlDocCache.set(url, txt);
+          setBoundedMap(htmlDocCache, url, txt, MAX_HTML_DOC_CACHE);
           loadedUrl = url;
           setRawSource(txt);
           setLoading(false);
@@ -243,7 +255,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
           if (Math.abs(clamped - height()) >= 4) {
             setHeight(clamped);
             const ck = cacheKey();
-            if (ck) htmlHeightCache.set(ck, clamped);
+            if (ck) setBoundedMap(htmlHeightCache, ck, clamped, MAX_HTML_HEIGHT_CACHE);
           }
         }
       };

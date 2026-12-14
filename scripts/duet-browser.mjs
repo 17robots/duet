@@ -9,6 +9,15 @@ import { spawn } from "node:child_process";
 
 const CDP_PORT = Number(process.env.DUET_BROWSER_PORT || 9229);
 const PROFILE_DIR = process.env.DUET_BROWSER_PROFILE || path.resolve(".duet/browser-profile");
+const PID_FILE = path.resolve(".duet/browser.pid");
+const LAST_USED_FILE = path.resolve(".duet/browser-last-used.txt");
+
+function touchLastUsed() {
+  try {
+    fs.mkdirSync(path.dirname(LAST_USED_FILE), { recursive: true });
+    fs.writeFileSync(LAST_USED_FILE, String(Date.now()));
+  } catch {}
+}
 
 function findChrome() {
   const candidates = [
@@ -41,6 +50,7 @@ async function getPages() {
 }
 
 async function ensureChrome() {
+  touchLastUsed();
   let pages = await getPages();
   if (pages !== null) return pages;
 
@@ -58,6 +68,13 @@ async function ensureChrome() {
       "--disable-dev-shm-usage",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-sync",
+      "--disable-default-apps",
+      "--mute-audio",
+      "--js-flags=--max-old-space-size=256",
       `--remote-debugging-port=${CDP_PORT}`,
       `--user-data-dir=${PROFILE_DIR}`,
       "--window-size=1280,820",
@@ -65,6 +82,11 @@ async function ensureChrome() {
     ],
     { detached: true, stdio: "ignore" },
   );
+  if (child.pid) {
+    try {
+      fs.writeFileSync(PID_FILE, String(child.pid));
+    } catch {}
+  }
   child.unref();
 
   for (let i = 0; i < 40; i++) {
@@ -501,13 +523,35 @@ async function cmdScreenshot(flags) {
 
 async function cmdClose() {
   const pages = await getPages();
-  if (!pages) return { ok: true, closed: 0 };
-  for (const p of pages) {
-    try {
-      await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${p.id}`);
-    } catch {}
-  }
-  return { ok: true, closed: pages.length };
+  const count = pages ? pages.length : 0;
+  try {
+    const ver = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/version`);
+    if (ver?.webSocketDebuggerUrl) {
+      const cdp = new CdpSession(ver.webSocketDebuggerUrl);
+      await cdp.connect();
+      await cdp.send("Browser.close").catch(() => {});
+      cdp.close();
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(PID_FILE)) {
+      const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+      if (pid > 1) {
+        try {
+          process.kill(-pid, "SIGTERM");
+        } catch {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {}
+        }
+      }
+      fs.rmSync(PID_FILE, { force: true });
+    }
+  } catch {}
+  try {
+    fs.rmSync(LAST_USED_FILE, { force: true });
+  } catch {}
+  return { ok: true, closed: count, shutdown: true };
 }
 
 async function main() {
