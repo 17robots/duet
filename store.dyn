@@ -1095,6 +1095,16 @@ fn append_steer_step(eng: *Engine, run_id: []const u8, note: []const u8, provide
   defer sqlite.finalize(&stmt_ins)
   sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { return "" }
 
+  prep_upd := sqlite.prepare(
+    eng.db,
+    "UPDATE runs SET status = 'running', archived = 0, updated_at = ?1 WHERE id = ?2",
+  ) catch { break sqlite.Prepared{} }
+  if prep_upd.statement.handle != nil {
+    stmt_upd := prep_upd.statement
+    sqlite.run(&stmt_upd, now, run_id) catch {}
+    sqlite.finalize(&stmt_upd)
+  }
+
   sync.condition_broadcast(&eng.event_cond)
   return strings.clone(eng.arena, step_id)
 }

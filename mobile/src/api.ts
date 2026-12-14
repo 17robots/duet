@@ -390,9 +390,10 @@ export function subscribeDuetStream(
 ): () => void {
   let closed = false;
   let lastId = 0;
-  let retryDelay = 1500;
+  let retryDelay = 500;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const isRelayTarget = host.activeUrl.includes("/m/");
 
   const connect = () => {
     if (closed) return;
@@ -439,10 +440,10 @@ export function subscribeDuetStream(
           if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
         }
         if (evName === "ready") {
-          retryDelay = 1500;
+          retryDelay = 500;
           handlers.onStatus(true);
         } else if (evName === "duet" && dataLines.length > 0) {
-          retryDelay = 1500;
+          retryDelay = 500;
           handlers.onStatus(true);
           try {
             const parsed = JSON.parse(dataLines.join("\n")) as EventRecord;
@@ -464,11 +465,19 @@ export function subscribeDuetStream(
         flushFrames();
       } else if (req.readyState === 4) {
         flushFrames();
+        // Clean relay once=1 burst completion: reconnect immediately without flashing offline
+        if (isRelayTarget && req.status === 200) {
+          retryDelay = 500;
+          if (!closed) {
+            retryTimer = setTimeout(connect, 120);
+          }
+          return;
+        }
         handlers.onStatus(false);
         handlers.onDisconnect?.();
         if (!closed) {
           const wait = retryDelay;
-          retryDelay = Math.min(12_000, Math.round(retryDelay * 1.8));
+          retryDelay = Math.min(10_000, Math.round(retryDelay * 1.8));
           retryTimer = setTimeout(connect, wait);
         }
       }

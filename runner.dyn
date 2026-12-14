@@ -622,10 +622,12 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   vloop_max := req.verify_loop_max
   if vloop_max < 0 { vloop_max = 0 }
   if vloop_max > 12 { vloop_max = 12 }
+  auto_title := derive_auto_title(arena, req.prompt, wf_name)
   run := RunRecord{
     id: run_id,
     workspace: ws,
     workflow_name: wf_name,
+    title: auto_title,
     prompt: req.prompt,
     status: "running",
     cwd: cwd,
@@ -643,7 +645,8 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     updated_at: now,
   }
   try insert_run(eng, run, steps)
-  emit_event(eng, run_id, "", "run_created", strings.format(arena, "Created {} run", wf_name))
+  run_created_payload := json.marshal<RunRecord>(arena, run) catch strings.format(arena, "Created {} run", wf_name)
+  emit_event(eng, run_id, "", "run_created", run_created_payload)
   if req.parent_run_id.len > 0 {
     emit_event(eng, req.parent_run_id, "", "subagent", run_id)
   }

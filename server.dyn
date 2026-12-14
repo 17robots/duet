@@ -3138,6 +3138,10 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     }
   }
 
+  once_buf: [16]u8
+  once_text := http.query_or(request, "once", once_buf[..], "") catch ""
+  once_mode := bytes.equal(once_text, "1") || bytes.equal(once_text, "true")
+
   headers: [2]http.Header = [
     http.Header{ name: "Cache-Control", value: "no-cache" },
     http.Header{ name: "X-Accel-Buffering", value: "no" },
@@ -3153,7 +3157,12 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
   )
   writer := http.body_writer(&body)
 
-  // Send initial connected frame so browser EventSource opens immediately.
+  // Send reconnect hint + initial ready frame so EventSource opens immediately.
+  if once_mode {
+    try io.write(writer, "retry: 150\n\n")
+  } else {
+    try io.write(writer, "retry: 1000\n\n")
+  }
   init_buf: [256]u8
   init_frame := try http.sse_event(init_buf[..], "ready", "", `{"connected":true}`)
   try io.write(writer, init_frame)
@@ -3162,6 +3171,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
   loop_arena := mem.arena_alloc(0)
   defer mem.arena_release(loop_arena)
 
+  waited_once := false
   for {
     mem.arena_reset(loop_arena)
     events := get_events_after(app.eng, loop_arena, cursor, 100)
@@ -3173,14 +3183,25 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         io.write(writer, frame) catch { return }
         cursor = ev.id
       }
+      if once_mode { return }
       continue
     }
 
+    if once_mode && waited_once { return }
+
     sync.lock(&app.eng.lock)
     if app.eng.last_event_id <= cursor {
-      wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, 15 * time.Second) catch .TimedOut
+      wait_dur := 15 * time.Second
+      if once_mode { wait_dur = 12 * time.Second }
+      wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, wait_dur) catch .TimedOut
       sync.unlock(&app.eng.lock)
-      if wait_res == .TimedOut {
+      if once_mode {
+        waited_once = true
+        if wait_res == .TimedOut {
+          io.write(writer, ": ping\n\n") catch {}
+          return
+        }
+      } else if wait_res == .TimedOut {
         // SSE heartbeat comment keeps proxies and browsers alive.
         io.write(writer, ": ping\n\n") catch { return }
       }

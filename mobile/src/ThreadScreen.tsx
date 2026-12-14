@@ -81,6 +81,8 @@ interface ThreadScreenProps {
   onNewChat: () => void;
   onOpenTools: () => void;
   onBack: () => void;
+  onOptimisticSteer?: (runId: string, prompt: string, provider?: string) => string;
+  onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
   onRefresh: () => void;
   onOpenFile: (path: string, line?: number) => void;
 }
@@ -326,6 +328,8 @@ export function ThreadScreen({
   onNewChat,
   onOpenTools,
   onBack,
+  onOptimisticSteer,
+  onRollbackOptimisticSteer,
   onRefresh,
   onOpenFile,
 }: ThreadScreenProps) {
@@ -545,15 +549,19 @@ export function ThreadScreen({
     if (!run) return;
     setSending(true);
     setActionErr("");
+    const tempId = onOptimisticSteer ? onOptimisticSteer(run.id, full, selectedProvider || defaultProvider) : "";
+    isNearBottomRef.current = true;
+    requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
     try {
       await duetApi.steerRun(host, run.id, {
         note: full,
         provider: selectedProvider || undefined,
       });
-      isNearBottomRef.current = true;
       onRefresh();
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 140);
     } catch (err) {
+      if (tempId && onRollbackOptimisticSteer) {
+        onRollbackOptimisticSteer(run.id, tempId);
+      }
       setActionErr(err instanceof Error ? err.message : "Failed sending reply");
     } finally {
       setSending(false);

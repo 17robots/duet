@@ -31,12 +31,14 @@ import { ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
 import {
   importSourceLabel,
+  type EventRecord,
   type IssueSummary,
   type PairedHost,
   type ProviderStatus,
   type RaceEntryResult,
   type RunDetailResponse,
   type RunRecord,
+  type StepRecord,
   type WorkflowFileInfo,
 } from "./types";
 
@@ -117,6 +119,12 @@ function DuetMobileInner() {
   // Active thread & files jump state
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [detailsMap, setDetailsMap] = useState<Record<string, RunDetailResponse>>({});
+  const runsRef = useRef<RunRecord[]>([]);
+  runsRef.current = runs;
+  const detailsMapRef = useRef<Record<string, RunDetailResponse>>({});
+  detailsMapRef.current = detailsMap;
+  const defaultProviderRef = useRef<string>("claude");
+  defaultProviderRef.current = defaultProvider;
   const [fileJump, setFileJump] = useState<{ dir?: string; path: string; line: number } | null>(null);
   const openRunIdRef = useRef<string | null>(null);
   const lastFailoverRef = useRef(0);
@@ -188,7 +196,20 @@ function DuetMobileInner() {
       if (!activeHost) return;
       try {
         const d = await duetApi.runDetail(activeHost, runId);
-        setDetailsMap((prev) => ({ ...prev, [runId]: d }));
+        setDetailsMap((prev) => {
+          const cur = prev[runId];
+          if (cur) {
+            const pendingOpts = cur.steps.filter(
+              (s) =>
+                s.step_id.startsWith("opt-") &&
+                !d.steps.some((ns) => ns.prompt === s.prompt && ns.seq >= cur.steps.length - 1),
+            );
+            if (pendingOpts.length > 0) {
+              return { ...prev, [runId]: { ...d, steps: [...d.steps, ...pendingOpts] } };
+            }
+          }
+          return { ...prev, [runId]: d };
+        });
       } catch {}
     },
     [activeHost],
@@ -290,51 +311,213 @@ function DuetMobileInner() {
           return;
         }
         if (ev.kind === "run_synced" || ev.kind === "runs_imported") {
-          void duetApi
-            .runs(activeHost)
-            .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
-            .catch(() => {});
-          if (ev.run_id) void loadRunDetail(ev.run_id);
+          const known = Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
+          if (!known || ev.kind === "runs_imported") {
+            void duetApi
+              .runs(activeHost)
+              .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
+              .catch(() => {});
+          }
+          if (ev.run_id && (openRunIdRef.current === ev.run_id || Boolean(detailsMapRef.current[ev.run_id]))) {
+            void loadRunDetail(ev.run_id);
+          }
           return;
         }
+
+        const ts = ev.ts || Date.now();
+        let createdRunInstant: RunRecord | null = null;
+        if (ev.kind === "run_created" && ev.text && ev.text.trim().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(ev.text) as RunRecord;
+            if (parsed && parsed.id) {
+              createdRunInstant = parsed;
+              if (parsed.thread_kind !== "subagent") {
+                setRuns((prev) => (prev.some((r) => r.id === parsed.id) ? prev : [parsed, ...prev]));
+              }
+              setDetailsMap((prev) => {
+                if (prev[parsed.id]) return prev;
+                const initStep: StepRecord = {
+                  run_id: parsed.id,
+                  step_id: "respond",
+                  title: "Respond",
+                  kind: "agent",
+                  provider: defaultProviderRef.current,
+                  model: "",
+                  prompt: parsed.prompt,
+                  status: "running",
+                  approval_required: false,
+                  approved: true,
+                  output: "",
+                  error: "",
+                  started_at: parsed.created_at || ts,
+                  finished_at: 0,
+                  seq: 1,
+                };
+                return {
+                  ...prev,
+                  [parsed.id]: {
+                    run: parsed,
+                    steps: [initStep],
+                    events: [ev],
+                    children: [],
+                    prompts: [],
+                  },
+                };
+              });
+            }
+          } catch {}
+        }
+
+        const patchDetailWithEvent = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
+          cur: T,
+        ): T | null => {
+          const hasEv = cur.events.some((e) => e.id === ev.id);
+          const nextEvents = hasEv ? cur.events : [...cur.events, ev];
+          let nextRun = cur.run;
+          let nextSteps = cur.steps;
+
+          if (ev.kind === "chunk" && ev.step_id) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
+            );
+          } else if (ev.kind === "steer" && ev.step_id) {
+            const optIdx = cur.steps.findIndex(
+              (s) => s.step_id.startsWith("opt-") && s.prompt === ev.text,
+            );
+            if (optIdx >= 0) {
+              nextSteps = cur.steps.map((s, idx) =>
+                idx === optIdx ? { ...s, step_id: ev.step_id, started_at: ts, status: "running" } : s,
+              );
+            } else if (!cur.steps.some((s) => s.step_id === ev.step_id)) {
+              const synth: StepRecord = {
+                run_id: ev.run_id,
+                step_id: ev.step_id,
+                title: "Reply",
+                kind: "agent",
+                provider: cur.steps[0]?.provider || defaultProviderRef.current,
+                model: cur.steps[0]?.model || "",
+                prompt: ev.text,
+                status: "running",
+                approval_required: false,
+                approved: true,
+                output: "",
+                error: "",
+                started_at: ts,
+                finished_at: 0,
+                seq: cur.steps.length + 1,
+              };
+              nextSteps = [...cur.steps, synth];
+            }
+            nextRun = { ...cur.run, status: "running", archived: false, updated_at: ts };
+          } else if (ev.kind === "step_started" && ev.step_id) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id ? { ...s, status: "running", started_at: s.started_at || ts } : s,
+            );
+            if (cur.run.status !== "running") {
+              nextRun = { ...cur.run, status: "running", updated_at: ts };
+            }
+          } else if (ev.kind === "step_completed" && ev.step_id) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id ? { ...s, status: "completed", finished_at: ts } : s,
+            );
+          } else if (ev.kind === "step_failed" && ev.step_id) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id
+                ? { ...s, status: "failed", error: ev.text || s.error, finished_at: ts }
+                : s,
+            );
+          } else if (ev.kind === "step_cancelled" && ev.step_id) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id ? { ...s, status: "cancelled", finished_at: ts } : s,
+            );
+          } else if (ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
+            nextRun = { ...cur.run, status: "running", updated_at: ts };
+          } else if (ev.kind === "run_completed") {
+            nextRun = { ...cur.run, status: "completed", updated_at: ts, finished_at: ts };
+          } else if (ev.kind === "run_failed") {
+            nextRun = { ...cur.run, status: "failed", updated_at: ts, finished_at: ts };
+          } else if (ev.kind === "run_cancelled") {
+            nextRun = { ...cur.run, status: "cancelled", updated_at: ts, finished_at: ts };
+          } else if (ev.kind === "rate_limited") {
+            nextRun = { ...cur.run, status: "rate_limited", updated_at: ts };
+          } else if (ev.kind === "approval_needed") {
+            nextRun = { ...cur.run, status: "waiting_approval", updated_at: ts };
+          } else if (ev.kind === "prompt_needed") {
+            nextRun = { ...cur.run, status: "waiting_input", updated_at: ts };
+          } else if (ev.kind === "run_settled") {
+            nextRun = { ...cur.run, archived: true, settled_at: ts, updated_at: ts };
+          } else if (ev.kind === "run_restored") {
+            nextRun = { ...cur.run, archived: false, updated_at: ts };
+          } else if (ev.kind === "run_updated" && ev.text) {
+            nextRun = { ...cur.run, title: ev.text, updated_at: ts };
+          }
+
+          if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
+            return null;
+          }
+          return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
+        };
 
         if (ev.run_id) {
           setDetailsMap((prev) => {
             let changed = false;
             const nextMap: Record<string, RunDetailResponse> = { ...prev };
             const cur = prev[ev.run_id];
-            if (cur && !cur.events.some((e) => e.id === ev.id)) {
-              const nextEvents = [...cur.events, ev];
-              const nextSteps =
-                ev.kind === "chunk" && ev.step_id
-                  ? cur.steps.map((s) =>
-                      s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
-                    )
-                  : cur.steps;
-              nextMap[ev.run_id] = { ...cur, steps: nextSteps, events: nextEvents };
-              changed = true;
+            if (cur) {
+              const patched = patchDetailWithEvent(cur);
+              if (patched) {
+                nextMap[ev.run_id] = patched;
+                changed = true;
+              }
             }
             for (const [pid, parent] of Object.entries(prev)) {
               if (!parent.children?.length) continue;
               const ci = parent.children.findIndex((c) => c.run.id === ev.run_id);
               if (ci < 0) continue;
-              const child = parent.children[ci];
-              if (child.events.some((e) => e.id === ev.id)) continue;
-              const nextChildEvents = [...child.events, ev];
-              const nextChildSteps =
-                ev.kind === "chunk" && ev.step_id
-                  ? child.steps.map((s) =>
-                      s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
-                    )
-                  : child.steps;
+              const patchedChild = patchDetailWithEvent(parent.children[ci]);
+              if (!patchedChild) continue;
               const nextChildren = parent.children.map((c, idx) =>
-                idx === ci ? { ...c, steps: nextChildSteps, events: nextChildEvents } : c,
+                idx === ci ? patchedChild : c,
               );
               nextMap[pid] = { ...parent, children: nextChildren };
               changed = true;
             }
             return changed ? nextMap : prev;
           });
+
+          if (!createdRunInstant) {
+            setRuns((prev) => {
+              const idx = prev.findIndex((r) => r.id === ev.run_id);
+              if (idx < 0) return prev;
+              const cur = prev[idx];
+              let upd: RunRecord | null = null;
+              if (ev.kind === "steer" || ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
+                upd = { ...cur, status: "running", archived: false, updated_at: ts };
+              } else if (ev.kind === "run_completed") {
+                upd = { ...cur, status: "completed", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "run_failed") {
+                upd = { ...cur, status: "failed", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "run_cancelled") {
+                upd = { ...cur, status: "cancelled", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "rate_limited") {
+                upd = { ...cur, status: "rate_limited", updated_at: ts };
+              } else if (ev.kind === "approval_needed") {
+                upd = { ...cur, status: "waiting_approval", updated_at: ts };
+              } else if (ev.kind === "prompt_needed") {
+                upd = { ...cur, status: "waiting_input", updated_at: ts };
+              } else if (ev.kind === "run_settled") {
+                upd = { ...cur, archived: true, settled_at: ts, updated_at: ts };
+              } else if (ev.kind === "run_restored") {
+                upd = { ...cur, archived: false, updated_at: ts };
+              } else if (ev.kind === "run_updated" && ev.text) {
+                upd = { ...cur, title: ev.text, updated_at: ts };
+              }
+              if (!upd) return prev;
+              const next = prev.slice();
+              next[idx] = upd;
+              return next;
+            });
+          }
         }
 
         const isDelta =
@@ -345,11 +528,21 @@ function DuetMobileInner() {
           ev.kind === "info" ||
           ev.kind === "log";
         if (!isDelta) {
-          void duetApi
-            .runs(activeHost)
-            .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
-            .catch(() => {});
-          if (ev.run_id) void loadRunDetail(ev.run_id);
+          const knownRun =
+            Boolean(createdRunInstant) ||
+            Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
+          if (!knownRun || ev.kind === "workspace_moved" || ev.kind === "run_promoted") {
+            void duetApi
+              .runs(activeHost)
+              .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
+              .catch(() => {});
+          }
+          if (
+            ev.run_id &&
+            (openRunIdRef.current === ev.run_id || Boolean(detailsMapRef.current[ev.run_id]))
+          ) {
+            void loadRunDetail(ev.run_id);
+          }
           if (
             ev.kind === "run_completed" ||
             ev.kind === "approval_needed" ||
@@ -399,6 +592,64 @@ function DuetMobileInner() {
       return next;
     });
   };
+
+  const handleOptimisticSteer = useCallback(
+    (runId: string, prompt: string, provider?: string): string => {
+      const ts = Date.now();
+      const tempId = `opt-${ts}-${Math.random().toString(36).slice(2, 6)}`;
+      setDetailsMap((prev) => {
+        const cur = prev[runId];
+        if (!cur) return prev;
+        const optStep: StepRecord = {
+          run_id: runId,
+          step_id: tempId,
+          title: "Reply",
+          kind: "agent",
+          provider: provider || cur.steps[0]?.provider || defaultProviderRef.current,
+          model: cur.steps[0]?.model || "",
+          prompt,
+          status: "running",
+          approval_required: false,
+          approved: true,
+          output: "",
+          error: "",
+          started_at: ts,
+          finished_at: 0,
+          seq: cur.steps.length + 1,
+        };
+        return {
+          ...prev,
+          [runId]: {
+            ...cur,
+            run: { ...cur.run, status: "running", archived: false, updated_at: ts },
+            steps: [...cur.steps, optStep],
+          },
+        };
+      });
+      setRuns((prev) =>
+        prev.map((r) =>
+          r.id === runId ? { ...r, status: "running", archived: false, updated_at: ts } : r,
+        ),
+      );
+      return tempId;
+    },
+    [],
+  );
+
+  const handleRollbackOptimisticSteer = useCallback((runId: string, tempId: string) => {
+    if (!tempId) return;
+    setDetailsMap((prev) => {
+      const cur = prev[runId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [runId]: {
+          ...cur,
+          steps: cur.steps.filter((s) => s.step_id !== tempId),
+        },
+      };
+    });
+  }, []);
 
   const openThread = async (run: RunRecord) => {
     void Haptics.selectionAsync();
@@ -858,6 +1109,8 @@ function DuetMobileInner() {
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
           onBack={() => startBlankChat()}
+          onOptimisticSteer={handleOptimisticSteer}
+          onRollbackOptimisticSteer={handleRollbackOptimisticSteer}
           onRefresh={() => {
             if (openRunId) void loadRunDetail(openRunId);
           }}

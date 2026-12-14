@@ -100,6 +100,7 @@ import {
   type RaceEntryResult,
   RunDetailResponse,
   RunRecord,
+  type StepRecord,
   TerminalInfo,
   UsageSummaryResponse,
   WorkflowFileInfo,
@@ -367,7 +368,7 @@ export function App() {
             read_cursors_json: "{}",
           })
           .catch(() => {});
-      }, 400);
+      }, 120);
     },
   );
 
@@ -1402,6 +1403,7 @@ export function App() {
   };
 
   const inFlightDetails = new Set<string>();
+  const pendingRefetchDetails = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
   const MAX_CACHED_RUN_DETAILS = 12;
 
@@ -1411,8 +1413,12 @@ export function App() {
       detailAccessOrder.set(runId, Date.now());
       return;
     }
-    if (inFlightDetails.has(runId)) return;
+    if (inFlightDetails.has(runId)) {
+      if (force) pendingRefetchDetails.add(runId);
+      return;
+    }
     inFlightDetails.add(runId);
+    pendingRefetchDetails.delete(runId);
     try {
       const incoming = await api.runDetail(runId);
       detailAccessOrder.set(runId, Date.now());
@@ -1445,6 +1451,16 @@ export function App() {
             stepsChanged = true;
             return ns;
           });
+          // Preserve any newer SSE-synthesized steer steps if this fetch started before the steer arrived
+          if (pendingRefetchDetails.has(runId)) {
+            const incomingIds = new Set(mergedSteps.map((s) => s.step_id));
+            for (const os of cur.steps) {
+              if (os.step_id.startsWith("steer_") && !incomingIds.has(os.step_id)) {
+                mergedSteps.push(os);
+                stepsChanged = true;
+              }
+            }
+          }
 
           const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
           let evsChanged = cur.events.length !== incoming.events.length;
@@ -1514,6 +1530,10 @@ export function App() {
       // Ignore transient misses
     } finally {
       inFlightDetails.delete(runId);
+      if (pendingRefetchDetails.has(runId)) {
+        pendingRefetchDetails.delete(runId);
+        void ensureRunDetail(runId, true);
+      }
     }
   };
 
@@ -3175,7 +3195,7 @@ export function App() {
       };
 
       let needsFullList = false;
-      const scheduleRefresh = (runId: string, refreshList = true) => {
+      const scheduleRefresh = (runId: string, refreshList = false) => {
         if (runId) pendingRuns.add(runId);
         if (refreshList) needsFullList = true;
         if (flushTimer) return;
@@ -3201,7 +3221,105 @@ export function App() {
               void ensureRunDetail(id, true);
             }
           }
-        }, 85);
+        }, 20);
+      };
+
+      const applyInstantLifecycle = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
+        cur: T,
+        ev: EventRecord,
+      ): T | null => {
+        const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
+        const alreadyHasEvent = ev.id <= lastId && cur.events.some((e) => e.id === ev.id);
+        const nextEvents = alreadyHasEvent ? cur.events : cur.events.concat(ev);
+
+        let nextRun = cur.run;
+        let nextSteps = cur.steps;
+        const ts = ev.ts || Date.now();
+
+        if (ev.kind === "steer" && ev.step_id) {
+          if (!cur.steps.some((s) => s.step_id === ev.step_id)) {
+            const synth: StepRecord = {
+              run_id: ev.run_id,
+              step_id: ev.step_id,
+              title: "Reply",
+              kind: "agent",
+              provider: cur.steps[0]?.provider || defaultProvider(),
+              model: cur.steps[0]?.model || "",
+              needs: [],
+              prompt: ev.text,
+              system: "",
+              command: "",
+              status: "running",
+              approval_required: false,
+              approved: true,
+              retry_max: 0,
+              attempt: 1,
+              output: "",
+              error: "",
+              started_at: ts,
+              finished_at: 0,
+              seq: cur.steps.length + 1,
+            };
+            nextSteps = cur.steps.concat(synth);
+          }
+          nextRun = { ...cur.run, status: "running", archived: false, updated_at: ts };
+        } else if (ev.kind === "step_started" && ev.step_id) {
+          nextSteps = cur.steps.map((s) =>
+            s.step_id === ev.step_id
+              ? { ...s, status: "running", started_at: s.started_at || ts }
+              : s,
+          );
+          if (cur.run.status !== "running") {
+            nextRun = { ...cur.run, status: "running", updated_at: ts };
+          }
+        } else if (ev.kind === "step_completed" && ev.step_id) {
+          nextSteps = cur.steps.map((s) =>
+            s.step_id === ev.step_id ? { ...s, status: "completed", finished_at: ts } : s,
+          );
+        } else if (ev.kind === "step_failed" && ev.step_id) {
+          nextSteps = cur.steps.map((s) =>
+            s.step_id === ev.step_id
+              ? { ...s, status: "failed", error: ev.text || s.error, finished_at: ts }
+              : s,
+          );
+        } else if (ev.kind === "step_cancelled" && ev.step_id) {
+          nextSteps = cur.steps.map((s) =>
+            s.step_id === ev.step_id ? { ...s, status: "cancelled", finished_at: ts } : s,
+          );
+        } else if (ev.kind === "run_started") {
+          nextRun = { ...cur.run, status: "running", updated_at: ts };
+        } else if (ev.kind === "run_completed") {
+          nextRun = { ...cur.run, status: "completed", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "run_failed") {
+          nextRun = { ...cur.run, status: "failed", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "run_cancelled") {
+          nextRun = { ...cur.run, status: "cancelled", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "rate_limited") {
+          nextRun = { ...cur.run, status: "rate_limited", rate_limit_msg: ev.text, updated_at: ts };
+        } else if (ev.kind === "rate_limit_resumed") {
+          nextRun = { ...cur.run, status: "running", rate_limit_msg: "", updated_at: ts };
+        } else if (ev.kind === "approval_needed") {
+          nextRun = { ...cur.run, status: "waiting_approval", updated_at: ts };
+        } else if (ev.kind === "prompt_needed") {
+          nextRun = { ...cur.run, status: "waiting_input", updated_at: ts };
+        } else if (ev.kind === "run_settled") {
+          nextRun = {
+            ...cur.run,
+            archived: true,
+            settle_note: ev.text || cur.run.settle_note,
+            settled_at: ts,
+            updated_at: ts,
+          };
+        } else if (ev.kind === "run_restored") {
+          nextRun = { ...cur.run, archived: false, updated_at: ts };
+        } else if (ev.kind === "run_updated" && ev.text) {
+          nextRun = { ...cur.run, title: ev.text, updated_at: ts };
+        }
+
+        if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
+          return null;
+        }
+        return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
       };
 
       es.addEventListener("duet", (msg) => {
@@ -3309,13 +3427,74 @@ export function App() {
           }
           // Flush any pending streaming tokens before lifecycle events so order stays exact
           flushStreamBatch();
+
+          // Instant 0ms run_created upsert when backend emits full RunRecord JSON
+          let createdRunInstant: RunRecord | null = null;
+          if (ev.kind === "run_created" && ev.text && ev.text.trim().startsWith("{")) {
+            try {
+              const parsed = JSON.parse(ev.text) as RunRecord;
+              if (parsed && parsed.id) {
+                createdRunInstant = parsed;
+                let updatedRuns: RunRecord[] = [];
+                setRuns((prev) => {
+                  if (prev.some((r) => r.id === parsed.id)) {
+                    updatedRuns = prev;
+                    return prev;
+                  }
+                  updatedRuns = [parsed, ...prev];
+                  return updatedRuns;
+                });
+                if (parsed.thread_kind !== "subagent") {
+                  syncRunsIntoColumns(updatedRuns);
+                }
+                // Pre-seed detail cache with the initial prompt turn so the column renders at 0ms
+                setDetailsMap((prev) => {
+                  if (prev[parsed.id]) return prev;
+                  const initStep: StepRecord = {
+                    run_id: parsed.id,
+                    step_id: "respond",
+                    title: "Respond",
+                    kind: "agent",
+                    provider: defaultProvider(),
+                    model: "",
+                    needs: [],
+                    prompt: parsed.prompt,
+                    system: "",
+                    command: "",
+                    status: "running",
+                    approval_required: false,
+                    approved: true,
+                    retry_max: 0,
+                    attempt: 1,
+                    output: "",
+                    error: "",
+                    started_at: parsed.created_at || Date.now(),
+                    finished_at: 0,
+                    seq: 1,
+                  };
+                  return {
+                    ...prev,
+                    [parsed.id]: {
+                      run: parsed,
+                      steps: [initStep],
+                      events: [ev],
+                      children: [],
+                      prompts: [],
+                    },
+                  };
+                });
+              }
+            } catch {}
+          }
+
+          // Instant 0ms in-place patch of detailsMap (including subagent children[])
           setDetailsMap((prev) => {
             let next: Record<string, RunDetailResponse> | null = null;
             const cur = prev[ev.run_id];
             if (cur) {
-              const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
-              if (!(ev.id <= lastId && cur.events.some((e) => e.id === ev.id))) {
-                next = { ...prev, [ev.run_id]: { ...cur, events: cur.events.concat(ev) } };
+              const patched = applyInstantLifecycle(cur, ev);
+              if (patched) {
+                next = { ...prev, [ev.run_id]: patched };
               }
             }
             const curMap = next ?? prev;
@@ -3324,20 +3503,79 @@ export function App() {
               if (!p.children || p.children.length === 0) continue;
               const cIdx = p.children.findIndex((c) => c.run.id === ev.run_id);
               if (cIdx < 0) continue;
-              const ch = p.children[cIdx];
-              const lastCid = ch.events.length > 0 ? ch.events[ch.events.length - 1].id : -1;
-              if (ev.id <= lastCid && ch.events.some((e) => e.id === ev.id)) continue;
+              const patchedChild = applyInstantLifecycle(p.children[cIdx], ev);
+              if (!patchedChild) continue;
               if (!next) next = { ...prev };
               const nextChildren = p.children.slice();
-              nextChildren[cIdx] = { ...ch, events: ch.events.concat(ev) };
+              nextChildren[cIdx] = patchedChild;
               next[pid] = { ...p, children: nextChildren };
             }
             return next ?? prev;
           });
+
+          // Instant 0ms in-place patch of top-level runs() list metadata
+          if (ev.run_id && !createdRunInstant) {
+            const ts = ev.ts || Date.now();
+            let patchedArchive = false;
+            let nextRunsSnapshot: RunRecord[] | null = null;
+            setRuns((prev) => {
+              const idx = prev.findIndex((r) => r.id === ev.run_id);
+              if (idx < 0) return prev;
+              const cur = prev[idx];
+              let upd: RunRecord | null = null;
+              if (ev.kind === "steer" || ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
+                upd = { ...cur, status: "running", archived: false, rate_limit_msg: "", updated_at: ts };
+                if (cur.archived) patchedArchive = true;
+              } else if (ev.kind === "run_completed") {
+                upd = { ...cur, status: "completed", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "run_failed") {
+                upd = { ...cur, status: "failed", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "run_cancelled") {
+                upd = { ...cur, status: "cancelled", updated_at: ts, finished_at: ts };
+              } else if (ev.kind === "rate_limited") {
+                upd = { ...cur, status: "rate_limited", rate_limit_msg: ev.text, updated_at: ts };
+              } else if (ev.kind === "approval_needed") {
+                upd = { ...cur, status: "waiting_approval", updated_at: ts };
+              } else if (ev.kind === "prompt_needed") {
+                upd = { ...cur, status: "waiting_input", updated_at: ts };
+              } else if (ev.kind === "run_settled") {
+                upd = { ...cur, archived: true, settle_note: ev.text || cur.settle_note, settled_at: ts, updated_at: ts };
+                patchedArchive = true;
+              } else if (ev.kind === "run_restored") {
+                upd = { ...cur, archived: false, updated_at: ts };
+                patchedArchive = true;
+              } else if (ev.kind === "run_updated" && ev.text) {
+                upd = { ...cur, title: ev.text, updated_at: ts };
+              }
+              if (!upd) return prev;
+              const copy = prev.slice();
+              copy[idx] = upd;
+              nextRunsSnapshot = copy;
+              return copy;
+            });
+            if (patchedArchive && nextRunsSnapshot) {
+              syncRunsIntoColumns(nextRunsSnapshot);
+            }
+          }
+
           if (!isStreamingDelta) {
-            scheduleRefresh(ev.run_id);
-            const rec = runsById().get(ev.run_id);
-            if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id);
+            const knownRun = Boolean(createdRunInstant) || runsById().has(ev.run_id);
+            const needsListRefresh =
+              !knownRun ||
+              ev.kind === "workspace_moved" ||
+              ev.kind === "run_promoted" ||
+              ev.kind === "subagent";
+            // For steer / run_created, trigger immediate background detail reconciliation (0ms)
+            if (ev.kind === "steer" || ev.kind === "run_created") {
+              if (ev.run_id && (detailsMap()[ev.run_id] || activeWsOpenRunIds().has(ev.run_id))) {
+                void ensureRunDetail(ev.run_id, true);
+              }
+              if (needsListRefresh) scheduleRefresh("", true);
+            } else {
+              scheduleRefresh(ev.run_id, needsListRefresh);
+            }
+            const rec = createdRunInstant ?? runsById().get(ev.run_id);
+            if (rec?.parent_run_id) scheduleRefresh(rec.parent_run_id, false);
             // Also refresh any currently loaded parent whose children[] includes ev.run_id
             const loadedDetails = detailsMap();
             for (const pid of Object.keys(loadedDetails)) {

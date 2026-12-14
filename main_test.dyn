@@ -457,3 +457,57 @@ fn test_race_webhooks_knowledge_analytics() {
   testing.expect(delete_workflow_file(arena, tmp_wf_dir, "smoke-flow"), "delete_workflow_file should delete saved workflow")
   fs.remove(tmp_wf_dir) catch {}
 }
+
+fn test_instant_sse_sync_payloads() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "init_engine_with_db_path should succeed")
+    return
+  }
+  defer close_engine(eng)
+
+  rid := start_run(eng, arena, CreateRunRequest{
+    workspace: "duet",
+    workflow: "quick",
+    prompt: "Instant cross-device sync check",
+    provider: "mock",
+    cwd: ".",
+  }, false) catch ""
+  testing.expect(rid.len > 0, "start_run should return run_id")
+
+  evs := get_events_after(eng, arena, 0, 50)
+  found_created := false
+  for ev in evs {
+    if bytes.equal(ev.kind, "run_created") && bytes.equal(ev.run_id, rid) {
+      parsed := json.unmarshal<RunRecord>(arena, ev.text) catch {
+        testing.expect(false, "run_created event text must be valid RunRecord JSON")
+        return
+      }
+      testing.expect(bytes.equal(parsed.id, rid), "run_created JSON id should match")
+      testing.expect(bytes.equal(parsed.workspace, "duet"), "run_created JSON workspace should match")
+      testing.expect(bytes.equal(parsed.prompt, "Instant cross-device sync check"), "run_created JSON prompt should match")
+      testing.expect(parsed.title.len > 0, "run_created JSON should include derived title")
+      found_created = true
+    }
+  }
+  testing.expect(found_created, "run_created event should be emitted with RunRecord JSON")
+
+  // Settle the run, then steer it — append_steer_step must immediately flip status to running and unarchive
+  _ = settle_run_db(eng, rid, "done")
+  settled_rec := get_run(eng, arena, rid) catch {
+    testing.expect(false, "get_run should succeed")
+    return
+  }
+  testing.expect(settled_rec.archived, "run should be archived after settle")
+
+  sid := append_steer_step(eng, rid, "Follow-up from phone", "mock", "")
+  testing.expect(sid.len > 0, "append_steer_step should return step_id")
+  after_steer := get_run(eng, arena, rid) catch {
+    testing.expect(false, "get_run after steer should succeed")
+    return
+  }
+  testing.expect(bytes.equal(after_steer.status, "running"), "append_steer_step must immediately flip run status to running")
+  testing.expect(!after_steer.archived, "append_steer_step must immediately unarchive settled run")
+}

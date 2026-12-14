@@ -179,7 +179,13 @@ fn relay_exec_local_request(
   local_port: u16,
   poll: *const RelayPollResponse,
 ) RelayRespondRequest {
-  local_url := strings.format(arena, "http://127.0.0.1:{}{}", local_port, poll.path)
+  eff_path := poll.path
+  if bytes.starts_with(eff_path, "/api/stream") && !bytes.contains(eff_path, "once=") {
+    sep: []const u8 = "?"
+    if bytes.contains(eff_path, "?") { sep = "&" }
+    eff_path = strings.format(arena, "{}{}once=1", eff_path, sep)
+  }
+  local_url := strings.format(arena, "http://127.0.0.1:{}{}", local_port, eff_path)
   hdr_tmp := strings.format(arena, "/tmp/duet-rly-hdr-{}.txt", poll.req_id)
   body_tmp := strings.format(arena, "/tmp/duet-rly-body-{}.bin", poll.req_id)
   in_tmp := strings.format(arena, "/tmp/duet-rly-in-{}.bin", poll.req_id)
@@ -639,6 +645,14 @@ fn relay_proxy_machine_request(
   full_sub := sub_path
   if request.query.len > 0 {
     full_sub = strings.format(req_arena, "{}?{}", sub_path, request.query)
+  }
+  if bytes.starts_with(sub_path, "/api/stream") {
+    last_ev := http.request_header(request, "Last-Event-ID") catch ""
+    if last_ev.len > 0 && !bytes.contains(full_sub, "after=") {
+      sep: []const u8 = "?"
+      if bytes.contains(full_sub, "?") { sep = "&" }
+      full_sub = strings.format(req_arena, "{}{}after={}", full_sub, sep, last_ev)
+    }
   }
   ct := http.request_header(request, "Content-Type") catch ""
   auth := http.request_header(request, "Authorization") catch ""
