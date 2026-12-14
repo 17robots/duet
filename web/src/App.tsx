@@ -8585,6 +8585,13 @@ export function App() {
               setDefaultProvider(defProv);
               setProviders(provs);
             }}
+            onWorkflowsChanged={() => {
+              void api
+                .workflows()
+                .then((wfs) => setWorkflows(wfs))
+                .catch(() => {});
+            }}
+            onRunWorkflow={(wfName) => spawnDraftColumn(wfName)}
             onOpenSshTerminal={(target, remotePath) =>
               void spawnTerminalColumn(activeWorkspace(), remotePath || workspaceDirOf(activeWorkspace()), target)
             }

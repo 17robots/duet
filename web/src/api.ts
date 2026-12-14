@@ -64,6 +64,7 @@ import type {
   RunRecord,
   RunSearchHit,
   SaveConfigResponse,
+  SaveWorkflowResponse,
   ScheduleRecord,
   SettleAllResponse,
   SettleInfoResponse,
@@ -193,6 +194,19 @@ export const api = {
       body: "{}",
     }),
   workflows: () => jsonFetch<WorkflowFileInfo[]>("/api/workflows"),
+  workflowSave: (payload: { name: string; source: string; original_file?: string }) =>
+    jsonFetch<SaveWorkflowResponse>("/api/workflows", {
+      method: "POST",
+      body: JSON.stringify({
+        name: payload.name,
+        source: payload.source,
+        original_file: payload.original_file ?? "",
+      }),
+    }),
+  workflowDelete: (name: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
   validateWorkflow: (source: string) =>
     jsonFetch<ValidateWorkflowResponse>("/api/workflows/validate", {
       method: "POST",

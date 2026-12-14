@@ -80,6 +80,19 @@ struct WorkflowFileInfo {
   workflow: WorkflowDef,
 }
 
+struct SaveWorkflowRequest {
+  name: []const u8,
+  source: []const u8,
+  original_file: []const u8,
+}
+
+struct SaveWorkflowResponse {
+  ok: bool,
+  file: []const u8,
+  workflow: WorkflowFileInfo,
+  error: []const u8,
+}
+
 struct RunRecord {
   id: []const u8,
   workspace: []const u8,

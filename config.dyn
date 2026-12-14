@@ -88,6 +88,75 @@ fn validate_workflow_source(arena: *mem.Arena, source: []const u8, schema_path: 
   }
 }
 
+fn sanitize_workflow_slug(arena: *mem.Arena, raw: []const u8) []const u8 {
+  trimmed := bytes.trim(raw)
+  if trimmed.len == 0 { return "" }
+  buf := mem.push_array<u8>(arena, trimmed.len)
+  n: usize = 0
+  for i in 0..trimmed.len {
+    ch := trimmed[i]
+    if ch >= 'A' && ch <= 'Z' {
+      buf[n] = ch + 32
+      n += 1
+    } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+      buf[n] = ch
+      n += 1
+    } else if ch == ' ' || ch == '.' {
+      if n > 0 && buf[n - 1] != '-' {
+        buf[n] = '-'
+        n += 1
+      }
+    }
+  }
+  for n > 0 && (buf[n - 1] == '-' || buf[n - 1] == '_') { n -= 1 }
+  return buf[..n]
+}
+
+fn save_workflow_file(arena: *mem.Arena, dir_path: []const u8, schema_path: []const u8, req: SaveWorkflowRequest) SaveWorkflowResponse {
+  val := validate_workflow_source(arena, req.source, schema_path)
+  if !val.valid {
+    return SaveWorkflowResponse{
+      ok: false,
+      error: val.error,
+    }
+  }
+  raw_name := bytes.trim(req.name)
+  if raw_name.len == 0 { raw_name = bytes.trim(val.workflow.name) }
+  slug := sanitize_workflow_slug(arena, raw_name)
+  if slug.len == 0 {
+    return SaveWorkflowResponse{ ok: false, error: "Workflow name must contain letters or numbers" }
+  }
+  fs.make_directory_all(dir_path) catch {}
+  out_path := strings.format(arena, "{}/{}.dcf", dir_path, slug)
+  fs.write_all(out_path, req.source) catch err {
+    return SaveWorkflowResponse{
+      ok: false,
+      error: strings.format(arena, "Failed writing workflow file: {}", err),
+    }
+  }
+  // If renamed from an existing file inside dir_path, remove the old file safely
+  orig := bytes.trim(req.original_file)
+  if orig.len > 0 && !bytes.equal(orig, out_path) && bytes.starts_with(orig, dir_path) && !bytes.contains(orig, "..") && bytes.ends_with(orig, ".dcf") {
+    fs.remove(orig) catch {}
+  }
+  loaded := load_workflow_file(arena, out_path, schema_path)
+  return SaveWorkflowResponse{
+    ok: loaded.valid,
+    file: out_path,
+    workflow: loaded,
+    error: loaded.error,
+  }
+}
+
+fn delete_workflow_file(arena: *mem.Arena, dir_path: []const u8, name: []const u8) bool {
+  slug := sanitize_workflow_slug(arena, name)
+  if slug.len == 0 { return false }
+  target := strings.format(arena, "{}/{}.dcf", dir_path, slug)
+  if !fs.exists(target) { return false }
+  fs.remove(target) catch { return false }
+  return true
+}
+
 fn list_workflows(arena: *mem.Arena, dir_path: []const u8, schema_path: []const u8) []WorkflowFileInfo {
   entries := fs.list(arena, dir_path) catch {
     empty: []WorkflowFileInfo

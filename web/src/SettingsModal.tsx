@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { WorkflowEditor } from "./WorkflowEditor";
 import { playDoneChime } from "./sound";
 import {
   type PromptSnippet,
@@ -56,6 +57,7 @@ export type SettingsTabId =
   | "general"
   | "appearance"
   | "projects"
+  | "workflows"
   | "prompts"
   | "vcs"
   | "connections"
@@ -102,6 +104,8 @@ export interface SettingsModalProps {
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
+  onWorkflowsChanged?: () => void;
+  onRunWorkflow?: (workflowName: string) => void;
   onOpenSshTerminal: (target: string, remotePath: string) => void;
   onRunTerminalCommand?: (cmd: string) => void;
   onLaunchWorkspacePreset?: (ws: string, preset: WorkspacePreset) => void;
@@ -945,6 +949,10 @@ export function SettingsModal(props: SettingsModalProps) {
       title: "Workspaces & Projects",
       sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
     },
+    workflows: {
+      title: "Workflow Editor",
+      sub: "Visually design multi-step agent, shell, and approval pipelines — saved & validated as .dcf files automatically.",
+    },
     prompts: {
       title: "Prompts & Analytics",
       sub: "Manage reusable /slash prompt templates and inspect token usage & Compare Arena win rates.",
@@ -1024,6 +1032,14 @@ export function SettingsModal(props: SettingsModalProps) {
               >
                 <IconFolder size={13} />
                 <span>Workspaces</span>
+              </button>
+              <button
+                type="button"
+                class={`settings-nav-btn ${tab() === "workflows" ? "active" : ""}`}
+                onClick={() => setTab("workflows")}
+              >
+                <IconSparkles size={13} />
+                <span>Workflows</span>
               </button>
               <button
                 type="button"
@@ -4669,6 +4685,18 @@ export function SettingsModal(props: SettingsModalProps) {
                     })()}
                   </div>
                 </div>
+              </Show>
+
+              <Show when={tab() === "workflows"}>
+                <WorkflowEditor
+                  providers={props.providers}
+                  defaultProvider={props.defaultProvider}
+                  onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
+                  onRunWorkflow={(wfName) => {
+                    props.onClose();
+                    props.onRunWorkflow?.(wfName);
+                  }}
+                />
               </Show>
 
             </section>

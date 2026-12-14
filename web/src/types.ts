@@ -1145,3 +1145,10 @@ export interface AnalyticsResponse {
   by_provider: ProviderMetricItem[];
   by_workspace: UsageBucket[];
 }
+
+export interface SaveWorkflowResponse {
+  ok: boolean;
+  file: string;
+  workflow: WorkflowFileInfo;
+  error: string;
+}

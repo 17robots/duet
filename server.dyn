@@ -1420,6 +1420,29 @@ fn api_workflows_validate(response: *http.Response, request: *const http.Request
   try send_json_value<ValidateWorkflowResponse>(response, 200, res)
 }
 
+fn api_workflows_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<SaveWorkflowRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := save_workflow_file(arena, app.eng.config.workflows_dir, app.eng.workflow_schema, req)
+  try send_json_value<SaveWorkflowResponse>(response, 200, res)
+}
+
+fn api_workflows_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  name := http.param(request, "name") catch ""
+  if name.len == 0 {
+    try send_api_error(response, 400, "missing workflow name")
+    return
+  }
+  ok := delete_workflow_file(arena, app.eng.config.workflows_dir, name)
+  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok, run_id: "" })
+}
+
 fn api_runs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -3304,7 +3327,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [147]http.Route<ServerApp> = [
+  routes: [149]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3382,6 +3405,8 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/vcs/commit", api_vcs_commit),
     http.post<ServerApp>("/api/vcs/pr-create", api_vcs_pr_create),
     http.get<ServerApp>("/api/workflows", api_workflows),
+    http.post<ServerApp>("/api/workflows", api_workflows_save),
+    http.delete<ServerApp>("/api/workflows/:name", api_workflows_delete),
     http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
     http.get<ServerApp>("/api/lab/languages", api_lab_languages),
     http.post<ServerApp>("/api/lab/run", api_lab_run),

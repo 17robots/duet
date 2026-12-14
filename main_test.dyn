@@ -444,4 +444,15 @@ fn test_race_webhooks_knowledge_analytics() {
   an := get_analytics_db(eng, arena)
   testing.expect(an.total_runs >= 1, "analytics should report created runs")
   testing.expect(an.by_provider.len >= 1, "analytics should report per-provider metrics")
+
+  // 3. Workflow slug sanitization & save/delete roundtrip in temp dir
+  testing.expect(bytes.equal(sanitize_workflow_slug(arena, "My Cool Flow!"), "my-cool-flow"), "should sanitize workflow slug")
+  tmp_wf_dir := ".duet/test-wf-editor"
+  saved := save_workflow_file(arena, tmp_wf_dir, "schemas/workflow.schema.dcf", SaveWorkflowRequest{
+    name: "Smoke Flow",
+    source: "name = smoke-flow\ndescription = \"Test\"\nsteps = [\n  {\n    id = s1\n    title = \"Step 1\"\n    provider = claude\n    prompt = \"Hello {{input}}\"\n  }\n]\n",
+    original_file: "",
+  })
+  testing.expect(saved.ok && bytes.equal(saved.workflow.workflow.name, "smoke-flow"), "save_workflow_file should validate and persist")
+  testing.expect(delete_workflow_file(arena, tmp_wf_dir, "smoke-flow"), "delete_workflow_file should delete saved workflow")
 }
