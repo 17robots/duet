@@ -930,6 +930,31 @@ export function ThreadPane(props: ThreadPaneProps) {
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
+  const [showEarlierSubagents, setShowEarlierSubagents] = createSignal(false);
+  const splitSubagents = createMemo(() => {
+    const all = subagents();
+    const stepList = steps();
+    const latestStep = stepList.length > 1 ? stepList[stepList.length - 1] : null;
+    const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
+    const current: typeof all = [];
+    const earlier: typeof all = [];
+    for (const s of all) {
+      const st = s.run.status;
+      const isLive =
+        st === "running" ||
+        st === "pending" ||
+        st === "waiting_approval" ||
+        st === "waiting_input";
+      if (!isLive && cutoff > 0 && s.run.created_at > 0 && s.run.created_at + 2000 < cutoff) {
+        earlier.push(s);
+      } else {
+        current.push(s);
+      }
+    }
+    return { current, earlier };
+  });
+  const currentSubagents = () => splitSubagents().current;
+  const earlierSubagents = () => splitSubagents().earlier;
   const launchedChildren = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "main"),
   );
@@ -2572,8 +2597,8 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Conductor Mission Bar (visible in Conductor mode or whenever workers/handoffs exist) */}
-      <Show when={(isConductorThread() || subagents().length > 0 || launchedChildren().length > 0) && !props.overviewMode}>
+      {/* Conductor Mission Bar (visible in Conductor mode or when active/current workers or handoffs exist) */}
+      <Show when={(isConductorThread() || currentSubagents().length > 0 || launchedChildren().length > 0) && !props.overviewMode}>
         <div class="conductor-bar">
           <Show when={isConductorThread()}>
             <span class="conductor-badge" title="Lead Orchestrator Mode — keeps workers tucked here; use launch_thread or promote_worker to hand off to a project row">
@@ -2581,7 +2606,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </span>
           </Show>
           <div class="conductor-workers">
-            <For each={subagents()} keyed={(s) => s.run.id}>
+            <For each={currentSubagents()} keyed={(s) => s.run.id}>
               {(sub) => {
                 const st = () => sub().run.status;
                 const role = () => sub().run.role || "Worker";
@@ -3584,33 +3609,66 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
-          {/* Inline Collapsible / Expandable Live Subagent Cards */}
-          <Show when={subagents().length > 0}>
+          {/* T3-style Clickable Subagent Links (finished subagents from earlier prompts are tucked away) */}
+          <Show when={currentSubagents().length > 0 || earlierSubagents().length > 0}>
             <div class="subagents-section">
-              <div class="subagents-label">
-                <IconSparkles size={11} />
-                <span>
-                  Subagents ({subagents().length})
-                </span>
-                <Show when={subagents().some((s) => s.run.status === "running")}>
-                  <span class="subagent-running-badge">
-                    <span class="subagent-live-dot" />
-                    {subagents().filter((s) => s.run.status === "running").length} live
+              <Show when={currentSubagents().length > 0}>
+                <div class="subagents-label">
+                  <IconSparkles size={11} />
+                  <span>
+                    Subagents ({currentSubagents().length})
                   </span>
+                  <Show when={currentSubagents().some((s) => s.run.status === "running")}>
+                    <span class="subagent-running-badge">
+                      <span class="subagent-live-dot" />
+                      {currentSubagents().filter((s) => s.run.status === "running").length} live
+                    </span>
+                  </Show>
+                </div>
+                <For each={currentSubagents()} keyed={(s) => s.run.id}>
+                  {(sub) => (
+                    <SubagentCard
+                      subagent={sub()}
+                      nowMs={props.nowMs}
+                      onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                      onCancel={(id) => props.onCancelSubagent(id)}
+                      onSteer={props.onSteerSubagent}
+                      onPromote={props.onPromoteWorker}
+                    />
+                  )}
+                </For>
+              </Show>
+              <Show when={earlierSubagents().length > 0}>
+                <button
+                  type="button"
+                  class="subagents-earlier-toggle"
+                  onClick={() => setShowEarlierSubagents((v) => !v)}
+                >
+                  <IconSparkles size={10} />
+                  <span>
+                    {showEarlierSubagents()
+                      ? `Hide ${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`
+                      : `${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`}
+                  </span>
+                  <span class="subagents-earlier-chev">
+                    {showEarlierSubagents() ? "▾" : "▸"}
+                  </span>
+                </button>
+                <Show when={showEarlierSubagents()}>
+                  <For each={earlierSubagents()} keyed={(s) => s.run.id}>
+                    {(sub) => (
+                      <SubagentCard
+                        subagent={sub()}
+                        nowMs={props.nowMs}
+                        onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                        onCancel={(id) => props.onCancelSubagent(id)}
+                        onSteer={props.onSteerSubagent}
+                        onPromote={props.onPromoteWorker}
+                      />
+                    )}
+                  </For>
                 </Show>
-              </div>
-              <For each={subagents()} keyed={(s) => s.run.id}>
-                {(sub) => (
-                  <SubagentCard
-                    subagent={sub()}
-                    nowMs={props.nowMs}
-                    onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
-                    onCancel={(id) => props.onCancelSubagent(id)}
-                    onSteer={props.onSteerSubagent}
-                    onPromote={props.onPromoteWorker}
-                  />
-                )}
-              </For>
+              </Show>
             </div>
           </Show>
         </div>

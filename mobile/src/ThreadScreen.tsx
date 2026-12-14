@@ -367,6 +367,7 @@ export function ThreadScreen({
   const [queuedMsgs, setQueuedMsgs] = useState<string[]>([]);
   const [actionErr, setActionErr] = useState("");
   const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
+  const [showEarlierSubagents, setShowEarlierSubagents] = useState(false);
   const [childSteers, setChildSteers] = useState<Record<string, string>>({});
   const [childSteerBusy, setChildSteerBusy] = useState<string>("");
   const [loopBusy, setLoopBusy] = useState(false);
@@ -1314,10 +1315,27 @@ export function ThreadScreen({
           );
         })()}
 
-        {/* Live Inspectable Subagents */}
-        {(detail.children ?? []).length > 0 && (
+        {/* Live Inspectable Subagents (finished subagents from earlier prompts hidden behind toggle) */}
+        {(detail.children ?? []).length > 0 && (() => {
+          const allChildren = detail.children ?? [];
+          const latestStep = detail.steps.length > 1 ? detail.steps[detail.steps.length - 1] : null;
+          const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
+          const currentChildren = allChildren.filter((c) => {
+            const st = c.run.status;
+            const live =
+              st === "running" ||
+              st === "pending" ||
+              st === "waiting_approval" ||
+              st === "waiting_input";
+            return live || cutoff === 0 || !c.run.created_at || c.run.created_at + 2000 >= cutoff;
+          });
+          const earlierChildren = allChildren.filter((c) => !currentChildren.includes(c));
+          const visibleChildren = showEarlierSubagents
+            ? [...currentChildren, ...earlierChildren]
+            : currentChildren;
+          return (
           <View style={{ gap: 8, marginVertical: 4 }}>
-            {(detail.children ?? []).map((child) => {
+            {visibleChildren.map((child) => {
               const cid = child.run.id;
               const cRun = child.run;
               const cRunning = cRun.status === "running";
@@ -1450,8 +1468,28 @@ export function ThreadScreen({
                 </View>
               );
             })}
+            {earlierChildren.length > 0 && (
+              <Pressable
+                style={{
+                  alignSelf: "flex-start",
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                }}
+                onPress={() => setShowEarlierSubagents((v) => !v)}
+              >
+                <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                  {showEarlierSubagents
+                    ? `Hide ${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▾`
+                    : `${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▸`}
+                </Text>
+              </Pressable>
+            )}
           </View>
-        )}
+          );
+        })()}
 
         {/* HTML Render Cards (tap to open interactive page) */}
         {(detail.events ?? [])
