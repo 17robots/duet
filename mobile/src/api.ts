@@ -2,12 +2,14 @@ import type {
   BootstrapResponse,
   ComputerScreenshotResponse,
   ComputerStatusResponse,
+  ConflictRadarResponse,
   DiffAuditResponse,
   EventRecord,
   FileReadResponse,
   FileTreeEntry,
   GitOverviewResponse,
   IssuesListResponse,
+  MergeWorktreeResponse,
   PairedHost,
   PrListResponse,
   RunDetailResponse,
@@ -254,6 +256,24 @@ export const duetApi = {
         provider: payload.provider ?? "",
       }),
     }),
+  vcsConflicts: (host: PairedHost, dir = ".", workspace = "") =>
+    hostFetch<ConflictRadarResponse>(
+      host,
+      `/api/vcs/conflicts?dir=${encodeURIComponent(dir || ".")}&workspace=${encodeURIComponent(workspace)}`,
+    ),
+  vcsMergeWorktree: (
+    host: PairedHost,
+    payload: { run_id: string; base_dir: string; run_verify?: boolean; cleanup?: boolean },
+  ) =>
+    hostFetch<MergeWorktreeResponse>(host, "/api/vcs/merge-worktree", {
+      method: "POST",
+      body: JSON.stringify({
+        run_id: payload.run_id,
+        base_dir: payload.base_dir || ".",
+        run_verify: payload.run_verify ?? true,
+        cleanup: payload.cleanup ?? true,
+      }),
+    }),
 };
 
 export function subscribeTerminalStream(
@@ -341,10 +361,12 @@ export function subscribeDuetStream(
   handlers: {
     onStatus: (connected: boolean) => void;
     onEvent: (ev: EventRecord) => void;
+    onDisconnect?: () => void;
   },
 ): () => void {
   let closed = false;
   let lastId = 0;
+  let retryDelay = 1500;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -393,8 +415,10 @@ export function subscribeDuetStream(
           if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
         }
         if (evName === "ready") {
+          retryDelay = 1500;
           handlers.onStatus(true);
         } else if (evName === "duet" && dataLines.length > 0) {
+          retryDelay = 1500;
           handlers.onStatus(true);
           try {
             const parsed = JSON.parse(dataLines.join("\n")) as EventRecord;
@@ -417,8 +441,11 @@ export function subscribeDuetStream(
       } else if (req.readyState === 4) {
         flushFrames();
         handlers.onStatus(false);
+        handlers.onDisconnect?.();
         if (!closed) {
-          retryTimer = setTimeout(connect, 2200);
+          const wait = retryDelay;
+          retryDelay = Math.min(12_000, Math.round(retryDelay * 1.8));
+          retryTimer = setTimeout(connect, wait);
         }
       }
     };

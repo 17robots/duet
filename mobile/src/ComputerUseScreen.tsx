@@ -80,7 +80,9 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const targetLabel = () => {
     if (targetWinId === 0) {
       const st = status;
-      return st && st.screen_width > 0 ? `Screen (${st.screen_width}×${st.screen_height})` : "Full Screen";
+      const w = st?.outputs?.[0]?.width || st?.screen_width || 0;
+      const h = st?.outputs?.[0]?.height || st?.screen_height || 0;
+      return w > 0 && h > 0 ? `Screen (${w}×${h})` : "Full Screen";
     }
     const w = status?.windows.find((x) => x.id === targetWinId);
     return w ? w.title || w.app_id : `Window #${targetWinId}`;
@@ -97,7 +99,8 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     onDrivePrompt(full);
   };
 
-  const shotUri = shot?.url ? authAssetUrl(host, `${shot.url}?t=${shot.captured_at}`) : "";
+  const shotTs = shot?.ts || shot?.captured_at || Date.now();
+  const shotUri = shot?.url ? authAssetUrl(host, `${shot.url}?t=${shotTs}`) : "";
 
   return (
     <KeyboardAvoidingView

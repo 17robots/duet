@@ -9,6 +9,7 @@ import {
   KeyboardAvoidingView,
   Linking,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -24,6 +25,7 @@ import {
   importSourceLabel,
   isT3SyncedRun,
   type EventRecord,
+  type IssueSummary,
   type PairedHost,
   type ProviderStatus,
   type RunDetailResponse,
@@ -32,8 +34,24 @@ import {
 
 interface ThreadScreenProps {
   host: PairedHost;
-  detail: RunDetailResponse;
+  connected: boolean;
+  detail: RunDetailResponse | null;
   providers: ProviderStatus[];
+  defaultProvider: string;
+  workspaces: string[];
+  draftWorkspace: string;
+  issues?: IssueSummary[];
+  onChangeDraftWorkspace: (ws: string) => void;
+  onStartNewThread: (payload: {
+    workspace: string;
+    prompt: string;
+    provider: string;
+    mode: "default" | "plan" | "auto" | "conductor";
+    verifyLoopMax: number;
+  }) => Promise<void>;
+  onOpenDrawer: () => void;
+  onNewChat: () => void;
+  onOpenTools: () => void;
   onBack: () => void;
   onRefresh: () => void;
   onOpenFile: (path: string, line?: number) => void;
@@ -256,8 +274,18 @@ function MobilePromptCard({
 
 export function ThreadScreen({
   host,
+  connected,
   detail,
   providers,
+  defaultProvider,
+  workspaces,
+  draftWorkspace,
+  issues = [],
+  onChangeDraftWorkspace,
+  onStartNewThread,
+  onOpenDrawer,
+  onNewChat,
+  onOpenTools,
   onBack,
   onRefresh,
   onOpenFile,
@@ -271,7 +299,13 @@ export function ThreadScreen({
   const [recordingSec, setRecordingSec] = useState(0);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<ParsedAttachment[]>([]);
-  const [selectedProvider, setSelectedProvider] = useState(detail.steps[0]?.provider || "");
+  const [selectedProvider, setSelectedProvider] = useState(
+    detail?.steps[0]?.provider || defaultProvider || "",
+  );
+  const [selectedMode, setSelectedMode] = useState<"default" | "plan" | "auto" | "conductor">(
+    draftWorkspace === "home" ? "conductor" : "default",
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightbox, setLightbox] = useState<{ uri: string; name: string } | null>(null);
@@ -288,24 +322,58 @@ export function ThreadScreen({
   const [childSteers, setChildSteers] = useState<Record<string, string>>({});
   const [childSteerBusy, setChildSteerBusy] = useState<string>("");
   const [loopBusy, setLoopBusy] = useState(false);
-  const [loopMax, setLoopMax] = useState<number>(detail.run.verify_loop_max ?? 0);
+  const [loopMax, setLoopMax] = useState<number>(detail?.run.verify_loop_max ?? 0);
   const scrollRef = useRef<ScrollView>(null);
+  const isNearBottomRef = useRef(true);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const prevPendingPromptsRef = useRef(0);
+  const prevRunningRef = useRef(false);
+
+  const run = detail?.run ?? null;
+  const isRunning = run?.status === "running";
+  const isT3Synced = Boolean(run && isT3SyncedRun(run.external_ref));
+  const sourceLabel = run ? importSourceLabel(run.external_ref, run.workflow_name) : "";
+  const title = run
+    ? (run.title || "").trim() || parseUserTextAndImages(run.prompt).text.slice(0, 48) || "Thread"
+    : draftWorkspace === "home"
+      ? "Home"
+      : `/${draftWorkspace}`;
+
+  // Edge swipe right -> open slide-out drawer
+  const edgePan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (evt, gs) =>
+        evt.nativeEvent.pageX < 34 && gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4,
+      onPanResponderRelease: (_evt, gs) => {
+        if (gs.dx > 48) {
+          void Haptics.selectionAsync();
+          onOpenDrawer();
+        }
+      },
+    }),
+  ).current;
 
   useEffect(() => {
-    setLoopMax(detail.run.verify_loop_max ?? 0);
-  }, [detail.run.id, detail.run.verify_loop_max]);
+    setLoopMax(detail?.run.verify_loop_max ?? 0);
+    if (detail?.steps[0]?.provider) {
+      setSelectedProvider(detail.steps[0].provider);
+    } else if (!selectedProvider && defaultProvider) {
+      setSelectedProvider(defaultProvider);
+    }
+  }, [detail?.run.id, detail?.run.verify_loop_max, defaultProvider]);
 
   const toggleVerifyLoop = async () => {
     if (loopBusy) return;
     const nextMax = loopMax > 0 ? 0 : 3;
-    setLoopBusy(true);
     setLoopMax(nextMax);
     void Haptics.selectionAsync();
+    if (!run) return;
+    setLoopBusy(true);
     try {
       await duetApi.setRunLoop(host, run.id, nextMax);
       onRefresh();
     } catch (err) {
-      setLoopMax(detail.run.verify_loop_max ?? 0);
+      setLoopMax(detail?.run.verify_loop_max ?? 0);
       setActionErr(err instanceof Error ? err.message : "Failed to toggle verify loop");
     } finally {
       setLoopBusy(false);
@@ -326,37 +394,29 @@ export function ThreadScreen({
       setChildSteerBusy("");
     }
   };
-  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const prevPendingPromptsRef = useRef(0);
-  const prevRunningRef = useRef(false);
-
-  const run = detail.run;
-  const isRunning = run.status === "running";
-  const isT3ReadOnly = isT3SyncedRun(run.external_ref);
-  const sourceLabel = importSourceLabel(run.external_ref, run.workflow_name);
-  const title = (run.title || "").trim() || parseUserTextAndImages(run.prompt).text.slice(0, 48) || "Thread";
 
   // Haptic pulse when a new interactive prompt arrives needing user input
   useEffect(() => {
-    const pendingCount = (detail.prompts ?? []).filter((p) => p.status === "pending").length;
+    const pendingCount = (detail?.prompts ?? []).filter((p) => p.status === "pending").length;
     if (pendingCount > prevPendingPromptsRef.current) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     }
     prevPendingPromptsRef.current = pendingCount;
-  }, [detail.prompts]);
+  }, [detail?.prompts]);
 
   // Auto-dispatch next queued follow-up message when the active turn finishes
   useEffect(() => {
     const wasRunning = prevRunningRef.current;
     prevRunningRef.current = isRunning;
-    if (wasRunning && !isRunning && queuedMsgs.length > 0 && !sending) {
+    if (wasRunning && !isRunning && queuedMsgs.length > 0 && !sending && run) {
       const [nextMsg, ...rest] = queuedMsgs;
       setQueuedMsgs(rest);
       void dispatchSteer(nextMsg);
     }
-  }, [isRunning, queuedMsgs, sending]);
+  }, [isRunning, queuedMsgs, sending, run]);
 
   const dispatchSteer = async (full: string) => {
+    if (!run) return;
     setSending(true);
     setActionErr("");
     try {
@@ -364,6 +424,7 @@ export function ThreadScreen({
         note: full,
         provider: selectedProvider || undefined,
       });
+      isNearBottomRef.current = true;
       onRefresh();
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 140);
     } catch (err) {
@@ -387,16 +448,15 @@ export function ThreadScreen({
 
   const activityByStep = useMemo(() => {
     const map: Record<string, EventRecord[]> = {};
-    for (const ev of detail.events) {
+    for (const ev of detail?.events ?? []) {
       if (ev.kind === "thought" || ev.kind === "command" || ev.kind === "tool") {
         (map[ev.step_id] ??= []).push(ev);
       }
     }
     return map;
-  }, [detail.events]);
+  }, [detail?.events]);
 
   const sendReply = async () => {
-    if (isT3ReadOnly) return;
     const text = reply.trim();
     if ((!text && attachments.length === 0) || sending) return;
     const attLines = attachments.map((a) => `[Attached image: ${a.name}](${a.url})`).join("\n");
@@ -404,6 +464,24 @@ export function ThreadScreen({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setReply("");
     setAttachments([]);
+    if (!run) {
+      setSending(true);
+      setActionErr("");
+      try {
+        await onStartNewThread({
+          workspace: draftWorkspace || "home",
+          prompt: full,
+          provider: selectedProvider || defaultProvider,
+          mode: selectedMode,
+          verifyLoopMax: loopMax,
+        });
+      } catch (err) {
+        setActionErr(err instanceof Error ? err.message : "Failed starting chat");
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
     if (isRunning) {
       setQueuedMsgs((prev) => [...prev, full]);
       return;
@@ -412,6 +490,7 @@ export function ThreadScreen({
   };
 
   const sendQueuedNow = async (idx: number) => {
+    if (!run) return;
     const msg = queuedMsgs[idx];
     if (!msg) return;
     setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx));
@@ -423,7 +502,7 @@ export function ThreadScreen({
   };
 
   const handleSync = async () => {
-    if (syncing) return;
+    if (!run || syncing) return;
     setSyncing(true);
     void Haptics.selectionAsync();
     try {
@@ -518,6 +597,7 @@ export function ThreadScreen({
   };
 
   const handleApprove = async (stepId: string, approve: boolean) => {
+    if (!run) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
       if (approve) await duetApi.approveStep(host, run.id, stepId);
@@ -529,6 +609,7 @@ export function ThreadScreen({
   };
 
   const handleRetry = async (stepId: string) => {
+    if (!run) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
       await duetApi.retryStep(host, run.id, stepId);
@@ -538,34 +619,39 @@ export function ThreadScreen({
     }
   };
 
-  const cycleProvider = () => {
-    const avail = providers.filter((p) => p.available);
-    if (avail.length === 0) return;
-    const idx = avail.findIndex((p) => p.id === selectedProvider);
-    const next = avail[(idx + 1) % avail.length];
-    if (next) {
-      void Haptics.selectionAsync();
-      setSelectedProvider(next.id);
-    }
-  };
-
   return (
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : "height"}
+      {...edgePan.panHandlers}
     >
-      {/* Slim Single-Row Header */}
+      {/* Slim Chat-First Header: Drawer ≡ · Title/Host · New + · Tools ⊞ */}
       <View style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
-        <Pressable onPress={onBack} style={styles.backBtn} hitSlop={10}>
-          <Text style={[styles.backGlyph, { color: theme.text }]}>‹</Text>
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            onOpenDrawer();
+          }}
+          style={styles.backBtn}
+          hitSlop={10}
+        >
+          <Text style={[styles.drawerGlyph, { color: theme.text }]}>≡</Text>
         </Pressable>
         <View style={styles.headerMid}>
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
             {title}
           </Text>
           <View style={styles.headerMetaRow}>
-            <Text style={[styles.headerWs, { color: theme.textMuted }]}>
-              {run.workspace === "home" ? "Home" : `/${run.workspace}`}
+            <View
+              style={[
+                styles.syncDot,
+                { backgroundColor: connected ? theme.ok : theme.warn },
+              ]}
+            />
+            <Text style={[styles.headerWs, { color: theme.textMuted }]} numberOfLines={1}>
+              {run
+                ? `${run.workspace === "home" ? "Home" : `/${run.workspace}`}`
+                : host.name}
             </Text>
             {sourceLabel ? (
               <Pressable
@@ -580,28 +666,57 @@ export function ThreadScreen({
             ) : null}
           </View>
         </View>
-        {isRunning && !isT3ReadOnly ? (
-          <Pressable
-            style={[styles.stopPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
-            onPress={() => {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-              void duetApi.cancelRun(host, run.id).then(() => onRefresh());
-            }}
-          >
-            <Text style={[styles.stopTxt, { color: theme.err }]}>Stop</Text>
-          </Pressable>
-        ) : (
-          <Pressable
-            style={styles.moreBtn}
-            hitSlop={10}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              setMenuOpen(true);
-            }}
-          >
-            <Text style={[styles.moreGlyph, { color: theme.textMuted }]}>···</Text>
-          </Pressable>
-        )}
+
+        <View style={styles.headerRight}>
+          {isRunning && run ? (
+            <Pressable
+              style={[styles.stopPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                void duetApi.cancelRun(host, run.id).then(() => onRefresh());
+              }}
+            >
+              <Text style={[styles.stopTxt, { color: theme.err }]}>Stop</Text>
+            </Pressable>
+          ) : (
+            <>
+              {run && (
+                <Pressable
+                  style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  hitSlop={6}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onNewChat();
+                  }}
+                >
+                  <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
+                </Pressable>
+              )}
+              <Pressable
+                style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                hitSlop={6}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onOpenTools();
+                }}
+              >
+                <Text style={[styles.hdrIconTxt, { color: theme.accent }]}>⊞</Text>
+              </Pressable>
+              {run && (
+                <Pressable
+                  style={styles.moreBtn}
+                  hitSlop={8}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setMenuOpen(true);
+                  }}
+                >
+                  <Text style={[styles.moreGlyph, { color: theme.textMuted }]}>···</Text>
+                </Pressable>
+              )}
+            </>
+          )}
+        </View>
       </View>
 
       {actionErr ? (
@@ -610,13 +725,111 @@ export function ThreadScreen({
         </Pressable>
       ) : null}
 
-      {/* Calm, Borderless Conversation Stream */}
+      {/* Blank New Chat Canvas OR Live Conversation Stream */}
+      {!detail || !run ? (
+        <ScrollView style={styles.scroll} contentContainerStyle={styles.blankContent}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0 }}
+            contentContainerStyle={styles.blankWsRow}
+          >
+            {workspaces.map((ws) => {
+              const sel = draftWorkspace === ws;
+              return (
+                <Pressable
+                  key={ws}
+                  style={[
+                    styles.blankWsChip,
+                    { borderColor: sel ? theme.accent : theme.border },
+                    sel && { backgroundColor: theme.accentBg },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onChangeDraftWorkspace(ws);
+                    if (ws === "home") setSelectedMode("conductor");
+                  }}
+                >
+                  <Text style={[styles.blankWsTxt, { color: sel ? theme.accent : theme.textMuted }]}>
+                    {ws === "home" ? "⌂ Home" : `/${ws}`}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          <View style={styles.blankHero}>
+            <Text style={[styles.blankTitle, { color: theme.text }]}>
+              {draftWorkspace === "home" ? "Home Conductor" : `Chat in /${draftWorkspace}`}
+            </Text>
+            <Text style={[styles.blankSub, { color: theme.textMuted }]}>
+              Swipe right from the left edge for threads &amp; issues, or tap ⊞ for Files, Diff, Shell &amp; Screen.
+            </Text>
+          </View>
+
+          <View style={styles.quickStarters}>
+            {[
+              "Check git status and summarize recent changes",
+              "Run tests and fix any failing checks",
+              "Review current diff for bugs and edge cases",
+            ].map((starter) => (
+              <Pressable
+                key={starter}
+                style={[styles.starterPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                onPress={() => setReply(starter)}
+              >
+                <Text style={[styles.starterTxt, { color: theme.textSoft }]}>{starter}</Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {issues.length > 0 && (
+            <View style={[styles.blankIssues, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+              <Text style={[styles.blankIssuesTitle, { color: theme.textMuted }]}>
+                OPEN ISSUES ({issues.length})
+              </Text>
+              {issues.slice(0, 3).map((iss) => {
+                const refKey = iss.key || `#${iss.number}`;
+                return (
+                  <Pressable
+                    key={`${iss.source || "gh"}-${refKey}`}
+                    style={[styles.blankIssueRow, { borderTopColor: theme.border }]}
+                    onPress={() =>
+                      void onStartNewThread({
+                        workspace: iss.workspace || "home",
+                        prompt: `Resolve issue ${refKey} ("${iss.title}")${iss.url ? `\nURL: ${iss.url}` : ""}\nInspect the repo, implement the fix, and verify tests pass.`,
+                        provider: selectedProvider || defaultProvider,
+                        mode: "conductor",
+                        verifyLoopMax: 3,
+                      })
+                    }
+                  >
+                    <Text style={[styles.blankIssueKey, { color: theme.accent }]}>{refKey}</Text>
+                    <Text style={[styles.blankIssueTxt, { color: theme.text }]} numberOfLines={1}>
+                      {iss.title}
+                    </Text>
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>✦</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </ScrollView>
+      ) : (
       <ScrollView
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
+        scrollEventThrottle={80}
+        onScroll={(e) => {
+          const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+          const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+          isNearBottomRef.current = distFromBottom < 96;
+        }}
         onContentSizeChange={() => {
-          if (isRunning) scrollRef.current?.scrollToEnd({ animated: false });
+          if (isRunning && isNearBottomRef.current) {
+            scrollRef.current?.scrollToEnd({ animated: false });
+          }
         }}
       >
         {detail.steps.map((step, idx) => {
@@ -970,24 +1183,10 @@ export function ThreadScreen({
           />
         ))}
       </ScrollView>
+      )}
 
-      {/* Bottom Composer or Read-Only Sync Notice */}
-      {isT3ReadOnly ? (
-        <View style={[styles.readonlyBar, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
-          <Text style={[styles.readonlyTxt, { color: theme.textMuted }]}>
-            Synced live from T3 Code (read-only)
-          </Text>
-          <Pressable
-            style={[styles.readonlySyncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-            onPress={() => void handleSync()}
-          >
-            <Text style={[styles.readonlySyncTxt, { color: theme.text }]}>
-              {syncing ? "…" : "Sync ↻"}
-            </Text>
-          </Pressable>
-        </View>
-      ) : (
-        <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
+      {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
+      <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
           {queuedMsgs.length > 0 && (
             <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 4 }}>
               <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
@@ -1057,7 +1256,13 @@ export function ThreadScreen({
             <View style={[styles.composerBox, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
               <TextInput
                 style={[styles.input, { color: theme.text }]}
-                placeholder="Ask a follow-up…"
+                placeholder={
+                  !run
+                    ? `Message ${draftWorkspace === "home" ? "Home Conductor" : `/${draftWorkspace}`}…`
+                    : isT3Synced
+                      ? "Send a local Duet follow-up…"
+                      : "Ask a follow-up…"
+                }
                 placeholderTextColor={theme.textDim}
                 value={reply}
                 onChangeText={setReply}
@@ -1065,7 +1270,12 @@ export function ThreadScreen({
                 maxLength={8000}
               />
               <View style={styles.composerRow}>
-                <View style={styles.composerLeft}>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={{ flex: 1 }}
+                  contentContainerStyle={styles.composerLeft}
+                >
                   <Pressable
                     style={[styles.toolBtn, { borderColor: theme.border }]}
                     onPress={() => void handleAttachPhoto()}
@@ -1085,11 +1295,15 @@ export function ThreadScreen({
                     </Text>
                   </Pressable>
                   <Pressable
-                    style={[styles.provChip, { borderColor: theme.border }]}
-                    onPress={cycleProvider}
+                    style={[styles.provChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setPickerOpen(true);
+                    }}
                   >
-                    <Text style={[styles.provTxt, { color: theme.textMuted }]}>
-                      {selectedProvider || "default"}
+                    <Text style={[styles.provTxt, { color: theme.text }]}>
+                      {selectedProvider || defaultProvider || "model"}
+                      {!run && selectedMode === "conductor" ? " · ✦" : ""} ▾
                     </Text>
                   </Pressable>
                   <Pressable
@@ -1112,7 +1326,7 @@ export function ThreadScreen({
                       {loopMax > 0 ? `↻ Loop ${loopMax}` : "↻ Loop"}
                     </Text>
                   </Pressable>
-                </View>
+                </ScrollView>
 
                 <Pressable
                   style={[
@@ -1132,8 +1346,80 @@ export function ThreadScreen({
               </View>
             </View>
           )}
-        </View>
-      )}
+      </View>
+
+      {/* Model & Mode Picker Sheet */}
+      <Modal visible={pickerOpen} transparent animationType="fade" onRequestClose={() => setPickerOpen(false)}>
+        <Pressable style={styles.sheetBackdrop} onPress={() => setPickerOpen(false)}>
+          <Pressable
+            style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong, padding: 14, gap: 12 }]}
+            onPress={() => {}}
+          >
+            <Text style={[styles.promptTitle, { color: theme.text }]}>Provider &amp; Mode</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {providers
+                .filter((p) => p.available)
+                .map((p) => {
+                  const active = (selectedProvider || defaultProvider) === p.id;
+                  return (
+                    <Pressable
+                      key={p.id}
+                      style={[
+                        styles.blankWsChip,
+                        { borderColor: active ? theme.accent : theme.border },
+                        active && { backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setSelectedProvider(p.id);
+                      }}
+                    >
+                      <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}>
+                        {p.label || p.id}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+            </View>
+            {!run && (
+              <>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  INTERACTION MODE
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {(["conductor", "default", "plan", "auto"] as const).map((m) => {
+                    const active = selectedMode === m;
+                    return (
+                      <Pressable
+                        key={m}
+                        style={[
+                          styles.blankWsChip,
+                          { borderColor: active ? theme.accent : theme.border },
+                          active && { backgroundColor: theme.accentBg },
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setSelectedMode(m);
+                        }}
+                      >
+                        <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.textMuted }]}>
+                          {m === "conductor" ? "✦ Conductor" : m}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            )}
+            <Pressable
+              style={[styles.approveBtn, { backgroundColor: theme.accent, alignItems: "center", paddingVertical: 9 }]}
+              onPress={() => setPickerOpen(false)}
+            >
+              <Text style={[styles.approveTxt, { color: theme.accentText }]}>Done</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {/* In-App HTML Preview Sheet */}
       <Modal visible={!!htmlPreview} transparent animationType="slide" onRequestClose={() => setHtmlPreview(null)}>
@@ -1197,7 +1483,7 @@ export function ThreadScreen({
       </Modal>
 
       {/* Overflow Actions Sheet */}
-      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+      <Modal visible={menuOpen && Boolean(run)} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={styles.sheetBackdrop} onPress={() => setMenuOpen(false)}>
           <View style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
             <Pressable
@@ -1209,7 +1495,7 @@ export function ThreadScreen({
             >
               <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Refresh Thread</Text>
             </Pressable>
-            {!isT3ReadOnly && (
+            {run && (
               <Pressable
                 style={[styles.sheetRow, { borderBottomColor: theme.border }]}
                 onPress={() => {
@@ -1220,18 +1506,20 @@ export function ThreadScreen({
                 <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Rewind Changes</Text>
               </Pressable>
             )}
-            <Pressable
-              style={styles.sheetRow}
-              onPress={() => {
-                setMenuOpen(false);
-                void duetApi.settleRun(host, run.id).then(() => {
-                  onRefresh();
-                  onBack();
-                });
-              }}
-            >
-              <Text style={[styles.sheetRowTxt, { color: theme.ok }]}>Settle Thread</Text>
-            </Pressable>
+            {run && (
+              <Pressable
+                style={styles.sheetRow}
+                onPress={() => {
+                  setMenuOpen(false);
+                  void duetApi.settleRun(host, run.id).then(() => {
+                    onRefresh();
+                    onBack();
+                  });
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.ok }]}>Settle Thread</Text>
+              </Pressable>
+            )}
           </View>
         </Pressable>
       </Modal>
@@ -1569,4 +1857,58 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  drawerGlyph: { fontSize: 22, lineHeight: 24, fontWeight: "400" },
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 6 },
+  hdrIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  hdrIconTxt: { fontSize: 15, fontWeight: "600" },
+  blankContent: { padding: 16, gap: 16, flexGrow: 1 },
+  blankWsRow: { gap: 6 },
+  blankWsChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  blankWsTxt: { fontSize: 12, fontWeight: "600" },
+  blankHero: { paddingTop: 26, gap: 6 },
+  blankTitle: { fontSize: 22, fontWeight: "700", letterSpacing: -0.3 },
+  blankSub: { fontSize: 13.5, lineHeight: 19 },
+  quickStarters: { gap: 8, marginTop: 6 },
+  starterPill: {
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  starterTxt: { fontSize: 13, fontWeight: "500" },
+  blankIssues: {
+    borderRadius: 12,
+    borderWidth: 1,
+    overflow: "hidden",
+    marginTop: 6,
+  },
+  blankIssuesTitle: {
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  blankIssueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  blankIssueKey: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "700" },
+  blankIssueTxt: { flex: 1, fontSize: 13, fontWeight: "500" },
 });

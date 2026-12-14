@@ -193,27 +193,40 @@ export interface ComputerWindowInfo {
   is_focused: boolean;
 }
 
+export interface ComputerOutputInfo {
+  name: string;
+  width: number;
+  height: number;
+}
+
 export interface ComputerStatusResponse {
-  available: boolean;
-  compositor: string;
+  ok?: boolean;
+  available?: boolean;
+  session_type?: string;
+  desktop?: string;
+  compositor?: string;
   screenshot_backend: string;
   input_backend: string;
-  can_screenshot: boolean;
-  can_input: boolean;
-  can_clipboard: boolean;
-  screen_width: number;
-  screen_height: number;
+  clipboard_backend?: string;
+  input_install_hint?: string;
+  safety_mode?: string;
+  halted?: boolean;
+  outputs?: ComputerOutputInfo[];
+  screen_width?: number;
+  screen_height?: number;
   windows: ComputerWindowInfo[];
-  hint: string;
+  hint?: string;
 }
 
 export interface ComputerScreenshotResponse {
   ok: boolean;
   url: string;
   path: string;
-  width: number;
-  height: number;
-  captured_at: number;
+  target?: string;
+  ts?: number;
+  width?: number;
+  height?: number;
+  captured_at?: number;
   error: string;
 }
 
@@ -265,5 +278,40 @@ export interface DiffAuditResponse {
   reviewer_model: string;
   summary: string;
   findings: DiffAuditFinding[];
+  error: string;
+}
+
+export interface ConflictFileEntry {
+  file: string;
+  run_ids: string[];
+  branches: string[];
+  titles: string[];
+}
+
+export interface WorktreeThreadItem {
+  run_id: string;
+  title: string;
+  status: string;
+  branch: string;
+  worktree_path: string;
+  files: string[];
+  additions: number;
+  deletions: number;
+  overlapping: boolean;
+}
+
+export interface ConflictRadarResponse {
+  dir: string;
+  worktrees: WorktreeThreadItem[];
+  overlaps: ConflictFileEntry[];
+}
+
+export interface MergeWorktreeResponse {
+  ok: boolean;
+  merged: boolean;
+  verified: boolean;
+  cleaned: boolean;
+  conflict_files: string[];
+  detail: string;
   error: string;
 }

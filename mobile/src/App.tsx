@@ -1,9 +1,13 @@
 import * as Haptics from "expo-haptics";
 import { StatusBar } from "expo-status-bar";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Animated,
+  AppState,
+  Dimensions,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   RefreshControl,
@@ -33,7 +37,9 @@ import {
   type RunRecord,
 } from "./types";
 
-type TabId = "threads" | "files" | "diff" | "screen" | "terminal";
+type ToolId = "files" | "diff" | "screen" | "terminal";
+
+const DRAWER_WIDTH = Math.min(320, Math.round(Dimensions.get("window").width * 0.84));
 
 function formatAgo(ms: number): string {
   if (!ms || ms <= 0) return "";
@@ -62,36 +68,84 @@ function DuetMobileInner() {
   const [connected, setConnected] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
-  const [tab, setTab] = useState<TabId>("threads");
+  // Chat-first state: null openRunId = full-screen blank New Chat ready to type
+  const [activeTool, setActiveTool] = useState<ToolId | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const drawerAnim = useRef(new Animated.Value(0)).current;
+
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [providers, setProviders] = useState<ProviderStatus[]>([]);
   const [defaultProvider, setDefaultProvider] = useState("claude");
   const [workspaces, setWorkspaces] = useState<string[]>(["home"]);
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
+  const [draftWorkspace, setDraftWorkspace] = useState("home");
   const [threadBucket, setThreadBucket] = useState<"active" | "settled">("active");
   const [searchQuery, setSearchQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [issues, setIssues] = useState<IssueSummary[]>([]);
+  const [issuesExpanded, setIssuesExpanded] = useState(false);
 
   // Active thread & files jump state
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [detailsMap, setDetailsMap] = useState<Record<string, RunDetailResponse>>({});
   const [fileJump, setFileJump] = useState<{ dir?: string; path: string; line: number } | null>(null);
+  const openRunIdRef = useRef<string | null>(null);
+  const lastFailoverRef = useRef(0);
 
-  // New Chat sheet
-  const [composeOpen, setComposeOpen] = useState(false);
-  const [composeWs, setComposeWs] = useState("home");
-  const [composeProvider, setComposeProvider] = useState("");
-  const [composeMode, setComposeMode] = useState<"default" | "plan" | "auto" | "conductor">("default");
-  const [composePrompt, setComposePrompt] = useState("");
-  const [composeSending, setComposeSending] = useState(false);
-  const [issues, setIssues] = useState<IssueSummary[]>([]);
-  const [issuesExpanded, setIssuesExpanded] = useState(false);
+  useEffect(() => {
+    openRunIdRef.current = openRunId;
+  }, [openRunId]);
 
   const activeHost = useMemo(
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
     [hosts, activeHostId],
   );
+
+  const openDrawer = useCallback(() => {
+    setDrawerOpen(true);
+    Animated.spring(drawerAnim, {
+      toValue: 1,
+      useNativeDriver: true,
+      damping: 24,
+      stiffness: 260,
+      mass: 0.8,
+    }).start();
+  }, [drawerAnim]);
+
+  const closeDrawer = useCallback(() => {
+    Animated.timing(drawerAnim, {
+      toValue: 0,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(() => setDrawerOpen(false));
+  }, [drawerAnim]);
+
+  // Swipe left on drawer to dismiss smoothly
+  const drawerPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gs) =>
+        gs.dx < -16 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.3,
+      onPanResponderRelease: (_evt, gs) => {
+        if (gs.dx < -45) closeDrawer();
+      },
+    }),
+  ).current;
+
+  // Swipe right from left edge inside a tool view to return straight to Chat
+  const toolBackPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (evt, gs) =>
+        evt.nativeEvent.pageX < 34 && gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4,
+      onPanResponderRelease: (_evt, gs) => {
+        if (gs.dx > 48) {
+          void Haptics.selectionAsync();
+          setActiveTool(null);
+        }
+      },
+    }),
+  ).current;
 
   useEffect(() => {
     void (async () => {
@@ -102,6 +156,17 @@ function DuetMobileInner() {
     })();
   }, []);
 
+  const loadRunDetail = useCallback(
+    async (runId: string) => {
+      if (!activeHost) return;
+      try {
+        const d = await duetApi.runDetail(activeHost, runId);
+        setDetailsMap((prev) => ({ ...prev, [runId]: d }));
+      } catch {}
+    },
+    [activeHost],
+  );
+
   const fetchHostData = useCallback(async (host: PairedHost) => {
     try {
       const [boot, sync, iss] = await Promise.all([
@@ -111,7 +176,8 @@ function DuetMobileInner() {
       ]);
       setProviders(boot.providers ?? []);
       setDefaultProvider(boot.default_provider || "claude");
-      setRuns((boot.runs ?? []).filter((r) => r.thread_kind !== "subagent"));
+      const visibleRuns = (boot.runs ?? []).filter((r) => r.thread_kind !== "subagent");
+      setRuns(visibleRuns);
       if (iss?.items) setIssues(iss.items);
       setConnected(true);
 
@@ -141,16 +207,19 @@ function DuetMobileInner() {
     }
   }, []);
 
-  const loadRunDetail = useCallback(
-    async (runId: string) => {
-      if (!activeHost) return;
-      try {
-        const d = await duetApi.runDetail(activeHost, runId);
-        setDetailsMap((prev) => ({ ...prev, [runId]: d }));
-      } catch {}
-    },
-    [activeHost],
-  );
+  // Re-sync immediately when returning from phone sleep / background
+  useEffect(() => {
+    if (!activeHost) return;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        void fetchHostData(activeHost);
+        if (openRunIdRef.current) {
+          void loadRunDetail(openRunIdRef.current);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [activeHost, fetchHostData, loadRunDetail]);
 
   useEffect(() => {
     if (!activeHost) {
@@ -162,6 +231,23 @@ function DuetMobileInner() {
 
     const unsubscribe = subscribeDuetStream(activeHost, {
       onStatus: (ok) => setConnected(ok),
+      onDisconnect: () => {
+        // Automatically probe LAN <-> Tailscale failover when network changes
+        const now = Date.now();
+        if (now - lastFailoverRef.current < 12_000 || activeHost.urls.length < 2) return;
+        lastFailoverRef.current = now;
+        void pickReachableUrl(activeHost.urls).then((best) => {
+          if (best && best.url !== activeHost.activeUrl) {
+            setHosts((prev) => {
+              const next = prev.map((h) =>
+                h.id === activeHost.id ? { ...h, activeUrl: best.url } : h,
+              );
+              void savePairedHosts(next, activeHost.id);
+              return next;
+            });
+          }
+        });
+      },
       onEvent: (ev) => {
         if (ev.kind === "sync_state") {
           try {
@@ -199,7 +285,6 @@ function DuetMobileInner() {
               nextMap[ev.run_id] = { ...cur, steps: nextSteps, events: nextEvents };
               changed = true;
             }
-            // Also stream child subagent events live inside their parent thread detail
             for (const [pid, parent] of Object.entries(prev)) {
               if (!parent.children?.length) continue;
               const ci = parent.children.findIndex((c) => c.run.id === ev.run_id);
@@ -253,6 +338,7 @@ function DuetMobileInner() {
   const handleSelectHost = (host: PairedHost) => {
     setActiveHostId(host.id);
     setOpenRunId(null);
+    setActiveTool(null);
     setDetailsMap({});
     void savePairedHosts(hosts, host.id);
   };
@@ -287,15 +373,27 @@ function DuetMobileInner() {
 
   const openThread = async (run: RunRecord) => {
     void Haptics.selectionAsync();
+    closeDrawer();
+    setActiveTool(null);
     setOpenRunId(run.id);
     if (!detailsMap[run.id]) {
       await loadRunDetail(run.id);
     }
   };
 
+  const startBlankChat = (ws?: string) => {
+    void Haptics.selectionAsync();
+    if (ws) setDraftWorkspace(ws);
+    else if (selectedWsFilter) setDraftWorkspace(selectedWsFilter);
+    setOpenRunId(null);
+    setActiveTool(null);
+    closeDrawer();
+  };
+
   const openFileFromThread = (rawPath: string, line = 0) => {
     const curRun = openRunId ? detailsMap[openRunId]?.run : null;
-    const fallbackDir = curRun?.cwd || (selectedWsFilter ? workspaceDirs[selectedWsFilter] : undefined) || ".";
+    const fallbackDir =
+      curRun?.cwd || (selectedWsFilter ? workspaceDirs[selectedWsFilter] : undefined) || ".";
     let targetDir = fallbackDir;
     let relPath = rawPath;
 
@@ -317,42 +415,33 @@ function DuetMobileInner() {
       }
     }
 
-    setOpenRunId(null);
     setFileJump({ dir: targetDir, path: relPath, line });
-    setTab("files");
+    setActiveTool("files");
   };
 
-  const createNewThread = async (
-    overridePrompt?: string,
-    opts?: { workspace?: string; mode?: "default" | "plan" | "auto" | "conductor"; verifyLoopMax?: number },
-  ) => {
-    if (!activeHost || composeSending) return;
-    const text = (overridePrompt ?? composePrompt).trim();
-    if (!text) return;
-    setComposeSending(true);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    try {
-      const ws = opts?.workspace || composeWs || "home";
-      const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
-      const created = await duetApi.createRun(activeHost, {
-        workspace: ws,
-        prompt: text,
-        provider: composeProvider || defaultProvider,
-        cwd,
-        mode: opts?.mode ?? composeMode,
-        verify_loop_max: opts?.verifyLoopMax ?? 0,
-      });
-      setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
-      setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
-      setComposePrompt("");
-      setComposeOpen(false);
-      setOpenRunId(created.run.id);
-      setTab("threads");
-    } catch {
-      // ignore
-    } finally {
-      setComposeSending(false);
-    }
+  const startNewThread = async (payload: {
+    workspace: string;
+    prompt: string;
+    provider: string;
+    mode: "default" | "plan" | "auto" | "conductor";
+    verifyLoopMax: number;
+  }) => {
+    if (!activeHost) return;
+    const ws = payload.workspace || "home";
+    const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    const created = await duetApi.createRun(activeHost, {
+      workspace: ws,
+      prompt: payload.prompt,
+      provider: payload.provider || defaultProvider,
+      cwd,
+      mode: payload.mode,
+      verify_loop_max: payload.verifyLoopMax,
+    });
+    setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
+    setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
+    setOpenRunId(created.run.id);
+    setActiveTool(null);
+    closeDrawer();
   };
 
   const filteredRuns = useMemo(() => {
@@ -382,13 +471,14 @@ function DuetMobileInner() {
 
   if (booting) {
     return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg, justifyContent: "center", alignItems: "center" }]}>
+      <SafeAreaView
+        style={[styles.safe, { backgroundColor: theme.bg, justifyContent: "center", alignItems: "center" }]}
+      >
         <ActivityIndicator color={theme.accent} />
       </SafeAreaView>
     );
   }
 
-  // First-time onboarding when no desktop host is paired yet
   if (!activeHost) {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
@@ -406,343 +496,495 @@ function DuetMobileInner() {
     );
   }
 
-  // Fullscreen Thread Detail View
-  if (openRunId && detailsMap[openRunId]) {
-    return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
-        <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
-        <ThreadScreen
-          host={activeHost}
-          detail={detailsMap[openRunId]}
-          providers={providers}
-          onBack={() => setOpenRunId(null)}
-          onRefresh={() => void loadRunDetail(openRunId)}
-          onOpenFile={openFileFromThread}
-        />
-      </SafeAreaView>
-    );
-  }
+  const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
+  const activeWsForTools =
+    activeDetail?.run.workspace && activeDetail.run.workspace !== "home"
+      ? activeDetail.run.workspace
+      : selectedWsFilter && selectedWsFilter !== "home"
+        ? selectedWsFilter
+        : workspaces.find((w) => w !== "home");
 
-  const tabs: Array<{ id: TabId; label: string; glyph: string }> = [
-    { id: "threads", label: "Threads", glyph: "◯" },
-    { id: "files", label: "Files", glyph: "▤" },
-    { id: "diff", label: "Diff", glyph: "±" },
-    { id: "screen", label: "Screen", glyph: "▢" },
-    { id: "terminal", label: "Shell", glyph: ">_" },
+  const toolItems: Array<{ id: ToolId; title: string; short: string; sub: string; badge: string }> = [
+    { id: "files", title: "Files", short: "Files", sub: "Browse & read repo code", badge: "CODE" },
+    { id: "diff", title: "Diff & Radar", short: "Diff", sub: "Git changes, AI Audit, Merge Queue", badge: "GIT" },
+    { id: "terminal", title: "Live Shell", short: "Shell", sub: "Interactive PTY terminal", badge: "PTY" },
+    { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View & drive desktop windows", badge: "LIVE" },
   ];
+
+  const drawerTranslateX = drawerAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-DRAWER_WIDTH - 12, 0],
+  });
+  const backdropOpacity = drawerAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 0.56],
+  });
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Slim Minimal Header: Host Status Pill + Quick Compose */}
-      <View style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
-        <Pressable
-          style={[styles.hostPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-          onPress={() => {
-            void Haptics.selectionAsync();
-            setConnectOpen(true);
-          }}
-        >
-          <View style={[styles.hostDot, { backgroundColor: connected ? theme.ok : theme.warn }]} />
-          <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
-            {activeHost.name}
-          </Text>
-          <Text style={[styles.hostCaret, { color: theme.textMuted }]}>▾</Text>
-        </Pressable>
-
-        <Pressable
-          style={[styles.newBtn, { backgroundColor: theme.accent }]}
-          onPress={() => {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            setComposeWs(selectedWsFilter || "home");
-            setComposeOpen(true);
-          }}
-        >
-          <Text style={[styles.newBtnTxt, { color: theme.accentText }]}>+ New</Text>
-        </Pressable>
-      </View>
-
-      {/* Main Tab Body */}
-      <View style={{ flex: 1 }}>
-        {tab === "threads" && (
-          <View style={{ flex: 1 }}>
-            {/* Compact Search + Active/Settled Segmented Pill */}
-            <View style={styles.filterBlock}>
-              <TextInput
-                style={[
-                  styles.searchInput,
-                  { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
-                ]}
-                placeholder="Search threads…"
-                placeholderTextColor={theme.textDim}
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-              />
-              <View style={[styles.bucketSeg, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-                <Pressable
-                  style={[styles.bucketBtn, threadBucket === "active" && { backgroundColor: theme.bgElevated }]}
-                  onPress={() => setThreadBucket("active")}
-                >
-                  <Text
-                    style={[
-                      styles.bucketTxt,
-                      { color: threadBucket === "active" ? theme.text : theme.textMuted },
-                    ]}
-                  >
-                    Active {activeCounts.working}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[styles.bucketBtn, threadBucket === "settled" && { backgroundColor: theme.bgElevated }]}
-                  onPress={() => setThreadBucket("settled")}
-                >
-                  <Text
-                    style={[
-                      styles.bucketTxt,
-                      { color: threadBucket === "settled" ? theme.text : theme.textMuted },
-                    ]}
-                  >
-                    Settled {activeCounts.settled}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-
-            {/* Slim Workspace Strip */}
+      {/* Main Stage: Active Tool Overlay OR Chat-First Primary View */}
+      {activeTool ? (
+        <View style={styles.safe} {...toolBackPan.panHandlers}>
+          <View style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+            <Pressable
+              style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setActiveTool(null);
+              }}
+            >
+              <Text style={[styles.backChatTxt, { color: theme.text }]}>‹ Chat</Text>
+            </Pressable>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              style={{ flexGrow: 0 }}
-              contentContainerStyle={styles.wsStrip}
+              contentContainerStyle={styles.toolSwitchRow}
             >
-              <Pressable
-                style={[
-                  styles.wsChip,
-                  { borderColor: !selectedWsFilter ? theme.borderStrong : theme.border },
-                  !selectedWsFilter && { backgroundColor: theme.bgElevated },
-                ]}
-                onPress={() => setSelectedWsFilter(null)}
-              >
-                <Text style={[styles.wsChipTxt, { color: !selectedWsFilter ? theme.text : theme.textMuted }]}>
-                  All
-                </Text>
-              </Pressable>
-              {workspaces.map((ws) => {
-                const active = selectedWsFilter === ws;
+              {toolItems.map((t) => {
+                const on = activeTool === t.id;
                 return (
                   <Pressable
-                    key={ws}
+                    key={t.id}
                     style={[
-                      styles.wsChip,
-                      { borderColor: active ? theme.borderStrong : theme.border },
-                      active && { backgroundColor: theme.bgElevated },
+                      styles.toolSwitchPill,
+                      { borderColor: on ? theme.accent : theme.border },
+                      on && { backgroundColor: theme.accentBg },
                     ]}
-                    onPress={() => setSelectedWsFilter(active ? null : ws)}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setActiveTool(t.id);
+                    }}
                   >
-                    <Text style={[styles.wsChipTxt, { color: active ? theme.text : theme.textMuted }]}>
-                      {ws === "home" ? "Home" : `/${ws}`}
+                    <Text style={[styles.toolSwitchTxt, { color: on ? theme.accent : theme.textMuted }]}>
+                      {t.title}
                     </Text>
                   </Pressable>
                 );
               })}
             </ScrollView>
+          </View>
 
-            {/* Clean Hairline Thread Rows */}
-            <ScrollView
-              contentContainerStyle={styles.listContent}
-              refreshControl={
-                <RefreshControl
-                  refreshing={refreshing}
-                  onRefresh={() => {
-                    setRefreshing(true);
-                    void fetchHostData(activeHost).finally(() => setRefreshing(false));
+          <View style={{ flex: 1 }}>
+            {activeTool === "files" && (
+              <FilesScreen
+                host={activeHost}
+                workspaces={workspaces}
+                workspaceDirs={workspaceDirs}
+                initialDir={fileJump?.dir}
+                initialPath={fileJump?.path}
+                initialLine={fileJump?.line}
+              />
+            )}
+            {activeTool === "diff" && (
+              <DiffScreen
+                host={activeHost}
+                workspaces={workspaces}
+                workspaceDirs={workspaceDirs}
+                initialWorkspace={activeWsForTools}
+                onFixInThread={(ws, prompt) => {
+                  void startNewThread({
+                    workspace: ws,
+                    prompt,
+                    provider: defaultProvider,
+                    mode: "default",
+                    verifyLoopMax: 2,
+                  });
+                }}
+              />
+            )}
+            {activeTool === "screen" && (
+              <ComputerUseScreen
+                host={activeHost}
+                onDrivePrompt={(prompt) => {
+                  void startNewThread({
+                    workspace: activeWsForTools || "home",
+                    prompt,
+                    provider: defaultProvider,
+                    mode: "default",
+                    verifyLoopMax: 0,
+                  });
+                }}
+              />
+            )}
+            {activeTool === "terminal" && (
+              <TerminalScreen host={activeHost} workspaces={workspaces} workspaceDirs={workspaceDirs} />
+            )}
+          </View>
+        </View>
+      ) : (
+        <ThreadScreen
+          host={activeHost}
+          connected={connected}
+          detail={activeDetail}
+          providers={providers}
+          defaultProvider={defaultProvider}
+          workspaces={workspaces}
+          draftWorkspace={draftWorkspace}
+          issues={issues}
+          onChangeDraftWorkspace={setDraftWorkspace}
+          onStartNewThread={startNewThread}
+          onOpenDrawer={openDrawer}
+          onNewChat={() => startBlankChat()}
+          onOpenTools={() => setToolsOpen(true)}
+          onBack={() => startBlankChat()}
+          onRefresh={() => {
+            if (openRunId) void loadRunDetail(openRunId);
+          }}
+          onOpenFile={openFileFromThread}
+        />
+      )}
+
+      {/* Slide-Out Navigation Drawer (Swipe Right from Left Edge or Tap ≡) */}
+      {drawerOpen && (
+        <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
+          <Animated.View
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: "#000", opacity: backdropOpacity },
+            ]}
+          >
+            <Pressable style={StyleSheet.absoluteFill} onPress={closeDrawer} />
+          </Animated.View>
+
+          <Animated.View
+            style={[
+              styles.drawerPanel,
+              {
+                width: DRAWER_WIDTH,
+                backgroundColor: theme.bg,
+                borderRightColor: theme.borderStrong,
+                transform: [{ translateX: drawerTranslateX }],
+              },
+            ]}
+            {...drawerPan.panHandlers}
+          >
+            <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
+              {/* Drawer Header: Machine Switcher + New Chat */}
+              <View style={[styles.drawerHead, { borderBottomColor: theme.border }]}>
+                <Pressable
+                  style={[styles.hostPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    closeDrawer();
+                    setConnectOpen(true);
                   }}
-                  tintColor={theme.accent}
+                >
+                  <View style={[styles.hostDot, { backgroundColor: connected ? theme.ok : theme.warn }]} />
+                  <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
+                    {activeHost.name}
+                  </Text>
+                  <Text style={[styles.hostCaret, { color: theme.textMuted }]}>▾</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.newBtn, { backgroundColor: theme.accent }]}
+                  onPress={() => startBlankChat()}
+                >
+                  <Text style={[styles.newBtnTxt, { color: theme.accentText }]}>+ Chat</Text>
+                </Pressable>
+              </View>
+
+              {/* Search + Active/Settled */}
+              <View style={styles.filterBlock}>
+                <TextInput
+                  style={[
+                    styles.searchInput,
+                    { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
+                  ]}
+                  placeholder="Search threads…"
+                  placeholderTextColor={theme.textDim}
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
                 />
-              }
-            >
-              {issues.length > 0 && (
-                <View style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                <View style={[styles.bucketSeg, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
                   <Pressable
-                    style={styles.issuesHead}
-                    onPress={() => setIssuesExpanded((v) => !v)}
+                    style={[styles.bucketBtn, threadBucket === "active" && { backgroundColor: theme.bgElevated }]}
+                    onPress={() => setThreadBucket("active")}
                   >
-                    <Text style={[styles.issuesTitle, { color: theme.text }]}>
-                      ✦ Open Issues Inbox ({issues.length})
-                    </Text>
-                    <Text style={{ color: theme.textMuted, fontSize: 12 }}>
-                      {issuesExpanded ? "Hide ▾" : "Show ›"}
+                    <Text
+                      style={[
+                        styles.bucketTxt,
+                        { color: threadBucket === "active" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      {activeCounts.working}
                     </Text>
                   </Pressable>
-                  {issuesExpanded &&
-                    issues.slice(0, 8).map((iss) => {
-                      const src = (iss.source || "github").toLowerCase();
-                      const badge =
-                        src === "linear"
-                          ? "LIN"
-                          : src === "gitlab"
-                            ? "GL"
-                            : src === "jira"
-                              ? "JIRA"
-                              : "GH";
-                      const refKey = iss.key || `#${iss.number}`;
-                      return (
-                        <View
-                          key={`${src}-${refKey}-${iss.title}`}
-                          style={[styles.issueRow, { borderTopColor: theme.border }]}
-                        >
-                          <View style={[styles.issueBadge, { backgroundColor: theme.accentBg }]}>
-                            <Text style={[styles.issueBadgeTxt, { color: theme.accent }]}>
-                              {badge}
-                            </Text>
-                          </View>
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
-                              {refKey} {iss.title}
-                            </Text>
-                            <Text style={{ fontSize: 11, color: theme.textMuted }} numberOfLines={1}>
-                              {iss.workspace || "home"}
-                            </Text>
-                          </View>
-                          <Pressable
-                            style={[styles.issueActBtn, { backgroundColor: theme.accent }]}
-                            onPress={() =>
-                              void createNewThread(
-                                `Resolve issue ${refKey} ("${iss.title}")${iss.url ? `\nURL: ${iss.url}` : ""}\nInspect the repo, implement the fix, and verify tests pass.`,
-                                {
+                  <Pressable
+                    style={[styles.bucketBtn, threadBucket === "settled" && { backgroundColor: theme.bgElevated }]}
+                    onPress={() => setThreadBucket("settled")}
+                  >
+                    <Text
+                      style={[
+                        styles.bucketTxt,
+                        { color: threadBucket === "settled" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      ✓ {activeCounts.settled}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              {/* Workspace Chips */}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flexGrow: 0 }}
+                contentContainerStyle={styles.wsStrip}
+              >
+                <Pressable
+                  style={[
+                    styles.wsChip,
+                    { borderColor: !selectedWsFilter ? theme.borderStrong : theme.border },
+                    !selectedWsFilter && { backgroundColor: theme.bgElevated },
+                  ]}
+                  onPress={() => setSelectedWsFilter(null)}
+                >
+                  <Text style={[styles.wsChipTxt, { color: !selectedWsFilter ? theme.text : theme.textMuted }]}>
+                    All
+                  </Text>
+                </Pressable>
+                {workspaces.map((ws) => {
+                  const active = selectedWsFilter === ws;
+                  return (
+                    <Pressable
+                      key={ws}
+                      style={[
+                        styles.wsChip,
+                        { borderColor: active ? theme.borderStrong : theme.border },
+                        active && { backgroundColor: theme.bgElevated },
+                      ]}
+                      onPress={() => setSelectedWsFilter(active ? null : ws)}
+                    >
+                      <Text style={[styles.wsChipTxt, { color: active ? theme.text : theme.textMuted }]}>
+                        {ws === "home" ? "Home" : `/${ws}`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+
+              {/* Open Issues + Thread List */}
+              <ScrollView
+                contentContainerStyle={styles.listContent}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={refreshing}
+                    onRefresh={() => {
+                      setRefreshing(true);
+                      void fetchHostData(activeHost).finally(() => setRefreshing(false));
+                    }}
+                    tintColor={theme.accent}
+                  />
+                }
+              >
+                {issues.length > 0 && (
+                  <View style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                    <Pressable
+                      style={styles.issuesHead}
+                      onPress={() => setIssuesExpanded((v) => !v)}
+                    >
+                      <Text style={[styles.issuesTitle, { color: theme.text }]}>
+                        ✦ Open Issues ({issues.length})
+                      </Text>
+                      <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>
+                        {issuesExpanded ? "Hide ▾" : "Show ›"}
+                      </Text>
+                    </Pressable>
+                    {issuesExpanded &&
+                      issues.slice(0, 6).map((iss) => {
+                        const src = (iss.source || "github").toLowerCase();
+                        const badge =
+                          src === "linear"
+                            ? "LIN"
+                            : src === "gitlab"
+                              ? "GL"
+                              : src === "jira"
+                                ? "JIRA"
+                                : "GH";
+                        const refKey = iss.key || `#${iss.number}`;
+                        return (
+                          <View
+                            key={`${src}-${refKey}-${iss.title}`}
+                            style={[styles.issueRow, { borderTopColor: theme.border }]}
+                          >
+                            <View style={[styles.issueBadge, { backgroundColor: theme.accentBg }]}>
+                              <Text style={[styles.issueBadgeTxt, { color: theme.accent }]}>
+                                {badge}
+                              </Text>
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
+                                {refKey} {iss.title}
+                              </Text>
+                            </View>
+                            <Pressable
+                              style={[styles.issueActBtn, { backgroundColor: theme.accent }]}
+                              onPress={() =>
+                                void startNewThread({
                                   workspace: iss.workspace || "home",
+                                  prompt: `Resolve issue ${refKey} ("${iss.title}")${iss.url ? `\nURL: ${iss.url}` : ""}\nInspect the repo, implement the fix, and verify tests pass.`,
+                                  provider: defaultProvider,
                                   mode: "conductor",
                                   verifyLoopMax: 3,
-                                },
-                              )
-                            }
-                          >
-                            <Text style={[styles.issueActTxt, { color: theme.accentText }]}>
-                              ✦ Conductor
-                            </Text>
-                          </Pressable>
-                        </View>
-                      );
-                    })}
-                </View>
-              )}
-              {filteredRuns.map((run) => {
-                const title = (run.title || "").trim() || cleanSnippet(run.prompt) || "Untitled thread";
-                const src = importSourceLabel(run.external_ref, run.workflow_name);
-                const dotColor =
-                  run.status === "running"
-                    ? theme.warn
-                    : run.status === "waiting_approval"
+                                })
+                              }
+                            >
+                              <Text style={[styles.issueActTxt, { color: theme.accentText }]}>✦</Text>
+                            </Pressable>
+                          </View>
+                        );
+                      })}
+                  </View>
+                )}
+
+                {filteredRuns.map((run) => {
+                  const title =
+                    (run.title || "").trim() || cleanSnippet(run.prompt) || "Untitled thread";
+                  const src = importSourceLabel(run.external_ref, run.workflow_name);
+                  const selected = openRunId === run.id && !activeTool;
+                  const dotColor =
+                    run.status === "running" || run.status === "waiting_approval"
                       ? theme.warn
                       : run.status === "failed"
                         ? theme.err
                         : theme.ok;
-                return (
+                  return (
+                    <Pressable
+                      key={run.id}
+                      style={[
+                        styles.threadRow,
+                        { borderBottomColor: theme.border },
+                        selected && { backgroundColor: theme.bgElevated, borderRadius: 10, paddingHorizontal: 8 },
+                      ]}
+                      onPress={() => void openThread(run)}
+                    >
+                      <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                      <View style={styles.threadBody}>
+                        <View style={styles.threadTop}>
+                          <Text style={[styles.threadTitle, { color: theme.text }]} numberOfLines={1}>
+                            {title}
+                          </Text>
+                          <Text style={[styles.threadAgo, { color: theme.textDim }]}>
+                            {formatAgo(run.updated_at || run.created_at)}
+                          </Text>
+                        </View>
+                        <View style={styles.threadMeta}>
+                          <Text style={[styles.threadWs, { color: theme.textMuted }]}>
+                            {run.workspace === "home" ? "Home" : `/${run.workspace}`}
+                          </Text>
+                          {src ? (
+                            <View
+                              style={[
+                                styles.srcTag,
+                                { borderColor: theme.border, backgroundColor: theme.bgCard },
+                              ]}
+                            >
+                              <Text style={[styles.srcTagTxt, { color: theme.textSoft }]}>{src}</Text>
+                            </View>
+                          ) : null}
+                          {run.status === "running" && (
+                            <Text style={[styles.runningTxt, { color: theme.warn }]}>Working…</Text>
+                          )}
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+                {filteredRuns.length === 0 && (
+                  <View style={styles.emptyState}>
+                    <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                      No {threadBucket} threads here.
+                    </Text>
+                  </View>
+                )}
+              </ScrollView>
+
+              {/* Drawer Footer: Quick Workspace Tools */}
+              <View style={[styles.drawerFoot, { borderTopColor: theme.border }]}>
+                {toolItems.map((t) => (
                   <Pressable
-                    key={run.id}
-                    style={[styles.threadRow, { borderBottomColor: theme.border }]}
-                    onPress={() => void openThread(run)}
+                    key={t.id}
+                    style={[styles.drawerToolBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      closeDrawer();
+                      setActiveTool(t.id);
+                    }}
                   >
-                    <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
-                    <View style={styles.threadBody}>
-                      <View style={styles.threadTop}>
-                        <Text style={[styles.threadTitle, { color: theme.text }]} numberOfLines={1}>
-                          {title}
-                        </Text>
-                        <Text style={[styles.threadAgo, { color: theme.textDim }]}>
-                          {formatAgo(run.updated_at || run.created_at)}
-                        </Text>
-                      </View>
-                      <View style={styles.threadMeta}>
-                        <Text style={[styles.threadWs, { color: theme.textMuted }]}>
-                          {run.workspace === "home" ? "Home" : `/${run.workspace}`}
-                        </Text>
-                        {src ? (
-                          <View style={[styles.srcTag, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-                            <Text style={[styles.srcTagTxt, { color: theme.textSoft }]}>{src}</Text>
-                          </View>
-                        ) : null}
-                        {run.status === "running" && (
-                          <Text style={[styles.runningTxt, { color: theme.warn }]}>Working…</Text>
-                        )}
-                      </View>
-                    </View>
+                    <Text style={[styles.drawerToolTxt, { color: theme.textSoft }]}>
+                      {t.short}
+                    </Text>
                   </Pressable>
-                );
-              })}
-              {filteredRuns.length === 0 && (
-                <View style={styles.emptyState}>
-                  <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                    No {threadBucket} threads here.
+                ))}
+              </View>
+            </SafeAreaView>
+          </Animated.View>
+        </View>
+      )}
+
+      {/* Expandable Workspace Tools Sheet (Tap ⊞) */}
+      <Modal
+        visible={toolsOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setToolsOpen(false)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setToolsOpen(false)}>
+          <Pressable
+            style={[styles.toolsSheet, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}
+            onPress={() => {}}
+          >
+            <View style={[styles.sheetHandle, { backgroundColor: theme.borderStrong }]} />
+            <View style={styles.toolsSheetHead}>
+              <Text style={[styles.toolsSheetTitle, { color: theme.text }]}>Workspace Tools</Text>
+              <Text style={[styles.toolsSheetSub, { color: theme.textMuted }]}>
+                {activeHost.name} · {activeWsForTools ? `/${activeWsForTools}` : "Home"}
+              </Text>
+            </View>
+            <View style={styles.toolsGrid}>
+              {toolItems.map((t) => (
+                <Pressable
+                  key={t.id}
+                  style={[
+                    styles.toolTile,
+                    { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setToolsOpen(false);
+                    setActiveTool(t.id);
+                  }}
+                >
+                  <View style={[styles.toolBadge, { backgroundColor: theme.accentBg }]}>
+                    <Text style={[styles.toolBadgeTxt, { color: theme.accent }]}>{t.badge}</Text>
+                  </View>
+                  <Text style={[styles.toolTileTitle, { color: theme.text }]}>{t.title}</Text>
+                  <Text style={[styles.toolTileSub, { color: theme.textMuted }]} numberOfLines={2}>
+                    {t.sub}
                   </Text>
-                </View>
-              )}
-            </ScrollView>
-          </View>
-        )}
-
-        {tab === "files" && (
-          <FilesScreen
-            host={activeHost}
-            workspaces={workspaces}
-            workspaceDirs={workspaceDirs}
-            initialDir={fileJump?.dir}
-            initialPath={fileJump?.path}
-            initialLine={fileJump?.line}
-          />
-        )}
-
-        {tab === "diff" && (
-          <DiffScreen
-            host={activeHost}
-            workspaces={workspaces}
-            workspaceDirs={workspaceDirs}
-            initialWorkspace={selectedWsFilter || undefined}
-            onFixInThread={(ws, prompt) => {
-              void createNewThread(prompt, { workspace: ws, mode: "default", verifyLoopMax: 2 });
-            }}
-          />
-        )}
-
-        {tab === "screen" && (
-          <ComputerUseScreen
-            host={activeHost}
-            onDrivePrompt={(prompt) => {
-              setComposeWs(selectedWsFilter || workspaces.find((w) => w !== "home") || "home");
-              void createNewThread(prompt);
-            }}
-          />
-        )}
-
-        {tab === "terminal" && (
-          <TerminalScreen host={activeHost} workspaces={workspaces} workspaceDirs={workspaceDirs} />
-        )}
-      </View>
-
-      {/* Sleek 5-Tab Bottom Bar */}
-      <View style={[styles.tabBar, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
-        {tabs.map((t) => {
-          const active = tab === t.id;
-          return (
+                </Pressable>
+              ))}
+            </View>
             <Pressable
-              key={t.id}
-              style={styles.tabItem}
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
               onPress={() => {
                 void Haptics.selectionAsync();
-                setTab(t.id);
+                setToolsOpen(false);
+                setConnectOpen(true);
               }}
             >
-              <Text style={[styles.tabGlyph, { color: active ? theme.text : theme.textDim }]}>
-                {t.glyph}
+              <View style={[styles.hostDot, { backgroundColor: connected ? theme.ok : theme.warn }]} />
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Machines, QR Pairing &amp; Themes
               </Text>
-              <Text style={[styles.tabLabel, { color: active ? theme.text : theme.textDim }]}>
-                {t.label}
-              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
-          );
-        })}
-      </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {/* Host Switcher & Theme Modal */}
       <Modal
@@ -764,112 +1006,6 @@ function DuetMobileInner() {
           />
         </SafeAreaView>
       </Modal>
-
-      {/* Sleek New Thread Composer Modal */}
-      <Modal
-        visible={composeOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setComposeOpen(false)}
-      >
-        <Pressable style={styles.modalBackdrop} onPress={() => setComposeOpen(false)}>
-          <Pressable
-            style={[styles.composeCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}
-            onPress={() => {}}
-          >
-            <View style={styles.composeHead}>
-              <Text style={[styles.composeTitle, { color: theme.text }]}>New Thread</Text>
-              <Pressable onPress={() => setComposeOpen(false)}>
-                <Text style={[styles.composeClose, { color: theme.textMuted }]}>×</Text>
-              </Pressable>
-            </View>
-
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-              {workspaces.map((ws) => {
-                const sel = composeWs === ws;
-                return (
-                  <Pressable
-                    key={ws}
-                    style={[
-                      styles.wsChip,
-                      { borderColor: sel ? theme.borderStrong : theme.border },
-                      sel && { backgroundColor: theme.bgElevated },
-                    ]}
-                    onPress={() => setComposeWs(ws)}
-                  >
-                    <Text style={[styles.wsChipTxt, { color: sel ? theme.text : theme.textMuted }]}>
-                      {ws === "home" ? "Home" : `/${ws}`}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-
-            <TextInput
-              style={[
-                styles.composeInput,
-                { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
-              ]}
-              placeholder="What would you like to build or check?"
-              placeholderTextColor={theme.textDim}
-              value={composePrompt}
-              onChangeText={setComposePrompt}
-              multiline
-              autoFocus
-            />
-
-            <View style={styles.composeFoot}>
-              <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap", flex: 1 }}>
-                <Pressable
-                  style={[styles.modePill, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
-                  onPress={() => {
-                    const avail = providers.filter((p) => p.available);
-                    if (avail.length === 0) return;
-                    const cur = composeProvider || defaultProvider;
-                    const idx = avail.findIndex((p) => p.id === cur);
-                    const next = avail[(idx + 1) % avail.length];
-                    if (next) {
-                      void Haptics.selectionAsync();
-                      setComposeProvider(next.id);
-                    }
-                  }}
-                >
-                  <Text style={[styles.modeTxt, { color: theme.text }]}>
-                    {composeProvider || defaultProvider}
-                  </Text>
-                </Pressable>
-                {(["conductor", "default", "plan", "auto"] as const).map((m) => (
-                  <Pressable
-                    key={m}
-                    style={[
-                      styles.modePill,
-                      { borderColor: composeMode === m ? theme.borderStrong : theme.border },
-                      composeMode === m && { backgroundColor: theme.bgElevated },
-                    ]}
-                    onPress={() => setComposeMode(m)}
-                  >
-                    <Text style={[styles.modeTxt, { color: composeMode === m ? theme.text : theme.textMuted }]}>
-                      {m === "conductor" ? "✦ Conductor" : m}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-              <Pressable
-                style={[
-                  styles.startBtn,
-                  { backgroundColor: theme.accent, opacity: composePrompt.trim() && !composeSending ? 1 : 0.35 },
-                ]}
-                disabled={!composePrompt.trim() || composeSending}
-                onPress={() => void createNewThread()}
-              >
-                <Text style={[styles.startBtnTxt, { color: theme.accentText }]}>
-                  {composeSending ? "…" : "Start ↑"}
-                </Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
     </SafeAreaView>
   );
 }
@@ -886,12 +1022,47 @@ export default function App() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  header: {
+  toolHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  backChatPill: {
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  backChatTxt: { fontSize: 12.5, fontWeight: "600" },
+  toolSwitchRow: { gap: 6, alignItems: "center" },
+  toolSwitchPill: {
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  toolSwitchTxt: { fontSize: 12, fontWeight: "500" },
+  drawerPanel: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    borderRightWidth: StyleSheet.hairlineWidth,
+  },
+  drawerHead: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   hostPill: {
@@ -899,98 +1070,66 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 7,
     height: 32,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     borderRadius: 999,
     borderWidth: 1,
-    maxWidth: "66%",
+    flex: 1,
   },
   hostDot: { width: 7, height: 7, borderRadius: 4 },
-  hostName: { fontSize: 13, fontWeight: "600", flexShrink: 1 },
+  hostName: { fontSize: 12.5, fontWeight: "600", flexShrink: 1 },
   hostCaret: { fontSize: 11 },
   newBtn: {
     height: 32,
-    paddingHorizontal: 13,
+    paddingHorizontal: 12,
     borderRadius: 999,
     alignItems: "center",
     justifyContent: "center",
   },
-  newBtnTxt: { fontSize: 12.5, fontWeight: "600" },
+  newBtnTxt: { fontSize: 12, fontWeight: "700" },
   filterBlock: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
+    gap: 6,
+    paddingHorizontal: 12,
     paddingTop: 10,
     paddingBottom: 6,
   },
   searchInput: {
     flex: 1,
-    height: 35,
-    borderRadius: 10,
+    height: 34,
+    borderRadius: 9,
     borderWidth: 1,
-    paddingHorizontal: 11,
-    fontSize: 13,
+    paddingHorizontal: 10,
+    fontSize: 12.5,
   },
-  bucketSeg: { flexDirection: "row", borderRadius: 9, borderWidth: 1, padding: 2 },
-  bucketBtn: { paddingHorizontal: 8, paddingVertical: 5, borderRadius: 7 },
-  bucketTxt: { fontSize: 11.5, fontWeight: "500" },
-  wsStrip: { paddingHorizontal: 14, paddingBottom: 8, gap: 6 },
+  bucketSeg: { flexDirection: "row", borderRadius: 8, borderWidth: 1, padding: 2 },
+  bucketBtn: { paddingHorizontal: 7, paddingVertical: 5, borderRadius: 6 },
+  bucketTxt: { fontSize: 11, fontWeight: "600" },
+  wsStrip: { paddingHorizontal: 12, paddingBottom: 8, gap: 6 },
   wsChip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, borderWidth: 1 },
-  wsChipTxt: { fontSize: 12, fontWeight: "500" },
-  listContent: { paddingHorizontal: 14, paddingBottom: 24 },
+  wsChipTxt: { fontSize: 11.5, fontWeight: "500" },
+  listContent: { paddingHorizontal: 12, paddingBottom: 16 },
   threadRow: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 10,
-    paddingVertical: 12,
+    gap: 9,
+    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   statusDot: { width: 7, height: 7, borderRadius: 4, marginTop: 6 },
-  threadBody: { flex: 1, minWidth: 0, gap: 4 },
-  threadTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  threadTitle: { fontSize: 14, fontWeight: "500", flex: 1 },
-  threadAgo: { fontSize: 11.5, fontFamily: "monospace" },
+  threadBody: { flex: 1, minWidth: 0, gap: 3 },
+  threadTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
+  threadTitle: { fontSize: 13.5, fontWeight: "500", flex: 1 },
+  threadAgo: { fontSize: 11, fontFamily: "monospace" },
   threadMeta: { flexDirection: "row", alignItems: "center", gap: 6 },
-  threadWs: { fontSize: 11.5, fontFamily: "monospace" },
-  srcTag: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 5, borderWidth: 1 },
-  srcTagTxt: { fontSize: 10.5, fontWeight: "500" },
+  threadWs: { fontSize: 11, fontFamily: "monospace" },
+  srcTag: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, borderWidth: 1 },
+  srcTagTxt: { fontSize: 10, fontWeight: "500" },
   runningTxt: { fontSize: 11, fontWeight: "500" },
-  emptyState: { alignItems: "center", paddingVertical: 40 },
-  emptyTxt: { fontSize: 13 },
-  tabBar: {
-    flexDirection: "row",
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 6,
-    paddingBottom: 4,
-  },
-  tabItem: { flex: 1, alignItems: "center", justifyContent: "center", gap: 2, paddingVertical: 3 },
-  tabGlyph: { fontSize: 14, fontFamily: "monospace" },
-  tabLabel: { fontSize: 10.5, fontWeight: "500" },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.62)",
-    justifyContent: "center",
-    padding: 16,
-  },
-  composeCard: { borderRadius: 16, borderWidth: 1, padding: 14, gap: 12 },
-  composeHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  composeTitle: { fontSize: 15, fontWeight: "600" },
-  composeClose: { fontSize: 22, lineHeight: 22 },
-  composeInput: {
-    minHeight: 96,
-    borderRadius: 11,
-    borderWidth: 1,
-    padding: 11,
-    fontSize: 14,
-    textAlignVertical: "top",
-  },
-  composeFoot: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  modePill: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8, borderWidth: 1 },
-  modeTxt: { fontSize: 11.5, fontWeight: "500" },
-  startBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 },
-  startBtnTxt: { fontSize: 13, fontWeight: "600" },
+  emptyState: { alignItems: "center", paddingVertical: 32 },
+  emptyTxt: { fontSize: 12.5 },
   issuesBox: {
-    borderRadius: 12,
+    borderRadius: 11,
     borderWidth: 1,
     marginBottom: 8,
     overflow: "hidden",
@@ -999,21 +1138,92 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
   },
-  issuesTitle: { fontSize: 12.5, fontWeight: "600" },
+  issuesTitle: { fontSize: 12, fontWeight: "600" },
   issueRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  issueBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 },
-  issueBadgeTxt: { fontSize: 10, fontWeight: "700" },
-  issueTitle: { fontSize: 12.5, fontWeight: "500" },
-  issueActBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8 },
-  issueActTxt: { fontSize: 11, fontWeight: "600" },
+  issueBadge: { paddingHorizontal: 5, paddingVertical: 2, borderRadius: 4 },
+  issueBadgeTxt: { fontSize: 9.5, fontWeight: "700" },
+  issueTitle: { fontSize: 12, fontWeight: "500" },
+  issueActBtn: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7 },
+  issueActTxt: { fontSize: 11, fontWeight: "700" },
+  drawerFoot: {
+    flexDirection: "row",
+    gap: 6,
+    padding: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  drawerToolBtn: {
+    flex: 1,
+    height: 32,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  drawerToolTxt: { fontSize: 11, fontWeight: "600" },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.56)",
+    justifyContent: "flex-end",
+  },
+  toolsSheet: {
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    borderWidth: 1,
+    borderBottomWidth: 0,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 28,
+    gap: 14,
+  },
+  sheetHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 99,
+    alignSelf: "center",
+  },
+  toolsSheetHead: { gap: 2 },
+  toolsSheetTitle: { fontSize: 16, fontWeight: "700" },
+  toolsSheetSub: { fontSize: 12, fontFamily: "monospace" },
+  toolsGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  toolTile: {
+    width: "48%",
+    flexGrow: 1,
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 12,
+    gap: 5,
+  },
+  toolBadge: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  toolBadgeTxt: { fontSize: 10, fontWeight: "700", fontFamily: "monospace" },
+  toolTileTitle: { fontSize: 14, fontWeight: "600", marginTop: 2 },
+  toolTileSub: { fontSize: 11.5, lineHeight: 16 },
+  machinesRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+  },
+  machinesRowTxt: { flex: 1, fontSize: 13.5, fontWeight: "600" },
 });

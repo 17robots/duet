@@ -13,7 +13,14 @@ import {
 } from "react-native";
 import { duetApi } from "./api";
 import { useTheme } from "./theme";
-import type { DiffAuditResponse, GitOverviewResponse, PairedHost, PrListResponse } from "./types";
+import type {
+  ConflictRadarResponse,
+  DiffAuditResponse,
+  GitOverviewResponse,
+  MergeWorktreeResponse,
+  PairedHost,
+  PrListResponse,
+} from "./types";
 
 interface DiffScreenProps {
   host: PairedHost;
@@ -37,9 +44,18 @@ export function DiffScreen({
       ? initialWorkspace
       : projectList[0] || "main",
   );
-  const [subTab, setSubTab] = useState<"changes" | "prs">("changes");
+  const [subTab, setSubTab] = useState<"changes" | "prs" | "radar">("changes");
   const [overview, setOverview] = useState<GitOverviewResponse | null>(null);
   const [prs, setPrs] = useState<PrListResponse | null>(null);
+  const [radar, setRadar] = useState<ConflictRadarResponse | null>(null);
+  const [mergingId, setMergingId] = useState("");
+  const [mergeFb, setMergeFb] = useState<Record<string, MergeWorktreeResponse>>({});
+
+  useEffect(() => {
+    if (projectList.length > 0 && !projectList.includes(selectedWs)) {
+      setSelectedWs(projectList[0]);
+    }
+  }, [workspaces.join(","), selectedWs]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState("");
   const [commitMsg, setCommitMsg] = useState("");
@@ -74,12 +90,14 @@ export function DiffScreen({
     setLoading(true);
     setErrMsg("");
     try {
-      const [git, prData] = await Promise.all([
+      const [git, prData, radarData] = await Promise.all([
         duetApi.gitOverview(host, activeDir),
         duetApi.prsList(host, activeDir).catch(() => null),
+        duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null),
       ]);
       setOverview(git);
       setPrs(prData);
+      setRadar(radarData);
       setSelectedFile(null);
       setFileDiff("");
     } catch (err) {
@@ -87,7 +105,38 @@ export function DiffScreen({
     } finally {
       setLoading(false);
     }
-  }, [host, activeDir]);
+  }, [host, activeDir, selectedWs]);
+
+  const handleMergeWorktree = async (runId: string) => {
+    if (mergingId) return;
+    setMergingId(runId);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      const res = await duetApi.vcsMergeWorktree(host, {
+        run_id: runId,
+        base_dir: activeDir,
+        run_verify: true,
+        cleanup: true,
+      });
+      setMergeFb((prev) => ({ ...prev, [runId]: res }));
+      if (res.ok) void loadAll();
+    } catch (err) {
+      setMergeFb((prev) => ({
+        ...prev,
+        [runId]: {
+          ok: false,
+          merged: false,
+          verified: false,
+          cleaned: false,
+          conflict_files: [],
+          detail: "",
+          error: err instanceof Error ? err.message : "Merge failed",
+        },
+      }));
+    } finally {
+      setMergingId("");
+    }
+  };
 
   useEffect(() => {
     void loadAll();
@@ -178,6 +227,26 @@ export function DiffScreen({
           >
             <Text style={[styles.segTxt, { color: subTab === "prs" ? theme.text : theme.textMuted }]}>
               PRs {prs?.prs.length ? `(${prs.prs.length})` : ""}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.segBtn, subTab === "radar" && { backgroundColor: theme.bgElevated }]}
+            onPress={() => setSubTab("radar")}
+          >
+            <Text
+              style={[
+                styles.segTxt,
+                {
+                  color:
+                    (radar?.overlaps.length ?? 0) > 0
+                      ? theme.warn
+                      : subTab === "radar"
+                        ? theme.text
+                        : theme.textMuted,
+                },
+              ]}
+            >
+              Radar{(radar?.overlaps.length ?? 0) > 0 ? ` ⚠${radar!.overlaps.length}` : ""}
             </Text>
           </Pressable>
         </View>
@@ -373,7 +442,7 @@ export function DiffScreen({
               <ActivityIndicator color={theme.accent} style={{ marginTop: 20 }} />
             )}
           </>
-        ) : (
+        ) : subTab === "prs" ? (
           <View style={{ gap: 8 }}>
             {(prs?.prs ?? []).map((pr) => (
               <Pressable
@@ -392,6 +461,90 @@ export function DiffScreen({
             {(prs?.prs ?? []).length === 0 && !loading && (
               <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
                 {prs?.error || "No open pull requests."}
+              </Text>
+            )}
+          </View>
+        ) : (
+          <View style={{ gap: 10 }}>
+            {(radar?.overlaps.length ?? 0) > 0 && (
+              <View style={[styles.auditCard, { backgroundColor: theme.warnBg, borderColor: theme.warn }]}>
+                <Text style={[styles.auditTitle, { color: theme.warn }]}>
+                  ⚠ {radar!.overlaps.length} Overlapping {radar!.overlaps.length === 1 ? "File" : "Files"}
+                </Text>
+                {radar!.overlaps.map((ov) => (
+                  <View key={ov.file} style={[styles.findingRow, { borderTopColor: theme.border }]}>
+                    <Text style={{ fontFamily: "monospace", fontSize: 12, fontWeight: "600", color: theme.text }}>
+                      {ov.file}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, color: theme.textSoft }}>
+                      {ov.branches.map((b, i) => `⎇ ${b || ov.run_ids[i]}`).join("  ·  ")}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+            {(radar?.worktrees ?? []).map((wt) => {
+              const fb = mergeFb[wt.run_id];
+              const busy = mergingId === wt.run_id;
+              return (
+                <View
+                  key={wt.run_id}
+                  style={[
+                    styles.prCard,
+                    {
+                      backgroundColor: theme.bgCard,
+                      borderColor: wt.overlapping ? theme.warn : theme.border,
+                      gap: 8,
+                    },
+                  ]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.prTitle, { color: theme.text }]} numberOfLines={1}>
+                        {wt.title}
+                      </Text>
+                      <Text style={[styles.prMeta, { color: theme.textMuted }]}>
+                        ⎇ {wt.branch || wt.run_id.slice(0, 8)} · +{wt.additions} -{wt.deletions}
+                      </Text>
+                    </View>
+                    <Pressable
+                      style={[styles.auditBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+                      disabled={Boolean(mergingId)}
+                      onPress={() => void handleMergeWorktree(wt.run_id)}
+                    >
+                      <Text style={[styles.auditBtnTxt, { color: theme.accentText }]}>
+                        {busy ? "Merging…" : "Verify & Merge →"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {fb && (
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ fontSize: 12, color: fb.ok ? theme.ok : theme.err }}>
+                        {fb.ok ? `✓ ${fb.detail || "Merged & verified"}` : `✗ ${fb.error || "Merge conflict"}`}
+                      </Text>
+                      {!fb.ok && fb.conflict_files.length > 0 && onFixInThread && (
+                        <Pressable
+                          style={[styles.fixBtn, { borderColor: theme.accent }]}
+                          onPress={() =>
+                            onFixInThread(
+                              selectedWs,
+                              `Merge branch \`${wt.branch}\` into base in \`${activeDir}\` and resolve conflicts in: ${fb.conflict_files.join(", ")}. Then verify tests pass.`,
+                            )
+                          }
+                        >
+                          <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
+                            ✦ Resolve conflicts with AI →
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+            {(radar?.worktrees.length ?? 0) === 0 && !loading && (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                No isolated worktree threads active in /{selectedWs}.
               </Text>
             )}
           </View>

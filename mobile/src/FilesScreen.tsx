@@ -34,6 +34,12 @@ export function FilesScreen({
   const { theme } = useTheme();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(projectList[0] || "main");
+
+  useEffect(() => {
+    if (projectList.length > 0 && !projectList.includes(selectedWs)) {
+      setSelectedWs(projectList[0]);
+    }
+  }, [workspaces.join(","), selectedWs]);
   const [overrideDir, setOverrideDir] = useState<string | null>(initialDir || null);
   const [tree, setTree] = useState<FileTreeEntry[]>([]);
   const [filter, setFilter] = useState("");
