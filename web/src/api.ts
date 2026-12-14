@@ -14,7 +14,6 @@ import type {
   ConnectionsListResponse,
   ConnectionTestResponse,
   CreateProjectResponse,
-  DiscoveredProject,
   DiscoveryResponse,
   ProjectDiscoverResponse,
   FileReadResponse,

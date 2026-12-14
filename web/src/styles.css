@@ -276,61 +276,12 @@ select {
   color: var(--text);
 }
 
-.ws-chevron {
-  font-size: 10px;
-  color: var(--text-dim);
-}
-
 .ws-popover {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
   width: 244px;
   z-index: 60;
-}
-
-.ws-popover-label {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-dim);
-  padding: 0 4px;
-}
-
-.ws-popover-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ws-pop-item {
-  width: 100%;
-  border: none;
-  background: transparent;
-  border-radius: 7px;
-  padding: 6px 8px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--text-soft);
-  cursor: pointer;
-}
-
-.ws-pop-item:hover {
-  background: rgba(255, 255, 255, 0.055);
-  color: var(--text);
-}
-
-.ws-pop-item.active {
-  background: rgba(125, 211, 252, 0.11);
-  color: var(--accent);
-}
-
-.ws-pop-count {
-  font-size: 10.5px;
-  color: var(--text-dim);
 }
 
 .ws-create-form {
@@ -492,33 +443,6 @@ select {
 .ws-dot-add:hover {
   border-color: rgba(125, 211, 252, 0.45);
   color: var(--accent);
-}
-
-.ws-dot-tip {
-  position: absolute;
-  left: 20px;
-  white-space: nowrap;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-strong);
-  background: rgba(17, 19, 24, 0.94);
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text);
-  opacity: 0;
-  pointer-events: none;
-  transform: translateX(-4px);
-  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
-}
-
-.ws-dot-tip small {
-  color: var(--text-dim);
-  margin-left: 4px;
-}
-
-.ws-dot-btn:hover .ws-dot-tip {
-  opacity: 1;
-  transform: translateX(0);
 }
 
 /* Single-Thread Zen Focus Mode (Alt+F) */
@@ -870,14 +794,6 @@ select {
 }
 [data-reading-width="wide"] {
   --reading-max-w: 1040px;
-}
-.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .stream-inner-col,
-.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .strip-composer-wrap,
-.niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .ribbon-inner-row {
-  max-width: var(--reading-max-w, 768px);
-  width: 100%;
-  margin-left: auto;
-  margin-right: auto;
 }
 
 /* Niri column gaps setting (`data-gaps`) */
@@ -1619,11 +1535,6 @@ button.msg-att-chip:hover,
 }
 
 /* Collapsible Tool / Thought Activity */
-.activity-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 
 .activity-toggle {
   align-self: flex-start;
@@ -1652,38 +1563,6 @@ button.msg-att-chip:hover,
 
 .caret.open {
   transform: rotate(90deg);
-}
-
-.activity-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: rgba(0, 0, 0, 0.22);
-}
-
-.activity-row {
-  display: flex;
-  gap: 8px;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.activity-kind {
-  color: var(--accent-indigo);
-  flex-shrink: 0;
-  min-width: 52px;
-}
-
-.activity-row.kind-thought .activity-kind {
-  color: var(--accent);
-}
-
-.activity-text {
-  color: var(--text-soft);
-  word-break: break-word;
 }
 
 /* Inline Approval Gate Card */
@@ -2171,39 +2050,6 @@ button.msg-att-chip:hover,
   background: transparent !important;
 }
 
-.draft-hero {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.draft-hero h2 {
-  margin: 0;
-  font-size: 18px;
-  letter-spacing: -0.02em;
-}
-
-.draft-hero p {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.draft-section-label {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-dim);
-  margin-bottom: -10px;
-}
-
-.draft-presets {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 .preset-chip {
   padding: 10px 12px;
   border-radius: 10px;
@@ -2232,35 +2078,6 @@ button.msg-att-chip:hover,
 .preset-chip span {
   font-size: 11px;
   color: var(--text-muted);
-}
-
-.draft-providers {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.prov-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.02);
-  font-size: 12px;
-  color: var(--text-soft);
-  cursor: pointer;
-}
-
-.prov-pill.active {
-  border-color: rgba(125, 211, 252, 0.5);
-  background: rgba(125, 211, 252, 0.1);
-  color: var(--text);
-}
-
-.prov-pill.dim {
-  opacity: 0.45;
 }
 
 /* Command Palette & DCF Lab Modal */
@@ -2531,12 +2348,6 @@ button.msg-att-chip:hover,
   font-family: var(--mono);
   font-size: 12.5px;
   white-space: pre-wrap;
-}
-
-.loading-pane {
-  display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
 .strip-empty {
@@ -3669,30 +3480,6 @@ button.msg-att-chip:hover,
   white-space: nowrap;
 }
 
-.mp-custom-row {
-  display: flex;
-  gap: 5px;
-  padding: 3px 2px 1px;
-}
-
-.mp-custom-input {
-  flex: 1;
-  min-width: 0;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: rgba(8, 9, 12, 0.72);
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 11px;
-  outline: none;
-}
-
-.mp-custom-input:focus {
-  border-color: rgba(125, 211, 252, 0.45);
-}
-
 /* Workspace popover extra folder field */
 .ws-create-form.col {
   flex-direction: column;
@@ -3779,16 +3566,6 @@ button.msg-att-chip:hover,
   font-weight: 540;
 }
 
-.settings-foot-meta {
-  padding: 8px 10px 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-  display: flex;
-  justify-content: space-between;
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--text-dim);
-}
-
 .settings-body {
   min-width: 0;
   min-height: 0;
@@ -3812,29 +3589,6 @@ button.msg-att-chip:hover,
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.settings-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.settings-ws-row {
-  display: grid;
-  grid-template-columns: auto 105px 1fr;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.02);
-}
-
-.ws-order-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
 }
 
 .ws-ord-btn {
@@ -3888,13 +3642,6 @@ button.msg-att-chip:hover,
   opacity: 1;
 }
 
-.settings-ws-name {
-  font-family: var(--mono);
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
 .settings-path-input {
   flex: 1;
   min-width: 0;
@@ -3916,14 +3663,6 @@ button.msg-att-chip:hover,
 
 .settings-path-input:focus {
   border-color: rgba(125, 211, 252, 0.45);
-}
-
-.settings-add-ws {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
 }
 
 .settings-prov-grid {
@@ -3958,26 +3697,6 @@ button.msg-att-chip:hover,
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--text-muted);
-}
-
-.settings-config-wrap {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.settings-dcf-editor {
-  flex: 1;
-  min-height: 0;
-  resize: none;
-}
-
-.settings-config-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .keys-grid {
@@ -4470,15 +4189,6 @@ button.msg-att-chip:hover,
   flex-shrink: 0;
 }
 
-.subagent-activity {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.24);
-}
-
 .subagent-output {
   font-size: 13px;
 }
@@ -4796,23 +4506,6 @@ button.msg-att-chip:hover,
   background: rgba(125, 211, 252, 0.16);
   color: var(--accent);
   font-weight: 560;
-}
-
-.vcs-tools-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.vcs-tools-grid .settings-prov-card {
-  min-width: 0;
-  overflow: hidden;
-}
-
-.vcs-tools-grid .settings-prov-detail {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .conn-filter-bar {
@@ -5898,64 +5591,6 @@ button.conn-badge.clickable:hover {
   white-space: nowrap;
 }
 
-.discovery-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.discovery-card {
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.02);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
-
-.discovery-card.missing {
-  opacity: 0.62;
-}
-
-.discovery-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.discovery-top strong {
-  font-size: 12.5px;
-  font-weight: 580;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.discovery-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.discovery-path {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--text-dim);
-}
-
-.discovery-update-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-top: 3px;
-  border-top: 1px solid rgba(255, 255, 255, 0.045);
-}
-
 /* ============================================================
    FLAGSHIP SLEEK POLISH — MENUS, POPOVERS, SETTINGS & SWITCHES
    ============================================================ */
@@ -6117,10 +5752,6 @@ button.conn-badge.clickable:hover {
 .discovery-card:hover {
   border-color: rgba(255, 255, 255, 0.11);
   background: rgba(255, 255, 255, 0.03);
-}
-
-.discovery-card {
-  padding: 11px 13px;
 }
 
 /* Monochrome-crisp elevated primary button (Linear / Vercel style) */
@@ -7558,12 +7189,6 @@ kbd {
   color: var(--text-dim);
 }
 
-.usage-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .usage-bar-row {
   display: flex;
   flex-direction: column;
@@ -7979,29 +7604,6 @@ kbd {
 
 .voice-btn.transcribing {
   color: var(--accent);
-}
-
-.voice-bars {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 11px;
-}
-
-.voice-bars span {
-  width: 2px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--err);
-  animation: voiceWave 750ms ease-in-out infinite;
-}
-
-.voice-bars span:nth-child(2) {
-  animation-delay: 140ms;
-}
-
-.voice-bars span:nth-child(3) {
-  animation-delay: 280ms;
 }
 
 @keyframes voiceWave {
@@ -9761,7 +9363,6 @@ kbd {
   background: rgba(16, 185, 129, 0.1);
 }
 
-
 /* ============================================================
    Import from Other Apps Modal
    ============================================================ */
@@ -10257,7 +9858,6 @@ kbd {
   color: var(--text-muted);
 }
 
-
 /* ============================================================
    Duet Connect — Phone Pairing & Live Sync Modal
    ============================================================ */
@@ -10510,7 +10110,6 @@ kbd {
   padding: 0 10px 10px;
 }
 
-
 /* ============================================================
    Verify Loop Card, Project Rules Pill & Context Budget Gauge
    ============================================================ */
@@ -10641,7 +10240,6 @@ kbd {
 .ctx-txt-err {
   color: #fca5a5;
 }
-
 
 /* ============================================================
    Global System Instructions Card (Settings -> General)
@@ -10838,7 +10436,6 @@ kbd {
   border-color: rgba(15, 23, 42, 0.12);
   background: rgba(15, 23, 42, 0.05);
 }
-
 
 /* ============================================================
    OPEN THREAD QUICK-SWITCHER MODAL & IMPORT OPEN BUTTONS
@@ -11436,7 +11033,6 @@ kbd {
     display: none;
   }
 }
-
 
 /* ============================================================
    CODEX-STYLE VOICE MODE (LIVE EQUALIZER WAVEFORM BAR)

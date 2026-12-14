@@ -140,9 +140,15 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   createEffect(
+    () => props.dir,
+    () => {
+      void loadTree();
+    },
+  );
+
+  createEffect(
     () => ({ dir: props.dir, path: props.initialPath ?? "", line: props.initialLine ?? 0 }),
     ({ path, line }) => {
-      void loadTree();
       if (path) {
         void openFile(path, line);
       }

@@ -203,7 +203,7 @@ export function findKeybindConflicts(map: KeybindMap): Map<string, KeybindAction
     else buckets.set(norm, [def.id]);
   }
   const conflicts = new Map<string, KeybindActionId[]>();
-  for (const [k, ids] of buckets) {
+  for (const ids of buckets.values()) {
     if (ids.length > 1) {
       for (const id of ids) conflicts.set(id, ids.filter((x) => x !== id));
     }

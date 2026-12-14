@@ -752,7 +752,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
   const [shipCommitMsg, setShipCommitMsg] = createSignal("");
   const [shipPrTitle, setShipPrTitle] = createSignal("");
-  const [shipPrBody, setShipPrBody] = createSignal("");
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
@@ -797,8 +796,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
-
-  const modelChoices = createMemo(() => MODEL_PRESETS[composerProvider()] ?? [""]);
 
   createEffect(
     () => {
@@ -1213,7 +1210,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       const res = await api.vcsPrCreate({
         cwd: dir,
         title,
-        body: shipPrBody().trim(),
+        body: "",
         draft: shipPrDraft(),
       });
       if (res.ok) {

@@ -411,7 +411,6 @@ export function ImportModal(props: ImportModalProps) {
     const data = scan();
     if (!data) return;
     const pMap = selectedProjectPaths();
-    const tMap = selectedThreadRefs();
     const mMap = selectedMcpKeys();
 
     // 1. Collect selected projects (deduplicated by path) + auto-include projects for selected threads

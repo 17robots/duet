@@ -975,15 +975,6 @@ export function App() {
     return s;
   });
 
-  const activeWsOffStripCount = createMemo(() => {
-    const open = activeWsOpenRunIds();
-    let cnt = 0;
-    for (const r of activeWsRuns()) {
-      if (!open.has(r.id)) cnt += 1;
-    }
-    return cnt;
-  });
-
   const filteredWsLibraryRuns = createMemo(() => {
     const q = wsLibraryQuery().trim().toLowerCase();
     const list = activeWsRuns();
@@ -1398,9 +1389,54 @@ export function App() {
     }
   };
 
+  /** Splits an absolute or relative clicked file path into a safe (dir, relPath) pair for FilesPane. */
+  const resolveFileOpenTarget = (rawPath: string, fallbackDir: string): { dir: string; path: string } => {
+    const cleanFallback = (fallbackDir || ".").replace(/\/+$/, "") || ".";
+    if (!rawPath.startsWith("/")) {
+      return { dir: cleanFallback, path: rawPath.replace(/^\.\//, "") };
+    }
+    const candidates: string[] = [];
+    if (cleanFallback.startsWith("/")) candidates.push(cleanFallback);
+    for (const d of Object.values(workspaceDirs())) {
+      const norm = (d || "").trim().replace(/\/+$/, "");
+      if (norm.startsWith("/") && !candidates.includes(norm)) candidates.push(norm);
+    }
+    // Longest matching directory prefix wins (e.g. /home/user/17robots/duet over /home/user/17robots)
+    candidates.sort((a, b) => b.length - a.length);
+    for (const root of candidates) {
+      if (rawPath.startsWith(`${root}/`)) {
+        return { dir: root, path: rawPath.slice(root.length + 1) };
+      }
+    }
+    const lastSlash = rawPath.lastIndexOf("/");
+    if (lastSlash > 0) {
+      return { dir: rawPath.slice(0, lastSlash), path: rawPath.slice(lastSlash + 1) };
+    }
+    return { dir: "/", path: rawPath.slice(1) };
+  };
+
   const spawnFilesColumn = (ws = activeWorkspace(), dir?: string, initialPath = "", initialLine = 0) => {
     ensureWorkspaceRegistered(ws);
     const resolvedDir = (dir ?? workspaceDirOf(ws)) || ".";
+    // Reuse an already-open Files pane in this workspace if it points to the same root directory
+    if (initialPath) {
+      const existingCols = columnsByWs()[ws] ?? [];
+      const curMap = filesPanesMap();
+      for (const col of existingCols) {
+        const hitIdx = col.runIds.findIndex(
+          (id) => id.startsWith("files-") && curMap[id]?.dir === resolvedDir,
+        );
+        if (hitIdx >= 0) {
+          const hitId = col.runIds[hitIdx];
+          setFilesPanesMap((prev) => ({
+            ...prev,
+            [hitId]: { dir: resolvedDir, path: initialPath, line: initialLine || undefined },
+          }));
+          focusPane(col.id, hitIdx, ws);
+          return;
+        }
+      }
+    }
     const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setFilesPanesMap((prev) => ({
@@ -4961,8 +4997,9 @@ export function App() {
                     }
                     onOpenFileRef={(path, line) => {
                       setZenFocusMode(false);
-                      const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
-                      spawnFilesColumn(ws(), dir, path, line ?? 0);
+                      const fallback = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
+                      const target = resolveFileOpenTarget(path, fallback);
+                      spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
                     }}
                     onOpenProjectFiles={(dir) => {
                       setZenFocusMode(false);

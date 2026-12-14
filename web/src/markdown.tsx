@@ -117,6 +117,62 @@ function splitSegments(source: string): Segment[] {
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
 
+/** Parses a markdown link href pointing to a local file (file://, /abs/path, or rel/file.ext) into { path, line }. */
+function parseLocalFileHref(rawHref: string): { path: string; line: string } | null {
+  const href = rawHref.trim();
+  if (!href) return null;
+  if (/^(?:https?|mailto|tel|data|javascript|blob):/i.test(href)) return null;
+  if (href.startsWith("#") || href.startsWith("//") || href.startsWith("/api/")) return null;
+
+  let decoded = href;
+  try {
+    decoded = decodeURIComponent(href);
+  } catch {
+    // Keep raw href if malformed percent-encoding
+  }
+
+  let isFileScheme = false;
+  if (/^file:\/\//i.test(decoded)) {
+    isFileScheme = true;
+    decoded = decoded.replace(/^file:\/\//i, "");
+    // Handle file://localhost/path
+    if (decoded.startsWith("localhost/")) decoded = decoded.slice("localhost".length);
+  }
+
+  let line = "";
+  const hashLine = decoded.match(/#L(\d+)(?:-L?\d+)?$/i);
+  if (hashLine) {
+    line = hashLine[1];
+    decoded = decoded.slice(0, -hashLine[0].length);
+  } else {
+    const hashIdx = decoded.indexOf("#");
+    if (hashIdx >= 0) decoded = decoded.slice(0, hashIdx);
+  }
+
+  const colonLine = decoded.match(/:(\d+)(?:-\d+)?(?::\d+)?$/);
+  if (colonLine) {
+    if (!line) line = colonLine[1];
+    decoded = decoded.slice(0, -colonLine[0].length);
+  }
+
+  if (!decoded) return null;
+  if (isFileScheme || decoded.startsWith("/")) {
+    return { path: decoded, line };
+  }
+  if (FILE_REF_RE.test(decoded)) {
+    return { path: decoded, line };
+  }
+  return null;
+}
+
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 const MAX_PROSE_CACHE = 600;
 const proseHtmlCache = new Map<string, string>();
 
@@ -128,16 +184,32 @@ function renderProseHtml(md: string, linkifyFiles: boolean): string {
     proseHtmlCache.set(key, cached);
     return cached;
   }
-  const raw = marked.parse(md, { async: false }) as string;
+  let raw = marked.parse(md, { async: false }) as string;
+  // Convert markdown file links ([store.dyn](file:///...), [App.tsx:42](/abs/App.tsx:42)) BEFORE DOMPurify
+  // strips non-http(s) file:// hrefs, turning them into clickable Files-pane buttons.
+  if (linkifyFiles) {
+    raw = raw.replace(
+      /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
+      (full, href: string, inner: string) => {
+        const parsed = parseLocalFileHref(href);
+        if (!parsed) return full;
+        const safePath = escapeHtmlAttr(parsed.path);
+        const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
+        const lineSuffix = parsed.line ? `:${parsed.line}` : "";
+        const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
+        return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${lineSuffix} in Files pane">${cleanInner}</button>`;
+      },
+    );
+  }
   let html = DOMPurify.sanitize(raw, {
-    ADD_ATTR: ["target", "rel", "type", "checked", "disabled"],
+    ADD_ATTR: ["target", "rel", "type", "checked", "disabled", "data-file-path", "data-file-line"],
   });
   if (linkifyFiles) {
     html = html.replace(/<code>([^<]+)<\/code>/g, (full, inner: string) => {
       const trimmed = inner.trim();
       const m = trimmed.match(FILE_REF_RE);
       if (!m) return full;
-      const safePath = m[1].replace(/"/g, "");
+      const safePath = escapeHtmlAttr(m[1]);
       const lineAttr = m[2] ? ` data-file-line="${m[2]}"` : "";
       return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
     });

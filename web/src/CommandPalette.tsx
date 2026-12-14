@@ -152,7 +152,6 @@ export interface CommandPaletteProps {
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [searchHits, setSearchHits] = createSignal<RunSearchHit[]>([]);
-  const [searching, setSearching] = createSignal(false);
   const [labLanguages, setLabLanguages] = createSignal<LabLanguageInfo[]>([]);
   const [activeLang, setActiveLang] = createSignal("dyn");
   const [sources, setSources] = createSignal<Record<string, string>>({ ...LAB_STARTERS });
@@ -177,18 +176,15 @@ export function CommandPalette(props: CommandPaletteProps) {
     ({ open, q }) => {
       if (!open || q.length < 2) {
         setSearchHits([]);
-        setSearching(false);
         return;
       }
-      setSearching(true);
       const timer = window.setTimeout(() => {
         void api
           .searchRuns(q)
           .then((hits) => {
             if (query().trim() === q) setSearchHits(hits);
           })
-          .catch(() => setSearchHits([]))
-          .finally(() => setSearching(false));
+          .catch(() => setSearchHits([]));
       }, 170);
       return () => window.clearTimeout(timer);
     },

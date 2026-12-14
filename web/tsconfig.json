@@ -4,6 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
+    "noUnusedLocals": true,
     "jsx": "preserve",
     "jsxImportSource": "@solidjs/web",
     "types": ["vite/client"],
