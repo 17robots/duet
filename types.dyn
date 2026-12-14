@@ -1252,3 +1252,80 @@ struct CreatePromptRequest {
 struct AnswerPromptRequest {
   response_json: []const u8,
 }
+
+// ============================================================
+// HTML PREVIEW (HEADLESS SELF-CHECK) & SHARED BROWSER AUTOMATION
+// ============================================================
+struct HtmlPreviewRequest {
+  path: []const u8,
+  html: []const u8,
+  width: i64,
+  appearance: []const u8,
+}
+
+struct HtmlPreviewResponse {
+  ok: bool,
+  width: i64,
+  content_height: i64,
+  screenshot_path: []const u8,
+  screenshot_url: []const u8,
+  console_json: []const u8,
+  error: []const u8,
+}
+
+struct BrowserCommandRequest {
+  action: []const u8,
+  url: []const u8,
+  target: []const u8,
+  value: []const u8,
+  expression: []const u8,
+}
+
+struct BrowserCommandResponse {
+  ok: bool,
+  running: bool,
+  url: []const u8,
+  title: []const u8,
+  elements: []const u8,
+  text: []const u8,
+  value_json: []const u8,
+  screenshot_path: []const u8,
+  screenshot_url: []const u8,
+  error: []const u8,
+}
+
+// ============================================================
+// PR REVIEW DEPTH — VIEWED TRACKING & CI CHECKS / RERUN
+// ============================================================
+struct PrViewedToggleRequest {
+  dir: []const u8,
+  path: []const u8,
+  viewed: bool,
+}
+
+struct PrViewedFilesResponse {
+  pr_number: []const u8,
+  files: [][]const u8,
+}
+
+struct PrCheckItem {
+  name: []const u8,
+  state: []const u8,
+  bucket: []const u8,
+  workflow: []const u8,
+  link: []const u8,
+}
+
+struct PrChecksResponse {
+  ok: bool,
+  pr_number: []const u8,
+  checks: []PrCheckItem,
+  failed_logs: []const u8,
+  error: []const u8,
+}
+
+struct PrRerunResponse {
+  ok: bool,
+  message: []const u8,
+  error: []const u8,
+}

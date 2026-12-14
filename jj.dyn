@@ -511,11 +511,27 @@ fn marshal_json_str(arena: *mem.Arena, s: []const u8, fallback: []const u8) []co
   return res
 }
 
-// Writes enabled MCP connections to `.duet/mcp-runtime.json` so CLI agents (e.g. Claude `--mcp-config`)
-// automatically inherit user-configured MCP servers.
+fn resolve_duet_binary_path(arena: *mem.Arena) []const u8 {
+  // Prefer the built duet binary inside the repo or on PATH
+  cwd := cu_resolve_abs_cwd(arena)
+  if cwd.len > 0 {
+    cand := strings.format(arena, "{}/build/duet", trim_trailing_slash(cwd))
+    if fs.exists(cand) { return cand }
+  }
+  if fs.exists("build/duet") { return "build/duet" }
+  empty_b: []u8
+  found := process.find_executable(arena, "duet") catch { break empty_b }
+  if found.len > 0 { return found }
+  return ""
+}
+
+// Writes built-in Duet Host MCP server + enabled user MCP connections to `.duet/mcp-runtime.json`
+// so CLI agents (e.g. Claude `--mcp-config`) automatically get native `duet` tools.
 fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
   conns := list_connections(eng, arena)
+  duet_bin := resolve_duet_binary_path(arena)
   mcp_count: usize = 0
+  if duet_bin.len > 0 { mcp_count += 1 }
   for c in conns {
     if c.enabled && bytes.equal(c.kind, "mcp") { mcp_count += 1 }
   }
@@ -525,6 +541,12 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
   b := strings.make_builder(arena, 1024)
   strings.push(&b, `{"mcpServers":{`)
   first := true
+  if duet_bin.len > 0 {
+    first = false
+    strings.push(&b, `"duet":{"command":`)
+    strings.push(&b, marshal_json_str(arena, duet_bin, `"duet"`))
+    strings.push(&b, `,"args":["mcp"]}`)
+  }
   for c in conns {
     if !c.enabled || !bytes.equal(c.kind, "mcp") { continue }
     if !first { strings.push(&b, ",") }

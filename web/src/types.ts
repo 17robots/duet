@@ -161,6 +161,56 @@ export interface HtmlRenderEventPayload {
   height?: number;
 }
 
+export interface HtmlPreviewResponse {
+  ok: boolean;
+  width: number;
+  content_height: number;
+  screenshot_path: string;
+  screenshot_url: string;
+  console_json: string;
+  error?: string;
+}
+
+export interface BrowserCommandResponse {
+  ok: boolean;
+  running: boolean;
+  url: string;
+  title: string;
+  elements: string;
+  text: string;
+  value_json: string;
+  screenshot_path: string;
+  screenshot_url: string;
+  error?: string;
+}
+
+export interface PrViewedFilesResponse {
+  pr_number: string;
+  files: string[];
+}
+
+export interface PrCheckItem {
+  name: string;
+  state: string;
+  bucket: string;
+  workflow: string;
+  link: string;
+}
+
+export interface PrChecksResponse {
+  ok: boolean;
+  pr_number: string;
+  checks: PrCheckItem[];
+  failed_logs: string;
+  error?: string;
+}
+
+export interface PrRerunResponse {
+  ok: boolean;
+  message: string;
+  error?: string;
+}
+
 export interface RunDetailResponse {
   run: RunRecord;
   steps: StepRecord[];

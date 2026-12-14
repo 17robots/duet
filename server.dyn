@@ -500,6 +500,99 @@ fn api_prs_detail(response: *http.Response, request: *const http.Request, app: *
   try send_json_value<PrDetailResponse>(response, 200, res)
 }
 
+fn api_prs_viewed_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  number := try http.param(request, "number")
+  files := list_pr_viewed_files_db(app.eng, arena, dir, number)
+  try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+    pr_number: number,
+    files: files,
+  })
+}
+
+fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  number := try http.param(request, "number")
+  req := json.unmarshal<PrViewedToggleRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  dir := req.dir
+  if dir.len == 0 { dir = "." }
+  if req.path.len > 0 {
+    set_pr_file_viewed_db(app.eng, dir, number, req.path, req.viewed)
+  }
+  files := list_pr_viewed_files_db(app.eng, arena, dir, number)
+  try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+    pr_number: number,
+    files: files,
+  })
+}
+
+fn api_prs_checks(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  number := try http.param(request, "number")
+  res := get_pr_checks(arena, dir, number)
+  try send_json_value<PrChecksResponse>(response, 200, res)
+}
+
+fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  number := try http.param(request, "number")
+  res := rerun_pr_failed_checks(arena, dir, number)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<PrRerunResponse>(response, st, res)
+}
+
+fn api_html_preview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<HtmlPreviewRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_html_preview(arena, &req)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<HtmlPreviewResponse>(response, st, res)
+}
+
+fn api_browser_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = request
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := BrowserCommandRequest{ action: "status" }
+  res := run_browser_command(app.eng, arena, &req)
+  try send_json_value<BrowserCommandResponse>(response, 200, res)
+}
+
+fn api_browser_command(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<BrowserCommandRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := run_browser_command(app.eng, arena, &req)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<BrowserCommandResponse>(response, st, res)
+}
+
 fn api_lab_languages(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2071,10 +2164,17 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [112]http.Route<ServerApp> = [
+  routes: [119]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
+    http.post<ServerApp>("/api/html/preview", api_html_preview),
+    http.get<ServerApp>("/api/browser/status", api_browser_status),
+    http.post<ServerApp>("/api/browser/command", api_browser_command),
+    http.get<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_get),
+    http.post<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_set),
+    http.get<ServerApp>("/api/prs/:number/checks", api_prs_checks),
+    http.post<ServerApp>("/api/prs/:number/rerun", api_prs_rerun),
     http.post<ServerApp>("/api/runs/:id/html-render", api_run_html_render),
     http.get<ServerApp>("/api/runs/:id/prompts", api_run_prompts_list),
     http.post<ServerApp>("/api/runs/:id/prompts", api_run_prompts_create),

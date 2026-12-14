@@ -1,0 +1,265 @@
+// Shared Browser Automation Bridge (`preview_*`) + Headless `html_preview` Self-Check
+// Wraps `scripts/duet-browser.mjs` (zero-dependency CDP controller) so both Duet's HTTP API
+// and the native `duet mcp` server share one live browser session synced to PreviewPane.
+
+use "core/bytes"
+use "core/parse"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+
+fn find_js_runtime(arena: *mem.Arena) []const u8 {
+  cands: [2][]const u8 = ["node", "bun"]
+  for c in cands {
+    empty_b: []u8
+    exe := process.find_executable(arena, c) catch { break empty_b }
+    if exe.len > 0 { return exe }
+  }
+  return ""
+}
+
+fn find_browser_script(arena: *mem.Arena) []const u8 {
+  if fs.exists("scripts/duet-browser.mjs") {
+    return "scripts/duet-browser.mjs"
+  }
+  cwd := cu_resolve_abs_cwd(arena)
+  if cwd.len > 0 {
+    p := strings.format(arena, "{}/scripts/duet-browser.mjs", trim_trailing_slash(cwd))
+    if fs.exists(p) { return p }
+  }
+  return "scripts/duet-browser.mjs"
+}
+
+fn run_browser_script(arena: *mem.Arena, extra_args: [][]const u8) []const u8 {
+  rt := find_js_runtime(arena)
+  if rt.len == 0 {
+    return `{"ok":false,"error":"Neither bun nor node found on PATH"}`
+  }
+  script := find_browser_script(arena)
+  if !fs.exists(script) {
+    return `{"ok":false,"error":"scripts/duet-browser.mjs not found"}`
+  }
+  argv_buf: [24][]const u8
+  argc: usize = 0
+  argv_buf[argc] = rt
+  argc += 1
+  argv_buf[argc] = script
+  argc += 1
+  for a in extra_args {
+    if argc < argv_buf.len {
+      argv_buf[argc] = a
+      argc += 1
+    }
+  }
+  res := run_lab_cmd(arena, rt, argv_buf[..argc], ".") catch {
+    return `{"ok":false,"error":"Failed executing browser bridge script"}`
+  }
+  out := bytes.trim(res.output)
+  if out.len == 0 {
+    err_txt := bytes.trim(res.errors)
+    if err_txt.len == 0 { err_txt = "Empty browser bridge output" }
+    return strings.format(arena, `{{"ok":false,"error":{}}}`, marshal_json_str(arena, err_txt, `"error"`))
+  }
+  return out
+}
+
+fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPreviewResponse {
+  html_src := req.html
+  if html_src.len == 0 && req.path.len > 0 {
+    html_src = fs.read_all(arena, req.path, 2 * mem.MiB) catch {
+      return HtmlPreviewResponse{
+        ok: false,
+        error: strings.format(arena, "Could not read HTML file: {}", req.path),
+      }
+    }
+  }
+  if bytes.trim(html_src).len == 0 {
+    return HtmlPreviewResponse{ ok: false, error: "Either html or path is required" }
+  }
+
+  fs.make_directory_all(".duet/uploads") catch {}
+  ts := unix_ms()
+  tmp_html := strings.format(arena, ".duet/uploads/_preview_src_{}.html", ts)
+  png_name := strings.format(arena, "html_preview_{}.png", ts)
+  png_path := strings.format(arena, ".duet/uploads/{}", png_name)
+  fs.write_all(tmp_html, html_src) catch {
+    return HtmlPreviewResponse{ ok: false, error: "Failed writing temp HTML preview file" }
+  }
+  defer fs.remove(tmp_html) catch {}
+
+  w := req.width
+  if w < 240 { w = 728 }
+  if w > 1600 { w = 1600 }
+  app_mode := req.appearance
+  if !bytes.equal(app_mode, "light") { app_mode = "dark" }
+
+  args: [9][]const u8 = [
+    "html-preview",
+    "--html-file",
+    tmp_html,
+    "--out",
+    png_path,
+    "--width",
+    strings.format(arena, "{}", w),
+    "--appearance",
+    app_mode,
+  ]
+  raw := run_browser_script(arena, args[..])
+  root := json.parse(arena, raw) catch {
+    return HtmlPreviewResponse{ ok: false, error: raw }
+  }
+  ok_v := json.object_get(root, "ok")
+  if ok_v == nil || ok_v.kind != .Bool || !ok_v.boolean {
+    return HtmlPreviewResponse{ ok: false, error: json_str(root, "error") }
+  }
+  ch: i64 = 480
+  ch_v := json.object_get(root, "contentHeight")
+  if ch_v != nil && ch_v.text.len > 0 {
+    ch = parse.value<i64>(ch_v.text) catch 480
+  }
+  cons_val := json.object_get(root, "consoleMessages")
+  cons_json: []const u8 = "[]"
+  if cons_val != nil && cons_val.kind != .Missing {
+    cons_json = json_value_to_string(arena, cons_val)
+  }
+  abs_cwd := cu_resolve_abs_cwd(arena)
+  abs_png := png_path
+  if abs_cwd.len > 0 {
+    abs_png = strings.format(arena, "{}/{}", trim_trailing_slash(abs_cwd), png_path)
+  }
+  return HtmlPreviewResponse{
+    ok: true,
+    width: w,
+    content_height: ch,
+    screenshot_path: abs_png,
+    screenshot_url: strings.format(arena, "/api/uploads/{}", png_name),
+    console_json: cons_json,
+    error: "",
+  }
+}
+
+fn broadcast_browser_update(eng: *Engine, arena: *mem.Arena, url: []const u8, title: []const u8, shot_url: []const u8) {
+  payload := strings.format(
+    arena,
+    `{{"url":{},"title":{},"screenshot_url":{},"ts":{}}}`,
+    marshal_json_str(arena, url, `""`),
+    marshal_json_str(arena, title, `""`),
+    marshal_json_str(arena, shot_url, `""`),
+    unix_ms(),
+  )
+  emit_event(eng, "", "", "browser_updated", payload)
+}
+
+fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserCommandRequest) BrowserCommandResponse {
+  cmd := bytes.trim(req.action)
+  if cmd.len == 0 { cmd = "status" }
+
+  fs.make_directory_all(".duet/uploads") catch {}
+  shot_name := strings.format(arena, "browser_{}.png", unix_ms())
+  shot_rel := strings.format(arena, ".duet/uploads/{}", shot_name)
+  shot_url: []const u8 = ""
+
+  argv: [12][]const u8
+  argc: usize = 0
+  argv[argc] = cmd
+  argc += 1
+
+  if bytes.equal(cmd, "open") {
+    argv[argc] = "--url"
+    argc += 1
+    argv[argc] = req.url
+    argc += 1
+    argv[argc] = "--out"
+    argc += 1
+    argv[argc] = shot_rel
+    argc += 1
+    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+  } else if bytes.equal(cmd, "click") || bytes.equal(cmd, "fill") {
+    argv[argc] = "--target"
+    argc += 1
+    argv[argc] = req.target
+    argc += 1
+    if bytes.equal(cmd, "fill") {
+      argv[argc] = "--value"
+      argc += 1
+      argv[argc] = req.value
+      argc += 1
+    }
+    argv[argc] = "--out"
+    argc += 1
+    argv[argc] = shot_rel
+    argc += 1
+    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+  } else if bytes.equal(cmd, "press") {
+    argv[argc] = "--key"
+    argc += 1
+    argv[argc] = req.value
+    argc += 1
+    argv[argc] = "--out"
+    argc += 1
+    argv[argc] = shot_rel
+    argc += 1
+    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+  } else if bytes.equal(cmd, "evaluate") {
+    argv[argc] = "--expr"
+    argc += 1
+    argv[argc] = req.expression
+    argc += 1
+  } else if bytes.equal(cmd, "screenshot") {
+    argv[argc] = "--out"
+    argc += 1
+    argv[argc] = shot_rel
+    argc += 1
+    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+  }
+
+  raw := run_browser_script(arena, argv[..argc])
+  root := json.parse(arena, raw) catch {
+    return BrowserCommandResponse{ ok: false, error: raw }
+  }
+  ok_v := json.object_get(root, "ok")
+  is_ok := ok_v != nil && ok_v.kind == .Bool && ok_v.boolean
+  url := json_str(root, "url")
+  title := json_str(root, "title")
+  elems := json_str(root, "elements")
+  txt := json_str(root, "text")
+  err_msg := json_str(root, "error")
+  val_node := json.object_get(root, "value")
+  val_json: []const u8 = ""
+  if val_node != nil && val_node.kind != .Missing {
+    val_json = json_value_to_string(arena, val_node)
+  }
+  run_v := json.object_get(root, "running")
+  is_running := run_v != nil && run_v.kind == .Bool && run_v.boolean
+  if !is_running && is_ok && url.len > 0 { is_running = true }
+
+  abs_png: []const u8 = ""
+  if shot_url.len > 0 && fs.exists(shot_rel) {
+    abs_cwd := cu_resolve_abs_cwd(arena)
+    if abs_cwd.len > 0 {
+      abs_png = strings.format(arena, "{}/{}", trim_trailing_slash(abs_cwd), shot_rel)
+    } else {
+      abs_png = shot_rel
+    }
+    if eng != nil && is_ok {
+      broadcast_browser_update(eng, arena, url, title, shot_url)
+    }
+  } else {
+    shot_url = ""
+  }
+
+  return BrowserCommandResponse{
+    ok: is_ok,
+    running: is_running,
+    url: url,
+    title: title,
+    elements: elems,
+    text: txt,
+    value_json: val_json,
+    screenshot_path: abs_png,
+    screenshot_url: shot_url,
+    error: err_msg,
+  }
+}

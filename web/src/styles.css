@@ -5131,7 +5131,6 @@ button.conn-badge.clickable:hover {
 }
 
 [data-motion="smooth"] .t3-think-drawer,
-[data-motion="smooth"] .t3-live-peek,
 [data-motion="smooth"] .subagent-body,
 [data-motion="smooth"] .turn-diff-box,
 [data-motion="smooth"] .cu-tray,
@@ -10869,6 +10868,229 @@ kbd {
 .prompt-summary-muted {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* ============================================================
+   Shared Automated Browser, PR Viewed / CI Checks & Checkpoints
+   ============================================================ */
+.shared-browser-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  height: 100%;
+  overflow: auto;
+}
+
+.shared-browser-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.shared-browser-snap {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-soft);
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.shared-browser-img {
+  width: 100%;
+  height: auto;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.pr-review-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  margin-bottom: 10px;
+}
+
+.pr-checks-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pr-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-soft);
+}
+
+.pr-check-pill.ok {
+  border-color: rgba(52, 211, 153, 0.32);
+  color: var(--green);
+}
+
+.pr-check-pill.err {
+  border-color: rgba(248, 113, 113, 0.36);
+  color: var(--red);
+}
+
+.pr-check-pill.warn {
+  border-color: rgba(251, 191, 36, 0.34);
+  color: var(--amber);
+}
+
+.pr-ci-msg {
+  font-size: 11.5px;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+
+.pr-failed-logs {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  background: var(--bg);
+  color: var(--text-soft);
+  max-height: 240px;
+  overflow: auto;
+  margin-bottom: 10px;
+}
+
+.pr-viewed-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.pr-viewed-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.pr-viewed-fill {
+  height: 100%;
+  background: var(--green);
+  border-radius: 999px;
+  transition: width 160ms var(--ease-out);
+}
+
+.pr-file-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pr-file-card {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.pr-file-card.viewed {
+  opacity: 0.72;
+}
+
+.pr-file-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.pr-file-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-viewed-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cp-scrubber {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  margin-bottom: 10px;
+}
+
+.cp-scrubber-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cp-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.cp-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cp-pill {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cp-pill.active {
+  border-color: var(--focus-border);
+  background: var(--accent-soft);
+  color: var(--text);
 }
 
 /* ============================================================

@@ -2,6 +2,7 @@ import type {
   ActivePairingCode,
   AppSettings,
   BootstrapResponse,
+  BrowserCommandResponse,
   CommandInfo,
   CommandReadResponse,
   CompactRunResponse,
@@ -20,6 +21,7 @@ import type {
   FileTreeEntry,
   GitOverviewResponse,
   HandoffRunResponse,
+  HtmlPreviewResponse,
   HtmlRenderResponse,
   ImportApplyResponse,
   ImportFileResponse,
@@ -30,8 +32,11 @@ import type {
   LabRunResponse,
   LinkedRemoteHost,
   PairRemoteHostResponse,
+  PrChecksResponse,
   PrDetailResponse,
   PrListResponse,
+  PrRerunResponse,
+  PrViewedFilesResponse,
   ProjectContextResponse,
   ProjectVerifyResponse,
   ProviderMutationResponse,
@@ -473,6 +478,55 @@ export const api = {
     jsonFetch<PrDetailResponse>(
       `/api/prs/${encodeURIComponent(number)}?dir=${encodeURIComponent(dir)}`,
     ),
+  prViewedGet: (number: string, dir = ".") =>
+    jsonFetch<PrViewedFilesResponse>(
+      `/api/prs/${encodeURIComponent(number)}/viewed?dir=${encodeURIComponent(dir)}`,
+    ),
+  prViewedSet: (number: string, dir: string, path: string, viewed: boolean) =>
+    jsonFetch<PrViewedFilesResponse>(
+      `/api/prs/${encodeURIComponent(number)}/viewed`,
+      {
+        method: "POST",
+        body: JSON.stringify({ dir, path, viewed }),
+      },
+    ),
+  prChecks: (number: string, dir = ".") =>
+    jsonFetch<PrChecksResponse>(
+      `/api/prs/${encodeURIComponent(number)}/checks?dir=${encodeURIComponent(dir)}`,
+    ),
+  prRerunFailed: (number: string, dir = ".") =>
+    jsonFetch<PrRerunResponse>(
+      `/api/prs/${encodeURIComponent(number)}/rerun?dir=${encodeURIComponent(dir)}`,
+      { method: "POST", body: "{}" },
+    ),
+  htmlPreview: (payload: { path?: string; html?: string; width?: number; appearance?: "dark" | "light" }) =>
+    jsonFetch<HtmlPreviewResponse>("/api/html/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        path: payload.path ?? "",
+        html: payload.html ?? "",
+        width: payload.width ?? 728,
+        appearance: payload.appearance ?? "dark",
+      }),
+    }),
+  browserStatus: () => jsonFetch<BrowserCommandResponse>("/api/browser/status"),
+  browserCommand: (payload: {
+    action: "status" | "open" | "snapshot" | "click" | "fill" | "press" | "evaluate" | "screenshot" | "close";
+    url?: string;
+    target?: string;
+    value?: string;
+    expression?: string;
+  }) =>
+    jsonFetch<BrowserCommandResponse>("/api/browser/command", {
+      method: "POST",
+      body: JSON.stringify({
+        action: payload.action,
+        url: payload.url ?? "",
+        target: payload.target ?? "",
+        value: payload.value ?? "",
+        expression: payload.expression ?? "",
+      }),
+    }),
   configGet: () => jsonFetch<ConfigResponse>("/api/config"),
   configSave: (source: string) =>
     jsonFetch<SaveConfigResponse>("/api/config", {

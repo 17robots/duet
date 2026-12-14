@@ -113,8 +113,10 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--app | --open]")
   console.println("  duet relay [--port 8443] [--secret TOKEN] [--web web/dist]")
+  console.println("  duet mcp                                     Run built-in Duet Host MCP stdio server")
+  console.println("  duet html-preview --file <f> [--width 728]   Headless PNG preview + height check")
   console.println("  duet html-render --title <t> --file <path.html> [--height 520]")
-  console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"]")
+  console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"] [--secret --delivery file]")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -435,6 +437,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
   options_csv: []const u8 = ""
   placeholder: []const u8 = ""
   is_secret := false
+  delivery: []const u8 = "value"
   timeout_sec: i64 = 600
 
   i: usize = 0
@@ -480,6 +483,9 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
       is_secret = true
       if qtype.len == 0 { qtype = "secret" }
       i += 1
+    } else if bytes.equal(a, "--delivery") && i + 1 < args.len {
+      delivery = args[i + 1]
+      i += 2
     } else if bytes.equal(a, "--timeout") && i + 1 < args.len {
       t := parse.value<i64>(args[i + 1]) catch 600
       if t >= 5 && t <= 3600 { timeout_sec = t }
@@ -562,6 +568,16 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
         continue
       }
       if bytes.equal(cur.status, "answered") {
+        if is_secret && bytes.equal(delivery, "file") {
+          parsed := json.parse(poll_arena, cur.response_json) catch nil
+          ans_obj := json.object_get(parsed, "answers")
+          sec_val := json_str(ans_obj, "q1")
+          if sec_val.len == 0 { sec_val = json_str(ans_obj, "secret") }
+          if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
+          fpath := write_secret_temp_file(poll_arena, sec_val)
+          console.println(`{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(poll_arena, fpath, `""`))
+          return 0
+        }
         console.println("{}", cur.response_json)
         return 0
       }
@@ -574,6 +590,54 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   console.eprintln("duet ask: timed out waiting for user response")
   return 4
+}
+
+fn cmd_html_preview(arena: *mem.Arena, args: [][]const u8) i32 {
+  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  file_path: []const u8 = ""
+  html_inline: []const u8 = ""
+  width: i64 = 728
+  appearance: []const u8 = "dark"
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if (bytes.equal(a, "--file") || bytes.equal(a, "--path") || bytes.equal(a, "-f")) && i + 1 < args.len {
+      file_path = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--html") && i + 1 < args.len {
+      html_inline = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--width") && i + 1 < args.len {
+      w := parse.value<i64>(args[i + 1]) catch 728
+      if w >= 240 && w <= 1600 { width = w }
+      i += 2
+    } else if bytes.equal(a, "--appearance") && i + 1 < args.len {
+      appearance = args[i + 1]
+      i += 2
+    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+      base_url = args[i + 1]
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  req_body := json.marshal<HtmlPreviewRequest>(arena, HtmlPreviewRequest{
+    path: file_path,
+    html: html_inline,
+    width: width,
+    appearance: appearance,
+  }) catch { return 1 }
+  url := strings.format(arena, "{}/api/html/preview", trim_trailing_slash(base_url))
+  pool := http.ClientPool{ timeout_ns: 30 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+    console.eprintln("duet html-preview: {}", err)
+    return 1
+  }
+  console.println("{}", resp.body)
+  if resp.status >= 300 { return 1 }
+  return 0
 }
 
 fn main() i32 {
@@ -636,6 +700,12 @@ fn main() i32 {
       return 1
     }
     return 0
+  }
+  if bytes.equal(sub, "mcp") {
+    return cmd_mcp_server(arena)
+  }
+  if bytes.equal(sub, "html-preview") {
+    return cmd_html_preview(arena, program.args[2..])
   }
   if bytes.equal(sub, "html-render") {
     return cmd_html_render(arena, program.args[2..])

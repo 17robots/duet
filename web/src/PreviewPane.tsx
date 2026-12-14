@@ -1,4 +1,5 @@
-import { Show, createSignal } from "solid-js";
+import { Show, createEffect, createSignal } from "solid-js";
+import { api, resolveAssetUrl } from "./api";
 import type { ColumnWidthPreset } from "./types";
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
@@ -35,8 +36,16 @@ function shortHost(url: string): string {
   }
 }
 
+export interface SharedBrowserUpdate {
+  url: string;
+  title: string;
+  screenshot_url: string;
+  ts: number;
+}
+
 export interface PreviewPaneProps {
   initialUrl?: string;
+  sharedBrowser?: SharedBrowserUpdate | null;
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -57,8 +66,85 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [activeUrl, setActiveUrl] = createSignal(startUrl);
   const [viewport, setViewport] = createSignal<ViewportPreset>("desktop");
   const [reloadNonce, setReloadNonce] = createSignal(0);
+  const [mode, setMode] = createSignal<"iframe" | "agent">("iframe");
+  const [agentBusy, setAgentBusy] = createSignal(false);
+  const [agentShotUrl, setAgentShotUrl] = createSignal("");
+  const [agentTitle, setAgentTitle] = createSignal("");
+  const [agentSnapshot, setAgentSnapshot] = createSignal("");
+  const [agentErr, setAgentErr] = createSignal("");
+
+  createEffect(
+    () => props.sharedBrowser,
+    (sb) => {
+      if (!sb) return;
+      if (sb.url) {
+        setInputUrl(sb.url);
+        setActiveUrl(sb.url);
+      }
+      if (sb.title) setAgentTitle(sb.title);
+      if (sb.screenshot_url) {
+        setAgentShotUrl(sb.screenshot_url);
+        setMode("agent");
+      }
+    },
+  );
+
+  const openInSharedBrowser = async (raw: string) => {
+    const normalized = normalizeUrl(raw);
+    if (!normalized) return;
+    setInputUrl(normalized);
+    setActiveUrl(normalized);
+    setMode("agent");
+    setAgentBusy(true);
+    setAgentErr("");
+    try {
+      const res = await api.browserCommand({ action: "open", url: normalized });
+      if (!res.ok) {
+        setAgentErr(res.error || "Failed opening shared browser");
+      } else {
+        if (res.title) setAgentTitle(res.title);
+        if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+      }
+    } catch (err) {
+      setAgentErr(err instanceof Error ? err.message : "Shared browser unavailable");
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const snapSharedBrowser = async () => {
+    setAgentBusy(true);
+    setAgentErr("");
+    try {
+      const res = await api.browserCommand({ action: "snapshot" });
+      if (!res.ok) setAgentErr(res.error || "Snapshot failed");
+      else setAgentSnapshot(res.elements || res.text || "(No interactive elements)");
+    } catch (err) {
+      setAgentErr(err instanceof Error ? err.message : "Snapshot failed");
+    } finally {
+      setAgentBusy(false);
+    }
+  };
+
+  const captureSharedBrowser = async () => {
+    setAgentBusy(true);
+    setAgentErr("");
+    try {
+      const res = await api.browserCommand({ action: "screenshot" });
+      if (!res.ok) setAgentErr(res.error || "Screenshot failed");
+      else if (res.screenshot_url) setAgentShotUrl(res.screenshot_url);
+    } catch (err) {
+      setAgentErr(err instanceof Error ? err.message : "Screenshot failed");
+    } finally {
+      setAgentBusy(false);
+    }
+  };
 
   const navigate = (raw: string) => {
+    if (mode() === "agent") {
+      void openInSharedBrowser(raw);
+      return;
+    }
     const normalized = normalizeUrl(raw);
     if (!normalized) return;
     setInputUrl(normalized);
@@ -97,12 +183,43 @@ export function PreviewPane(props: PreviewPaneProps) {
     >
       <header class="tp-header">
         <div class="tp-header-left">
-          <span class={`status-pill ${activeUrl() ? "st-ok" : "st-muted"}`}>Preview</span>
-          <span class="tp-title">{activeUrl() ? shortHost(activeUrl()) : "Localhost Preview"}</span>
+          <span class={`status-pill ${activeUrl() ? "st-ok" : "st-muted"}`}>
+            {mode() === "agent" ? "Shared Browser" : "Preview"}
+          </span>
+          <span class="tp-title">
+            {mode() === "agent" && agentTitle()
+              ? agentTitle()
+              : activeUrl()
+                ? shortHost(activeUrl())
+                : "Localhost Preview"}
+          </span>
         </div>
 
         <Show when={!props.overviewMode}>
           <div class="tp-actions">
+            <div class="vp-group" title="Browser mode">
+              <button
+                type="button"
+                class={`icon-btn ${mode() === "iframe" ? "active" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMode("iframe");
+                }}
+              >
+                Iframe
+              </button>
+              <button
+                type="button"
+                class={`icon-btn ${mode() === "agent" ? "active" : ""}`}
+                title="Shared CDP browser automated by agents (preview_*)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMode("agent");
+                }}
+              >
+                Agent
+              </button>
+            </div>
             <div class="vp-group" title="Preview viewport">
               <button
                 type="button"
@@ -256,6 +373,67 @@ export function PreviewPane(props: PreviewPaneProps) {
 
       <div class={`preview-stage vp-${viewport()}`}>
         <Show
+          when={mode() === "iframe"}
+          fallback={
+            <div class="shared-browser-stage">
+              <div class="shared-browser-toolbar">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={agentBusy()}
+                  onClick={() => void captureSharedBrowser()}
+                >
+                  {agentBusy() ? "Working…" : "↻ Capture"}
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={agentBusy()}
+                  onClick={() => void snapSharedBrowser()}
+                >
+                  Snapshot @refs
+                </button>
+                <Show when={agentSnapshot()}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => setAgentSnapshot("")}
+                  >
+                    Hide Refs
+                  </button>
+                </Show>
+                <span class="spacer" />
+                <span class="tp-tag">CDP · preview_* synced</span>
+              </div>
+              <Show when={agentErr()}>
+                <div class="turn-error">{agentErr()}</div>
+              </Show>
+              <Show when={agentSnapshot()}>
+                <pre class="shared-browser-snap">{agentSnapshot()}</pre>
+              </Show>
+              <Show
+                when={agentShotUrl()}
+                fallback={
+                  <div class="preview-empty">
+                    <div class="preview-empty-title">Shared Automated Browser</div>
+                    <p>
+                      Open any URL above or let an agent call <code>preview_open</code>,{" "}
+                      <code>preview_snapshot</code>, <code>preview_click</code>, and{" "}
+                      <code>preview_fill</code> to drive this tab live.
+                    </p>
+                  </div>
+                }
+              >
+                <img
+                  class="shared-browser-img"
+                  src={resolveAssetUrl(agentShotUrl())}
+                  alt={agentTitle() || "Shared Browser"}
+                />
+              </Show>
+            </div>
+          }
+        >
+        <Show
           when={activeUrl()}
           fallback={
             <div class="preview-empty">
@@ -287,6 +465,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
             />
           </div>
+        </Show>
         </Show>
       </div>
     </article>

@@ -1293,3 +1293,104 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
     output: combined,
   }
 }
+
+fn get_pr_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) PrChecksResponse {
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
+  }
+  argv: [6][]const u8 = [gh, "pr", "checks", pr_number, "--json", "name,state,bucket,workflow,link"]
+  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch {
+    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Failed running `gh pr checks`" }
+  }
+  raw := bytes.trim(cap.output)
+  items := mem.push_array<PrCheckItem>(arena, 64)
+  cnt: usize = 0
+  has_fail := false
+  if raw.len > 1 && raw[0] == '[' {
+    arr := json.parse(arena, raw) catch nil
+    if json.is_array(arr) {
+      n := json.count(arr)
+      for i in 0..n {
+        if cnt >= items.len { break }
+        it := json.at(arr, i)
+        bucket := json_str(it, "bucket")
+        st := json_str(it, "state")
+        if bytes.equal(bucket, "fail") || bytes.equal(st, "FAILURE") || bytes.equal(st, "ERROR") {
+          has_fail = true
+        }
+        items[cnt] = PrCheckItem{
+          name: json_str(it, "name"),
+          state: st,
+          bucket: bucket,
+          workflow: json_str(it, "workflow"),
+          link: json_str(it, "link"),
+        }
+        cnt += 1
+      }
+    }
+  }
+  failed_logs: []const u8 = ""
+  if has_fail {
+    id_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+    id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
+    id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+    if json.is_array(id_arr) && json.count(id_arr) > 0 {
+      first := json.at(id_arr, 0)
+      db_id := json.object_get(first, "databaseId")
+      if db_id != nil && db_id.text.len > 0 {
+        lf_argv: [5][]const u8 = [gh, "run", "view", db_id.text, "--log-failed"]
+        lf_cap := run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
+        txt := bytes.trim(lf_cap.output)
+        if txt.len > 8192 { txt = txt[txt.len - 8192..] }
+        failed_logs = txt
+      }
+    }
+  }
+  return PrChecksResponse{
+    ok: true,
+    pr_number: pr_number,
+    checks: items[..cnt],
+    failed_logs: failed_logs,
+    error: "",
+  }
+}
+
+fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) PrRerunResponse {
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrRerunResponse{ ok: false, error: "`gh` CLI not found on PATH" }
+  }
+  _ = pr_number
+  j_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+  j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch {
+    return PrRerunResponse{ ok: false, error: "Could not list failed workflow runs" }
+  }
+  arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+  if !json.is_array(arr) || json.count(arr) == 0 {
+    return PrRerunResponse{ ok: false, error: "No failed CI runs found to rerun" }
+  }
+  first := json.at(arr, 0)
+  db_id := json.object_get(first, "databaseId")
+  if db_id == nil || db_id.text.len == 0 {
+    return PrRerunResponse{ ok: false, error: "Could not resolve failed workflow run ID" }
+  }
+  rr_argv: [5][]const u8 = [gh, "run", "rerun", db_id.text, "--failed"]
+  rr_cap := run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+    return PrRerunResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
+  }
+  if rr_cap.exit.code != 0 {
+    return PrRerunResponse{ ok: false, error: bytes.trim(rr_cap.errors) }
+  }
+  return PrRerunResponse{
+    ok: true,
+    message: strings.format(arena, "Re-triggered failed jobs on workflow run #{}", db_id.text),
+    error: "",
+  }
+}

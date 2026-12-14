@@ -1,0 +1,429 @@
+// Built-in Duet Host MCP Server (`duet mcp`) — JSON-RPC 2.0 over stdio
+// Auto-injected into Claude Code & Codex so agents invoke native MCP tools for:
+//   - ask_question / request_secret (with delivery: "value" | "file")
+//   - html_preview / html_render
+//   - delegate_task / task_status
+//   - preview_status / preview_open / preview_snapshot / preview_click / preview_fill / preview_evaluate
+//   - schedule_task
+
+use "core/bytes"
+use "core/parse"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value) {
+  if v == nil || v.kind == .Missing || v.kind == .Null {
+    strings.push(b, "null")
+    return
+  }
+  if v.kind == .Bool {
+    if v.boolean { strings.push(b, "true") } else { strings.push(b, "false") }
+    return
+  }
+  if v.kind == .Number {
+    if v.text.len > 0 { strings.push(b, v.text) } else { strings.push(b, "0") }
+    return
+  }
+  if v.kind == .String {
+    strings.push(b, marshal_json_str(arena, v.text, `""`))
+    return
+  }
+  if v.kind == .Array {
+    strings.push_byte(b, '[')
+    cur := v.first
+    first := true
+    for cur != nil {
+      if !first { strings.push_byte(b, ',') }
+      first = false
+      push_json_value(arena, b, cur)
+      cur = cur.next
+    }
+    strings.push_byte(b, ']')
+    return
+  }
+  if v.kind == .Object {
+    strings.push_byte(b, '{')
+    cur := v.first
+    first := true
+    for cur != nil {
+      if !first { strings.push_byte(b, ',') }
+      first = false
+      strings.push(b, marshal_json_str(arena, cur.key, `""`))
+      strings.push_byte(b, ':')
+      push_json_value(arena, b, cur)
+      cur = cur.next
+    }
+    strings.push_byte(b, '}')
+    return
+  }
+  strings.push(b, "null")
+}
+
+fn json_value_to_string(arena: *mem.Arena, v: *const json.Value) []const u8 {
+  b := strings.make_builder(arena, 256)
+  push_json_value(arena, &b, v)
+  return strings.bytes(&b)
+}
+
+fn mcp_tools_manifest(arena: *mem.Arena) []const u8 {
+  b := strings.make_builder(arena, 4096)
+  strings.push(&b, `{"tools":[`)
+  strings.push(&b, `{"name":"ask_question","description":"Ask the user one or more structured interactive questions (single-select, multi-select, confirm, text, textarea, secret, number) right inside the Duet thread. Blocks until answered and returns structured JSON.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"type":{"type":"string","enum":["single","multi","confirm","text","textarea","secret","number"]},"header":{"type":"string"},"question":{"type":"string"},"description":{"type":"string"},"options":{"type":"array"},"is_multi_select":{"type":"boolean"},"placeholder":{"type":"string"},"min":{"type":"number"},"max":{"type":"number"},"yesLabel":{"type":"string"},"noLabel":{"type":"string"}},"required":["question"]}}},"required":["questions"]}},`)
+  strings.push(&b, `{"name":"request_secret","description":"Prompt the user for a password, token, API key, or sudo secret with a masked input that is never echoed into chat history. Set delivery='file' to write the secret to a 0600 temp file and return its path.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"question":{"type":"string"},"placeholder":{"type":"string"},"delivery":{"type":"string","enum":["value","file"]}},"required":["question"]}},`)
+  strings.push(&b, `{"name":"html_preview","description":"Render an HTML file or inline HTML string headlessly at a target width and dark/light appearance. Returns width, contentHeight, screenshotPath, screenshotUrl, and consoleMessages.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"html":{"type":"string"},"width":{"type":"integer"},"appearance":{"type":"string","enum":["dark","light"]}}}},`)
+  strings.push(&b, `{"name":"html_render","description":"Render interactive HTML (charts, dashboards, diagrams, UI mockups) inline inside the active Duet thread with automatic theme variables and auto-resizing.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"path":{"type":"string"},"html":{"type":"string"},"height":{"type":"integer"}},"required":["title"]}},`)
+  strings.push(&b, `{"name":"delegate_task","description":"Spawn a subagent on the active Duet thread (optionally using another provider/model or an isolated git/jj worktree). Set wait=true to block until completion.","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"prompt":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"use_worktree":{"type":"boolean"},"wait":{"type":"boolean"}},"required":["prompt"]}},`)
+  strings.push(&b, `{"name":"task_status","description":"Check the status and latest output of a delegated subagent run.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}},`)
+  strings.push(&b, `{"name":"preview_status","description":"Check whether Duet's shared automated browser is open and which URL/title is active.","inputSchema":{"type":"object","properties":{}}},`)
+  strings.push(&b, `{"name":"preview_open","description":"Open or navigate Duet's shared automated browser to a URL and sync it live to the user's Preview pane.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},`)
+  strings.push(&b, `{"name":"preview_snapshot","description":"Return interactive element ref locators (@e1, @e2, ...) and visible text from the shared browser tab.","inputSchema":{"type":"object","properties":{}}},`)
+  strings.push(&b, `{"name":"preview_click","description":"Click an element in the shared browser tab by @eN snapshot ref, CSS selector, or visible label.","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},`)
+  strings.push(&b, `{"name":"preview_fill","description":"Fill text into an input/textarea in the shared browser tab by @eN snapshot ref or CSS selector.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"value":{"type":"string"}},"required":["target","value"]}},`)
+  strings.push(&b, `{"name":"preview_evaluate","description":"Evaluate a JavaScript expression in the shared browser tab and return the JSON result.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}},`)
+  strings.push(&b, `{"name":"schedule_task","description":"Schedule a recurring background prompt/workflow in Duet without running it immediately.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"interval_minutes":{"type":"integer"},"provider":{"type":"string"},"workspace":{"type":"string"}},"required":["name","prompt","interval_minutes"]}}`)
+  strings.push(&b, `]}`)
+  return strings.bytes(&b)
+}
+
+fn mcp_send_result(arena: *mem.Arena, id_json: []const u8, result_json: []const u8) {
+  out := strings.format(arena, `{{"jsonrpc":"2.0","id":{},"result":{}}}`, id_json, result_json)
+  console.println("{}", out)
+}
+
+fn mcp_send_error(arena: *mem.Arena, id_json: []const u8, code: i64, msg: []const u8) {
+  out := strings.format(
+    arena,
+    `{{"jsonrpc":"2.0","id":{},"error":{{"code":{},"message":{}}}}}`,
+    id_json,
+    code,
+    marshal_json_str(arena, msg, `"error"`),
+  )
+  console.println("{}", out)
+}
+
+fn mcp_tool_text_result(arena: *mem.Arena, text: []const u8, is_error: bool) []const u8 {
+  err_str: []const u8 = "false"
+  if is_error { err_str = "true" }
+  return strings.format(
+    arena,
+    `{{"content":[{{"type":"text","text":{}}}],"isError":{}}}`,
+    marshal_json_str(arena, text, `""`),
+    err_str,
+  )
+}
+
+fn mcp_http_post(arena: *mem.Arena, url: []const u8, body: []const u8, timeout_s: i64) []const u8 {
+  pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch {
+    return `{"ok":false,"error":"Failed contacting Duet server"}`
+  }
+  return resp.body
+}
+
+fn mcp_http_get(arena: *mem.Arena, url: []const u8, timeout_s: i64) []const u8 {
+  pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
+  defer http.pool_close(&pool)
+  no_hdrs: []http.Header
+  resp := http.client_fetch(arena, &pool, url, "GET", no_hdrs, "", 0) catch {
+    return `{"ok":false,"error":"Failed contacting Duet server"}`
+  }
+  return resp.body
+}
+
+fn mcp_wait_prompt_answer(
+  arena: *mem.Arena,
+  base_url: []const u8,
+  run_id: []const u8,
+  title: []const u8,
+  description: []const u8,
+  spec_json: []const u8,
+  is_secret: bool,
+) []const u8 {
+  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+    title: title,
+    description: description,
+    spec_json: spec_json,
+    is_secret: is_secret,
+  }) catch { return `{"ok":false,"error":"Failed encoding prompt"}` }
+
+  create_url := strings.format(arena, "{}/api/runs/{}/prompts", base_url, run_id)
+  c_body := mcp_http_post(arena, create_url, req_body, 10)
+  created := json.unmarshal<RunPromptRecord>(arena, c_body) catch {
+    return strings.format(arena, `{{"ok":false,"error":{}}}`, marshal_json_str(arena, c_body, `"create failed"`))
+  }
+  if created.id.len == 0 {
+    return `{"ok":false,"error":"Duet server did not create prompt"}`
+  }
+
+  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", base_url, run_id, created.id)
+  deadline := unix_ms() + 600 * 1000
+  poll_arena := mem.arena_alloc(0)
+  defer mem.arena_release(poll_arena)
+  for unix_ms() < deadline {
+    mem.arena_reset(poll_arena)
+    p_body := mcp_http_get(poll_arena, poll_url, 5)
+    cur := json.unmarshal<RunPromptRecord>(poll_arena, p_body) catch {
+      time.sleep(250 * time.Millisecond)
+      continue
+    }
+    if bytes.equal(cur.status, "answered") {
+      return strings.clone(arena, cur.response_json)
+    }
+    if bytes.equal(cur.status, "dismissed") {
+      return `{"dismissed":true}`
+    }
+    time.sleep(250 * time.Millisecond)
+  }
+  return `{"ok":false,"error":"Timed out waiting for user answer"}`
+}
+
+fn write_secret_temp_file(arena: *mem.Arena, secret_val: []const u8) []const u8 {
+  path := strings.format(arena, "/tmp/duet-secret-{}.txt", unix_ms())
+  fs.write_all(path, strings.format(arena, "{}\n", secret_val)) catch { return "" }
+  // Restrict permissions to owner-only (0600)
+  chmod_empty: []u8
+  chmod_exe := process.find_executable(arena, "chmod") catch { break chmod_empty }
+  if chmod_exe.len > 0 {
+    argv: [3][]const u8 = [chmod_exe, "600", path]
+    _ = run_lab_cmd(arena, chmod_exe, argv[..], "/tmp") catch { break process.Captured{} }
+  }
+  return path
+}
+
+fn mcp_handle_tool_call(
+  arena: *mem.Arena,
+  base_url: []const u8,
+  run_id: []const u8,
+  name: []const u8,
+  args: *const json.Value,
+) []const u8 {
+  if bytes.equal(name, "ask_question") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    title := json_str(args, "title")
+    if title.len == 0 { title = "Question" }
+    desc := json_str(args, "description")
+    spec := json_value_to_string(arena, args)
+    is_sec := bytes.contains(spec, `"secret"`)
+    ans := mcp_wait_prompt_answer(arena, base_url, run_id, title, desc, spec, is_sec)
+    return mcp_tool_text_result(arena, ans, false)
+  }
+
+  if bytes.equal(name, "request_secret") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    title := json_str(args, "title")
+    if title.len == 0 { title = "Secret Required" }
+    q := json_str(args, "question")
+    if q.len == 0 { q = "Enter secret value" }
+    ph := json_str(args, "placeholder")
+    delivery := json_str(args, "delivery")
+    spec := strings.format(
+      arena,
+      `{{"title":{},"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{},"placeholder":{}}}]}}`,
+      marshal_json_str(arena, title, `"Secret"`),
+      marshal_json_str(arena, q, `"Enter secret"`),
+      marshal_json_str(arena, ph, `""`),
+    )
+    raw_ans := mcp_wait_prompt_answer(arena, base_url, run_id, title, "", spec, true)
+    if bytes.equal(delivery, "file") {
+      parsed := json.parse(arena, raw_ans) catch nil
+      answers_obj := json.object_get(parsed, "answers")
+      sec_val := json_str(answers_obj, "secret")
+      if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
+      if sec_val.len == 0 {
+        return mcp_tool_text_result(arena, raw_ans, true)
+      }
+      fpath := write_secret_temp_file(arena, sec_val)
+      if fpath.len == 0 {
+        return mcp_tool_text_result(arena, `{"ok":false,"error":"Failed writing 0600 secret file"}`, true)
+      }
+      return mcp_tool_text_result(
+        arena,
+        strings.format(arena, `{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(arena, fpath, `""`)),
+        false,
+      )
+    }
+    return mcp_tool_text_result(arena, raw_ans, false)
+  }
+
+  if bytes.equal(name, "html_preview") {
+    w: i64 = 728
+    wv := json.object_get(args, "width")
+    if wv != nil && wv.text.len > 0 { w = parse.value<i64>(wv.text) catch 728 }
+    req_body := json.marshal<HtmlPreviewRequest>(arena, HtmlPreviewRequest{
+      path: json_str(args, "path"),
+      html: json_str(args, "html"),
+      width: w,
+      appearance: json_str(args, "appearance"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding html_preview request", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/html/preview", base_url), req_body, 30)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "html_render") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    h: i64 = 480
+    hv := json.object_get(args, "height")
+    if hv != nil && hv.text.len > 0 { h = parse.value<i64>(hv.text) catch 480 }
+    req_body := json.marshal<HtmlRenderRequest>(arena, HtmlRenderRequest{
+      title: json_str(args, "title"),
+      html: json_str(args, "html"),
+      path: json_str(args, "path"),
+      height: h,
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding html_render request", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/html-render", base_url, run_id), req_body, 20)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "delegate_task") {
+    if run_id.len == 0 {
+      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+    }
+    wt_v := json.object_get(args, "use_worktree")
+    use_wt := wt_v != nil && wt_v.kind == .Bool && wt_v.boolean
+    wait_v := json.object_get(args, "wait")
+    should_wait := wait_v != nil && wait_v.kind == .Bool && wait_v.boolean
+    role := json_str(args, "role")
+    if role.len == 0 { role = "Subagent" }
+    req_body := json.marshal<DelegateRequest>(arena, DelegateRequest{
+      role: role,
+      prompt: json_str(args, "prompt"),
+      provider: json_str(args, "provider"),
+      model: json_str(args, "model"),
+      use_worktree: use_wt,
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding delegate_task", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/delegate", base_url, run_id), req_body, 20)
+    if should_wait {
+      parsed := json.parse(arena, body) catch nil
+      run_obj := json.object_get(parsed, "run")
+      child_id := json_str(run_obj, "id")
+      if child_id.len > 0 {
+        deadline := unix_ms() + 300 * 1000
+        poll_a := mem.arena_alloc(0)
+        defer mem.arena_release(poll_a)
+        for unix_ms() < deadline {
+          mem.arena_reset(poll_a)
+          st_body := mcp_http_get(poll_a, strings.format(poll_a, "{}/api/runs/{}", base_url, child_id), 10)
+          sr := json.parse(poll_a, st_body) catch nil
+          ro := json.object_get(sr, "run")
+          st := json_str(ro, "status")
+          if bytes.equal(st, "completed") || bytes.equal(st, "failed") || bytes.equal(st, "cancelled") {
+            return mcp_tool_text_result(arena, strings.clone(arena, st_body), bytes.equal(st, "failed"))
+          }
+          time.sleep(500 * time.Millisecond)
+        }
+      }
+    }
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "task_status") {
+    rid := json_str(args, "run_id")
+    body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}", base_url, rid), 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.starts_with(name, "preview_") {
+    act := bytes.strip_prefix(name, "preview_")
+    req_body := json.marshal<BrowserCommandRequest>(arena, BrowserCommandRequest{
+      action: act,
+      url: json_str(args, "url"),
+      target: json_str(args, "target"),
+      value: json_str(args, "value"),
+      expression: json_str(args, "expression"),
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding browser request", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/browser/command", base_url), req_body, 30)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  if bytes.equal(name, "schedule_task") {
+    iv: i64 = 60
+    iv_v := json.object_get(args, "interval_minutes")
+    if iv_v != nil && iv_v.text.len > 0 { iv = parse.value<i64>(iv_v.text) catch 60 }
+    req_body := json.marshal<CreateScheduleRequest>(arena, CreateScheduleRequest{
+      name: json_str(args, "name"),
+      workflow: "quick",
+      prompt: json_str(args, "prompt"),
+      provider: json_str(args, "provider"),
+      workspace: json_str(args, "workspace"),
+      interval_mins: iv,
+    }) catch { return mcp_tool_text_result(arena, "Failed encoding schedule_task", true) }
+    body := mcp_http_post(arena, strings.format(arena, "{}/api/schedules", base_url), req_body, 10)
+    return mcp_tool_text_result(arena, body, false)
+  }
+
+  return mcp_tool_text_result(arena, strings.format(arena, "Unknown Duet MCP tool: {}", name), true)
+}
+
+fn cmd_mcp_server(arena: *mem.Arena) i32 {
+  base_url := trim_trailing_slash(process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321"))
+  run_id := process.environment_or(arena, "DUET_RUN_ID", "")
+  line_arena := mem.arena_alloc(0)
+  defer mem.arena_release(line_arena)
+
+  for {
+    mem.arena_reset(line_arena)
+    line := console.read_line(line_arena) catch {
+      break
+    }
+    if line.len == 0 { break }
+    trimmed := bytes.trim(line)
+    if trimmed.len == 0 { continue }
+
+    req := json.parse(line_arena, trimmed) catch { continue }
+    method := json_str(req, "method")
+    id_node := json.object_get(req, "id")
+    has_id := id_node != nil && id_node.kind != .Missing
+    id_json: []const u8 = "null"
+    if has_id {
+      id_json = json_value_to_string(line_arena, id_node)
+    }
+
+    if bytes.equal(method, "initialize") {
+      if has_id {
+        mcp_send_result(
+          line_arena,
+          id_json,
+          `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duet","version":"1.0.0"}}`,
+        )
+      }
+      continue
+    }
+    if bytes.equal(method, "notifications/initialized") || bytes.starts_with(method, "notifications/") {
+      continue
+    }
+    if bytes.equal(method, "ping") {
+      if has_id { mcp_send_result(line_arena, id_json, `{}`) }
+      continue
+    }
+    if bytes.equal(method, "tools/list") {
+      if has_id { mcp_send_result(line_arena, id_json, mcp_tools_manifest(line_arena)) }
+      continue
+    }
+    if bytes.equal(method, "tools/call") {
+      params := json.object_get(req, "params")
+      tname := json_str(params, "name")
+      targs := json.object_get(params, "arguments")
+      res := mcp_handle_tool_call(line_arena, base_url, run_id, tname, targs)
+      if has_id { mcp_send_result(line_arena, id_json, res) }
+      continue
+    }
+    if has_id {
+      mcp_send_error(line_arena, id_json, -32601, strings.format(line_arena, "Method not found: {}", method))
+    }
+  }
+  return 0
+}

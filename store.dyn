@@ -284,6 +284,17 @@ fn init_engine(
     );`,
     schema_buf[..],
   )
+  try sqlite.execute(
+    db,
+    `CREATE TABLE IF NOT EXISTS pr_files_viewed (
+      repo_dir TEXT NOT NULL,
+      pr_number TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      viewed_at INTEGER NOT NULL,
+      PRIMARY KEY (repo_dir, pr_number, file_path)
+    );`,
+    schema_buf[..],
+  )
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
   sqlite.execute(db, "CREATE INDEX IF NOT EXISTS idx_run_prompts_run_id ON run_prompts(run_id, created_at);", schema_buf[..]) catch {}
@@ -3093,4 +3104,63 @@ fn has_pending_run_prompts_db(eng: *Engine, run_id: []const u8) bool {
   sqlite.query(&stmt, run_id) catch { return false }
   defer sqlite.done(&stmt)
   return sqlite.next(&stmt) catch false
+}
+
+// ============================================================
+// PR PER-FILE VIEWED TRACKING (pr_files_viewed)
+// ============================================================
+fn list_pr_viewed_files_db(eng: *Engine, arena: *mem.Arena, repo_dir: []const u8, pr_number: []const u8) [][]const u8 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  buf := mem.push_array<[]const u8>(arena, 512)
+  cnt: usize = 0
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT file_path FROM pr_files_viewed WHERE repo_dir = ?1 AND pr_number = ?2 ORDER BY file_path ASC LIMIT 512",
+  ) catch { return buf[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, repo_dir, pr_number) catch { return buf[..0] }
+  defer sqlite.done(&stmt)
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = sqlite.text(arena, &stmt, 0)
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn set_pr_file_viewed_db(eng: *Engine, repo_dir: []const u8, pr_number: []const u8, file_path: []const u8, viewed: bool) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  if viewed {
+    prep_ok := true
+    prep := sqlite.prepare(
+      eng.db,
+      `INSERT INTO pr_files_viewed (repo_dir, pr_number, file_path, viewed_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(repo_dir, pr_number, file_path) DO UPDATE SET viewed_at = excluded.viewed_at`,
+    ) catch {
+      prep_ok = false
+      break sqlite.Prepared{}
+    }
+    if prep_ok {
+      stmt := prep.statement
+      sqlite.run(&stmt, repo_dir, pr_number, file_path, unix_ms()) catch {}
+      sqlite.finalize(&stmt)
+    }
+  } else {
+    prep_ok := true
+    prep := sqlite.prepare(
+      eng.db,
+      "DELETE FROM pr_files_viewed WHERE repo_dir = ?1 AND pr_number = ?2 AND file_path = ?3",
+    ) catch {
+      prep_ok = false
+      break sqlite.Prepared{}
+    }
+    if prep_ok {
+      stmt := prep.statement
+      sqlite.run(&stmt, repo_dir, pr_number, file_path) catch {}
+      sqlite.finalize(&stmt)
+    }
+  }
 }

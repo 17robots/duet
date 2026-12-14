@@ -720,7 +720,14 @@ fn run_codex_adapter(
     push_arg(args_storage[..], &argc, "-C")
     push_arg(args_storage[..], &argc, cwd)
   }
-  // Inject enabled duet MCP servers into Codex CLI via `-c mcp_servers.<name>.*`
+  // Auto-inject built-in Duet Host MCP server + enabled user MCP servers into Codex CLI
+  duet_bin := resolve_duet_binary_path(arena)
+  if duet_bin.len > 0 && argc + 8 < args_storage.len {
+    push_arg(args_storage[..], &argc, "-c")
+    push_arg(args_storage[..], &argc, strings.format(arena, "mcp_servers.duet.command={}", marshal_json_str(arena, duet_bin, `"duet"`)))
+    push_arg(args_storage[..], &argc, "-c")
+    push_arg(args_storage[..], &argc, `mcp_servers.duet.args=["mcp"]`)
+  }
   conns := list_connections(eng, arena)
   for mc in conns {
     if !mc.enabled || !bytes.equal(mc.kind, "mcp") || mc.name.len == 0 { continue }
@@ -1170,8 +1177,13 @@ fn build_duet_host_prompt(
   }
   strings.push(&b, "- Keep responses concise and direct. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
   strings.push(&b, "- Use standard GFM Markdown, fenced code blocks with language tags, and `mermaid` blocks for diagrams.\n")
-  strings.push(&b, "- Interactive HTML visuals (charts, dashboards, UI mockups): render inline via `duet html-render --title \"<title>\" --file <path.html> [--height 520]` or a fenced ` ```html-render ` block. Use theme CSS vars (`--background`, `--foreground`, `--card`, `--border`, `--muted-foreground`, `--accent`, `--chart-1`..`--chart-6`) with transparent page background.\n")
-  strings.push(&b, "- Interactive user questions: when a decision is needed mid-turn, call `duet ask --json '{\"title\":\"...\",\"questions\":[{\"id\":\"q1\",\"type\":\"single|multi|confirm|text|textarea|secret|number\",\"question\":\"...\",\"options\":[\"(Recommended) Option A\",\"Option B\"]}]}'` (blocks until answered and prints JSON) or emit a fenced ` ```duet-ask ` JSON block.\n")
+  if is_subagent {
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")
+  } else {
+    strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`, with CLI equivalents `duet html-preview`, `duet html-render`, `duet ask`, `duet delegate`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview` (headless PNG + height check), `html_render` (inline theme-synced HTML), `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser), `delegate_task`, and `schedule_task`.\n")
+  }
+  strings.push(&b, "- Interactive HTML visuals (charts, dashboards, UI mockups): verify with `html_preview` then show via `html_render` (or fenced ` ```html-render `). Use theme CSS vars (`--background`, `--foreground`, `--card`, `--border`, `--muted-foreground`, `--accent`, `--chart-1`..`--chart-6`) with transparent page background.\n")
+  strings.push(&b, "- Interactive user questions: call `ask_question` / `request_secret` (or `duet ask` / fenced ` ```duet-ask ` JSON block) with `single|multi|confirm|text|textarea|secret|number`.\n")
   strings.push(&b, "</duet_context>")
   return strings.bytes(&b)
 }

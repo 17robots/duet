@@ -31,7 +31,7 @@ function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
     }
 
     out.push({
-      key: `${ev.id}-${category}`,
+      key: `${out.length}-${category}`,
       category,
       text: ev.text,
       ts: ev.ts,
@@ -80,7 +80,16 @@ export function ActivityWindow(props: ActivityWindowProps) {
     },
   );
 
-  const items = createMemo(() => normalizeTimeline(props.events));
+  const items = createMemo(() => normalizeTimeline(props.events), {
+    equals: (a, b) => {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i].category !== b[i].category || a[i].text !== b[i].text) return false;
+      }
+      return true;
+    },
+  });
+  const peekItems = createMemo(() => items().slice(-4));
   const thoughtCount = createMemo(() => items().filter((i) => i.category === "thought").length);
   const cmdCount = createMemo(() => items().filter((i) => i.category === "command").length);
   const toolCount = createMemo(() => items().filter((i) => i.category === "tool").length);
@@ -196,11 +205,10 @@ export function ActivityWindow(props: ActivityWindowProps) {
             }}
             class="t3-live-peek"
             onClick={() => toggleOpen()}
-            title="Click to expand full thinking & commands log"
           >
-            <For each={items().slice(-4)} keyed={(it) => it.key}>
+            <For each={peekItems()} keyed={false}>
               {(item, idx) => {
-                const isLatest = () => idx() === Math.min(items().length, 4) - 1;
+                const isLatest = () => idx === peekItems().length - 1;
                 return (
                   <div class={`t3-peek-line kind-${item().category} ${isLatest() ? "latest" : ""}`}>
                     <Show when={item().category === "command"}>

@@ -5,6 +5,7 @@ import type {
   ColumnWidthPreset,
   GitOverviewResponse,
   JjStatusResponse,
+  PrChecksResponse,
   PrDetailResponse,
   PrListResponse,
   VcsShipStatusResponse,
@@ -119,8 +120,45 @@ function UnifiedDiffView(props: {
   );
 }
 
+function splitDiffByFile(rawDiff: string): Array<{ file: string; diff: string }> {
+  if (!rawDiff.trim()) return [];
+  const lines = rawDiff.split("\n");
+  const out: Array<{ file: string; diff: string }> = [];
+  let curFile = "";
+  let buf: string[] = [];
+  const flush = () => {
+    if (buf.length > 0) {
+      out.push({ file: curFile || "diff", diff: buf.join("\n") });
+      buf = [];
+    }
+  };
+  for (const ln of lines) {
+    if (ln.startsWith("diff --git ")) {
+      flush();
+      const m = ln.match(/b\/(.+)$/);
+      curFile = m ? m[1] : ln;
+      buf.push(ln);
+    } else {
+      buf.push(ln);
+    }
+  }
+  flush();
+  return out;
+}
+
+export interface TurnCheckpointItem {
+  runId: string;
+  runTitle: string;
+  stepId: string;
+  label: string;
+  diff: string;
+  opId?: string;
+}
+
 export interface DiffPaneProps {
   dir: string;
+  checkpoints?: TurnCheckpointItem[];
+  onRewindCheckpoint?: (runId: string, opId?: string) => void;
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -137,7 +175,8 @@ export interface DiffPaneProps {
 }
 
 export function DiffPane(props: DiffPaneProps) {
-  const [tab, setTab] = createSignal<"jj" | "diff" | "prs">("diff");
+  const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints">("diff");
+  const [selectedCheckpointIdx, setSelectedCheckpointIdx] = createSignal(0);
   const [jj, setJj] = createSignal<JjStatusResponse | null>(null);
   const [selectedRev, setSelectedRev] = createSignal("@");
   const [describeOpen, setDescribeOpen] = createSignal(false);
@@ -148,6 +187,11 @@ export function DiffPane(props: DiffPaneProps) {
   const [fileDiff, setFileDiff] = createSignal("");
   const [prs, setPrs] = createSignal<PrListResponse | null>(null);
   const [selectedPr, setSelectedPr] = createSignal<PrDetailResponse | null>(null);
+  const [prViewed, setPrViewed] = createSignal<Set<string>>(new Set());
+  const [prChecks, setPrChecks] = createSignal<PrChecksResponse | null>(null);
+  const [showFailedLogs, setShowFailedLogs] = createSignal(false);
+  const [rerunningCi, setRerunningCi] = createSignal(false);
+  const [ciMsg, setCiMsg] = createSignal("");
   const [loading, setLoading] = createSignal(false);
   const [shipOpen, setShipOpen] = createSignal(false);
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
@@ -215,13 +259,51 @@ export function DiffPane(props: DiffPaneProps) {
 
   const openPr = async (num: string) => {
     setLoading(true);
+    setCiMsg("");
+    setShowFailedLogs(false);
     try {
-      const detail = await api.prDetail(num, props.dir);
+      const [detail, viewedRes, checksRes] = await Promise.all([
+        api.prDetail(num, props.dir),
+        api.prViewedGet(num, props.dir).catch(() => ({ pr_number: num, files: [] as string[] })),
+        api.prChecks(num, props.dir).catch(() => null),
+      ]);
       setSelectedPr(detail);
+      setPrViewed(new Set(viewedRes.files));
+      setPrChecks(checksRes);
     } catch {
       setSelectedPr(null);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const togglePrFileViewed = async (prNum: string, filePath: string) => {
+    const nextViewed = !prViewed().has(filePath);
+    const optimistic = new Set(prViewed());
+    if (nextViewed) optimistic.add(filePath);
+    else optimistic.delete(filePath);
+    setPrViewed(optimistic);
+    try {
+      const res = await api.prViewedSet(prNum, props.dir, filePath, nextViewed);
+      setPrViewed(new Set(res.files));
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const handleRerunFailedCi = async (prNum: string) => {
+    if (rerunningCi()) return;
+    setRerunningCi(true);
+    setCiMsg("");
+    try {
+      const res = await api.prRerunFailed(prNum, props.dir);
+      setCiMsg(res.ok ? res.message || "Re-triggered failed CI jobs" : res.error || "Rerun failed");
+      const fresh = await api.prChecks(prNum, props.dir).catch(() => null);
+      if (fresh) setPrChecks(fresh);
+    } catch (err) {
+      setCiMsg(err instanceof Error ? err.message : "CI rerun failed");
+    } finally {
+      setRerunningCi(false);
     }
   };
 
@@ -470,6 +552,15 @@ export function DiffPane(props: DiffPaneProps) {
         >
           Pull Requests
         </button>
+        <Show when={(props.checkpoints?.length ?? 0) > 0}>
+          <button
+            type="button"
+            class={`diff-tab ${tab() === "checkpoints" ? "active" : ""}`}
+            onClick={() => setTab("checkpoints")}
+          >
+            Checkpoints ({props.checkpoints!.length})
+          </button>
+        </Show>
         <div class="spacer" />
         <Show when={tab() === "jj"}>
           <span class="tp-tag">rev {selectedRev()}</span>
@@ -880,7 +971,131 @@ export function DiffPane(props: DiffPaneProps) {
                         <RichText text={pr().body} />
                       </div>
                     </Show>
-                    <UnifiedDiffView diff={pr().diff} onCommentLine={handleLineComment} />
+
+                    {/* PR CI Checks, Failed Logs & AI Review Guide */}
+                    <div class="pr-review-bar">
+                      <button
+                        type="button"
+                        class="mini-btn active"
+                        onClick={() =>
+                          props.onSpawnChatWithPrompt(
+                            `Review PR #${pr().number} (${pr().title}) from \`${pr().head_ref}\` into \`${pr().base_ref}\`. Summarize the architecture, highlight bugs/regressions/security risks, and group files by priority.\n\n\`\`\`diff\n${pr().diff.slice(0, 14000)}\n\`\`\``,
+                          )
+                        }
+                      >
+                        ✦ AI Review Guide
+                      </button>
+                      <Show when={(prChecks()?.checks.length ?? 0) > 0}>
+                        <div class="pr-checks-pills">
+                          <For each={prChecks()!.checks} keyed={(c) => c.name}>
+                            {(chk) => {
+                              const cls = () =>
+                                chk().bucket === "pass"
+                                  ? "ok"
+                                  : chk().bucket === "fail"
+                                    ? "err"
+                                    : "warn";
+                              return (
+                                <a
+                                  class={`pr-check-pill ${cls()}`}
+                                  href={chk().link || undefined}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={`${chk().name}: ${chk().state}`}
+                                >
+                                  <span>
+                                    {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
+                                  </span>
+                                  <span>{chk().name}</span>
+                                </a>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+                      <Show when={prChecks()?.failed_logs}>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => setShowFailedLogs((v) => !v)}
+                        >
+                          {showFailedLogs() ? "Hide CI Logs" : "Failed Logs"}
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={rerunningCi()}
+                          onClick={() => void handleRerunFailedCi(pr().number)}
+                        >
+                          {rerunningCi() ? "Rerunning…" : "↻ Rerun Failed"}
+                        </button>
+                      </Show>
+                    </div>
+                    <Show when={ciMsg()}>
+                      <div class="pr-ci-msg">{ciMsg()}</div>
+                    </Show>
+                    <Show when={showFailedLogs() && prChecks()?.failed_logs}>
+                      <pre class="pr-failed-logs">{prChecks()!.failed_logs}</pre>
+                    </Show>
+
+                    {/* Per-File Viewed Progress & Collapsible File Diffs */}
+                    {(() => {
+                      const chunks = createMemo(() => splitDiffByFile(pr().diff));
+                      const viewedCnt = createMemo(() =>
+                        chunks().filter((c) => prViewed().has(c.file)).length,
+                      );
+                      return (
+                        <Show
+                          when={chunks().length > 0}
+                          fallback={<UnifiedDiffView diff={pr().diff} onCommentLine={handleLineComment} />}
+                        >
+                          <div class="pr-viewed-bar">
+                            <span class="tp-tag">
+                              {viewedCnt()} / {chunks().length} files viewed
+                            </span>
+                            <div class="pr-viewed-track">
+                              <div
+                                class="pr-viewed-fill"
+                                style={{
+                                  width: `${Math.round((viewedCnt() / Math.max(1, chunks().length)) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div class="pr-file-cards">
+                            <For each={chunks()} keyed={(c) => c.file}>
+                              {(chunk) => {
+                                const isViewed = () => prViewed().has(chunk().file);
+                                return (
+                                  <div class={`pr-file-card ${isViewed() ? "viewed" : ""}`}>
+                                    <div class="pr-file-head">
+                                      <span class="pr-file-name">{chunk().file}</span>
+                                      <span class="spacer" />
+                                      <label class="pr-viewed-check">
+                                        <input
+                                          type="checkbox"
+                                          checked={isViewed()}
+                                          onChange={() =>
+                                            void togglePrFileViewed(pr().number, chunk().file)
+                                          }
+                                        />
+                                        <span>Viewed</span>
+                                      </label>
+                                    </div>
+                                    <Show when={!isViewed()}>
+                                      <UnifiedDiffView
+                                        diff={chunk().diff}
+                                        onCommentLine={handleLineComment}
+                                      />
+                                    </Show>
+                                  </div>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+                      );
+                    })()}
                   </div>
                 )}
               </Show>
@@ -939,6 +1154,64 @@ export function DiffPane(props: DiffPaneProps) {
               )}
             </Show>
           </Show>
+        </div>
+      </Show>
+
+      {/* Tab 3: Turn Checkpoint Diff Scrubber */}
+      <Show when={tab() === "checkpoints"}>
+        <div class="diff-body">
+          {(() => {
+            const list = () => props.checkpoints ?? [];
+            const cur = () =>
+              list()[Math.min(selectedCheckpointIdx(), Math.max(0, list().length - 1))] ?? null;
+            return (
+              <Show
+                when={list().length > 0 && cur()}
+                fallback={<div class="files-empty">No turn diff checkpoints recorded yet.</div>}
+              >
+                <div class="cp-scrubber">
+                  <div class="cp-scrubber-head">
+                    <span class="tp-tag">
+                      Checkpoint {Math.min(selectedCheckpointIdx() + 1, list().length)} / {list().length}
+                    </span>
+                    <span class="cp-label">{cur()!.label}</span>
+                    <span class="spacer" />
+                    <Show when={cur()!.opId && props.onRewindCheckpoint}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => props.onRewindCheckpoint?.(cur()!.runId, cur()!.opId)}
+                      >
+                        ↶ Rewind to checkpoint
+                      </button>
+                    </Show>
+                  </div>
+                  <input
+                    type="range"
+                    class="prompt-range"
+                    min={0}
+                    max={Math.max(0, list().length - 1)}
+                    value={Math.min(selectedCheckpointIdx(), Math.max(0, list().length - 1))}
+                    onInput={(e) => setSelectedCheckpointIdx(Number(e.currentTarget.value))}
+                  />
+                  <div class="cp-pills">
+                    <For each={list()} keyed={(c) => `${c.runId}:${c.stepId}`}>
+                      {(cp, idx) => (
+                        <button
+                          type="button"
+                          class={`cp-pill ${selectedCheckpointIdx() === idx() ? "active" : ""}`}
+                          onClick={() => setSelectedCheckpointIdx(idx())}
+                        >
+                          #{idx() + 1} {cp().label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+                <UnifiedDiffView diff={cur()!.diff} onCommentLine={handleLineComment} />
+              </Show>
+            );
+          })()}
         </div>
       </Show>
     </article>

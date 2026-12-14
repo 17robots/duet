@@ -1,0 +1,533 @@
+#!/usr/bin/env node
+// Zero-dependency Chrome DevTools Protocol (CDP) bridge for Duet:
+// - html-preview: headless PNG render + exact contentHeight + console capture
+// - Shared browser automation: status, open, snapshot (@e1.. refs), click, fill, press, evaluate, screenshot, close
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const CDP_PORT = Number(process.env.DUET_BROWSER_PORT || 9229);
+const PROFILE_DIR = process.env.DUET_BROWSER_PROFILE || path.resolve(".duet/browser-profile");
+
+function findChrome() {
+  const candidates = [
+    process.env.DUET_CHROME_BIN,
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "";
+}
+
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (!res.ok) throw new Error(`HTTP ${res.status} on ${url}`);
+  return await res.json();
+}
+
+async function getPages() {
+  try {
+    const list = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/list`);
+    return Array.isArray(list) ? list.filter((t) => t.type === "page") : [];
+  } catch {
+    return null;
+  }
+}
+
+async function ensureChrome() {
+  let pages = await getPages();
+  if (pages !== null) return pages;
+
+  const chrome = findChrome();
+  if (!chrome) {
+    throw new Error("No Chrome/Chromium binary found (install google-chrome or chromium)");
+  }
+  fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  const child = spawn(
+    chrome,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      "--no-first-run",
+      "--no-default-browser-check",
+      `--remote-debugging-port=${CDP_PORT}`,
+      `--user-data-dir=${PROFILE_DIR}`,
+      "--window-size=1280,820",
+      "about:blank",
+    ],
+    { detached: true, stdio: "ignore" },
+  );
+  child.unref();
+
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    pages = await getPages();
+    if (pages !== null && pages.length > 0) return pages;
+  }
+  throw new Error("Timed out starting headless Chrome CDP server");
+}
+
+class CdpSession {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.seq = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+  async connect() {
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.wsUrl);
+      this.ws = ws;
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", (err) => reject(new Error(err?.message || "CDP WebSocket error")));
+      ws.addEventListener("message", (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        if (msg.id && this.pending.has(msg.id)) {
+          const { resolve: res, reject: rej } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else res(msg.result);
+        } else if (msg.method) {
+          const arr = this.listeners.get(msg.method);
+          if (arr) for (const fn of arr) fn(msg.params);
+        }
+      });
+    });
+  }
+  on(method, fn) {
+    const arr = this.listeners.get(method) || [];
+    arr.push(fn);
+    this.listeners.set(method, arr);
+  }
+  send(method, params = {}) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 20000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  close() {
+    try {
+      this.ws?.close();
+    } catch {}
+  }
+}
+
+function buildThemeCss(appearance) {
+  const light = appearance === "light";
+  return `<style id="__duet_preview_vars">
+  :root {
+    --background: ${light ? "#f5f5f7" : "#0c0c0d"};
+    --foreground: ${light ? "#111318" : "#f2f2f3"};
+    --card: ${light ? "#ffffff" : "#141417"};
+    --card-foreground: ${light ? "#111318" : "#f2f2f3"};
+    --popover: ${light ? "#ffffff" : "#141417"};
+    --secondary: ${light ? "#eef0f4" : "#1d1d22"};
+    --muted: ${light ? "#eef0f4" : "#1d1d22"};
+    --muted-foreground: ${light ? "#64748b" : "#8e8e98"};
+    --border: ${light ? "rgba(15,23,42,0.1)" : "rgba(255,255,255,0.09)"};
+    --ring: ${light ? "#0284c7" : "#7dd3fc"};
+    --primary: ${light ? "#111318" : "#f4f4f5"};
+    --primary-foreground: ${light ? "#ffffff" : "#0c0c0d"};
+    --accent: ${light ? "#0284c7" : "#7dd3fc"};
+    --accent-foreground: ${light ? "#ffffff" : "#0b1220"};
+    --destructive: ${light ? "#dc2626" : "#f87171"};
+    --warning: ${light ? "#d97706" : "#fbbf24"};
+    --success: ${light ? "#059669" : "#34d399"};
+    --info: ${light ? "#0284c7" : "#7dd3fc"};
+    --code-background: ${light ? "#f1f3f7" : "#111216"};
+    --chart-1: ${light ? "#0284c7" : "#7dd3fc"};
+    --chart-2: ${light ? "#059669" : "#34d399"};
+    --chart-3: ${light ? "#d97706" : "#fbbf24"};
+    --chart-4: ${light ? "#7c3aed" : "#c4b5fd"};
+    --chart-5: ${light ? "#dc2626" : "#f87171"};
+    --chart-6: ${light ? "#0e7490" : "#67e8f9"};
+    --radius: 10px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
+    color-scheme: ${light ? "light" : "dark"};
+  }
+  html, body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    margin: 0;
+    padding: 8px;
+    overflow-x: hidden;
+  }
+</style>`;
+}
+
+function parseFlags(argv) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--") && i + 1 < argv.length) {
+      out[a.slice(2)] = argv[i + 1];
+      i++;
+    } else {
+      out._.push(a);
+    }
+  }
+  return out;
+}
+
+async function openTargetPage(pages) {
+  let target = pages.find((p) => p.url && !p.url.startsWith("devtools://")) || pages[0];
+  if (!target) {
+    target = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: "PUT" });
+  }
+  const cdp = new CdpSession(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  return { cdp, target };
+}
+
+async function cmdHtmlPreview(flags) {
+  const htmlPath = flags["html-file"] || flags.file || "";
+  const outPng = flags.out || "";
+  const width = Math.max(240, Math.min(1600, Number(flags.width || 728)));
+  const appearance = flags.appearance === "light" ? "light" : "dark";
+  if (!htmlPath || !fs.existsSync(htmlPath)) {
+    throw new Error("html-preview requires --html-file <existing path>");
+  }
+  const rawHtml = fs.readFileSync(htmlPath, "utf8");
+  const injected = buildThemeCss(appearance);
+  let doc = rawHtml;
+  if (/<head[^>]*>/i.test(doc)) {
+    doc = doc.replace(/<head([^>]*)>/i, `<head$1>\n${injected}`);
+  } else {
+    doc = `<!doctype html><html><head><meta charset="utf-8" />${injected}</head><body>${doc}</body></html>`;
+  }
+
+  await ensureChrome();
+  const created = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: "PUT" });
+  const cdp = new CdpSession(created.webSocketDebuggerUrl);
+  const consoleMessages = [];
+  try {
+    await cdp.connect();
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    cdp.on("Runtime.consoleAPICalled", (p) => {
+      const txt = (p.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+      if (txt) consoleMessages.push(`[${p.type || "log"}] ${txt}`);
+    });
+    cdp.on("Runtime.exceptionThrown", (p) => {
+      const txt = p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || "JS exception";
+      consoleMessages.push(`[error] ${txt}`);
+    });
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: 100,
+      deviceScaleFactor: 2,
+      mobile: width <= 430,
+    });
+    const frameTree = await cdp.send("Page.getFrameTree");
+    await cdp.send("Page.setDocumentContent", {
+      frameId: frameTree.frameTree.frame.id,
+      html: doc,
+    });
+    await new Promise((r) => setTimeout(r, 220));
+
+    const evalRes = await cdp.send("Runtime.evaluate", {
+      expression: `Math.max(document.body ? document.body.scrollHeight : 0, document.body ? Math.ceil(document.body.getBoundingClientRect().height) + 16 : 0, 80)`,
+      returnByValue: true,
+    });
+    const contentHeight = Math.max(80, Math.min(2400, Math.ceil(Number(evalRes?.result?.value || 420))));
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: contentHeight,
+      deviceScaleFactor: 2,
+      mobile: width <= 430,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    if (outPng) {
+      const shot = await cdp.send("Page.captureScreenshot", {
+        format: "png",
+        clip: { x: 0, y: 0, width, height: contentHeight, scale: 1 },
+      });
+      fs.mkdirSync(path.dirname(outPng), { recursive: true });
+      fs.writeFileSync(outPng, Buffer.from(shot.data, "base64"));
+    }
+
+    return {
+      ok: true,
+      width,
+      contentHeight,
+      screenshotPath: outPng,
+      consoleMessages,
+    };
+  } finally {
+    cdp.close();
+    try {
+      await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${created.id}`);
+    } catch {}
+  }
+}
+
+async function cmdStatus() {
+  const pages = await getPages();
+  if (pages === null) {
+    return { ok: true, running: false, url: "", title: "", tabCount: 0 };
+  }
+  const active = pages[0];
+  return {
+    ok: true,
+    running: true,
+    url: active?.url || "",
+    title: active?.title || "",
+    tabCount: pages.length,
+  };
+}
+
+async function cmdOpen(flags) {
+  const url = flags.url || flags._[0] || "";
+  if (!url) throw new Error("open requires --url <url>");
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const loaded = new Promise((resolve) => {
+      cdp.on("Page.loadEventFired", () => resolve());
+      setTimeout(resolve, 6000);
+    });
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 820,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await cdp.send("Page.navigate", { url });
+    await loaded;
+    await new Promise((r) => setTimeout(r, 250));
+    const meta = await cdp.send("Runtime.evaluate", {
+      expression: `({ url: location.href, title: document.title || "" })`,
+      returnByValue: true,
+    });
+    let shotPath = flags.out || "";
+    if (shotPath) {
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+    }
+    return {
+      ok: true,
+      url: meta?.result?.value?.url || url,
+      title: meta?.result?.value?.title || "",
+      screenshotPath: shotPath,
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdSnapshot() {
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="tab"],[role="link"],[contenteditable="true"]'));
+        const items = [];
+        let n = 0;
+        for (const el of els) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) continue;
+          const st = getComputedStyle(el);
+          if (st.visibility === 'hidden' || st.display === 'none') continue;
+          n += 1;
+          const ref = 'e' + n;
+          el.setAttribute('data-duet-ref', ref);
+          const tag = el.tagName.toLowerCase();
+          const role = el.getAttribute('role') || (tag === 'input' ? 'input:' + (el.type || 'text') : tag);
+          const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+          items.push('@' + ref + ' [' + role + '] ' + (label ? JSON.stringify(label) : ''));
+          if (n >= 120) break;
+        }
+        const text = (document.body?.innerText || '').trim().replace(/\\n{3,}/g, '\\n\\n').slice(0, 4000);
+        return { url: location.href, title: document.title || '', elements: items.join('\\n'), text };
+      })()`,
+      returnByValue: true,
+    });
+    return { ok: true, ...(res?.result?.value || {}) };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdAction(cmd, flags) {
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const target = flags.target || flags.selector || "";
+    const value = flags.value || flags.text || "";
+    const key = flags.key || "Enter";
+    if (cmd === "press") {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key });
+    } else if (cmd === "click" || cmd === "fill") {
+      const res = await cdp.send("Runtime.evaluate", {
+        expression: `((target, mode, val) => {
+          let el = null;
+          if (target.startsWith('@e')) {
+            el = document.querySelector('[data-duet-ref="' + target.slice(1) + '"]');
+          }
+          if (!el) {
+            try { el = document.querySelector(target); } catch {}
+          }
+          if (!el) {
+            const low = target.toLowerCase();
+            el = Array.from(document.querySelectorAll('a,button,input,textarea,[role="button"]')).find(e => (e.innerText || e.getAttribute('aria-label') || e.placeholder || '').toLowerCase().includes(low)) || null;
+          }
+          if (!el) return { ok: false, error: 'Element not found: ' + target };
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          if (mode === 'click') {
+            el.click();
+            return { ok: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 60) };
+          }
+          el.focus();
+          if ('value' in el) {
+            el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          } else if (el.isContentEditable) {
+            el.textContent = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          return { ok: true, tag: el.tagName.toLowerCase(), filled: val.length };
+        })(${JSON.stringify(target)}, ${JSON.stringify(cmd)}, ${JSON.stringify(value)})`,
+        returnByValue: true,
+      });
+      if (!res?.result?.value?.ok) {
+        return { ok: false, error: res?.result?.value?.error || "Action failed" };
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    const meta = await cdp.send("Runtime.evaluate", {
+      expression: `({ url: location.href, title: document.title || "" })`,
+      returnByValue: true,
+    });
+    let shotPath = flags.out || "";
+    if (shotPath) {
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+      fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+    }
+    return {
+      ok: true,
+      url: meta?.result?.value?.url || "",
+      title: meta?.result?.value?.title || "",
+      screenshotPath: shotPath,
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdEvaluate(flags) {
+  const expr = flags.expr || flags.expression || flags._[0] || "";
+  if (!expr) throw new Error("evaluate requires --expr <javascript>");
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const res = await cdp.send("Runtime.evaluate", {
+      expression: expr,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res?.exceptionDetails) {
+      return {
+        ok: false,
+        error: res.exceptionDetails.exception?.description || res.exceptionDetails.text || "JS error",
+      };
+    }
+    return { ok: true, value: res?.result?.value ?? null };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdScreenshot(flags) {
+  const outPng = flags.out || "";
+  if (!outPng) throw new Error("screenshot requires --out <path.png>");
+  const pages = await ensureChrome();
+  const { cdp } = await openTargetPage(pages);
+  try {
+    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+    fs.mkdirSync(path.dirname(outPng), { recursive: true });
+    fs.writeFileSync(outPng, Buffer.from(shot.data, "base64"));
+    const meta = await cdp.send("Runtime.evaluate", {
+      expression: `({ url: location.href, title: document.title || "" })`,
+      returnByValue: true,
+    });
+    return {
+      ok: true,
+      url: meta?.result?.value?.url || "",
+      title: meta?.result?.value?.title || "",
+      screenshotPath: outPng,
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+async function cmdClose() {
+  const pages = await getPages();
+  if (!pages) return { ok: true, closed: 0 };
+  for (const p of pages) {
+    try {
+      await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${p.id}`);
+    } catch {}
+  }
+  return { ok: true, closed: pages.length };
+}
+
+async function main() {
+  const cmd = process.argv[2] || "status";
+  const flags = parseFlags(process.argv.slice(3));
+  let res;
+  if (cmd === "html-preview") res = await cmdHtmlPreview(flags);
+  else if (cmd === "status") res = await cmdStatus();
+  else if (cmd === "open") res = await cmdOpen(flags);
+  else if (cmd === "snapshot") res = await cmdSnapshot();
+  else if (cmd === "click" || cmd === "fill" || cmd === "press") res = await cmdAction(cmd, flags);
+  else if (cmd === "evaluate") res = await cmdEvaluate(flags);
+  else if (cmd === "screenshot") res = await cmdScreenshot(flags);
+  else if (cmd === "close") res = await cmdClose();
+  else throw new Error(`Unknown command: ${cmd}`);
+  process.stdout.write(JSON.stringify(res) + "\n");
+  process.exit(0);
+}
+
+main().catch((err) => {
+  process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + "\n");
+  process.exit(1);
+});

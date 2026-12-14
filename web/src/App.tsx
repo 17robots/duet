@@ -37,7 +37,9 @@ import {
   cleanPromptText,
 } from "./MentionMenu";
 import { EffortModePicker, MODEL_OPTIONS, ModePicker, ModelPicker } from "./ModelPicker";
+import type { TurnCheckpointItem } from "./DiffPane";
 import type { ImportCategory, ImportInitialSource } from "./ImportModal";
+import type { SharedBrowserUpdate } from "./PreviewPane";
 import type { SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
 import {
@@ -321,6 +323,7 @@ export function App() {
   const [machineMenuOpen, setMachineMenuOpen] = createSignal(false);
   const [switchingMachine, setSwitchingMachine] = createSignal(false);
   const [streamEpoch, setStreamEpoch] = createSignal(0);
+  const [sharedBrowser, setSharedBrowser] = createSignal<SharedBrowserUpdate | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
@@ -2907,6 +2910,13 @@ export function App() {
           if (ev.kind === "device_revoked") {
             return;
           }
+          if (ev.kind === "browser_updated") {
+            try {
+              const b = JSON.parse(ev.text) as SharedBrowserUpdate;
+              setSharedBrowser(b);
+            } catch {}
+            return;
+          }
           // Direct SSE delta patching: coalesce high-frequency streaming frames at ~30fps!
           const isStreamingDelta =
             ev.kind === "chunk" ||
@@ -4533,6 +4543,7 @@ export function App() {
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <PreviewPane
                                 initialUrl={pinfo().url}
+                                sharedBrowser={sharedBrowser()}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
                                 overviewMode={overviewMode()}
@@ -4624,6 +4635,38 @@ export function App() {
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <DiffPane
                                 dir={dinfo().dir}
+                                checkpoints={(() => {
+                                  const wsCols = columnsByWs()[ws()] ?? [];
+                                  const out: TurnCheckpointItem[] = [];
+                                  for (const c of wsCols) {
+                                    for (const id of c.runIds) {
+                                      if (isVirtualPaneId(id)) continue;
+                                      const det = detailsMap()[id];
+                                      if (!det) continue;
+                                      for (const s of det.steps) {
+                                        if (!s.diff_snapshot?.trim()) continue;
+                                        out.push({
+                                          runId: id,
+                                          runTitle: det.run.title || id,
+                                          stepId: s.step_id,
+                                          label: s.title || s.step_id,
+                                          diff: s.diff_snapshot,
+                                          opId: s.op_id,
+                                        });
+                                      }
+                                    }
+                                  }
+                                  return out;
+                                })()}
+                                onRewindCheckpoint={(runId, opId) => {
+                                  void api
+                                    .rewindRun(runId, opId || "")
+                                    .then(() => {
+                                      showToast("Rewound workspace to checkpoint");
+                                      void ensureRunDetail(runId, true);
+                                    })
+                                    .catch((err) => showError(err.message));
+                                }}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
                                 overviewMode={overviewMode()}
