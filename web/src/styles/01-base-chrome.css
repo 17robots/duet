@@ -193,6 +193,19 @@ select {
   background: var(--canvas);
 }
 
+.compositor-shell.topbar-hidden {
+  grid-template-rows: 1fr;
+}
+
+.topbar-hover-edge {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 8px;
+  z-index: 44;
+}
+
 /* Whisper-Quiet 38px Top Chrome */
 .chrome-bar {
   display: flex;
@@ -202,6 +215,40 @@ select {
   border-bottom: 1px solid var(--border);
   background: rgba(12, 14, 19, 0.96);
   z-index: 30;
+}
+
+.chrome-bar.is-hidden {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 38px;
+  z-index: 45;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, -100%, 0);
+  transition: transform 160ms var(--ease-snap), opacity 130ms var(--ease);
+  will-change: transform, opacity;
+}
+
+.chrome-bar.is-hidden.peek-open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48);
+}
+
+.topbar-hide-btn {
+  font-size: 13px;
+  color: var(--text-dim);
+  opacity: 0.55;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.chrome-bar:hover .topbar-hide-btn,
+.topbar-hide-btn.active,
+.topbar-hide-btn:focus-visible {
+  opacity: 1;
 }
 
 .chrome-left,

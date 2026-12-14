@@ -166,13 +166,72 @@ export function App() {
   const [railHidden, setRailHidden] = createSignal(
     localStorage.getItem("duet.ui.railHidden") === "1",
   );
+  let railPeekTimer: number | null = null;
+  let railPeekSuppressUntil = 0;
+  const openRailPeek = () => {
+    if (performance.now() < railPeekSuppressUntil) return;
+    if (railPeekTimer !== null) {
+      window.clearTimeout(railPeekTimer);
+      railPeekTimer = null;
+    }
+    setRailPeekOpen(true);
+  };
+  const scheduleCloseRailPeek = () => {
+    if (railPeekTimer !== null) window.clearTimeout(railPeekTimer);
+    railPeekTimer = window.setTimeout(() => {
+      railPeekTimer = null;
+      setRailPeekOpen(false);
+    }, 150);
+  };
   const toggleRailHidden = () => {
+    if (railPeekTimer !== null) {
+      window.clearTimeout(railPeekTimer);
+      railPeekTimer = null;
+    }
+    railPeekSuppressUntil = performance.now() + 280;
+    setRailPeekOpen(false);
     setRailHidden((v) => {
       const next = !v;
       try {
         localStorage.setItem("duet.ui.railHidden", next ? "1" : "0");
       } catch {}
-      if (next) setRailPeekOpen(false);
+      return next;
+    });
+  };
+
+  const [topbarHidden, setTopbarHidden] = createSignal(
+    localStorage.getItem("duet.ui.topbarHidden") === "1",
+  );
+  const [topbarPeekOpen, setTopbarPeekOpen] = createSignal(false);
+  let topbarPeekTimer: number | null = null;
+  let topbarPeekSuppressUntil = 0;
+  const openTopbarPeek = () => {
+    if (performance.now() < topbarPeekSuppressUntil) return;
+    if (topbarPeekTimer !== null) {
+      window.clearTimeout(topbarPeekTimer);
+      topbarPeekTimer = null;
+    }
+    setTopbarPeekOpen(true);
+  };
+  const scheduleCloseTopbarPeek = () => {
+    if (topbarPeekTimer !== null) window.clearTimeout(topbarPeekTimer);
+    topbarPeekTimer = window.setTimeout(() => {
+      topbarPeekTimer = null;
+      setTopbarPeekOpen(false);
+    }, 170);
+  };
+  const toggleTopbarHidden = () => {
+    if (topbarPeekTimer !== null) {
+      window.clearTimeout(topbarPeekTimer);
+      topbarPeekTimer = null;
+    }
+    topbarPeekSuppressUntil = performance.now() + 280;
+    setTopbarPeekOpen(false);
+    setTopbarHidden((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("duet.ui.topbarHidden", next ? "1" : "0");
+      } catch {}
       return next;
     });
   };
@@ -3422,6 +3481,9 @@ export function App() {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.shiftKey && e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          toggleTopbarHidden();
         } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "b") {
           e.preventDefault();
           toggleRailHidden();
@@ -5703,10 +5765,38 @@ export function App() {
     );
   };
 
+  const topbarAnyPopoverOpen = createMemo(
+    () =>
+      wsMenuOpen() ||
+      newMenuOpen() ||
+      layoutMenuOpen() ||
+      machineMenuOpen() ||
+      attentionInboxOpen(),
+  );
+
   return (
-    <div class={`compositor-shell ${overviewMode() ? "in-overview" : ""}`}>
-      {/* Whisper-quiet 38px Top Chrome */}
-      <header class="chrome-bar">
+    <div
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""}`}
+    >
+      {/* Top-edge 8px hover trigger when Top Chrome Bar is hidden */}
+      <Show when={topbarHidden()}>
+        <div
+          class="topbar-hover-edge"
+          onMouseEnter={openTopbarPeek}
+          onMouseLeave={scheduleCloseTopbarPeek}
+        />
+      </Show>
+
+      {/* Whisper-quiet 38px Top Chrome (auto-peeks smoothly when hidden) */}
+      <header
+        class={`chrome-bar ${topbarHidden() ? "is-hidden" : ""} ${topbarPeekOpen() || topbarAnyPopoverOpen() ? "peek-open" : ""}`}
+        onMouseEnter={() => {
+          if (topbarHidden()) openTopbarPeek();
+        }}
+        onMouseLeave={() => {
+          if (topbarHidden()) scheduleCloseTopbarPeek();
+        }}
+      >
         <div class="chrome-left">
           <div class="brand-lockup">
             <span class="brand-glyph">d</span>
@@ -6581,6 +6671,21 @@ export function App() {
                           type="button"
                           class="menu-row"
                           onClick={() => {
+                            toggleTopbarHidden();
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">{topbarHidden() ? "⌄" : "⌃"}</span>
+                          <span class="menu-row-label">
+                            {topbarHidden() ? "Pin Top Bar" : "Hide Top Bar"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">Alt+Shift+B</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
                             setLayoutMenuOpen(false);
                             setSettingsTab("appearance");
                             setSettingsOpen(true);
@@ -6632,6 +6737,19 @@ export function App() {
           >
             <IconSettings size={14} />
           </button>
+          <button
+            type="button"
+            class={`chrome-btn icon-only topbar-hide-btn ${topbarHidden() ? "active" : ""}`}
+            onClick={() => toggleTopbarHidden()}
+            title={
+              topbarHidden()
+                ? "Pin Top Bar (Alt+Shift+B)"
+                : "Hide Top Bar (Alt+Shift+B · hover top edge anytime to peek)"
+            }
+            aria-label={topbarHidden() ? "Pin top bar" : "Hide top bar"}
+          >
+            {topbarHidden() ? "⌄" : "⌃"}
+          </button>
         </div>
       </header>
 
@@ -6659,8 +6777,8 @@ export function App() {
         <nav
           class={`ws-dots-rail ${railPeekOpen() ? "peek-open" : ""} ${railHidden() ? "is-hidden" : ""}`}
           aria-label="Workspaces"
-          onMouseEnter={() => setRailPeekOpen(true)}
-          onMouseLeave={() => setRailPeekOpen(false)}
+          onMouseEnter={openRailPeek}
+          onMouseLeave={scheduleCloseRailPeek}
         >
           <Show when={!railHidden()}>
             <For each={visibleWorkspaces()} keyed={(ws) => ws}>
@@ -7777,6 +7895,7 @@ export function App() {
               setOverviewMode((v) => !v);
             }}
             onToggleRail={() => toggleRailHidden()}
+            onToggleTopbar={() => toggleTopbarHidden()}
             onCycleWidth={() => {
               const id = focusedColId();
               if (id) cycleColumnWidth(id);

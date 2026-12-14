@@ -133,6 +133,7 @@ export interface CommandPaletteProps {
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
   onToggleRail?: () => void;
+  onToggleTopbar?: () => void;
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
@@ -391,6 +392,21 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onToggleRail?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleTopbar
+        ? [
+            {
+              id: "act-toggle-topbar",
+              group: "Actions",
+              title: "Toggle Top Bar",
+              sub: "Hide or pin the top chrome bar (hover top edge anytime to peek)",
+              shortcut: "Alt+Shift+B",
+              run: () => {
+                props.onClose();
+                props.onToggleTopbar?.();
               },
             },
           ]

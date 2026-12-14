@@ -1427,7 +1427,7 @@
 }
 
 .ws-dots-rail.is-hidden .ws-rail-peek {
-  left: 10px;
+  left: 8px;
 }
 
 .ws-dot-hide {
@@ -1524,6 +1524,17 @@
   background: var(--border);
 }
 
+@keyframes vtabsSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-12px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .vtabs-sidebar {
   position: absolute;
   top: 0;
@@ -1539,6 +1550,7 @@
   background: var(--surface);
   border-right: 1px solid var(--border-strong);
   box-shadow: 12px 0 36px rgba(0, 0, 0, 0.42);
+  animation: vtabsSlideIn 140ms var(--ease-snap);
 }
 
 .vtabs-sidebar.is-pinned {
@@ -1549,6 +1561,7 @@
   z-index: 20;
   border-right: 1px solid var(--border);
   box-shadow: none;
+  animation: none;
 }
 
 .vtabs-pin-btn.active {
@@ -1906,7 +1919,7 @@
 /* Hover Quick-Peek Panel alongside left rail */
 .ws-rail-peek {
   position: absolute;
-  left: 26px;
+  left: 28px;
   top: 50%;
   min-width: 168px;
   max-width: 224px;
@@ -1920,9 +1933,20 @@
   gap: 2px;
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(-6px, -50%, 0);
-  transition: opacity var(--dur-ui) var(--ease-snap), transform var(--dur-ui) var(--ease-snap);
+  transform: translate3d(-8px, -50%, 0);
+  transition: opacity 140ms var(--ease), transform 160ms var(--ease-snap);
+  will-change: transform, opacity;
   z-index: 50;
+}
+
+/* Invisible hover bridge between left edge/rail and peek panel so moving mouse across never flickers */
+.ws-rail-peek::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -14px;
+  width: 16px;
 }
 
 .ws-dots-rail.peek-open .ws-rail-peek {
