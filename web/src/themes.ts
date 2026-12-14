@@ -91,6 +91,8 @@ export const ALL_WIDTH_PRESETS: Array<{
 
 const VALID_WIDTHS = new Set<ColumnWidthPreset>(["narrow", "half", "wide", "full"]);
 
+export type ReadingWidthMode = "t3" | "balanced" | "wide";
+
 export interface AppearancePrefs {
   theme: ThemeId;
   accent: AccentId;
@@ -101,6 +103,7 @@ export interface AppearancePrefs {
   presetWidths: ColumnWidthPreset[];
   centerFocused: CenterFocusedMode;
   columnGaps: ColumnGapsMode;
+  readingWidth: ReadingWidthMode;
 }
 
 const STORAGE_KEY = "duet.appearance.v1";
@@ -142,6 +145,10 @@ export function loadAppearance(): AppearancePrefs {
         parsed.columnGaps === "none" || parsed.columnGaps === "compact"
           ? parsed.columnGaps
           : "default";
+      const validReading: ReadingWidthMode =
+        parsed.readingWidth === "balanced" || parsed.readingWidth === "wide"
+          ? parsed.readingWidth
+          : "t3";
       return {
         theme: validTheme,
         accent: validAccent,
@@ -152,6 +159,7 @@ export function loadAppearance(): AppearancePrefs {
         presetWidths: validPresets,
         centerFocused: validCenter,
         columnGaps: validGaps,
+        readingWidth: validReading,
       };
     }
   } catch {}
@@ -165,6 +173,7 @@ export function loadAppearance(): AppearancePrefs {
     presetWidths: ["full", "wide", "half", "narrow"],
     centerFocused: "always",
     columnGaps: "default",
+    readingWidth: "t3",
   };
 }
 
@@ -182,4 +191,5 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   root.setAttribute("data-motion", prefs.motion);
   root.setAttribute("data-font-scale", prefs.fontScale);
   root.setAttribute("data-gaps", prefs.columnGaps);
+  root.setAttribute("data-reading-width", prefs.readingWidth);
 }

@@ -862,10 +862,19 @@ select {
 }
 
 /* Full-screen chats get a calm, centered T3-style reading column while tool panes stay edge-to-edge */
+:root {
+  --reading-max-w: 768px;
+}
+[data-reading-width="balanced"] {
+  --reading-max-w: 860px;
+}
+[data-reading-width="wide"] {
+  --reading-max-w: 1040px;
+}
 .niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .stream-inner-col,
 .niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .strip-composer-wrap,
 .niri-col.w-full .thread-pane:not(.files-pane):not(.diff-pane):not(.term-pane):not(.preview-pane) .ribbon-inner-row {
-  max-width: 860px;
+  max-width: var(--reading-max-w, 768px);
   width: 100%;
   margin-left: auto;
   margin-right: auto;
@@ -11124,4 +11133,139 @@ kbd {
 .live-sync-tag.syncing {
   opacity: 0.7;
   cursor: wait;
+}
+
+/* ============================================================
+   SMOOTH THREAD STREAM, LEFT-EDGE TURN TICK RAIL & UNREAD PILL
+   ============================================================ */
+.tp-stream-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tp-stream {
+  overflow-anchor: auto;
+  scroll-behavior: auto;
+}
+
+.turn-tick-rail {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 4px;
+  max-height: calc(100% - 48px);
+  opacity: 0.48;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.turn-tick-rail:hover {
+  opacity: 1;
+}
+
+.turn-tick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 9px;
+  padding: 0 4px 0 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.turn-tick-bar {
+  display: block;
+  width: 9px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+  transition: width var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.turn-tick:hover .turn-tick-bar {
+  width: 16px;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.turn-tick.active .turn-tick-bar {
+  width: 18px;
+  background: var(--accent);
+}
+
+.turn-tick.running .turn-tick-bar {
+  width: 16px;
+  background: #34d399;
+}
+
+.turn-tick-tip {
+  position: absolute;
+  left: 24px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface, #101219);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.turn-tick-num {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.turn-tick-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-soft);
+}
+
+.jump-bottom-btn.has-unread {
+  border-color: rgba(125, 211, 252, 0.48);
+  background: rgba(14, 30, 48, 0.96);
+  color: var(--accent);
+}
+
+[data-theme="paper"] .turn-tick-bar {
+  background: rgba(15, 23, 42, 0.24);
+}
+
+[data-theme="paper"] .turn-tick:hover .turn-tick-bar {
+  background: rgba(15, 23, 42, 0.65);
+}
+
+[data-theme="paper"] .turn-tick-tip {
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="paper"] .jump-bottom-btn.has-unread {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.4);
+  color: #0369a1;
+}
+
+@media (max-width: 780px) {
+  .turn-tick-rail {
+    display: none;
+  }
 }

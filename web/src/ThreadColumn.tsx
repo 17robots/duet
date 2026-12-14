@@ -757,6 +757,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
 
   let streamRef: HTMLDivElement | undefined;
+  let composerWrapRef: HTMLDivElement | undefined;
+  let autoLoadingHistory = false;
+  let lastStreamSig = -1;
+  const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
+  const [activeTurnId, setActiveTurnId] = createSignal("");
+  const [hoveredTickId, setHoveredTickId] = createSignal("");
 
   const run = () => props.detail.run;
   const steps = () => props.detail.steps;
@@ -799,22 +805,137 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   createEffect(
     () => streamSignature(),
-    () => {
-      if (!stickBottom() || !streamRef || props.overviewMode) return;
+    (sig) => {
+      if (!streamRef || props.overviewMode) return;
+      const changed = lastStreamSig !== -1 && sig !== lastStreamSig;
+      lastStreamSig = sig;
+      if (!stickBottom()) {
+        if (changed) setHasUnreadBelow(true);
+        return;
+      }
+      setHasUnreadBelow(false);
       requestAnimationFrame(() => {
         if (streamRef) streamRef.scrollTop = streamRef.scrollHeight;
       });
     },
   );
 
+  // Auto-focus composer gently (without disrupting strip scroll) when a thread gains focus.
+  createEffect(
+    () => props.focused && !props.overviewMode,
+    (isFocused) => {
+      if (!isFocused) return;
+      requestAnimationFrame(() => {
+        const ae = document.activeElement as HTMLElement | null;
+        if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) {
+          return;
+        }
+        if (document.querySelector(".modal-backdrop")) return;
+        const ta = composerWrapRef?.querySelector("textarea") as HTMLTextAreaElement | null;
+        ta?.focus({ preventScroll: true });
+      });
+    },
+  );
+
+  // Keyboard turn-by-turn navigation: Alt+[ (previous turn) and Alt+] (next turn)
+  createEffect(
+    () => props.focused && !props.overviewMode,
+    (isFocused) => {
+      if (!isFocused) return;
+      const onTurnNav = (e: KeyboardEvent) => {
+        if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (e.key !== "[" && e.key !== "]") return;
+        const list = steps();
+        if (list.length < 2) return;
+        e.preventDefault();
+        const curId = activeTurnId() || list[list.length - 1]?.step_id || "";
+        let idx = list.findIndex((s) => s.step_id === curId);
+        if (idx < 0) idx = list.length - 1;
+        const nextIdx = e.key === "[" ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
+        const target = list[nextIdx];
+        if (target) {
+          setActiveTurnId(target.step_id);
+          scrollToTurn(target.step_id);
+        }
+      };
+      window.addEventListener("keydown", onTurnNav);
+      return () => window.removeEventListener("keydown", onTurnNav);
+    },
+  );
+
+  const loadEarlierTurns = (delta = 20) => {
+    const el = streamRef;
+    if (!el || hiddenTurnCount() <= 0 || autoLoadingHistory) return;
+    autoLoadingHistory = true;
+    const prevHeight = el.scrollHeight;
+    const prevTop = el.scrollTop;
+    setVisibleTurnLimit((v) => v + delta);
+    requestAnimationFrame(() => {
+      if (streamRef) {
+        const diff = streamRef.scrollHeight - prevHeight;
+        if (diff > 0) streamRef.scrollTop = prevTop + diff;
+      }
+      window.setTimeout(() => {
+        autoLoadingHistory = false;
+      }, 120);
+    });
+  };
+
   const handleStreamScroll = () => {
     if (!streamRef) return;
     const dist = streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight;
-    setStickBottom(dist < 64);
+    const atBottom = dist < 64;
+    setStickBottom(atBottom);
+    if (atBottom) setHasUnreadBelow(false);
+
+    // Seamless auto-load earlier turns when scrolling near top
+    if (streamRef.scrollTop < 140 && hiddenTurnCount() > 0 && !autoLoadingHistory) {
+      loadEarlierTurns(20);
+    }
+
+    // Track active turn for the left-edge tick rail
+    const stRect = streamRef.getBoundingClientRect();
+    const midY = stRect.top + stRect.height * 0.35;
+    const nodes = streamRef.querySelectorAll("[data-turn-id]");
+    let bestId = "";
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i] as HTMLElement;
+      const r = node.getBoundingClientRect();
+      if (r.top <= midY) bestId = node.dataset.turnId || "";
+      else break;
+    }
+    if (bestId && bestId !== activeTurnId()) {
+      setActiveTurnId(bestId);
+    }
   };
+
+  const turnTickItems = createMemo(() => {
+    const list = steps();
+    if (list.length < 3) return [];
+    const maxTicks = 36;
+    const picked: Array<{ step_id: string; num: number; label: string; status: string }> = [];
+    const stride = list.length <= maxTicks ? 1 : (list.length - 1) / (maxTicks - 1);
+    const seen = new Set<number>();
+    for (let i = 0; i < Math.min(list.length, maxTicks); i++) {
+      const idx = Math.min(list.length - 1, Math.round(i * stride));
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      const s = list[idx];
+      const rawPrompt = idx === 0 && !s.prompt?.trim() ? run().prompt || "" : s.prompt || "";
+      const clean = cleanPromptText(rawPrompt, `Turn ${idx + 1}`).replace(/\s+/g, " ").trim();
+      picked.push({
+        step_id: s.step_id,
+        num: idx + 1,
+        label: clean.slice(0, 68) || `Turn ${idx + 1}`,
+        status: s.status,
+      });
+    }
+    return picked;
+  });
 
   const jumpToBottom = () => {
     setStickBottom(true);
+    setHasUnreadBelow(false);
     const el = streamRef;
     if (!el) return;
     const target = el.scrollHeight - el.clientHeight;
@@ -2135,29 +2256,68 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Calm Conversational Stream */}
-      <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
-        <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
-          <Show when={hiddenTurnCount() > 0}>
-            <div class="earlier-turns-bar">
-              <button
-                type="button"
-                class="earlier-turns-btn"
-                onClick={() => setVisibleTurnLimit((v) => v + 20)}
-              >
-                ↑ Load earlier turns ({hiddenTurnCount()} hidden)
-              </button>
-              <Show when={hiddenTurnCount() > 20}>
+      {/* Calm Conversational Stream + Left-Edge Turn Tick Rail */}
+      <div class="tp-stream-shell">
+        <Show when={turnTickItems().length >= 3 && !props.overviewMode && props.columnWidth !== "narrow"}>
+          <nav
+            class="turn-tick-rail"
+            aria-label="Jump to turn"
+            onMouseLeave={() => setHoveredTickId("")}
+          >
+            <For each={turnTickItems()} keyed={(t) => t.step_id}>
+              {(tick) => {
+                const isActive = () =>
+                  activeTurnId()
+                    ? activeTurnId() === tick().step_id
+                    : tick().num === steps().length;
+                const isHovered = () => hoveredTickId() === tick().step_id;
+                return (
+                  <button
+                    type="button"
+                    class={`turn-tick ${isActive() ? "active" : ""} ${tick().status === "running" ? "running" : ""}`}
+                    onMouseEnter={() => setHoveredTickId(tick().step_id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveTurnId(tick().step_id);
+                      scrollToTurn(tick().step_id);
+                    }}
+                  >
+                    <span class="turn-tick-bar" />
+                    <Show when={isHovered()}>
+                      <span class="turn-tick-tip">
+                        <span class="turn-tick-num">#{tick().num}</span>
+                        <span class="turn-tick-text">{tick().label}</span>
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </nav>
+        </Show>
+
+        <div ref={streamRef} class="tp-stream" onScroll={handleStreamScroll}>
+          <div class={props.zenFocused ? "zen-inner-col" : "stream-inner-col"}>
+            <Show when={hiddenTurnCount() > 0}>
+              <div class="earlier-turns-bar">
                 <button
                   type="button"
-                  class="earlier-turns-all-btn"
-                  onClick={() => setVisibleTurnLimit(steps().length)}
+                  class="earlier-turns-btn"
+                  onClick={() => loadEarlierTurns(20)}
                 >
-                  Show all {steps().length}
+                  ↑ Load earlier turns ({hiddenTurnCount()} hidden)
                 </button>
-              </Show>
-            </div>
-          </Show>
+                <Show when={hiddenTurnCount() > 20}>
+                  <button
+                    type="button"
+                    class="earlier-turns-all-btn"
+                    onClick={() => loadEarlierTurns(steps().length)}
+                  >
+                    Show all {steps().length}
+                  </button>
+                </Show>
+              </div>
+            </Show>
 
           <Show when={run().prompt && hiddenTurnCount() === 0}>
             <UserMessageBubble
@@ -2503,6 +2663,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
         </div>
+        </div>
       </div>
 
       {/* Inline Quick Delegate Bar (opened via /delegate) */}
@@ -2574,14 +2735,22 @@ export function ThreadPane(props: ThreadPaneProps) {
 
       {/* Jump-to-bottom pill when user scrolled up */}
       <Show when={!stickBottom() && !props.overviewMode}>
-        <button type="button" class="jump-bottom-btn" onClick={jumpToBottom} title="Jump to latest">
-          ↓ Latest
+        <button
+          type="button"
+          class={`jump-bottom-btn ${hasUnreadBelow() ? "has-unread" : ""}`}
+          onClick={jumpToBottom}
+          title="Jump to latest"
+        >
+          {hasUnreadBelow() ? "↓ New reply" : "↓ Latest"}
         </button>
       </Show>
 
       {/* Minimal T3 Floating Composer + Queued Follow-ups Strip */}
       <Show when={!props.overviewMode}>
-        <div class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}>
+        <div
+          ref={composerWrapRef}
+          class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}
+        >
           <Show when={(props.queuedMessages?.length ?? 0) > 0}>
             <div class="queue-strip">
               <div class="queue-strip-head">
@@ -2682,9 +2851,13 @@ export function ThreadPane(props: ThreadPaneProps) {
               dir={run().cwd || "."}
               rows={1}
               placeholder={
-                run().status === "running"
-                  ? "Queue your next message while agent works… (/settle, /ship, @file)"
-                  : "Message or steer… / for commands, @ for files, drop files or use mic"
+                run().external_ref?.startsWith("t3code:")
+                  ? run().status === "running"
+                    ? "Live-synced from T3 Code (working…) · type to send a local Duet follow-up"
+                    : "Reply locally in Duet (T3 Code sync is read-only) · / for commands, @ for files"
+                  : run().status === "running"
+                    ? "Queue your next message while agent works… (/settle, /ship, @file)"
+                    : "Message or steer… / for commands, @ for files, drop files or use mic"
               }
               value={composerText()}
               tags={composerTags()}

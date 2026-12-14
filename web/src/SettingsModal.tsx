@@ -1158,6 +1158,32 @@ export function SettingsModal(props: SettingsModalProps) {
 
                     <div class="settings-opt-row">
                       <div>
+                        <strong>Full-Screen Reading Width</strong>
+                        <div class="settings-prov-detail">
+                          Centered prose column width when a chat is at <code>100%</code> width.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            ["t3", "768px"],
+                            ["balanced", "860px"],
+                            ["wide", "Wide"],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.readingWidth === id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ readingWidth: id })}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
                         <strong>Default Tool Width</strong>
                         <div class="settings-prov-detail">
                           Initial width for side-by-side Terminals, Files, Diff/PR, and Preview panes.
