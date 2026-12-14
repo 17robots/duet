@@ -165,6 +165,19 @@ export function App() {
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
+  const [railHidden, setRailHidden] = createSignal(
+    localStorage.getItem("duet.ui.railHidden") === "1",
+  );
+  const toggleRailHidden = () => {
+    setRailHidden((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("duet.ui.railHidden", next ? "1" : "0");
+      } catch {}
+      if (next) setRailPeekOpen(false);
+      return next;
+    });
+  };
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
@@ -3120,6 +3133,9 @@ export function App() {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          toggleRailHidden();
         } else if (matchChord(e, kb.toggleFocus)) {
           e.preventDefault();
           setOverviewMode(false);
@@ -6217,6 +6233,21 @@ export function App() {
                           type="button"
                           class="menu-row"
                           onClick={() => {
+                            toggleRailHidden();
+                            setLayoutMenuOpen(false);
+                          }}
+                        >
+                          <span class="layout-menu-sym">{railHidden() ? "⇥" : "⇤"}</span>
+                          <span class="menu-row-label">
+                            {railHidden() ? "Show Left Workspace Rail" : "Hide Left Workspace Rail"}
+                          </span>
+                          <span class="spacer" />
+                          <span class="kbd">Alt+B</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
                             setLayoutMenuOpen(false);
                             setSettingsTab("appearance");
                             setSettingsOpen(true);
@@ -6284,7 +6315,7 @@ export function App() {
 
       {/* Main Niri Canvas */}
       <main
-        class="niri-stage"
+        class={`niri-stage ${railHidden() ? "rail-hidden" : ""}`}
         onMouseDown={() => {
           if (machineMenuOpen()) {
             setMachineMenuOpen(false);
@@ -6303,52 +6334,66 @@ export function App() {
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
-        {/* Far-left minimal Niri workspace rail with Home pin + hover Quick-Peek */}
+        {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and edge-reveal when hidden */}
         <nav
-          class={`ws-dots-rail ${railPeekOpen() ? "peek-open" : ""}`}
+          class={`ws-dots-rail ${railPeekOpen() ? "peek-open" : ""} ${railHidden() ? "is-hidden" : ""}`}
           aria-label="Workspaces"
           onMouseEnter={() => setRailPeekOpen(true)}
           onMouseLeave={() => setRailPeekOpen(false)}
         >
-          <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-            {(ws, idx) => {
-              const isHome = () => isHomeWorkspace(ws());
-              const st = () => workspaceStatus(ws());
-              const isActive = () => activeWorkspace() === ws();
-              const count = () => (columnsByWs()[ws()] ?? []).length;
-              const hasUnread = () => wsUnreadCount(ws()) > 0;
-              return (
-                <>
-                  <button
-                    type="button"
-                    class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} st-${st()}`}
-                    title={isHome() ? `Home (${count()}) · Alt+0` : `/${ws()} (${count()})`}
-                    onClick={() => goToWorkspace(ws())}
-                  >
-                    <Show when={!isHome()} fallback={<span class="ws-home-glyph">⌂</span>}>
-                      <span class="ws-dot-pill" />
+          <Show when={!railHidden()}>
+            <For each={visibleWorkspaces()} keyed={(ws) => ws}>
+              {(ws, idx) => {
+                const isHome = () => isHomeWorkspace(ws());
+                const st = () => workspaceStatus(ws());
+                const isActive = () => activeWorkspace() === ws();
+                const count = () => (columnsByWs()[ws()] ?? []).length;
+                const hasUnread = () => wsUnreadCount(ws()) > 0;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} st-${st()}`}
+                      title={isHome() ? `Home (${count()}) · Alt+0` : `/${ws()} (${count()})`}
+                      onClick={() => goToWorkspace(ws())}
+                    >
+                      <Show when={!isHome()} fallback={<span class="ws-home-glyph">⌂</span>}>
+                        <span class="ws-dot-pill" />
+                      </Show>
+                    </button>
+                    <Show when={isHome() && idx() === 0}>
+                      <span class="ws-rail-sep" aria-hidden="true" />
                     </Show>
-                  </button>
-                  <Show when={isHome() && idx() === 0}>
-                    <span class="ws-rail-sep" aria-hidden="true" />
-                  </Show>
-                </>
-              );
-            }}
-          </For>
-          <button
-            type="button"
-            class="ws-dot-add"
-            title="Open or create project workspace"
-            onClick={(e) => {
-              e.stopPropagation();
-              openProjectCreator("open");
-            }}
-          >
-            +
-          </button>
+                  </>
+                );
+              }}
+            </For>
+            <button
+              type="button"
+              class="ws-dot-add"
+              title="Open or create project workspace"
+              onClick={(e) => {
+                e.stopPropagation();
+                openProjectCreator("open");
+              }}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              class="ws-dot-hide"
+              title="Hide workspace rail (Alt+B · hover left edge anytime to peek)"
+              aria-label="Hide workspace rail"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleRailHidden();
+              }}
+            >
+              ‹
+            </button>
+          </Show>
 
-          {/* Left Rail Quick-Peek: hover rail to see every row name + live status badges */}
+          {/* Left Rail Quick-Peek: hover rail (or left edge when hidden) to see every row name + live status badges */}
           <div class="ws-rail-peek" onMouseDown={(e) => e.stopPropagation()}>
             <For each={visibleWorkspaces()} keyed={(ws) => ws}>
               {(ws, idx) => {
@@ -6417,6 +6462,16 @@ export function App() {
                 );
               }}
             </For>
+            <div class="ws-peek-divider" />
+            <button
+              type="button"
+              class="ws-peek-row ws-peek-toggle"
+              onClick={() => toggleRailHidden()}
+            >
+              <span class="ws-peek-name">{railHidden() ? "⇥ Pin workspace rail" : "⇤ Hide rail"}</span>
+              <span class="spacer" />
+              <span class="ws-peek-count">Alt+B</span>
+            </button>
           </div>
         </nav>
 
@@ -7492,6 +7547,7 @@ export function App() {
               setZenFocusMode(false);
               setOverviewMode((v) => !v);
             }}
+            onToggleRail={() => toggleRailHidden()}
             onCycleWidth={() => {
               const id = focusedColId();
               if (id) cycleColumnWidth(id);

@@ -374,6 +374,10 @@ select {
   background: var(--canvas);
 }
 
+.niri-stage.rail-hidden {
+  grid-template-columns: 1fr;
+}
+
 /* Far-Left Minimal Niri Workspace Dots Gutter */
 .ws-dots-rail {
   display: flex;

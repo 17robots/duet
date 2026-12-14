@@ -132,6 +132,7 @@ export interface CommandPaletteProps {
   onOpenSettings: () => void;
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
+  onToggleRail?: () => void;
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
@@ -379,6 +380,21 @@ export function CommandPalette(props: CommandPaletteProps) {
           props.onToggleOverview();
         },
       },
+      ...(props.onToggleRail
+        ? [
+            {
+              id: "act-toggle-rail",
+              group: "Actions",
+              title: "Toggle Left Workspace Rail",
+              sub: "Hide or show the left workspace dots rail (hover left edge to peek)",
+              shortcut: "Alt+B",
+              run: () => {
+                props.onClose();
+                props.onToggleRail?.();
+              },
+            },
+          ]
+        : []),
       {
         id: "act-width",
         group: "Actions",
