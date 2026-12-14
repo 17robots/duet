@@ -208,6 +208,16 @@ interface DragPayload {
   fromWs: string;
 }
 
+function isVirtualPaneId(id: string): boolean {
+  return (
+    id.startsWith("draft-") ||
+    id.startsWith("term-") ||
+    id.startsWith("files-") ||
+    id.startsWith("diff-") ||
+    id.startsWith("preview-")
+  );
+}
+
 export function App() {
   const [connected, setConnected] = createSignal(false);
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
@@ -1068,13 +1078,6 @@ export function App() {
       },
     });
   };
-
-  const isVirtualPaneId = (id: string) =>
-    id.startsWith("draft-") ||
-    id.startsWith("term-") ||
-    id.startsWith("files-") ||
-    id.startsWith("diff-") ||
-    id.startsWith("preview-");
 
   const inFlightDetails = new Set<string>();
 
