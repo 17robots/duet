@@ -110,6 +110,7 @@ fn print_usage() {
   console.println("")
   console.println("Usage:")
   console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--app | --open]")
+  console.println("  duet relay [--port 8443] [--secret TOKEN] [--web web/dist]")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -317,6 +318,7 @@ fn main() i32 {
   port_override: u16 = 0
   launch_app := false
   launch_open := false
+  relay_secret: []const u8 = process.environment_or(arena, "DUET_RELAY_SECRET", "")
 
   idx: usize = 2
   for idx < program.args.len {
@@ -326,6 +328,9 @@ fn main() i32 {
       idx += 2
     } else if bytes.equal(a, "--web") && idx + 1 < program.args.len {
       web_dir = program.args[idx + 1]
+      idx += 2
+    } else if bytes.equal(a, "--secret") && idx + 1 < program.args.len {
+      relay_secret = program.args[idx + 1]
       idx += 2
     } else if bytes.equal(a, "--port") && idx + 1 < program.args.len {
       parsed := parse.value<u64>(program.args[idx + 1]) catch 0
@@ -342,6 +347,16 @@ fn main() i32 {
     } else {
       idx += 1
     }
+  }
+
+  if bytes.equal(sub, "relay") {
+    rport: u16 = 8443
+    if port_override > 0 { rport = port_override }
+    run_relay_server(arena, rport, relay_secret, web_dir) catch err {
+      console.eprintln("duet relay: {}", err)
+      return 1
+    }
+    return 0
   }
 
   eng := init_engine(

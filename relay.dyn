@@ -1,0 +1,824 @@
+// Duet Online Relay: standalone HTTPS-ready relay server (`duet relay`) + outbound tunnel client
+// so home computers behind NAT/CGNAT stay reachable from any browser or phone without port forwarding.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/console"
+use "std/fs"
+use "std/net"
+use "std/net/socket"
+use "std/process"
+use "std/sync"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+
+const MaxRelayMachines: usize = 32
+const MaxRelayPending: usize = 48
+
+// ============================================================
+// BASE64 ENCODER (complements decode_base64 in files.dyn)
+// ============================================================
+fn encode_base64(arena: *mem.Arena, src: []const u8) []const u8 {
+  if src.len == 0 { return "" }
+  alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  out_len := ((src.len + 2) / 3) * 4
+  buf := mem.push_bytes(arena, out_len)
+  si: usize = 0
+  di: usize = 0
+  for si < src.len {
+    b0: u32 = src[si]
+    has1 := si + 1 < src.len
+    has2 := si + 2 < src.len
+    b1: u32 = 0
+    b2: u32 = 0
+    if has1 { b1 = src[si + 1] }
+    if has2 { b2 = src[si + 2] }
+    triple := (b0 << 16) | (b1 << 8) | b2
+    buf[di] = alpha[(triple >> 18) & 63]
+    buf[di + 1] = alpha[(triple >> 12) & 63]
+    if has1 { buf[di + 2] = alpha[(triple >> 6) & 63] } else { buf[di + 2] = '=' }
+    if has2 { buf[di + 3] = alpha[triple & 63] } else { buf[di + 3] = '=' }
+    si += 3
+    di += 4
+  }
+  return buf[..di]
+}
+
+// ============================================================
+// OUTBOUND TUNNEL CLIENT (runs inside `duet serve`)
+// ============================================================
+nocopy struct RelayRuntime {
+  lock: sync.Mutex,
+  connected: bool,
+  last_ping_at: i64,
+  err_buf: [256]u8,
+  err_len: usize,
+}
+
+g_relay_rt: RelayRuntime
+
+fn relay_rt_set_state(ok: bool, err_msg: []const u8) {
+  sync.lock(&g_relay_rt.lock)
+  g_relay_rt.connected = ok
+  if ok { g_relay_rt.last_ping_at = unix_ms() }
+  n := err_msg.len
+  if n > g_relay_rt.err_buf.len { n = g_relay_rt.err_buf.len }
+  for i in 0..n { g_relay_rt.err_buf[i] = err_msg[i] }
+  g_relay_rt.err_len = n
+  sync.unlock(&g_relay_rt.lock)
+}
+
+fn ensure_relay_machine_id(eng: *Engine, arena: *mem.Arena) []const u8 {
+  cur := bytes.trim(get_kv_setting_db(eng, arena, "relay_machine_id"))
+  if cur.len > 0 { return cur }
+  host := read_hostname(arena)
+  // Slugify hostname + 4 hex chars
+  slug_buf := mem.push_bytes(arena, host.len + 16)
+  sl: usize = 0
+  for i in 0..host.len {
+    if sl >= 18 { break }
+    c := host[i]
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+      slug_buf[sl] = c
+      sl += 1
+    } else if c >= 'A' && c <= 'Z' {
+      slug_buf[sl] = c + 32
+      sl += 1
+    } else if sl > 0 && slug_buf[sl - 1] != '-' {
+      slug_buf[sl] = '-'
+      sl += 1
+    }
+  }
+  prefix: []const u8 = slug_buf[..sl]
+  if prefix.len == 0 { prefix = "duet" }
+  id := strings.format(arena, "{}-{}", prefix, generate_random_hex(arena, 2))
+  set_kv_setting_db(eng, "relay_machine_id", id)
+  return id
+}
+
+fn load_relay_status(eng: *Engine, arena: *mem.Arena) RelayStatusResponse {
+  enabled_raw := bytes.trim(get_kv_setting_db(eng, arena, "relay_enabled"))
+  url := trim_trailing_slash(bytes.trim(get_kv_setting_db(eng, arena, "relay_url")))
+  secret := bytes.trim(get_kv_setting_db(eng, arena, "relay_secret"))
+  name := bytes.trim(get_kv_setting_db(eng, arena, "relay_machine_name"))
+  if name.len == 0 { name = read_hostname(arena) }
+
+  // Allow env-var bootstrap if DB not configured yet
+  if url.len == 0 {
+    env_url := trim_trailing_slash(bytes.trim(process.environment_or(arena, "DUET_RELAY_URL", "")))
+    if env_url.len > 0 {
+      url = env_url
+      enabled_raw = "1"
+    }
+  }
+  if secret.len == 0 {
+    secret = bytes.trim(process.environment_or(arena, "DUET_RELAY_SECRET", ""))
+  }
+
+  enabled := bytes.equal(enabled_raw, "1") || bytes.equal(enabled_raw, "true")
+  mid := ensure_relay_machine_id(eng, arena)
+  pub_url: []const u8 = ""
+  if enabled && url.len > 0 && mid.len > 0 {
+    pub_url = strings.format(arena, "{}/m/{}", url, mid)
+  }
+
+  sync.lock(&g_relay_rt.lock)
+  conn := g_relay_rt.connected
+  ping_at := g_relay_rt.last_ping_at
+  err_copy := strings.clone(arena, g_relay_rt.err_buf[..g_relay_rt.err_len])
+  sync.unlock(&g_relay_rt.lock)
+
+  return RelayStatusResponse{
+    enabled: enabled,
+    connected: enabled && conn,
+    url: url,
+    machine_id: mid,
+    machine_name: name,
+    public_machine_url: pub_url,
+    has_secret: secret.len > 0,
+    last_error: err_copy,
+    last_ping_at: ping_at,
+  }
+}
+
+fn save_relay_config(eng: *Engine, arena: *mem.Arena, req: *const RelayConfigRequest) RelayStatusResponse {
+  clean_url := trim_trailing_slash(bytes.trim(req.url))
+  clean_name := bytes.trim(req.machine_name)
+  clean_secret := bytes.trim(req.secret)
+  if req.enabled {
+    set_kv_setting_db(eng, "relay_enabled", "1")
+  } else {
+    set_kv_setting_db(eng, "relay_enabled", "0")
+    relay_rt_set_state(false, "")
+  }
+  set_kv_setting_db(eng, "relay_url", clean_url)
+  if clean_name.len > 0 {
+    set_kv_setting_db(eng, "relay_machine_name", clean_name)
+  }
+  // Only overwrite secret if caller passed a non-empty value (preserves existing secret on toggle)
+  if clean_secret.len > 0 {
+    set_kv_setting_db(eng, "relay_secret", clean_secret)
+  }
+  return load_relay_status(eng, arena)
+}
+
+struct RelayTunnelArgs {
+  eng: *Engine,
+  local_port: u16,
+}
+
+fn relay_exec_local_request(
+  arena: *mem.Arena,
+  curl: []const u8,
+  local_port: u16,
+  poll: *const RelayPollResponse,
+) RelayRespondRequest {
+  local_url := strings.format(arena, "http://127.0.0.1:{}{}", local_port, poll.path)
+  hdr_tmp := strings.format(arena, "/tmp/duet-rly-hdr-{}.txt", poll.req_id)
+  body_tmp := strings.format(arena, "/tmp/duet-rly-body-{}.bin", poll.req_id)
+  in_tmp := strings.format(arena, "/tmp/duet-rly-in-{}.bin", poll.req_id)
+  defer {
+    _ = fs.remove(hdr_tmp) catch {}
+    _ = fs.remove(body_tmp) catch {}
+    _ = fs.remove(in_tmp) catch {}
+  }
+
+  argv_buf: [20][]const u8
+  ac: usize = 0
+  argv_buf[ac] = curl
+  ac += 1
+  argv_buf[ac] = "-sS"
+  ac += 1
+  argv_buf[ac] = "--max-time"
+  ac += 1
+  argv_buf[ac] = "20"
+  ac += 1
+  argv_buf[ac] = "-X"
+  ac += 1
+  argv_buf[ac] = poll.method
+  ac += 1
+  argv_buf[ac] = "-D"
+  ac += 1
+  argv_buf[ac] = hdr_tmp
+  ac += 1
+  argv_buf[ac] = "-o"
+  ac += 1
+  argv_buf[ac] = body_tmp
+  ac += 1
+  argv_buf[ac] = "-w"
+  ac += 1
+  argv_buf[ac] = "%{http_code}\n%{content_type}"
+  ac += 1
+  if poll.content_type.len > 0 {
+    argv_buf[ac] = "-H"
+    ac += 1
+    argv_buf[ac] = strings.format(arena, "Content-Type: {}", poll.content_type)
+    ac += 1
+  }
+  if poll.auth_header.len > 0 {
+    argv_buf[ac] = "-H"
+    ac += 1
+    argv_buf[ac] = strings.format(arena, "Authorization: {}", poll.auth_header)
+    ac += 1
+  }
+  if poll.body_b64.len > 0 {
+    raw_in := decode_base64(arena, poll.body_b64)
+    if raw_in.len > 0 {
+      _ = fs.write_all(in_tmp, raw_in) catch {}
+      argv_buf[ac] = "--data-binary"
+      ac += 1
+      argv_buf[ac] = strings.format(arena, "@{}", in_tmp)
+      ac += 1
+    }
+  }
+  argv_buf[ac] = local_url
+  ac += 1
+
+  cap := run_lab_cmd(arena, curl, argv_buf[..ac], ".") catch {
+    return RelayRespondRequest{
+      req_id: poll.req_id,
+      status: 502,
+      content_type: "application/json",
+      body_b64: encode_base64(arena, `{"error":"local duet request failed"}`),
+    }
+  }
+
+  status_code: u16 = 200
+  ct: []const u8 = "application/json"
+  nl_found := true
+  nl := bytes.find_byte(cap.output, '\n') catch {
+    nl_found = false
+    break 0
+  }
+  if nl_found {
+    sc := parse.value<u64>(bytes.trim(cap.output[..nl])) catch 200
+    if sc >= 100 && sc <= 599 { status_code = #cast(u16, sc) }
+    rest_ct := bytes.trim(cap.output[nl + 1..])
+    if rest_ct.len > 0 { ct = rest_ct }
+  }
+  empty_body: []u8
+  raw_body := fs.read_all(arena, body_tmp, 12 * mem.MiB) catch empty_body
+  return RelayRespondRequest{
+    req_id: poll.req_id,
+    status: status_code,
+    content_type: ct,
+    body_b64: encode_base64(arena, raw_body),
+  }
+}
+
+fn relay_tunnel_entry(args: *RelayTunnelArgs) {
+  eng := args.eng
+  local_port := args.local_port
+  for {
+    arena := mem.arena_alloc(0)
+    st := load_relay_status(eng, arena)
+    if !st.enabled || st.url.len == 0 {
+      mem.arena_release(arena)
+      time.sleep(3 * time.Second)
+      continue
+    }
+    secret := bytes.trim(get_kv_setting_db(eng, arena, "relay_secret"))
+    if secret.len == 0 {
+      secret = bytes.trim(process.environment_or(arena, "DUET_RELAY_SECRET", ""))
+    }
+    empty_b: []u8
+    curl := process.find_executable(arena, "curl") catch { break empty_b }
+    if curl.len == 0 {
+      relay_rt_set_state(false, "curl not found on PATH")
+      mem.arena_release(arena)
+      time.sleep(10 * time.Second)
+      continue
+    }
+
+    // 1. Register / heartbeat machine
+    reg_body := json.marshal<RelayRegisterRequest>(arena, RelayRegisterRequest{
+      machine_id: st.machine_id,
+      name: st.machine_name,
+      secret: secret,
+    }) catch empty_b
+    reg_url := strings.format(arena, "{}/api/relay/register", st.url)
+    reg_argv: [11][]const u8 = [
+      curl, "-sS", "--max-time", "8", "-X", "POST",
+      "-H", "Content-Type: application/json",
+      "-d", reg_body, reg_url,
+    ]
+    reg_cap := run_lab_cmd(arena, curl, reg_argv[..], ".") catch {
+      relay_rt_set_state(false, "Cannot reach relay server")
+      mem.arena_release(arena)
+      time.sleep(5 * time.Second)
+      continue
+    }
+    if reg_cap.exit.code != 0 {
+      relay_rt_set_state(false, "Relay registration failed")
+      mem.arena_release(arena)
+      time.sleep(5 * time.Second)
+      continue
+    }
+    relay_rt_set_state(true, "")
+
+    // 2. Long-poll for proxied HTTP requests from browsers / mobile apps
+    poll_url := strings.format(
+      arena,
+      "{}/api/relay/poll?machine_id={}&secret={}",
+      st.url,
+      st.machine_id,
+      secret,
+    )
+    poll_argv: [5][]const u8 = [curl, "-sS", "--max-time", "22", poll_url]
+    poll_cap := run_lab_cmd(arena, curl, poll_argv[..], ".") catch {
+      relay_rt_set_state(false, "Relay poll connection dropped")
+      mem.arena_release(arena)
+      time.sleep(3 * time.Second)
+      continue
+    }
+    if poll_cap.exit.code == 0 && bytes.trim(poll_cap.output).len > 0 {
+      parsed := json.unmarshal<RelayPollResponse>(arena, poll_cap.output) catch {
+        break RelayPollResponse{}
+      }
+      if parsed.has_request && parsed.req_id.len > 0 {
+        resp := relay_exec_local_request(arena, curl, local_port, &parsed)
+        resp.secret = secret
+        resp_json := json.marshal<RelayRespondRequest>(arena, resp) catch empty_b
+        resp_tmp := strings.format(arena, "/tmp/duet-rly-rsp-{}.json", parsed.req_id)
+        _ = fs.write_all(resp_tmp, resp_json) catch {}
+        resp_url := strings.format(arena, "{}/api/relay/respond", st.url)
+        resp_argv: [11][]const u8 = [
+          curl, "-sS", "--max-time", "15", "-X", "POST",
+          "-H", "Content-Type: application/json",
+          "--data-binary", strings.format(arena, "@{}", resp_tmp),
+          resp_url,
+        ]
+        _ = run_lab_cmd(arena, curl, resp_argv[..], ".") catch { break process.Captured{} }
+        _ = fs.remove(resp_tmp) catch {}
+      }
+    }
+    mem.arena_release(arena)
+  }
+}
+
+fn start_relay_tunnel(eng: *Engine, local_port: u16) {
+  t_arena := mem.arena_alloc(0)
+  args := mem.push<RelayTunnelArgs>(t_arena)
+  args.* = RelayTunnelArgs{ eng: eng, local_port: local_port }
+  _ = posix.spawn<RelayTunnelArgs>(t_arena, relay_tunnel_entry, args, thread.SpawnOptions{}) catch {
+    return
+  }
+}
+
+// ============================================================
+// STANDALONE DUET ONLINE RELAY SERVER (`duet relay`)
+// ============================================================
+struct RelayMachineSlot {
+  active: bool,
+  id: [64]u8,
+  id_len: usize,
+  name: [96]u8,
+  name_len: usize,
+  last_seen: i64,
+}
+
+struct RelayPendingReq {
+  active: bool,
+  picked: bool,
+  done: bool,
+  req_id: [48]u8,
+  req_id_len: usize,
+  machine_id: [64]u8,
+  machine_id_len: usize,
+  method: []const u8,
+  path: []const u8,
+  content_type: []const u8,
+  auth_header: []const u8,
+  body_b64: []const u8,
+  resp_status: u16,
+  resp_ct: []const u8,
+  resp_body_b64: []const u8,
+  req_arena: *mem.Arena,
+}
+
+nocopy struct RelayServerApp {
+  secret: []const u8,
+  router: http.Router<RelayServerApp>,
+  assets: http.Assets,
+  has_assets: bool,
+  lock: sync.Mutex,
+  cond: sync.Condition,
+  req_seq: u64,
+  machines: [MaxRelayMachines]RelayMachineSlot,
+  pending: [MaxRelayPending]RelayPendingReq,
+}
+
+struct RelayConnArgs {
+  app: *RelayServerApp,
+  conn: net.Connection,
+  arena: *mem.Arena,
+}
+
+fn copy_fixed(dst: []u8, src: []const u8) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  for i in 0..n { dst[i] = src[i] }
+  return n
+}
+
+fn relay_cors_headers() [4]http.Header {
+  return [
+    http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+    http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
+    http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token" },
+    http.Header{ name: "Access-Control-Max-Age", value: "86400" },
+  ]
+}
+
+fn relay_check_secret(app: *RelayServerApp, supplied: []const u8) bool {
+  if app.secret.len == 0 { return true }
+  return bytes.equal(bytes.trim(supplied), app.secret)
+}
+
+fn relay_api_health(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  _ = request
+  _ = app
+  hdrs := relay_cors_headers()
+  try http.respond(
+    response,
+    `{"ok":true,"service":"duet-relay"}`,
+    http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] },
+  )
+}
+
+fn relay_api_register(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RelayRegisterRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON")
+    return
+  }
+  if !relay_check_secret(app, req.secret) {
+    try send_api_error(response, 401, "invalid relay secret")
+    return
+  }
+  mid := bytes.trim(req.machine_id)
+  if mid.len == 0 {
+    try send_api_error(response, 400, "machine_id required")
+    return
+  }
+  mname := bytes.trim(req.name)
+  if mname.len == 0 { mname = mid }
+  now := unix_ms()
+
+  sync.lock(&app.lock)
+  slot_idx: isize = -1
+  for i in 0..MaxRelayMachines {
+    if app.machines[i].active && bytes.equal(app.machines[i].id[..app.machines[i].id_len], mid) {
+      slot_idx = #cast(isize, i)
+      break
+    }
+    if !app.machines[i].active && slot_idx < 0 {
+      slot_idx = #cast(isize, i)
+    }
+  }
+  if slot_idx >= 0 {
+    si := #cast(usize, slot_idx)
+    app.machines[si].active = true
+    app.machines[si].id_len = copy_fixed(app.machines[si].id[..], mid)
+    app.machines[si].name_len = copy_fixed(app.machines[si].name[..], mname)
+    app.machines[si].last_seen = now
+  }
+  sync.unlock(&app.lock)
+
+  try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json" })
+}
+
+fn relay_api_machines(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  qbuf: [128]u8
+  supplied := http.query_or(request, "secret", qbuf[..], "") catch ""
+  if supplied.len == 0 {
+    auth := http.request_header(request, "Authorization") catch ""
+    if bytes.starts_with(auth, "Bearer ") { supplied = bytes.trim(auth[7..]) }
+  }
+  if !relay_check_secret(app, supplied) {
+    try send_api_error(response, 401, "invalid relay secret")
+    return
+  }
+
+  now := unix_ms()
+  list := mem.push_array<RelayMachineInfo>(arena, MaxRelayMachines)
+  cnt: usize = 0
+  sync.lock(&app.lock)
+  for i in 0..MaxRelayMachines {
+    if !app.machines[i].active { continue }
+    id_s := strings.clone(arena, app.machines[i].id[..app.machines[i].id_len])
+    nm_s := strings.clone(arena, app.machines[i].name[..app.machines[i].name_len])
+    online := (now - app.machines[i].last_seen) < 45000
+    list[cnt] = RelayMachineInfo{
+      id: id_s,
+      name: nm_s,
+      online: online,
+      last_seen: app.machines[i].last_seen,
+      url: strings.format(arena, "/m/{}", id_s),
+    }
+    cnt += 1
+  }
+  sync.unlock(&app.lock)
+
+  hdrs := relay_cors_headers()
+  empty_m: []u8
+  body_u8 := json.marshal<RelayMachinesResponse>(arena, RelayMachinesResponse{
+    service: "duet-relay",
+    machines: list[..cnt],
+  }) catch empty_m
+  body: []const u8 = body_u8
+  if body.len == 0 { body = `{"service":"duet-relay","machines":[]}` }
+  try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] })
+}
+
+fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  mbuf: [128]u8
+  sbuf: [128]u8
+  mid := bytes.trim(http.query_or(request, "machine_id", mbuf[..], "") catch "")
+  sec := bytes.trim(http.query_or(request, "secret", sbuf[..], "") catch "")
+  if !relay_check_secret(app, sec) {
+    try send_api_error(response, 401, "invalid relay secret")
+    return
+  }
+  if mid.len == 0 {
+    try send_api_error(response, 400, "machine_id required")
+    return
+  }
+
+  deadline := unix_ms() + 18000
+  sync.lock(&app.lock)
+  // Refresh machine heartbeat on poll
+  for i in 0..MaxRelayMachines {
+    if app.machines[i].active && bytes.equal(app.machines[i].id[..app.machines[i].id_len], mid) {
+      app.machines[i].last_seen = unix_ms()
+      break
+    }
+  }
+  for {
+    found_idx: isize = -1
+    for i in 0..MaxRelayPending {
+      p := &app.pending[i]
+      if p.active && !p.picked && bytes.equal(p.machine_id[..p.machine_id_len], mid) {
+        p.picked = true
+        found_idx = #cast(isize, i)
+        break
+      }
+    }
+    if found_idx >= 0 {
+      p := &app.pending[#cast(usize, found_idx)]
+      out := RelayPollResponse{
+        has_request: true,
+        req_id: strings.clone(arena, p.req_id[..p.req_id_len]),
+        method: strings.clone(arena, p.method),
+        path: strings.clone(arena, p.path),
+        content_type: strings.clone(arena, p.content_type),
+        auth_header: strings.clone(arena, p.auth_header),
+        body_b64: strings.clone(arena, p.body_b64),
+      }
+      sync.unlock(&app.lock)
+      try send_json_value<RelayPollResponse>(response, 200, out)
+      return
+    }
+    if unix_ms() >= deadline {
+      sync.unlock(&app.lock)
+      try send_json_value<RelayPollResponse>(response, 200, RelayPollResponse{ has_request: false })
+      return
+    }
+    _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
+  }
+}
+
+fn relay_api_respond(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RelayRespondRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON")
+    return
+  }
+  if !relay_check_secret(app, req.secret) {
+    try send_api_error(response, 401, "invalid relay secret")
+    return
+  }
+  sync.lock(&app.lock)
+  for i in 0..MaxRelayPending {
+    p := &app.pending[i]
+    if p.active && bytes.equal(p.req_id[..p.req_id_len], req.req_id) {
+      p.resp_status = req.status
+      p.resp_ct = strings.clone(p.req_arena, req.content_type)
+      p.resp_body_b64 = strings.clone(p.req_arena, req.body_b64)
+      p.done = true
+      sync.condition_broadcast(&app.cond)
+      break
+    }
+  }
+  sync.unlock(&app.lock)
+  try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json" })
+}
+
+fn relay_proxy_machine_request(
+  response: *http.Response,
+  request: *const http.Request,
+  app: *RelayServerApp,
+  mid: []const u8,
+  sub_path: []const u8,
+) !io.IoErr {
+  req_arena := mem.arena_alloc(0)
+  defer mem.arena_release(req_arena)
+
+  full_sub := sub_path
+  if request.query.len > 0 {
+    full_sub = strings.format(req_arena, "{}?{}", sub_path, request.query)
+  }
+  ct := http.request_header(request, "Content-Type") catch ""
+  auth := http.request_header(request, "Authorization") catch ""
+  b64 := encode_base64(req_arena, request.body)
+
+  sync.lock(&app.lock)
+  slot_idx: isize = -1
+  for i in 0..MaxRelayPending {
+    if !app.pending[i].active {
+      slot_idx = #cast(isize, i)
+      break
+    }
+  }
+  if slot_idx < 0 {
+    sync.unlock(&app.lock)
+    try send_api_error(response, 503, "relay busy")
+    return
+  }
+  app.req_seq += 1
+  rid := strings.format(req_arena, "r-{}-{}", unix_ms(), app.req_seq)
+  si := #cast(usize, slot_idx)
+  app.pending[si] = RelayPendingReq{
+    active: true,
+    picked: false,
+    done: false,
+    method: strings.clone(req_arena, request.method),
+    path: full_sub,
+    content_type: strings.clone(req_arena, ct),
+    auth_header: strings.clone(req_arena, auth),
+    body_b64: b64,
+    resp_status: 504,
+    resp_ct: "application/json",
+    resp_body_b64: "",
+    req_arena: req_arena,
+  }
+  app.pending[si].req_id_len = copy_fixed(app.pending[si].req_id[..], rid)
+  app.pending[si].machine_id_len = copy_fixed(app.pending[si].machine_id[..], mid)
+  sync.condition_broadcast(&app.cond)
+
+  deadline := unix_ms() + 24000
+  for !app.pending[si].done && unix_ms() < deadline {
+    _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
+  }
+  done := app.pending[si].done
+  st := app.pending[si].resp_status
+  rct := app.pending[si].resp_ct
+  rb64 := app.pending[si].resp_body_b64
+  app.pending[si].active = false
+  sync.unlock(&app.lock)
+
+  hdrs := relay_cors_headers()
+  if !done {
+    try http.respond(
+      response,
+      `{"error":"machine tunnel timed out — ensure duet serve is connected to relay"}`,
+      http.ResponseOptions{ status: 504, content_type: "application/json", headers: hdrs[..] },
+    )
+    return
+  }
+  raw_out := decode_base64(req_arena, rb64)
+  if rct.len == 0 { rct = "application/json" }
+  try http.respond(response, raw_out, http.ResponseOptions{ status: st, content_type: rct, headers: hdrs[..] })
+}
+
+fn relay_fallback(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
+  if bytes.starts_with(request.path, "/m/") {
+    rest := request.path[3..]
+    slash_ok := true
+    slash := bytes.find_byte(rest, '/') catch {
+      slash_ok = false
+      break 0
+    }
+    if slash_ok && slash > 0 {
+      mid := rest[..slash]
+      sub := rest[slash..]
+      try relay_proxy_machine_request(response, request, app, mid, sub)
+      return
+    }
+  }
+  if bytes.starts_with(request.path, "/api/") {
+    try send_api_error(response, 404, "relay route not found")
+    return
+  }
+  if !app.has_assets {
+    try http.respond(
+      response,
+      `<!doctype html><html><body style="font-family:system-ui;background:#0c0c0d;color:#f2f2f3;padding:3rem"><h1>duet online relay</h1><p>Relay is active. Build web UI with <code>deck run build-web</code>.</p></body></html>`,
+      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8" },
+    )
+    return
+  }
+  rel := bytes.strip_prefix(request.path, "/")
+  if rel.len == 0 { rel = "index.html" }
+  asset := http.find_asset(&app.assets, rel)
+  if asset == nil { asset = http.find_asset(&app.assets, "index.html") }
+  if asset == nil {
+    try http.text(response, 404, "not found\n")
+    return
+  }
+  cache: []const u8 = "no-cache"
+  if bytes.starts_with(asset.path, "assets/") {
+    cache = "public, max-age=31536000, immutable"
+  }
+  try http.serve_asset(response, request, asset, cache)
+}
+
+fn relay_handle_request(response: *http.Response, request: *const http.Request) !io.IoErr {
+  app := #cast(*RelayServerApp, request.context)
+  if bytes.equal(request.method, "OPTIONS") {
+    hdrs := relay_cors_headers()
+    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: hdrs[..] })
+    return
+  }
+  try http.dispatch<RelayServerApp>(&app.router, response, request)
+}
+
+fn relay_conn_worker(args: *RelayConnArgs) {
+  conn := args.conn
+  app := args.app
+  c_arena := args.arena
+  defer {
+    net.connection_close(&conn)
+    mem.arena_release(c_arena)
+  }
+  storage := mem.push_bytes(c_arena, 64 * mem.KiB)
+  http.serve_stream(
+    net.connection_reader(&conn),
+    net.connection_writer(&conn),
+    storage,
+    relay_handle_request,
+    #cast(rawptr, app),
+  ) catch {}
+}
+
+fn run_relay_server(arena: *mem.Arena, port: u16, secret: []const u8, web_dir: []const u8) !io.IoErr {
+  asset_storage := mem.push_array<http.Asset>(arena, MaxStaticAssets)
+  assets := http.Assets{}
+  has_assets := false
+  if web_dir.len > 0 && fs.exists(web_dir) {
+    loaded := http.load_directory(arena, web_dir, asset_storage, 64 * mem.MiB) catch http.Assets{}
+    if loaded.count > 0 {
+      assets = loaded
+      has_assets = true
+    }
+  }
+  app := mem.push<RelayServerApp>(arena)
+  app.* = RelayServerApp{
+    secret: secret,
+    assets: assets,
+    has_assets: has_assets,
+  }
+
+  routes: [5]http.Route<RelayServerApp> = [
+    http.get<RelayServerApp>("/api/health", relay_api_health),
+    http.post<RelayServerApp>("/api/relay/register", relay_api_register),
+    http.get<RelayServerApp>("/api/relay/machines", relay_api_machines),
+    http.get<RelayServerApp>("/api/relay/poll", relay_api_poll),
+    http.post<RelayServerApp>("/api/relay/respond", relay_api_respond),
+  ]
+  app.router = http.router<RelayServerApp>(routes[..], app)
+  app.router.fallback = relay_fallback
+
+  address := socket.ipv4(0, 0, 0, 0, port)
+  listener := try net.listen_tcp_ipv4(&address, 64)
+  defer net.listener_close(&listener)
+
+  console.println("duet online relay listening on http://0.0.0.0:{}", port)
+  if app.has_assets {
+    console.println("serving Duet Online web UI from {} ({} assets)", web_dir, assets.count)
+  }
+
+  for {
+    conn := net.listener_accept(&listener) catch { continue }
+    c_arena := mem.arena_alloc(0)
+    cargs := mem.push<RelayConnArgs>(c_arena)
+    cargs.* = RelayConnArgs{ app: app, conn: conn, arena: c_arena }
+    _ = posix.spawn<RelayConnArgs>(c_arena, relay_conn_worker, cargs, thread.SpawnOptions{}) catch {
+      net.connection_close(&conn)
+      mem.arena_release(c_arena)
+      continue
+    }
+  }
+}

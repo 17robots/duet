@@ -805,3 +805,32 @@ export interface ComputerActionResponse {
   screenshot_path: string;
   error: string;
 }
+
+export interface RelayStatusResponse {
+  enabled: boolean;
+  connected: boolean;
+  url: string;
+  machine_id: string;
+  machine_name: string;
+  public_machine_url: string;
+  has_secret: boolean;
+  last_error: string;
+  last_ping_at: number;
+}
+
+export interface RelayMachineInfo {
+  id: string;
+  name: string;
+  online: boolean;
+  last_seen: number;
+  url: string;
+}
+
+export interface RemoteSessionResponse {
+  ok: boolean;
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+  error: string;
+}

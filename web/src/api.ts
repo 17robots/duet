@@ -35,7 +35,9 @@ import type {
   ProjectVerifyResponse,
   ProviderMutationResponse,
   ProviderStatus,
+  RelayStatusResponse,
   RemoteLaunchResponse,
+  RemoteSessionResponse,
   RunDetailResponse,
   RunExportResponse,
   RunRecord,
@@ -60,11 +62,67 @@ import type {
   WorkflowFileInfo,
 } from "./types";
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+export interface ApiTarget {
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+}
+
+let activeApiTarget: ApiTarget | null = null;
+
+export function setApiTarget(target: ApiTarget | null): void {
+  activeApiTarget = target
+    ? { ...target, url: target.url.replace(/\/+$/, "") }
+    : null;
+}
+
+export function getApiTarget(): ApiTarget | null {
+  return activeApiTarget;
+}
+
+export function resolveStreamUrl(path = "/api/stream"): string {
+  if (!activeApiTarget) return path;
+  const sep = path.includes("?") ? "&" : "?";
+  const tok = activeApiTarget.token ? `${sep}token=${encodeURIComponent(activeApiTarget.token)}` : "";
+  return `${activeApiTarget.url}${path}${tok}`;
+}
+
+export function resolveAssetUrl(rawUrl: string): string {
+  if (!activeApiTarget || !rawUrl || /^https?:\/\//i.test(rawUrl)) return rawUrl;
+  const p = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`;
+  const sep = p.includes("?") ? "&" : "?";
+  const tok = activeApiTarget.token ? `${sep}token=${encodeURIComponent(activeApiTarget.token)}` : "";
+  return `${activeApiTarget.url}${p}${tok}`;
+}
+
+async function localJsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const fullUrl =
+    activeApiTarget && url.startsWith("/") ? `${activeApiTarget.url}${url}` : url;
+  const authHeader: Record<string, string> =
+    activeApiTarget && activeApiTarget.token
+      ? { Authorization: `Bearer ${activeApiTarget.token}` }
+      : {};
+  const res = await fetch(fullUrl, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeader,
       ...(init?.headers ?? {}),
     },
   });
@@ -611,41 +669,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ safety_mode: safetyMode, halted }),
     }),
-  connectStatus: () => jsonFetch<ConnectStatusResponse>("/api/connect/status"),
+  connectStatus: () => localJsonFetch<ConnectStatusResponse>("/api/connect/status"),
   connectPair: () =>
-    jsonFetch<ActivePairingCode>("/api/connect/pair", {
+    localJsonFetch<ActivePairingCode>("/api/connect/pair", {
       method: "POST",
       body: "{}",
     }),
   connectRevokeDevice: (id: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/connect/devices/${encodeURIComponent(id)}`, {
+    localJsonFetch<{ ok: boolean }>(`/api/connect/devices/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
   connectSetPublicUrl: (public_url: string) =>
-    jsonFetch<ConnectStatusResponse>("/api/connect/public-url", {
+    localJsonFetch<ConnectStatusResponse>("/api/connect/public-url", {
       method: "POST",
       body: JSON.stringify({ public_url }),
     }),
   connectTailscaleServe: (mode: "serve" | "funnel" | "off") =>
-    jsonFetch<TailscaleServeResponse>("/api/connect/tailscale-serve", {
+    localJsonFetch<TailscaleServeResponse>("/api/connect/tailscale-serve", {
       method: "POST",
       body: JSON.stringify({ mode }),
     }),
-  connectRemotesList: () => jsonFetch<LinkedRemoteHost[]>("/api/connect/remotes"),
+  connectRemotesList: () => localJsonFetch<LinkedRemoteHost[]>("/api/connect/remotes"),
   connectRemotesPair: (payload: { url: string; code: string; name?: string }) =>
-    jsonFetch<PairRemoteHostResponse>("/api/connect/remotes/pair", {
+    localJsonFetch<PairRemoteHostResponse>("/api/connect/remotes/pair", {
       method: "POST",
       body: JSON.stringify({ url: payload.url, code: payload.code, name: payload.name ?? "" }),
     }),
   connectRemotesDelete: (id: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/connect/remotes/${encodeURIComponent(id)}`, {
+    localJsonFetch<{ ok: boolean }>(`/api/connect/remotes/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
   connectRemotesLaunch: (
     id: string,
     payload: { workspace?: string; prompt: string; provider?: string; model?: string },
   ) =>
-    jsonFetch<RemoteLaunchResponse>(`/api/connect/remotes/${encodeURIComponent(id)}/launch`, {
+    localJsonFetch<RemoteLaunchResponse>(`/api/connect/remotes/${encodeURIComponent(id)}/launch`, {
       method: "POST",
       body: JSON.stringify({
         workspace: payload.workspace ?? "home",
@@ -653,6 +711,19 @@ export const api = {
         provider: payload.provider ?? "",
         model: payload.model ?? "",
       }),
+    }),
+  connectRemoteSession: (id: string) =>
+    localJsonFetch<RemoteSessionResponse>(`/api/connect/remotes/${encodeURIComponent(id)}/session`),
+  connectRelayGet: () => localJsonFetch<RelayStatusResponse>("/api/connect/relay"),
+  connectRelaySave: (payload: {
+    enabled: boolean;
+    url: string;
+    secret: string;
+    machine_name: string;
+  }) =>
+    localJsonFetch<RelayStatusResponse>("/api/connect/relay", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   syncStateGet: () => jsonFetch<SyncStatePayload>("/api/sync/state"),
   syncStateSave: (payload: Omit<SyncStatePayload, "updated_at">) =>

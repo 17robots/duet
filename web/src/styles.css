@@ -10203,6 +10203,123 @@ kbd {
   padding: 0 10px 10px;
 }
 
+/* Top-bar Machine Switcher (Local ↔ Linked Remote Machines / Online Relay) */
+.machine-menu-anchor {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.machine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.machine-pill:hover,
+.machine-pill.open {
+  background: var(--surface-3);
+  border-color: var(--border-hi);
+  color: var(--text);
+}
+
+.machine-pill.remote {
+  border-color: var(--focus-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.machine-pill-name {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.machine-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.machine-dot.local {
+  background: var(--green);
+}
+
+.machine-dot.remote {
+  background: var(--accent);
+}
+
+.machine-popover {
+  top: calc(100% + 6px);
+  left: 0;
+  width: 260px;
+  z-index: 95;
+}
+
+.connect-relay-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.connect-relay-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.connect-relay-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.connect-relay-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.connect-relay-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.connect-relay-cmd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ============================================================
    Verify Loop Card, Project Rules Pill & Context Budget Gauge
    ============================================================ */

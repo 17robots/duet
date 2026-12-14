@@ -1140,3 +1140,68 @@ struct ProjectVerifyResponse {
   duration_ms: i64,
   output: []const u8,
 }
+
+struct RelayConfigRequest {
+  enabled: bool,
+  url: []const u8,
+  secret: []const u8,
+  machine_name: []const u8,
+}
+
+struct RelayStatusResponse {
+  enabled: bool,
+  connected: bool,
+  url: []const u8,
+  machine_id: []const u8,
+  machine_name: []const u8,
+  public_machine_url: []const u8,
+  has_secret: bool,
+  last_error: []const u8,
+  last_ping_at: i64,
+}
+
+struct RelayMachineInfo {
+  id: []const u8,
+  name: []const u8,
+  online: bool,
+  last_seen: i64,
+  url: []const u8,
+}
+
+struct RelayMachinesResponse {
+  service: []const u8,
+  machines: []RelayMachineInfo,
+}
+
+struct RelayRegisterRequest {
+  machine_id: []const u8,
+  name: []const u8,
+  secret: []const u8,
+}
+
+struct RelayPollResponse {
+  has_request: bool,
+  req_id: []const u8,
+  method: []const u8,
+  path: []const u8,
+  content_type: []const u8,
+  auth_header: []const u8,
+  body_b64: []const u8,
+}
+
+struct RelayRespondRequest {
+  req_id: []const u8,
+  secret: []const u8,
+  status: u16,
+  content_type: []const u8,
+  body_b64: []const u8,
+}
+
+struct RemoteSessionResponse {
+  ok: bool,
+  id: []const u8,
+  name: []const u8,
+  url: []const u8,
+  token: []const u8,
+  error: []const u8,
+}

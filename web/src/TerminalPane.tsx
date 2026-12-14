@@ -1,6 +1,6 @@
 import { Show, createEffect, createSignal } from "solid-js";
 import type { ITheme, Terminal } from "@xterm/xterm";
-import { api } from "./api";
+import { api, resolveStreamUrl } from "./api";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 
 const THEME_ANSI: Record<string, Partial<ITheme>> = {
@@ -267,7 +267,9 @@ export function TerminalPane(props: TerminalPaneProps) {
         ro.observe(hostRef);
 
         // Live SSE stream from native Dyn PTY (automatically replays recent ring buffer!)
-        const es = new EventSource(`/api/terminals/${encodeURIComponent(termId)}/stream`);
+        const es = new EventSource(
+          resolveStreamUrl(`/api/terminals/${encodeURIComponent(termId)}/stream`),
+        );
         es.addEventListener("data", (msg) => {
           try {
             const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };

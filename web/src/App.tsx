@@ -1,5 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
-import { api } from "./api";
+import { api, resolveStreamUrl, setApiTarget } from "./api";
 import {
   IconBranch,
   IconCheck,
@@ -69,6 +69,7 @@ import {
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
+  type LinkedRemoteHost,
   NiriColumn,
   ProviderStatus,
   RunDetailResponse,
@@ -311,6 +312,15 @@ export function App() {
     undefined,
   );
   const [connectModalOpen, setConnectModalOpen] = createSignal(false);
+  const [linkedRemotes, setLinkedRemotes] = createSignal<LinkedRemoteHost[]>([]);
+  const [activeRemote, setActiveRemote] = createSignal<{
+    id: string;
+    name: string;
+    url: string;
+  } | null>(null);
+  const [machineMenuOpen, setMachineMenuOpen] = createSignal(false);
+  const [switchingMachine, setSwitchingMachine] = createSignal(false);
+  const [streamEpoch, setStreamEpoch] = createSignal(0);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
@@ -2612,6 +2622,7 @@ export function App() {
       if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
       layoutPersistTimer = setTimeout(() => {
         layoutPersistTimer = null;
+        if (activeRemote()) return;
         try {
           const draftMap = state.drafts;
           const persistedDrafts: Record<string, DraftState> = {};
@@ -2714,18 +2725,80 @@ export function App() {
     },
   );
 
-  // Mount: bootstrap + SSE + clock + global Niri shortcuts
-  createEffect(
-    () => true,
-    () => {
-      void loadBootstrap();
-      // Only tick the live duration clock when at least one run is actively running or counting down (1s cadence matches displayed precision)
-      const clock = setInterval(() => {
-        const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
-        if (active) setNowMs(Date.now());
-      }, 1000);
+  const refreshLinkedRemotes = () => {
+    void api
+      .connectRemotesList()
+      .then((list) => setLinkedRemotes(list))
+      .catch(() => {});
+  };
 
-      const es = new EventSource("/api/stream");
+  const switchActiveMachine = async (hostId: string | null) => {
+    setMachineMenuOpen(false);
+    setWsMenuOpen(false);
+    setNewMenuOpen(false);
+    if (hostId === (activeRemote()?.id ?? null)) return;
+    setSwitchingMachine(true);
+    setConnected(false);
+    try {
+      if (!hostId) {
+        setApiTarget(null);
+        setActiveRemote(null);
+        const restored = loadSavedLayout();
+        setDetailsMap({});
+        setRuns([]);
+        setWorkspaces(
+          ensureHomeAtTop(restored?.workspaces?.length ? restored.workspaces : BASE_WORKSPACES),
+        );
+        setActiveWorkspace(restored?.activeWorkspace || "main");
+        setColumnsByWs({ [HOME_WS]: [], ...(restored?.columnsByWs ?? { main: [], review: [] }) });
+        setFocusedColByWs(restored?.focusedColByWs ?? {});
+        setWorkspaceDirs({ ...(restored?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" });
+        setStreamEpoch((n) => n + 1);
+        await loadBootstrap();
+        showToast("Switched back to Local machine");
+      } else {
+        const sess = await api.connectRemoteSession(hostId);
+        setApiTarget({
+          id: sess.id,
+          name: sess.name,
+          url: sess.url,
+          token: sess.token,
+        });
+        setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
+        setDetailsMap({});
+        setRuns([]);
+        setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
+        setActiveWorkspace("main");
+        setColumnsByWs({ [HOME_WS]: [], main: [] });
+        setFocusedColByWs({});
+        setWorkspaceDirs({ [HOME_WS]: "", main: "." });
+        setStreamEpoch((n) => n + 1);
+        await loadBootstrap();
+        void api
+          .syncStateGet()
+          .then((remote) => {
+            if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
+              applyRemoteSyncState(JSON.stringify(remote));
+            }
+          })
+          .catch(() => {});
+        showToast(`Connected to ${sess.name}`);
+      }
+    } catch (err) {
+      setApiTarget(null);
+      setActiveRemote(null);
+      setStreamEpoch((n) => n + 1);
+      showError(err instanceof Error ? err.message : "Failed to switch machine");
+    } finally {
+      setSwitchingMachine(false);
+    }
+  };
+
+  // Live SSE stream bound to active machine (Local or Remote) — reconnects whenever streamEpoch bumps
+  createEffect(
+    () => streamEpoch(),
+    () => {
+      const es = new EventSource(resolveStreamUrl("/api/stream"));
       es.addEventListener("ready", () => setConnected(true));
       es.onerror = () => setConnected(false);
 
@@ -2931,6 +3004,26 @@ export function App() {
         }
       });
 
+      return () => {
+        if (flushTimer) clearTimeout(flushTimer);
+        if (streamFlushTimer) clearTimeout(streamFlushTimer);
+        es.close();
+      };
+    },
+  );
+
+  // Mount: bootstrap + clock + global Niri shortcuts
+  createEffect(
+    () => true,
+    () => {
+      void loadBootstrap();
+      refreshLinkedRemotes();
+      // Only tick the live duration clock when at least one run is actively running or counting down (1s cadence matches displayed precision)
+      const clock = setInterval(() => {
+        const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
+        if (active) setNowMs(Date.now());
+      }, 1000);
+
       const onKeyDown = (e: KeyboardEvent) => {
         const kb = keybinds();
         if (matchChord(e, kb.openPalette)) {
@@ -2989,6 +3082,10 @@ export function App() {
           }
           if (wsLibraryOpen()) {
             setWsLibraryOpen(false);
+            return;
+          }
+          if (machineMenuOpen()) {
+            setMachineMenuOpen(false);
             return;
           }
           if (wsMenuOpen()) {
@@ -3258,9 +3355,6 @@ export function App() {
       window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
-        if (flushTimer) clearTimeout(flushTimer);
-        if (streamFlushTimer) clearTimeout(streamFlushTimer);
-        es.close();
         window.removeEventListener("keydown", onKeyDown);
         window.removeEventListener("focus", onWindowFocus);
       };
@@ -5373,6 +5467,96 @@ export function App() {
           </div>
           <span class={connected() ? "t-dot ok" : "t-dot err"} title="Live Dyn SSE stream" />
 
+          {/* Top-Bar Machine Switcher (Local ↔ Linked Remote Machines / Online Relay) */}
+          <div class="machine-menu-anchor">
+            <button
+              type="button"
+              class={`machine-pill ${activeRemote() ? "remote" : ""} ${machineMenuOpen() ? "open" : ""}`}
+              onClick={() => {
+                setWsMenuOpen(false);
+                setNewMenuOpen(false);
+                setMachineMenuOpen((v) => !v);
+                refreshLinkedRemotes();
+              }}
+              title={
+                activeRemote()
+                  ? `Viewing remote machine: ${activeRemote()!.name} (${activeRemote()!.url})`
+                  : "Switch between Local and linked remote Duet computers"
+              }
+            >
+              <span class={`machine-dot ${activeRemote() ? "remote" : "local"}`} />
+              <span class="machine-pill-name">
+                {switchingMachine()
+                  ? "Switching…"
+                  : activeRemote()
+                    ? activeRemote()!.name
+                    : "Local"}
+              </span>
+              <IconChevronDown size={11} class="pill-caret" />
+            </button>
+
+            <Show when={machineMenuOpen()}>
+              <div class="glass-menu machine-popover">
+                <div class="ws-menu-head">
+                  <span class="menu-section-label">Machines</span>
+                  <span class="ws-head-hint">{linkedRemotes().length + 1} available</span>
+                </div>
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    class={`menu-row ${!activeRemote() ? "active" : ""}`}
+                    onClick={() => void switchActiveMachine(null)}
+                  >
+                    <span class="machine-dot local" />
+                    <span class="menu-row-stack">
+                      <span class="menu-row-label">This Computer (Local)</span>
+                      <span class="menu-row-path">127.0.0.1</span>
+                    </span>
+                    <span class="spacer" />
+                    <Show when={!activeRemote()}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+
+                  <For each={linkedRemotes()} keyed={(r) => r.id}>
+                    {(host) => {
+                      const isCur = () => activeRemote()?.id === host().id;
+                      return (
+                        <button
+                          type="button"
+                          class={`menu-row ${isCur() ? "active" : ""}`}
+                          onClick={() => void switchActiveMachine(host().id)}
+                        >
+                          <span class="machine-dot remote" />
+                          <span class="menu-row-stack">
+                            <span class="menu-row-label">{host().name}</span>
+                            <span class="menu-row-path">{host().url}</span>
+                          </span>
+                          <span class="spacer" />
+                          <Show when={isCur()}>
+                            <IconCheck size={12} />
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+                <div class="menu-divider" />
+                <button
+                  type="button"
+                  class="menu-row"
+                  onClick={() => {
+                    setMachineMenuOpen(false);
+                    setConnectModalOpen(true);
+                  }}
+                >
+                  <IconGlobe size={12} />
+                  <span class="menu-row-label">Pair Machine / Online Relay…</span>
+                </button>
+              </div>
+            </Show>
+          </div>
+
           {/* Interactive Workspace Switcher & Creator */}
           <div class="ws-menu-anchor">
             <button
@@ -5380,6 +5564,7 @@ export function App() {
               class={`ws-crumb-btn ${wsMenuOpen() ? "open" : ""}`}
               onClick={() => {
                 setNewMenuOpen(false);
+                setMachineMenuOpen(false);
                 setWsMenuOpen((v) => !v);
               }}
               title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
@@ -6221,6 +6406,10 @@ export function App() {
       <main
         class="niri-stage"
         onMouseDown={() => {
+          if (machineMenuOpen()) {
+            setMachineMenuOpen(false);
+            return;
+          }
           if (wsMenuOpen()) {
             setWsMenuOpen(false);
             setWsCreateOpen(false);
@@ -7712,6 +7901,9 @@ export function App() {
             open={connectModalOpen()}
             onClose={() => setConnectModalOpen(false)}
             onToast={(msg) => showToast(msg)}
+            activeRemoteId={activeRemote()?.id ?? null}
+            onSwitchRemote={(hostId) => void switchActiveMachine(hostId)}
+            onRemotesChanged={() => refreshLinkedRemotes()}
           />
         </Loading>
       </Show>

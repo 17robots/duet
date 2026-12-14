@@ -2,12 +2,20 @@ import QRCode from "qrcode";
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconCheck, IconGlobe, IconRefresh, IconSmartphone, IconTerminal } from "./icons";
-import type { ActivePairingCode, ConnectStatusResponse, LinkedRemoteHost } from "./types";
+import type {
+  ActivePairingCode,
+  ConnectStatusResponse,
+  LinkedRemoteHost,
+  RelayStatusResponse,
+} from "./types";
 
 export interface ConnectModalProps {
   open: boolean;
   onClose: () => void;
   onToast?: (msg: string) => void;
+  activeRemoteId?: string | null;
+  onSwitchRemote?: (hostId: string | null) => void;
+  onRemotesChanged?: () => void;
 }
 
 function formatSeenAgo(ms: number): string {
@@ -23,7 +31,7 @@ function formatSeenAgo(ms: number): string {
 }
 
 export function ConnectModal(props: ConnectModalProps) {
-  const [tab, setTab] = createSignal<"phone" | "remotes">("phone");
+  const [tab, setTab] = createSignal<"phone" | "remotes" | "relay">("phone");
   const [status, setStatus] = createSignal<ConnectStatusResponse | null>(null);
   const [pairing, setPairing] = createSignal<ActivePairingCode | null>(null);
   const [qrSvg, setQrSvg] = createSignal("");
@@ -34,6 +42,14 @@ export function ConnectModal(props: ConnectModalProps) {
   const [copiedCode, setCopiedCode] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal("");
   const [okMsg, setOkMsg] = createSignal("");
+
+  // Online Relay configuration
+  const [relayStatus, setRelayStatus] = createSignal<RelayStatusResponse | null>(null);
+  const [relayEnabled, setRelayEnabled] = createSignal(false);
+  const [relayUrl, setRelayUrl] = createSignal("");
+  const [relaySecret, setRelaySecret] = createSignal("");
+  const [relayName, setRelayName] = createSignal("");
+  const [savingRelay, setSavingRelay] = createSignal(false);
 
   // Linked Remote Duet Machines (Desktop-to-Desktop / VPS)
   const [remotes, setRemotes] = createSignal<LinkedRemoteHost[]>([]);
@@ -70,12 +86,19 @@ export function ConnectModal(props: ConnectModalProps) {
     setLoading(true);
     setErrorMsg("");
     try {
-      const [res, linked] = await Promise.all([
+      const [res, linked, rly] = await Promise.all([
         api.connectStatus(),
         api.connectRemotesList().catch(() => [] as LinkedRemoteHost[]),
+        api.connectRelayGet().catch(() => null),
       ]);
       setStatus(res);
       setRemotes(linked);
+      if (rly) {
+        setRelayStatus(rly);
+        setRelayEnabled(rly.enabled);
+        setRelayUrl(rly.url);
+        setRelayName(rly.machine_name);
+      }
       setPublicUrlInput(res.public_url || "");
       if (res.pairing?.code && res.pairing.expires_at > Date.now() + 15_000) {
         setPairing(res.pairing);
@@ -175,6 +198,7 @@ export function ConnectModal(props: ConnectModalProps) {
       setRemoteCode("");
       setRemoteName("");
       setOkMsg(`Linked machine "${res.host.name}" (${res.host.url}).`);
+      props.onRemotesChanged?.();
       void refresh(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Remote pairing failed");
@@ -187,6 +211,7 @@ export function ConnectModal(props: ConnectModalProps) {
     try {
       await api.connectRemotesDelete(id);
       props.onToast?.(`Unlinked ${name}`);
+      props.onRemotesChanged?.();
       void refresh(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed unlinking machine");
@@ -214,6 +239,39 @@ export function ConnectModal(props: ConnectModalProps) {
     } finally {
       setLaunching(false);
     }
+  };
+
+  const handleSaveRelay = async () => {
+    setSavingRelay(true);
+    setErrorMsg("");
+    setOkMsg("");
+    try {
+      const saved = await api.connectRelaySave({
+        enabled: relayEnabled(),
+        url: relayUrl().trim(),
+        secret: relaySecret().trim(),
+        machine_name: relayName().trim(),
+      });
+      setRelayStatus(saved);
+      setRelaySecret("");
+      setOkMsg(
+        saved.enabled
+          ? `Online Relay armed${saved.public_machine_url ? ` · ${saved.public_machine_url}` : ""}`
+          : "Online Relay disabled.",
+      );
+      void refresh(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed saving relay settings");
+    } finally {
+      setSavingRelay(false);
+    }
+  };
+
+  const copyRelayUrl = async (txt: string) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+      props.onToast?.("Copied Online Relay URL");
+    } catch {}
   };
 
   const copyCode = async () => {
@@ -278,6 +336,16 @@ export function ConnectModal(props: ConnectModalProps) {
                 onClick={() => setTab("remotes")}
               >
                 Linked Machines <span>{remotes().length}</span>
+              </button>
+              <button
+                type="button"
+                class={`import-cat-btn ${tab() === "relay" ? "active" : ""}`}
+                onClick={() => setTab("relay")}
+              >
+                Online Relay{" "}
+                <Show when={relayStatus()?.connected}>
+                  <span>●</span>
+                </Show>
               </button>
             </div>
             <div class="import-head-actions">
@@ -472,6 +540,95 @@ export function ConnectModal(props: ConnectModalProps) {
             </div>
           </Show>
 
+          {/* Tab 3: Duet Online Relay (outbound tunnel from behind NAT/CGNAT) */}
+          <Show when={tab() === "relay"}>
+            <div class="connect-remotes-body">
+              <div class="connect-relay-banner">
+                <span class={`t-dot ${relayStatus()?.connected ? "ok" : relayEnabled() ? "warn" : ""}`} />
+                <div class="connect-dev-copy">
+                  <span class="connect-dev-name">
+                    {relayStatus()?.connected
+                      ? "Connected to Duet Online Relay"
+                      : relayEnabled()
+                        ? "Connecting to relay…"
+                        : "Online Relay is off"}
+                  </span>
+                  <span class="connect-dev-meta">
+                    {relayStatus()?.public_machine_url ||
+                      "Host `duet relay --port 8443 --secret <token>` on any VPS or domain to reach this computer from any browser or phone without Tailscale."}
+                  </span>
+                </div>
+                <Show when={relayStatus()?.public_machine_url}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => void copyRelayUrl(relayStatus()!.public_machine_url)}
+                  >
+                    Copy URL
+                  </button>
+                </Show>
+              </div>
+
+              <Show when={relayStatus()?.last_error}>
+                <div class="import-banner error">{relayStatus()?.last_error}</div>
+              </Show>
+
+              <form
+                class="connect-relay-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveRelay();
+                }}
+              >
+                <label class="connect-relay-toggle">
+                  <input
+                    type="checkbox"
+                    checked={relayEnabled()}
+                    onChange={(e) => setRelayEnabled(e.currentTarget.checked)}
+                  />
+                  <span>Enable outbound tunnel to Online Relay</span>
+                </label>
+
+                <input
+                  type="text"
+                  class="import-input"
+                  placeholder="Relay URL (e.g. https://duet.yourdomain.com)"
+                  value={relayUrl()}
+                  onInput={(e) => setRelayUrl(e.currentTarget.value)}
+                />
+                <div class="connect-relay-row">
+                  <input
+                    type="password"
+                    class="import-input"
+                    placeholder={
+                      relayStatus()?.has_secret
+                        ? "Relay secret (saved — leave blank to keep)"
+                        : "Relay secret token"
+                    }
+                    value={relaySecret()}
+                    onInput={(e) => setRelaySecret(e.currentTarget.value)}
+                  />
+                  <input
+                    type="text"
+                    class="import-input"
+                    placeholder="Machine name (e.g. arch-desktop)"
+                    value={relayName()}
+                    onInput={(e) => setRelayName(e.currentTarget.value)}
+                  />
+                </div>
+                <div class="connect-relay-actions">
+                  <code class="connect-relay-cmd">
+                    duet relay --port 8443 --secret &lt;token&gt;
+                  </code>
+                  <span class="spacer" />
+                  <button type="submit" class="primary-btn import-apply-btn" disabled={savingRelay()}>
+                    {savingRelay() ? "Saving…" : "Save Relay"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </Show>
+
           {/* Tab 2: Desktop-to-Desktop / VPS Linked Machines */}
           <Show when={tab() === "remotes"}>
             <div class="import-body">
@@ -536,6 +693,20 @@ export function ConnectModal(props: ConnectModalProps) {
                             <span class="connect-dev-name">{host().name}</span>
                             <span class="connect-dev-meta">{host().url}</span>
                           </div>
+                          <Show when={props.onSwitchRemote}>
+                            <button
+                              type="button"
+                              class={`mini-btn ${props.activeRemoteId === host().id ? "active" : ""}`}
+                              onClick={() => {
+                                props.onSwitchRemote?.(
+                                  props.activeRemoteId === host().id ? null : host().id,
+                                );
+                                props.onClose();
+                              }}
+                            >
+                              {props.activeRemoteId === host().id ? "Active ✓" : "Switch →"}
+                            </button>
+                          </Show>
                           <button
                             type="button"
                             class="mini-btn"
@@ -543,7 +714,7 @@ export function ConnectModal(props: ConnectModalProps) {
                               setLaunchHostId((cur) => (cur === host().id ? null : host().id))
                             }
                           >
-                            Launch Thread…
+                            Launch…
                           </button>
                           <button
                             type="button"
@@ -582,6 +753,95 @@ export function ConnectModal(props: ConnectModalProps) {
                   </For>
                 </Show>
               </div>
+            </div>
+          </Show>
+
+          {/* Tab 3: Duet Online Relay (outbound tunnel from behind NAT/CGNAT) */}
+          <Show when={tab() === "relay"}>
+            <div class="connect-remotes-body">
+              <div class="connect-relay-banner">
+                <span class={`t-dot ${relayStatus()?.connected ? "ok" : relayEnabled() ? "warn" : ""}`} />
+                <div class="connect-dev-copy">
+                  <span class="connect-dev-name">
+                    {relayStatus()?.connected
+                      ? "Connected to Duet Online Relay"
+                      : relayEnabled()
+                        ? "Connecting to relay…"
+                        : "Online Relay is off"}
+                  </span>
+                  <span class="connect-dev-meta">
+                    {relayStatus()?.public_machine_url ||
+                      "Host `duet relay --port 8443 --secret <token>` on any VPS or domain to reach this computer from any browser or phone without Tailscale."}
+                  </span>
+                </div>
+                <Show when={relayStatus()?.public_machine_url}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => void copyRelayUrl(relayStatus()!.public_machine_url)}
+                  >
+                    Copy URL
+                  </button>
+                </Show>
+              </div>
+
+              <Show when={relayStatus()?.last_error}>
+                <div class="import-banner error">{relayStatus()?.last_error}</div>
+              </Show>
+
+              <form
+                class="connect-relay-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveRelay();
+                }}
+              >
+                <label class="connect-relay-toggle">
+                  <input
+                    type="checkbox"
+                    checked={relayEnabled()}
+                    onChange={(e) => setRelayEnabled(e.currentTarget.checked)}
+                  />
+                  <span>Enable outbound tunnel to Online Relay</span>
+                </label>
+
+                <input
+                  type="text"
+                  class="import-input"
+                  placeholder="Relay URL (e.g. https://duet.yourdomain.com)"
+                  value={relayUrl()}
+                  onInput={(e) => setRelayUrl(e.currentTarget.value)}
+                />
+                <div class="connect-relay-row">
+                  <input
+                    type="password"
+                    class="import-input"
+                    placeholder={
+                      relayStatus()?.has_secret
+                        ? "Relay secret (saved — leave blank to keep)"
+                        : "Relay secret token"
+                    }
+                    value={relaySecret()}
+                    onInput={(e) => setRelaySecret(e.currentTarget.value)}
+                  />
+                  <input
+                    type="text"
+                    class="import-input"
+                    placeholder="Machine name (e.g. arch-desktop)"
+                    value={relayName()}
+                    onInput={(e) => setRelayName(e.currentTarget.value)}
+                  />
+                </div>
+                <div class="connect-relay-actions">
+                  <code class="connect-relay-cmd">
+                    duet relay --port 8443 --secret &lt;token&gt;
+                  </code>
+                  <span class="spacer" />
+                  <button type="submit" class="primary-btn import-apply-btn" disabled={savingRelay()}>
+                    {savingRelay() ? "Saving…" : "Save Relay"}
+                  </button>
+                </div>
+              </form>
             </div>
           </Show>
 

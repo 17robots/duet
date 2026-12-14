@@ -275,6 +275,10 @@ fn build_active_pairing(
 fn build_connect_status(eng: *Engine, arena: *mem.Arena, port: u16, bind_all: bool) ConnectStatusResponse {
   net_info := detect_connect_network(arena)
   public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+  if public_url.len == 0 {
+    rly := load_relay_status(eng, arena)
+    if rly.public_machine_url.len > 0 { public_url = rly.public_machine_url }
+  }
   urls := build_connect_urls(arena, &net_info, port, public_url)
   primary: []const u8 = ""
   if urls.len > 0 { primary = urls[0] }
@@ -306,6 +310,10 @@ fn build_connect_status(eng: *Engine, arena: *mem.Arena, port: u16, bind_all: bo
 fn generate_new_pairing(eng: *Engine, arena: *mem.Arena, port: u16) ActivePairingCode {
   net_info := detect_connect_network(arena)
   public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+  if public_url.len == 0 {
+    rly := load_relay_status(eng, arena)
+    if rly.public_machine_url.len > 0 { public_url = rly.public_machine_url }
+  }
   urls := build_connect_urls(arena, &net_info, port, public_url)
   code := generate_pairing_code(arena)
   exp := create_pairing_code_db(eng, code, 10 * 60 * 1000)

@@ -864,6 +864,54 @@ fn api_connect_remotes_launch(response: *http.Response, request: *const http.Req
   try send_json_value<RemoteLaunchResponse>(response, status, res)
 }
 
+fn api_connect_remote_session(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  url: []const u8 = ""
+  tok := get_linked_host_token_db(app.eng, arena, id, &url)
+  if tok.len == 0 || url.len == 0 {
+    try send_json_value<RemoteSessionResponse>(
+      response,
+      404,
+      RemoteSessionResponse{ ok: false, error: "Linked remote host not found" },
+    )
+    return
+  }
+  hosts := list_linked_hosts_db(app.eng, arena)
+  name: []const u8 = id
+  for h in hosts {
+    if bytes.equal(h.id, id) {
+      name = h.name
+      break
+    }
+  }
+  try send_json_value<RemoteSessionResponse>(
+    response,
+    200,
+    RemoteSessionResponse{ ok: true, id: id, name: name, url: url, token: tok },
+  )
+}
+
+fn api_connect_relay_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = request
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := load_relay_status(app.eng, arena)
+  try send_json_value<RelayStatusResponse>(response, 200, st)
+}
+
+fn api_connect_relay_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<RelayConfigRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid relay config JSON")
+    return
+  }
+  st := save_relay_config(app.eng, arena, &req)
+  try send_json_value<RelayStatusResponse>(response, 200, st)
+}
+
 fn api_sync_state_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -1860,7 +1908,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [103]http.Route<ServerApp> = [
+  routes: [106]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -1875,6 +1923,9 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/connect/remotes/pair", api_connect_remotes_pair),
     http.delete<ServerApp>("/api/connect/remotes/:id", api_connect_remotes_delete),
     http.post<ServerApp>("/api/connect/remotes/:id/launch", api_connect_remotes_launch),
+    http.get<ServerApp>("/api/connect/remotes/:id/session", api_connect_remote_session),
+    http.get<ServerApp>("/api/connect/relay", api_connect_relay_get),
+    http.post<ServerApp>("/api/connect/relay", api_connect_relay_save),
     http.get<ServerApp>("/api/sync/state", api_sync_state_get),
     http.put<ServerApp>("/api/sync/state", api_sync_state_save),
     http.get<ServerApp>("/api/import/scan", api_import_scan),
@@ -1968,6 +2019,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   app.router = http.router<ServerApp>(routes[..], app)
   app.router.fallback = serve_static_fallback
   start_scheduler_loop(eng)
+  start_relay_tunnel(eng, port)
 
   // Bind on all interfaces (0.0.0.0) so Tailscale & LAN paired devices can connect;
   // non-loopback /api/* requests strictly require a paired device Bearer token.
