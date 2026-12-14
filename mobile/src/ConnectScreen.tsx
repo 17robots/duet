@@ -13,7 +13,7 @@ import {
   View,
 } from "react-native";
 import { claimPairingOnUrls, normalizeBaseUrl, parseQrOrDeepLink, pickReachableUrl } from "./hosts";
-import { COLORS } from "./theme";
+import { MOBILE_THEME_LIST, useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
 interface ConnectScreenProps {
@@ -24,6 +24,7 @@ interface ConnectScreenProps {
   onHostAdded: (host: PairedHost) => void;
   onRemoveHost: (hostId: string) => void;
   onHostUrlUpdated: (hostId: string, url: string) => void;
+  onClose?: () => void;
 }
 
 export function ConnectScreen({
@@ -34,13 +35,16 @@ export function ConnectScreen({
   onHostAdded,
   onRemoveHost,
   onHostUrlUpdated,
+  onClose,
 }: ConnectScreenProps) {
+  const { theme, themeId, setThemeId } = useTheme();
   const [permission, requestPermission] = useCameraPermissions();
   const [scanning, setScanning] = useState(false);
   const [scannedLock, setScannedLock] = useState(false);
+  const [manualOpen, setManualOpen] = useState(hosts.length === 0);
   const [manualUrl, setManualUrl] = useState("");
   const [manualCode, setManualCode] = useState("");
-  const [deviceName, setDeviceName] = useState(Platform.OS === "ios" ? "iPhone" : "Android Phone");
+  const [deviceName, setDeviceName] = useState(Platform.OS === "ios" ? "iPhone" : "Android");
   const [pairing, setPairing] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
@@ -51,7 +55,8 @@ export function ConnectScreen({
     if (!permission?.granted) {
       const res = await requestPermission();
       if (!res.granted) {
-        setErrorMsg("Camera permission is required to scan QR codes — or use manual pairing below.");
+        setErrorMsg("Camera permission required — or enter URL + code below.");
+        setManualOpen(true);
         return;
       }
     }
@@ -73,7 +78,8 @@ export function ConnectScreen({
     try {
       const host = await claimPairingOnUrls(parsed.urls, parsed.code, deviceName);
       onHostAdded(host);
-      setInfoMsg(`Paired with ${host.name} (${host.activeUrl})`);
+      setInfoMsg(`Paired with ${host.name}`);
+      onClose?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Pairing failed");
       setInfoMsg("");
@@ -86,7 +92,7 @@ export function ConnectScreen({
     const cleanUrl = normalizeBaseUrl(manualUrl);
     const code = manualCode.trim().toUpperCase();
     if (!cleanUrl || !code) {
-      setErrorMsg("Enter your desktop's Tailscale/LAN URL and pairing code.");
+      setErrorMsg("Enter desktop URL and 6-character pairing code.");
       return;
     }
     setPairing(true);
@@ -98,6 +104,7 @@ export function ConnectScreen({
       onHostAdded(host);
       setManualCode("");
       setInfoMsg(`Paired with ${host.name}`);
+      onClose?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Pairing failed");
       setInfoMsg("");
@@ -115,7 +122,7 @@ export function ConnectScreen({
         setErrorMsg(`Could not reach ${host.name} on Tailscale or Wi-Fi.`);
       } else {
         onHostUrlUpdated(host.id, best.url);
-        setInfoMsg(`${host.name} reachable in ${best.latencyMs}ms via ${best.url}`);
+        setInfoMsg(`${host.name} reachable in ${best.latencyMs}ms`);
       }
     } finally {
       setProbingId(null);
@@ -126,18 +133,15 @@ export function ConnectScreen({
     return (
       <View style={styles.scannerWrap}>
         <CameraView
-          style={StyleSheet.absoluteFill}
+          style={StyleSheet.absoluteFillObject}
           barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-          onBarcodeScanned={(e) => void handleBarcodeScanned(e)}
+          onBarcodeScanned={(ev) => void handleBarcodeScanned(ev)}
         />
         <View style={styles.scannerOverlay}>
-          <Text style={styles.scannerTitle}>Scan duet Desktop QR Code</Text>
+          <Text style={styles.scannerTitle}>Scan Duet QR Code</Text>
           <View style={styles.scannerBox} />
-          <Text style={styles.scannerSub}>
-            Open duet on desktop → tap the phone icon (or ⌘K → Duet Connect)
-          </Text>
-          <Pressable style={styles.cancelScanBtn} onPress={() => setScanning(false)}>
-            <Text style={styles.cancelScanTxt}>Cancel</Text>
+          <Pressable style={styles.scannerCancel} onPress={() => setScanning(false)}>
+            <Text style={styles.scannerCancelTxt}>Cancel</Text>
           </Pressable>
         </View>
       </View>
@@ -146,134 +150,174 @@ export function ConnectScreen({
 
   return (
     <KeyboardAvoidingView
-      style={styles.flex}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      style={[styles.wrap, { backgroundColor: theme.bg }]}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
     >
-      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
-        <View style={styles.heroCard}>
-          <Text style={styles.heroTitle}>Duet Connect</Text>
-          <Text style={styles.heroSub}>
-            Pair over Tailscale or Wi-Fi for instant live streaming, approvals, and full project sync
-            with your desktop.
-          </Text>
-          <Pressable
-            style={[styles.primaryBtn, pairing && styles.disabledBtn]}
-            disabled={pairing}
-            onPress={() => void openScanner()}
-          >
-            {pairing ? (
-              <ActivityIndicator color="#08101c" />
-            ) : (
-              <Text style={styles.primaryBtnTxt}>Scan Desktop QR Code</Text>
-            )}
+      <View style={[styles.topHead, { borderBottomColor: theme.border }]}>
+        <Text style={[styles.topTitle, { color: theme.text }]}>Machines &amp; Theme</Text>
+        {onClose ? (
+          <Pressable onPress={onClose} hitSlop={10}>
+            <Text style={[styles.doneTxt, { color: theme.accent }]}>Done</Text>
           </Pressable>
-        </View>
-
-        {errorMsg ? (
-          <View style={[styles.banner, styles.bannerErr]}>
-            <Text style={styles.bannerErrTxt}>{errorMsg}</Text>
-          </View>
         ) : null}
-        {infoMsg ? (
-          <View style={[styles.banner, styles.bannerOk]}>
-            <Text style={styles.bannerOkTxt}>{infoMsg}</Text>
-          </View>
-        ) : null}
+      </View>
 
-        {/* Paired Hosts Switcher (T3 Connect style) */}
-        {hosts.length > 0 ? (
+      <ScrollView contentContainerStyle={styles.scroll}>
+        {/* Paired Machines */}
+        {hosts.length > 0 && (
           <View style={styles.section}>
-            <Text style={styles.sectionLabel}>PAIRED MACHINES ({hosts.length})</Text>
-            {hosts.map((h) => {
-              const isActive = h.id === activeHostId;
-              return (
-                <Pressable
-                  key={h.id}
-                  style={[styles.hostCard, isActive && styles.hostCardActive]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    onSelectHost(h);
-                  }}
-                >
-                  <View style={styles.hostRowTop}>
+            <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>PAIRED MACHINES</Text>
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+              {hosts.map((h, idx) => {
+                const active = h.id === activeHostId;
+                return (
+                  <Pressable
+                    key={h.id}
+                    style={[
+                      styles.hostRow,
+                      idx < hosts.length - 1 && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      onSelectHost(h);
+                      onClose?.();
+                    }}
+                  >
                     <View
                       style={[
                         styles.dot,
-                        isActive && connected
-                          ? styles.dotOk
-                          : isActive
-                            ? styles.dotWarn
-                            : styles.dotIdle,
+                        { backgroundColor: active && connected ? theme.ok : theme.textDim },
                       ]}
                     />
-                    <Text style={styles.hostName}>{h.name}</Text>
-                    {isActive ? <Text style={styles.activePill}>Active</Text> : null}
-                  </View>
-                  <Text style={styles.hostUrl} numberOfLines={1}>
-                    {h.activeUrl}
-                  </Text>
-                  <View style={styles.hostActions}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
+                        {h.name}
+                      </Text>
+                      <Text style={[styles.hostUrl, { color: theme.textMuted }]} numberOfLines={1}>
+                        {h.activeUrl}
+                      </Text>
+                    </View>
                     <Pressable
-                      style={styles.smallBtn}
+                      style={[styles.smallBtn, { borderColor: theme.border }]}
                       onPress={() => void handleReprobeHost(h)}
                     >
-                      <Text style={styles.smallBtnTxt}>
-                        {probingId === h.id ? "Checking…" : "Switch Route"}
+                      <Text style={[styles.smallBtnTxt, { color: theme.textSoft }]}>
+                        {probingId === h.id ? "…" : "Ping"}
                       </Text>
                     </Pressable>
                     <Pressable
-                      style={[styles.smallBtn, styles.smallBtnDanger]}
+                      style={[styles.smallBtn, { borderColor: theme.border }]}
                       onPress={() => onRemoveHost(h.id)}
                     >
-                      <Text style={styles.smallBtnDangerTxt}>Forget</Text>
+                      <Text style={[styles.smallBtnTxt, { color: theme.err }]}>×</Text>
                     </Pressable>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        )}
+
+        {/* Pair New Machine */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>PAIR COMPUTER</Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
+            <Pressable
+              style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
+              onPress={() => void openScanner()}
+              disabled={pairing}
+            >
+              <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
+                Scan Desktop QR Code
+              </Text>
+            </Pressable>
+
+            <Pressable onPress={() => setManualOpen((v) => !v)}>
+              <Text style={[styles.linkRow, { color: theme.textMuted }]}>
+                {manualOpen ? "Hide manual pairing ▴" : "Enter Tailscale / LAN URL manually ▾"}
+              </Text>
+            </Pressable>
+
+            {manualOpen && (
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  style={[styles.input, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                  placeholder="https://desktop.tailnet.ts.net or http://192.168.1.5:4321"
+                  placeholderTextColor={theme.textDim}
+                  value={manualUrl}
+                  onChangeText={setManualUrl}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <TextInput
+                    style={[styles.input, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                    placeholder="Pairing code"
+                    placeholderTextColor={theme.textDim}
+                    value={manualCode}
+                    onChangeText={setManualCode}
+                    autoCapitalize="characters"
+                    autoCorrect={false}
+                  />
+                  <TextInput
+                    style={[styles.input, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                    placeholder="Device name"
+                    placeholderTextColor={theme.textDim}
+                    value={deviceName}
+                    onChangeText={setDeviceName}
+                  />
+                </View>
+                <Pressable
+                  style={[styles.outlineBtn, { borderColor: theme.borderStrong }]}
+                  onPress={() => void handleManualPair()}
+                  disabled={pairing}
+                >
+                  {pairing ? (
+                    <ActivityIndicator size="small" color={theme.accent} />
+                  ) : (
+                    <Text style={[styles.outlineTxt, { color: theme.text }]}>Pair Machine</Text>
+                  )}
+                </Pressable>
+              </View>
+            )}
+
+            {errorMsg ? <Text style={[styles.errTxt, { color: theme.err }]}>{errorMsg}</Text> : null}
+            {infoMsg ? <Text style={[styles.infoTxt, { color: theme.ok }]}>{infoMsg}</Text> : null}
+          </View>
+        </View>
+
+        {/* Theme Picker */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>APPEARANCE</Text>
+          <View style={styles.themeGrid}>
+            {MOBILE_THEME_LIST.map((t) => {
+              const selected = t.id === themeId;
+              return (
+                <Pressable
+                  key={t.id}
+                  style={[
+                    styles.themeTile,
+                    {
+                      backgroundColor: t.bgCard,
+                      borderColor: selected ? theme.accent : theme.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setThemeId(t.id);
+                  }}
+                >
+                  <View style={styles.swatchRow}>
+                    <View style={[styles.swatch, { backgroundColor: t.bg }]} />
+                    <View style={[styles.swatch, { backgroundColor: t.accent }]} />
+                    <View style={[styles.swatch, { backgroundColor: t.ok }]} />
                   </View>
+                  <Text style={[styles.themeName, { color: t.text }]} numberOfLines={1}>
+                    {t.name}
+                  </Text>
                 </Pressable>
               );
             })}
-          </View>
-        ) : null}
-
-        {/* Manual Pair Fallback */}
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>PAIR MANUALLY</Text>
-          <View style={styles.formCard}>
-            <Text style={styles.fieldLabel}>Desktop URL (Tailscale IP, MagicDNS, or LAN)</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="http://100.117.224.103:4321"
-              placeholderTextColor={COLORS.textDim}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="url"
-              value={manualUrl}
-              onChangeText={setManualUrl}
-            />
-            <Text style={styles.fieldLabel}>One-time Pairing Code</Text>
-            <TextInput
-              style={[styles.input, styles.codeInput]}
-              placeholder="A7K9-M3P2"
-              placeholderTextColor={COLORS.textDim}
-              autoCapitalize="characters"
-              autoCorrect={false}
-              value={manualCode}
-              onChangeText={setManualCode}
-            />
-            <Text style={styles.fieldLabel}>This Device&apos;s Name</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="My Phone"
-              placeholderTextColor={COLORS.textDim}
-              value={deviceName}
-              onChangeText={setDeviceName}
-            />
-            <Pressable
-              style={[styles.secondaryBtn, pairing && styles.disabledBtn]}
-              disabled={pairing}
-              onPress={() => void handleManualPair()}
-            >
-              <Text style={styles.secondaryBtnTxt}>Pair Device</Text>
-            </Pressable>
           </View>
         </View>
       </ScrollView>
@@ -282,138 +326,97 @@ export function ConnectScreen({
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  scroll: { padding: 16, gap: 16, paddingBottom: 40 },
-  heroCard: {
-    padding: 18,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
+  wrap: { flex: 1 },
+  topHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  topTitle: { fontSize: 15.5, fontWeight: "600" },
+  doneTxt: { fontSize: 14, fontWeight: "600" },
+  scroll: { padding: 14, gap: 18, paddingBottom: 32 },
+  section: { gap: 7 },
+  sectionLabel: { fontSize: 11, fontWeight: "600", letterSpacing: 0.7, paddingHorizontal: 2 },
+  card: { borderRadius: 13, borderWidth: 1, overflow: "hidden" },
+  hostRow: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 10,
-  },
-  heroTitle: { color: COLORS.text, fontSize: 20, fontWeight: "700" },
-  heroSub: { color: COLORS.textMuted, fontSize: 13.5, lineHeight: 19 },
-  primaryBtn: {
-    marginTop: 4,
-    height: 46,
-    borderRadius: 11,
-    backgroundColor: COLORS.accent,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  primaryBtnTxt: { color: "#07101f", fontSize: 15, fontWeight: "700" },
-  secondaryBtn: {
-    marginTop: 4,
-    height: 42,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: COLORS.accentBorder,
-    backgroundColor: COLORS.accentBg,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  secondaryBtnTxt: { color: COLORS.accent, fontSize: 14, fontWeight: "600" },
-  disabledBtn: { opacity: 0.55 },
-  banner: { padding: 12, borderRadius: 10, borderWidth: 1 },
-  bannerErr: { backgroundColor: COLORS.errBg, borderColor: "rgba(248,113,113,0.35)" },
-  bannerErrTxt: { color: "#fecaca", fontSize: 13 },
-  bannerOk: { backgroundColor: COLORS.okBg, borderColor: "rgba(74,222,128,0.35)" },
-  bannerOkTxt: { color: "#bbf7d0", fontSize: 13 },
-  section: { gap: 8 },
-  sectionLabel: {
-    color: COLORS.textMuted,
-    fontSize: 11.5,
-    fontWeight: "700",
-    letterSpacing: 0.6,
-  },
-  hostCard: {
-    padding: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    gap: 6,
-  },
-  hostCardActive: {
-    borderColor: COLORS.accentBorder,
-    backgroundColor: "rgba(110, 168, 254, 0.08)",
-  },
-  hostRowTop: { flexDirection: "row", alignItems: "center", gap: 8 },
-  dot: { width: 8, height: 8, borderRadius: 4 },
-  dotOk: { backgroundColor: COLORS.ok },
-  dotWarn: { backgroundColor: COLORS.warn },
-  dotIdle: { backgroundColor: COLORS.textDim },
-  hostName: { color: COLORS.text, fontSize: 15.5, fontWeight: "600", flex: 1 },
-  activePill: {
-    color: COLORS.accent,
-    fontSize: 11,
-    fontWeight: "700",
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 999,
-    backgroundColor: COLORS.accentBg,
-    overflow: "hidden",
-  },
-  hostUrl: { color: COLORS.textMuted, fontFamily: "monospace", fontSize: 12 },
-  hostActions: { flexDirection: "row", gap: 8, marginTop: 4 },
-  smallBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgElevated,
-  },
-  smallBtnTxt: { color: COLORS.textSoft, fontSize: 12, fontWeight: "600" },
-  smallBtnDanger: { borderColor: "rgba(248,113,113,0.28)", backgroundColor: COLORS.errBg },
-  smallBtnDangerTxt: { color: COLORS.err, fontSize: 12, fontWeight: "600" },
-  formCard: {
-    padding: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    gap: 8,
-  },
-  fieldLabel: { color: COLORS.textSoft, fontSize: 12, fontWeight: "600" },
-  input: {
-    height: 42,
     paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  dot: { width: 7, height: 7, borderRadius: 4 },
+  hostName: { fontSize: 14, fontWeight: "600" },
+  hostUrl: { fontSize: 11.5, fontFamily: "monospace", marginTop: 1 },
+  smallBtn: {
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  smallBtnTxt: { fontSize: 12, fontWeight: "500" },
+  primaryBtn: {
+    height: 40,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  primaryTxt: { fontSize: 14, fontWeight: "600" },
+  linkRow: { fontSize: 12.5, textAlign: "center", paddingVertical: 2 },
+  input: {
+    height: 38,
     borderRadius: 9,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgInput,
-    color: COLORS.text,
-    fontSize: 14,
+    paddingHorizontal: 11,
+    fontSize: 13,
   },
-  codeInput: { fontFamily: "monospace", fontSize: 16, letterSpacing: 1.5, fontWeight: "700" },
-  scannerWrap: { flex: 1, backgroundColor: "#000" },
-  scannerOverlay: {
-    ...StyleSheet.absoluteFillObject,
+  outlineBtn: {
+    height: 38,
+    borderRadius: 9,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    padding: 24,
-    gap: 18,
-    backgroundColor: "rgba(0,0,0,0.45)",
   },
-  scannerTitle: { color: "#fff", fontSize: 18, fontWeight: "700" },
+  outlineTxt: { fontSize: 13.5, fontWeight: "600" },
+  errTxt: { fontSize: 12.5 },
+  infoTxt: { fontSize: 12.5 },
+  themeGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  themeTile: {
+    width: "48.5%",
+    borderRadius: 11,
+    borderWidth: 1.5,
+    padding: 10,
+    gap: 8,
+  },
+  swatchRow: { flexDirection: "row", gap: 5 },
+  swatch: { width: 14, height: 14, borderRadius: 7 },
+  themeName: { fontSize: 12.5, fontWeight: "600" },
+  scannerWrap: { flex: 1, backgroundColor: "#000" },
+  scannerOverlay: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 64,
+    backgroundColor: "rgba(0,0,0,0.35)",
+  },
+  scannerTitle: { color: "#fff", fontSize: 17, fontWeight: "600" },
   scannerBox: {
     width: 240,
     height: 240,
-    borderRadius: 20,
+    borderRadius: 18,
     borderWidth: 2,
-    borderColor: COLORS.accent,
-    backgroundColor: "transparent",
+    borderColor: "#f4f4f5",
   },
-  scannerSub: { color: "#cbd5e1", fontSize: 13, textAlign: "center", lineHeight: 18 },
-  cancelScanBtn: {
-    paddingHorizontal: 24,
-    paddingVertical: 11,
-    borderRadius: 10,
-    backgroundColor: "rgba(15,18,26,0.9)",
-    borderWidth: 1,
-    borderColor: COLORS.borderStrong,
+  scannerCancel: {
+    paddingHorizontal: 22,
+    paddingVertical: 10,
+    borderRadius: 999,
+    backgroundColor: "rgba(255,255,255,0.16)",
   },
-  cancelScanTxt: { color: "#fff", fontSize: 14, fontWeight: "600" },
+  scannerCancelTxt: { color: "#fff", fontSize: 14, fontWeight: "600" },
 });

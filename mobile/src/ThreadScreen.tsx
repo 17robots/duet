@@ -2,10 +2,12 @@ import { Audio } from "expo-av";
 import * as FileSystem from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -14,10 +16,17 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { duetApi } from "./api";
+import { authAssetUrl, duetApi } from "./api";
 import { MarkdownView } from "./MarkdownView";
-import { COLORS } from "./theme";
-import type { EventRecord, PairedHost, ProviderStatus, RunDetailResponse } from "./types";
+import { useTheme } from "./theme";
+import {
+  importSourceLabel,
+  isT3SyncedRun,
+  type EventRecord,
+  type PairedHost,
+  type ProviderStatus,
+  type RunDetailResponse,
+} from "./types";
 
 interface ThreadScreenProps {
   host: PairedHost;
@@ -25,59 +34,113 @@ interface ThreadScreenProps {
   providers: ProviderStatus[];
   onBack: () => void;
   onRefresh: () => void;
+  onOpenFile: (path: string, line?: number) => void;
 }
 
-export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: ThreadScreenProps) {
-  const [replyText, setReplyText] = useState("");
+interface ParsedAttachment {
+  name: string;
+  url: string;
+}
+
+function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
+  const images: ParsedAttachment[] = [];
+  const cleaned = (raw || "")
+    .replace(/\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
+      images.push({ name: name.trim(), url: url.trim() });
+      return "";
+    })
+    .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text: cleaned, images };
+}
+
+function formatDuration(startMs: number, endMs: number): string {
+  if (!startMs) return "";
+  const diff = Math.max(0, (endMs > 0 ? endMs : Date.now()) - startMs);
+  const secs = Math.floor(diff / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  return `${mins}m ${secs % 60}s`;
+}
+
+export function ThreadScreen({
+  host,
+  detail,
+  providers,
+  onBack,
+  onRefresh,
+  onOpenFile,
+}: ThreadScreenProps) {
+  const { theme } = useTheme();
+  const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState("");
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
-  const [actionErr, setActionErr] = useState("");
-  const [attachedPrefix, setAttachedPrefix] = useState<string[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const [recordingSec, setRecordingSec] = useState(0);
   const [transcribing, setTranscribing] = useState(false);
+  const [attachments, setAttachments] = useState<ParsedAttachment[]>([]);
+  const [selectedProvider, setSelectedProvider] = useState(detail.steps[0]?.provider || "");
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [lightbox, setLightbox] = useState<{ uri: string; name: string } | null>(null);
+  const [actionErr, setActionErr] = useState("");
   const scrollRef = useRef<ScrollView>(null);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const run = detail.run;
   const isRunning = run.status === "running";
+  const isT3ReadOnly = isT3SyncedRun(run.external_ref);
+  const sourceLabel = importSourceLabel(run.external_ref, run.workflow_name);
+  const title = (run.title || "").trim() || parseUserTextAndImages(run.prompt).text.slice(0, 48) || "Thread";
 
-  const eventsByStep = useMemo(() => {
+  const activityByStep = useMemo(() => {
     const map: Record<string, EventRecord[]> = {};
-    for (const ev of detail.events ?? []) {
-      if (!ev.step_id) continue;
-      if (ev.kind === "thought" || ev.kind === "tool" || ev.kind === "command") {
+    for (const ev of detail.events) {
+      if (ev.kind === "thought" || ev.kind === "command" || ev.kind === "tool") {
         (map[ev.step_id] ??= []).push(ev);
       }
     }
     return map;
   }, [detail.events]);
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }, 80);
-    return () => clearTimeout(timer);
-  }, [detail.steps.length, detail.events.length]);
-
   const sendReply = async () => {
-    const body = replyText.trim();
-    const note = [...attachedPrefix, body].filter(Boolean).join("\n\n").trim();
-    if (!note || sending) return;
+    if (isT3ReadOnly) return;
+    const text = reply.trim();
+    if ((!text && attachments.length === 0) || sending) return;
     setSending(true);
     setActionErr("");
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
+      const attLines = attachments.map((a) => `[Attached image: ${a.name}](${a.url})`).join("\n");
+      const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
       await duetApi.steerRun(host, run.id, {
-        note,
-        provider: selectedProvider || detail.steps[detail.steps.length - 1]?.provider || "",
+        note: full,
+        provider: selectedProvider || undefined,
       });
-      setReplyText("");
-      setAttachedPrefix([]);
+      setReply("");
+      setAttachments([]);
       onRefresh();
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 140);
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Failed sending message");
+      setActionErr(err instanceof Error ? err.message : "Failed sending reply");
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    void Haptics.selectionAsync();
+    try {
+      await duetApi.syncRun(host, run.id);
+      onRefresh();
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -92,40 +155,45 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
       const picked = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
         base64: true,
-        quality: 0.8,
+        quality: 0.85,
       });
-      if (picked.canceled || !picked.assets?.[0]?.base64) return;
+      if (picked.canceled || !picked.assets[0]?.base64) return;
       const asset = picked.assets[0];
+      setUploading(true);
       const fname = asset.fileName || `photo-${Date.now()}.jpg`;
       const uploaded = await duetApi.uploadImage(host, fname, asset.base64!);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setAttachedPrefix((prev) => [
-        ...prev,
-        `[Attached image "${uploaded.name}" saved at: ${uploaded.path}]`,
-      ]);
+      setAttachments((prev) => [...prev, { name: uploaded.name || fname, url: uploaded.url }]);
     } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Photo upload failed");
+      setActionErr(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploading(false);
     }
   };
 
   const handleToggleVoice = async () => {
     setActionErr("");
     if (recording) {
+      if (recTimerRef.current) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
       setTranscribing(true);
       try {
         await recording.stopAndUnloadAsync();
         const uri = recording.getURI();
         setRecording(null);
+        setRecordingSec(0);
         if (!uri) return;
         const b64 = await FileSystem.readAsStringAsync(uri, {
           encoding: FileSystem.EncodingType.Base64,
         });
         const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
-        if (res.ok && res.text?.trim()) {
+        if (res.ok && res.text.trim()) {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          setReplyText((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
-        } else {
-          setActionErr(res.error || "No speech transcribed");
+          setReply((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
+        } else if (!res.ok) {
+          setActionErr(res.error || "Voice transcription failed");
         }
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Voice transcription failed");
@@ -138,7 +206,7 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
     try {
       const perm = await Audio.requestPermissionsAsync();
       if (!perm.granted) {
-        setActionErr("Microphone permission denied.");
+        setActionErr("Microphone permission required for voice input.");
         return;
       }
       await Audio.setAudioModeAsync({
@@ -150,18 +218,10 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
       await rec.startAsync();
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       setRecording(rec);
+      setRecordingSec(0);
+      recTimerRef.current = setInterval(() => setRecordingSec((s) => s + 1), 1000);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : "Could not start recording");
-    }
-  };
-
-  const handleRewind = async () => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    try {
-      await duetApi.rewindRun(host, run.id);
-      onRefresh();
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Rewind failed");
     }
   };
 
@@ -186,479 +246,626 @@ export function ThreadScreen({ host, detail, providers, onBack, onRefresh }: Thr
     }
   };
 
-  const handleCancel = async () => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    try {
-      await duetApi.cancelRun(host, run.id);
-      onRefresh();
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Cancel failed");
+  const cycleProvider = () => {
+    const avail = providers.filter((p) => p.available);
+    if (avail.length === 0) return;
+    const idx = avail.findIndex((p) => p.id === selectedProvider);
+    const next = avail[(idx + 1) % avail.length];
+    if (next) {
+      void Haptics.selectionAsync();
+      setSelectedProvider(next.id);
     }
   };
-
-  const handleSettle = async () => {
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    try {
-      await duetApi.settleRun(host, run.id);
-      onRefresh();
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Settle failed");
-    }
-  };
-
-  const availableProviders = providers.filter((p) => p.available);
 
   return (
     <KeyboardAvoidingView
-      style={styles.wrap}
+      style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : "height"}
-      keyboardVerticalOffset={Platform.OS === "ios" ? 12 : 0}
     >
-      {/* Top Thread Bar */}
-      <View style={styles.header}>
-        <Pressable style={styles.backBtn} onPress={onBack} hitSlop={10}>
-          <Text style={styles.backTxt}>‹ Back</Text>
+      {/* Slim Single-Row Header */}
+      <View style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+        <Pressable onPress={onBack} style={styles.backBtn} hitSlop={10}>
+          <Text style={[styles.backGlyph, { color: theme.text }]}>‹</Text>
         </Pressable>
-        <View style={styles.headCenter}>
-          <Text style={styles.headTitle} numberOfLines={1}>
-            {run.title || run.prompt || "Thread"}
+        <View style={styles.headerMid}>
+          <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
+            {title}
           </Text>
-          <Text style={styles.headSub} numberOfLines={1}>
-            {run.workspace === "home" ? "⌂ Home" : `/${run.workspace || "main"}`} · {run.status}
-          </Text>
+          <View style={styles.headerMetaRow}>
+            <Text style={[styles.headerWs, { color: theme.textMuted }]}>
+              {run.workspace === "home" ? "Home" : `/${run.workspace}`}
+            </Text>
+            {sourceLabel ? (
+              <Pressable
+                style={[styles.syncPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                onPress={() => void handleSync()}
+              >
+                <View style={[styles.syncDot, { backgroundColor: isRunning ? theme.warn : theme.ok }]} />
+                <Text style={[styles.syncTxt, { color: theme.textSoft }]}>
+                  {syncing ? "Syncing…" : `${sourceLabel} ↻`}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
-        {isRunning ? (
-          <Pressable style={styles.stopBtn} onPress={() => void handleCancel()}>
-            <Text style={styles.stopTxt}>Stop</Text>
+        {isRunning && !isT3ReadOnly ? (
+          <Pressable
+            style={[styles.stopPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+            onPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              void duetApi.cancelRun(host, run.id).then(() => onRefresh());
+            }}
+          >
+            <Text style={[styles.stopTxt, { color: theme.err }]}>Stop</Text>
           </Pressable>
         ) : (
-          <View style={styles.headRightBtns}>
-            <Pressable style={styles.settleBtn} onPress={() => void handleRewind()}>
-              <Text style={styles.settleTxt}>↶</Text>
-            </Pressable>
-            <Pressable style={styles.settleBtn} onPress={() => void handleSettle()}>
-              <Text style={styles.settleTxt}>{run.settled_at ? "Settled" : "Settle"}</Text>
-            </Pressable>
-          </View>
+          <Pressable
+            style={styles.moreBtn}
+            hitSlop={10}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setMenuOpen(true);
+            }}
+          >
+            <Text style={[styles.moreGlyph, { color: theme.textMuted }]}>···</Text>
+          </Pressable>
         )}
       </View>
 
       {actionErr ? (
-        <View style={styles.errBar}>
-          <Text style={styles.errBarTxt}>{actionErr}</Text>
-        </View>
+        <Pressable style={[styles.errBanner, { backgroundColor: theme.errBg }]} onPress={() => setActionErr("")}>
+          <Text style={[styles.errText, { color: theme.err }]}>{actionErr}</Text>
+        </Pressable>
       ) : null}
 
-      {/* Conversation Turns */}
+      {/* Calm, Borderless Conversation Stream */}
       <ScrollView
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
-        keyboardDismissMode="interactive"
+        onContentSizeChange={() => {
+          if (isRunning) scrollRef.current?.scrollToEnd({ animated: false });
+        }}
       >
-        {detail.steps.map((step) => {
-          const actEvs = eventsByStep[step.step_id] ?? [];
-          const thoughts = actEvs
-            .filter((e) => e.kind === "thought")
-            .map((e) => e.text)
-            .join("");
-          const tools = actEvs.filter((e) => e.kind === "tool" || e.kind === "command");
-          const isOpen = !!expandedSteps[step.step_id];
-          const durSec =
-            step.started_at > 0 && step.finished_at >= step.started_at
-              ? ((step.finished_at - step.started_at) / 1000).toFixed(1)
-              : "";
+        {detail.steps.map((step, idx) => {
+          const rawPrompt = idx === 0 && !step.prompt?.trim() ? run.prompt || "" : step.prompt || "";
+          const parsedUser = parseUserTextAndImages(rawPrompt);
+          const acts = activityByStep[step.step_id] ?? [];
+          const expanded = Boolean(expandedSteps[step.step_id]);
+          const stepRunning = step.status === "running";
+          const dur = formatDuration(step.started_at, step.finished_at);
 
           return (
-            <View key={step.step_id} style={styles.turn}>
-              {/* User Bubble */}
-              {step.prompt ? (
-                <View style={styles.userBubble}>
-                  <Text selectable style={styles.userText}>
-                    {step.prompt}
-                  </Text>
+            <View key={step.step_id} style={styles.turnBlock}>
+              {/* Right-aligned User Bubble + Inline Uploaded Images */}
+              {(parsedUser.text || parsedUser.images.length > 0) && (
+                <View style={styles.userRow}>
+                  {parsedUser.images.length > 0 && (
+                    <View style={styles.userImgList}>
+                      {parsedUser.images.map((im, i) => {
+                        const uri = authAssetUrl(host, im.url);
+                        return (
+                          <Pressable
+                            key={`${im.url}-${i}`}
+                            style={[styles.userImgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                            onPress={() => setLightbox({ uri, name: im.name })}
+                          >
+                            <Image source={{ uri }} style={styles.userImg} resizeMode="cover" />
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+                  {parsedUser.text ? (
+                    <View style={[styles.userBubble, { backgroundColor: theme.bgBubble, borderColor: theme.border }]}>
+                      <Text selectable style={[styles.userText, { color: theme.text }]}>
+                        {parsedUser.text}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              )}
+
+              {/* Collapsible Thinking / Tool Drawer */}
+              {(acts.length > 0 || stepRunning) && (
+                <View style={styles.activityWrap}>
+                  <Pressable
+                    style={styles.activityToggle}
+                    onPress={() =>
+                      setExpandedSteps((prev) => ({ ...prev, [step.step_id]: !prev[step.step_id] }))
+                    }
+                  >
+                    {stepRunning && <ActivityIndicator size="small" color={theme.textMuted} style={{ transform: [{ scale: 0.7 }] }} />}
+                    <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
+                      {stepRunning
+                        ? `Working${dur ? ` for ${dur}` : ""}…`
+                        : `Worked${dur ? ` for ${dur}` : ""}`}
+                      {acts.length > 0 ? ` · ${acts.length} steps` : ""} {expanded ? "▾" : "›"}
+                    </Text>
+                  </Pressable>
+
+                  {(expanded || (stepRunning && acts.length > 0)) && (
+                    <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
+                      {(expanded ? acts : acts.slice(-3)).map((ev) => (
+                        <Text
+                          key={ev.id}
+                          style={[
+                            styles.activityLine,
+                            { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
+                          ]}
+                          numberOfLines={expanded ? 4 : 2}
+                        >
+                          {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
+                          {ev.text.trim()}
+                        </Text>
+                      ))}
+                    </View>
+                  )}
+                </View>
+              )}
+
+              {/* Approval Bar */}
+              {step.status === "waiting_approval" && (
+                <View style={[styles.approvalBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
+                  <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
+                  <View style={styles.approvalBtns}>
+                    <Pressable
+                      style={[styles.approveBtn, { backgroundColor: theme.ok }]}
+                      onPress={() => void handleApprove(step.step_id, true)}
+                    >
+                      <Text style={styles.approveTxt}>Approve</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.rejectBtn, { borderColor: theme.err }]}
+                      onPress={() => void handleApprove(step.step_id, false)}
+                    >
+                      <Text style={[styles.rejectTxt, { color: theme.err }]}>Reject</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+
+              {/* Assistant Prose (borderless, calm) */}
+              {step.output ? (
+                <View style={styles.assistantWrap}>
+                  <MarkdownView
+                    text={step.output}
+                    host={host}
+                    onOpenFile={onOpenFile}
+                    onPreviewImage={(uri, alt) => setLightbox({ uri, name: alt })}
+                  />
                 </View>
               ) : null}
 
-              {/* Assistant Card */}
-              <View style={styles.asstBlock}>
-                <View style={styles.asstMeta}>
-                  <View
-                    style={[
-                      styles.stepDot,
-                      step.status === "running"
-                        ? styles.dotRunning
-                        : step.status === "failed"
-                          ? styles.dotErr
-                          : step.status === "waiting_approval"
-                            ? styles.dotWarn
-                            : styles.dotOk,
-                    ]}
-                  />
-                  <Text style={styles.asstProv}>
-                    {step.provider || "agent"}
-                    {step.model ? ` · ${step.model}` : ""}
+              {/* Step Error + Retry */}
+              {step.error ? (
+                <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
+                  <Text selectable style={[styles.stepErrTxt, { color: theme.err }]}>
+                    {step.error}
                   </Text>
-                  {durSec ? <Text style={styles.asstDur}>{durSec}s</Text> : null}
-                  {step.status === "failed" ? (
-                    <Pressable onPress={() => void handleRetry(step.step_id)}>
-                      <Text style={styles.retryLink}>Retry</Text>
-                    </Pressable>
-                  ) : null}
+                  <Pressable
+                    style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
+                    onPress={() => void handleRetry(step.step_id)}
+                  >
+                    <Text style={[styles.retryTxt, { color: theme.text }]}>Retry</Text>
+                  </Pressable>
                 </View>
-
-                {/* Collapsible Thinking & Tool Activity */}
-                {thoughts.length > 0 || tools.length > 0 ? (
-                  <View style={styles.activityWrap}>
-                    <Pressable
-                      style={styles.activityHeader}
-                      onPress={() =>
-                        setExpandedSteps((prev) => ({ ...prev, [step.step_id]: !prev[step.step_id] }))
-                      }
-                    >
-                      <Text style={styles.activitySummary}>
-                        {isOpen ? "▾" : "▸"}{" "}
-                        {step.status === "running" ? "Working" : "Worked"}
-                        {tools.length > 0
-                          ? ` · ${tools.length} tool${tools.length === 1 ? "" : "s"}`
-                          : ""}
-                        {thoughts.length > 0 ? " · thoughts" : ""}
-                      </Text>
-                    </Pressable>
-                    {isOpen ? (
-                      <View style={styles.activityBody}>
-                        {thoughts ? (
-                          <Text selectable style={styles.thoughtTxt}>
-                            {thoughts.slice(0, 4000)}
-                          </Text>
-                        ) : null}
-                        {tools.slice(-14).map((t) => (
-                          <Text key={t.id} style={styles.toolLine} numberOfLines={2}>
-                            • {t.text}
-                          </Text>
-                        ))}
-                      </View>
-                    ) : null}
-                  </View>
-                ) : null}
-
-                {/* Waiting Approval Action Card */}
-                {step.status === "waiting_approval" ? (
-                  <View style={styles.approvalCard}>
-                    <Text style={styles.approvalTitle}>Approval Required</Text>
-                    <View style={styles.approvalBtns}>
-                      <Pressable
-                        style={styles.approveBtn}
-                        onPress={() => void handleApprove(step.step_id, true)}
-                      >
-                        <Text style={styles.approveBtnTxt}>Approve</Text>
-                      </Pressable>
-                      <Pressable
-                        style={styles.rejectBtn}
-                        onPress={() => void handleApprove(step.step_id, false)}
-                      >
-                        <Text style={styles.rejectBtnTxt}>Reject</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ) : null}
-
-                {step.error ? (
-                  <View style={styles.stepErrBox}>
-                    <Text selectable style={styles.stepErrTxt}>
-                      {step.error}
-                    </Text>
-                  </View>
-                ) : null}
-
-                {step.output ? (
-                  <MarkdownView text={step.output} />
-                ) : step.status === "running" ? (
-                  <View style={styles.streamingRow}>
-                    <ActivityIndicator size="small" color={COLORS.accent} />
-                    <Text style={styles.streamingTxt}>Streaming live…</Text>
-                  </View>
-                ) : null}
-              </View>
+              ) : null}
             </View>
           );
         })}
       </ScrollView>
 
-      {/* Provider Switcher Strip + Sticky Composer */}
-      <View style={styles.composerWrap}>
-        {availableProviders.length > 1 ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.provStrip}
+      {/* Bottom Composer or Read-Only Sync Notice */}
+      {isT3ReadOnly ? (
+        <View style={[styles.readonlyBar, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
+          <Text style={[styles.readonlyTxt, { color: theme.textMuted }]}>
+            Synced live from T3 Code (read-only)
+          </Text>
+          <Pressable
+            style={[styles.readonlySyncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            onPress={() => void handleSync()}
           >
-            {availableProviders.map((p) => {
-              const active =
-                (selectedProvider || detail.steps[detail.steps.length - 1]?.provider) === p.id;
-              return (
-                <Pressable
-                  key={p.id}
-                  style={[styles.provChip, active && styles.provChipActive]}
-                  onPress={() => setSelectedProvider(p.id)}
-                >
-                  <Text style={[styles.provChipTxt, active && styles.provChipTxtActive]}>
-                    {p.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        ) : null}
-        {attachedPrefix.length > 0 ? (
-          <View style={styles.attachRow}>
-            <Text style={styles.attachTxt}>
-              📷 {attachedPrefix.length} image{attachedPrefix.length === 1 ? "" : "s"} attached
+            <Text style={[styles.readonlySyncTxt, { color: theme.text }]}>
+              {syncing ? "…" : "Sync ↻"}
             </Text>
-            <Pressable onPress={() => setAttachedPrefix([])}>
-              <Text style={styles.attachClear}>Clear</Text>
-            </Pressable>
-          </View>
-        ) : null}
-        <View style={styles.composerRow}>
-          <Pressable style={styles.mediaBtn} onPress={() => void handleAttachPhoto()}>
-            <Text style={styles.mediaBtnTxt}>📷</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.mediaBtn, recording && styles.mediaBtnRec]}
-            disabled={transcribing}
-            onPress={() => void handleToggleVoice()}
-          >
-            {transcribing ? (
-              <ActivityIndicator size="small" color={COLORS.accent} />
-            ) : (
-              <Text style={styles.mediaBtnTxt}>{recording ? "■" : "🎤"}</Text>
-            )}
-          </Pressable>
-          <TextInput
-            style={styles.composerInput}
-            placeholder={
-              recording
-                ? "Listening… tap ■ to transcribe"
-                : isRunning
-                  ? "Steer running thread…"
-                  : "Reply or continue thread…"
-            }
-            placeholderTextColor={COLORS.textDim}
-            multiline
-            value={replyText}
-            onChangeText={setReplyText}
-          />
-          <Pressable
-            style={[
-              styles.sendBtn,
-              ((!replyText.trim() && attachedPrefix.length === 0) || sending) && styles.sendBtnDisabled,
-            ]}
-            disabled={(!replyText.trim() && attachedPrefix.length === 0) || sending}
-            onPress={() => void sendReply()}
-          >
-            {sending ? (
-              <ActivityIndicator size="small" color="#07101f" />
-            ) : (
-              <Text style={styles.sendBtnTxt}>↑</Text>
-            )}
           </Pressable>
         </View>
-      </View>
+      ) : (
+        <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
+          {attachments.length > 0 && (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attStrip}>
+              {attachments.map((att, idx) => (
+                <Pressable
+                  key={`${att.url}-${idx}`}
+                  style={[styles.attChip, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  onPress={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <Image source={{ uri: authAssetUrl(host, att.url) }} style={styles.attThumb} />
+                  <Text style={[styles.attName, { color: theme.textSoft }]} numberOfLines={1}>
+                    {att.name} ×
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          )}
+
+          {recording ? (
+            <View style={[styles.voiceBar, { borderColor: theme.err, backgroundColor: theme.bgCard }]}>
+              <View style={[styles.recDot, { backgroundColor: theme.err }]} />
+              <Text style={[styles.voiceTxt, { color: theme.text }]}>
+                Listening… {recordingSec}s
+              </Text>
+              <Pressable
+                style={[styles.voiceDoneBtn, { backgroundColor: theme.accent }]}
+                onPress={() => void handleToggleVoice()}
+              >
+                <Text style={[styles.voiceDoneTxt, { color: theme.accentText }]}>Done</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={[styles.composerBox, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+              <TextInput
+                style={[styles.input, { color: theme.text }]}
+                placeholder="Ask a follow-up…"
+                placeholderTextColor={theme.textDim}
+                value={reply}
+                onChangeText={setReply}
+                multiline
+                maxLength={8000}
+              />
+              <View style={styles.composerRow}>
+                <View style={styles.composerLeft}>
+                  <Pressable
+                    style={[styles.toolBtn, { borderColor: theme.border }]}
+                    onPress={() => void handleAttachPhoto()}
+                    disabled={uploading}
+                  >
+                    <Text style={[styles.toolTxt, { color: theme.textSoft }]}>
+                      {uploading ? "…" : "+"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.toolBtn, { borderColor: theme.border }]}
+                    onPress={() => void handleToggleVoice()}
+                    disabled={transcribing}
+                  >
+                    <Text style={[styles.toolTxt, { color: theme.textSoft }]}>
+                      {transcribing ? "…" : "Mic"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.provChip, { borderColor: theme.border }]}
+                    onPress={cycleProvider}
+                  >
+                    <Text style={[styles.provTxt, { color: theme.textMuted }]}>
+                      {selectedProvider || "default"}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <Pressable
+                  style={[
+                    styles.sendBtn,
+                    {
+                      backgroundColor: theme.accent,
+                      opacity: (reply.trim() || attachments.length > 0) && !sending ? 1 : 0.32,
+                    },
+                  ]}
+                  disabled={(!reply.trim() && attachments.length === 0) || sending}
+                  onPress={() => void sendReply()}
+                >
+                  <Text style={[styles.sendTxt, { color: theme.accentText }]}>
+                    {sending ? "…" : "↑"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+        </View>
+      )}
+
+      {/* Overflow Actions Sheet */}
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <Pressable style={styles.sheetBackdrop} onPress={() => setMenuOpen(false)}>
+          <View style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
+            <Pressable
+              style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+              onPress={() => {
+                setMenuOpen(false);
+                void handleSync();
+              }}
+            >
+              <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Refresh Thread</Text>
+            </Pressable>
+            {!isT3ReadOnly && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  void duetApi.rewindRun(host, run.id).then(() => onRefresh());
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Rewind Changes</Text>
+              </Pressable>
+            )}
+            <Pressable
+              style={styles.sheetRow}
+              onPress={() => {
+                setMenuOpen(false);
+                void duetApi.settleRun(host, run.id).then(() => {
+                  onRefresh();
+                  onBack();
+                });
+              }}
+            >
+              <Text style={[styles.sheetRowTxt, { color: theme.ok }]}>Settle Thread</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
+
+      {/* Fullscreen Image Lightbox */}
+      <Modal visible={Boolean(lightbox)} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
+        <View style={styles.lightboxBg}>
+          <View style={styles.lightboxHead}>
+            <Text style={styles.lightboxTitle} numberOfLines={1}>
+              {lightbox?.name || "Image"}
+            </Text>
+            <Pressable style={styles.lightboxClose} onPress={() => setLightbox(null)}>
+              <Text style={styles.lightboxCloseTxt}>Done</Text>
+            </Pressable>
+          </View>
+          {lightbox && (
+            <Image source={{ uri: lightbox.uri }} style={styles.lightboxImg} resizeMode="contain" />
+          )}
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1, backgroundColor: COLORS.bg },
+  wrap: { flex: 1 },
   header: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  backBtn: { paddingVertical: 4, paddingRight: 4 },
-  backTxt: { color: COLORS.accent, fontSize: 16, fontWeight: "600" },
-  headCenter: { flex: 1, minWidth: 0 },
-  headTitle: { color: COLORS.text, fontSize: 15, fontWeight: "700" },
-  headSub: { color: COLORS.textMuted, fontSize: 11.5, fontFamily: "monospace" },
-  stopBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.errBg,
+  backBtn: { width: 30, height: 32, alignItems: "center", justifyContent: "center" },
+  backGlyph: { fontSize: 26, lineHeight: 28, fontWeight: "300" },
+  headerMid: { flex: 1, minWidth: 0 },
+  headerTitle: { fontSize: 14.5, fontWeight: "600" },
+  headerMetaRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 },
+  headerWs: { fontSize: 11.5, fontFamily: "monospace" },
+  syncPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: "rgba(248,113,113,0.35)",
   },
-  stopTxt: { color: COLORS.err, fontSize: 12.5, fontWeight: "700" },
-  settleBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+  syncDot: { width: 5, height: 5, borderRadius: 3 },
+  syncTxt: { fontSize: 10.5, fontWeight: "500" },
+  stopPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     borderRadius: 8,
-    backgroundColor: COLORS.bgElevated,
     borderWidth: 1,
-    borderColor: COLORS.border,
   },
-  settleTxt: { color: COLORS.textSoft, fontSize: 12.5, fontWeight: "600" },
-  errBar: { padding: 10, backgroundColor: COLORS.errBg },
-  errBarTxt: { color: "#fecaca", fontSize: 12.5 },
+  stopTxt: { fontSize: 12, fontWeight: "600" },
+  moreBtn: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
+  moreGlyph: { fontSize: 18, fontWeight: "700", letterSpacing: 1 },
+  errBanner: { paddingHorizontal: 14, paddingVertical: 8 },
+  errText: { fontSize: 12.5 },
   scroll: { flex: 1 },
-  scrollContent: { padding: 14, gap: 18, paddingBottom: 24 },
-  turn: { gap: 12 },
+  scrollContent: { paddingHorizontal: 15, paddingVertical: 14, gap: 18 },
+  turnBlock: { gap: 10 },
+  userRow: { alignItems: "flex-end", gap: 6 },
   userBubble: {
-    alignSelf: "flex-end",
-    maxWidth: "88%",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    maxWidth: "86%",
     borderRadius: 16,
-    backgroundColor: COLORS.bgElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
   },
-  userText: { color: COLORS.text, fontSize: 15, lineHeight: 21 },
-  asstBlock: { gap: 8 },
-  asstMeta: { flexDirection: "row", alignItems: "center", gap: 7 },
-  stepDot: { width: 7, height: 7, borderRadius: 4 },
-  dotRunning: { backgroundColor: COLORS.accent },
-  dotOk: { backgroundColor: COLORS.ok },
-  dotWarn: { backgroundColor: COLORS.warn },
-  dotErr: { backgroundColor: COLORS.err },
-  asstProv: { color: COLORS.textMuted, fontSize: 12, fontFamily: "monospace", flex: 1 },
-  asstDur: { color: COLORS.textDim, fontSize: 11.5, fontFamily: "monospace" },
-  retryLink: { color: COLORS.accent, fontSize: 12.5, fontWeight: "600" },
-  activityWrap: {
-    borderRadius: 10,
+  userText: { fontSize: 14.5, lineHeight: 21 },
+  userImgList: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
+  userImgCard: {
+    width: 168,
+    height: 116,
+    borderRadius: 11,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
     overflow: "hidden",
   },
-  activityHeader: { paddingHorizontal: 10, paddingVertical: 8 },
-  activitySummary: { color: COLORS.textMuted, fontSize: 12.5, fontWeight: "600" },
-  activityBody: {
-    paddingHorizontal: 10,
-    paddingBottom: 10,
-    gap: 5,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    paddingTop: 8,
+  userImg: { width: "100%", height: "100%" },
+  activityWrap: { gap: 4 },
+  activityToggle: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 2 },
+  activityLabel: { fontSize: 12.5, fontWeight: "500" },
+  activityDrawer: {
+    borderLeftWidth: 2,
+    paddingLeft: 10,
+    paddingVertical: 3,
+    gap: 4,
   },
-  thoughtTxt: { color: COLORS.textMuted, fontSize: 12.5, lineHeight: 18 },
-  toolLine: { color: COLORS.textSoft, fontFamily: "monospace", fontSize: 11.5 },
-  approvalCard: {
-    padding: 12,
-    borderRadius: 10,
+  activityLine: { fontSize: 12, fontFamily: "monospace", lineHeight: 17 },
+  assistantWrap: { paddingVertical: 2 },
+  approvalBox: {
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: "rgba(251,191,36,0.35)",
-    backgroundColor: COLORS.warnBg,
+    padding: 12,
     gap: 10,
   },
-  approvalTitle: { color: COLORS.warn, fontSize: 13.5, fontWeight: "700" },
-  approvalBtns: { flexDirection: "row", gap: 10 },
+  approvalTitle: { fontSize: 13, fontWeight: "600" },
+  approvalBtns: { flexDirection: "row", gap: 8 },
   approveBtn: {
-    flex: 1,
-    height: 38,
-    borderRadius: 9,
-    backgroundColor: COLORS.ok,
-    alignItems: "center",
-    justifyContent: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 8,
   },
-  approveBtnTxt: { color: "#052e16", fontSize: 14, fontWeight: "700" },
+  approveTxt: { color: "#052e16", fontSize: 12.5, fontWeight: "700" },
   rejectBtn: {
-    flex: 1,
-    height: 38,
-    borderRadius: 9,
-    backgroundColor: COLORS.errBg,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 8,
     borderWidth: 1,
-    borderColor: "rgba(248,113,113,0.4)",
-    alignItems: "center",
-    justifyContent: "center",
   },
-  rejectBtnTxt: { color: COLORS.err, fontSize: 14, fontWeight: "700" },
+  rejectTxt: { fontSize: 12.5, fontWeight: "600" },
   stepErrBox: {
-    padding: 10,
-    borderRadius: 9,
-    backgroundColor: COLORS.errBg,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: "rgba(248,113,113,0.3)",
+    padding: 10,
+    gap: 8,
   },
-  stepErrTxt: { color: "#fecaca", fontFamily: "monospace", fontSize: 12 },
-  streamingRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
-  streamingTxt: { color: COLORS.textMuted, fontSize: 13 },
-  composerWrap: {
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
+  stepErrTxt: { fontSize: 12.5, fontFamily: "monospace" },
+  retryBtn: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  retryTxt: { fontSize: 12, fontWeight: "500" },
+  readonlyBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  readonlyTxt: { fontSize: 12.5 },
+  readonlySyncBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  readonlySyncTxt: { fontSize: 12, fontWeight: "500" },
+  composerOuter: {
     paddingHorizontal: 12,
     paddingTop: 8,
     paddingBottom: 10,
-    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 6,
   },
-  provStrip: { gap: 6 },
-  provChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgInput,
-  },
-  provChipActive: { borderColor: COLORS.accentBorder, backgroundColor: COLORS.accentBg },
-  provChipTxt: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600" },
-  provChipTxtActive: { color: COLORS.accent },
-  composerRow: { flexDirection: "row", alignItems: "flex-end", gap: 8 },
-  composerInput: {
-    flex: 1,
-    minHeight: 42,
-    maxHeight: 130,
-    paddingHorizontal: 13,
-    paddingVertical: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgInput,
-    color: COLORS.text,
-    fontSize: 15,
-  },
-  sendBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: COLORS.accent,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  sendBtnDisabled: { opacity: 0.4 },
-  sendBtnTxt: { color: "#07101f", fontSize: 20, fontWeight: "800" },
-  headRightBtns: { flexDirection: "row", gap: 6, alignItems: "center" },
-  mediaBtn: {
-    width: 38,
-    height: 42,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgInput,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  mediaBtnRec: {
-    borderColor: "rgba(248,113,113,0.5)",
-    backgroundColor: COLORS.errBg,
-  },
-  mediaBtnTxt: { fontSize: 15, color: COLORS.text },
-  attachRow: {
+  attStrip: { gap: 6 },
+  attChip: {
     flexDirection: "row",
-    justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 8,
-    paddingVertical: 5,
+    gap: 6,
+    paddingRight: 8,
+    paddingLeft: 4,
+    paddingVertical: 4,
     borderRadius: 8,
-    backgroundColor: COLORS.accentBg,
+    borderWidth: 1,
   },
-  attachTxt: { color: COLORS.accent, fontSize: 12, fontWeight: "600" },
-  attachClear: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600" },
+  attThumb: { width: 22, height: 22, borderRadius: 5 },
+  attName: { fontSize: 11.5, maxWidth: 110 },
+  composerBox: {
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    paddingBottom: 8,
+    gap: 6,
+  },
+  input: {
+    fontSize: 14.5,
+    lineHeight: 20,
+    maxHeight: 110,
+    paddingVertical: 2,
+  },
+  composerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  composerLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
+  toolBtn: {
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  toolTxt: { fontSize: 12, fontWeight: "500" },
+  provChip: {
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  provTxt: { fontSize: 11.5, fontFamily: "monospace" },
+  sendBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sendTxt: { fontSize: 16, fontWeight: "700" },
+  voiceBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    height: 46,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  recDot: { width: 8, height: 8, borderRadius: 4 },
+  voiceTxt: { flex: 1, fontSize: 13.5, fontWeight: "500" },
+  voiceDoneBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
+  voiceDoneTxt: { fontSize: 12, fontWeight: "600" },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    justifyContent: "flex-end",
+    padding: 14,
+  },
+  sheetCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  sheetRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 15,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sheetRowTxt: { fontSize: 15, fontWeight: "500" },
+  lightboxBg: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.95)",
+    justifyContent: "center",
+  },
+  lightboxHead: {
+    position: "absolute",
+    top: 48,
+    left: 16,
+    right: 16,
+    zIndex: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  lightboxTitle: { color: "#e4e4e7", fontSize: 13.5, fontFamily: "monospace", flex: 1 },
+  lightboxClose: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: "rgba(255,255,255,0.14)",
+  },
+  lightboxCloseTxt: { color: "#ffffff", fontSize: 13, fontWeight: "600" },
+  lightboxImg: { width: "100%", height: "78%" },
 });

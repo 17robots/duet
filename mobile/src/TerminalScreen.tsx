@@ -12,7 +12,7 @@ import {
   View,
 } from "react-native";
 import { duetApi, subscribeTerminalStream } from "./api";
-import { COLORS } from "./theme";
+import { useTheme } from "./theme";
 import type { PairedHost, TerminalInfo } from "./types";
 
 interface TerminalScreenProps {
@@ -21,7 +21,6 @@ interface TerminalScreenProps {
   workspaceDirs: Record<string, string>;
 }
 
-// Strip ANSI escape sequences for crisp native monospace readability
 function stripAnsi(raw: string): string {
   return raw
     .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
@@ -30,6 +29,7 @@ function stripAnsi(raw: string): string {
 }
 
 export function TerminalScreen({ host, workspaces, workspaceDirs }: TerminalScreenProps) {
+  const { theme } = useTheme();
   const [selectedWs, setSelectedWs] = useState(workspaces[0] || "home");
   const [term, setTerm] = useState<TerminalInfo | null>(null);
   const [output, setOutput] = useState("");
@@ -64,11 +64,11 @@ export function TerminalScreen({ host, workspaces, workspaceDirs }: TerminalScre
         },
         onExit: (code) => {
           setExited(true);
-          setOutput((prev) => `${prev}\n[process exited with code ${code}]\n`);
+          setOutput((prev) => `${prev}\n[exited ${code}]\n`);
         },
       });
     } catch (err) {
-      setOutput(`Failed to start desktop shell: ${err instanceof Error ? err.message : "error"}`);
+      setOutput(`Failed starting shell: ${err instanceof Error ? err.message : "error"}`);
     } finally {
       setStarting(false);
     }
@@ -98,192 +98,164 @@ export function TerminalScreen({ host, workspaces, workspaceDirs }: TerminalScre
 
   return (
     <KeyboardAvoidingView
-      style={styles.wrap}
+      style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : "height"}
     >
-      {/* Top Controls */}
-      <View style={styles.topRow}>
+      <View style={[styles.topRow, { borderBottomColor: theme.border }]}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.wsChips}>
-          {workspaces.map((ws) => (
-            <Pressable
-              key={ws}
-              style={[styles.wsChip, selectedWs === ws && styles.wsChipActive]}
-              onPress={() => setSelectedWs(ws)}
-            >
-              <Text style={[styles.wsTxt, selectedWs === ws && styles.wsTxtActive]}>
-                {ws === "home" ? "⌂ Home" : `/${ws}`}
-              </Text>
-            </Pressable>
-          ))}
+          {workspaces.map((ws) => {
+            const active = selectedWs === ws;
+            return (
+              <Pressable
+                key={ws}
+                style={[
+                  styles.wsChip,
+                  { borderColor: active ? theme.borderStrong : theme.border },
+                  active && { backgroundColor: theme.bgElevated },
+                ]}
+                onPress={() => setSelectedWs(ws)}
+              >
+                <Text style={[styles.wsTxt, { color: active ? theme.text : theme.textMuted }]}>
+                  {ws === "home" ? "Home" : `/${ws}`}
+                </Text>
+              </Pressable>
+            );
+          })}
         </ScrollView>
         {term ? (
-          <Pressable style={styles.killBtn} onPress={() => void killTerminal()}>
-            <Text style={styles.killTxt}>Close</Text>
+          <Pressable
+            style={[styles.actionBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+            onPress={() => void killTerminal()}
+          >
+            <Text style={[styles.actionTxt, { color: theme.err }]}>Close</Text>
           </Pressable>
         ) : (
           <Pressable
-            style={styles.startBtn}
-            disabled={starting}
+            style={[styles.actionBtn, { backgroundColor: theme.accent, borderColor: theme.accent }]}
             onPress={() => void startTerminal()}
+            disabled={starting}
           >
             {starting ? (
-              <ActivityIndicator size="small" color="#07101f" />
+              <ActivityIndicator size="small" color={theme.accentText} />
             ) : (
-              <Text style={styles.startTxt}>Open Shell</Text>
+              <Text style={[styles.actionTxt, { color: theme.accentText }]}>Start Shell</Text>
             )}
           </Pressable>
         )}
       </View>
 
-      {/* Terminal Output */}
       <ScrollView
         ref={scrollRef}
-        style={styles.termBox}
+        style={[styles.termView, { backgroundColor: theme.bgCode }]}
         contentContainerStyle={styles.termContent}
       >
         {term ? (
-          <Text selectable style={styles.termText}>
-            {output || `Connected to ${host.name} (${term.shell})…`}
+          <Text selectable style={[styles.termText, { color: theme.text }]}>
+            {output || `$ ${term.cwd}\n`}
           </Text>
         ) : (
-          <View style={styles.placeholder}>
-            <Text style={styles.placeholderTitle}>Remote Desktop Terminal</Text>
-            <Text style={styles.placeholderSub}>
-              Pick a project above and tap Open Shell to attach a live PTY running on {host.name}.
+          <View style={styles.empty}>
+            <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+              Tap Start Shell to open a live PTY on {host.name}
             </Text>
           </View>
         )}
       </ScrollView>
 
-      {/* Quick Control Keys + Command Input */}
-      {term && !exited ? (
-        <View style={styles.inputArea}>
+      {term && !exited && (
+        <View style={[styles.inputArea, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
           <View style={styles.quickKeys}>
-            <Pressable style={styles.keyBtn} onPress={() => void sendRaw("\x03")}>
-              <Text style={styles.keyTxt}>Ctrl+C</Text>
-            </Pressable>
-            <Pressable style={styles.keyBtn} onPress={() => void sendRaw("\t")}>
-              <Text style={styles.keyTxt}>Tab</Text>
-            </Pressable>
-            <Pressable style={styles.keyBtn} onPress={() => void sendRaw("\x1b[A")}>
-              <Text style={styles.keyTxt}>↑</Text>
-            </Pressable>
-            <Pressable style={styles.keyBtn} onPress={() => void sendRaw("\x1b[B")}>
-              <Text style={styles.keyTxt}>↓</Text>
-            </Pressable>
-            <Pressable style={styles.keyBtn} onPress={() => setOutput("")}>
-              <Text style={styles.keyTxt}>Clear</Text>
-            </Pressable>
+            {[
+              { label: "Ctrl+C", data: "\x03" },
+              { label: "Tab", data: "\t" },
+              { label: "↑", data: "\x1b[A" },
+              { label: "↓", data: "\x1b[B" },
+              { label: "Clear", data: "clear\r" },
+            ].map((k) => (
+              <Pressable
+                key={k.label}
+                style={[styles.qKey, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={() => void sendRaw(k.data)}
+              >
+                <Text style={[styles.qKeyTxt, { color: theme.textSoft }]}>{k.label}</Text>
+              </Pressable>
+            ))}
           </View>
           <View style={styles.cmdRow}>
             <TextInput
-              style={styles.cmdInput}
+              style={[
+                styles.cmdInput,
+                { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
+              ]}
               placeholder="Run command…"
-              placeholderTextColor={COLORS.textDim}
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="send"
+              placeholderTextColor={theme.textDim}
               value={cmdInput}
               onChangeText={setCmdInput}
               onSubmitEditing={() => void sendCommand()}
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="send"
             />
-            <Pressable style={styles.runBtn} onPress={() => void sendCommand()}>
-              <Text style={styles.runTxt}>↵</Text>
+            <Pressable
+              style={[styles.runBtn, { backgroundColor: theme.accent }]}
+              onPress={() => void sendCommand()}
+            >
+              <Text style={[styles.runBtnTxt, { color: theme.accentText }]}>↵</Text>
             </Pressable>
           </View>
         </View>
-      ) : null}
+      )}
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1, backgroundColor: COLORS.bg },
+  wrap: { flex: 1 },
   topRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   wsChips: { gap: 6 },
-  wsChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+  wsChip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, borderWidth: 1 },
+  wsTxt: { fontSize: 12, fontWeight: "500" },
+  actionBtn: {
+    height: 30,
+    paddingHorizontal: 11,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-  },
-  wsChipActive: { borderColor: COLORS.accentBorder, backgroundColor: COLORS.accentBg },
-  wsTxt: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600" },
-  wsTxtActive: { color: COLORS.accent },
-  startBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 8,
-    backgroundColor: COLORS.accent,
-  },
-  startTxt: { color: "#07101f", fontSize: 12.5, fontWeight: "700" },
-  killBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 8,
-    backgroundColor: COLORS.errBg,
-    borderWidth: 1,
-    borderColor: "rgba(248,113,113,0.35)",
-  },
-  killTxt: { color: COLORS.err, fontSize: 12.5, fontWeight: "700" },
-  termBox: { flex: 1, backgroundColor: "#07090e" },
-  termContent: { padding: 12, paddingBottom: 24 },
-  termText: {
-    color: "#d1fae5",
-    fontFamily: "monospace",
-    fontSize: 12.5,
-    lineHeight: 18,
-  },
-  placeholder: { alignItems: "center", paddingTop: 60, paddingHorizontal: 24, gap: 8 },
-  placeholderTitle: { color: COLORS.text, fontSize: 16, fontWeight: "700" },
-  placeholderSub: { color: COLORS.textMuted, fontSize: 13, textAlign: "center", lineHeight: 19 },
-  inputArea: {
-    borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    padding: 10,
-    gap: 8,
-  },
-  quickKeys: { flexDirection: "row", gap: 6 },
-  keyBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 7,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgElevated,
-  },
-  keyTxt: { color: COLORS.textSoft, fontFamily: "monospace", fontSize: 11.5, fontWeight: "600" },
-  cmdRow: { flexDirection: "row", gap: 8 },
-  cmdInput: {
-    flex: 1,
-    height: 40,
-    paddingHorizontal: 12,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgInput,
-    color: COLORS.text,
-    fontFamily: "monospace",
-    fontSize: 13.5,
-  },
-  runBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 9,
-    backgroundColor: COLORS.accent,
     alignItems: "center",
     justifyContent: "center",
   },
-  runTxt: { color: "#07101f", fontSize: 18, fontWeight: "800" },
+  actionTxt: { fontSize: 12, fontWeight: "600" },
+  termView: { flex: 1 },
+  termContent: { padding: 12, flexGrow: 1 },
+  termText: { fontFamily: "monospace", fontSize: 12.5, lineHeight: 18 },
+  empty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 28 },
+  emptyTxt: { fontSize: 13, textAlign: "center" },
+  inputArea: { padding: 10, gap: 8, borderTopWidth: StyleSheet.hairlineWidth },
+  quickKeys: { flexDirection: "row", gap: 6 },
+  qKey: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  qKeyTxt: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "500" },
+  cmdRow: { flexDirection: "row", gap: 8 },
+  cmdInput: {
+    flex: 1,
+    height: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    fontFamily: "monospace",
+    fontSize: 13,
+  },
+  runBtn: {
+    width: 42,
+    height: 38,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  runBtnTxt: { fontSize: 16, fontWeight: "700" },
 });

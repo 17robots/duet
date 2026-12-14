@@ -12,7 +12,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
-import { COLORS } from "./theme";
+import { useTheme } from "./theme";
 import type { GitOverviewResponse, PairedHost, PrListResponse } from "./types";
 
 interface DiffScreenProps {
@@ -28,6 +28,7 @@ export function DiffScreen({
   workspaceDirs,
   initialWorkspace,
 }: DiffScreenProps) {
+  const { theme } = useTheme();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(
     initialWorkspace && initialWorkspace !== "home"
@@ -38,7 +39,7 @@ export function DiffScreen({
   const [overview, setOverview] = useState<GitOverviewResponse | null>(null);
   const [prs, setPrs] = useState<PrListResponse | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [fileDiff, setFileDiff] = useState<string>("");
+  const [fileDiff, setFileDiff] = useState("");
   const [commitMsg, setCommitMsg] = useState("");
   const [committing, setCommitting] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -99,7 +100,7 @@ export function DiffScreen({
         setErrMsg(res.error || "Commit failed");
       } else {
         setCommitMsg("");
-        setStatusMsg("Committed changes cleanly.");
+        setStatusMsg("Committed.");
         void loadAll();
       }
     } catch (err) {
@@ -112,173 +113,188 @@ export function DiffScreen({
   const diffToRender = selectedFile ? fileDiff : overview?.diff || "";
 
   return (
-    <View style={styles.wrap}>
-      {/* Project Picker Strip */}
+    <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
+        style={{ flexGrow: 0 }}
         contentContainerStyle={styles.wsBar}
       >
-        {(projectList.length > 0 ? projectList : ["main"]).map((ws) => (
-          <Pressable
-            key={ws}
-            style={[styles.wsChip, selectedWs === ws && styles.wsChipActive]}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              setSelectedWs(ws);
-            }}
-          >
-            <Text style={[styles.wsChipTxt, selectedWs === ws && styles.wsChipTxtActive]}>
-              /{ws}
-            </Text>
-          </Pressable>
-        ))}
+        {projectList.map((ws) => {
+          const active = selectedWs === ws;
+          return (
+            <Pressable
+              key={ws}
+              style={[
+                styles.wsPill,
+                { borderColor: active ? theme.borderStrong : theme.border },
+                active && { backgroundColor: theme.bgElevated },
+              ]}
+              onPress={() => setSelectedWs(ws)}
+            >
+              <Text style={[styles.wsTxt, { color: active ? theme.text : theme.textMuted }]}>
+                /{ws}
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
-      {/* Sub-tabs: Changes vs PRs */}
-      <View style={styles.subBar}>
-        <Pressable
-          style={[styles.subBtn, subTab === "changes" && styles.subBtnActive]}
-          onPress={() => setSubTab("changes")}
-        >
-          <Text style={[styles.subTxt, subTab === "changes" && styles.subTxtActive]}>
-            Changes ({overview?.changed?.length ?? 0})
+      <View style={[styles.subBar, { borderBottomColor: theme.border }]}>
+        <View style={[styles.segWrap, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+          <Pressable
+            style={[styles.segBtn, subTab === "changes" && { backgroundColor: theme.bgElevated }]}
+            onPress={() => setSubTab("changes")}
+          >
+            <Text style={[styles.segTxt, { color: subTab === "changes" ? theme.text : theme.textMuted }]}>
+              Changes {overview?.changed.length ? `(${overview.changed.length})` : ""}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.segBtn, subTab === "prs" && { backgroundColor: theme.bgElevated }]}
+            onPress={() => setSubTab("prs")}
+          >
+            <Text style={[styles.segTxt, { color: subTab === "prs" ? theme.text : theme.textMuted }]}>
+              PRs {prs?.prs.length ? `(${prs.prs.length})` : ""}
+            </Text>
+          </Pressable>
+        </View>
+        {overview?.branch ? (
+          <Text style={[styles.branchTxt, { color: theme.textMuted }]} numberOfLines={1}>
+            {overview.branch}
           </Text>
-        </Pressable>
-        <Pressable
-          style={[styles.subBtn, subTab === "prs" && styles.subBtnActive]}
-          onPress={() => setSubTab("prs")}
-        >
-          <Text style={[styles.subTxt, subTab === "prs" && styles.subTxtActive]}>
-            PRs ({prs?.prs?.length ?? 0})
-          </Text>
-        </Pressable>
-        {overview?.branch ? <Text style={styles.branchTxt}>{overview.branch}</Text> : null}
+        ) : null}
       </View>
 
       <ScrollView
-        style={styles.flex}
-        contentContainerStyle={styles.content}
+        contentContainerStyle={styles.scroll}
         refreshControl={
-          <RefreshControl
-            refreshing={loading}
-            onRefresh={() => void loadAll()}
-            tintColor={COLORS.accent}
-          />
+          <RefreshControl refreshing={loading} onRefresh={() => void loadAll()} tintColor={theme.accent} />
         }
       >
-        {errMsg ? (
-          <View style={styles.errBox}>
-            <Text style={styles.errTxt}>{errMsg}</Text>
-          </View>
-        ) : null}
-        {statusMsg ? (
-          <View style={styles.okBox}>
-            <Text style={styles.okTxt}>{statusMsg}</Text>
-          </View>
-        ) : null}
+        {errMsg ? <Text style={[styles.errTxt, { color: theme.err }]}>{errMsg}</Text> : null}
+        {statusMsg ? <Text style={[styles.okTxt, { color: theme.ok }]}>{statusMsg}</Text> : null}
 
         {subTab === "changes" ? (
           <>
-            {/* Quick Commit Card */}
-            {(overview?.changed?.length ?? 0) > 0 ? (
-              <View style={styles.commitCard}>
+            {(overview?.changed ?? []).length > 0 && (
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                {(overview?.changed ?? []).map((f, idx) => {
+                  const sel = selectedFile === f.path;
+                  return (
+                    <Pressable
+                      key={f.path}
+                      style={[
+                        styles.fileRow,
+                        idx < (overview?.changed.length ?? 0) - 1 && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.border,
+                        },
+                        sel && { backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => void openFileDiff(f.path)}
+                    >
+                      <Text
+                        style={[
+                          styles.statusTag,
+                          { color: f.status === "D" ? theme.err : f.status === "A" || f.status === "?" ? theme.ok : theme.warn },
+                        ]}
+                      >
+                        {f.status}
+                      </Text>
+                      <Text style={[styles.filePath, { color: theme.text }]} numberOfLines={1}>
+                        {f.path}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+
+            {(overview?.changed ?? []).length > 0 && (
+              <View style={styles.commitRow}>
                 <TextInput
-                  style={styles.commitInput}
+                  style={[
+                    styles.commitInput,
+                    { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
+                  ]}
                   placeholder="Commit message…"
-                  placeholderTextColor={COLORS.textDim}
+                  placeholderTextColor={theme.textDim}
                   value={commitMsg}
                   onChangeText={setCommitMsg}
                 />
                 <Pressable
                   style={[
                     styles.commitBtn,
-                    (!commitMsg.trim() || committing) && styles.disabledBtn,
+                    { backgroundColor: theme.accent, opacity: commitMsg.trim() && !committing ? 1 : 0.35 },
                   ]}
                   disabled={!commitMsg.trim() || committing}
                   onPress={() => void handleCommit()}
                 >
-                  {committing ? (
-                    <ActivityIndicator size="small" color="#07101f" />
-                  ) : (
-                    <Text style={styles.commitBtnTxt}>Commit</Text>
-                  )}
+                  <Text style={[styles.commitBtnTxt, { color: theme.accentText }]}>
+                    {committing ? "…" : "Commit"}
+                  </Text>
                 </Pressable>
               </View>
-            ) : null}
-
-            {/* Changed Files */}
-            {(overview?.changed?.length ?? 0) > 0 ? (
-              <View style={styles.filesCard}>
-                {overview!.changed.map((f) => (
-                  <Pressable
-                    key={f.path}
-                    style={[styles.fileRow, selectedFile === f.path && styles.fileRowActive]}
-                    onPress={() => void openFileDiff(f.path)}
-                  >
-                    <Text style={styles.fileStatus}>{f.status || "M"}</Text>
-                    <Text style={styles.filePath} numberOfLines={1}>
-                      {f.path}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : (
-              <Text style={styles.emptyTxt}>
-                {loading ? "Loading repo status…" : "Working tree is clean."}
-              </Text>
             )}
 
-            {/* Color-coded Unified Diff */}
-            {diffToRender.trim() ? (
-              <View style={styles.diffBox}>
+            {diffToRender ? (
+              <View style={[styles.diffBox, { backgroundColor: theme.bgCode, borderColor: theme.border }]}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                  <View>
-                    {diffToRender
-                      .split("\n")
-                      .slice(0, 350)
-                      .map((line, idx) => {
-                        const isAdd = line.startsWith("+") && !line.startsWith("+++");
-                        const isDel = line.startsWith("-") && !line.startsWith("---");
-                        const isHunk = line.startsWith("@@");
-                        return (
-                          <Text
-                            key={idx}
-                            style={[
-                              styles.diffLine,
-                              isAdd && styles.diffAdd,
-                              isDel && styles.diffDel,
-                              isHunk && styles.diffHunk,
-                            ]}
-                          >
-                            {line || " "}
-                          </Text>
-                        );
-                      })}
+                  <View style={{ padding: 10 }}>
+                    {diffToRender.split("\n").slice(0, 400).map((line, i) => {
+                      const isAdd = line.startsWith("+") && !line.startsWith("+++");
+                      const isDel = line.startsWith("-") && !line.startsWith("---");
+                      const isHunk = line.startsWith("@@");
+                      return (
+                        <Text
+                          key={i}
+                          style={[
+                            styles.diffLine,
+                            {
+                              color: isAdd
+                                ? theme.ok
+                                : isDel
+                                  ? theme.err
+                                  : isHunk
+                                    ? theme.accent
+                                    : theme.textSoft,
+                            },
+                          ]}
+                        >
+                          {line || " "}
+                        </Text>
+                      );
+                    })}
                   </View>
                 </ScrollView>
               </View>
-            ) : null}
+            ) : !loading ? (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>Working tree is clean.</Text>
+            ) : (
+              <ActivityIndicator color={theme.accent} style={{ marginTop: 20 }} />
+            )}
           </>
         ) : (
-          <View style={styles.prList}>
-            {(prs?.prs?.length ?? 0) === 0 ? (
-              <Text style={styles.emptyTxt}>No open pull requests found.</Text>
-            ) : (
-              prs!.prs.map((pr) => (
-                <Pressable
-                  key={pr.number}
-                  style={styles.prCard}
-                  onPress={() => pr.url && void Linking.openURL(pr.url)}
-                >
-                  <Text style={styles.prTitle}>
-                    #{pr.number} {pr.title}
-                  </Text>
-                  <Text style={styles.prMeta}>
-                    {pr.state} · {pr.branch} · {pr.author}
-                  </Text>
-                </Pressable>
-              ))
+          <View style={{ gap: 8 }}>
+            {(prs?.prs ?? []).map((pr) => (
+              <Pressable
+                key={pr.number}
+                style={[styles.prCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
+                onPress={() => void Linking.openURL(pr.url)}
+              >
+                <Text style={[styles.prTitle, { color: theme.text }]} numberOfLines={2}>
+                  #{pr.number} {pr.title}
+                </Text>
+                <Text style={[styles.prMeta, { color: theme.textMuted }]}>
+                  {pr.author} · {pr.branch} · {pr.state}
+                </Text>
+              </Pressable>
+            ))}
+            {(prs?.prs ?? []).length === 0 && !loading && (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                {prs?.error || "No open pull requests."}
+              </Text>
             )}
           </View>
         )}
@@ -288,118 +304,38 @@ export function DiffScreen({
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1, backgroundColor: COLORS.bg },
-  flex: { flex: 1 },
-  wsBar: { paddingHorizontal: 14, paddingVertical: 10, gap: 7 },
-  wsChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-  },
-  wsChipActive: { borderColor: COLORS.accentBorder, backgroundColor: COLORS.accentBg },
-  wsChipTxt: { color: COLORS.textMuted, fontSize: 12.5, fontWeight: "600" },
-  wsChipTxtActive: { color: COLORS.accent },
+  wrap: { flex: 1 },
+  wsBar: { paddingHorizontal: 14, paddingTop: 10, paddingBottom: 6, gap: 6 },
+  wsPill: { paddingHorizontal: 11, paddingVertical: 5, borderRadius: 999, borderWidth: 1 },
+  wsTxt: { fontSize: 12, fontWeight: "500" },
   subBar: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
-  },
-  subBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: COLORS.bgCard,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-  },
-  subBtnActive: { borderColor: COLORS.accentBorder, backgroundColor: COLORS.accentBg },
-  subTxt: { color: COLORS.textMuted, fontSize: 12.5, fontWeight: "600" },
-  subTxtActive: { color: COLORS.accent },
-  branchTxt: {
-    marginLeft: "auto",
-    color: COLORS.textMuted,
-    fontFamily: "monospace",
-    fontSize: 11.5,
-  },
-  content: { padding: 14, gap: 12, paddingBottom: 40 },
-  commitCard: { flexDirection: "row", gap: 8, alignItems: "center" },
-  commitInput: {
-    flex: 1,
-    height: 40,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    color: COLORS.text,
-    fontSize: 14,
-  },
-  commitBtn: {
-    height: 40,
-    paddingHorizontal: 14,
-    borderRadius: 10,
-    backgroundColor: COLORS.ok,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  commitBtnTxt: { color: "#052e16", fontSize: 13.5, fontWeight: "700" },
-  disabledBtn: { opacity: 0.45 },
-  filesCard: {
-    borderRadius: 11,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    overflow: "hidden",
-  },
-  fileRow: {
-    flexDirection: "row",
-    alignItems: "center",
+    justifyContent: "space-between",
     gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
+    paddingHorizontal: 14,
+    paddingBottom: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  fileRowActive: { backgroundColor: COLORS.accentBg },
-  fileStatus: { color: COLORS.warn, fontFamily: "monospace", fontSize: 12, fontWeight: "700", width: 20 },
-  filePath: { color: COLORS.text, fontFamily: "monospace", fontSize: 12.5, flex: 1 },
-  diffBox: {
-    borderRadius: 11,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: "#080a0f",
-    padding: 10,
-  },
-  diffLine: {
-    color: COLORS.textSoft,
-    fontFamily: "monospace",
-    fontSize: 11.5,
-    lineHeight: 17,
-  },
-  diffAdd: { color: "#86efac", backgroundColor: "rgba(74,222,128,0.1)" },
-  diffDel: { color: "#fca5a5", backgroundColor: "rgba(248,113,113,0.1)" },
-  diffHunk: { color: COLORS.accent, fontWeight: "700" },
-  emptyTxt: { color: COLORS.textMuted, textAlign: "center", paddingVertical: 28, fontSize: 13.5 },
-  prList: { gap: 8 },
-  prCard: {
-    padding: 13,
-    borderRadius: 11,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bgCard,
-    gap: 4,
-  },
-  prTitle: { color: COLORS.text, fontSize: 14.5, fontWeight: "600" },
-  prMeta: { color: COLORS.textMuted, fontFamily: "monospace", fontSize: 11.5 },
-  errBox: { padding: 10, borderRadius: 9, backgroundColor: COLORS.errBg },
-  errTxt: { color: "#fecaca", fontSize: 12.5 },
-  okBox: { padding: 10, borderRadius: 9, backgroundColor: COLORS.okBg },
-  okTxt: { color: "#bbf7d0", fontSize: 12.5 },
+  segWrap: { flexDirection: "row", borderRadius: 9, borderWidth: 1, padding: 2 },
+  segBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7 },
+  segTxt: { fontSize: 12, fontWeight: "500" },
+  branchTxt: { fontSize: 11.5, fontFamily: "monospace", maxWidth: 140 },
+  scroll: { padding: 14, gap: 12, paddingBottom: 28 },
+  errTxt: { fontSize: 12.5 },
+  okTxt: { fontSize: 12.5 },
+  card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
+  fileRow: { flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 12, paddingVertical: 9 },
+  statusTag: { width: 14, fontFamily: "monospace", fontSize: 12, fontWeight: "700" },
+  filePath: { flex: 1, fontSize: 12.5, fontFamily: "monospace" },
+  commitRow: { flexDirection: "row", gap: 8 },
+  commitInput: { flex: 1, height: 38, borderRadius: 10, borderWidth: 1, paddingHorizontal: 11, fontSize: 13 },
+  commitBtn: { height: 38, paddingHorizontal: 14, borderRadius: 10, alignItems: "center", justifyContent: "center" },
+  commitBtnTxt: { fontSize: 13, fontWeight: "600" },
+  diffBox: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
+  diffLine: { fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 },
+  emptyTxt: { fontSize: 13, textAlign: "center", paddingVertical: 28 },
+  prCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 4 },
+  prTitle: { fontSize: 13.5, fontWeight: "600" },
+  prMeta: { fontSize: 11.5, fontFamily: "monospace" },
 });

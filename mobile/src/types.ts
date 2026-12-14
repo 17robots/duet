@@ -43,6 +43,7 @@ export interface RunRecord {
   role?: string;
   effort?: string;
   interaction_mode?: string;
+  external_ref?: string;
   created_at: number;
   updated_at: number;
   finished_at: number;
@@ -132,6 +133,20 @@ export interface PrListResponse {
   }>;
 }
 
+export interface FileTreeEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  depth: number;
+}
+
+export interface FileReadResponse {
+  path: string;
+  size: number;
+  binary: boolean;
+  content: string;
+}
+
 export interface TerminalInfo {
   id: string;
   shell: string;
@@ -151,4 +166,50 @@ export interface VoiceTranscribeResponse {
   text: string;
   engine: string;
   error: string;
+}
+
+export interface ComputerWindowInfo {
+  id: number;
+  title: string;
+  app_id: string;
+  workspace_id: number;
+  is_focused: boolean;
+}
+
+export interface ComputerStatusResponse {
+  available: boolean;
+  compositor: string;
+  screenshot_backend: string;
+  input_backend: string;
+  can_screenshot: boolean;
+  can_input: boolean;
+  can_clipboard: boolean;
+  screen_width: number;
+  screen_height: number;
+  windows: ComputerWindowInfo[];
+  hint: string;
+}
+
+export interface ComputerScreenshotResponse {
+  ok: boolean;
+  url: string;
+  path: string;
+  width: number;
+  height: number;
+  captured_at: number;
+  error: string;
+}
+
+export function importSourceLabel(externalRef?: string, workflowName?: string): string {
+  const ref = (externalRef || "").toLowerCase();
+  if (ref.startsWith("t3:")) return "T3 Code";
+  if (ref.startsWith("codex:")) return "Codex";
+  if (ref.startsWith("claude:")) return "Claude Code";
+  if (ref.startsWith("opencode:")) return "OpenCode";
+  if (workflowName === "imported") return "Imported";
+  return "";
+}
+
+export function isT3SyncedRun(externalRef?: string): boolean {
+  return (externalRef || "").toLowerCase().startsWith("t3:");
 }

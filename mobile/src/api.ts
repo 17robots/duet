@@ -1,6 +1,10 @@
 import type {
   BootstrapResponse,
+  ComputerScreenshotResponse,
+  ComputerStatusResponse,
   EventRecord,
+  FileReadResponse,
+  FileTreeEntry,
   GitOverviewResponse,
   PairedHost,
   PrListResponse,
@@ -32,11 +36,27 @@ async function hostFetch<T>(
   return data as T;
 }
 
+/** Builds a full authenticated URL for loading /api/uploads/... images on native iOS/Android. */
+export function authAssetUrl(host: PairedHost, rawUrl: string): string {
+  const u = (rawUrl || "").trim();
+  if (!u) return "";
+  if (/^https?:\/\//i.test(u)) return u;
+  const path = u.startsWith("/") ? u : `/${u}`;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${host.activeUrl}${path}${sep}token=${encodeURIComponent(host.token)}`;
+}
+
 export const duetApi = {
   bootstrap: (host: PairedHost) => hostFetch<BootstrapResponse>(host, "/api/bootstrap"),
   runs: (host: PairedHost) => hostFetch<RunRecord[]>(host, "/api/runs"),
   runDetail: (host: PairedHost, id: string) =>
     hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(id)}`),
+  syncRun: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean; changed: boolean; source: string; detail: string }>(
+      host,
+      `/api/runs/${encodeURIComponent(id)}/sync`,
+      { method: "POST", body: "{}" },
+    ),
   syncState: (host: PairedHost) => hostFetch<SyncStatePayload>(host, "/api/sync/state"),
   createRun: (
     host: PairedHost,
@@ -92,6 +112,11 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify({ note: "", cleanup_worktree: false, commit_message: "" }),
     }),
+  unarchiveRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/unarchive`, {
+      method: "POST",
+      body: "{}",
+    }),
   approveStep: (host: PairedHost, runId: string, stepId: string) =>
     hostFetch<{ ok: boolean }>(
       host,
@@ -130,6 +155,13 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify({ mime_type, data_base64 }),
     }),
+  filesTree: (host: PairedHost, dir = ".") =>
+    hostFetch<FileTreeEntry[]>(host, `/api/files/tree?dir=${encodeURIComponent(dir)}`),
+  filesRead: (host: PairedHost, path: string, dir = ".") =>
+    hostFetch<FileReadResponse>(
+      host,
+      `/api/files/read?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(path)}`,
+    ),
   gitOverview: (host: PairedHost, dir = ".") =>
     hostFetch<GitOverviewResponse>(host, `/api/git/overview?dir=${encodeURIComponent(dir)}`),
   gitFileDiff: (host: PairedHost, dir: string, path: string) =>
@@ -144,6 +176,21 @@ export const duetApi = {
     }),
   prsList: (host: PairedHost, dir = ".") =>
     hostFetch<PrListResponse>(host, `/api/prs?dir=${encodeURIComponent(dir)}`),
+  computerStatus: (host: PairedHost) =>
+    hostFetch<ComputerStatusResponse>(host, "/api/computer/status"),
+  computerScreenshot: (host: PairedHost, windowId = 0) =>
+    hostFetch<ComputerScreenshotResponse>(host, "/api/computer/screenshot", {
+      method: "POST",
+      body: JSON.stringify({ window_id: windowId }),
+    }),
+  computerAction: (
+    host: PairedHost,
+    payload: { action: string; x?: number; y?: number; text?: string; window_id?: number; command?: string },
+  ) =>
+    hostFetch<{ ok: boolean; output: string; error: string }>(host, "/api/computer/action", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   createTerminal: (host: PairedHost, cwd = ".") =>
     hostFetch<TerminalInfo>(host, "/api/terminals", {
       method: "POST",
@@ -203,7 +250,7 @@ export function subscribeTerminalStream(
       if (dataLines.length === 0) continue;
       try {
         const parsed = JSON.parse(dataLines.join("\n"));
-        if (evName === "chunk" && typeof parsed.data === "string") {
+        if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
           handlers.onChunk(parsed.data);
         } else if (evName === "exit") {
           handlers.onExit(Number(parsed.code ?? 0));
