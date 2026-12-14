@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+// Zero-dependency headless Chrome CDP regression test suite for Duet.
+// Run via: deck run e2e   (or: node scripts/duet-e2e.mjs)
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const DUET_URL = process.env.DUET_URL || "http://127.0.0.1:4321";
+const CDP_PORT = Number(process.env.DUET_E2E_PORT || "9237");
+const CHROME_CANDIDATES = [
+  process.env.DUET_CHROME,
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "google-chrome-stable",
+  "chromium",
+].filter(Boolean);
+
+function findChrome() {
+  for (const c of CHROME_CANDIDATES) {
+    if (c.startsWith("/") && fs.existsSync(c)) return c;
+  }
+  return CHROME_CANDIDATES[0] || "google-chrome-stable";
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitForCdp(port, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (res.ok) {
+        const list = await res.json();
+        const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+        if (page) return page;
+      }
+    } catch {}
+    await sleep(120);
+  }
+  throw new Error(`Headless Chrome CDP did not come up on port ${port}`);
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.id = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+  async connect() {
+    await new Promise((resolve, reject) => {
+      this.ws = new WebSocket(this.wsUrl);
+      this.ws.addEventListener("open", () => resolve());
+      this.ws.addEventListener("error", (e) => reject(e));
+      this.ws.addEventListener("message", (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id && this.pending.has(msg.id)) {
+          const { resolve, reject } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else resolve(msg.result);
+        } else if (msg.method) {
+          const fns = this.listeners.get(msg.method) || [];
+          for (const fn of fns) fn(msg.params);
+        }
+      });
+    });
+  }
+  on(method, fn) {
+    const arr = this.listeners.get(method) || [];
+    arr.push(fn);
+    this.listeners.set(method, arr);
+  }
+  send(method, params = {}) {
+    const id = this.id++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async eval(expr) {
+    const res = await this.send("Runtime.evaluate", {
+      expression: `(async () => { ${expr} })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Eval error");
+    }
+    return res.result?.value;
+  }
+  close() {
+    try {
+      this.ws?.close();
+    } catch {}
+  }
+}
+
+function checkCssGuardrails() {
+  const srcRoot = path.resolve(process.cwd(), "web/src");
+  const cssFiles = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (ent.name.endsWith(".css")) cssFiles.push(p);
+    }
+  };
+  walk(srcRoot);
+  const violations = [];
+  for (const f of cssFiles) {
+    const text = fs.readFileSync(f, "utf8");
+    const lines = text.split("\n");
+    lines.forEach((line, i) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("/*") || trimmed.startsWith("*")) return;
+      if (/\bbackdrop-filter\s*:/.test(line)) violations.push(`${path.relative(process.cwd(), f)}:${i + 1}: backdrop-filter`);
+      if (/:has\(/.test(line)) violations.push(`${path.relative(process.cwd(), f)}:${i + 1}: :has()`);
+      if (/transition\s*:\s*all\b/.test(line)) violations.push(`${path.relative(process.cwd(), f)}:${i + 1}: transition: all`);
+    });
+  }
+  return { count: cssFiles.length, violations };
+}
+
+async function run() {
+  const results = [];
+  const record = (name, ok, detail = "") => {
+    results.push({ name, ok, detail });
+    const tag = ok ? "PASS" : "FAIL";
+    console.log(`${tag}  ${name}${detail ? ` — ${detail}` : ""}`);
+  };
+
+  // 1. Static CSS guardrails
+  const cssCheck = checkCssGuardrails();
+  record(
+    "css_guardrails",
+    cssCheck.violations.length === 0,
+    cssCheck.violations.length === 0
+      ? `${cssCheck.count} CSS file(s), 0 violations`
+      : cssCheck.violations.slice(0, 5).join("; "),
+  );
+
+  // 2. Live API health check
+  let healthOk = false;
+  let healthDetail = "";
+  try {
+    const r = await fetch(`${DUET_URL}/api/health`);
+    const j = await r.json();
+    healthOk = r.ok && j.service === "duet";
+    healthDetail = `status=${r.status} service=${j.service || "?"}`;
+  } catch (e) {
+    healthDetail = String(e.message || e);
+  }
+  record("api_health", healthOk, healthDetail);
+  if (!healthOk) {
+    console.error(`Duet server is not reachable at ${DUET_URL}. Start duet.service first.`);
+    process.exit(1);
+  }
+
+  // Launch isolated headless Chrome
+  const userDataDir = `/tmp/duet-e2e-chrome-${process.pid}`;
+  const chrome = spawn(
+    findChrome(),
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      `--remote-debugging-port=${CDP_PORT}`,
+      `--user-data-dir=${userDataDir}`,
+      "--window-size=1440,900",
+      "about:blank",
+    ],
+    { stdio: "ignore" },
+  );
+
+  let cdp = null;
+  try {
+    const target = await waitForCdp(CDP_PORT);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    const pageErrors = [];
+    const consoleErrors = [];
+    cdp.on("Runtime.exceptionThrown", (p) => {
+      pageErrors.push(p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || "exception");
+    });
+    cdp.on("Runtime.consoleAPICalled", (p) => {
+      if (p.type === "error") {
+        consoleErrors.push((p.args || []).map((a) => a.value ?? a.description ?? "").join(" "));
+      }
+    });
+
+    await cdp.send("Page.navigate", { url: DUET_URL });
+    await sleep(1600);
+
+    // 3. Initial mount & zero page errors
+    const boot = await cdp.eval(`
+      const topbar = document.querySelector(".chrome-bar");
+      const cols = document.querySelectorAll(".thread-col, .col-wrap, .strip-shell, .niri-strip");
+      return { hasTopbar: !!topbar, cols: cols.length, title: document.title };
+    `);
+    record(
+      "boot_and_no_errors",
+      boot.hasTopbar && pageErrors.length === 0 && consoleErrors.length === 0,
+      `title="${boot.title}" pageErrors=${pageErrors.length} consoleErrors=${consoleErrors.length}`,
+    );
+
+    // 4. Local machine dropdown bounds (not clipped at top/bottom)
+    const popCheck = await cdp.eval(`
+      const btn = document.querySelector(".machine-pill");
+      if (!btn) return { found: false };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const pop = document.querySelector(".machine-popover");
+      const rect = pop ? pop.getBoundingClientRect() : null;
+      btn.click();
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        found: !!pop,
+        top: rect ? Math.round(rect.top) : -1,
+        left: rect ? Math.round(rect.left) : -1,
+        bottom: rect ? Math.round(rect.bottom) : -1,
+        vh: window.innerHeight,
+      };
+    `);
+    const popOk = popCheck.found && popCheck.top >= 24 && popCheck.left >= 0 && popCheck.bottom <= popCheck.vh;
+    record("machine_popover_bounds", popOk, JSON.stringify(popCheck));
+
+    // 5. Command Palette (Ctrl+K) and Open Thread (Ctrl+O)
+    const paletteCheck = await cdp.eval(`
+      const fire = (key, ctrlKey = true) =>
+        window.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, cancelable: true }));
+      fire("k", true);
+      await new Promise((r) => setTimeout(r, 140));
+      const paletteOpen = !!document.querySelector(".palette-backdrop, .cmd-palette, .palette-input");
+      fire("Escape", false);
+      await new Promise((r) => setTimeout(r, 100));
+      fire("o", true);
+      await new Promise((r) => setTimeout(r, 140));
+      const openThreadVisible = !!document.querySelector(".open-thread-modal, .palette-backdrop, .modal-backdrop");
+      fire("Escape", false);
+      await new Promise((r) => setTimeout(r, 100));
+      return { paletteOpen, openThreadVisible };
+    `);
+    record("keyboard_palettes", paletteCheck.paletteOpen && paletteCheck.openThreadVisible, JSON.stringify(paletteCheck));
+
+    // 6. Daylight Paper theme switch & light background check
+    const themeCheck = await cdp.eval(`
+      const root = document.documentElement;
+      const orig = root.getAttribute("data-theme") || "";
+      root.setAttribute("data-theme", "paper");
+      await new Promise((r) => setTimeout(r, 100));
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const m = bg.match(/\\d+/g) || [0, 0, 0];
+      const lum = (Number(m[0]) * 0.299 + Number(m[1]) * 0.587 + Number(m[2]) * 0.114) / 255;
+      if (orig) root.setAttribute("data-theme", orig);
+      else root.removeAttribute("data-theme");
+      return { bg, lum: Number(lum.toFixed(2)) };
+    `);
+    record("daylight_paper_theme", themeCheck.lum > 0.7, JSON.stringify(themeCheck));
+
+    // 7. HTML render iframe stability across live sync bursts (0 remounts / 0 scroll jumps)
+    const htmlStability = await cdp.eval(`
+      const iframes = Array.from(document.querySelectorAll(".html-render-frame"));
+      if (iframes.length === 0) return { skipped: true, count: 0, removals: 0, srcdocChanges: 0 };
+      let removals = 0;
+      let srcdocChanges = 0;
+      const mo = new MutationObserver((muts) => {
+        for (const m of muts) {
+          for (const n of m.removedNodes) {
+            if (n instanceof Element && (n.matches?.(".html-render-frame") || n.querySelector?.(".html-render-frame"))) {
+              removals++;
+            }
+          }
+          if (m.type === "attributes" && m.attributeName === "srcdoc" && m.target instanceof Element && m.target.matches(".html-render-frame")) {
+            srcdocChanges++;
+          }
+        }
+      });
+      mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["srcdoc"] });
+      await new Promise((r) => setTimeout(r, 1800));
+      mo.disconnect();
+      return { skipped: false, count: iframes.length, removals, srcdocChanges };
+    `);
+    record(
+      "html_render_stability",
+      htmlStability.removals === 0 && htmlStability.srcdocChanges === 0,
+      JSON.stringify(htmlStability),
+    );
+  } finally {
+    cdp?.close();
+    try {
+      chrome.kill("SIGKILL");
+    } catch {}
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\nE2E summary: ${results.length - failed.length}/${results.length} passed`);
+  process.exit(failed.length === 0 ? 0 : 1);
+}
+
+run().catch((err) => {
+  console.error("E2E runner failed:", err);
+  process.exit(1);
+});

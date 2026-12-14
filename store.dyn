@@ -53,13 +53,28 @@ fn init_engine(
   workflow_schema: []const u8,
   web_dir: []const u8,
 ) *Engine!io.IoErr {
+  return try init_engine_with_db_path(arena, config_path, providers_schema, workflow_schema, web_dir, "")
+}
+
+fn init_engine_with_db_path(
+  arena: *mem.Arena,
+  config_path: []const u8,
+  providers_schema: []const u8,
+  workflow_schema: []const u8,
+  web_dir: []const u8,
+  db_path_override: []const u8,
+) *Engine!io.IoErr {
   cfg := try load_config(arena, config_path, providers_schema)
-  slash := bytes.find_last_byte(cfg.database, '/') catch cfg.database.len
-  if slash < cfg.database.len && slash > 0 {
-    fs.make_directory_all(cfg.database[..slash]) catch {}
+  db_path := cfg.database
+  if db_path_override.len > 0 { db_path = db_path_override }
+  if !bytes.equal(db_path, ":memory:") {
+    slash := bytes.find_last_byte(db_path, '/') catch db_path.len
+    if slash < db_path.len && slash > 0 {
+      fs.make_directory_all(db_path[..slash]) catch {}
+    }
   }
   backing: [512]u8
-  db := try sqlite.open_with_options(cfg.database, backing[..], sqlite.OpenOptions{ caller_serialized: true })
+  db := try sqlite.open_with_options(db_path, backing[..], sqlite.OpenOptions{ caller_serialized: true })
   errdefer sqlite.close(db)
 
   schema_buf: [2048]u8

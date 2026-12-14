@@ -1,4 +1,5 @@
 use "core/bytes"
+use "heap/encoding/json"
 use "heap/mem"
 use "std/testing"
 
@@ -182,4 +183,89 @@ fn test_duet_host_system_prompt() {
   sub_p := build_duet_host_prompt(arena, "plan", "/repo", "jj", "", true)
   testing.expect(bytes.contains(sub_p, "Interaction Mode: Plan"), "plan prompt should state plan mode")
   testing.expect(!bytes.contains(sub_p, "duet delegate"), "subagent prompt should not tell subagent to spawn subagents")
+}
+
+fn test_mcp_manifest_and_json_helpers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  manifest := mcp_tools_manifest(arena)
+  testing.expect(bytes.contains(manifest, `"ask_question"`), "manifest should expose ask_question")
+  testing.expect(bytes.contains(manifest, `"request_secret"`), "manifest should expose request_secret")
+  testing.expect(bytes.contains(manifest, `"html_preview"`), "manifest should expose html_preview")
+  testing.expect(bytes.contains(manifest, `"html_render"`), "manifest should expose html_render")
+  testing.expect(bytes.contains(manifest, `"update_tasks"`), "manifest should expose update_tasks")
+  testing.expect(bytes.contains(manifest, `"preview_snapshot"`), "manifest should expose preview_snapshot")
+
+  root := json.parse(arena, `{"flag":true,"off":false,"num":42,"str":"hi"}`) catch nil
+  testing.expect(root != nil, "sample JSON should parse")
+  testing.expect(bytes.equal(json_value_to_string(arena, json.object_get(root, "flag")), "true"), "bool true should serialize to 'true'")
+  testing.expect(bytes.equal(json_value_to_string(arena, json.object_get(root, "off")), "false"), "bool false should serialize to 'false'")
+  testing.expect(bytes.equal(json_value_to_string(arena, json.object_get(root, "num")), "42"), "number should serialize cleanly")
+  testing.expect(bytes.equal(json_value_to_string(arena, json.object_get(root, "str")), `"hi"`), "string should JSON-serialize cleanly")
+}
+
+fn test_relay_base64_roundtrip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  sample := `{"service":"duet","relay":true,"msg":"hello world!"}`
+  b64 := encode_base64(arena, sample)
+  testing.expect(b64.len > 0, "base64 encode should produce output")
+  back := decode_base64(arena, b64)
+  testing.expect(bytes.equal(back, sample), "base64 roundtrip mismatch")
+}
+
+fn test_store_prompts_pr_viewed_and_event_windowing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  // 1. Prompt lifecycle & secret redaction
+  req := CreatePromptRequest{
+    step_id: "step-1",
+    title: "API Token",
+    description: "Paste key",
+    spec_json: `{"fields":[{"id":"tok","type":"secret","label":"Token"}]}`,
+    is_secret: true,
+  }
+  created := create_run_prompt_db(eng, arena, "run-test-1", &req)
+  testing.expect(created.id.len > 0 && bytes.equal(created.status, "pending"), "prompt should be created as pending")
+  testing.expect(has_pending_run_prompts_db(eng, "run-test-1"), "should report pending prompt")
+
+  answered := answer_run_prompt_db(eng, arena, "run-test-1", created.id, "answered", `{"answers":{"tok":"super-secret-value"}}`)
+  testing.expect(bytes.equal(answered.status, "answered"), "prompt should be marked answered")
+  testing.expect(!bytes.contains(answered.response_json, "super-secret-value"), "secret response must be redacted in returned record")
+  testing.expect(!has_pending_run_prompts_db(eng, "run-test-1"), "should have no pending prompts after answer")
+
+  listed := list_run_prompts_db(eng, arena, "run-test-1")
+  testing.expect(listed.len == 1, "should list 1 prompt")
+  testing.expect(!bytes.contains(listed[0].response_json, "super-secret-value"), "list_run_prompts_db must redact secret values")
+
+  // 2. PR per-file viewed state
+  set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", true)
+  set_pr_file_viewed_db(eng, "/repo", "42", "src/b.ts", true)
+  v1 := list_pr_viewed_files_db(eng, arena, "/repo", "42")
+  testing.expect(v1.len == 2, "should track 2 viewed PR files")
+  set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", false)
+  v2 := list_pr_viewed_files_db(eng, arena, "/repo", "42")
+  testing.expect(v2.len == 1 && bytes.equal(v2[0], "src/b.ts"), "should remove unviewed PR file")
+
+  // 3. get_run_events(after_id=0) returns newest non-chunk events in chronological order
+  emit_event(eng, "run-ev-1", "step-1", "chunk", "tok1")
+  emit_event(eng, "run-ev-1", "step-1", "thought", "t1")
+  emit_event(eng, "run-ev-1", "step-1", "chunk", "tok2")
+  emit_event(eng, "run-ev-1", "step-1", "tool", "read")
+  emit_event(eng, "run-ev-1", "step-1", "html_render", `{"id":"h1"}`)
+  emit_event(eng, "run-ev-1", "step-1", "tasks", `[{"step":"a","status":"completed"}]`)
+  evs := get_run_events(eng, arena, "run-ev-1", 0, 3)
+  testing.expect(evs.len == 3, "should return newest 3 non-chunk events")
+  testing.expect(bytes.equal(evs[0].kind, "tool"), "oldest of newest-3 window should be tool")
+  testing.expect(bytes.equal(evs[1].kind, "html_render"), "second should be html_render")
+  testing.expect(bytes.equal(evs[2].kind, "tasks"), "newest should be tasks")
 }

@@ -48,6 +48,11 @@ recipes {
     sh = "{{dyn}} test ."
   }
 
+  e2e {
+    doc = "Run headless Chrome CDP smoke & regression suite against the live duet server"
+    sh = "node scripts/duet-e2e.mjs"
+  }
+
   "build-web" {
     doc = "Build Solid 2.0 frontend bundle into web/dist"
     sh = "cd web && {{bun}} run build"
