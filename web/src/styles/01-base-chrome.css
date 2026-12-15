@@ -698,6 +698,7 @@ select {
 
 .niri-col,
 .niri-col-warm {
+  position: relative;
   flex: 0 0 auto;
   height: 100%;
   display: flex;
@@ -1153,6 +1154,145 @@ select {
   padding: 0;
   border: none;
   background: transparent;
+  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+
+.ov-ribbon.is-dragging-ws {
+  opacity: 0.42;
+}
+
+.ov-ribbon.drop-ws-before::before,
+.ov-ribbon.drop-ws-after::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.ov-ribbon.drop-ws-before::before {
+  top: -15px;
+}
+
+.ov-ribbon.drop-ws-after::after {
+  bottom: -15px;
+}
+
+.ov-ws-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  letter-spacing: -1px;
+  cursor: grab;
+  opacity: 0.35;
+  user-select: none;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.ov-ribbon:hover .ov-ws-grip {
+  opacity: 0.9;
+}
+
+.ov-ws-grip:hover {
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.ov-ws-grip:active {
+  cursor: grabbing;
+}
+
+.ov-ws-reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.ov-ribbon:hover .ov-ws-reorder,
+.ov-ribbon:focus-within .ov-ws-reorder {
+  opacity: 1;
+}
+
+.ov-ws-ord-btn {
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.ov-ws-ord-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.ov-ws-ord-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.ov-ws-kbd {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.compositor-shell.ctrl-peek .ov-ws-kbd,
+.ov-ribbon:hover .ov-ws-kbd {
+  opacity: 0.72;
+}
+
+/* Hold-Ctrl 1..9 quick-jump peek badges (strip columns & active Overview cards) */
+.ctrl-idx-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 40;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale3d(0.88, 0.88, 1);
+  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease-neovide);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.compositor-shell.ctrl-peek .ctrl-idx-badge {
+  opacity: 1;
+  transform: scale3d(1, 1, 1);
 }
 
 .ov-ribbon.drop-hover .ov-ws-label {

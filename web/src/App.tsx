@@ -758,10 +758,18 @@ export function App() {
     saveKeybinds(def);
   };
 
-  // Drag-and-Drop in Overview
+  // Drag-and-Drop in Overview (columns & workspace rows)
   const [dragging, setDragging] = createSignal<DragPayload | null>(null);
   const [dropTargetWs, setDropTargetWs] = createSignal<string>("");
   const [dropTargetCol, setDropTargetCol] = createSignal<string>("");
+  const [draggingWs, setDraggingWs] = createSignal<string | null>(null);
+  const [dropWsTarget, setDropWsTarget] = createSignal<{
+    ws: string;
+    pos: "before" | "after";
+  } | null>(null);
+  const [ctrlPeek, setCtrlPeek] = createSignal(false);
+  let ctrlPeekTimer: number | null = null;
+  let sidebarJumpFn: ((idx1Based: number) => boolean) | null = null;
 
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
@@ -4486,6 +4494,72 @@ export function App() {
           return;
         }
 
+        // Ctrl+1..9 (or Cmd+1..9 on macOS) fast jump to thread/column #1..9
+        const isPrimaryMod = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+        const digitMatch = /^Digit([1-9])$/.exec(e.code) || /^([1-9])$/.exec(e.key);
+        if (
+          isPrimaryMod &&
+          digitMatch &&
+          !modalOpen() &&
+          !openThreadOpen() &&
+          !quickLaunchOpen() &&
+          !importModalOpen() &&
+          !connectModalOpen()
+        ) {
+          const n = Number(digitMatch[1]);
+          if (ctrlPeekTimer) {
+            window.clearTimeout(ctrlPeekTimer);
+            ctrlPeekTimer = null;
+          }
+          setCtrlPeek(false);
+          if (overviewMode()) {
+            const ovCols = activeColumns();
+            if (ovCols.length > 0) {
+              const target = n === 9 && ovCols.length > 9 ? ovCols[ovCols.length - 1] : ovCols[n - 1];
+              if (target) {
+                e.preventDefault();
+                selectOverviewColumn(activeWorkspace(), target.id);
+              }
+            }
+            return;
+          }
+          const activeInSidebar = Boolean(
+            (document.activeElement as HTMLElement | null)?.closest?.(".vtabs-sidebar"),
+          );
+          if (settledDrawerOpen() && (!vtabsPinned() || activeInSidebar) && sidebarJumpFn) {
+            if (sidebarJumpFn(n)) {
+              e.preventDefault();
+              return;
+            }
+          }
+          const stripCols = activeColumns();
+          if (stripCols.length > 0) {
+            const target =
+              n === 9 && stripCols.length > 9 ? stripCols[stripCols.length - 1] : stripCols[n - 1];
+            if (target) {
+              e.preventDefault();
+              focusColumn(target.id, activeWorkspace());
+            }
+          }
+          return;
+        }
+
+        // Hold Ctrl (alone) briefly to peek 1..9 shortcut badges across tabs/columns/overview
+        if (e.key === "Control" && !e.repeat && !e.altKey && !e.shiftKey && !e.metaKey) {
+          if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
+          ctrlPeekTimer = window.setTimeout(() => {
+            setCtrlPeek(true);
+            ctrlPeekTimer = null;
+          }, 95);
+          return;
+        } else if (e.key !== "Control") {
+          if (ctrlPeekTimer) {
+            window.clearTimeout(ctrlPeekTimer);
+            ctrlPeekTimer = null;
+          }
+          if (ctrlPeek()) setCtrlPeek(false);
+        }
+
         // Alt+1..9 quick jump to project workspace by index (Alt+0 = Home)
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
           const list = visibleWorkspaces();
@@ -4663,14 +4737,31 @@ export function App() {
         }
       };
 
+      const clearCtrlPeek = () => {
+        if (ctrlPeekTimer) {
+          window.clearTimeout(ctrlPeekTimer);
+          ctrlPeekTimer = null;
+        }
+        if (ctrlPeek()) setCtrlPeek(false);
+      };
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.key === "Control" || !e.ctrlKey) clearCtrlPeek();
+      };
+
       window.addEventListener("keydown", onKeyDown);
+      window.addEventListener("keyup", onKeyUp);
+      window.addEventListener("blur", clearCtrlPeek);
       window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
         document.removeEventListener("visibilitychange", onVisibility);
         window.clearTimeout(autoParkBoot);
         window.clearInterval(autoParkTimer);
+        clearCtrlPeek();
         window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("keyup", onKeyUp);
+        window.removeEventListener("blur", clearCtrlPeek);
         window.removeEventListener("focus", onWindowFocus);
       };
     },
@@ -4845,6 +4936,32 @@ export function App() {
     });
     if (overviewMode()) {
       scrollOvToTarget(ws);
+    }
+  };
+
+  const moveWorkspaceTo = (sourceWs: string, targetWs: string, pos: "before" | "after") => {
+    if (!sourceWs || sourceWs === HOME_WS || sourceWs === targetWs) return;
+    setWorkspaces((prev) => {
+      const fromIdx = prev.indexOf(sourceWs);
+      const minTarget = prev[0] === HOME_WS ? 1 : 0;
+      if (fromIdx < minTarget) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      if (targetWs === HOME_WS) {
+        next.splice(minTarget, 0, moved);
+        return next;
+      }
+      const tgtIdx = next.indexOf(targetWs);
+      if (tgtIdx < 0) {
+        next.push(moved);
+        return next;
+      }
+      const insertAt = Math.max(minTarget, pos === "before" ? tgtIdx : tgtIdx + 1);
+      next.splice(insertAt, 0, moved);
+      return next;
+    });
+    if (overviewMode()) {
+      scrollOvToTarget(sourceWs);
     }
   };
 
@@ -7277,7 +7394,7 @@ export function App() {
 
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""}`}
     >
       {/* Top-edge 8px hover trigger when Top Chrome Bar is hidden */}
       <Show when={topbarHidden()}>
@@ -8562,6 +8679,10 @@ export function App() {
               return { ...prev, [ws]: list };
             });
           }}
+          ctrlPeek={ctrlPeek()}
+          onRegisterJumpIndex={(fn) => {
+            sidebarJumpFn = fn;
+          }}
         />
 
         {/* View 1: Frameless Niri Expanded-Out Overview (mounted only while open; strip stays warm via display:none) */}
@@ -8575,31 +8696,117 @@ export function App() {
           >
               <div class="ov-workspaces">
                 <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-                  {(ws) => {
+                  {(ws, wsIdx) => {
                     const isHome = () => isHomeWorkspace(ws());
                     const cols = () => columnsForWorkspace(ws());
                     const isActiveWs = () => activeWorkspace() === ws();
                     const isEmpty = () => cols().length === 0;
+                    const isRegisteredWs = () => !isHome() && workspaces().includes(ws());
+                    const wsOrderIdx = () => workspaces().indexOf(ws());
+                    const minWsOrderIdx = () => (workspaces()[0] === HOME_WS ? 1 : 0);
+                    const isDraggingThisWs = () => draggingWs() === ws();
+                    const dropPos = () => {
+                      const t = dropWsTarget();
+                      return t && t.ws === ws() ? t.pos : null;
+                    };
                     return (
                       <section
                         ref={(el) => ovRibbonRefs.set(ws(), el)}
-                        class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""}`}
+                        class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropPos() === "before" ? "drop-ws-before" : ""} ${dropPos() === "after" ? "drop-ws-after" : ""}`}
                         onDragOver={(e) => {
                           e.preventDefault();
+                          const srcWs = draggingWs();
+                          if (srcWs) {
+                            if (srcWs === ws()) return;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const pos: "before" | "after" = isHome()
+                              ? "after"
+                              : e.clientY < rect.top + rect.height / 2
+                                ? "before"
+                                : "after";
+                            setDropWsTarget({ ws: ws(), pos });
+                            if (dropTargetWs()) setDropTargetWs("");
+                            return;
+                          }
                           setDropTargetWs(ws());
                         }}
-                        onDragLeave={() => {
+                        onDragLeave={(e) => {
+                          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
                           if (dropTargetWs() === ws()) setDropTargetWs("");
+                          if (dropWsTarget()?.ws === ws()) setDropWsTarget(null);
                         }}
                         onDrop={(e) => {
                           e.preventDefault();
+                          const srcWs = draggingWs();
+                          if (srcWs) {
+                            const tgt = dropWsTarget();
+                            const pos = tgt?.ws === ws() ? tgt.pos : isHome() ? "after" : "before";
+                            setDraggingWs(null);
+                            setDropWsTarget(null);
+                            moveWorkspaceTo(srcWs, ws(), pos);
+                            return;
+                          }
                           dropColumnInto(ws());
                         }}
                       >
                         <div class="ov-ribbon-meta">
+                          <Show when={isRegisteredWs()}>
+                            <span
+                              class="ov-ws-grip"
+                              draggable="true"
+                              title="Drag workspace row up or down to reorder"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                setDragging(null);
+                                setDraggingWs(ws());
+                                e.dataTransfer?.setData("text/x-duet-ws", ws());
+                                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                              }}
+                              onDragEnd={() => {
+                                setDraggingWs(null);
+                                setDropWsTarget(null);
+                              }}
+                            >
+                              ⋮⋮
+                            </span>
+                          </Show>
                           <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
                             {isHome() ? "⌂ home" : ws()}
                           </span>
+                          <Show when={!isHome() && wsIdx() <= 9}>
+                            <span class="ov-ws-kbd" title={`Jump to /${ws()} with Alt+${wsIdx()}`}>
+                              Alt+{wsIdx()}
+                            </span>
+                          </Show>
+                          <Show when={isRegisteredWs() && workspaces().length > minWsOrderIdx() + 1}>
+                            <div class="ov-ws-reorder">
+                              <button
+                                type="button"
+                                class="ov-ws-ord-btn"
+                                disabled={wsOrderIdx() <= minWsOrderIdx()}
+                                title={`Move workspace up (${formatChord(keybinds().moveWsUp)})`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveWorkspaceOrder(ws(), -1);
+                                }}
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                class="ov-ws-ord-btn"
+                                disabled={wsOrderIdx() >= workspaces().length - 1}
+                                title={`Move workspace down (${formatChord(keybinds().moveWsDown)})`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveWorkspaceOrder(ws(), 1);
+                                }}
+                              >
+                                ↓
+                              </button>
+                            </div>
+                          </Show>
                           <Show
                             when={
                               isHome()
@@ -8709,12 +8916,14 @@ export function App() {
                                     setDropTargetCol("");
                                   }}
                                   onDragOver={(e) => {
+                                    if (draggingWs()) return;
                                     e.preventDefault();
                                     e.stopPropagation();
                                     setDropTargetWs(ws());
                                     setDropTargetCol(col().id);
                                   }}
                                   onDrop={(e) => {
+                                    if (draggingWs()) return;
                                     e.preventDefault();
                                     e.stopPropagation();
                                     dropColumnInto(ws(), col().id);
@@ -8728,6 +8937,13 @@ export function App() {
                                   }}
                                 >
                                   {renderOverviewCard(col, ws)}
+
+                                  {/* Ctrl+1..9 shortcut badge on active Overview row cards */}
+                                  <Show when={isActiveWs() && (i() < 8 || i() === cols().length - 1)}>
+                                    <span class="ctrl-idx-badge ov-idx-badge" aria-hidden="true">
+                                      {i() < 8 ? i() + 1 : 9}
+                                    </span>
+                                  </Show>
 
                                   {/* Crisp status badge visible even zoomed out */}
                                   <span class={`ov-status-badge status-pill st-${badge().cls}`}>
@@ -9305,6 +9521,11 @@ export function App() {
                         if (fromId) reorderColumnByDrop(fromId, col().id, stripWs());
                       }}
                     >
+                      <Show when={isWsActive() && (idx() < 8 || idx() === wsCols().length - 1)}>
+                        <span class="ctrl-idx-badge col-idx-badge" aria-hidden="true">
+                          {idx() < 8 ? idx() + 1 : 9}
+                        </span>
+                      </Show>
                       <Show
                         when={!isCollapsed()}
                         fallback={

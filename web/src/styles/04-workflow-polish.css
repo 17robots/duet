@@ -2203,6 +2203,36 @@
   flex-shrink: 0;
 }
 
+.vtab-idx-kbd {
+  margin-top: 1px;
+  min-width: 14px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.48;
+  transition: opacity var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.vtab-row:hover .vtab-idx-kbd,
+.vtab-row.kb-active .vtab-idx-kbd {
+  opacity: 0.85;
+}
+
+.vtab-idx-kbd.peek {
+  opacity: 1;
+  background: var(--surface-3);
+  color: var(--text);
+}
+
 .t-dot.settled {
   background: var(--text-dim);
   opacity: 0.55;

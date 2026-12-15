@@ -45,6 +45,8 @@ export interface ThreadTabsSidebarProps {
   onSweepAll: () => void;
   onDeleteRun: (runId: string) => void;
   onReorderRunColumns?: (dragRunId: string, targetRunId: string) => void;
+  ctrlPeek?: boolean;
+  onRegisterJumpIndex?: (fn: ((idx1Based: number) => boolean) | null) => void;
 }
 
 function relativeTimeShort(ts: number): string {
@@ -242,6 +244,35 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     return out;
   });
 
+  const quickIdxByRunId = createMemo(() => {
+    const map = new Map<string, number>();
+    const list = navOrderedRuns();
+    const limit = Math.min(9, list.length);
+    for (let i = 0; i < limit; i++) {
+      map.set(list[i].id, i + 1);
+    }
+    return map;
+  });
+
+  createEffect(
+    () => props.open,
+    (isOpen) => {
+      if (!isOpen) {
+        props.onRegisterJumpIndex?.(null);
+        return;
+      }
+      props.onRegisterJumpIndex?.((idx1Based: number) => {
+        const list = navOrderedRuns();
+        if (list.length === 0 || idx1Based < 1 || idx1Based > 9) return false;
+        const target = list[idx1Based - 1];
+        if (!target) return false;
+        setActiveRunId(target.id);
+        props.onOpenRun(target);
+        return true;
+      });
+    },
+  );
+
   createEffect(
     () => navOrderedRuns(),
     (list) => {
@@ -413,6 +444,16 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                         : "t-dot"
             }
           />
+          <Show when={quickIdxByRunId().get(r().id)}>
+            {(num) => (
+              <span
+                class={`vtab-idx-kbd ${props.ctrlPeek ? "peek" : ""}`}
+                title={`Jump directly with Ctrl+${num()}`}
+              >
+                {num()}
+              </span>
+            )}
+          </Show>
           <span class="vtab-copy">
             <span class="vtab-title-row">
               <span class="vtab-title">
@@ -885,9 +926,9 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         <div class="vtabs-kb-foot">
           <span>↑↓ nav</span>
           <span>↵ open</span>
+          <span>^1-9 jump</span>
           <span>p park</span>
           <span>s settle</span>
-          <span>r/w/u filter</span>
         </div>
       </aside>
     </Show>
