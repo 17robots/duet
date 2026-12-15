@@ -877,6 +877,12 @@ export function App() {
     return list;
   });
 
+  const runsById = createMemo(() => {
+    const map = new Map<string, RunRecord>();
+    for (const r of runs()) map.set(r.id, r);
+    return map;
+  });
+
   const liveStatusById = createMemo<Record<string, string>>(() => {
     const out: Record<string, string> = {};
     const det = detailsMap();
@@ -1052,11 +1058,6 @@ export function App() {
       const rec = firstId ? runsById().get(firstId) : undefined;
       return (rec?.workspace || HOME_WS) === flt;
     });
-  });
-  const runsById = createMemo(() => {
-    const map = new Map<string, RunRecord>();
-    for (const r of runs()) map.set(r.id, r);
-    return map;
   });
   const focusedColId = createMemo(() => {
     const cols = activeColumns();
