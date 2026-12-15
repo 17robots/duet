@@ -40,6 +40,36 @@
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute("content", bg);
         } catch (e) {}
+        // Start /api/bootstrap (and focused thread detail from saved layout) immediately in
+        // parallel with JS/CSS download & parse so App() mounts with data already in memory.
+        try {
+          if (typeof fetch === "function") {
+            window.__duetBootstrapPromise = fetch("/api/bootstrap", {
+              headers: { "Content-Type": "application/json" }
+            }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; });
+            var layoutRaw = localStorage.getItem("duet.niri.layout.v1");
+            if (layoutRaw) {
+              var lay = JSON.parse(layoutRaw);
+              var ws = (lay && lay.activeWorkspace) || "main";
+              var cols = lay && lay.columnsByWs && lay.columnsByWs[ws];
+              if (Array.isArray(cols) && cols.length > 0) {
+                var fid = (lay.focusedColByWs && lay.focusedColByWs[ws]) || cols[cols.length - 1].id;
+                var fcol = cols.find(function (c) { return c && c.id === fid; }) || cols[cols.length - 1];
+                var rids = (fcol && Array.isArray(fcol.runIds)) ? fcol.runIds : [];
+                var activePane = (fcol && typeof fcol.activePane === "number") ? fcol.activePane : 0;
+                var rid = rids[activePane] || rids[0] || "";
+                if (rid && !/^(draft|term|files|diff|preview|computer|img)-/.test(rid)) {
+                  window.__duetFocusedRunPreload = {
+                    id: rid,
+                    promise: fetch("/api/runs/" + encodeURIComponent(rid), {
+                      headers: { "Content-Type": "application/json" }
+                    }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; })
+                  };
+                }
+              }
+            }
+          }
+        } catch (e) {}
       })();
     </script>
   </head>

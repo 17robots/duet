@@ -160,9 +160,25 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+type DuetPreloadWindow = Window & {
+  __duetBootstrapPromise?: Promise<BootstrapResponse | null>;
+  __duetFocusedRunPreload?: { id: string; promise: Promise<RunDetailResponse | null> };
+};
+
 export const api = {
   health: () => jsonFetch<{ ok: boolean; service: string; boot_id?: number }>("/api/health"),
-  bootstrap: () => jsonFetch<BootstrapResponse>("/api/bootstrap"),
+  bootstrap: async (): Promise<BootstrapResponse> => {
+    if (!activeApiTarget && typeof window !== "undefined") {
+      const w = window as DuetPreloadWindow;
+      const pre = w.__duetBootstrapPromise;
+      if (pre) {
+        delete w.__duetBootstrapPromise;
+        const hit = await pre;
+        if (hit && Array.isArray(hit.runs)) return hit;
+      }
+    }
+    return jsonFetch<BootstrapResponse>("/api/bootstrap");
+  },
   providers: () => jsonFetch<ProviderStatus[]>("/api/providers"),
   providerUpsert: (payload: {
     id: string;
@@ -216,7 +232,18 @@ export const api = {
       body: JSON.stringify({ source }),
     }),
   runs: () => jsonFetch<RunRecord[]>("/api/runs"),
-  runDetail: (id: string) => jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`),
+  runDetail: async (id: string): Promise<RunDetailResponse> => {
+    if (!activeApiTarget && typeof window !== "undefined") {
+      const w = window as DuetPreloadWindow;
+      const pre = w.__duetFocusedRunPreload;
+      if (pre && pre.id === id) {
+        delete w.__duetFocusedRunPreload;
+        const hit = await pre.promise;
+        if (hit && hit.run && hit.run.id === id) return hit;
+      }
+    }
+    return jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`);
+  },
   createRun: (payload: {
     workspace?: string;
     workflow: string;

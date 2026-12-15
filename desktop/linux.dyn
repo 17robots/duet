@@ -194,8 +194,10 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   view := web_view_new()
   // Paint WebKitGTK surface in the saved theme canvas color before first paint (zero white flash).
   web_view_set_bg(view, &bg_rgba)
-  // Use WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER (0) so local duet updates are never masked by a stale disk cache.
-  web_context_set_cache_model(web_view_context(view), 0)
+  // Use WEBKIT_CACHE_MODEL_WEB_BROWSER (1) so Vite content-hashed /assets/* bundles
+  // (served with Cache-Control: immutable) and JSC compiled bytecode stay cached on disk
+  // across window launches, while index.html (Cache-Control: no-store) always picks up updates.
+  web_context_set_cache_model(web_view_context(view), 1)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)

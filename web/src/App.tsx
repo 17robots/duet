@@ -769,23 +769,23 @@ export function App() {
         if (attempt < 4) requestAnimationFrame(() => runScroll(attempt + 1));
         return;
       }
-      // 1. Scroll the Overview container vertically so this workspace row is cleanly visible
+      // Batch all DOM geometry reads BEFORE any scroll writes to prevent forced layout reflow
       const ovRect = ovEl.getBoundingClientRect();
       const ribRect = ribbonEl.getBoundingClientRect();
       const relTop = ribRect.top - ovRect.top + ovEl.scrollTop;
       const padY = 24;
       const visTop = ovEl.scrollTop;
       const visBot = visTop + ovEl.clientHeight;
+      let nextTop: number | null = null;
       if (relTop < visTop + padY || relTop + ribRect.height > visBot - padY) {
-        const targetTop = Math.max(0, relTop - Math.max(padY, (ovEl.clientHeight - ribRect.height) / 2));
-        ovEl.scrollTo({ top: targetTop, behavior });
+        nextTop = Math.max(0, relTop - Math.max(padY, (ovEl.clientHeight - ribRect.height) / 2));
       }
 
-      // 2. Scroll the row's horizontal .ov-strip so the focused card is cleanly visible
       const stripEl = ovStripRefs.get(ws);
       const cols = columnsByWs()[ws] ?? [];
       const resolvedColId = colId || focusedColByWs()[ws] || cols[cols.length - 1]?.id || "";
       const slotEl = resolvedColId ? ovSlotRefs.get(resolvedColId) : undefined;
+      let nextLeft: number | null = null;
       if (stripEl && slotEl && slotEl.isConnected) {
         const sRect = stripEl.getBoundingClientRect();
         const cRect = slotEl.getBoundingClientRect();
@@ -794,10 +794,12 @@ export function App() {
         const visLeft = stripEl.scrollLeft;
         const visRight = visLeft + stripEl.clientWidth;
         if (relLeft < visLeft + padX || relLeft + cRect.width > visRight - padX) {
-          const targetLeft = Math.max(0, relLeft - Math.max(padX, (stripEl.clientWidth - cRect.width) / 2));
-          stripEl.scrollTo({ left: targetLeft, behavior });
+          nextLeft = Math.max(0, relLeft - Math.max(padX, (stripEl.clientWidth - cRect.width) / 2));
         }
       }
+
+      if (nextTop !== null) ovEl.scrollTo({ top: nextTop, behavior });
+      if (nextLeft !== null && stripEl) stripEl.scrollTo({ left: nextLeft, behavior });
     };
     requestAnimationFrame(() => runScroll(0));
   };
@@ -3291,16 +3293,19 @@ export function App() {
           }
         })
         .catch(() => {});
-      void api
-        .connectionsList()
-        .then((res) =>
-          setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
-        )
-        .catch(() => {});
-      void api
-        .usageSummary()
-        .then((u) => setUsageSummary(u))
-        .catch(() => {});
+      // Defer secondary metadata calls slightly so focused thread paint gets full CPU/IO priority
+      window.setTimeout(() => {
+        void api
+          .connectionsList()
+          .then((res) =>
+            setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
+          )
+          .catch(() => {});
+        void api
+          .usageSummary()
+          .then((u) => setUsageSummary(u))
+          .catch(() => {});
+      }, 150);
 
       const mainCols = syncedCols[activeWorkspace()] ?? columnsByWs()[activeWorkspace()] ?? [];
       if (mainCols.length > 0) {
@@ -3309,14 +3314,27 @@ export function App() {
           0,
           mainCols.findIndex((c) => c.id === targetId),
         );
-        const nearbyCols = mainCols.slice(Math.max(0, targetIdx - 1), targetIdx + 2);
-        const initialRunIds = nearbyCols
+        focusColumn(targetId, activeWorkspace());
+        setInitialBootDone(true);
+
+        // Prioritize focused column immediately (often already resolved by index.html preload),
+        // then warm immediate neighbors on the next frame so first paint is never blocked.
+        const focusedCol = mainCols[targetIdx];
+        const focusedRunIds = (focusedCol?.runIds ?? []).filter((id) => !isVirtualPaneId(id));
+        const neighborCols = mainCols
+          .slice(Math.max(0, targetIdx - 1), targetIdx + 2)
+          .filter((c) => c.id !== focusedCol?.id);
+        const neighborRunIds = neighborCols
           .flatMap((c) => c.runIds)
           .filter((id) => !isVirtualPaneId(id));
-        if (initialRunIds.length > 0) {
-          await Promise.all(initialRunIds.map((id) => ensureRunDetail(id, false)));
+        if (focusedRunIds.length > 0) {
+          await Promise.all(focusedRunIds.map((id) => ensureRunDetail(id, false)));
         }
-        focusColumn(targetId, activeWorkspace());
+        if (neighborRunIds.length > 0) {
+          requestAnimationFrame(() => {
+            for (const id of neighborRunIds) void ensureRunDetail(id, false);
+          });
+        }
       } else {
         spawnDraftColumn("quick", activeWorkspace());
       }
@@ -5558,6 +5576,218 @@ export function App() {
       (r?.title || "").trim() ||
       cleanPromptText(r?.prompt || "", r?.workflow_name || "Thread");
     return { label: label.slice(0, 36), status: r?.status || "completed" };
+  };
+
+  // Ultra-lightweight native card for Overview mode (~12 DOM nodes vs ~1,750 for a scaled ThreadPane).
+  // Renders directly at native card size with zero markdown parsing, zero xterm/diff/iframe cloning,
+  // and zero 860x760 transform:scale offscreen GPU textures.
+  const renderOverviewCard = (col: () => NiriColumn, ws: () => string) => {
+    const activeRid = () => col().runIds[col().activePane] ?? col().runIds[0] ?? "";
+    const extraCount = () => Math.max(0, col().runIds.length - 1);
+    const info = createMemo(() => {
+      const rid = activeRid();
+      const curWs = ws();
+      if (!rid) {
+        return {
+          kind: "draft" as const,
+          title: "New chat",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: "",
+          replyLine: "",
+          metaLine: curWs === HOME_WS ? "Home · no project" : `/${curWs}`,
+        };
+      }
+      if (rid.startsWith("draft-")) {
+        const d = drafts()[rid];
+        const p = (d?.prompt || "").trim();
+        return {
+          kind: "draft" as const,
+          title: d?.sideOf ? `Side · ${d.sideOf.parentTitle}` : "New chat",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: d?.workflow === "conductor" ? "Conductor" : "",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: p ? p.slice(0, 200) : "",
+          replyLine: "",
+          metaLine: p ? "" : curWs === HOME_WS ? "Home · no project" : `/${curWs} · Ready to prompt`,
+        };
+      }
+      if (rid.startsWith("term-")) {
+        const t = terminalsMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: t?.shell ? t.shell.split("/").pop() || "Terminal" : "Terminal",
+          dotCls: "ok",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Shell",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: t?.cwd || workspaceDirOf(curWs) || "",
+          replyLine: "",
+          metaLine: "Interactive PTY terminal",
+        };
+      }
+      if (rid.startsWith("files-")) {
+        const fp = filesPanesMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: fp?.path ? fp.path.split("/").pop() || "Files" : "Files",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Files",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: fp?.path || fp?.dir || "",
+          replyLine: "",
+          metaLine: "File viewer",
+        };
+      }
+      if (rid.startsWith("diff-")) {
+        const df = diffPanesMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: "PR & Diff",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Diff",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: df?.dir || "",
+          replyLine: "",
+          metaLine: "Changes & checkpoints",
+        };
+      }
+      if (rid.startsWith("preview-")) {
+        const pv = previewPanesMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: "Browser Preview",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Web",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: pv?.url || "",
+          replyLine: "",
+          metaLine: "Live preview",
+        };
+      }
+      if (rid.startsWith("computer-")) {
+        return {
+          kind: "virtual" as const,
+          title: "Computer Use",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Desktop",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: "",
+          replyLine: "",
+          metaLine: "Live screen control",
+        };
+      }
+      if (rid.startsWith("img-")) {
+        const im = imagePanesMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: im?.name || "Image",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "Image",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: im?.name || "",
+          replyLine: "",
+          metaLine: "Attachment preview",
+        };
+      }
+      const det = detailsMap()[rid];
+      const rec = det?.run ?? runsById().get(rid);
+      const st = liveStatusById()[rid] ?? rec?.status ?? "completed";
+      const dotCls =
+        st === "running"
+          ? "running"
+          : st === "waiting_approval" || st === "waiting_input" || st === "rate_limited"
+            ? "warn"
+            : st === "failed" || st === "rejected"
+              ? "err"
+              : "ok";
+      const title =
+        (rec?.title || "").trim() ||
+        cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread") ||
+        "Thread";
+      const realWs = (rec?.workspace || "").trim() || curWs;
+      const wsTag = realWs === HOME_WS ? "Home" : `/${realWs}`;
+      const srcTag = importSourceLabel(rec?.external_ref, rec?.workflow_name);
+      const liveLine = liveActivityById()[rid] || "";
+      const liveWarn = st === "waiting_input" || st === "waiting_approval";
+      const promptLine = cleanPromptText(rec?.prompt || "", "").slice(0, 180);
+      let replyLine = "";
+      let turnCount = 0;
+      if (det && det.steps.length > 0) {
+        turnCount = det.steps.length;
+        for (let si = det.steps.length - 1; si >= 0; si--) {
+          const out = (det.steps[si].output || "").trim();
+          if (out) {
+            replyLine = out.replace(/```[\s\S]*?```/g, " [code] ").replace(/[#*_`>\[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
+            break;
+          }
+        }
+      }
+      const metaParts: string[] = [];
+      if (turnCount > 0) metaParts.push(`${turnCount}t`);
+      if (rec?.effort) metaParts.push(rec.effort);
+      return {
+        kind: "thread" as const,
+        title,
+        dotCls,
+        wsTag,
+        srcTag,
+        liveLine,
+        liveWarn,
+        promptLine,
+        replyLine,
+        metaLine: metaParts.join(" · "),
+      };
+    });
+
+    return (
+      <div class={`ov-card ov-card-${info().kind}`}>
+        <div class="ov-card-head">
+          <span class={`t-dot ${info().dotCls}`} />
+          <span class="ov-card-title">{info().title}</span>
+          <span class="ov-card-tag">{info().wsTag}</span>
+          <Show when={info().srcTag}>
+            <span class="ov-card-tag muted">{info().srcTag}</span>
+          </Show>
+          <Show when={extraCount() > 0}>
+            <span class="ov-card-tag muted">+{extraCount()}</span>
+          </Show>
+        </div>
+        <div class="ov-card-body">
+          <Show when={info().liveLine}>
+            <div class={`ov-card-live ${info().liveWarn ? "warn" : ""}`}>{info().liveLine}</div>
+          </Show>
+          <Show when={info().promptLine}>
+            <div class="ov-card-prompt">{info().promptLine}</div>
+          </Show>
+          <Show when={info().replyLine}>
+            <div class="ov-card-reply">{info().replyLine}</div>
+          </Show>
+          <Show when={!info().promptLine && !info().replyLine && !info().liveLine && info().metaLine}>
+            <div class="ov-card-empty">{info().metaLine}</div>
+          </Show>
+        </div>
+        <Show when={info().kind === "thread" && info().metaLine}>
+          <div class="ov-card-foot">{info().metaLine}</div>
+        </Show>
+      </div>
+    );
   };
 
   const renderColumnInner = (
@@ -8361,12 +8591,7 @@ export function App() {
                                     selectOverviewColumn(ws(), col().id);
                                   }}
                                 >
-                                  <div
-                                    class="ov-window-inner"
-                                    style={`width:${baseW()}px; height:${OVERVIEW_BASE_HEIGHT}px; transform:scale(${OVERVIEW_SCALE});`}
-                                  >
-                                    {renderColumnInner(col, ws, i, () => cols().length)}
-                                  </div>
+                                  {renderOverviewCard(col, ws)}
 
                                   {/* Crisp status badge visible even zoomed out */}
                                   <span class={`ov-status-badge status-pill st-${badge().cls}`}>
