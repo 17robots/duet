@@ -121,7 +121,7 @@ fn load_relay_status(eng: *Engine, arena: *mem.Arena) RelayStatusResponse {
     secret = strings.trim(process.environment_or(arena, "DUET_RELAY_SECRET", ""))
   }
 
-  enabled := str_eq(enabled_raw, "1") || str_eq(enabled_raw, "true")
+  enabled := enabled_raw == "1" || enabled_raw == "true"
   mid := ensure_relay_machine_id(eng, arena)
   pub_url: str = ""
   if enabled && url.len > 0 && mid.len > 0 {
@@ -443,7 +443,7 @@ fn relay_cors_headers() [4]http.Header {
 
 fn relay_check_secret(app: *RelayServerApp, supplied: str) bool {
   if app.secret.len == 0 { return true }
-  return str_eq(strings.trim(supplied), app.secret)
+  return strings.trim(supplied) == app.secret
 }
 
 fn relay_api_health(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
@@ -480,7 +480,7 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
   sync.lock(&app.lock)
   slot_idx: isize = -1
   for i in 0..MaxRelayMachines {
-    if app.machines[i].active && str_eq(strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]), mid) {
+    if app.machines[i].active && strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]) == mid {
       slot_idx = #cast(isize, i)
       break
     }
@@ -540,7 +540,7 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
     machines: list[..cnt],
   }) catch ""
   if body.len == 0 { body = `{"service":"duet-relay","machines":[]}` }
-  try http.respond(response, #cast([]const u8, body), http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] })
+  try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] })
 }
 
 fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
@@ -563,7 +563,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
   sync.lock(&app.lock)
   // Refresh machine heartbeat on poll
   for i in 0..MaxRelayMachines {
-    if app.machines[i].active && str_eq(strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]), mid) {
+    if app.machines[i].active && strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]) == mid {
       app.machines[i].last_seen = unix_ms()
       break
     }
@@ -572,7 +572,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
     found_idx: isize = -1
     for i in 0..MaxRelayPending {
       p := &app.pending[i]
-      if p.active && !p.picked && str_eq(strings.from_bytes(p.machine_id[..p.machine_id_len]), mid) {
+      if p.active && !p.picked && strings.from_bytes(p.machine_id[..p.machine_id_len]) == mid {
         p.picked = true
         found_idx = #cast(isize, i)
         break
@@ -616,7 +616,7 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
   sync.lock(&app.lock)
   for i in 0..MaxRelayPending {
     p := &app.pending[i]
-    if p.active && str_eq(strings.from_bytes(p.req_id[..p.req_id_len]), req.req_id) {
+    if p.active && strings.from_bytes(p.req_id[..p.req_id_len]) == req.req_id {
       p.resp_status = req.status
       p.resp_ct = strings.clone(p.req_arena, req.content_type)
       p.resp_body_b64 = strings.clone(p.req_arena, req.body_b64)
@@ -653,7 +653,7 @@ fn relay_proxy_machine_request(
   }
   ct := http.request_header(request, "Content-Type") catch ""
   auth := http.request_header(request, "Authorization") catch ""
-  b64 := encode_base64(req_arena, strings.from_bytes(request.body))
+  b64 := encode_base64(req_arena, http.request_body_str(request))
 
   sync.lock(&app.lock)
   slot_idx: isize = -1
@@ -758,7 +758,7 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
 
 fn relay_handle_request(response: *http.Response, request: *const http.Request) !io.IoErr {
   app := #cast(*RelayServerApp, request.context)
-  if str_eq(request.method, "OPTIONS") {
+  if request.method == "OPTIONS" {
     hdrs := relay_cors_headers()
     try http.respond(response, "", http.ResponseOptions{ status: 204, headers: hdrs[..] })
     return

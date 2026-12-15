@@ -63,10 +63,10 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
   if sid.len > 0 {
     set_run_session_id(eng, run_id, sid)
   }
-  if str_eq(kind, "stream_event") {
+  if kind == "stream_event" {
     ev := json.object_get(root, "event")
     ev_type := json_str(ev, "type")
-    if str_eq(ev_type, "content_block_delta") {
+    if ev_type == "content_block_delta" {
       delta := json.object_get(ev, "delta")
       thinking := json_str(delta, "thinking")
       if thinking.len > 0 {
@@ -78,10 +78,10 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
         strings.push(out, text)
         emit_event(eng, run_id, step_id, "chunk", text)
       }
-    } else if str_eq(ev_type, "content_block_start") {
+    } else if ev_type == "content_block_start" {
       cb := json.object_get(ev, "content_block")
       cb_type := json_str(cb, "type")
-      if str_eq(cb_type, "tool_use") {
+      if cb_type == "tool_use" {
         name := json_str(cb, "name")
         if name.len > 0 {
           emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{}", name))
@@ -90,7 +90,7 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
     }
     return
   }
-  if str_eq(kind, "assistant") {
+  if kind == "assistant" {
     msg := json.object_get(root, "message")
     content := json.object_get(msg, "content")
     if json.is_array(content) {
@@ -98,15 +98,15 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
       for i in 0..n {
         item := json.at(content, i)
         item_type := json_str(item, "type")
-        if str_eq(item_type, "thinking") {
+        if item_type == "thinking" {
           th := json_str(item, "thinking")
           if th.len > 0 {
             emit_event(eng, run_id, step_id, "thought", th)
           }
-        } else if str_eq(item_type, "tool_use") {
+        } else if item_type == "tool_use" {
           name := json_str(item, "name")
           inp := json.object_get(item, "input")
-          if str_eq(name, "TodoWrite") {
+          if name == "TodoWrite" {
             todos := json.object_get(inp, "todos")
             if todos != nil && todos.kind == .Array {
               emit_event(eng, run_id, step_id, "tasks", json_value_to_string(scratch, todos))
@@ -125,7 +125,7 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
               emit_event(eng, run_id, step_id, "tool", name)
             }
           }
-        } else if str_eq(item_type, "text") && strings.len(out) == 0 {
+        } else if item_type == "text" && strings.len(out) == 0 {
           text := json_str(item, "text")
           if text.len > 0 {
             strings.push(out, text)
@@ -136,7 +136,7 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
     }
     return
   }
-  if str_eq(kind, "result") {
+  if kind == "result" {
     res := json_str(root, "result")
     if res.len > 0 && strings.len(out) == 0 {
       strings.push(out, res)
@@ -161,47 +161,55 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
     return
   }
   kind := json_str(root, "type")
-  if str_eq(kind, "thread.started") {
+  if kind == "thread.started" {
     tid := json_str(root, "thread_id")
     if tid.len > 0 {
       set_run_session_id(eng, run_id, tid)
     }
     return
   }
-  if str_eq(kind, "item.completed") || str_eq(kind, "item.updated") {
+  if kind == "item.completed" {
     item := json.object_get(root, "item")
     item_type := json_str(item, "type")
-    if str_eq(item_type, "agent_message") {
-      text := json_str(item, "text")
-      if text.len > 0 && str_eq(kind, "item.completed") {
-        if strings.len(out) > 0 { strings.push(out, "\n") }
-        strings.push(out, text)
-        emit_event(eng, run_id, step_id, "chunk", text)
+    case item_type {
+      "agent_message" => {
+        text := json_str(item, "text")
+        if text.len > 0 {
+          if strings.len(out) > 0 { strings.push(out, "\n") }
+          strings.push(out, text)
+          emit_event(eng, run_id, step_id, "chunk", text)
+        }
       }
-    } else if str_eq(item_type, "command_execution") && str_eq(kind, "item.completed") {
-      cmd := json_str(item, "command")
-      if cmd.len > 0 {
-        emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
+      "command_execution" => {
+        cmd := json_str(item, "command")
+        if cmd.len > 0 {
+          emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
+        }
       }
-    } else if str_eq(item_type, "file_change") && str_eq(kind, "item.completed") {
-      fpath := json_str(item, "path")
-      if fpath.len > 0 {
-        emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "Edit {}", fpath))
+      "file_change" => {
+        fpath := json_str(item, "path")
+        if fpath.len > 0 {
+          emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "Edit {}", fpath))
+        }
       }
-    } else if str_eq(item_type, "mcp_tool_call") && str_eq(kind, "item.completed") {
-      tname := json_str(item, "tool")
-      if tname.len > 0 {
-        emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "MCP {}", tname))
+      "mcp_tool_call" => {
+        tname := json_str(item, "tool")
+        if tname.len > 0 {
+          emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "MCP {}", tname))
+        }
       }
-    } else if str_eq(item_type, "reasoning") && str_eq(kind, "item.completed") {
-      text := json_str(item, "text")
-      if text.len > 0 {
-        emit_event(eng, run_id, step_id, "thought", text)
+      "reasoning" => {
+        text := json_str(item, "text")
+        if text.len > 0 {
+          emit_event(eng, run_id, step_id, "thought", text)
+        }
       }
+      _ => {}
     }
     return
   }
-  if str_eq(kind, "error") {
+  if kind == "item.updated" { return }
+  if kind == "error" {
     msg := json_str(root, "message")
     if msg.len > 0 {
       emit_event(eng, run_id, step_id, "error", msg)
@@ -209,14 +217,14 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
     }
     return
   }
-  if str_eq(kind, "turn.completed") {
+  if kind == "turn.completed" {
     tstats := json.unmarshal<CodexTurnStats>(scratch, trimmed) catch {
       break CodexTurnStats{}
     }
     add_run_usage(eng, run_id, tstats.usage.input_tokens, tstats.usage.output_tokens, 0)
     return
   }
-  if str_eq(kind, "turn.failed") {
+  if kind == "turn.failed" {
     err_obj := json.object_get(root, "error")
     msg := json_str(err_obj, "message")
     if msg.len > 0 {
@@ -240,9 +248,9 @@ fn handle_gemini_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
     return
   }
   kind := json_str(root, "type")
-  if str_eq(kind, "message") {
+  if kind == "message" {
     role := json_str(root, "role")
-    if str_eq(role, "assistant") {
+    if role == "assistant" {
       text := json_str(root, "content")
       if text.len > 0 {
         strings.push(out, text)
@@ -251,7 +259,7 @@ fn handle_gemini_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
     }
     return
   }
-  if str_eq(kind, "tool_use") {
+  if kind == "tool_use" {
     name := json_str(root, "tool_name")
     if name.len == 0 { name = json_str(root, "name") }
     if name.len > 0 {
@@ -299,11 +307,9 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
   }
 
   ev := json_str(root, "event")
-  if str_eq(ev, "init") {
-    return
-  }
+  if ev == "init" { return }
 
-  if str_eq(ev, "step_update") {
+  if ev == "step_update" {
     su := json.object_get(root, "step_update")
     su_cid := json_str(su, "conversation_id")
     if su_cid.len > 0 {
@@ -313,6 +319,8 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
     th := json_str(su, "thinking_delta")
     if th.len == 0 { th = json_str(su, "thought_delta") }
     if th.len == 0 { th = json_str(su, "thinking") }
+    if th.len == 0 { th = json_str(su, "thought") }
+    if th.len == 0 { th = json_str(su, "summary") }
     if th.len > 0 {
       emit_event(eng, run_id, step_id, "thought", th)
     }
@@ -326,23 +334,30 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
 
     st_type := json_str(su, "step_type")
     state := json_str(su, "state")
-    if !str_eq(st_type, "user_input") && !str_eq(st_type, "agent_response") && st_type.len > 0 {
-      if str_eq(state, "ACTIVE") || str_eq(state, "RUNNING") {
+    if st_type != "user_input" && st_type != "agent_response" && st_type.len > 0 {
+      if state == "ACTIVE" || state == "RUNNING" || state == "PENDING" {
         cmd := json_str(su, "command")
         if cmd.len > 0 {
           emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
         } else {
-          tname := json_str(su, "tool_name")
+          tname := json_str(su, "title")
+          if tname.len == 0 { tname = json_str(su, "tool_name") }
           if tname.len == 0 { tname = json_str(su, "name") }
           if tname.len == 0 { tname = st_type }
-          emit_event(eng, run_id, step_id, "tool", tname)
+          tpath := json_str(su, "path")
+          if tpath.len == 0 { tpath = json_str(su, "file_path") }
+          if tpath.len > 0 && !strings.contains(tname, tpath) {
+            emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{} {}", tname, tpath))
+          } else {
+            emit_event(eng, run_id, step_id, "tool", tname)
+          }
         }
       }
     }
     return
   }
 
-  if str_eq(ev, "result") {
+  if ev == "result" {
     res_obj := json.object_get(root, "result")
     r_cid := json_str(res_obj, "conversation_id")
     if r_cid.len > 0 {
@@ -365,13 +380,13 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
 
   // Fallback for alternative JSON schemas
   kind := json_str(root, "type")
-  if str_eq(kind, "thinking") || str_eq(kind, "thought") {
+  if kind == "thinking" || kind == "thought" {
     th := json_str(root, "thinking")
     if th.len == 0 { th = json_str(root, "text") }
     if th.len > 0 { emit_event(eng, run_id, step_id, "thought", th) }
     return
   }
-  if str_eq(kind, "result") || str_eq(kind, "final") {
+  if kind == "result" || kind == "final" {
     res := json_str(root, "response")
     if res.len == 0 { res = json_str(root, "result") }
     if res.len > 0 && strings.len(out) == 0 {
@@ -412,7 +427,7 @@ fn handle_opencode_line(eng: *Engine, run_id: str, step_id: str, line: str, out:
 
   ev_type := json_str(root, "type")
   part := json.object_get(root, "part")
-  if str_eq(ev_type, "text") {
+  if ev_type == "text" {
     txt := json_str(part, "text")
     if txt.len == 0 { txt = json_str(root, "text") }
     if txt.len > 0 {
@@ -421,13 +436,13 @@ fn handle_opencode_line(eng: *Engine, run_id: str, step_id: str, line: str, out:
     }
     return
   }
-  if str_eq(ev_type, "reasoning") || str_eq(ev_type, "thinking") {
+  if ev_type == "reasoning" || ev_type == "thinking" {
     th := json_str(part, "text")
     if th.len == 0 { th = json_str(root, "text") }
     if th.len > 0 { emit_event(eng, run_id, step_id, "thought", th) }
     return
   }
-  if str_eq(ev_type, "tool_use") || str_eq(ev_type, "tool") {
+  if ev_type == "tool_use" || ev_type == "tool" {
     tool_name := json_str(part, "tool")
     if tool_name.len == 0 { tool_name = json_str(root, "tool") }
     st := json.object_get(part, "state")
@@ -445,7 +460,7 @@ fn handle_opencode_line(eng: *Engine, run_id: str, step_id: str, line: str, out:
     }
     return
   }
-  if str_eq(ev_type, "step_finish") && json.is_object(part) {
+  if ev_type == "step_finish" && json.is_object(part) {
     toks := json.object_get(part, "tokens")
     in_t: i64 = 0
     out_t: i64 = 0
@@ -482,26 +497,26 @@ fn handle_pi_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *stri
   if sid.len > 0 { set_run_session_id(eng, run_id, sid) }
 
   ev_type := json_str(root, "type")
-  if str_eq(ev_type, "session") {
+  if ev_type == "session" {
     id_v := json_str(root, "id")
     if id_v.len > 0 { set_run_session_id(eng, run_id, id_v) }
     return
   }
-  if str_eq(ev_type, "message_update") {
+  if ev_type == "message_update" {
     ame := json.object_get(root, "assistantMessageEvent")
     if json.is_object(ame) {
       sub := json_str(ame, "type")
       delta := json_str(ame, "delta")
-      if str_eq(sub, "text_delta") && delta.len > 0 {
+      if sub == "text_delta" && delta.len > 0 {
         strings.push(out, delta)
         emit_event(eng, run_id, step_id, "chunk", delta)
-      } else if str_eq(sub, "thinking_delta") && delta.len > 0 {
+      } else if sub == "thinking_delta" && delta.len > 0 {
         emit_event(eng, run_id, step_id, "thought", delta)
       }
     }
     return
   }
-  if str_eq(ev_type, "tool_execution_start") {
+  if ev_type == "tool_execution_start" {
     tname := json_str(root, "toolName")
     args := json.object_get(root, "args")
     cmd := json_str(args, "command")
@@ -517,7 +532,7 @@ fn handle_pi_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *stri
     }
     return
   }
-  if str_eq(ev_type, "message_end") {
+  if ev_type == "message_end" {
     msg := json.object_get(root, "message")
     if json.is_object(msg) {
       us := json.object_get(msg, "usage")
@@ -770,10 +785,10 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  if str_eq(mode, "plan") {
+  if mode == "plan" {
     push_arg(args_storage[..], &argc, "--permission-mode")
     push_arg(args_storage[..], &argc, "plan")
-  } else if str_eq(mode, "auto") {
+  } else if mode == "auto" {
     push_arg(args_storage[..], &argc, "--dangerously-skip-permissions")
   }
   if step.system.len > 0 {
@@ -868,13 +883,13 @@ fn run_codex_adapter(
     push_arg(args_storage[..], &argc, "-c")
     push_arg(args_storage[..], &argc, strings.format(arena, "model_reasoning_effort={}", effort))
   }
-  if !resuming && str_eq(mode, "plan") {
+  if !resuming && mode == "plan" {
     push_arg(args_storage[..], &argc, "--sandbox")
     push_arg(args_storage[..], &argc, "read-only")
-  } else if !resuming && str_eq(mode, "auto") {
+  } else if !resuming && mode == "auto" {
     push_arg(args_storage[..], &argc, "--full-auto")
   }
-  if !resuming && cwd.len > 0 && !str_eq(cwd, ".") {
+  if !resuming && cwd.len > 0 && cwd != "." {
     push_arg(args_storage[..], &argc, "-C")
     push_arg(args_storage[..], &argc, cwd)
   }
@@ -888,7 +903,7 @@ fn run_codex_adapter(
   }
   conns := list_connections(eng, arena)
   for mc in conns {
-    if !mc.enabled || !str_eq(mc.kind, "mcp") || mc.name.len == 0 { continue }
+    if !mc.enabled || mc.kind != "mcp" || mc.name.len == 0 { continue }
     if argc + 8 >= args_storage.len { break }
     safe := sanitize_mcp_key(arena, mc.name)
     if safe.len == 0 { continue }
@@ -999,10 +1014,10 @@ fn run_antigravity_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  if str_eq(mode, "plan") {
+  if mode == "plan" {
     push_arg(args_storage[..], &argc, "--mode")
     push_arg(args_storage[..], &argc, "plan")
-  } else if str_eq(mode, "auto") {
+  } else if mode == "auto" {
     push_arg(args_storage[..], &argc, "--mode")
     push_arg(args_storage[..], &argc, "auto")
   }
@@ -1074,9 +1089,7 @@ fn run_pi_adapter(
   cwd: str,
 ) StepOutputResult {
   exe := resolve_cli_provider_bin(arena, "pi-cli", prov.command, "pi")
-  if exe.len == 0 {
-    return StepOutputResult{ ok: false, error: "Pi CLI (`pi`) not found" }
-  }
+  if exe.len == 0 { return StepOutputResult{ ok: false, error: "Pi CLI (`pi`) not found" } }
   model := step.model
   if model.len == 0 { model = prov.model }
 
@@ -1159,10 +1172,10 @@ fn run_openai_http_adapter(
   emit_event(eng, run_id, step.step_id, "info", strings.format(arena, "POST {} (model: {})", prov.endpoint, model))
   pool := http.ClientPool{ timeout_ns: 120 * time.Second }
   defer http.pool_close(&pool)
-  resp := http.client_fetch(arena, &pool, prov.endpoint, "POST", hdr_storage[..hdr_count], #cast([]const u8, req_body), 3) catch err {
+  resp := http.client_fetch(arena, &pool, prov.endpoint, "POST", hdr_storage[..hdr_count], req_body, 3) catch err {
     return StepOutputResult{ ok: false, error: strings.format(arena, "HTTP request failed: {}", err) }
   }
-  resp_text := strings.from_bytes(resp.body)
+  resp_text := http.response_body_str(&resp)
   if resp.status < 200 || resp.status >= 300 {
     err_msg := strings.format(arena, "HTTP {}: {}", resp.status, strings.trim(resp_text))
     rl := detect_rate_limit(arena, err_msg, unix_ms())
@@ -1187,7 +1200,7 @@ fn run_openai_http_adapter(
       if pos < resp_text.len && resp_text[pos] == '\n' { pos += 1 }
       if !strings.starts_with(line, "data:") { continue }
       payload := strings.trim(line[5..])
-      if payload.len == 0 || str_eq(payload, "[DONE]") { continue }
+      if payload.len == 0 || payload == "[DONE]" { continue }
       frame := json.parse(arena, payload) catch { continue }
       ch_arr := json.object_get(frame, "choices")
       if !json.is_array(ch_arr) || json.count(ch_arr) == 0 { continue }
@@ -1204,9 +1217,7 @@ fn run_openai_http_adapter(
       }
     }
     full := strings.text(&out_b)
-    if full.len > 0 {
-      return StepOutputResult{ ok: true, output: full }
-    }
+    if full.len > 0 { return StepOutputResult{ ok: true, output: full } }
   }
 
   root := json.parse(arena, resp_text) catch {
@@ -1252,22 +1263,16 @@ fn run_mock_adapter(
   out := strings.make_builder(arena, 1024)
   emit_event(eng, run_id, step.step_id, "thought", "Inspecting workspace structure, VCS state, and recent changes to plan the minimal clean edit.")
   time.sleep(140 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) {
-    return StepOutputResult{ ok: false, error: "Cancelled" }
-  }
+  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
   emit_event(eng, run_id, step.step_id, "command", "$ jj status --no-pager")
   emit_event(eng, run_id, step.step_id, "tool", "Read web/src/ThreadColumn.tsx")
   time.sleep(140 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) {
-    return StepOutputResult{ ok: false, error: "Cancelled" }
-  }
+  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
   emit_event(eng, run_id, step.step_id, "thought", "Confirmed reactive Solid 2.0 signals and Dyn SQLite WAL store; running compiler and type checks before finalizing.")
   emit_event(eng, run_id, step.step_id, "command", "$ dyn check . && dyn vet .")
   emit_event(eng, run_id, step.step_id, "command", "$ cd web && bun run typecheck")
   time.sleep(120 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) {
-    return StepOutputResult{ ok: false, error: "Cancelled" }
-  }
+  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
 
   preview := prompt
   if preview.len > 140 {
@@ -1289,7 +1294,7 @@ fn run_mock_adapter(
     cur_run := get_run(eng, arena, run_id) catch {
       break RunRecord{}
     }
-    if !str_eq(cur_run.thread_kind, "subagent") {
+    if cur_run.thread_kind != "subagent" {
       emit_event(eng, run_id, step.step_id, "thought", "Splitting review across two specialized subagents in parallel...")
       c1 := spawn_subagent_run(eng, arena, run_id, DelegateRequest{
         role: "Architecture Reviewer",
@@ -1322,7 +1327,7 @@ fn run_mock_adapter(
   cur_sub := get_run(eng, arena, run_id) catch {
     break RunRecord{}
   }
-  if str_eq(cur_sub.thread_kind, "subagent") {
+  if cur_sub.thread_kind == "subagent" {
     emit_event(eng, run_id, step.step_id, "tool", "read_file(store.dyn, files.dyn)")
     time.sleep(140 * time.Millisecond)
     if strings.contains(cur_sub.role, "Security") {
@@ -1379,9 +1384,7 @@ fn run_mock_adapter(
     "- Ready for downstream handoff with verified summary.",
   ]
   for part in parts {
-    if is_run_cancelled(eng, run_id) {
-      return StepOutputResult{ ok: false, error: "Cancelled" }
-    }
+    if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
     strings.push(&out, part)
     emit_event(eng, run_id, step.step_id, "chunk", part)
     time.sleep(140 * time.Millisecond)
@@ -1401,16 +1404,16 @@ fn build_duet_host_prompt(
   eff_mode := mode
   if eff_mode.len == 0 { eff_mode = "default" }
   strings.push(&b, "<duet_context>\n")
-  if str_eq(eff_mode, "plan") {
+  if eff_mode == "plan" {
     strings.push(&b, "## Interaction Mode: Plan\nResearch thoroughly and present a clear, actionable plan without editing files until the user approves.\n")
-  } else if str_eq(eff_mode, "conductor") && !is_subagent {
+  } else if eff_mode == "conductor" && !is_subagent {
     strings.push(&b, "## Interaction Mode: Conductor (Lead Orchestrator)\nYou are the Lead Conductor orchestrating work for the user inside Duet.\n- **Triage first**: handle small, focused 1-file tasks directly yourself (no unnecessary subagents). For multi-part, parallel, cross-provider, or multi-repo requests, decompose into clean non-overlapping slices and publish your plan with `update_tasks`.\n- **Inspect before dispatching**: call `list_providers` to see available models/providers and `list_workspaces` to see project rows and active runs.\n- **Coordinate cleanly**: when spawning workers with `delegate_task`, pass `workspace`, `cwd`, `use_worktree: true` for isolated parallel edits, and `files_owned` so no two workers collide. Use `board_post` / `board_read` to share contracts & findings. Use `task_status`, `steer_worker`, and `cancel_worker` to manage workers (cap at 3–4 active workers unless the user asks for more).\n- **Keep project strips clean & hand off explicitly**: `delegate_task` keeps helper workers tucked quietly inside your Mission Bar; use `launch_thread` (fresh top-level thread with a handoff brief) or `promote_worker` (elevates a finished worker to a full project thread) ONLY when the user explicitly wants a dedicated thread or handoff on that project row.\n- **Verify & surface results**: run `verify_project` before declaring done; for substantial changes consider a fresh cross-model review; save durable repo lessons via `memory_write`; and call `open_pane` (`diff`, `files`, `preview`, `terminal`, or `thread`) when you want the user to visually inspect a diff, file, or running app right beside your chat.\n")
   } else {
     strings.push(&b, "## Interaction Mode: Default\nPrefer making reasonable assumptions and carrying out the user's request directly. Ask a concise question only when a missing user decision would materially change the outcome.\n")
   }
 
   strings.push(&b, "\n## Environment & Formatting\n")
-  if cwd.len > 0 && !str_eq(cwd, ".") {
+  if cwd.len > 0 && cwd != "." {
     if vcs_kind.len > 0 {
       strings.push_format(&b, "- Working directory: {} (VCS: {})\n", cwd, vcs_kind)
     } else {
@@ -1451,10 +1454,8 @@ fn compose_duet_system_prompt(
   // For prompt-prefixed CLIs resuming a live native session, avoid repeating boilerplate every turn.
   resuming_prefix_cli := session_id.len > 0 &&
     strings.starts_with(step.step_id, "steer_") &&
-    (str_eq(prov_kind, "codex-cli") || str_eq(prov_kind, "antigravity-cli"))
-  if resuming_prefix_cli {
-    return step.system
-  }
+    (prov_kind == "codex-cli" || prov_kind == "antigravity-cli")
+  if resuming_prefix_cli { return step.system }
 
   is_subagent := false
   vcs_kind: str = ""
@@ -1464,10 +1465,10 @@ fn compose_duet_system_prompt(
     break RunRecord{}
   }
   if has_run {
-    is_subagent = str_eq(run_rec.thread_kind, "subagent")
+    is_subagent = run_rec.thread_kind == "subagent"
     vcs_kind = run_rec.vcs_kind
   }
-  if vcs_kind.len == 0 && cwd.len > 0 && !str_eq(cwd, ".") {
+  if vcs_kind.len == 0 && cwd.len > 0 && cwd != "." {
     vcs_kind = detect_dir_vcs(arena, cwd)
   }
 
@@ -1479,10 +1480,10 @@ fn compose_duet_system_prompt(
   strings.push(&b, build_duet_host_prompt(arena, mode, cwd, vcs_kind, ctx.verify_cmd, is_subagent))
 
   // Layer 2: Auto-inject repo AGENTS.md / CLAUDE.md for providers that don't load it natively
-  needs_rules := str_eq(prov_kind, "openai-http") ||
-    str_eq(prov_kind, "gemini-cli") ||
-    str_eq(prov_kind, "antigravity-cli")
-  if needs_rules && ctx.rules_files.len > 0 && cwd.len > 0 && !str_eq(cwd, ".") {
+  needs_rules := prov_kind == "openai-http" ||
+    prov_kind == "gemini-cli" ||
+    prov_kind == "antigravity-cli"
+  if needs_rules && ctx.rules_files.len > 0 && cwd.len > 0 && cwd != "." {
     rules_path := strings.format(arena, "{}/{}", trim_trailing_slash(cwd), ctx.rules_files[0])
     raw_rules: str = read_text_capped(arena, rules_path, 6 * mem.KiB) catch ""
     trimmed_rules := strings.trim(raw_rules)
@@ -1552,9 +1553,7 @@ fn execute_step_adapter(
   rendered_command: str,
   cwd: str,
 ) StepOutputResult {
-  if str_eq(step.kind, "shell") {
-    return run_shell_step(arena, eng, run_id, step, rendered_command, cwd)
-  }
+  if step.kind == "shell" { return run_shell_step(arena, eng, run_id, step, rendered_command, cwd) }
   prov := find_provider_any(eng, arena, step.provider) catch {
     return StepOutputResult{
       ok: false,
@@ -1562,26 +1561,19 @@ fn execute_step_adapter(
     }
   }
   eff_step := step.*
-  if !str_eq(prov.kind, "mock") {
+  if prov.kind != "mock" {
     eff_step.system = compose_duet_system_prompt(eng, arena, run_id, prov.kind, session_id, mode, step, cwd)
   }
-  out_res := StepOutputResult{ ok: false, error: strings.format(arena, "unsupported provider kind `{}`", prov.kind) }
-  if str_eq(prov.kind, "mock") {
-    out_res = run_mock_adapter(arena, eng, run_id, &eff_step, rendered_prompt)
-  } else if str_eq(prov.kind, "claude-cli") {
-    out_res = run_claude_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "codex-cli") {
-    out_res = run_codex_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "gemini-cli") {
-    out_res = run_gemini_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "antigravity-cli") {
-    out_res = run_antigravity_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "opencode-cli") {
-    out_res = run_opencode_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "pi-cli") {
-    out_res = run_pi_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
-  } else if str_eq(prov.kind, "openai-http") {
-    out_res = run_openai_http_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt)
+  out_res := case prov.kind {
+    "mock" => run_mock_adapter(arena, eng, run_id, &eff_step, rendered_prompt)
+    "claude-cli" => run_claude_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
+    "codex-cli" => run_codex_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
+    "gemini-cli" => run_gemini_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt, cwd)
+    "antigravity-cli" => run_antigravity_adapter(arena, eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
+    "opencode-cli" => run_opencode_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
+    "pi-cli" => run_pi_adapter(arena, eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
+    "openai-http" => run_openai_http_adapter(arena, eng, run_id, &eff_step, &prov, rendered_prompt)
+    _ => StepOutputResult{ ok: false, error: strings.format(arena, "unsupported provider kind `{}`", prov.kind) }
   }
   // Automatically classify usage/rate-limit exhaustion from any adapter output or error text.
   if !out_res.ok && !out_res.rate_limited {

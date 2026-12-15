@@ -19,9 +19,7 @@ fn find_js_runtime(arena: *mem.Arena) str {
 }
 
 fn find_browser_script(arena: *mem.Arena) str {
-  if fs.exists("scripts/duet-browser.mjs") {
-    return "scripts/duet-browser.mjs"
-  }
+  if fs.exists("scripts/duet-browser.mjs") { return "scripts/duet-browser.mjs" }
   cwd := cu_resolve_abs_cwd(arena)
   if cwd.len > 0 {
     p := strings.format(arena, "{}/scripts/duet-browser.mjs", trim_trailing_slash(cwd))
@@ -32,13 +30,9 @@ fn find_browser_script(arena: *mem.Arena) str {
 
 fn run_browser_script(arena: *mem.Arena, extra_args: []str) str {
   rt := find_js_runtime(arena)
-  if rt.len == 0 {
-    return `{"ok":false,"error":"Neither bun nor node found on PATH"}`
-  }
+  if rt.len == 0 { return `{"ok":false,"error":"Neither bun nor node found on PATH"}` }
   script := find_browser_script(arena)
-  if !fs.exists(script) {
-    return `{"ok":false,"error":"scripts/duet-browser.mjs not found"}`
-  }
+  if !fs.exists(script) { return `{"ok":false,"error":"scripts/duet-browser.mjs not found"}` }
   argv_buf: [24]str
   argc: usize = 0
   argv_buf[argc] = rt
@@ -91,7 +85,7 @@ fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPrevi
   if w < 240 { w = 728 }
   if w > 1600 { w = 1600 }
   app_mode := req.appearance
-  if !str_eq(app_mode, "light") { app_mode = "dark" }
+  if app_mode != "light" { app_mode = "dark" }
 
   args: [9]str = [
     "html-preview",
@@ -164,63 +158,71 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
   argv[argc] = cmd
   argc += 1
 
-  if str_eq(cmd, "open") {
-    argv[argc] = "--url"
-    argc += 1
-    argv[argc] = req.url
-    argc += 1
-    argv[argc] = "--out"
-    argc += 1
-    argv[argc] = shot_rel
-    argc += 1
-    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
-  } else if str_eq(cmd, "click") || str_eq(cmd, "fill") {
-    argv[argc] = "--target"
-    argc += 1
-    argv[argc] = req.target
-    argc += 1
-    if str_eq(cmd, "fill") {
-      argv[argc] = "--value"
+  case cmd {
+    "open" => {
+      argv[argc] = "--url"
+      argc += 1
+      argv[argc] = req.url
+      argc += 1
+      argv[argc] = "--out"
+      argc += 1
+      argv[argc] = shot_rel
+      argc += 1
+      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+    }
+    "click", "fill" => {
+      argv[argc] = "--target"
+      argc += 1
+      argv[argc] = req.target
+      argc += 1
+      if cmd == "fill" {
+        argv[argc] = "--value"
+        argc += 1
+        argv[argc] = req.value
+        argc += 1
+      }
+      argv[argc] = "--out"
+      argc += 1
+      argv[argc] = shot_rel
+      argc += 1
+      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+    }
+    "press" => {
+      argv[argc] = "--key"
       argc += 1
       argv[argc] = req.value
       argc += 1
+      argv[argc] = "--out"
+      argc += 1
+      argv[argc] = shot_rel
+      argc += 1
+      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
     }
-    argv[argc] = "--out"
-    argc += 1
-    argv[argc] = shot_rel
-    argc += 1
-    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
-  } else if str_eq(cmd, "press") {
-    argv[argc] = "--key"
-    argc += 1
-    argv[argc] = req.value
-    argc += 1
-    argv[argc] = "--out"
-    argc += 1
-    argv[argc] = shot_rel
-    argc += 1
-    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
-  } else if str_eq(cmd, "evaluate") {
-    argv[argc] = "--expr"
-    argc += 1
-    argv[argc] = req.expression
-    argc += 1
-  } else if str_eq(cmd, "screenshot") {
-    argv[argc] = "--out"
-    argc += 1
-    argv[argc] = shot_rel
-    argc += 1
-    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
-  } else if str_eq(cmd, "inspect_at") {
-    argv[argc] = "--target"
-    argc += 1
-    argv[argc] = req.target
-    argc += 1
-    argv[argc] = "--out"
-    argc += 1
-    argv[argc] = shot_rel
-    argc += 1
-    shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+    "evaluate" => {
+      argv[argc] = "--expr"
+      argc += 1
+      argv[argc] = req.expression
+      argc += 1
+    }
+    "screenshot" => {
+      argv[argc] = "--out"
+      argc += 1
+      argv[argc] = shot_rel
+      argc += 1
+      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+    }
+    "inspect_at" => {
+      argv[argc] = "--target"
+      argc += 1
+      argv[argc] = req.target
+      argc += 1
+      argv[argc] = "--out"
+      argc += 1
+      argv[argc] = shot_rel
+      argc += 1
+      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+    }
+    _ => {}
   }
 
   raw := run_browser_script(arena, argv[..argc])

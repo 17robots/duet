@@ -26,7 +26,7 @@ fn resolve_dcf_file(arena: *mem.Arena, file_path: str, schema_path: str) DcfReso
   }
   argv: [6]str = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
   env := inherit_environment(tmp)
-  cap := process.capture(
+  cap := process.capture_text(
     tmp,
     dcf_bin,
     argv[..],
@@ -36,23 +36,21 @@ fn resolve_dcf_file(arena: *mem.Arena, file_path: str, schema_path: str) DcfReso
     return DcfResolveResult{ ok: false, error: strings.format(arena, "failed to invoke dcf: {}", err) }
   }
   if cap.exit.code != 0 || cap.exit.signal != 0 {
-    msg := strings.trim(strings.from_bytes(cap.errors))
+    msg := strings.trim(cap.errors)
     if msg.len == 0 {
-      msg = strings.trim(strings.from_bytes(cap.output))
+      msg = strings.trim(cap.output)
     }
     if msg.len == 0 {
       msg = "dcf validation failed"
     }
     return DcfResolveResult{ ok: false, error: strings.clone(arena, msg) }
   }
-  return DcfResolveResult{ ok: true, json_text: strings.clone(arena, strings.from_bytes(cap.output)) }
+  return DcfResolveResult{ ok: true, json_text: strings.clone(arena, cap.output) }
 }
 
 fn load_config(arena: *mem.Arena, config_path: str, schema_path: str) DuetConfig!io.IoErr {
   resolved := resolve_dcf_file(arena, config_path, schema_path)
-  if !resolved.ok {
-    fail .InvalidInput
-  }
+  if !resolved.ok { fail .InvalidInput }
   cfg := json.unmarshal<DuetConfig>(arena, resolved.json_text) catch {
     fail .InvalidInput
   }
@@ -138,7 +136,7 @@ fn save_workflow_file(arena: *mem.Arena, dir_path: str, schema_path: str, req: S
   }
   // If renamed from an existing file inside dir_path, remove the old file safely
   orig := strings.trim(req.original_file)
-  if orig.len > 0 && !str_eq(orig, out_path) && strings.starts_with(orig, dir_path) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
+  if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_path) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
     fs.remove(orig) catch {}
   }
   loaded := load_workflow_file(arena, out_path, schema_path)
@@ -237,9 +235,7 @@ fn find_workflow_by_name_cached(eng: *Engine, arena: *mem.Arena, name: str) Work
   }
   all := list_workflows_cached(eng, arena)
   for item in all {
-    if item.valid && str_eq(item.workflow.name, name) {
-      return item.workflow
-    }
+    if item.valid && item.workflow.name == name { return item.workflow }
   }
   fail .NotFound
 }
@@ -252,9 +248,7 @@ fn find_workflow_by_name(arena: *mem.Arena, dir_path: str, schema_path: str, nam
   }
   all := list_workflows(arena, dir_path, schema_path)
   for item in all {
-    if item.valid && str_eq(item.workflow.name, name) {
-      return item.workflow
-    }
+    if item.valid && item.workflow.name == name { return item.workflow }
   }
   fail .NotFound
 }
@@ -265,9 +259,7 @@ fn find_provider(cfg: *const DuetConfig, id: str) ProviderConfig!io.IoErr {
     target = cfg.default_provider
   }
   for item in cfg.providers {
-    if str_eq(item.id, target) {
-      return item
-    }
+    if item.id == target { return item }
   }
   fail .NotFound
 }
@@ -354,10 +346,8 @@ fn serialize_duet_config(arena: *mem.Arena, cfg: *const DuetConfig) str {
 fn resolve_cli_provider_bin(arena: *mem.Arena, kind: str, cmd_in: str, fallback_id: str) str {
   cmd := cmd_in
   if cmd.len == 0 { cmd = fallback_id }
-  if strings.contains(cmd, "/") && fs.exists(cmd) {
-    return cmd
-  }
-  if str_eq(kind, "antigravity-cli") && (str_eq(cmd, "agy") || str_eq(cmd, "antigravity")) {
+  if strings.contains(cmd, "/") && fs.exists(cmd) { return cmd }
+  if kind == "antigravity-cli" && (cmd == "agy" || cmd == "antigravity") {
     return discover_antigravity_binary(arena)
   }
   return discover_binary(arena, cmd)
@@ -366,27 +356,27 @@ fn resolve_cli_provider_bin(arena: *mem.Arena, kind: str, cmd_in: str, fallback_
 fn provider_login_cmd(arena: *mem.Arena, kind: str, bin_path: str, cmd_in: str) str {
   exe := bin_path
   if exe.len == 0 { exe = cmd_in }
-  if str_eq(kind, "claude-cli") {
+  if kind == "claude-cli" {
     if exe.len == 0 { exe = "claude" }
     return strings.format(arena, "{} auth login", exe)
   }
-  if str_eq(kind, "codex-cli") {
+  if kind == "codex-cli" {
     if exe.len == 0 { exe = "codex" }
     return strings.format(arena, "{} login", exe)
   }
-  if str_eq(kind, "gemini-cli") {
+  if kind == "gemini-cli" {
     if exe.len == 0 { exe = "gemini" }
     return exe
   }
-  if str_eq(kind, "antigravity-cli") {
+  if kind == "antigravity-cli" {
     if exe.len == 0 { exe = "agy" }
     return strings.format(arena, "{} login", exe)
   }
-  if str_eq(kind, "opencode-cli") {
+  if kind == "opencode-cli" {
     if exe.len == 0 { exe = "opencode" }
     return strings.format(arena, "{} auth login", exe)
   }
-  if str_eq(kind, "pi-cli") {
+  if kind == "pi-cli" {
     if exe.len == 0 { exe = "pi" }
     return strings.format(arena, "{} auth", exe)
   }
@@ -400,63 +390,63 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
     detail: str = ""
     auth_status: str = ""
     login_cmd: str = ""
-    if str_eq(item.kind, "mock") {
-      available = true
-      auth_status = "local"
-      detail = "Built-in zero-cost simulator"
-    } else if str_eq(item.kind, "claude-cli") ||
-      str_eq(item.kind, "codex-cli") ||
-      str_eq(item.kind, "gemini-cli") ||
-      str_eq(item.kind, "antigravity-cli") ||
-      str_eq(item.kind, "opencode-cli") ||
-      str_eq(item.kind, "pi-cli")
-    {
-      found := resolve_cli_provider_bin(arena, item.kind, item.command, item.id)
-      login_cmd = provider_login_cmd(arena, item.kind, found, item.command)
-      probe_id := item.id
-      if str_eq(item.kind, "claude-cli") { probe_id = "claude" }
-      else if str_eq(item.kind, "codex-cli") { probe_id = "codex" }
-      else if str_eq(item.kind, "gemini-cli") { probe_id = "gemini" }
-      else if str_eq(item.kind, "antigravity-cli") { probe_id = "antigravity" }
-      else if str_eq(item.kind, "opencode-cli") { probe_id = "opencode" }
-      else if str_eq(item.kind, "pi-cli") { probe_id = "pi" }
-      probe := check_tool_auth(arena, probe_id, found.len > 0, found)
-      auth_status = probe.status
-      if found.len > 0 {
+    case item.kind {
+      "mock" => {
         available = true
-        detail = found
-      } else {
-        available = false
-        cmd_disp := item.command
-        if cmd_disp.len == 0 { cmd_disp = item.id }
-        detail = strings.format(arena, "`{}` not found on PATH", cmd_disp)
+        auth_status = "local"
+        detail = "Built-in zero-cost simulator"
       }
-    } else if str_eq(item.kind, "openai-http") {
-      if item.api_key_env.len > 0 {
-        key := process.environment_or(arena, item.api_key_env, "")
-        if key.len > 0 {
+      "claude-cli", "codex-cli", "gemini-cli", "antigravity-cli", "opencode-cli", "pi-cli" => {
+        found := resolve_cli_provider_bin(arena, item.kind, item.command, item.id)
+        login_cmd = provider_login_cmd(arena, item.kind, found, item.command)
+        probe_id := case item.kind {
+          "claude-cli" => "claude"
+          "codex-cli" => "codex"
+          "gemini-cli" => "gemini"
+          "antigravity-cli" => "antigravity"
+          "opencode-cli" => "opencode"
+          "pi-cli" => "pi"
+          _ => item.id
+        }
+        probe := check_tool_auth(arena, probe_id, found.len > 0, found)
+        auth_status = probe.status
+        if found.len > 0 {
           available = true
-          auth_status = "api_key"
-          detail = strings.format(arena, "API key via ${}", item.api_key_env)
+          detail = found
+        } else {
+          available = false
+          cmd_disp := if item.command.len == 0 { item.id } else { item.command }
+          detail = strings.format(arena, "`{}` not found on PATH", cmd_disp)
+        }
+      }
+      "openai-http" => {
+        if item.api_key_env.len > 0 {
+          key := process.environment_or(arena, item.api_key_env, "")
+          if key.len > 0 {
+            available = true
+            auth_status = "api_key"
+            detail = strings.format(arena, "API key via ${}", item.api_key_env)
+          } else {
+            available = false
+            auth_status = "not_logged_in"
+            detail = strings.format(arena, "Set ${} to enable", item.api_key_env)
+          }
+        } else if probe_http_endpoint(arena, item.endpoint) {
+          available = true
+          auth_status = "local"
+          detail = item.endpoint
         } else {
           available = false
           auth_status = "not_logged_in"
-          detail = strings.format(arena, "Set ${} to enable", item.api_key_env)
-        }
-      } else if probe_http_endpoint(arena, item.endpoint) {
-        available = true
-        auth_status = "local"
-        detail = item.endpoint
-      } else {
-        available = false
-        auth_status = "not_logged_in"
-        detail = strings.format(arena, "Not listening at {}", item.endpoint)
-        if strings.contains(item.endpoint, "11434") {
-          login_cmd = "ollama serve"
+          detail = strings.format(arena, "Not listening at {}", item.endpoint)
+          if strings.contains(item.endpoint, "11434") {
+            login_cmd = "ollama serve"
+          }
         }
       }
-    } else {
-      detail = "Unknown provider kind"
+      _ => {
+        detail = "Unknown provider kind"
+      }
     }
     out[i] = ProviderStatus{
       id: item.id,

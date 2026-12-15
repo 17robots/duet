@@ -124,12 +124,10 @@ fn create_isolated_workspace(
   vcs_preferred: str,
   base_ref: str,
 ) WorktreeInfo {
-  if !str_eq(vcs_preferred, "git") {
+  if vcs_preferred != "git" {
     root := detect_jj_root(arena, repo_dir)
-    if root.len > 0 {
-      return create_jj_workspace(arena, root, run_id, base_ref)
-    }
-    if str_eq(vcs_preferred, "jj") {
+    if root.len > 0 { return create_jj_workspace(arena, root, run_id, base_ref) }
+    if vcs_preferred == "jj" {
       return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
     }
   }
@@ -148,9 +146,7 @@ fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: str) str {
   if root.len > 0 {
     args: [2]str = ["diff", "--git"]
     d := run_jj_capture(arena, cwd, args[..])
-    if d.len > 32768 {
-      return strings.format(arena, "{}\n... (diff truncated)", d[..32768])
-    }
+    if d.len > 32768 { return strings.format(arena, "{}\n... (diff truncated)", d[..32768]) }
     return d
   }
   return capture_git_diff_snapshot(arena, cwd)
@@ -190,7 +186,7 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
   jj_v := detect_tool_version(arena, "jj")
   git_v := detect_tool_version(arena, "git")
   git_args: [2]str = ["rev-parse", "--is-inside-work-tree"]
-  is_git := str_eq(strings.trim(run_git_capture(arena, dir, git_args[..])), "true")
+  is_git := strings.trim(run_git_capture(arena, dir, git_args[..])) == "true"
 
   root := detect_jj_root(arena, dir)
   if root.len == 0 {
@@ -236,7 +232,7 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
     when := next_tab_field(line, &fpos)
     desc := ""
     if fpos < line.len { desc = strings.trim(line[fpos..]) }
-    is_wc := str_eq(wc_s, "true")
+    is_wc := wc_s == "true"
     if is_wc { cur_change_id = cid }
 
     changes_buf[change_cnt] = JjChangeInfo{
@@ -244,8 +240,8 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
       commit_id: commit,
       bookmarks: strings.trim(bm),
       description: desc,
-      empty: str_eq(empty_s, "true"),
-      conflict: str_eq(conflict_s, "true"),
+      empty: empty_s == "true",
+      conflict: conflict_s == "true",
       working_copy: is_wc,
       author: author,
       when: when,
@@ -301,7 +297,7 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
 fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionResponse {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
-  if str_eq(req.action, "new") {
+  if req.action == "new" {
     if req.rev.len > 0 {
       args: [2]str = ["new", req.rev]
       cap := run_jj_raw(arena, dir, args[..]) catch err {
@@ -315,7 +311,7 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if str_eq(req.action, "describe") {
+  if req.action == "describe" {
     rev := req.rev
     if rev.len == 0 { rev = "@" }
     args: [5]str = ["describe", "-r", rev, "-m", req.message]
@@ -324,21 +320,21 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if str_eq(req.action, "squash") {
+  if req.action == "squash" {
     args: [1]str = ["squash"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj squash failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if str_eq(req.action, "undo") {
+  if req.action == "undo" {
     args: [1]str = ["undo"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj undo failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if str_eq(req.action, "git_push") {
+  if req.action == "git_push" {
     args: [2]str = ["git", "push"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj git push failed: {}", err) }
@@ -354,7 +350,7 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
 fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) ConnectionTestResponse {
   t0 := unix_ms()
 
-  if str_eq(conn.kind, "provider") {
+  if conn.kind == "provider" {
     if conn.command.len > 0 {
       ver := detect_tool_version(arena, conn.command)
       dt := unix_ms() - t0
@@ -413,7 +409,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     return ConnectionTestResponse{ ok: false, status: "error", detail: "no command or endpoint configured", latency_ms: 0 }
   }
 
-  if str_eq(conn.kind, "mcp") {
+  if conn.kind == "mcp" {
     if conn.command.len > 0 {
       found := process.find_executable(arena, conn.command) catch ""
       dt := unix_ms() - t0
@@ -448,7 +444,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     return ConnectionTestResponse{ ok: false, status: "error", detail: "configure stdio command or HTTP URL", latency_ms: 0 }
   }
 
-  if str_eq(conn.kind, "remote") {
+  if conn.kind == "remote" {
     if conn.target.len > 0 {
       ssh_bin := process.find_executable(arena, "ssh") catch ""
       if ssh_bin.len == 0 {
@@ -526,7 +522,7 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
   mcp_count: usize = 0
   if duet_bin.len > 0 { mcp_count += 1 }
   for c in conns {
-    if c.enabled && str_eq(c.kind, "mcp") { mcp_count += 1 }
+    if c.enabled && c.kind == "mcp" { mcp_count += 1 }
   }
   if mcp_count == 0 { return "" }
 
@@ -541,7 +537,7 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
     strings.push(&b, `,"args":["mcp"]}`)
   }
   for c in conns {
-    if !c.enabled || !str_eq(c.kind, "mcp") { continue }
+    if !c.enabled || c.kind != "mcp" { continue }
     if !first { strings.push(&b, ",") }
     first = false
     name_json := marshal_json_str(arena, c.name, `"mcp"`)
@@ -591,14 +587,11 @@ fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: str) ProviderConfig!io
   if has_cfg { return found }
   conns := list_connections(eng, arena)
   for c in conns {
-    if !c.enabled || !str_eq(c.kind, "provider") { continue }
-    if str_eq(c.id, id) || str_eq(c.name, id) {
+    if !c.enabled || c.kind != "provider" { continue }
+    if c.id == id || c.name == id {
       pkind: str = "openai-http"
       if c.command.len > 0 {
-        if strings.contains(c.command, "claude") { pkind = "claude-cli" }
-        else if strings.contains(c.command, "codex") { pkind = "codex-cli" }
-        else if strings.contains(c.command, "gemini") { pkind = "gemini-cli" }
-        else if strings.contains(c.command, "agy") || strings.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
+        if strings.contains(c.command, "claude") { pkind = "claude-cli" } else if strings.contains(c.command, "codex") { pkind = "codex-cli" } else if strings.contains(c.command, "gemini") { pkind = "gemini-cli" } else if strings.contains(c.command, "agy") || strings.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
       }
       empty_args: []str
       return ProviderConfig{
@@ -621,7 +614,7 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
   conns := list_connections(eng, arena)
   extra_cnt: usize = 0
   for c in conns {
-    if c.enabled && str_eq(c.kind, "provider") { extra_cnt += 1 }
+    if c.enabled && c.kind == "provider" { extra_cnt += 1 }
   }
   if extra_cnt == 0 { return base }
   out := mem.push_array<ProviderStatus>(arena, base.len + extra_cnt)
@@ -631,7 +624,7 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
     idx += 1
   }
   for c in conns {
-    if !c.enabled || !str_eq(c.kind, "provider") { continue }
+    if !c.enabled || c.kind != "provider" { continue }
     pkind: str = "openai-http"
     if c.command.len > 0 { pkind = "custom-cli" }
     avail := true
@@ -639,7 +632,7 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
     if det.len == 0 {
       if c.endpoint.len > 0 { det = c.endpoint } else { det = c.command }
     }
-    if str_eq(c.status, "error") { avail = false }
+    if c.status == "error" { avail = false }
     auth_st: str = "not_logged_in"
     if avail { auth_st = "ready" }
     out[idx] = ProviderStatus{
@@ -762,7 +755,7 @@ fn get_vcs_ship_status(arena: *mem.Arena, cwd: str) VcsShipStatusResponse {
     res.diff_stat = strings.trim(run_jj_capture(arena, dir, stat_args[..]))
   } else {
     g_chk: [2]str = ["rev-parse", "--is-inside-work-tree"]
-    if str_eq(strings.trim(run_git_capture(arena, dir, g_chk[..])), "true") {
+    if strings.trim(run_git_capture(arena, dir, g_chk[..])) == "true" {
       res.is_repo = true
       res.vcs_kind = "git"
       br_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
@@ -815,9 +808,7 @@ fn run_vcs_commit(arena: *mem.Arena, cwd: str, message: str) VcsCommitResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
   msg := strings.trim(message)
-  if msg.len == 0 {
-    return VcsCommitResponse{ ok: false, error: "Commit message is required" }
-  }
+  if msg.len == 0 { return VcsCommitResponse{ ok: false, error: "Commit message is required" } }
 
   jj_root := detect_jj_root(arena, dir)
   if jj_root.len > 0 {
@@ -862,9 +853,7 @@ fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCre
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   title := strings.trim(req.title)
-  if title.len == 0 {
-    return VcsPrCreateResponse{ ok: false, error: "PR title is required" }
-  }
+  if title.len == 0 { return VcsPrCreateResponse{ ok: false, error: "PR title is required" } }
   gh_bin := process.find_executable(arena, "gh") catch ""
   if gh_bin.len == 0 {
     return VcsPrCreateResponse{ ok: false, error: "GitHub CLI (gh) not found on PATH" }
@@ -961,7 +950,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
     if strings.ends_with(base, "/") { base = base[..base.len - 1] }
     post_url := strings.format(arena, "{}/api/runs", base)
     cwd_val := conn.scope
-    if cwd_val.len == 0 || str_eq(cwd_val, "global") { cwd_val = "." }
+    if cwd_val.len == 0 || cwd_val == "global" { cwd_val = "." }
     payload := CreateRunRequest{
       workspace: run.workspace,
       workflow: "quick",
@@ -976,7 +965,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
     hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 10 * time.Second }
     defer http.pool_close(&pool)
-    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], #cast([]const u8, body), 2) catch err {
+    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], body, 2) catch err {
       return HandoffRunResponse{
         ok: false,
         mode: "peer",
@@ -1007,7 +996,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
 
   if conn.target.len > 0 {
     rem_cwd := conn.scope
-    if rem_cwd.len == 0 || str_eq(rem_cwd, "global") { rem_cwd = "~" }
+    if rem_cwd.len == 0 || rem_cwd == "global" { rem_cwd = "~" }
     emit_event(eng, run.id, "", "info", strings.format(arena, "Opened SSH handoff to {} ({})", conn.name, conn.target))
     return HandoffRunResponse{
       ok: true,

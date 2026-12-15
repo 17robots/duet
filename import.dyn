@@ -31,7 +31,7 @@ struct ImportedTurn {
 fn open_external_sqlite_ro(path: str) sqlite.Database!io.IoErr {
   if !fs.exists(path) { fail .NotFound }
   path_buf: [1024]u8
-  cpath := try c_ffi.string_into(path_buf[..], #cast([]const u8, path))
+  cpath := try c_ffi.string_into(path_buf[..], path)
   db: rawptr = nil
   code := import_sqlite_open_v2(cpath, &db, 1, nil)
   if code != 0 {
@@ -113,9 +113,7 @@ fn fnv1a64_hex(arena: *mem.Arena, data: str) str {
 fn copy_local_image_to_uploads(arena: *mem.Arena, src_path: str, dest_fname: str) str {
   if src_path.len == 0 || dest_fname.len == 0 { return "" }
   rel_path := strings.format(arena, ".duet/uploads/{}", dest_fname)
-  if fs.exists(rel_path) {
-    return dest_fname
-  }
+  if fs.exists(rel_path) { return dest_fname }
   if !fs.exists(src_path) { return "" }
   fs.make_directory_all(".duet/uploads") catch {}
   tmp := mem.arena_alloc(0)
@@ -177,7 +175,7 @@ fn extract_t3_attachment_markers(arena: *mem.Arena, home: str, attachments_json:
     att_type := json_str(item, "type")
     att_mime := json_str(item, "mimeType")
     att_name := json_str(item, "name")
-    is_img := str_eq(att_type, "image") || strings.starts_with(att_mime, "image/") || is_image_ext(att_name)
+    is_img := att_type == "image" || strings.starts_with(att_mime, "image/") || is_image_ext(att_name)
     if !is_img { continue }
 
     pref_ext := image_ext_from_mime(att_mime)
@@ -279,9 +277,7 @@ fn parse_iso_ms(s: str) i64 {
   hh := parse_uint_slice(s[11..13])
   mm := parse_uint_slice(s[14..16])
   ss := parse_uint_slice(s[17..19])
-  if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || mm < 0 || ss < 0 {
-    return 0
-  }
+  if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || mm < 0 || ss < 0 { return 0 }
   // Howard Hinnant's civil_from_days inverse algorithm (days since 1970-01-01).
   yr := y
   if m <= 2 { yr -= 1 }
@@ -315,15 +311,11 @@ fn map_external_provider(eng: *Engine, raw_provider: str, raw_model: str) str {
   if contains_ascii_ci(raw_provider, "codex") || contains_ascii_ci(raw_provider, "openai") || contains_ascii_ci(raw_model, "gpt-") || contains_ascii_ci(raw_model, "codex") {
     return "codex"
   }
-  if contains_ascii_ci(raw_provider, "antigravity") {
-    return "antigravity"
-  }
+  if contains_ascii_ci(raw_provider, "antigravity") { return "antigravity" }
   if contains_ascii_ci(raw_provider, "gemini") || contains_ascii_ci(raw_provider, "google") || contains_ascii_ci(raw_model, "gemini") {
     return "gemini"
   }
-  if eng.config.default_provider.len > 0 {
-    return eng.config.default_provider
-  }
+  if eng.config.default_provider.len > 0 { return eng.config.default_provider }
   return "claude"
 }
 
@@ -416,11 +408,9 @@ fn push_import_project(
 ) {
   if count.* >= out.len { return }
   clean := trim_trailing_slash(strings.trim(raw_path))
-  if clean.len == 0 || str_eq(clean, ".") || str_eq(clean, "/") { return }
+  if clean.len == 0 || clean == "." || clean == "/" { return }
   for i in 0..count.* {
-    if str_eq(out[i].source, source) && str_eq(out[i].path, clean) {
-      return
-    }
+    if out[i].source == source && out[i].path == clean { return }
   }
   name := strings.trim(raw_name)
   if name.len == 0 { name = path_basename(clean) }
@@ -452,9 +442,7 @@ fn push_import_mcp(
   if count.* >= out.len || name.len == 0 { return }
   if command.len == 0 && endpoint.len == 0 { return }
   for i in 0..count.* {
-    if str_eq(out[i].source, source) && str_eq(out[i].name, name) {
-      return
-    }
+    if out[i].source == source && out[i].name == name { return }
   }
   sc := scope
   if sc.len == 0 { sc = "global" }
@@ -765,7 +753,7 @@ fn scan_t3_code(
     archived_at_str := sq_text(arena, &stmt, 13)
     if msg_cnt <= 0 { continue }
 
-    is_settled := str_eq(settled_ov, "settled") ||
+    is_settled := settled_ov == "settled" ||
       archived_at_str.len > 0 ||
       (settled_at_str.len > 0 && unsettled_at_str.len == 0)
 
@@ -773,11 +761,11 @@ fn scan_t3_code(
     if !is_v2_schema { model = parse_t3_model_name(arena, model_raw) }
     mapped_prov := map_external_provider(eng, prov_name, model)
     sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-    if str_eq(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+    if mapped_prov == "antigravity" && !antigravity_cli_has_conversation(arena, sid) {
       sid = ""
     }
     // Mark resumable for CLI providers that natively support resuming by session/conversation ID
-    resumable := sid.len > 0 && (str_eq(mapped_prov, "claude") || str_eq(mapped_prov, "codex") || str_eq(mapped_prov, "antigravity"))
+    resumable := sid.len > 0 && (mapped_prov == "claude" || mapped_prov == "codex" || mapped_prov == "antigravity")
     ext_ref := strings.format(arena, "t3code:{}", tid)
     already := has_imported_external_ref_db(eng, ext_ref, "")
 
@@ -827,8 +815,8 @@ fn compute_t3_settled(
   deleted_at_str: str,
 ) bool {
   if deleted_at_str.len > 0 || archived_at_str.len > 0 { return true }
-  if str_eq(settled_ov, "settled") { return true }
-  if str_eq(settled_ov, "active") || str_eq(settled_ov, "unsettled") { return false }
+  if settled_ov == "settled" { return true }
+  if settled_ov == "active" || settled_ov == "unsettled" { return false }
   if settled_at_str.len == 0 { return false }
   if unsettled_at_str.len == 0 { return true }
   return parse_iso_ms(settled_at_str) > parse_iso_ms(unsettled_at_str)
@@ -954,10 +942,10 @@ fn load_t3_thread_turns_with_db(
   if !found_v2 { model = parse_t3_model_name(arena, model_raw) }
   mapped_prov := map_external_provider(eng, prov_name, model)
   sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-  if str_eq(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+  if mapped_prov == "antigravity" && !antigravity_cli_has_conversation(arena, sid) {
     sid = ""
   }
-  if !str_eq(mapped_prov, "claude") && !str_eq(mapped_prov, "codex") && !str_eq(mapped_prov, "antigravity") {
+  if mapped_prov != "claude" && mapped_prov != "codex" && mapped_prov != "antigravity" {
     sid = ""
   }
   out_title.* = normalize_text_snippet(arena, raw_title, 72)
@@ -1022,16 +1010,16 @@ fn load_t3_thread_turns_with_db(
     msg_run_id := sq_text(arena, &q_stmt, 4)
     txt := strip_leading_wrapper_blocks(raw_txt)
     att_markers: str = ""
-    if str_eq(role, "user") {
+    if role == "user" {
       txt = strip_t3_context_images(arena, txt)
       att_markers = extract_t3_attachment_markers(arena, home, att_json)
     }
     if txt.len == 0 && att_markers.len == 0 { continue }
 
-    if str_eq(role, "user") {
+    if role == "user" {
       // T3 Code provider-native subagents write both a prompt message and a step:0:user
       // transcript message with identical text; skip consecutive duplicate user prompts.
-      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && str_eq(txt, strings.text(&cur_user)) {
+      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && txt == strings.text(&cur_user) {
         if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
         if ts > cur_finished { cur_finished = ts }
         continue
@@ -1060,7 +1048,7 @@ fn load_t3_thread_turns_with_db(
       if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
-    } else if str_eq(role, "assistant") {
+    } else if role == "assistant" {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
       if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
@@ -1110,9 +1098,9 @@ fn load_t3_thread_turns_with_db(
           latest_rid := sq_text(arena, &r_stmt, 0)
           latest_st := sq_text(arena, &r_stmt, 1)
           latest_req_ms := parse_iso_ms(sq_text(arena, &r_stmt, 2))
-          if str_eq(latest_st, "running") || str_eq(latest_st, "queued") {
+          if latest_st == "running" || latest_st == "queued" {
             last_idx := t_cnt - 1
-            if turns[last_idx].t3_run_id.len == 0 || str_eq(turns[last_idx].t3_run_id, latest_rid) || turns[last_idx].assistant_text.len == 0 {
+            if turns[last_idx].t3_run_id.len == 0 || turns[last_idx].t3_run_id == latest_rid || turns[last_idx].assistant_text.len == 0 {
               turns[last_idx].t3_run_id = latest_rid
               turns[last_idx].is_running = true
               turns[last_idx].finished_at = 0
@@ -1163,7 +1151,7 @@ fn load_t3_thread_turns_with_db(
             n_start := parse_iso_ms(sq_text(arena, &n_stmt, 1))
             n_done := parse_iso_ms(sq_text(arena, &n_stmt, 2))
             last_idx := t_cnt - 1
-            if str_eq(n_st, "running") {
+            if n_st == "running" {
               turns[last_idx].is_running = true
               turns[last_idx].finished_at = 0
               if n_start > 0 && turns[last_idx].started_at == 0 {
@@ -1190,9 +1178,7 @@ fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: us
     for j in 0..idx {
       if turns[j].started_at == t.started_at { dup += 1 }
     }
-    if dup == 0 {
-      return strings.format(arena, "step-t{}", t.started_at)
-    }
+    if dup == 0 { return strings.format(arena, "step-t{}", t.started_at) }
     return strings.format(arena, "step-t{}-{}", t.started_at, dup)
   }
   return strings.format(arena, "step-{}", idx + 1)
@@ -1319,16 +1305,14 @@ fn load_t3_activities_with_db(
       j := turns.len
       for j > 0 {
         j -= 1
-        if str_eq(turns[j].t3_run_id, item_rid) {
+        if turns[j].t3_run_id == item_rid {
           matched_idx = #cast(i64, j)
           break
         }
       }
     }
     if matched_idx < 0 && turns.len > 0 {
-      if earliest_turn_ts > 0 && ts > 0 && ts + 5000 < earliest_turn_ts {
-        continue
-      }
+      if earliest_turn_ts > 0 && ts > 0 && ts + 5000 < earliest_turn_ts { continue }
       matched_idx = 0
       j := turns.len
       for j > 0 {
@@ -1343,10 +1327,10 @@ fn load_t3_activities_with_db(
 
     kind: str = "tool"
     ev_text: str = ""
-    if str_eq(item_type, "reasoning") {
+    if item_type == "reasoning" {
       kind = "thought"
       ev_text = truncate_utf8_bytes(p_text, 2400)
-    } else if str_eq(item_type, "command_execution") {
+    } else if item_type == "command_execution" {
       kind = "command"
       if p_input.len > 0 {
         ev_text = p_input
@@ -1371,7 +1355,7 @@ fn load_t3_activities_with_db(
           cnt += 1
         }
       }
-    } else if str_eq(item_type, "dynamic_tool") &&
+    } else if item_type == "dynamic_tool" &&
       (strings.contains(p_tool, "link_pull_request") || strings.contains(p_tool, "pull_request_create")) &&
       (strings.contains(p_output, "/pull/") || strings.contains(p_input, "/pull/")) {
       pr_u := extract_first_github_pr_url(arena, p_output)
@@ -1383,7 +1367,7 @@ fn load_t3_activities_with_db(
         kind = "tool"
         ev_text = p_tool
       }
-    } else if str_eq(item_type, "web_search") {
+    } else if item_type == "web_search" {
       kind = "tool"
       if p_query.len > 0 {
         ev_text = strings.format(arena, "Search: {}", truncate_utf8_bytes(p_query, 200))
@@ -1394,7 +1378,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = "Web search"
       }
-    } else if str_eq(item_type, "file_change") {
+    } else if item_type == "file_change" {
       kind = "tool"
       if p_path.len > 0 {
         ev_text = strings.format(arena, "Edit {}", truncate_utf8_bytes(p_path, 200))
@@ -1403,7 +1387,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = "Changed files"
       }
-    } else if str_eq(item_type, "dynamic_tool") && strings.contains(p_tool, "html_render") && p_output.len > 0 {
+    } else if item_type == "dynamic_tool" && strings.contains(p_tool, "html_render") && p_output.len > 0 {
       // Import T3 Code html_render attachments into native Duet interactive HTML cards
       out_val := json.parse(arena, p_output) catch nil
       hr := json.object_get(out_val, "htmlRender")
@@ -1440,7 +1424,7 @@ fn load_t3_activities_with_db(
         kind = "tool"
         ev_text = p_tool
       }
-    } else if str_eq(item_type, "todo_list") && p_steps.len > 2 {
+    } else if item_type == "todo_list" && p_steps.len > 2 {
       kind = "tasks"
       ev_text = p_steps
     } else {
@@ -1452,7 +1436,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = item_type
       }
-      if str_eq(item_status, "running") && !strings.starts_with(ev_text, "Running") {
+      if item_status == "running" && !strings.starts_with(ev_text, "Running") {
         ev_text = strings.format(arena, "{}…", ev_text)
       }
       ev_text = truncate_utf8_bytes(ev_text, 240)
@@ -1541,8 +1525,8 @@ fn load_t3_prompts_with_db(
     raw_label := strings.trim(sq_text(arena, &stmt, 11))
     raw_reason := strings.trim(sq_text(arena, &stmt, 12))
 
-    is_pending := str_eq(rr_st, "pending") || str_eq(ti_st, "waiting") || str_eq(ti_st, "pending")
-    is_dismissed := str_eq(rr_st, "cancelled") || str_eq(rr_st, "rejected") || str_eq(ti_st, "cancelled") || str_eq(ti_st, "failed")
+    is_pending := rr_st == "pending" || ti_st == "waiting" || ti_st == "pending"
+    is_dismissed := rr_st == "cancelled" || rr_st == "rejected" || ti_st == "cancelled" || ti_st == "failed"
 
     // Map strictly to the turn that issued this prompt.
     // Only fall back to the latest turn for actively pending prompts so older historical
@@ -1552,7 +1536,7 @@ fn load_t3_prompts_with_db(
       j := turns.len
       for j > 0 {
         j -= 1
-        if str_eq(turns[j].t3_run_id, item_rid) {
+        if turns[j].t3_run_id == item_rid {
           matched_idx = #cast(i64, j)
           break
         }
@@ -1590,7 +1574,7 @@ fn load_t3_prompts_with_db(
       status = "dismissed"
     }
 
-    is_secret := str_eq(item_type, "secret_request")
+    is_secret := item_type == "secret_request"
     spec_json: str = ""
     resp_json: str = ""
     title := raw_title
@@ -1602,7 +1586,7 @@ fn load_t3_prompts_with_db(
       desc = raw_reason
       q_esc := marshal_json_str(arena, title, `"Secret Input"`)
       spec_json = strings.format(arena, `{{"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{}}}]}}`, q_esc)
-      if str_eq(status, "answered") {
+      if status == "answered" {
         resp_json = `{"redacted":true}`
       }
     } else {
@@ -1618,7 +1602,7 @@ fn load_t3_prompts_with_db(
 
     if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
     ans_ts := completed_ms
-    if str_eq(status, "pending") { ans_ts = 0 }
+    if status == "pending" { ans_ts = 0 }
 
     out[cnt] = RunPromptRecord{
       id: pid,
@@ -1652,9 +1636,7 @@ fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: str) i64 {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, thread_id) catch { return 0 }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sqlite.integer(&stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sqlite.integer(&stmt, 0) }
   return 0
 }
 
@@ -1662,16 +1644,14 @@ fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: str) i64 {
 // 2. CLAUDE CODE SCANNER & IMPORTER (~/.claude, ~/.claude.json)
 // ============================================================
 fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) str {
-  if json.is_string(content) {
-    return strings.clone(arena, content.text)
-  }
+  if json.is_string(content) { return strings.clone(arena, content.text) }
   if json.is_array(content) {
     b := strings.make_builder(arena, 256)
     n := json.count(content)
     for i in 0..n {
       item := json.at(content, i)
       t := json_str(item, "type")
-      if str_eq(t, "text") {
+      if t == "text" {
         txt := json_str(item, "text")
         if txt.len > 0 {
           if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
@@ -1737,7 +1717,7 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: str) ClaudeSessionMet
     }
 
     typ := json_str(root, "type")
-    if str_eq(typ, "user") {
+    if typ == "user" {
       msg := json.object_get(root, "message")
       txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
       clean := strip_leading_wrapper_blocks(txt)
@@ -1750,10 +1730,10 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: str) ClaudeSessionMet
           }
         }
       }
-    } else if str_eq(typ, "assistant") {
+    } else if typ == "assistant" {
       msg := json.object_get(root, "message")
       m := json_str(msg, "model")
-      if m.len > 0 && !str_eq(m, "<synthetic>") {
+      if m.len > 0 && m != "<synthetic>" {
         model = strings.clone(arena, m)
       }
       txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
@@ -1763,13 +1743,9 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: str) ClaudeSessionMet
     }
   }
 
-  if sid.len == 0 || msg_cnt == 0 {
-    return ClaudeSessionMeta{}
-  }
+  if sid.len == 0 || msg_cnt == 0 { return ClaudeSessionMeta{} }
   // Skip internal T3 Code delegated subagent transcripts so they don't clutter top-level chats
-  if strings.starts_with(title, "[T3 Code: the agent in T3 thread") {
-    return ClaudeSessionMeta{}
-  }
+  if strings.starts_with(title, "[T3 Code: the agent in T3 thread") { return ClaudeSessionMeta{} }
   if title.len == 0 { title = "Claude Code Session" }
   return ClaudeSessionMeta{
     valid: true,
@@ -1983,13 +1959,13 @@ fn load_claude_thread_turns(
     root := json.parse(scratch, line) catch { continue }
     if !json.is_object(root) { continue }
 
-    if str_eq(cwd, ".") {
+    if cwd == "." {
       cpath := json_str(root, "cwd")
       if cpath.len > 0 { cwd = strings.clone(arena, cpath) }
     }
     ts := parse_iso_ms(json_str(root, "timestamp"))
     typ := json_str(root, "type")
-    if str_eq(typ, "user") {
+    if typ == "user" {
       msg := json.object_get(root, "message")
       raw_txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
       txt := strip_leading_wrapper_blocks(raw_txt)
@@ -2017,10 +1993,10 @@ fn load_claude_thread_turns(
       strings.push(&cur_user, txt)
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
-    } else if str_eq(typ, "assistant") {
+    } else if typ == "assistant" {
       msg := json.object_get(root, "message")
       m := json_str(msg, "model")
-      if m.len > 0 && !str_eq(m, "<synthetic>") {
+      if m.len > 0 && m != "<synthetic>" {
         model = strings.clone(arena, m)
       }
       txt := strings.trim(extract_claude_content_text(scratch, json.object_get(msg, "content")))
@@ -2075,9 +2051,7 @@ fn codex_db_path(arena: *mem.Arena) str {
 
 fn parse_toml_string_val(raw: str) str {
   t := strings.trim(raw)
-  if t.len >= 2 && (t[0] == '"' || t[0] == '\'') && t[t.len - 1] == t[0] {
-    return t[1..t.len - 1]
-  }
+  if t.len >= 2 && (t[0] == '"' || t[0] == '\'') && t[t.len - 1] == t[0] { return t[1..t.len - 1] }
   return t
 }
 
@@ -2166,12 +2140,11 @@ fn parse_codex_config_toml(
       if eq < line.len {
         k := strings.trim(line[..eq])
         v := strings.trim(line[eq + 1..])
-        if str_eq(k, "command") {
-          cur_mcp_cmd = parse_toml_string_val(v)
-        } else if str_eq(k, "args") {
-          cur_mcp_args = parse_toml_args_array(arena, v)
-        } else if str_eq(k, "url") {
-          cur_mcp_url = parse_toml_string_val(v)
+        case k {
+          "command" => { cur_mcp_cmd = parse_toml_string_val(v) }
+          "args" => { cur_mcp_args = parse_toml_args_array(arena, v) }
+          "url" => { cur_mcp_url = parse_toml_string_val(v) }
+          _ => {}
         }
       }
     }
@@ -2192,9 +2165,7 @@ fn scan_codex(
   mcp_count: *usize,
 ) ImportSourceSummary {
   home := home_dir(arena)
-  if home.len == 0 {
-    return ImportSourceSummary{ id: "codex", label: "Codex", detected: false }
-  }
+  if home.len == 0 { return ImportSourceSummary{ id: "codex", label: "Codex", detected: false } }
   codex_dir := strings.format(arena, "{}/.codex", home)
   if !fs.exists(codex_dir) {
     return ImportSourceSummary{
@@ -2294,7 +2265,7 @@ fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) str
     for i in 0..n {
       item := json.at(content, i)
       t := json_str(item, "type")
-      if str_eq(t, "input_text") || str_eq(t, "output_text") || str_eq(t, "text") {
+      if t == "input_text" || t == "output_text" || t == "text" {
         txt := json_str(item, "text")
         if txt.len > 0 {
           if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
@@ -2374,11 +2345,11 @@ fn load_codex_thread_turns(
         if !json.is_object(payload) { continue }
         ts := parse_iso_ms(json_str(root, "timestamp"))
 
-        if str_eq(typ, "response_item") && str_eq(json_str(payload, "type"), "message") {
+        if typ == "response_item" && json_str(payload, "type") == "message" {
           role := json_str(payload, "role")
           txt := strings.trim(extract_codex_content_text(scratch, json.object_get(payload, "content")))
           if txt.len == 0 || is_system_wrapper_only(txt) { continue }
-          if str_eq(role, "user") {
+          if role == "user" {
             if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
               turns[t_cnt] = ImportedTurn{
                 user_text: strings.text(&cur_user),
@@ -2395,20 +2366,20 @@ fn load_codex_thread_turns(
             if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
             strings.push(&cur_user, txt)
             if cur_ts == 0 { cur_ts = ts }
-          } else if str_eq(role, "assistant") {
+          } else if role == "assistant" {
             if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
             strings.push(&cur_asst, txt)
             if cur_ts == 0 { cur_ts = ts }
           }
-        } else if str_eq(typ, "event_msg") {
+        } else if typ == "event_msg" {
           etyp := json_str(payload, "type")
-          if str_eq(etyp, "agent_message") {
+          if etyp == "agent_message" {
             amsg := strings.trim(json_str(payload, "message"))
             if amsg.len > 0 {
               if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
               strings.push(&cur_asst, amsg)
             }
-          } else if str_eq(etyp, "task_complete") {
+          } else if etyp == "task_complete" {
             last_msg := strings.trim(json_str(payload, "last_agent_message"))
             if last_msg.len > 0 && strings.len(&cur_asst) == 0 {
               strings.push(&cur_asst, last_msg)
@@ -2685,14 +2656,14 @@ fn load_opencode_thread_turns(
 
     m_obj := json.parse(scratch, m_raw) catch { continue }
     p_obj := json.parse(scratch, p_raw) catch { continue }
-    if !str_eq(json_str(p_obj, "type"), "text") { continue }
+    if json_str(p_obj, "type") != "text" { continue }
     syn := json.object_get(p_obj, "synthetic")
     if json.is_bool(syn) && syn.boolean { continue }
     txt := strings.trim(json_str(p_obj, "text"))
     if txt.len == 0 { continue }
 
     role := json_str(m_obj, "role")
-    if str_eq(role, "user") {
+    if role == "user" {
       if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
           user_text: strings.text(&cur_user),
@@ -2710,7 +2681,7 @@ fn load_opencode_thread_turns(
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
       strings.push(&cur_user, txt)
       if cur_ts == 0 { cur_ts = ts }
-    } else if str_eq(role, "assistant") {
+    } else if role == "assistant" {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
       if cur_ts == 0 { cur_ts = ts }
@@ -2742,9 +2713,7 @@ fn scan_cursor_mcps(
   mcp_count: *usize,
 ) ImportSourceSummary {
   home := home_dir(arena)
-  if home.len == 0 {
-    return ImportSourceSummary{ id: "cursor", label: "Cursor", detected: false }
-  }
+  if home.len == 0 { return ImportSourceSummary{ id: "cursor", label: "Cursor", detected: false } }
   mcp_path := strings.format(arena, "{}/.cursor/mcp.json", home)
   if !fs.exists(mcp_path) {
     return ImportSourceSummary{
@@ -2902,7 +2871,7 @@ fn create_imported_run_from_turns(
 
   run_status: str = "completed"
   run_finished := updated_ts
-  if steps[step_cnt - 1].status.len > 0 && str_eq(steps[step_cnt - 1].status, "running") {
+  if steps[step_cnt - 1].status.len > 0 && steps[step_cnt - 1].status == "running" {
     run_status = "running"
     run_finished = 0
   }
@@ -2991,51 +2960,57 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
     turns := empty_turns
     load_ok := false
 
-    if str_eq(sel.source, "t3code") {
-      source_label = "T3 Code"
-      if !t3_db_tried {
-        t3_db_tried = true
-        db_path := t3_db_path(arena)
-        if db_path.len > 0 {
-          t3_db_open = true
-          t3_db = open_external_sqlite_ro(db_path) catch {
-            t3_db_open = false
-            break t3_db
+    case sel.source {
+      "t3code" => {
+        source_label = "T3 Code"
+        if !t3_db_tried {
+          t3_db_tried = true
+          db_path := t3_db_path(arena)
+          if db_path.len > 0 {
+            t3_db_open = true
+            t3_db = open_external_sqlite_ro(db_path) catch {
+              t3_db_open = false
+              break t3_db
+            }
+          }
+        }
+        if t3_db_open {
+          load_ok = true
+          turns = load_t3_thread_turns_with_db(eng, scratch, t3_db, sel.external_id, &title, &cwd, &provider, &model, &session_id, &settled, &settled_at) catch {
+            load_ok = false
+            break empty_turns
           }
         }
       }
-      if t3_db_open {
+      "claude" => {
+        source_label = "Claude Code"
+        provider = "claude"
+        session_id = sel.external_id
         load_ok = true
-        turns = load_t3_thread_turns_with_db(eng, scratch, t3_db, sel.external_id, &title, &cwd, &provider, &model, &session_id, &settled, &settled_at) catch {
+        turns = load_claude_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd, &model) catch {
           load_ok = false
           break empty_turns
         }
       }
-    } else if str_eq(sel.source, "claude") {
-      source_label = "Claude Code"
-      provider = "claude"
-      session_id = sel.external_id
-      load_ok = true
-      turns = load_claude_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd, &model) catch {
-        load_ok = false
-        break empty_turns
+      "codex" => {
+        source_label = "Codex"
+        provider = "codex"
+        session_id = sel.external_id
+        load_ok = true
+        turns = load_codex_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd) catch {
+          load_ok = false
+          break empty_turns
+        }
       }
-    } else if str_eq(sel.source, "codex") {
-      source_label = "Codex"
-      provider = "codex"
-      session_id = sel.external_id
-      load_ok = true
-      turns = load_codex_thread_turns(scratch, sel.external_id, sel.source_path, &title, &cwd) catch {
-        load_ok = false
-        break empty_turns
+      "opencode" => {
+        source_label = "OpenCode"
+        load_ok = true
+        turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
+          load_ok = false
+          break empty_turns
+        }
       }
-    } else if str_eq(sel.source, "opencode") {
-      source_label = "OpenCode"
-      load_ok = true
-      turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
-        load_ok = false
-        break empty_turns
-      }
+      _ => {}
     }
 
     if !load_ok {
@@ -3054,7 +3029,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
 
     empty_acts: []EventRecord
     acts := empty_acts
-    if str_eq(sel.source, "t3code") && t3_db_open {
+    if sel.source == "t3code" && t3_db_open {
       acts = load_t3_activities_with_db(scratch, t3_db, sel.external_id, "", turns)
     }
 
@@ -3089,7 +3064,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       resumable: info.resumable,
       settled: info.settled,
     }
-    if str_eq(sel.source, "t3code") && t3_db_open {
+    if sel.source == "t3code" && t3_db_open {
       has_p := false
       prms := load_t3_prompts_with_db(scratch, t3_db, sel.external_id, info.run_id, turns, &has_p)
       if prms.len > 0 {
@@ -3157,22 +3132,22 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: str, provider: str) [
     trimmed := strings.trim(line)
     pos = pos + nl + 1
 
-    is_user_hdr := str_eq(trimmed, "## User") ||
-      str_eq(trimmed, "### User") ||
-      str_eq(trimmed, "## Prompt") ||
-      str_eq(trimmed, "### Prompt") ||
-      str_eq(trimmed, "## Human") ||
-      str_eq(trimmed, "**User:**") ||
-      str_eq(trimmed, "**You:**") ||
+    is_user_hdr := trimmed == "## User" ||
+      trimmed == "### User" ||
+      trimmed == "## Prompt" ||
+      trimmed == "### Prompt" ||
+      trimmed == "## Human" ||
+      trimmed == "**User:**" ||
+      trimmed == "**You:**" ||
       strings.starts_with(trimmed, "User: ") ||
       strings.starts_with(trimmed, "You: ")
-    is_asst_hdr := str_eq(trimmed, "## Assistant") ||
-      str_eq(trimmed, "### Assistant") ||
-      str_eq(trimmed, "## Response") ||
-      str_eq(trimmed, "### Response") ||
-      str_eq(trimmed, "## Claude") ||
-      str_eq(trimmed, "## Agent") ||
-      str_eq(trimmed, "**Assistant:**") ||
+    is_asst_hdr := trimmed == "## Assistant" ||
+      trimmed == "### Assistant" ||
+      trimmed == "## Response" ||
+      trimmed == "### Response" ||
+      trimmed == "## Claude" ||
+      trimmed == "## Agent" ||
+      trimmed == "**Assistant:**" ||
       strings.starts_with(trimmed, "Assistant: ")
 
     if is_user_hdr {
@@ -3255,7 +3230,7 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
     txt = strings.trim(txt)
     if txt.len == 0 { continue }
 
-    if str_eq(role, "user") || str_eq(role, "human") {
+    if role == "user" || role == "human" {
       if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
           user_text: strings.text(&cur_user),
@@ -3268,7 +3243,7 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
       }
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
       strings.push(&cur_user, txt)
-    } else if str_eq(role, "assistant") || str_eq(role, "model") || str_eq(role, "bot") {
+    } else if role == "assistant" || role == "model" || role == "bot" {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
     }
@@ -3303,7 +3278,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
   cleaned_json := strip_jsonc_line_comments(arena, content)
   parsed_json := json.parse(arena, cleaned_json) catch nil
 
-  if parsed_json != nil && (str_eq(req.kind, "mcp") || str_eq(req.kind, "auto") || req.kind.len == 0) {
+  if parsed_json != nil && (req.kind == "mcp" || req.kind == "auto" || req.kind.len == 0) {
     if json.is_object(parsed_json) {
       mcp_node := json.object_get(parsed_json, "mcpServers")
       if !json.is_object(mcp_node) { mcp_node = json.object_get(parsed_json, "mcp") }
@@ -3339,7 +3314,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
         }
       }
     }
-    if str_eq(req.kind, "mcp") {
+    if req.kind == "mcp" {
       return ImportFileResponse{ ok: false, error: `Expected JSON with an "mcpServers" or "mcp" object` }
     }
   }
@@ -3494,7 +3469,7 @@ fn imported_run_content_changed(
     has_cur = false
     break RunRecord{}
   }
-  if has_cur && !str_eq(cur.status, run_status) { return true }
+  if has_cur && cur.status != run_status { return true }
   existing_steps := get_run_steps(eng, arena, run_id)
   imp_cnt: usize = 0
   for es in existing_steps {
@@ -3505,10 +3480,10 @@ fn imported_run_content_changed(
   for es in existing_steps {
     if !strings.starts_with(es.step_id, "step-") { continue }
     ns := steps[cur_idx]
-    if !str_eq(es.step_id, ns.step_id) ||
-       !str_eq(es.status, ns.status) ||
-       !str_eq(es.prompt, ns.prompt) ||
-       !str_eq(es.output, ns.output) {
+    if es.step_id != ns.step_id ||
+      es.status != ns.status ||
+      es.prompt != ns.prompt ||
+      es.output != ns.output {
       return true
     }
     cur_idx += 1
@@ -3518,9 +3493,9 @@ fn imported_run_content_changed(
   for i in 0..activities.len {
     oe := existing_evs[i]
     ne := activities[i]
-    if !str_eq(oe.step_id, ne.step_id) ||
-       !str_eq(oe.kind, ne.kind) ||
-       !str_eq(oe.text, ne.text) {
+    if oe.step_id != ne.step_id ||
+      oe.kind != ne.kind ||
+      oe.text != ne.text {
       return true
     }
   }
@@ -3532,7 +3507,7 @@ fn t3_sig_matches(run_id: str, sig: u64) bool {
   sync.lock(&g_t3_sig_lock)
   defer sync.unlock(&g_t3_sig_lock)
   for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && str_eq(strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]), run_id) {
+    if g_t3_sigs[i].used && strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]) == run_id {
       return g_t3_sigs[i].sig == sig
     }
   }
@@ -3544,7 +3519,7 @@ fn t3_sig_store(run_id: str, sig: u64) {
   sync.lock(&g_t3_sig_lock)
   defer sync.unlock(&g_t3_sig_lock)
   for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && str_eq(strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]), run_id) {
+    if g_t3_sigs[i].used && strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]) == run_id {
       g_t3_sigs[i].sig = sig
       return
     }
@@ -3627,7 +3602,7 @@ fn t3_thread_latest_ms_with_db(
         a_at := sq_text(arena, &stmt, 14)
         d_at := sq_text(arena, &stmt, 15)
         out_settled.* = compute_t3_settled(s_ov, s_at, u_at, a_at, d_at)
-        if str_eq(st, "running") || str_eq(st, "queued") || rr_pend > 0 {
+        if st == "running" || st == "queued" || rr_pend > 0 {
           out_running.* = true
         }
         best = t0
@@ -3775,9 +3750,9 @@ struct T3SubagentMeta {
 fn map_t3_subagent_status(run_st: str, node_st: str) str {
   st := run_st
   if st.len == 0 { st = node_st }
-  if str_eq(st, "running") || str_eq(st, "queued") { return "running" }
-  if str_eq(st, "failed") || str_eq(st, "error") { return "failed" }
-  if str_eq(st, "cancelled") || str_eq(st, "interrupted") { return "cancelled" }
+  if st == "running" || st == "queued" { return "running" }
+  if st == "failed" || st == "error" { return "failed" }
+  if st == "cancelled" || st == "interrupted" { return "cancelled" }
   return "completed"
 }
 
@@ -3877,9 +3852,7 @@ fn sync_t3_subagents_for_parent(
     c_sig: u64 = 0
     c_latest_ms := t3_thread_latest_ms_with_db(sub_arena, db, meta.thread_id, &c_running, &c_src_settled, &c_sig)
     st_code: u64 = 1
-    if str_eq(meta.status, "running") { st_code = 2 }
-    else if str_eq(meta.status, "failed") { st_code = 3 }
-    else if str_eq(meta.status, "cancelled") { st_code = 4 }
+    if meta.status == "running" { st_code = 2 } else if meta.status == "failed" { st_code = 3 } else if meta.status == "cancelled" { st_code = 4 }
     c_sig = fnv_mix_u64(c_sig, st_code)
     c_sig = fnv_mix_u64(c_sig, #cast(u64, meta.completed_ms))
 
@@ -3910,13 +3883,13 @@ fn sync_t3_subagents_for_parent(
     ) catch empty_turns
 
     if c_title.len == 0 { c_title = meta.title }
-    if c_cwd.len == 0 || str_eq(c_cwd, ".") { c_cwd = fallback_cwd }
+    if c_cwd.len == 0 || c_cwd == "." { c_cwd = fallback_cwd }
     if c_prov.len == 0 { c_prov = map_external_provider(eng, meta.provider, meta.model) }
     if c_prov.len == 0 { c_prov = eng.config.default_provider }
     if c_prov.len == 0 { c_prov = "antigravity" }
     if c_model.len == 0 { c_model = meta.model }
 
-    is_running := str_eq(meta.status, "running")
+    is_running := meta.status == "running"
     start_ts := meta.started_ms
     if start_ts == 0 { start_ts = meta.created_ms }
     if start_ts == 0 { start_ts = now }
@@ -4060,7 +4033,7 @@ fn sync_imported_run_internal(
   t3_db_open: bool,
   force: bool,
 ) SyncRunResponse {
-  if has_local_running_child(eng, run_id) {
+  if has_local_running_child(eng, run_id) || has_active_coordinator(eng, run_id) {
     return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while running locally" }
   }
   colon := strings.find_byte(ext_ref, ':') catch {
@@ -4090,7 +4063,7 @@ fn sync_imported_run_internal(
   prompts_changed := false
   has_pending_prompt := false
 
-  if str_eq(source, "t3code") {
+  if source == "t3code" {
     source_label = "T3 Code"
     local_db: sqlite.Database
     local_open := false
@@ -4150,13 +4123,13 @@ fn sync_imported_run_internal(
     }
     if sub_cnt > 0 {
       eff_cwd := cwd
-      if eff_cwd.len == 0 || str_eq(eff_cwd, ".") { eff_cwd = parent_cwd }
+      if eff_cwd.len == 0 || eff_cwd == "." { eff_cwd = parent_cwd }
       subagents_changed = sync_t3_subagents_for_parent(eng, arena, use_db, external_id, run_id, parent_workspace, eff_cwd, force)
     }
     if (load_ok || subagents_changed || prompts_changed) && src_sig != 0 {
       t3_sig_store(run_id, src_sig)
     }
-  } else if str_eq(source, "claude") {
+  } else if source == "claude" {
     source_label = "Claude Code"
     provider = "claude"
     session_id = external_id
@@ -4165,7 +4138,7 @@ fn sync_imported_run_internal(
       load_ok = false
       break empty_turns
     }
-  } else if str_eq(source, "codex") {
+  } else if source == "codex" {
     source_label = "Codex"
     provider = "codex"
     session_id = external_id
@@ -4174,7 +4147,7 @@ fn sync_imported_run_internal(
       load_ok = false
       break empty_turns
     }
-  } else if str_eq(source, "opencode") {
+  } else if source == "opencode" {
     source_label = "OpenCode"
     load_ok = true
     turns = load_opencode_thread_turns(eng, arena, external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
@@ -4245,7 +4218,7 @@ fn sync_imported_run_internal(
 
   // Sync external settle / unsettle state from T3 Code or OpenCode into Duet immediately.
   archive_changed := false
-  if (str_eq(source, "t3code") || str_eq(source, "opencode")) && settled != existing_archived {
+  if (source == "t3code" || source == "opencode") && settled != existing_archived {
     if set_run_archived(eng, run_id, settled) {
       archive_changed = true
       if settled {
@@ -4306,13 +4279,12 @@ fn sync_imported_run_internal(
     return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
   }
   // Emit instant lifecycle SSE transition so Working / Home Live / rail badges update in 0ms.
-  if !str_eq(existing_status, run_status) {
-    if str_eq(run_status, "running") {
-      emit_event(eng, run_id, "", "run_started", source_label)
-    } else if str_eq(run_status, "waiting_input") {
-      emit_event(eng, run_id, "", "prompt_needed", source_label)
-    } else if str_eq(run_status, "completed") {
-      emit_event(eng, run_id, "", "run_completed", source_label)
+  if existing_status != run_status {
+    case run_status {
+      "running" => { emit_event(eng, run_id, "", "run_started", source_label) }
+      "waiting_input" => { emit_event(eng, run_id, "", "prompt_needed", source_label) }
+      "completed" => { emit_event(eng, run_id, "", "run_completed", source_label) }
+      _ => {}
     }
   }
   emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced {} turns from {}", steps.len, source_label))
@@ -4333,7 +4305,7 @@ fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: str, force: 
   if run.external_ref.len == 0 {
     return SyncRunResponse{ ok: false, run_id: run_id, detail: "Thread is native to Duet (not externally linked)" }
   }
-  if has_local_running_child(eng, run.id) {
+  if has_local_running_child(eng, run.id) || has_active_coordinator(eng, run.id) {
     return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running locally" }
   }
   dummy_db: sqlite.Database

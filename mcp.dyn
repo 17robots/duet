@@ -134,20 +134,20 @@ fn mcp_http_post(arena: *mem.Arena, url: str, body: str, timeout_s: i64) str {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], #cast([]const u8, body), 0) catch {
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
-  return strings.from_bytes(resp.body)
+  return http.response_body_str(&resp)
 }
 
 fn mcp_http_put(arena: *mem.Arena, url: str, body: str, timeout_s: i64) str {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "PUT", hdrs[..], #cast([]const u8, body), 0) catch {
+  resp := http.client_fetch(arena, &pool, url, "PUT", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
-  return strings.from_bytes(resp.body)
+  return http.response_body_str(&resp)
 }
 
 fn mcp_http_get(arena: *mem.Arena, url: str, timeout_s: i64) str {
@@ -157,7 +157,7 @@ fn mcp_http_get(arena: *mem.Arena, url: str, timeout_s: i64) str {
   resp := http.client_fetch(arena, &pool, url, "GET", no_hdrs, "", 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
-  return strings.from_bytes(resp.body)
+  return http.response_body_str(&resp)
 }
 
 fn mcp_wait_prompt_answer(
@@ -181,9 +181,7 @@ fn mcp_wait_prompt_answer(
   created := json.unmarshal<RunPromptRecord>(arena, c_body) catch {
     return strings.format(arena, `{{"ok":false,"error":{}}}`, marshal_json_str(arena, c_body, `"create failed"`))
   }
-  if created.id.len == 0 {
-    return `{"ok":false,"error":"Duet server did not create prompt"}`
-  }
+  if created.id.len == 0 { return `{"ok":false,"error":"Duet server did not create prompt"}` }
 
   poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", base_url, run_id, created.id)
   deadline := unix_ms() + 600 * 1000
@@ -196,12 +194,8 @@ fn mcp_wait_prompt_answer(
       time.sleep(250 * time.Millisecond)
       continue
     }
-    if str_eq(cur.status, "answered") {
-      return strings.clone(arena, cur.response_json)
-    }
-    if str_eq(cur.status, "dismissed") {
-      return `{"dismissed":true}`
-    }
+    if cur.status == "answered" { return strings.clone(arena, cur.response_json) }
+    if cur.status == "dismissed" { return `{"dismissed":true}` }
     time.sleep(250 * time.Millisecond)
   }
   return `{"ok":false,"error":"Timed out waiting for user answer"}`
@@ -226,7 +220,7 @@ fn mcp_handle_tool_call(
   name: str,
   args: *const json.Value,
 ) str {
-  if str_eq(name, "ask_question") {
+  if name == "ask_question" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -239,7 +233,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, ans, false)
   }
 
-  if str_eq(name, "request_secret") {
+  if name == "request_secret" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -257,14 +251,12 @@ fn mcp_handle_tool_call(
       marshal_json_str(arena, ph, `""`),
     )
     raw_ans := mcp_wait_prompt_answer(arena, base_url, run_id, title, "", spec, true)
-    if str_eq(delivery, "file") {
+    if delivery == "file" {
       parsed := json.parse(arena, raw_ans) catch nil
       answers_obj := json.object_get(parsed, "answers")
       sec_val := json_str(answers_obj, "secret")
       if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
-      if sec_val.len == 0 {
-        return mcp_tool_text_result(arena, raw_ans, true)
-      }
+      if sec_val.len == 0 { return mcp_tool_text_result(arena, raw_ans, true) }
       fpath := write_secret_temp_file(arena, sec_val)
       if fpath.len == 0 {
         return mcp_tool_text_result(arena, `{"ok":false,"error":"Failed writing 0600 secret file"}`, true)
@@ -278,7 +270,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, raw_ans, false)
   }
 
-  if str_eq(name, "html_preview") {
+  if name == "html_preview" {
     w: i64 = 728
     wv := json.object_get(args, "width")
     if wv != nil && wv.text.len > 0 { w = parse.value<i64>(wv.text) catch 728 }
@@ -292,7 +284,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "html_render") {
+  if name == "html_render" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -309,7 +301,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "delegate_task") {
+  if name == "delegate_task" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -344,8 +336,8 @@ fn mcp_handle_tool_call(
           sr := json.parse(poll_a, st_body) catch nil
           ro := json.object_get(sr, "run")
           st := json_str(ro, "status")
-          if str_eq(st, "completed") || str_eq(st, "failed") || str_eq(st, "cancelled") {
-            return mcp_tool_text_result(arena, strings.clone(arena, st_body), str_eq(st, "failed"))
+          if st == "completed" || st == "failed" || st == "cancelled" {
+            return mcp_tool_text_result(arena, strings.clone(arena, st_body), st == "failed")
           }
           time.sleep(500 * time.Millisecond)
         }
@@ -354,27 +346,25 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "task_status") {
+  if name == "task_status" {
     rid := json_str(args, "run_id")
     body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}", base_url, rid), 10)
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "list_providers") {
+  if name == "list_providers" {
     body := mcp_http_get(arena, strings.format(arena, "{}/api/providers", base_url), 10)
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "list_workspaces") {
+  if name == "list_workspaces" {
     body := mcp_http_get(arena, strings.format(arena, "{}/api/workspaces", base_url), 10)
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "steer_worker") {
+  if name == "steer_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 {
-      return mcp_tool_text_result(arena, "run_id is required", true)
-    }
+    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
     req_body := json.marshal<NoteRequest>(arena, NoteRequest{
       note: json_str(args, "note"),
       provider: json_str(args, "provider"),
@@ -384,16 +374,14 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "cancel_worker") {
+  if name == "cancel_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 {
-      return mcp_tool_text_result(arena, "run_id is required", true)
-    }
+    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
     body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/cancel", base_url, rid), "{}", 10)
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "launch_thread") {
+  if name == "launch_thread" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -412,11 +400,9 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "promote_worker") {
+  if name == "promote_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 {
-      return mcp_tool_text_result(arena, "run_id is required", true)
-    }
+    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
     req_body := json.marshal<PromoteRunRequest>(arena, PromoteRunRequest{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
@@ -425,7 +411,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "board_post") {
+  if name == "board_post" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -439,7 +425,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "board_read") {
+  if name == "board_read" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -447,7 +433,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "verify_project") {
+  if name == "verify_project" {
     dir := json_str(args, "dir")
     if dir.len == 0 { dir = "." }
     req_body := json.marshal<ProjectVerifyRequest>(arena, ProjectVerifyRequest{
@@ -458,7 +444,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "open_pane") {
+  if name == "open_pane" {
     req_body := json.marshal<OpenPaneRequest>(arena, OpenPaneRequest{
       kind: json_str(args, "kind"),
       workspace: json_str(args, "workspace"),
@@ -469,14 +455,14 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "memory_read") {
+  if name == "memory_read" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
     body := mcp_http_get(arena, strings.format(arena, "{}/api/memory?workspace={}", base_url, ws), 10)
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "memory_write") {
+  if name == "memory_write" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
     req_body := json.marshal<UpsertProjectMemoryRequest>(arena, UpsertProjectMemoryRequest{
@@ -501,7 +487,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "schedule_task") {
+  if name == "schedule_task" {
     iv: i64 = 60
     iv_v := json.object_get(args, "interval_minutes")
     if iv_v != nil && iv_v.text.len > 0 { iv = parse.value<i64>(iv_v.text) catch 60 }
@@ -517,7 +503,7 @@ fn mcp_handle_tool_call(
     return mcp_tool_text_result(arena, body, false)
   }
 
-  if str_eq(name, "update_tasks") {
+  if name == "update_tasks" {
     if run_id.len == 0 {
       return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
     }
@@ -557,7 +543,7 @@ fn cmd_mcp_server(arena: *mem.Arena) i32 {
       id_json = json_value_to_string(line_arena, id_node)
     }
 
-    if str_eq(method, "initialize") {
+    if method == "initialize" {
       if has_id {
         mcp_send_result(
           line_arena,
@@ -567,18 +553,18 @@ fn cmd_mcp_server(arena: *mem.Arena) i32 {
       }
       continue
     }
-    if str_eq(method, "notifications/initialized") || strings.starts_with(method, "notifications/") {
+    if method == "notifications/initialized" || strings.starts_with(method, "notifications/") {
       continue
     }
-    if str_eq(method, "ping") {
+    if method == "ping" {
       if has_id { mcp_send_result(line_arena, id_json, `{}`) }
       continue
     }
-    if str_eq(method, "tools/list") {
+    if method == "tools/list" {
       if has_id { mcp_send_result(line_arena, id_json, mcp_tools_manifest(line_arena)) }
       continue
     }
-    if str_eq(method, "tools/call") {
+    if method == "tools/call" {
       params := json.object_get(req, "params")
       tname := json_str(params, "name")
       targs := json.object_get(params, "arguments")

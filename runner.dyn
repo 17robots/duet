@@ -36,6 +36,7 @@ struct StepWorkerArgs {
 
 struct DetachedRunArgs {
   eng: *Engine,
+  coord_arena: *mem.Arena,
   run_id: [64]u8,
   run_id_len: usize,
 }
@@ -55,20 +56,18 @@ fn should_mark_run_failed(steps: []const StepRecord) bool {
   if steps.len == 0 { return false }
   last := steps[steps.len - 1]
   if strings.starts_with(last.step_id, "steer_") {
-    if str_eq(last.status, "completed") { return false }
-    if str_eq(last.status, "failed") || str_eq(last.status, "rejected") { return true }
+    if last.status == "completed" { return false }
+    if last.status == "failed" || last.status == "rejected" { return true }
   }
   for s in steps {
-    if str_eq(s.status, "failed") || str_eq(s.status, "rejected") {
-      return true
-    }
+    if s.status == "failed" || s.status == "rejected" { return true }
   }
   return false
 }
 
 fn find_step_in_slice(steps: []const StepRecord, id: str) *const StepRecord {
   for *s in steps {
-    if str_eq(s.step_id, id) { return s }
+    if s.step_id == id { return s }
   }
   return nil
 }
@@ -77,7 +76,7 @@ fn all_needs_completed(step: *const StepRecord, steps: []const StepRecord) bool 
   for need in step.needs {
     dep := find_step_in_slice(steps, need)
     if dep == nil { return false }
-    if !str_eq(dep.status, "completed") { return false }
+    if dep.status != "completed" { return false }
   }
   return true
 }
@@ -86,7 +85,7 @@ fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
   for need in step.needs {
     dep := find_step_in_slice(steps, need)
     if dep == nil { return true }
-    if str_eq(dep.status, "failed") || str_eq(dep.status, "rejected") || str_eq(dep.status, "cancelled") || str_eq(dep.status, "skipped") {
+    if dep.status == "failed" || dep.status == "rejected" || dep.status == "cancelled" || dep.status == "skipped" {
       return true
     }
   }
@@ -95,6 +94,7 @@ fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
 
 fn step_worker_entry(args: *StepExecArgs) {
   arena := args.worker_arena
+  mem.arena_transfer(arena)
   defer mem.arena_release(arena)
 
   eng := args.eng
@@ -117,12 +117,12 @@ fn step_worker_entry(args: *StepExecArgs) {
     prov_check := find_provider(&eng.config, step.provider) catch {
       break ProviderConfig{}
     }
-    if str_eq(prov_check.kind, "claude-cli") ||
-      str_eq(prov_check.kind, "codex-cli") ||
-      str_eq(prov_check.kind, "antigravity-cli")
+    if prov_check.kind == "claude-cli" ||
+      prov_check.kind == "codex-cli" ||
+      prov_check.kind == "antigravity-cli"
     {
       // Ensure the prior step used the same provider before resuming its native session.
-      if steps.len >= 2 && str_eq(steps[0].provider, step.provider) {
+      if steps.len >= 2 && steps[0].provider == step.provider {
         has_native_resume = true
       }
     }
@@ -133,7 +133,7 @@ fn step_worker_entry(args: *StepExecArgs) {
     strings.push(&ctx, "Previous thread context:\n")
     strings.push_format(&ctx, "Initial prompt: {}\n", run.prompt)
     for prev in steps {
-      if str_eq(prev.step_id, step.step_id) { break }
+      if prev.step_id == step.step_id { break }
       if prev.output.len > 0 {
         snippet := prev.output
         if snippet.len > 1200 { snippet = snippet[..1200] }
@@ -171,7 +171,7 @@ fn step_worker_entry(args: *StepExecArgs) {
     if has_native_resume { resume_id = run.session_id }
     eff_mode := run.interaction_mode
     // Once the user approves the execution step of a Plan-mode thread, unlock edits!
-    if str_eq(eff_mode, "plan") && str_eq(step.step_id, "execute") {
+    if eff_mode == "plan" && step.step_id == "execute" {
       eff_mode = "default"
     }
     res := execute_step_adapter(
@@ -237,10 +237,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
   for {
     mem.arena_reset(scratch)
     run := get_run(eng, scratch, run_id) catch { return }
-    if str_eq(run.status, "cancelled") {
+    if run.status == "cancelled" {
       steps_cancel := get_run_steps(eng, scratch, run_id)
       for s in steps_cancel {
-        if str_eq(s.status, "pending") || str_eq(s.status, "waiting_approval") {
+        if s.status == "pending" || s.status == "waiting_approval" {
           update_step_state(eng, run_id, s.step_id, "cancelled", s.attempt, s.output, "Run cancelled", false, true)
         }
       }
@@ -256,76 +256,80 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
     launched_any := false
 
     for s in steps {
-      if str_eq(s.status, "running") {
-        running_count += 1
-      } else if str_eq(s.status, "waiting_approval") {
-        waiting_count += 1
-      } else if str_eq(s.status, "rate_limited") {
-        rate_limited_count += 1
-      } else if str_eq(s.status, "pending") {
-        if any_need_blocked(&s, steps) {
-          update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
-          emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
-          launched_any = true
-        } else if all_needs_completed(&s, steps) {
-          // Gate step or approval-gated step pauses until user approves.
-          if str_eq(s.kind, "gate") {
-            if s.approved {
-              update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
-              emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
-              launched_any = true
-            } else {
-              update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", true, false)
-              emit_event(eng, run_id, s.step_id, "approval_needed", s.prompt)
+      case s.status {
+        "running" => {
+          running_count += 1
+        }
+        "waiting_approval" => {
+          waiting_count += 1
+        }
+        "rate_limited" => {
+          rate_limited_count += 1
+        }
+        "pending" => {
+          if any_need_blocked(&s, steps) {
+            update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
+            emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
+            launched_any = true
+          } else if all_needs_completed(&s, steps) {
+            // Gate step or approval-gated step pauses until user approves.
+            if s.kind == "gate" {
+              if s.approved {
+                update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
+                emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
+                launched_any = true
+              } else {
+                update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", true, false)
+                emit_event(eng, run_id, s.step_id, "approval_needed", s.prompt)
+                waiting_count += 1
+                launched_any = true
+              }
+            } else if s.approval_required && !s.approved {
+              update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", false, false)
+              emit_event(
+                eng,
+                run_id,
+                s.step_id,
+                "approval_needed",
+                strings.format(scratch, "Waiting for approval to run {}", s.title),
+              )
               waiting_count += 1
               launched_any = true
+            } else {
+              // Mark running immediately before spawning so we never double-launch.
+              update_step_state(eng, run_id, s.step_id, "running", s.attempt, "", "", true, false)
+              worker_arena := mem.arena_alloc(0)
+              wargs := mem.push<StepExecArgs>(worker_arena)
+              wargs.* = StepExecArgs{
+                eng: eng,
+                run_id_len: copy_small(wargs.run_id[..], run_id),
+                step_id_len: copy_small(wargs.step_id[..], s.step_id),
+                cwd_len: copy_small(wargs.cwd[..], run.cwd),
+                worker_arena: worker_arena,
+              }
+              // Note: assign copy_small cleanly after struct literal.
+              wargs.run_id_len = copy_small(wargs.run_id[..], run_id)
+              wargs.step_id_len = copy_small(wargs.step_id[..], s.step_id)
+              wargs.cwd_len = copy_small(wargs.cwd[..], run.cwd)
+              _ = posix.spawn<StepExecArgs>(worker_arena, step_worker_entry, wargs, thread.SpawnOptions{}) catch err {
+                err_text := strings.format(scratch, "failed to spawn step thread: {}", err)
+                update_step_state(eng, run_id, s.step_id, "failed", s.attempt + 1, "", err_text, false, true)
+                emit_event(eng, run_id, s.step_id, "step_failed", err_text)
+                mem.arena_release(worker_arena)
+                continue
+              }
+              running_count += 1
+              launched_any = true
             }
-          } else if s.approval_required && !s.approved {
-            update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", false, false)
-            emit_event(
-              eng,
-              run_id,
-              s.step_id,
-              "approval_needed",
-              strings.format(scratch, "Waiting for approval to run {}", s.title),
-            )
-            waiting_count += 1
-            launched_any = true
           } else {
-            // Mark running immediately before spawning so we never double-launch.
-            update_step_state(eng, run_id, s.step_id, "running", s.attempt, "", "", true, false)
-            worker_arena := mem.arena_alloc(0)
-            wargs := mem.push<StepExecArgs>(worker_arena)
-            wargs.* = StepExecArgs{
-              eng: eng,
-              run_id_len: copy_small(wargs.run_id[..], run_id),
-              step_id_len: copy_small(wargs.step_id[..], s.step_id),
-              cwd_len: copy_small(wargs.cwd[..], run.cwd),
-              worker_arena: worker_arena,
-            }
-            // Note: assign copy_small cleanly after struct literal.
-            wargs.run_id_len = copy_small(wargs.run_id[..], run_id)
-            wargs.step_id_len = copy_small(wargs.step_id[..], s.step_id)
-            wargs.cwd_len = copy_small(wargs.cwd[..], run.cwd)
-            _ = posix.spawn<StepExecArgs>(worker_arena, step_worker_entry, wargs, thread.SpawnOptions{}) catch err {
-              err_text := strings.format(scratch, "failed to spawn step thread: {}", err)
-              update_step_state(eng, run_id, s.step_id, "failed", s.attempt + 1, "", err_text, false, true)
-              emit_event(eng, run_id, s.step_id, "step_failed", err_text)
-              mem.arena_release(worker_arena)
-              continue
-            }
-            running_count += 1
-            launched_any = true
+            pending_count += 1
           }
-        } else {
-          pending_count += 1
         }
+        _ => {}
       }
     }
 
-    if launched_any {
-      continue
-    }
+    if launched_any { continue }
 
     if running_count == 0 && waiting_count == 0 && rate_limited_count > 0 {
       // Paused cleanly until auto-resume timer or manual Resume / Switch Provider triggers.
@@ -350,7 +354,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
         // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
         settings := load_app_settings(eng, scratch)
         hook_cmd := strings.trim(settings.post_edit_hook)
-        if hook_cmd.len > 0 && run.cwd.len > 0 && !str_eq(run.workflow_name, "import") && steps.len > last_hook_step_count {
+        if hook_cmd.len > 0 && run.cwd.len > 0 && run.workflow_name != "import" && steps.len > last_hook_step_count {
           last_hook_step_count = steps.len
           hres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
           if hres.ok {
@@ -361,7 +365,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
         }
 
         // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
-        if run.verify_loop_max > 0 && !str_eq(run.workflow_name, "import") {
+        if run.verify_loop_max > 0 && run.workflow_name != "import" {
           loop_count: i64 = 0
           last_prov: str = ""
           last_model: str = ""
@@ -369,7 +373,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
             if strings.starts_with(st.step_id, "loop_") {
               loop_count += 1
             }
-            if str_eq(st.kind, "agent") {
+            if st.kind == "agent" {
               if st.provider.len > 0 { last_prov = st.provider }
               if st.model.len > 0 { last_model = st.model }
             }
@@ -413,9 +417,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               tail,
             )
             lid := append_verify_loop_step(eng, run_id, next_iter, fix_prompt, last_prov, last_model)
-            if lid.len > 0 {
-              continue
-            }
+            if lid.len > 0 { continue }
           } else {
             emit_event(
               eng,
@@ -447,7 +449,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
     }
 
     if waiting_count > 0 && running_count == 0 {
-      if !str_eq(run.status, "waiting_approval") {
+      if run.status != "waiting_approval" {
         update_run_status(eng, run_id, "waiting_approval", "", false)
         has_ap := true
         r_ap := get_run(eng, scratch, run_id) catch {
@@ -459,7 +461,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
           fire_mobile_push(eng, "approval", &r_ap)
         }
       }
-    } else if !str_eq(run.status, "running") {
+    } else if run.status != "running" {
       update_run_status(eng, run_id, "running", "", false)
     }
 
@@ -474,15 +476,27 @@ fn detached_run_entry(args: *DetachedRunArgs) {
   run_id_copy: [64]u8
   n := copy_small(run_id_copy[..], strings.from_bytes(args.run_id[..args.run_id_len]))
   eng := args.eng
-  run_coordinator_loop(eng, strings.from_bytes(run_id_copy[..n]))
+  coord_arena := args.coord_arena
+  if coord_arena != nil { mem.arena_transfer(coord_arena) }
+  rid := strings.from_bytes(run_id_copy[..n])
+  defer {
+    unregister_coordinator(eng, rid)
+    if coord_arena != nil { mem.arena_release(coord_arena) }
+  }
+  run_coordinator_loop(eng, rid)
 }
 
 fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
+  if !try_register_coordinator(eng, run_id) { return }
   coord_arena := mem.arena_alloc(0)
   dargs := mem.push<DetachedRunArgs>(coord_arena)
-  dargs.* = DetachedRunArgs{ eng: eng }
+  dargs.* = DetachedRunArgs{ eng: eng, coord_arena: coord_arena }
   dargs.run_id_len = copy_small(dargs.run_id[..], run_id)
-  _ = try posix.spawn<DetachedRunArgs>(coord_arena, detached_run_entry, dargs, thread.SpawnOptions{})
+  _ = posix.spawn<DetachedRunArgs>(coord_arena, detached_run_entry, dargs, thread.SpawnOptions{}) catch err {
+    unregister_coordinator(eng, run_id)
+    mem.arena_release(coord_arena)
+    fail err
+  }
 }
 
 fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background: bool) str!io.IoErr {
@@ -495,7 +509,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   wf_name: str = "quick"
   steps: []StepRecord
 
-  if req.workflow.len > 0 && !str_eq(req.workflow, "quick") {
+  if req.workflow.len > 0 && req.workflow != "quick" {
     wf := try find_workflow_by_name_cached(eng, arena, req.workflow)
     wf_name = wf.name
     if req.cwd.len == 0 && wf.cwd.len > 0 {
@@ -536,7 +550,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     prov := req.provider
     if prov.len == 0 { prov = eng.config.default_provider }
     empty_needs: []str
-    if str_eq(req.mode, "plan") {
+    if req.mode == "plan" {
       steps = mem.push_array<StepRecord>(arena, 2)
       steps[0] = StepRecord{
         run_id: run_id,
@@ -605,7 +619,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   wt_branch: str = ""
   vcs_kind: str = ""
   app_set := load_app_settings(eng, arena)
-  if detect_jj_root(arena, cwd).len > 0 && !str_eq(app_set.vcs_preferred, "git") {
+  if detect_jj_root(arena, cwd).len > 0 && app_set.vcs_preferred != "git" {
     vcs_kind = "jj"
   }
   if req.use_worktree {
@@ -665,9 +679,7 @@ fn spawn_subagent_run(
   req: DelegateRequest,
 ) str!io.IoErr {
   parent := try get_run(eng, arena, parent_id)
-  if count_active_subagents_db(eng, parent_id) >= 6 {
-    fail .InvalidInput
-  }
+  if count_active_subagents_db(eng, parent_id) >= 6 { fail .InvalidInput }
   role := req.role
   if role.len == 0 { role = "Subagent" }
   prov := req.provider
@@ -678,7 +690,7 @@ fn spawn_subagent_run(
   if target_cwd.len == 0 { target_cwd = parent.cwd }
   // Subagents execute their assigned slice directly rather than recursively entering Conductor mode.
   child_mode := parent.interaction_mode
-  if str_eq(child_mode, "conductor") {
+  if child_mode == "conductor" {
     child_mode = "default"
   }
   if strings.trim(req.files_owned).len > 0 {
@@ -940,7 +952,7 @@ fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
     _ = dispatch_to_home_conductor(eng, arena, txt, 0)
     _ = send_discord_bot_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
   }
-  if newest_seen.len > 0 && !str_eq(newest_seen, last_id) {
+  if newest_seen.len > 0 && newest_seen != last_id {
     set_setting_raw(eng, "discord_last_message_id", newest_seen)
   }
 }
@@ -975,13 +987,13 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
     act := json_str(root, "action")
     lbl_obj := json.object_get(root, "label")
     lbl_name := json_str(lbl_obj, "name")
-    if str_eq(act, "labeled") && !str_eq(lbl_name, wanted) {
+    if act == "labeled" && lbl_name != wanted {
       return ParsedWebhookTrigger{
         should_dispatch: false,
         detail: strings.format(arena, "Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
       }
     }
-    if !str_eq(act, "labeled") && !str_eq(act, "opened") && !str_eq(act, "assigned") {
+    if act != "labeled" && act != "opened" && act != "assigned" {
       return ParsedWebhookTrigger{
         should_dispatch: false,
         detail: strings.format(arena, "Ignored GitHub issue action `{}`", act),
@@ -1011,7 +1023,7 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
   // 3. Linear Issue webhook (`type: "Issue"`, `data: { identifier, title, description, url }`)
   ev_type := json_str(root, "type")
   lin_data := json.object_get(root, "data")
-  if str_eq(ev_type, "Issue") && json.is_object(lin_data) {
+  if ev_type == "Issue" && json.is_object(lin_data) {
     ident := json_str(lin_data, "identifier")
     title := json_str(lin_data, "title")
     url := json_str(lin_data, "url")
@@ -1033,9 +1045,7 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
 }
 
 fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, succeeded: bool) {
-  if !str_eq(run.workspace, "home") || !str_eq(run.interaction_mode, "conductor") {
-    return
-  }
+  if run.workspace != "home" || run.interaction_mode != "conductor" { return }
   settings := load_app_settings(eng, arena)
   has_tg := strings.trim(settings.telegram_bot_token).len > 0 && strings.trim(settings.telegram_chat_id).len > 0
   has_dc := strings.trim(settings.discord_webhook_url).len > 0
@@ -1068,7 +1078,7 @@ fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecor
 fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) str {
   all := list_runs(eng, arena, 40)
   for r in all {
-    if str_eq(r.workspace, "home") && !r.archived && str_eq(r.interaction_mode, "conductor") && !str_eq(r.thread_kind, "subagent") {
+    if r.workspace == "home" && !r.archived && r.interaction_mode == "conductor" && r.thread_kind != "subagent" {
       return r.id
     }
   }
@@ -1123,9 +1133,7 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
     if allowed_chat.len == 0 {
       allowed_chat = cid
       set_setting_raw(eng, "telegram_chat_id", cid)
-    } else if !str_eq(allowed_chat, cid) {
-      continue
-    }
+    } else if allowed_chat != cid { continue }
 
     // Route incoming Telegram message directly into the persistent Home Conductor
     home_id := find_latest_home_conductor_run(eng, arena)
@@ -1280,8 +1288,12 @@ fn resume_run_if_stopped(eng: *Engine, run_id: str) {
   defer mem.arena_release(arena)
   run := get_run(eng, arena, run_id) catch { return }
   _ = set_run_archived(eng, run_id, false)
-  if str_eq(run.status, "completed") || str_eq(run.status, "failed") || str_eq(run.status, "cancelled") || str_eq(run.status, "rate_limited") {
-    update_run_status(eng, run_id, "running", "", false)
+  // Spawn a coordinator whenever no local coordinator is active for this run (even if
+  // append_steer_step or an external T3 import already marked runs.status = 'running').
+  if !has_active_coordinator(eng, run_id) {
+    if run.status != "running" {
+      update_run_status(eng, run_id, "running", "", false)
+    }
     spawn_run_coordinator(eng, run_id) catch {}
   }
 }

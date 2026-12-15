@@ -23,6 +23,12 @@ struct ActiveChild {
   child: *process.Child,
 }
 
+struct ActiveCoordinator {
+  active: bool,
+  run_id_buf: [64]u8,
+  run_id_len: usize,
+}
+
 nocopy struct Engine {
   arena: *mem.Arena,
   config: DuetConfig,
@@ -50,6 +56,7 @@ nocopy struct Engine {
   ring_head: usize,
   ring_min_id: i64,
   children: [MaxActiveChildren]ActiveChild,
+  coordinators: [MaxActiveChildren]ActiveCoordinator,
   term_lock: sync.Mutex,
   term_cond: sync.Condition,
   term_seq: u64,
@@ -82,7 +89,7 @@ fn init_engine_with_db_path(
   cfg := try load_config(arena, config_path, providers_schema)
   db_path := cfg.database
   if db_path_override.len > 0 { db_path = db_path_override }
-  if !str_eq(db_path, ":memory:") {
+  if db_path != ":memory:" {
     slash := strings.find_last_byte(db_path, '/') catch db_path.len
     if slash < db_path.len && slash > 0 {
       fs.make_directory_all(db_path[..slash]) catch {}
@@ -480,6 +487,7 @@ fn close_engine(eng: *Engine) {
   }
   for i in 0..2 {
     if eng.ring_arenas[i] != nil {
+      mem.arena_transfer(eng.ring_arenas[i])
       mem.arena_release(eng.ring_arenas[i])
       eng.ring_arenas[i] = nil
     }
@@ -514,11 +522,52 @@ fn copy_small(dst: []u8, src: str) usize {
   return n
 }
 
+fn has_active_coordinator(eng: *Engine, run_id: str) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for slot in eng.coordinators[..] {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+      return true
+    }
+  }
+  return false
+}
+
+fn try_register_coordinator(eng: *Engine, run_id: str) bool {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for slot in eng.coordinators[..] {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+      return false
+    }
+  }
+  for *slot in eng.coordinators[..] {
+    if !slot.active {
+      slot.active = true
+      slot.run_id_len = copy_small(slot.run_id_buf[..], run_id)
+      return true
+    }
+  }
+  return true
+}
+
+fn unregister_coordinator(eng: *Engine, run_id: str) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for *slot in eng.coordinators[..] {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+      slot.active = false
+      slot.run_id_len = 0
+      return
+    }
+  }
+}
+
 fn has_local_running_child(eng: *Engine, run_id: str) bool {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   for slot in eng.children[..] {
-    if slot.active && str_eq(strings.from_bytes(slot.run_id_buf[..slot.run_id_len]), run_id) {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
       return true
     }
   }
@@ -555,7 +604,7 @@ fn kill_run_children(eng: *Engine, run_id: str) {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   for *slot in eng.children[..] {
-    if slot.active && str_eq(strings.from_bytes(slot.run_id_buf[..slot.run_id_len]), run_id) && slot.child != nil {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id && slot.child != nil {
       process.terminate_tree(slot.child) catch {
         process.terminate(slot.child) catch {}
       }
@@ -566,16 +615,19 @@ fn kill_run_children(eng: *Engine, run_id: str) {
 fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind: str, text: str, ts: i64) {
   idx := eng.ring_head % EventRingCap
   half := idx / EventRingHalf
+  ra := eng.ring_arenas[half]
+  if ra != nil {
+    mem.arena_transfer(ra)
+  }
   if idx % EventRingHalf == 0 {
     if eng.ring_head >= EventRingCap {
       other_start := (1 - half) * EventRingHalf
       eng.ring_min_id = eng.event_ring[other_start].id
     }
-    if eng.ring_arenas[half] != nil {
-      mem.arena_reset(eng.ring_arenas[half])
+    if ra != nil {
+      mem.arena_reset(ra)
     }
   }
-  ra := eng.ring_arenas[half]
   eng.event_ring[idx] = EventRecord{
     id: id,
     run_id: strings.clone(ra, run_id),
@@ -609,7 +661,7 @@ fn ring_valid_window_locked(eng: *Engine, out_start: *usize) usize {
 }
 
 fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
-  if str_eq(kind, "config_reloaded") {
+  if kind == "config_reloaded" {
     invalidate_providers_cache(eng)
     invalidate_workflows_cache(eng)
   }
@@ -619,7 +671,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
 
   id := eng.last_event_id + 1
   // Fast path: ephemeral streaming token chunks never touch SQLite — served straight from RAM ring.
-  if str_eq(kind, "chunk") {
+  if kind == "chunk" {
     eng.last_event_id = id
     push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
     sync.condition_broadcast(&eng.event_cond)
@@ -627,14 +679,14 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   }
 
   // Keep at most 1 row for high-frequency sync notifications so SQLite never accumulates noise rows.
-  if str_eq(kind, "run_synced") {
+  if kind == "run_synced" {
     p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch { break sqlite.Prepared{} }
     if p_del.statement.handle != nil {
       s_del := p_del.statement
       sqlite.run(&s_del, run_id) catch {}
       sqlite.finalize(&s_del)
     }
-  } else if str_eq(kind, "sync_state") {
+  } else if kind == "sync_state" {
     p_del := sq_prepare(eng.db, "DELETE FROM events WHERE kind = 'sync_state'") catch { break sqlite.Prepared{} }
     if p_del.statement.handle != nil {
       s_del := p_del.statement
@@ -703,9 +755,7 @@ fn derive_auto_title(arena: *mem.Arena, prompt: str, workflow_name: str) str {
     if workflow_name.len > 0 { return workflow_name }
     return "New Thread"
   }
-  if line.len <= 56 {
-    return strings.clone(arena, line)
-  }
+  if line.len <= 56 { return strings.clone(arena, line) }
   cut: usize = 56
   for cut > 28 && line[cut] != ' ' {
     cut -= 1
@@ -885,7 +935,7 @@ fn update_step_state(
   sqlite.run(&stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
   sqlite.finalize(&stmt)
   // Once a step finishes, its final output is persisted in run_steps.output — prune transient streaming chunk rows.
-  if str_eq(status, "completed") || str_eq(status, "failed") || str_eq(status, "cancelled") || str_eq(status, "rejected") {
+  if status == "completed" || status == "failed" || status == "cancelled" || status == "rejected" {
     p_clean := sq_prepare(
       eng.db,
       "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
@@ -1182,6 +1232,17 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   stmt_ins := prep_ins.statement
   defer sqlite.finalize(&stmt_ins)
   sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { return "" }
+
+  // Clear any stale imported T3 step left in 'running' so the local coordinator doesn't wait on it forever.
+  prep_clr := sq_prepare(
+    eng.db,
+    "UPDATE run_steps SET status = 'completed', finished_at = ?1 WHERE run_id = ?2 AND step_id LIKE 'step-t%' AND status = 'running'",
+  ) catch { break sqlite.Prepared{} }
+  if prep_clr.statement.handle != nil {
+    stmt_clr := prep_clr.statement
+    sqlite.run(&stmt_clr, now, run_id) catch {}
+    sqlite.finalize(&stmt_clr)
+  }
 
   prep_upd := sq_prepare(
     eng.db,
@@ -1726,7 +1787,7 @@ fn is_run_cancelled(eng: *Engine, run_id: str) bool {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if !(sqlite.first(&stmt, run_id) catch false) { return false }
-  return str_eq(strings.from_bytes(sqlite.bytes(&stmt, 0)), "cancelled")
+  return strings.from_bytes(sqlite.bytes(&stmt, 0)) == "cancelled"
 }
 
 // ============================================================
@@ -2105,16 +2166,16 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
   return AppSettings{
     vcs_preferred: get_setting_raw(eng, arena, "vcs_preferred", "auto"),
     vcs_base_ref: get_setting_raw(eng, arena, "vcs_base_ref", ""),
-    vcs_auto_cleanup: str_eq(get_setting_raw(eng, arena, "vcs_auto_cleanup", "true"), "true"),
+    vcs_auto_cleanup: get_setting_raw(eng, arena, "vcs_auto_cleanup", "true") == "true",
     default_effort: get_setting_raw(eng, arena, "default_effort", ""),
     default_mode: get_setting_raw(eng, arena, "default_mode", "default"),
-    auto_minimize_sides: str_eq(get_setting_raw(eng, arena, "auto_minimize_sides", "false"), "true"),
-    notify_enabled: str_eq(get_setting_raw(eng, arena, "notify_enabled", "false"), "true"),
-    sound_enabled: str_eq(get_setting_raw(eng, arena, "sound_enabled", "true"), "true"),
+    auto_minimize_sides: get_setting_raw(eng, arena, "auto_minimize_sides", "false") == "true",
+    notify_enabled: get_setting_raw(eng, arena, "notify_enabled", "false") == "true",
+    sound_enabled: get_setting_raw(eng, arena, "sound_enabled", "true") == "true",
     workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
     system_prompt: get_setting_raw(eng, arena, "system_prompt", ""),
     post_edit_hook: get_setting_raw(eng, arena, "post_edit_hook", ""),
-    auto_audit_conductor: str_eq(get_setting_raw(eng, arena, "auto_audit_conductor", "false"), "true"),
+    auto_audit_conductor: get_setting_raw(eng, arena, "auto_audit_conductor", "false") == "true",
     telegram_bot_token: get_setting_raw(eng, arena, "telegram_bot_token", ""),
     telegram_chat_id: get_setting_raw(eng, arena, "telegram_chat_id", ""),
     discord_webhook_url: get_setting_raw(eng, arena, "discord_webhook_url", ""),
@@ -2395,7 +2456,7 @@ fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: str, up_to_step_id: 
   keep_count: usize = src_steps.len
   if up_to_step_id.len > 0 {
     for st, i in src_steps {
-      if str_eq(st.step_id, up_to_step_id) {
+      if st.step_id == up_to_step_id {
         keep_count = i + 1
         break
       }
@@ -2414,7 +2475,7 @@ fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: str, up_to_step_id: 
   for i in 0..keep_count {
     st := src_steps[i]
     st.run_id = new_id
-    if str_eq(st.status, "running") || str_eq(st.status, "pending") {
+    if st.status == "running" || st.status == "pending" {
       st.status = "completed"
     }
     cloned_steps[i] = st
@@ -2465,7 +2526,7 @@ fn compact_run_db(eng: *Engine, arena: *mem.Arena, run_id: str) CompactRunRespon
   turn_num: usize = 0
   for st in steps {
     turn_num += 1
-    strings.push(&b, strings.format(arena, "- **Turn {} ({})**: ", turn_num, st.title))
+    strings.push_format(&b, "- **Turn {} ({})**: ", turn_num, st.title)
     p_snip := strings.trim(st.prompt)
     if p_snip.len > 140 { p_snip = p_snip[..140] }
     strings.push(&b, p_snip)
@@ -2539,24 +2600,24 @@ fn build_run_markdown_export(eng: *Engine, arena: *mem.Arena, run_id: str) RunEx
   strings.push(&b, "# ")
   strings.push(&b, title)
   strings.push(&b, "\n\n")
-  strings.push(&b, strings.format(arena, "- **Workspace:** `/{}`\n", run.workspace))
-  strings.push(&b, strings.format(arena, "- **Status:** `{}`\n", run.status))
+  strings.push_format(&b, "- **Workspace:** `/{}`\n", run.workspace)
+  strings.push_format(&b, "- **Status:** `{}`\n", run.status)
   if run.cwd.len > 0 {
-    strings.push(&b, strings.format(arena, "- **Directory:** `{}`\n", run.cwd))
+    strings.push_format(&b, "- **Directory:** `{}`\n", run.cwd)
   }
   if run.worktree_branch.len > 0 {
-    strings.push(&b, strings.format(arena, "- **Branch / Workspace:** `{}`\n", run.worktree_branch))
+    strings.push_format(&b, "- **Branch / Workspace:** `{}`\n", run.worktree_branch)
   }
   if run.settle_note.len > 0 {
-    strings.push(&b, strings.format(arena, "- **Settle Note:** {}\n", run.settle_note))
+    strings.push_format(&b, "- **Settle Note:** {}\n", run.settle_note)
   }
   if run.input_tokens + run.output_tokens > 0 {
-    strings.push(&b, strings.format(arena, "- **Tokens:** {} in / {} out\n", run.input_tokens, run.output_tokens))
+    strings.push_format(&b, "- **Tokens:** {} in / {} out\n", run.input_tokens, run.output_tokens)
   }
   strings.push(&b, "\n---\n\n")
 
   for st, i in steps {
-    strings.push(&b, strings.format(arena, "## Turn {} — {}\n\n", i + 1, st.title))
+    strings.push_format(&b, "## Turn {} — {}\n\n", i + 1, st.title)
     if st.prompt.len > 0 {
       strings.push(&b, "### Prompt\n\n")
       strings.push(&b, st.prompt)
@@ -2711,9 +2772,7 @@ fn has_imported_external_ref_db(eng: *Engine, ext_ref: str, session_id: str) boo
       return false
     }
     defer sqlite.done(&stmt)
-    if sqlite.next(&stmt) catch false {
-      return true
-    }
+    if sqlite.next(&stmt) catch false { return true }
   }
   if session_id.len > 0 {
     prep := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE session_id = ?1 LIMIT 1") catch {
@@ -2725,9 +2784,7 @@ fn has_imported_external_ref_db(eng: *Engine, ext_ref: str, session_id: str) boo
       return false
     }
     defer sqlite.done(&stmt)
-    if sqlite.next(&stmt) catch false {
-      return true
-    }
+    if sqlite.next(&stmt) catch false { return true }
   }
   return false
 }
@@ -2743,9 +2800,7 @@ fn find_run_id_by_external_ref_db(eng: *Engine, arena: *mem.Arena, ext_ref: str)
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, ext_ref) catch { return "" }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sq_text(arena, &stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sq_text(arena, &stmt, 0) }
   return ""
 }
 
@@ -2800,9 +2855,7 @@ fn count_child_runs_db(eng: *Engine, parent_id: str) i64 {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, parent_id) catch { return 0 }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sqlite.integer(&stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sqlite.integer(&stmt, 0) }
   return 0
 }
 
@@ -3152,7 +3205,7 @@ fn replace_imported_steps_db(
   for os in old_steps {
     still_present := false
     for ns in steps {
-      if str_eq(os.step_id, ns.step_id) {
+      if os.step_id == ns.step_id {
         still_present = true
         break
       }
@@ -3200,24 +3253,24 @@ fn replace_imported_steps_db(
   for step in steps {
     found_idx: isize = -1
     for os, oi in old_steps {
-      if str_eq(os.step_id, step.step_id) {
+      if os.step_id == step.step_id {
         found_idx = #cast(isize, oi)
         break
       }
     }
     if found_idx >= 0 {
       os := old_steps[#cast(usize, found_idx)]
-      if str_eq(os.title, step.title) &&
-         str_eq(os.kind, step.kind) &&
-         str_eq(os.provider, step.provider) &&
-         str_eq(os.model, step.model) &&
-         str_eq(os.prompt, step.prompt) &&
-         str_eq(os.status, step.status) &&
-         str_eq(os.output, step.output) &&
-         str_eq(os.error, step.error) &&
-         os.started_at == step.started_at &&
-         os.finished_at == step.finished_at &&
-         os.seq == step.seq {
+      if os.title == step.title &&
+        os.kind == step.kind &&
+        os.provider == step.provider &&
+        os.model == step.model &&
+        os.prompt == step.prompt &&
+        os.status == step.status &&
+        os.output == step.output &&
+        os.error == step.error &&
+        os.started_at == step.started_at &&
+        os.finished_at == step.finished_at &&
+        os.seq == step.seq {
         continue
       }
       sqlite.run(
@@ -3335,18 +3388,14 @@ fn replace_imported_steps_db(
       if old_evs.len - s <= best_matched { break }
       oe0 := old_evs[s]
       ne0 := activities[0]
-      if !str_eq(oe0.step_id, ne0.step_id) || !str_eq(oe0.kind, ne0.kind) || !str_eq(oe0.text, ne0.text) {
-        continue
-      }
+      if oe0.step_id != ne0.step_id || oe0.kind != ne0.kind || oe0.text != ne0.text { continue }
       max_m := old_evs.len - s
       if activities.len < max_m { max_m = activities.len }
       m: usize = 1
       for m < max_m {
         oe := old_evs[s + m]
         ne := activities[m]
-        if !str_eq(oe.step_id, ne.step_id) || !str_eq(oe.kind, ne.kind) || !str_eq(oe.text, ne.text) {
-          break
-        }
+        if oe.step_id != ne.step_id || oe.kind != ne.kind || oe.text != ne.text { break }
         m += 1
       }
       if m > best_matched {
@@ -3417,7 +3466,7 @@ fn replace_imported_steps_db(
   }
 
   finished_val := updated_at
-  if str_eq(run_status, "running") { finished_val = 0 }
+  if run_status == "running" { finished_val = 0 }
 
   prep_upd := sq_prepare(
     eng.db,
@@ -3459,9 +3508,7 @@ fn get_kv_setting_db(eng: *Engine, arena: *mem.Arena, key: str) str {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, key) catch { return "" }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sq_text(arena, &stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sq_text(arena, &stmt, 0) }
   return ""
 }
 
@@ -3953,7 +4000,7 @@ fn list_run_prompts_db(eng: *Engine, arena: *mem.Arena, run_id: str) []RunPrompt
     st := sq_text(arena, &stmt, 6)
     resp := sq_text(arena, &stmt, 7)
     // Never echo answered secrets back to UI/chat history lists
-    if is_sec && str_eq(st, "answered") {
+    if is_sec && st == "answered" {
       resp = `{"redacted":true}`
     }
     buf[cnt] = RunPromptRecord{
@@ -4000,7 +4047,7 @@ fn answer_run_prompt_db(
   }
   sync.unlock(&eng.lock)
   rec := get_run_prompt_db(eng, arena, run_id, prompt_id)
-  if rec.is_secret && str_eq(rec.status, "answered") {
+  if rec.is_secret && rec.status == "answered" {
     rec.response_json = `{"redacted":true}`
   }
   return rec
@@ -4032,9 +4079,7 @@ fn count_imported_prompts_db(eng: *Engine, run_id: str) i64 {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, run_id) catch { return 0 }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sqlite.integer(&stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sqlite.integer(&stmt, 0) }
   return 0
 }
 
@@ -4091,14 +4136,14 @@ fn sync_imported_prompts_db(
     for p in prompts {
       matched := false
       for ex in existing {
-        if str_eq(ex.id, p.id) {
-          if str_eq(ex.step_id, p.step_id) &&
-             str_eq(ex.title, p.title) &&
-             str_eq(ex.description, p.description) &&
-             str_eq(ex.spec_json, p.spec_json) &&
-             str_eq(ex.status, p.status) &&
-             str_eq(ex.response_json, p.response_json) &&
-             ex.is_secret == p.is_secret {
+        if ex.id == p.id {
+          if ex.step_id == p.step_id &&
+            ex.title == p.title &&
+            ex.description == p.description &&
+            ex.spec_json == p.spec_json &&
+            ex.status == p.status &&
+            ex.response_json == p.response_json &&
+            ex.is_secret == p.is_secret {
             matched = true
           }
           break
@@ -4118,7 +4163,7 @@ fn sync_imported_prompts_db(
   for ex in existing {
     keep := false
     for p in prompts {
-      if str_eq(ex.id, p.id) {
+      if ex.id == p.id {
         keep = true
         break
       }
@@ -4322,9 +4367,7 @@ fn get_project_memory_db(eng: *Engine, arena: *mem.Arena, workspace: str) Projec
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, ws) catch { return ProjectMemoryRecord{ workspace: ws } }
   defer sqlite.done(&stmt)
-  if !(sqlite.next(&stmt) catch false) {
-    return ProjectMemoryRecord{ workspace: ws }
-  }
+  if !(sqlite.next(&stmt) catch false) { return ProjectMemoryRecord{ workspace: ws } }
   return ProjectMemoryRecord{
     workspace: sq_text(arena, &stmt, 0),
     cwd: sq_text(arena, &stmt, 1),
@@ -4381,9 +4424,7 @@ fn count_active_subagents_db(eng: *Engine, parent_id: str) i64 {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, parent_id) catch { return 0 }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false {
-    return sqlite.integer(&stmt, 0)
-  }
+  if sqlite.next(&stmt) catch false { return sqlite.integer(&stmt, 0) }
   return 0
 }
 
@@ -4555,18 +4596,17 @@ fn get_analytics_db(eng: *Engine, arena: *mem.Arena) AnalyticsResponse {
 
 
 // Preview.74 str <-> vendor/sqlite []const u8 boundary helpers
-fn str_eq(a: str, b: str) bool { return a == b }
-fn sq_open(path: str) sqlite.Database!io.IoErr { return try sqlite.open(#cast([]const u8, path)) }
+fn sq_open(path: str) sqlite.Database!io.IoErr { return try sqlite.open(path) }
 fn sq_open_with_options(path: str, _buf: []u8, opts: sqlite.OpenOptions) sqlite.Database!io.IoErr {
   _ = _buf
-  return try sqlite.open_with_options(#cast([]const u8, path), opts)
+  return try sqlite.open_with_options(path, opts)
 }
-fn sq_prepare(db: sqlite.Database, sql: str) sqlite.Prepared!io.IoErr { return try sqlite.prepare(db, #cast([]const u8, sql)) }
+fn sq_prepare(db: sqlite.Database, sql: str) sqlite.Prepared!io.IoErr { return try sqlite.prepare(db, sql) }
 fn sq_execute(db: sqlite.Database, sql: str, _buf: []u8) !io.IoErr {
   _ = _buf
-  try sqlite.execute(db, #cast([]const u8, sql))
+  try sqlite.execute(db, sql)
 }
 fn sq_text(arena: *mem.Arena, stmt: *const sqlite.Statement, idx: usize) str { return strings.from_bytes(sqlite.text(arena, stmt, idx)) }
 fn read_text_capped(arena: *mem.Arena, path: str, max_bytes: usize) str!io.IoErr {
-  return strings.from_bytes(try fs.read_all(arena, path, max_bytes))
+  return try fs.read_text_bounded(arena, path, max_bytes)
 }

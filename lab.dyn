@@ -76,7 +76,7 @@ fn run_lab_cmd(
   }
   in_redir := process.Redirect{}
   if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
-  raw := try process.capture(
+  raw := try process.capture_text(
     arena,
     exe,
     argv,
@@ -93,8 +93,8 @@ fn run_lab_cmd(
     },
   )
   return CmdCaptured{
-    output: strings.from_bytes(raw.output),
-    errors: strings.from_bytes(raw.errors),
+    output: raw.output,
+    errors: raw.errors,
     exit: raw.exit,
     timed_out: raw.timed_out,
     limit_reached: raw.limit_reached,
@@ -102,9 +102,15 @@ fn run_lab_cmd(
 }
 
 fn cleanup_lab_files(dir: str, file1: str, file2: str) {
-  if file1.len > 0 { fs.remove(file1) catch {} }
-  if file2.len > 0 { fs.remove(file2) catch {} }
-  if dir.len > 0 { fs.remove_directory(dir) catch {} }
+  if file1.len > 0 {
+    fs.remove(file1) catch {}
+  }
+  if file2.len > 0 {
+    fs.remove(file2) catch {}
+  }
+  if dir.len > 0 {
+    fs.remove_directory(dir) catch {}
+  }
 }
 
 fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabRunResponse {
@@ -112,10 +118,10 @@ fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabR
   lang := strings.trim(req.language)
   mode := strings.trim(req.mode)
   if mode.len == 0 { mode = "run" }
-  is_check := str_eq(mode, "check")
+  is_check := mode == "check"
 
   // Special case: DCF validates against workflow.schema.dcf (or freeform if no `steps`).
-  if str_eq(lang, "dcf") {
+  if lang == "dcf" {
     _ = fs.make_directory_all(".duet/lab") catch {}
     tmp := strings.format(arena, ".duet/lab/dcf-{}.dcf", time.monotonic_ns())
     fs.write_text(tmp, req.source) catch err {
@@ -163,7 +169,7 @@ fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabR
   found_spec := false
   spec := LabLanguageSpec{}
   for item in LabSpecs {
-    if str_eq(item.id, lang) {
+    if item.id == lang {
       spec = item
       found_spec = true
       break
@@ -191,7 +197,7 @@ fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabR
   defer cleanup_lab_files(run_dir, src_path, bin_path)
 
   // Compiled two-step languages: C and Rust
-  if str_eq(lang, "c") {
+  if lang == "c" {
     if is_check {
       argv: [5]str = [exe, "-Wall", "-Wextra", "-fsyntax-only", src_path]
       cap := run_lab_cmd(arena, exe, argv[..], ".") catch err {
@@ -234,7 +240,7 @@ fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabR
     }
   }
 
-  if str_eq(lang, "rust") {
+  if lang == "rust" {
     if is_check {
       argv: [5]str = [exe, "--emit=metadata", "-o", bin_path, src_path]
       cap := run_lab_cmd(arena, exe, argv[..], ".") catch err {
@@ -282,43 +288,52 @@ fn execute_lab_snippet(eng: *Engine, arena: *mem.Arena, req: LabRunRequest) LabR
   argc: usize = 0
   push_arg(args_buf[..], &argc, exe)
 
-  if str_eq(lang, "dyn") {
-    if is_check {
-      push_arg(args_buf[..], &argc, "check")
-      push_arg(args_buf[..], &argc, run_dir)
-    } else {
-      push_arg(args_buf[..], &argc, "run")
-      push_arg(args_buf[..], &argc, run_dir)
+  case lang {
+    "dyn" => {
+      if is_check {
+        push_arg(args_buf[..], &argc, "check")
+        push_arg(args_buf[..], &argc, run_dir)
+      } else {
+        push_arg(args_buf[..], &argc, "run")
+        push_arg(args_buf[..], &argc, run_dir)
+      }
     }
-  } else if str_eq(lang, "ts") {
-    push_arg(args_buf[..], &argc, "run")
-    push_arg(args_buf[..], &argc, src_path)
-  } else if str_eq(lang, "python") {
-    if is_check {
-      push_arg(args_buf[..], &argc, "-m")
-      push_arg(args_buf[..], &argc, "py_compile")
-      push_arg(args_buf[..], &argc, src_path)
-    } else {
-      push_arg(args_buf[..], &argc, src_path)
-    }
-  } else if str_eq(lang, "go") {
-    push_arg(args_buf[..], &argc, "run")
-    push_arg(args_buf[..], &argc, src_path)
-  } else if str_eq(lang, "zig") {
-    if is_check {
-      push_arg(args_buf[..], &argc, "ast-check")
-      push_arg(args_buf[..], &argc, src_path)
-    } else {
+    "ts" => {
       push_arg(args_buf[..], &argc, "run")
       push_arg(args_buf[..], &argc, src_path)
     }
-  } else if str_eq(lang, "lua") {
-    push_arg(args_buf[..], &argc, src_path)
-  } else if str_eq(lang, "bash") {
-    if is_check {
-      push_arg(args_buf[..], &argc, "-n")
+    "python" => {
+      if is_check {
+        push_arg(args_buf[..], &argc, "-m")
+        push_arg(args_buf[..], &argc, "py_compile")
+        push_arg(args_buf[..], &argc, src_path)
+      } else {
+        push_arg(args_buf[..], &argc, src_path)
+      }
     }
-    push_arg(args_buf[..], &argc, src_path)
+    "go" => {
+      push_arg(args_buf[..], &argc, "run")
+      push_arg(args_buf[..], &argc, src_path)
+    }
+    "zig" => {
+      if is_check {
+        push_arg(args_buf[..], &argc, "ast-check")
+        push_arg(args_buf[..], &argc, src_path)
+      } else {
+        push_arg(args_buf[..], &argc, "run")
+        push_arg(args_buf[..], &argc, src_path)
+      }
+    }
+    "lua" => {
+      push_arg(args_buf[..], &argc, src_path)
+    }
+    "bash" => {
+      if is_check {
+        push_arg(args_buf[..], &argc, "-n")
+      }
+      push_arg(args_buf[..], &argc, src_path)
+    }
+    _ => {}
   }
 
   cap := run_lab_cmd(arena, exe, args_buf[..argc], ".") catch err {

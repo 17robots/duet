@@ -126,12 +126,10 @@ struct AuthProbe {
 }
 
 fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthProbe {
-  if !found {
-    return AuthProbe{ status: "not_installed", detail: "Binary not found" }
-  }
+  if !found { return AuthProbe{ status: "not_installed", detail: "Binary not found" } }
   home := process.environment_or(arena, "HOME", "")
 
-  if str_eq(id, "claude") {
+  if id == "claude" {
     if home.len > 0 && (fs.exists(strings.format(arena, "{}/.claude/.credentials.json", home)) || fs.exists(strings.format(arena, "{}/.claude.json", home))) {
       return AuthProbe{ status: "logged_in", detail: "Claude subscription session detected" }
     }
@@ -141,7 +139,7 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "not_logged_in", detail: "Run `claude login` or set ANTHROPIC_API_KEY" }
   }
 
-  if str_eq(id, "codex") {
+  if id == "codex" {
     if home.len > 0 && fs.exists(strings.format(arena, "{}/.codex/auth.json", home)) {
       return AuthProbe{ status: "logged_in", detail: "ChatGPT / Codex session detected" }
     }
@@ -151,7 +149,7 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "not_logged_in", detail: "Run `codex login` or set OPENAI_API_KEY" }
   }
 
-  if str_eq(id, "gemini") {
+  if id == "gemini" {
     if home.len > 0 && fs.exists(strings.format(arena, "{}/.gemini/oauth_creds.json", home)) {
       return AuthProbe{ status: "logged_in", detail: "Google OAuth session detected" }
     }
@@ -161,7 +159,7 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "not_logged_in", detail: "Run `gemini` to sign in or set GEMINI_API_KEY" }
   }
 
-  if str_eq(id, "antigravity") {
+  if id == "antigravity" {
     if process.environment_or(arena, "AGY_ADC_AUTH", "").len > 0 {
       return AuthProbe{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
     }
@@ -177,7 +175,7 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
   }
 
-  if str_eq(id, "opencode") {
+  if id == "opencode" {
     if home.len > 0 && fs.exists(strings.format(arena, "{}/.local/share/opencode/auth.json", home)) {
       return AuthProbe{ status: "logged_in", detail: "OpenCode credentials detected" }
     }
@@ -187,7 +185,7 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "not_logged_in", detail: "Run `opencode auth login`" }
   }
 
-  if str_eq(id, "pi") {
+  if id == "pi" {
     if home.len > 0 && fs.exists(strings.format(arena, "{}/.pi/agent/auth.json", home)) {
       return AuthProbe{ status: "logged_in", detail: "Pi session detected" }
     }
@@ -197,14 +195,14 @@ fn check_tool_auth(arena: *mem.Arena, id: str, found: bool, bin_path: str) AuthP
     return AuthProbe{ status: "logged_in", detail: "Ready (local CLI)" }
   }
 
-  if str_eq(id, "ollama") {
+  if id == "ollama" {
     if probe_http_endpoint(arena, "http://127.0.0.1:11434/api/tags") {
       return AuthProbe{ status: "local", detail: "Local Ollama daemon listening on :11434" }
     }
     return AuthProbe{ status: "not_logged_in", detail: "Start daemon with `ollama serve`" }
   }
 
-  if str_eq(id, "gh") {
+  if id == "gh" {
     argv: [3]str = [bin_path, "auth", "status"]
     cap := run_lab_cmd(arena, bin_path, argv[..], ".") catch {
       return AuthProbe{ status: "not_logged_in", detail: "Run `gh auth login`" }
@@ -350,12 +348,8 @@ fn suggest_update_cmd(arena: *mem.Arena, item: ToolCatalogItem, bin_path: str) s
   if bin_path.len > 0 && strings.contains(bin_path, "mise") && item.mise_name.len > 0 {
     return strings.format(arena, "mise upgrade {}", item.mise_name)
   }
-  if item.npm_pkg.len > 0 {
-    return strings.format(arena, "npm install -g {}@latest", item.npm_pkg)
-  }
-  if item.mise_name.len > 0 {
-    return strings.format(arena, "mise upgrade {}", item.mise_name)
-  }
+  if item.npm_pkg.len > 0 { return strings.format(arena, "npm install -g {}@latest", item.npm_pkg) }
+  if item.mise_name.len > 0 { return strings.format(arena, "mise upgrade {}", item.mise_name) }
   return ""
 }
 
@@ -365,7 +359,7 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
 
   for item, i in cat {
     path: str = ""
-    if str_eq(item.id, "antigravity") {
+    if item.id == "antigravity" {
       path = discover_antigravity_binary(arena)
     } else {
       path = discover_binary(arena, item.binary)
@@ -375,10 +369,10 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
     ver: str = ""
     if found {
       cap := CmdCaptured{}
-      if str_eq(item.id, "go") || str_eq(item.id, "zig") || str_eq(item.id, "tailscale") {
+      if item.id == "go" || item.id == "zig" || item.id == "tailscale" {
         argv_v: [2]str = [path, "version"]
         cap = run_lab_cmd(arena, path, argv_v[..], ".") catch { break CmdCaptured{} }
-      } else if str_eq(item.id, "kubectl") {
+      } else if item.id == "kubectl" {
         argv_k: [3]str = [path, "version", "--client"]
         cap = run_lab_cmd(arena, path, argv_k[..], ".") catch { break CmdCaptured{} }
       } else {
@@ -449,7 +443,7 @@ fn run_discovery(eng: *Engine, arena: *mem.Arena, fetch_updates: bool) Discovery
 fn run_tool_update(eng: *Engine, arena: *mem.Arena, id: str) UpdateToolResponse {
   cat := catalog_items(arena)
   for item in cat {
-    if !str_eq(item.id, id) { continue }
+    if item.id != id { continue }
     path := discover_binary(arena, item.binary)
     cmd := suggest_update_cmd(arena, item, path)
     if cmd.len == 0 {
@@ -512,9 +506,7 @@ fn parse_duration_ms_from_text(lower: str) i64 {
 }
 
 fn detect_rate_limit(arena: *mem.Arena, text: str, now_ms: i64) RateLimitHit {
-  if text.len == 0 {
-    return RateLimitHit{ limited: false }
-  }
+  if text.len == 0 { return RateLimitHit{ limited: false } }
   low := ascii_lower(arena, text)
   matched := strings.contains(low, "rate limit") ||
     strings.contains(low, "rate_limit") ||
@@ -527,9 +519,7 @@ fn detect_rate_limit(arena: *mem.Arena, text: str, now_ms: i64) RateLimitHit {
     strings.contains(low, "overloaded_error") ||
     strings.contains(low, "resets in ") ||
     strings.contains(low, "try again in ")
-  if !matched {
-    return RateLimitHit{ limited: false }
-  }
+  if !matched { return RateLimitHit{ limited: false } }
   delta := parse_duration_ms_from_text(low)
   if delta <= 0 {
     // Sensible default: 15 minutes
@@ -577,11 +567,9 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
   defer http.pool_close(&pool)
 
   for c in conns {
-    if !c.enabled || !str_eq(c.kind, "webhook") || c.endpoint.len == 0 { continue }
-    if c.scope.len > 0 && !str_eq(c.scope, "global") && !strings.contains(c.scope, event_name) {
-      continue
-    }
-    _ = http.client_fetch(arena, &pool, c.endpoint, "POST", hdrs[..], #cast([]const u8, body), 1) catch { continue }
+    if !c.enabled || c.kind != "webhook" || c.endpoint.len == 0 { continue }
+    if c.scope.len > 0 && c.scope != "global" && !strings.contains(c.scope, event_name) { continue }
+    _ = http.client_fetch(arena, &pool, c.endpoint, "POST", hdrs[..], body, 1) catch { continue }
   }
 }
 
@@ -589,7 +577,7 @@ fn cleanup_isolated_workspace(eng: *Engine, arena: *mem.Arena, run: *const RunRe
   if run.worktree_path.len == 0 { return }
   s := load_app_settings(eng, arena)
   if !s.vcs_auto_cleanup { return }
-  if str_eq(run.vcs_kind, "jj") && run.worktree_branch.len > 0 {
+  if run.vcs_kind == "jj" && run.worktree_branch.len > 0 {
     args: [3]str = ["workspace", "forget", run.worktree_branch]
     _ = run_jj_raw(arena, run.worktree_path, args[..]) catch { break CmdCaptured{} }
   } else {

@@ -130,9 +130,7 @@ fn resolve_duet_home(arena: *mem.Arena, exe_dir: str, override_dir: str) str {
     return trimmed_slashes(override_dir)
   }
   env_home := process.environment_or(arena, "DUET_HOME", "")
-  if env_home.len > 0 && is_duet_home(arena, env_home) {
-    return trimmed_slashes(env_home)
-  }
+  if env_home.len > 0 && is_duet_home(arena, env_home) { return trimmed_slashes(env_home) }
   // If launched from build/duet-desktop, parent directory is the duet repo root.
   parent := directory_of(exe_dir)
   if is_duet_home(arena, parent) { return parent }

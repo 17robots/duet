@@ -39,7 +39,7 @@ struct TermReaderArgs {
 
 fn find_terminal_slot_locked(eng: *Engine, id: str) isize {
   for *slot, i in eng.terminals[..] {
-    if slot.active && str_eq(strings.from_bytes(slot.id_buf[..slot.id_len]), id) {
+    if slot.active && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
       return #cast(isize, i)
     }
   }
@@ -90,16 +90,12 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     ready := pty.readable(term, 150 * time.Millisecond) catch {
       break
     }
-    if !ready {
-      continue
-    }
+    if !ready { continue }
     n := pty.read(term, buf[..]) catch err {
       if err == .WouldBlock { continue }
       break
     }
-    if n == 0 {
-      break
-    }
+    if n == 0 { break }
     sync.lock(&eng.term_lock)
     s := &eng.terminals[idx]
     if s.active {
@@ -240,7 +236,7 @@ fn write_terminal_input(eng: *Engine, id: str, data: str) !io.IoErr {
 
   offset: usize = 0
   for offset < data.len {
-    written := pty.write(term, #cast([]const u8, data[offset..])) catch err {
+    written := pty.write(term, data[offset..]) catch err {
       if err == .WouldBlock {
         time.sleep(5 * time.Millisecond)
         continue
@@ -355,7 +351,7 @@ fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: str, dir: str, max_by
     for *slot, i in eng.terminals[..] {
       if !slot.active { continue }
       cwd_s := strings.from_bytes(slot.cwd_buf[..slot.cwd_len])
-      matches_dir := dir.len == 0 || str_eq(cwd_s, dir)
+      matches_dir := dir.len == 0 || cwd_s == dir
       if matches_dir && (target_idx < 0 || slot.total_written >= best_written) {
         target_idx = #cast(isize, i)
         best_written = slot.total_written

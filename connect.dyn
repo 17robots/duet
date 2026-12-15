@@ -27,9 +27,7 @@ fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
   buf: [128]u8
   alen: u32 = 128
   rc := connect_getpeername(#cast(i32, fd), &buf[0], &alen)
-  if rc != 0 {
-    return PeerInfo{ is_loopback: false, ip: "unknown" }
-  }
+  if rc != 0 { return PeerInfo{ is_loopback: false, ip: "unknown" } }
   fam: u16 = #cast(u16, buf[0]) | (#cast(u16, buf[1]) << 8)
   if fam == 2 && alen >= 8 {
     a := buf[4]
@@ -48,9 +46,7 @@ fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
     for i in 0..15 {
       if buf[8 + i] != 0 { is_v6_lo = false }
     }
-    if is_v6_lo && buf[23] == 1 {
-      return PeerInfo{ is_loopback: true, ip: "::1" }
-    }
+    if is_v6_lo && buf[23] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
     // IPv4-mapped IPv6 ::ffff:127.x.x.x
     if buf[18] == 0xff && buf[19] == 0xff && buf[20] == 127 {
       ip := strings.format(arena, "{}.{}.{}.{}", buf[20], buf[21], buf[22], buf[23])
@@ -324,9 +320,7 @@ fn claim_pairing(
   peer_ip: str,
 ) ClaimPairingResponse {
   code := strings.trim(req.code)
-  if code.len == 0 {
-    return ClaimPairingResponse{ ok: false, error: "Pairing code is required" }
-  }
+  if code.len == 0 { return ClaimPairingResponse{ ok: false, error: "Pairing code is required" } }
   dev_name := strings.trim(req.device_name)
   if dev_name.len == 0 { dev_name = "Phone" }
   platform := strings.trim(req.platform)
@@ -398,15 +392,12 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
   tokens := list_active_push_tokens_db(eng, scratch)
   if tokens.len == 0 { return }
 
-  title: str = "duet"
-  if str_eq(event_kind, "completed") {
-    title = "duet · Thread finished"
-  } else if str_eq(event_kind, "failed") {
-    title = "duet · Thread failed"
-  } else if str_eq(event_kind, "approval") {
-    title = "duet · Approval needed"
-  } else if str_eq(event_kind, "rate_limited") {
-    title = "duet · Rate limited"
+  title := case event_kind {
+    "completed" => "duet · Thread finished"
+    "failed" => "duet · Thread failed"
+    "approval" => "duet · Approval needed"
+    "rate_limited" => "duet · Rate limited"
+    _ => "duet"
   }
 
   label := run.title
@@ -462,7 +453,7 @@ fn toggle_tailscale_serve(
   net_info := detect_connect_network(arena)
   target := strings.format(arena, "http://127.0.0.1:{}", port)
 
-  if str_eq(mode, "off") {
+  if mode == "off" {
     argv: [3]str = [ts_bin, "serve", "reset"]
     cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
       return TailscaleServeResponse{
@@ -484,7 +475,7 @@ fn toggle_tailscale_serve(
   }
 
   subcmd: str = "serve"
-  if str_eq(mode, "funnel") { subcmd = "funnel" }
+  if mode == "funnel" { subcmd = "funnel" }
   argv: [5]str = [ts_bin, subcmd, "--bg", "--https=443", target]
   cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
     return TailscaleServeResponse{
@@ -535,9 +526,7 @@ fn pair_remote_duet_host(
     return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
   }
   curl := process.find_executable(arena, "curl") catch ""
-  if curl.len == 0 {
-    return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" }
-  }
+  if curl.len == 0 { return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" } }
   my_name := read_hostname(arena)
   claim_body := json.marshal<ClaimPairingRequest>(arena, ClaimPairingRequest{
     code: code,
@@ -617,9 +606,7 @@ fn launch_on_remote_host(
     return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
   }
   curl := process.find_executable(arena, "curl") catch ""
-  if curl.len == 0 {
-    return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" }
-  }
+  if curl.len == 0 { return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" } }
   ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "home" }
   body := json.marshal<CreateRunRequest>(arena, CreateRunRequest{
@@ -661,9 +648,7 @@ fn launch_on_remote_host(
     return RemoteLaunchResponse{ ok: false, error: "Unexpected response from remote host" }
   }
   err_str := json_str(root, "error")
-  if err_str.len > 0 {
-    return RemoteLaunchResponse{ ok: false, error: err_str }
-  }
+  if err_str.len > 0 { return RemoteLaunchResponse{ ok: false, error: err_str } }
   run_obj := json.object_get(root, "run")
   rid := json_str(run_obj, "id")
   return RemoteLaunchResponse{
