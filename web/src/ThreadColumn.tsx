@@ -2185,20 +2185,28 @@ export function ThreadPane(props: ThreadPaneProps) {
                 —
               </button>
             </Show>
-            <Show when={!props.sideOf && (props.onCollapseColumn || props.onMinimizeToDock)}>
+            <Show when={!props.sideOf && props.onMinimizeToDock}>
               <button
                 type="button"
                 class="icon-btn"
-                title="Collapse to spine (Alt+M) · Shift+click to minimize to dock (Alt+Shift+M)"
+                title="Park thread in rail (hide from strip without settling · Alt+Shift+M)"
+                aria-label="Park thread in rail"
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (e.shiftKey && props.onMinimizeToDock) {
-                    props.onMinimizeToDock();
-                  } else if (props.onCollapseColumn) {
-                    props.onCollapseColumn();
-                  } else {
-                    props.onMinimizeToDock?.();
-                  }
+                  props.onMinimizeToDock?.();
+                }}
+              >
+                ⊟
+              </button>
+            </Show>
+            <Show when={!props.sideOf && props.onCollapseColumn}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Collapse column to spine (Alt+M)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onCollapseColumn?.();
                 }}
               >
                 —
@@ -2375,8 +2383,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                         props.onMinimizeToDock?.();
                       }}
                     >
-                      <span class="menu-glyph">—</span>
-                      <span class="menu-row-label">Minimize to dock</span>
+                      <span class="menu-glyph">⊟</span>
+                      <span class="menu-row-label">Park thread in rail</span>
                       <kbd>Alt+⇧M</kbd>
                     </button>
                   </Show>

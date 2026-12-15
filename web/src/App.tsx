@@ -723,7 +723,10 @@ export function App() {
       return next;
     });
   };
-  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("all");
+  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
+  const [liveMode, setLiveMode] = createSignal(false);
+  const [liveFocusedColId, setLiveFocusedColId] = createSignal("");
+  const [liveColWidths, setLiveColWidths] = createSignal<Record<string, ColumnWidthPreset>>({});
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
@@ -864,7 +867,80 @@ export function App() {
     return list;
   });
 
-  const activeColumns = createMemo(() => columnsByWs()[activeWorkspace()] ?? []);
+  const liveStatusById = createMemo<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    const det = detailsMap();
+    for (const r of runs()) {
+      out[r.id] = det[r.id]?.run.status ?? r.status;
+    }
+    return out;
+  });
+
+  const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
+  const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
+
+  const allOpenStripRunIds = createMemo(() => {
+    const s = new Set<string>();
+    const map = columnsByWs();
+    for (const ws of Object.keys(map)) {
+      for (const c of map[ws] ?? []) {
+        for (const id of c.runIds) {
+          if (!isVirtualPaneId(id)) s.add(id);
+        }
+      }
+    }
+    return s;
+  });
+
+  // Virtual cross-project "⚡ Live" strip: gathers every running, waiting_input, waiting_approval,
+  // rate_limited, failed, or unread thread across all workspaces onto one horizontal strip.
+  const liveRunEntries = createMemo(() => {
+    const unread = unreadRunIdSet();
+    const stMap = liveStatusById();
+    const urgent: Array<{ run: RunRecord; prio: number }> = [];
+    const fallback: RunRecord[] = [];
+    for (const r of runs()) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      const st = stMap[r.id] ?? r.status;
+      if (st === "waiting_approval" || st === "waiting_input") {
+        urgent.push({ run: r, prio: 0 });
+      } else if (st === "running") {
+        urgent.push({ run: r, prio: 1 });
+      } else if (st === "rate_limited" || st === "failed") {
+        urgent.push({ run: r, prio: 2 });
+      } else if (unread.has(r.id)) {
+        urgent.push({ run: r, prio: 3 });
+      } else {
+        fallback.push(r);
+      }
+    }
+    urgent.sort((a, b) => a.prio - b.prio || (b.run.updated_at || 0) - (a.run.updated_at || 0));
+    if (urgent.length > 0) {
+      return { runs: urgent.map((u) => u.run), activeCount: urgent.length };
+    }
+    fallback.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    return { runs: fallback.slice(0, 4), activeCount: 0 };
+  });
+
+  const liveActiveCount = createMemo(() => liveRunEntries().activeCount);
+
+  const liveColumns = createMemo<NiriColumn[]>(() => {
+    const widths = liveColWidths();
+    const defW = appearance().defaultChatWidth;
+    return liveRunEntries().runs.map((r) => {
+      const colId = `live-${r.id}`;
+      return {
+        id: colId,
+        runIds: [r.id],
+        activePane: 0,
+        width: widths[colId] ?? defW,
+      };
+    });
+  });
+
+  const activeColumns = createMemo(() =>
+    liveMode() ? liveColumns() : (columnsByWs()[activeWorkspace()] ?? []),
+  );
   const runsById = createMemo(() => {
     const map = new Map<string, RunRecord>();
     for (const r of runs()) map.set(r.id, r);
@@ -872,6 +948,11 @@ export function App() {
   });
   const focusedColId = createMemo(() => {
     const cols = activeColumns();
+    if (liveMode()) {
+      const savedLive = liveFocusedColId();
+      if (savedLive && cols.some((c) => c.id === savedLive)) return savedLive;
+      return cols[0]?.id ?? "";
+    }
     const saved = focusedColByWs()[activeWorkspace()];
     if (saved && cols.some((c) => c.id === saved)) return saved;
     return cols[cols.length - 1]?.id ?? "";
@@ -1186,6 +1267,7 @@ export function App() {
   );
 
   const selectOverviewColumn = (targetWs: string, targetColId: string) => {
+    setLiveMode(false);
     setActiveWorkspace(targetWs);
     setFocusedColByWs((prev) => ({ ...prev, [targetWs]: targetColId }));
     setZenFocusMode(false);
@@ -1198,7 +1280,48 @@ export function App() {
     glideToColumn(targetColId, true);
   };
 
+  const enterLiveMode = () => {
+    setLiveMode(true);
+    setWsMenuOpen(false);
+    setWsCreateOpen(false);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    const cols = liveColumns();
+    if (cols.length > 0) {
+      const target = liveFocusedColId() && cols.some((c) => c.id === liveFocusedColId())
+        ? liveFocusedColId()
+        : cols[0].id;
+      setLiveFocusedColId(target);
+      glideToColumn(target, true);
+    }
+  };
+
+  const toggleLiveMode = () => {
+    if (liveMode()) {
+      setLiveMode(false);
+      const cols = columnsByWs()[activeWorkspace()] ?? [];
+      if (cols.length > 0) {
+        glideToColumn(focusedColByWs()[activeWorkspace()] ?? cols[cols.length - 1].id, true);
+      }
+    } else {
+      enterLiveMode();
+    }
+  };
+
   const focusColumn = (colId: string, ws = activeWorkspace(), forceGlide = false) => {
+    if (liveMode() || colId.startsWith("live-")) {
+      const alreadyFocused = liveFocusedColId() === colId;
+      if (!alreadyFocused) setLiveFocusedColId(colId);
+      const col = liveColumns().find((c) => c.id === colId);
+      if (col) {
+        const activeId = col.runIds[0];
+        if (activeId) markRunRead(activeId);
+      }
+      if (!overviewMode() && !zenFocusMode() && (!alreadyFocused || forceGlide)) {
+        glideToColumn(colId);
+      }
+      return;
+    }
     const alreadyFocused = focusedColByWs()[ws] === colId;
     if (!alreadyFocused) {
       setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
@@ -1218,6 +1341,10 @@ export function App() {
   };
 
   const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace(), forceGlide = false) => {
+    if (liveMode() || colId.startsWith("live-")) {
+      focusColumn(colId, ws, forceGlide);
+      return;
+    }
     const alreadyFocused = ws === activeWorkspace() && focusedColByWs()[ws] === colId;
     if (!alreadyFocused) {
       setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
@@ -1255,6 +1382,7 @@ export function App() {
   };
 
   const goToWorkspace = (ws: string) => {
+    setLiveMode(false);
     ensureWorkspaceRegistered(ws);
     setActiveWorkspace(ws);
     setWsMenuOpen(false);
@@ -1894,6 +2022,7 @@ export function App() {
     sideOf?: DraftState["sideOf"],
     overrideCwd?: string,
   ) => {
+    setLiveMode(false);
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
@@ -2436,26 +2565,34 @@ export function App() {
     }
   };
 
-  const minimizeThreadToDock = (paneId: string, ws = activeWorkspace()) => {
+  const minimizeThreadToDock = (paneId: string, ws?: string) => {
+    const runRec = runsById().get(paneId);
+    const targetWs = ws || runRec?.workspace || activeWorkspace();
     if (sideMeta()[paneId] || drafts()[paneId]?.sideOf) {
-      minimizeSideChat(paneId, ws);
+      minimizeSideChat(paneId, targetWs);
       return;
     }
     setMinimizedThreadIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
     setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const nextList: NiriColumn[] = [];
-      for (const c of list) {
-        const rem = c.runIds.filter((id) => id !== paneId);
-        if (rem.length > 0) {
-          nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+      const next: Record<string, NiriColumn[]> = { ...prev };
+      for (const k of Object.keys(next)) {
+        const list = next[k] ?? [];
+        if (!list.some((c) => c.runIds.includes(paneId))) continue;
+        const nextList: NiriColumn[] = [];
+        for (const c of list) {
+          const rem = c.runIds.filter((id) => id !== paneId);
+          if (rem.length > 0) {
+            nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+          }
         }
+        next[k] = nextList;
       }
-      return { ...prev, [ws]: nextList };
+      return next;
     });
   };
 
   const restoreMinimizedThread = (paneId: string) => {
+    setLiveMode(false);
     setMinimizedThreadIds((prev) => prev.filter((id) => id !== paneId));
     setMinimizedDockOpen(false);
     const runRec = runsById().get(paneId);
@@ -2526,7 +2663,7 @@ export function App() {
   const attentionRuns = createMemo(() => {
     const unreadSet = new Set(unreadRunIds());
     const priority = (id: string, st: string): number => {
-      if (st === "waiting_approval") return 0;
+      if (st === "waiting_approval" || st === "waiting_input") return 0;
       if (st === "rate_limited") return 1;
       if (st === "failed") return 2;
       if (st === "completed" && unreadSet.has(id)) return 3;
@@ -4425,6 +4562,12 @@ export function App() {
 
   const cycleColumnWidth = (colId: string, ws = activeWorkspace()) => {
     const presets = appearance().presetWidths;
+    if (liveMode() || colId.startsWith("live-")) {
+      const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
+      setLiveColWidths((prev) => ({ ...prev, [colId]: nextWidthFromPresets(cur, presets) }));
+      glideToColumn(colId);
+      return;
+    }
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) =>
@@ -4439,6 +4582,11 @@ export function App() {
   };
 
   const setColumnWidth = (colId: string, width: ColumnWidthPreset, ws = activeWorkspace()) => {
+    if (liveMode() || colId.startsWith("live-")) {
+      setLiveColWidths((prev) => ({ ...prev, [colId]: width }));
+      glideToColumn(colId);
+      return;
+    }
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, width } : c)),
@@ -5086,6 +5234,18 @@ export function App() {
   };
 
   const jumpToRun = (run: RunRecord) => {
+    if (liveMode()) {
+      const liveCol = liveColumns().find((c) => c.runIds.includes(run.id));
+      if (liveCol) {
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        setWsMenuOpen(false);
+        void ensureRunDetail(run.id, false);
+        focusColumn(liveCol.id, activeWorkspace(), true);
+        return;
+      }
+      setLiveMode(false);
+    }
     const ws = run.workspace || "main";
     ensureWorkspaceRegistered(ws);
     if (minimizedThreadIds().includes(run.id)) {
@@ -5221,7 +5381,7 @@ export function App() {
     let hasDone = false;
     for (const c of cols) {
       const st = columnPrimaryStatus(c);
-      if (st === "waiting_approval") return "warn";
+      if (st === "waiting_approval" || st === "waiting_input" || st === "rate_limited") return "warn";
       if (st === "running") hasRunning = true;
       if (st === "completed") hasDone = true;
     }
@@ -6637,9 +6797,9 @@ export function App() {
               }}
               title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
             >
-              <span class="ws-slash">{isHomeWorkspace(activeWorkspace()) ? "⌂" : "/"}</span>
+              <span class="ws-slash">{liveMode() ? "⚡" : isHomeWorkspace(activeWorkspace()) ? "⌂" : "/"}</span>
               <span class="ws-crumb-name">
-                {isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
+                {liveMode() ? "Live" : isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
               </span>
               <IconChevronDown size={11} class="pill-caret" />
             </button>
@@ -6653,13 +6813,41 @@ export function App() {
                   </span>
                 </div>
                 <div class="menu-list">
+                  <div class={`menu-row ws-row ${liveMode() ? "active" : ""}`}>
+                    <button
+                      type="button"
+                      class="ws-row-hit"
+                      onClick={() => enterLiveMode()}
+                    >
+                      <span
+                        class={`t-dot ${
+                          globalStatusCounts().approval > 0
+                            ? "warn"
+                            : globalStatusCounts().running > 0
+                              ? "running"
+                              : "ok"
+                        }`}
+                      />
+                      <span class="ws-row-copy">
+                        <span class="ws-row-name">⚡ Live (All repos)</span>
+                        <span class="ws-row-dir">Running, waiting input & unread side-by-side</span>
+                      </span>
+                      <span class="ws-row-count">{liveActiveCount()}</span>
+                    </button>
+                    <Show when={liveMode()}>
+                      <span class="menu-check-slot">
+                        <IconCheck size={12} />
+                      </span>
+                    </Show>
+                  </div>
+                  <div class="menu-divider" />
                   <For each={workspaces()} keyed={(ws) => ws}>
                     {(ws, idx) => {
                       const isHome = () => isHomeWorkspace(ws());
                       const st = () => workspaceStatus(ws());
                       const cnt = () => (columnsByWs()[ws()] ?? []).length;
                       const dir = () => workspaceDirs()[ws()] || "";
-                      const isCur = () => activeWorkspace() === ws();
+                      const isCur = () => !liveMode() && activeWorkspace() === ws();
                       return (
                         <div class={`menu-row ws-row ${isCur() ? "active" : ""} ${isHome() ? "is-home" : ""}`}>
                           <button
@@ -6826,11 +7014,40 @@ export function App() {
             </button>
           </Show>
 
-          {/* Unified Vertical Tabs Trigger Pill: single click opens/closes thread tab bar */}
+          {/* One-click Cross-Project ⚡ Live Strip Toggle */}
+          <button
+            type="button"
+            class={`live-strip-pill ${liveMode() ? "active" : ""}`}
+            title="Toggle cross-project Live strip (all running, waiting-for-input, and unread threads side-by-side)"
+            onClick={(e) => {
+              e.stopPropagation();
+              setNewMenuOpen(false);
+              setWsMenuOpen(false);
+              setMachineMenuOpen(false);
+              setLayoutMenuOpen(false);
+              toggleLiveMode();
+            }}
+          >
+            <span
+              class={
+                globalStatusCounts().approval > 0
+                  ? "t-dot warn"
+                  : globalStatusCounts().running > 0
+                    ? "t-dot running"
+                    : "t-dot ok"
+              }
+            />
+            <span>Live</span>
+            <Show when={liveActiveCount() > 0}>
+              <strong>{liveActiveCount()}</strong>
+            </Show>
+          </button>
+
+          {/* Unified Vertical Tabs Trigger Pill: single click opens/closes Mission Rail */}
           <button
             type="button"
             class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}
-            title={`Toggle vertical thread tabs (${formatChord(keybinds().toggleVerticalTabs)})`}
+            title={`Toggle Mission Rail (${formatChord(keybinds().toggleVerticalTabs)})`}
             onClick={(e) => {
               e.stopPropagation();
               setNewMenuOpen(false);
@@ -6845,6 +7062,13 @@ export function App() {
               <span>Working</span>
               <strong>{globalStatusCounts().working}</strong>
             </span>
+            <Show when={minimizedThreads().length > 0}>
+              <span class="vtabs-top-sep" />
+              <span class="vtabs-top-seg muted">
+                <span>Parked</span>
+                <strong>{minimizedThreads().length}</strong>
+              </span>
+            </Show>
             <span class="vtabs-top-sep" />
             <span class="vtabs-top-seg muted">
               <span>Settled</span>
@@ -7599,11 +7823,19 @@ export function App() {
           onMouseLeave={scheduleCloseRailPeek}
         >
           <Show when={!railHidden()}>
+            <button
+              type="button"
+              class={`ws-dot-btn is-live ${liveMode() ? "active" : ""} ${globalStatusCounts().approval > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
+              title={`⚡ Live strip — all active & waiting threads across every project (${liveActiveCount()})`}
+              onClick={() => toggleLiveMode()}
+            >
+              <span class="ws-home-glyph">⚡</span>
+            </button>
             <For each={visibleWorkspaces()} keyed={(ws) => ws}>
               {(ws, idx) => {
                 const isHome = () => isHomeWorkspace(ws());
                 const st = () => workspaceStatus(ws());
-                const isActive = () => activeWorkspace() === ws();
+                const isActive = () => !liveMode() && activeWorkspace() === ws();
                 const count = () => (columnsByWs()[ws()] ?? []).length;
                 const hasUnread = () => wsUnreadCount(ws()) > 0;
                 return (
@@ -7652,11 +7884,41 @@ export function App() {
 
           {/* Left Rail Quick-Peek: hover rail (or left edge when hidden) to see every row name + live status badges */}
           <div class="ws-rail-peek" onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              class={`ws-peek-row ${liveMode() ? "active" : ""}`}
+              onClick={() => {
+                setRailPeekOpen(false);
+                enterLiveMode();
+              }}
+            >
+              <span
+                class={`ws-peek-dot ${
+                  globalStatusCounts().approval > 0
+                    ? "warn"
+                    : globalStatusCounts().running > 0
+                      ? "running"
+                      : "ok"
+                }`}
+              />
+              <span class="ws-peek-name">⚡ Live (All repos)</span>
+              <span class="spacer" />
+              <Show when={globalStatusCounts().running > 0}>
+                <span class="ws-peek-badge running">{globalStatusCounts().running}●</span>
+              </Show>
+              <Show when={globalStatusCounts().approval > 0}>
+                <span class="ws-peek-badge warn">{globalStatusCounts().approval}!</span>
+              </Show>
+              <Show when={liveActiveCount() > 0}>
+                <span class="ws-peek-count">{liveActiveCount()}</span>
+              </Show>
+            </button>
+            <div class="ws-peek-divider" />
             <For each={visibleWorkspaces()} keyed={(ws) => ws}>
               {(ws, idx) => {
                 const isHome = () => isHomeWorkspace(ws());
                 const st = () => workspaceStatus(ws());
-                const isActive = () => activeWorkspace() === ws();
+                const isActive = () => !liveMode() && activeWorkspace() === ws();
                 const count = () => (columnsByWs()[ws()] ?? []).length;
                 const runningCount = () =>
                   runs().filter(
@@ -7672,7 +7934,7 @@ export function App() {
                       return false;
                     }
                     const s = detailsMap()[r.id]?.run.status ?? r.status;
-                    return s === "waiting_approval" || s === "rate_limited" || s === "failed";
+                    return s === "waiting_approval" || s === "waiting_input" || s === "rate_limited" || s === "failed";
                   }).length;
                 return (
                   <>
@@ -7732,7 +7994,7 @@ export function App() {
           </div>
         </nav>
 
-        {/* Left Vertical Tabs Sidebar — search & jump across all working and prior settled threads */}
+        {/* Left Multi-Project Mission Rail — Live strip, project-grouped working/parked/settled tree */}
         <ThreadTabsSidebar
           open={settledDrawerOpen()}
           pinned={vtabsPinned()}
@@ -7740,13 +8002,23 @@ export function App() {
           search={settledSearch()}
           runs={runs()}
           activeWorkspace={activeWorkspace()}
+          liveMode={liveMode()}
+          liveActiveCount={liveActiveCount()}
+          runningCount={globalStatusCounts().running}
+          attentionCount={globalStatusCounts().approval}
           openRunIds={activeWsOpenRunIds()}
+          allOpenRunIds={allOpenStripRunIds()}
+          parkedRunIds={parkedRunIdSet()}
+          unreadRunIds={unreadRunIdSet()}
+          liveStatusById={liveStatusById()}
           focusedRunId={focusedCol()?.runIds[focusedCol()?.activePane ?? 0]}
           workingCount={globalStatusCounts().working}
+          parkedCount={minimizedThreads().length}
           settledCount={globalStatusCounts().settled}
           doneWorkingCount={globalStatusCounts().done}
           onTabChange={(t) => setSettledTab(t)}
           onSearchChange={(q) => setSettledSearch(q)}
+          onToggleLiveMode={() => toggleLiveMode()}
           onTogglePin={() => toggleVtabsPinned()}
           onClose={() => {
             if (vtabsPinned()) {
@@ -7760,6 +8032,17 @@ export function App() {
           onOpenRun={(r) => {
             if (!vtabsPinned()) setSettledDrawerOpen(false);
             jumpToRun(r);
+          }}
+          onOpenWorkspace={(ws) => {
+            if (!vtabsPinned()) setSettledDrawerOpen(false);
+            goToWorkspace(ws);
+          }}
+          onParkRun={(r) => {
+            minimizeThreadToDock(r.id, r.workspace || "main");
+          }}
+          onRestoreParkedRun={(id) => {
+            if (!vtabsPinned()) setSettledDrawerOpen(false);
+            restoreMinimizedThread(id);
           }}
           onStackRun={(r) => {
             if (!vtabsPinned()) setSettledDrawerOpen(false);
