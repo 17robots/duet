@@ -820,6 +820,21 @@ fn scan_t3_code(
   }
 }
 
+fn compute_t3_settled(
+  settled_ov: []const u8,
+  settled_at_str: []const u8,
+  unsettled_at_str: []const u8,
+  archived_at_str: []const u8,
+  deleted_at_str: []const u8,
+) bool {
+  if deleted_at_str.len > 0 || archived_at_str.len > 0 { return true }
+  if bytes.equal(settled_ov, "settled") { return true }
+  if bytes.equal(settled_ov, "active") || bytes.equal(settled_ov, "unsettled") { return false }
+  if settled_at_str.len == 0 { return false }
+  if unsettled_at_str.len == 0 { return true }
+  return parse_iso_ms(settled_at_str) > parse_iso_ms(unsettled_at_str)
+}
+
 fn load_t3_thread_turns_with_db(
   eng: *Engine,
   arena: *mem.Arena,
@@ -845,6 +860,7 @@ fn load_t3_thread_turns_with_db(
   settled_at_str: []const u8 = ""
   unsettled_at_str: []const u8 = ""
   archived_at_str: []const u8 = ""
+  deleted_at_str: []const u8 = ""
 
   v2_prep_ok := true
   v2_m_prep := sqlite.prepare(
@@ -861,7 +877,8 @@ fn load_t3_thread_turns_with_db(
             COALESCE(json_extract(t.payload_json, '$.settledOverride'), ''),
             COALESCE(json_extract(t.payload_json, '$.settledAt'), ''),
             COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
-            COALESCE(t.archived_at, '')
+            COALESCE(t.archived_at, ''),
+            COALESCE(t.deleted_at, '')
      FROM orchestration_v2_projection_threads t
      LEFT JOIN projection_projects p ON p.project_id = t.project_id
      WHERE t.thread_id = ?1 LIMIT 1`,
@@ -887,6 +904,7 @@ fn load_t3_thread_turns_with_db(
         settled_at_str = sqlite.text(arena, &v2_stmt, 7)
         unsettled_at_str = sqlite.text(arena, &v2_stmt, 8)
         archived_at_str = sqlite.text(arena, &v2_stmt, 9)
+        deleted_at_str = sqlite.text(arena, &v2_stmt, 10)
       }
       sqlite.done(&v2_stmt)
     }
@@ -904,7 +922,8 @@ fn load_t3_thread_turns_with_db(
               COALESCE(t.settled_override, ''),
               COALESCE(t.settled_at, ''),
               COALESCE(t.unsettled_at, ''),
-              COALESCE(t.archived_at, '')
+              COALESCE(t.archived_at, ''),
+              COALESCE(t.deleted_at, '')
        FROM projection_threads t
        LEFT JOIN projection_projects p ON p.project_id = t.project_id
        LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
@@ -928,6 +947,7 @@ fn load_t3_thread_turns_with_db(
     settled_at_str = sqlite.text(arena, &m_stmt, 7)
     unsettled_at_str = sqlite.text(arena, &m_stmt, 8)
     archived_at_str = sqlite.text(arena, &m_stmt, 9)
+    deleted_at_str = sqlite.text(arena, &m_stmt, 10)
     sqlite.done(&m_stmt)
   }
 
@@ -946,13 +966,12 @@ fn load_t3_thread_turns_with_db(
   out_provider.* = mapped_prov
   out_model.* = model
   out_session_id.* = sid
-  is_settled := bytes.equal(settled_ov, "settled") ||
-    archived_at_str.len > 0 ||
-    (settled_at_str.len > 0 && unsettled_at_str.len == 0)
+  is_settled := compute_t3_settled(settled_ov, settled_at_str, unsettled_at_str, archived_at_str, deleted_at_str)
   out_settled.* = is_settled
   if is_settled {
     sts := parse_iso_ms(settled_at_str)
     if sts == 0 { sts = parse_iso_ms(archived_at_str) }
+    if sts == 0 { sts = parse_iso_ms(deleted_at_str) }
     out_settled_at.* = sts
   }
 
@@ -1180,6 +1199,16 @@ fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: us
   return strings.format(arena, "step-{}", idx + 1)
 }
 
+fn truncate_utf8_bytes(s: []const u8, max_bytes: usize) []const u8 {
+  if s.len <= max_bytes { return s }
+  end := max_bytes
+  // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never slice mid-codepoint.
+  for end > 0 && (s[end] & 0xC0) == 0x80 {
+    end -= 1
+  }
+  return s[..end]
+}
+
 fn load_t3_activities_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
@@ -1192,18 +1221,21 @@ fn load_t3_activities_with_db(
   prep_ok := true
   prep := sqlite.prepare(
     db,
-    `SELECT run_id, type, status, updated_at,
-            COALESCE(json_extract(payload_json, '$.text'), ''),
+    `SELECT run_id, type, status,
+            COALESCE(json_extract(payload_json, '$.startedAt'), updated_at, ''),
+            COALESCE(json_extract(payload_json, '$.text'), json_extract(payload_json, '$.summary'), ''),
             COALESCE(json_extract(payload_json, '$.title'), ''),
-            COALESCE(json_extract(payload_json, '$.input'), ''),
+            COALESCE(json_extract(payload_json, '$.input'), json_extract(payload_json, '$.command'), ''),
             COALESCE(json_extract(payload_json, '$.toolName'), ''),
             COALESCE(json_extract(payload_json, '$.output'), ''),
-            COALESCE(json_extract(payload_json, '$.steps'), '')
+            COALESCE(json_extract(payload_json, '$.steps'), ''),
+            COALESCE(json_extract(payload_json, '$.query'), ''),
+            COALESCE(json_extract(payload_json, '$.path'), json_extract(payload_json, '$.filePath'), '')
      FROM (
        SELECT run_id, type, status, updated_at, payload_json, ordinal
        FROM orchestration_v2_projection_turn_items
        WHERE thread_id = ?1
-         AND type IN ('reasoning', 'command_execution', 'file_change', 'dynamic_tool', 'file_search', 'todo_list')
+         AND type IN ('reasoning', 'command_execution', 'file_change', 'dynamic_tool', 'file_search', 'web_search', 'todo_list')
        ORDER BY ordinal DESC
        LIMIT 600
      )
@@ -1223,6 +1255,7 @@ fn load_t3_activities_with_db(
   home := home_dir(arena)
   out := mem.push_array<EventRecord>(arena, 600)
   cnt: usize = 0
+  earliest_turn_ts := turns[0].started_at
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
     item_rid := sqlite.text(arena, &stmt, 0)
     item_type := sqlite.text(arena, &stmt, 1)
@@ -1234,9 +1267,12 @@ fn load_t3_activities_with_db(
     p_tool := bytes.trim(sqlite.text(arena, &stmt, 7))
     p_output := bytes.trim(sqlite.text(arena, &stmt, 8))
     p_steps := bytes.trim(sqlite.text(arena, &stmt, 9))
+    p_query := bytes.trim(sqlite.text(arena, &stmt, 10))
+    p_path := bytes.trim(sqlite.text(arena, &stmt, 11))
 
-    // Match item's T3 run_id to one of our imported turns; for provider-native
-    // subagents (where turn_items.run_id is empty), match by timestamp.
+    // Match item's T3 run_id to one of our imported turns; if a turn spanned multiple
+    // T3 runs (continuation/wakeup/subagent resume) or run_id is empty, fall back to
+    // timestamp window matching while skipping items older than the loaded turn window.
     matched_idx: i64 = -1
     if item_rid.len > 0 {
       j := turns.len
@@ -1247,12 +1283,16 @@ fn load_t3_activities_with_db(
           break
         }
       }
-    } else if turns.len > 0 {
+    }
+    if matched_idx < 0 && turns.len > 0 {
+      if earliest_turn_ts > 0 && ts > 0 && ts + 5000 < earliest_turn_ts {
+        continue
+      }
       matched_idx = 0
       j := turns.len
       for j > 0 {
         j -= 1
-        if turns[j].started_at == 0 || ts == 0 || turns[j].started_at <= ts {
+        if turns[j].started_at == 0 || ts == 0 || turns[j].started_at <= ts + 2000 {
           matched_idx = #cast(i64, j)
           break
         }
@@ -1264,8 +1304,7 @@ fn load_t3_activities_with_db(
     ev_text: []const u8 = ""
     if bytes.equal(item_type, "reasoning") {
       kind = "thought"
-      ev_text = p_text
-      if ev_text.len > 800 { ev_text = ev_text[..800] }
+      ev_text = truncate_utf8_bytes(p_text, 2400)
     } else if bytes.equal(item_type, "command_execution") {
       kind = "command"
       if p_input.len > 0 {
@@ -1275,7 +1314,27 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = "Ran command"
       }
-      if ev_text.len > 240 { ev_text = ev_text[..240] }
+      ev_text = truncate_utf8_bytes(ev_text, 260)
+    } else if bytes.equal(item_type, "web_search") {
+      kind = "tool"
+      if p_query.len > 0 {
+        ev_text = strings.format(arena, "Search: {}", truncate_utf8_bytes(p_query, 200))
+      } else if p_input.len > 0 {
+        ev_text = strings.format(arena, "Search: {}", truncate_utf8_bytes(p_input, 200))
+      } else if p_title.len > 0 {
+        ev_text = truncate_utf8_bytes(p_title, 220)
+      } else {
+        ev_text = "Web search"
+      }
+    } else if bytes.equal(item_type, "file_change") {
+      kind = "tool"
+      if p_path.len > 0 {
+        ev_text = strings.format(arena, "Edit {}", truncate_utf8_bytes(p_path, 200))
+      } else if p_title.len > 0 {
+        ev_text = truncate_utf8_bytes(p_title, 220)
+      } else {
+        ev_text = "Changed files"
+      }
     } else if bytes.equal(item_type, "dynamic_tool") && bytes.contains(p_tool, "html_render") && p_output.len > 0 {
       // Import T3 Code html_render attachments into native Duet interactive HTML cards
       out_val := json.parse(arena, p_output) catch nil
@@ -1328,7 +1387,7 @@ fn load_t3_activities_with_db(
       if bytes.equal(item_status, "running") && !bytes.starts_with(ev_text, "Running") {
         ev_text = strings.format(arena, "{}…", ev_text)
       }
-      if ev_text.len > 240 { ev_text = ev_text[..240] }
+      ev_text = truncate_utf8_bytes(ev_text, 240)
     }
     if ev_text.len == 0 { continue }
 
@@ -3440,9 +3499,11 @@ fn t3_thread_latest_ms_with_db(
   db: sqlite.Database,
   thread_id: []const u8,
   out_running: *bool,
+  out_settled: *bool,
   out_sig: *u64,
 ) i64 {
   out_running.* = false
+  out_settled.* = false
   out_sig.* = 0
   v2_ok := true
   prep := sqlite.prepare(
@@ -3461,7 +3522,12 @@ fn t3_thread_latest_ms_with_db(
             COALESCE((SELECT ti.ordinal FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
             COALESCE((SELECT LENGTH(ti.payload_json) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
             (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'),
-            (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id)
+            (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id),
+            COALESCE(json_extract(t.payload_json, '$.settledOverride'), ''),
+            COALESCE(json_extract(t.payload_json, '$.settledAt'), ''),
+            COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
+            COALESCE(t.archived_at, ''),
+            COALESCE(t.deleted_at, '')
      FROM orchestration_v2_projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
   ) catch {
@@ -3487,6 +3553,12 @@ fn t3_thread_latest_ms_with_db(
         last_item_len := sqlite.integer(&stmt, 8)
         rr_pend := sqlite.integer(&stmt, 9)
         rr_tot := sqlite.integer(&stmt, 10)
+        s_ov := sqlite.text(arena, &stmt, 11)
+        s_at := sqlite.text(arena, &stmt, 12)
+        u_at := sqlite.text(arena, &stmt, 13)
+        a_at := sqlite.text(arena, &stmt, 14)
+        d_at := sqlite.text(arena, &stmt, 15)
+        out_settled.* = compute_t3_settled(s_ov, s_at, u_at, a_at, d_at)
         if bytes.equal(st, "running") || bytes.equal(st, "queued") || rr_pend > 0 {
           out_running.* = true
         }
@@ -3503,17 +3575,23 @@ fn t3_thread_latest_ms_with_db(
         h = fnv_mix_u64(h, #cast(u64, rr_pend))
         h = fnv_mix_u64(h, #cast(u64, rr_tot))
         if out_running.* { h = fnv_mix_u64(h, 1) } else { h = fnv_mix_u64(h, 2) }
+        if out_settled.* { h = fnv_mix_u64(h, 11) } else { h = fnv_mix_u64(h, 12) }
         out_sig.* = h
       }
       sqlite.done(&stmt)
-      if best > 0 || out_running.* { return best }
+      if best > 0 || out_running.* || out_settled.* { return best }
     }
   }
   v1_ok := true
   prep1 := sqlite.prepare(
     db,
     `SELECT COALESCE(t.updated_at, ''),
-            COALESCE((SELECT MAX(m.updated_at) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id), '')
+            COALESCE((SELECT MAX(m.updated_at) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id), ''),
+            COALESCE(t.settled_override, ''),
+            COALESCE(t.settled_at, ''),
+            COALESCE(t.unsettled_at, ''),
+            COALESCE(t.archived_at, ''),
+            COALESCE(t.deleted_at, '')
      FROM projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
   ) catch {
@@ -3530,6 +3608,13 @@ fn t3_thread_latest_ms_with_db(
       if sqlite.next(&stmt1) catch false {
         t0 := parse_iso_ms(sqlite.text(arena, &stmt1, 0))
         t1 := parse_iso_ms(sqlite.text(arena, &stmt1, 1))
+        out_settled.* = compute_t3_settled(
+          sqlite.text(arena, &stmt1, 2),
+          sqlite.text(arena, &stmt1, 3),
+          sqlite.text(arena, &stmt1, 4),
+          sqlite.text(arena, &stmt1, 5),
+          sqlite.text(arena, &stmt1, 6),
+        )
         best = t0
         if t1 > best { best = t1 }
       }
@@ -3720,8 +3805,9 @@ fn sync_t3_subagents_for_parent(
     existing_id := find_run_id_by_external_ref_db(eng, sub_arena, child_ext_ref)
 
     c_running := false
+    c_src_settled := false
     c_sig: u64 = 0
-    c_latest_ms := t3_thread_latest_ms_with_db(sub_arena, db, meta.thread_id, &c_running, &c_sig)
+    c_latest_ms := t3_thread_latest_ms_with_db(sub_arena, db, meta.thread_id, &c_running, &c_src_settled, &c_sig)
     st_code: u64 = 1
     if bytes.equal(meta.status, "running") { st_code = 2 }
     else if bytes.equal(meta.status, "failed") { st_code = 3 }
@@ -3899,6 +3985,8 @@ fn sync_imported_run_internal(
   ext_ref: []const u8,
   parent_workspace: []const u8,
   parent_cwd: []const u8,
+  existing_status: []const u8,
+  existing_archived: bool,
   existing_updated: i64,
   t3_db: sqlite.Database,
   t3_db_open: bool,
@@ -3959,8 +4047,9 @@ fn sync_imported_run_internal(
       return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "T3 Code database unavailable" }
     }
     src_running := false
+    src_settled := false
     src_sig: u64 = 0
-    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running, &src_sig)
+    src_latest_ms = t3_thread_latest_ms_with_db(arena, use_db, external_id, &src_running, &src_settled, &src_sig)
     sub_cnt: i64 = 0
     sub_running := false
     sub_sig: u64 = 0
@@ -3973,10 +4062,11 @@ fn sync_imported_run_internal(
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     t3_prm_cnt := t3_thread_prompt_count_with_db(use_db, external_id)
     missing_prompts := t3_prm_cnt > 0 && count_imported_prompts_db(eng, run_id) == 0
-    if !force && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
+    archive_differs := src_settled != existing_archived
+    if !force && !archive_differs && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
-    if !force && !missing_subagents && !missing_prompts && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+    if !force && !archive_differs && !missing_subagents && !missing_prompts && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
       if src_sig != 0 { t3_sig_store(run_id, src_sig) }
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -4085,9 +4175,32 @@ fn sync_imported_run_internal(
     run_status = "running"
   }
 
+  // Sync external settle / unsettle state from T3 Code or OpenCode into Duet immediately.
+  archive_changed := false
+  if (bytes.equal(source, "t3code") || bytes.equal(source, "opencode")) && settled != existing_archived {
+    if set_run_archived(eng, run_id, settled) {
+      archive_changed = true
+      if settled {
+        emit_event(eng, run_id, "", "run_settled", strings.format(arena, "Settled in {}", source_label))
+      } else {
+        emit_event(eng, run_id, "", "run_restored", strings.format(arena, "Restored in {}", source_label))
+      }
+    }
+  }
+
   // Compare against currently stored imported steps & activities so identical polls do zero writes.
   changed := imported_run_content_changed(eng, arena, run_id, run_status, steps, activities)
   if !changed {
+    if archive_changed {
+      return SyncRunResponse{
+        ok: true,
+        changed: true,
+        run_id: run_id,
+        source: source_label,
+        step_count: steps.len,
+        detail: strings.format(arena, "Synced settled state from {}", source_label),
+      }
+    }
     if prompts_changed {
       emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced input prompt from {}", source_label))
       return SyncRunResponse{
@@ -4124,6 +4237,16 @@ fn sync_imported_run_internal(
   replace_imported_steps_db(eng, run_id, title, first_prompt, session_id, run_status, latest_step_ts, steps, activities) catch {
     return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
   }
+  // Emit instant lifecycle SSE transition so Working / Home Live / rail badges update in 0ms.
+  if !bytes.equal(existing_status, run_status) {
+    if bytes.equal(run_status, "running") {
+      emit_event(eng, run_id, "", "run_started", source_label)
+    } else if bytes.equal(run_status, "waiting_input") {
+      emit_event(eng, run_id, "", "prompt_needed", source_label)
+    } else if bytes.equal(run_status, "completed") {
+      emit_event(eng, run_id, "", "run_completed", source_label)
+    }
+  }
   emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced {} turns from {}", steps.len, source_label))
   return SyncRunResponse{
     ok: true,
@@ -4146,24 +4269,174 @@ fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, 
     return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while thread is running locally" }
   }
   dummy_db: sqlite.Database
-  return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.workspace, run.cwd, run.updated_at, dummy_db, false, force)
+  return sync_imported_run_internal(eng, arena, run.id, run.external_ref, run.workspace, run.cwd, run.status, run.archived, run.updated_at, dummy_db, false, force)
+}
+
+// Fast sweep over the 40 most recently updated top-level T3 Code v2 threads whenever
+// statev2.sqlite changes on disk:
+//  1. Propagates external settle/archive/delete AND external unsettle/restore immediately.
+//  2. Auto-imports brand-new active T3 Code threads (updated within the last 30 min) so
+//     they appear in Duet's Working tab & Home Live strip within <1s without manual import.
+fn sync_t3_recent_threads_pass(eng: *Engine, arena: *mem.Arena, t3_db: sqlite.Database) usize {
+  prep_ok := true
+  prep := sqlite.prepare(
+    t3_db,
+    `SELECT t.thread_id,
+            COALESCE(t.title, ''),
+            COALESCE(p.workspace_root, '.'),
+            COALESCE(p.title, ''),
+            COALESCE(t.updated_at, ''),
+            COALESCE(json_extract(t.payload_json, '$.settledOverride'), ''),
+            COALESCE(json_extract(t.payload_json, '$.settledAt'), ''),
+            COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
+            COALESCE(t.archived_at, ''),
+            COALESCE(t.deleted_at, ''),
+            (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id) AS msg_cnt
+     FROM orchestration_v2_projection_threads t
+     LEFT JOIN projection_projects p ON p.project_id = t.project_id
+     WHERE COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+       AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1
+       AND COALESCE(json_extract(t.payload_json, '$.lineage.workflowStep'), 0) != 1
+       AND COALESCE(json_type(t.payload_json, '$.delegatedFrom'), '') != 'object'
+     ORDER BY t.updated_at DESC
+     LIMIT 40`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  q_ok := true
+  sqlite.query(&stmt) catch { q_ok = false }
+  if !q_ok { return 0 }
+  defer sqlite.done(&stmt)
+
+  now := unix_ms()
+  changed_cnt: usize = 0
+  row_arena := mem.arena_alloc(0)
+  defer mem.arena_release(row_arena)
+
+  for sqlite.next(&stmt) catch false {
+    mem.arena_reset(row_arena)
+    tid := sqlite.text(row_arena, &stmt, 0)
+    if tid.len == 0 { continue }
+    raw_title := sqlite.text(row_arena, &stmt, 1)
+    cwd := sqlite.text(row_arena, &stmt, 2)
+    proj_title := sqlite.text(row_arena, &stmt, 3)
+    upd_ms := parse_iso_ms(sqlite.text(row_arena, &stmt, 4))
+    s_ov := sqlite.text(row_arena, &stmt, 5)
+    s_at := sqlite.text(row_arena, &stmt, 6)
+    u_at := sqlite.text(row_arena, &stmt, 7)
+    a_at := sqlite.text(row_arena, &stmt, 8)
+    d_at := sqlite.text(row_arena, &stmt, 9)
+    msg_cnt := sqlite.integer(&stmt, 10)
+
+    is_settled := compute_t3_settled(s_ov, s_at, u_at, a_at, d_at)
+    ext_ref := strings.format(row_arena, "t3code:{}", tid)
+
+    ex_archived := false
+    ex_ws: []const u8 = ""
+    ex_cwd: []const u8 = "."
+    ex_status: []const u8 = ""
+    ex_upd: i64 = 0
+    ex_id := find_run_sync_state_by_external_ref_db(
+      eng,
+      row_arena,
+      ext_ref,
+      &ex_archived,
+      &ex_ws,
+      &ex_cwd,
+      &ex_status,
+      &ex_upd,
+    )
+
+    if ex_id.len > 0 {
+      if is_settled != ex_archived {
+        if set_run_archived(eng, ex_id, is_settled) {
+          changed_cnt += 1
+          if is_settled {
+            emit_event(eng, ex_id, "", "run_settled", "Settled in T3 Code")
+          } else {
+            emit_event(eng, ex_id, "", "run_restored", "Restored in T3 Code")
+            _ = sync_imported_run_internal(eng, row_arena, ex_id, ext_ref, ex_ws, ex_cwd, ex_status, false, ex_upd, t3_db, true, true)
+          }
+        }
+      }
+      continue
+    }
+
+    // Brand-new active T3 Code thread (created/updated within last 30 min): auto-import live!
+    if is_settled || msg_cnt <= 0 { continue }
+    if upd_ms == 0 || now - upd_ms > 30 * 60 * 1000 { continue }
+
+    t_title: []const u8 = raw_title
+    t_cwd: []const u8 = cwd
+    t_prov: []const u8 = ""
+    t_model: []const u8 = ""
+    t_sid: []const u8 = ""
+    t_settled := false
+    t_settled_at: i64 = 0
+    empty_turns: []ImportedTurn
+    turns := load_t3_thread_turns_with_db(
+      eng,
+      row_arena,
+      t3_db,
+      tid,
+      &t_title,
+      &t_cwd,
+      &t_prov,
+      &t_model,
+      &t_sid,
+      &t_settled,
+      &t_settled_at,
+    ) catch { break empty_turns }
+    if turns.len == 0 || t_settled { continue }
+
+    ws_name := path_basename(t_cwd)
+    if ws_name.len == 0 { ws_name = bytes.trim(proj_title) }
+    if ws_name.len == 0 { ws_name = "home" }
+    acts := load_t3_activities_with_db(row_arena, t3_db, tid, "", turns)
+    info := create_imported_run_from_turns(
+      eng,
+      row_arena,
+      "T3 Code",
+      ext_ref,
+      t_title,
+      ws_name,
+      t_cwd,
+      t_prov,
+      t_model,
+      t_sid,
+      turns,
+      acts,
+      true,
+      false,
+      0,
+    ) catch { continue }
+
+    has_pend_prm := false
+    prms := load_t3_prompts_with_db(row_arena, t3_db, tid, info.run_id, turns, &has_pend_prm)
+    if prms.len > 0 {
+      _ = sync_imported_prompts_db(eng, row_arena, info.run_id, prms)
+    }
+    changed_cnt += 1
+  }
+  _ = arena
+  return changed_cnt
 }
 
 fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: bool, force: bool) SyncAllResponse {
-  candidates := list_active_imported_runs_db(eng, arena, 24)
-  if candidates.len == 0 {
-    return SyncAllResponse{ ok: true, synced_count: 0, checked_count: 0 }
-  }
+  candidates := list_active_imported_runs_db(eng, arena, 64)
 
   t3_cand_count: usize = 0
   for c in candidates {
     if bytes.starts_with(c.external_ref, "t3code:") { t3_cand_count += 1 }
   }
-  t3_path := ""
+  t3_path := t3_db_path(arena)
   t3_stat_sig: u64 = 0
   skip_t3 := false
-  if t3_cand_count > 0 {
-    t3_path = t3_db_path(arena)
+  if t3_path.len > 0 {
     t3_stat_sig = t3_db_files_stat_sig(arena, t3_path)
     if !force && t3_stat_sig != 0 {
       sync.lock(&g_t3_sig_lock)
@@ -4172,6 +4445,8 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
       }
       sync.unlock(&g_t3_sig_lock)
     }
+  } else {
+    skip_t3 = true
   }
 
   t3_db: sqlite.Database
@@ -4186,6 +4461,20 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
 
   synced: usize = 0
   checked: usize = 0
+
+  if !skip_t3 && t3_path.len > 0 {
+    t3_db_tried = true
+    t3_db_open = true
+    t3_db = open_external_sqlite_ro(t3_path) catch {
+      t3_db_open = false
+      break t3_db
+    }
+    if t3_db_open {
+      synced += sync_t3_recent_threads_pass(eng, scratch, t3_db)
+      mem.arena_reset(scratch)
+    }
+  }
+
   for c in candidates {
     is_t3 := bytes.starts_with(c.external_ref, "t3code:")
     is_oc := bytes.starts_with(c.external_ref, "opencode:")
@@ -4208,7 +4497,7 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
 
     mem.arena_reset(scratch)
     checked += 1
-    res := sync_imported_run_internal(eng, scratch, c.id, c.external_ref, c.workspace, c.cwd, c.updated_at, t3_db, t3_db_open, force)
+    res := sync_imported_run_internal(eng, scratch, c.id, c.external_ref, c.workspace, c.cwd, c.status, c.archived, c.updated_at, t3_db, t3_db_open, force)
     if res.ok && res.changed {
       synced += 1
     }

@@ -2752,6 +2752,46 @@ fn find_run_id_by_external_ref_db(eng: *Engine, arena: *mem.Arena, ext_ref: []co
   return ""
 }
 
+fn find_run_sync_state_by_external_ref_db(
+  eng: *Engine,
+  arena: *mem.Arena,
+  ext_ref: []const u8,
+  out_archived: *bool,
+  out_workspace: *[]const u8,
+  out_cwd: *[]const u8,
+  out_status: *[]const u8,
+  out_updated_at: *i64,
+) []const u8 {
+  out_archived.* = false
+  out_workspace.* = ""
+  out_cwd.* = "."
+  out_status.* = ""
+  out_updated_at.* = 0
+  if ext_ref.len == 0 { return "" }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT id, archived, COALESCE(workspace, 'main'), COALESCE(cwd, '.'), COALESCE(status, ''), updated_at FROM runs WHERE external_ref = ?1 LIMIT 1",
+  ) catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, ext_ref) catch { return "" }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    id := sqlite.text(arena, &stmt, 0)
+    out_archived.* = sqlite.integer(&stmt, 1) != 0
+    out_workspace.* = sqlite.text(arena, &stmt, 2)
+    out_cwd.* = sqlite.text(arena, &stmt, 3)
+    out_status.* = sqlite.text(arena, &stmt, 4)
+    out_updated_at.* = sqlite.integer(&stmt, 5)
+    return id
+  }
+  return ""
+}
+
 fn count_child_runs_db(eng: *Engine, parent_id: []const u8) i64 {
   if parent_id.len == 0 { return 0 }
   sync.lock(&eng.lock)
@@ -2990,6 +3030,7 @@ struct SyncCandidateRun {
   cwd: []const u8,
   session_id: []const u8,
   external_ref: []const u8,
+  status: []const u8,
   updated_at: i64,
   archived: bool,
 }
@@ -3004,7 +3045,7 @@ fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usiz
   prep := sqlite.prepare(
     eng.db,
     `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
-            COALESCE(external_ref, ''), updated_at, archived
+            COALESCE(external_ref, ''), COALESCE(status, ''), updated_at, archived
      FROM runs
      WHERE archived = 0 AND external_ref != '' AND thread_kind != 'subagent'
      ORDER BY updated_at DESC
@@ -3022,8 +3063,9 @@ fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usiz
       cwd: sqlite.text(arena, &stmt, 3),
       session_id: sqlite.text(arena, &stmt, 4),
       external_ref: sqlite.text(arena, &stmt, 5),
-      updated_at: sqlite.integer(&stmt, 6),
-      archived: sqlite.integer(&stmt, 7) != 0,
+      status: sqlite.text(arena, &stmt, 6),
+      updated_at: sqlite.integer(&stmt, 7),
+      archived: sqlite.integer(&stmt, 8) != 0,
     }
     cnt += 1
   }

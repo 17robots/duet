@@ -3617,7 +3617,7 @@ export function App() {
           const ids = Array.from(pendingSyncRuns);
           pendingSyncRuns.clear();
           flushPendingRuns(ids);
-        }, 250);
+        }, 80);
       };
 
       const applyInstantLifecycle = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
@@ -3731,8 +3731,21 @@ export function App() {
             return;
           }
           if (ev.kind === "run_synced") {
-            // Coalesce bursty T3 live sync notifications and only refetch hydrated columns.
+            // Coalesce bursty T3 live sync notifications and only refetch hydrated columns,
+            // while immediately bumping updated_at in runs() so Working & Live stay fresh.
             const known = runsById().has(ev.run_id);
+            if (known && ev.run_id && ev.ts) {
+              const cur = runsById().get(ev.run_id);
+              if (cur && ev.ts > (cur.updated_at || 0)) {
+                setRuns((prev) => {
+                  const idx = prev.findIndex((r) => r.id === ev.run_id);
+                  if (idx < 0 || ev.ts <= (prev[idx].updated_at || 0)) return prev;
+                  const copy = prev.slice();
+                  copy[idx] = { ...prev[idx], updated_at: ev.ts };
+                  return copy;
+                });
+              }
+            }
             scheduleSyncedRefresh(ev.run_id, !known);
             return;
           }
@@ -3937,6 +3950,7 @@ export function App() {
               } else if (ev.kind === "run_settled") {
                 upd = { ...cur, archived: true, settle_note: ev.text || cur.settle_note, settled_at: ts, updated_at: ts };
                 patchedArchive = true;
+                setMinimizedThreadIds((m) => (m.includes(ev.run_id) ? m.filter((id) => id !== ev.run_id) : m));
               } else if (ev.kind === "run_restored") {
                 upd = { ...cur, archived: false, updated_at: ts };
                 patchedArchive = true;

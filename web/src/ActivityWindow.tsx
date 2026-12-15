@@ -18,13 +18,16 @@ function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
     const category: TimelineEntry["category"] =
       ev.kind === "thought" ? "thought" : isCommand ? "command" : "tool";
 
-    // Merge consecutive streamed thought chunks smoothly into cohesive reasoning blocks
+    // Merge consecutive streamed native thought deltas smoothly while preserving distinct
+    // full reasoning blocks (e.g. T3 Code reasoning items) as clean separate paragraphs.
     const prev = out[out.length - 1];
     if (category === "thought" && prev && prev.category === "thought") {
+      const bothFullBlocks = prev.text.length > 40 && ev.text.length > 40;
       const needsBreak =
-        ev.ts - prev.ts > 220 &&
-        prev.text.length > 24 &&
-        /[.!?:\n]$/.test(prev.text.trim());
+        bothFullBlocks ||
+        (ev.ts - prev.ts > 220 &&
+          prev.text.length > 24 &&
+          /[.!?:\n]$/.test(prev.text.trim()));
       prev.text = needsBreak ? `${prev.text}\n\n${ev.text}` : `${prev.text}${ev.text}`;
       prev.ts = ev.ts;
       continue;

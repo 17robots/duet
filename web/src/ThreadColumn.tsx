@@ -1470,22 +1470,17 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const eventsByStep = createMemo(() => {
     const map = new Map<string, EventRecord[]>();
+    const list = steps();
+    const stepIds = new Set(list.map((s) => s.step_id));
+    const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
     for (const ev of events()) {
-      if (ev.kind === "chunk" || !ev.step_id) continue;
-      if (
-        ev.kind === "step_started" ||
-        ev.kind === "step_completed" ||
-        ev.kind === "html_render" ||
-        ev.kind === "tasks" ||
-        ev.kind === "prompt_needed" ||
-        ev.kind === "prompt_answered" ||
-        ev.kind === "prompt_dismissed"
-      ) {
-        continue;
-      }
-      const list = map.get(ev.step_id) ?? [];
-      list.push(ev);
-      map.set(ev.step_id, list);
+      // Strictly allow only genuine thinking, command, and tool events into the thinking drawer
+      if (ev.kind !== "thought" && ev.kind !== "command" && ev.kind !== "tool") continue;
+      const targetStepId = ev.step_id && stepIds.has(ev.step_id) ? ev.step_id : lastStepId;
+      if (!targetStepId) continue;
+      const bucket = map.get(targetStepId) ?? [];
+      bucket.push(ev);
+      map.set(targetStepId, bucket);
     }
     return map;
   });

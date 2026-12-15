@@ -1196,35 +1196,35 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   mem.arena_release(scratch)
   scratch = mem.arena_alloc(0)
   for {
-    time.sleep(700 * time.Millisecond)
+    time.sleep(400 * time.Millisecond)
     tick += 1
     mem.arena_reset(scratch)
     now := unix_ms()
 
     // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
-    if tick % 64 == 0 || eng.providers_cache_at == 0 {
+    if tick % 112 == 0 || eng.providers_cache_at == 0 {
       _ = refresh_providers_cache(eng, scratch)
     }
 
     // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
-    if tick % 90 == 0 {
+    if tick % 150 == 0 {
       cleanup_stale_secret_files(scratch, now)
       cleanup_stale_cu_screenshots(scratch, now)
       reap_idle_shared_browser(scratch, now)
     }
 
-    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.7s) and Claude / Codex (~8.4s).
-    sync_res := sync_active_imported_runs(eng, scratch, tick % 12 == 0, false)
+    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.4s) and Claude / Codex (~8s).
+    sync_res := sync_active_imported_runs(eng, scratch, tick % 20 == 0, false)
 
     // 0b. Release peak-sync OS pages immediately after a sync or periodically (~2 min).
-    if sync_res.synced_count > 0 || tick % 180 == 0 {
+    if sync_res.synced_count > 0 || tick % 300 == 0 {
       mem.arena_release(scratch)
       scratch = mem.arena_alloc(0)
       shrink_db_memory(eng)
     }
 
-    // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2.1s).
-    if tick % 3 == 0 {
+    // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2s).
+    if tick % 5 == 0 {
       due_ids := list_due_rate_limited_runs(eng, scratch, now)
       for rid in due_ids {
         if clear_run_rate_limit(eng, rid, "", "") {
@@ -1237,8 +1237,8 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
       check_config_hot_reload(eng, scratch, &last_cfg_hash)
     }
 
-    // 2b. Poll optional Telegram & Discord 2-way bridges (~3.5s) — instant NO-OP when unconfigured.
-    if tick % 5 == 0 {
+    // 2b. Poll optional Telegram & Discord 2-way bridges (~3.6s) — instant NO-OP when unconfigured.
+    if tick % 9 == 0 {
       poll_telegram_bridge(eng, scratch, &last_tg_update_id)
       poll_discord_bridge(eng, scratch)
     }

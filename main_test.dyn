@@ -695,3 +695,16 @@ fn test_pr_inspect_helpers() {
   testing.expect(bytes.equal(classify_check_bucket("IN_PROGRESS", "", ""), "pending"), "IN_PROGRESS -> pending")
   testing.expect(bytes.equal(classify_check_bucket("COMPLETED", "SKIPPED", ""), "skipping"), "SKIPPED -> skipping")
 }
+
+fn test_t3_settled_and_utf8_helpers() {
+  testing.expect(compute_t3_settled("settled", "", "", "", ""), "settledOverride=settled should settle")
+  testing.expect(compute_t3_settled("", "", "", "2026-12-15T03:00:00Z", ""), "archived_at should settle")
+  testing.expect(compute_t3_settled("", "", "", "", "2026-12-15T03:00:00Z"), "deleted_at should settle")
+  testing.expect(!compute_t3_settled("active", "2026-12-15T01:00:00Z", "", "", ""), "settledOverride=active should stay active")
+  testing.expect(compute_t3_settled("", "2026-12-15T03:00:00Z", "2026-12-15T02:00:00Z", "", ""), "settledAt > unsettledAt should settle")
+  testing.expect(!compute_t3_settled("", "2026-12-15T01:00:00Z", "2026-12-15T02:00:00Z", "", ""), "unsettledAt > settledAt should stay active")
+  // UTF-8 safe truncation must not split a 3-byte em-dash (0xE2 0x80 0x94)
+  sample := "ab—cd"
+  cut := truncate_utf8_bytes(sample, 4)
+  testing.expect(bytes.equal(cut, "ab"), "UTF-8 truncation should step back before multi-byte rune")
+}
