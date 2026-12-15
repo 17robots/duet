@@ -7,7 +7,6 @@
 //   duet workflows [--config duet.dcf]
 //   duet help
 
-use "core/bytes"
 use "core/parse"
 use "heap/encoding/json"
 use "heap/mem"
@@ -44,7 +43,7 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
   }
 
   if args.frameless {
-    browsers: [8][]const u8 = [
+    browsers: [8]str = [
       "helium-browser",
       "google-chrome-stable",
       "google-chrome",
@@ -55,11 +54,10 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
       "vivaldi",
     ]
     for name in browsers {
-      empty_b: []u8
-      exe := process.find_executable(arena, name) catch { break empty_b }
+      exe := process.find_executable(arena, name) catch ""
       if exe.len == 0 { continue }
       app_flag := strings.format(arena, "--app={}", url)
-      argv: [4][]const u8 = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
+      argv: [4]str = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
       _ = process.spawn(
         arena,
         exe,
@@ -76,12 +74,11 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
     }
   }
 
-  openers: [2][]const u8 = ["xdg-open", "open"]
+  openers: [2]str = ["xdg-open", "open"]
   for opener in openers {
-    empty_b: []u8
-    exe := process.find_executable(arena, opener) catch { break empty_b }
+    exe := process.find_executable(arena, opener) catch ""
     if exe.len == 0 { continue }
-    argv: [2][]const u8 = [exe, url]
+    argv: [2]str = [exe, url]
     _ = process.spawn(
       arena,
       exe,
@@ -130,7 +127,7 @@ fn cmd_providers(eng: *Engine, arena: *mem.Arena) i32 {
   items := detect_providers(arena, &eng.config)
   console.println("Configured providers (default: {}):", eng.config.default_provider)
   for item in items {
-    state: []const u8 = "unavailable"
+    state: str = "unavailable"
     if item.available { state = "ready" }
     console.println("  {:<10} {:<12} {:<12} {}", item.id, item.kind, state, item.detail)
   }
@@ -154,32 +151,32 @@ fn cmd_workflows(eng: *Engine, arena: *mem.Arena) i32 {
   return 0
 }
 
-fn cmd_run(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
-  workflow: []const u8 = ""
-  prompt: []const u8 = ""
-  provider: []const u8 = ""
-  model: []const u8 = ""
-  cwd: []const u8 = "."
+fn cmd_run(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
+  workflow: str = ""
+  prompt: str = ""
+  provider: str = ""
+  model: str = ""
+  cwd: str = "."
 
   i: usize = 0
   for i < args.len {
     arg := args[i]
-    if (bytes.equal(arg, "--input") || bytes.equal(arg, "--prompt") || bytes.equal(arg, "-p")) && i + 1 < args.len {
+    if (str_eq(arg, "--input") || str_eq(arg, "--prompt") || str_eq(arg, "-p")) && i + 1 < args.len {
       prompt = args[i + 1]
       i += 2
-    } else if bytes.equal(arg, "--provider") && i + 1 < args.len {
+    } else if str_eq(arg, "--provider") && i + 1 < args.len {
       provider = args[i + 1]
       i += 2
-    } else if bytes.equal(arg, "--model") && i + 1 < args.len {
+    } else if str_eq(arg, "--model") && i + 1 < args.len {
       model = args[i + 1]
       i += 2
-    } else if bytes.equal(arg, "--cwd") && i + 1 < args.len {
+    } else if str_eq(arg, "--cwd") && i + 1 < args.len {
       cwd = args[i + 1]
       i += 2
-    } else if bytes.equal(arg, "--workflow") && i + 1 < args.len {
+    } else if str_eq(arg, "--workflow") && i + 1 < args.len {
       workflow = args[i + 1]
       i += 2
-    } else if workflow.len == 0 && !bytes.starts_with(arg, "-") {
+    } else if workflow.len == 0 && !strings.starts_with(arg, "-") {
       workflow = arg
       i += 1
     } else {
@@ -228,25 +225,25 @@ fn cmd_run(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
     evs := get_run_events(eng, loop_arena, run_id, cursor, 100)
     for ev in evs {
       cursor = ev.id
-      if bytes.equal(ev.kind, "chunk") {
+      if str_eq(ev.kind, "chunk") {
         console.print("{}", ev.text)
-      } else if bytes.equal(ev.kind, "step_started") {
+      } else if str_eq(ev.kind, "step_started") {
         console.println("\n[{}] {}", ev.step_id, ev.text)
-      } else if bytes.equal(ev.kind, "tool") {
+      } else if str_eq(ev.kind, "tool") {
         console.println("\n  -> {}", ev.text)
-      } else if bytes.equal(ev.kind, "approval_needed") {
+      } else if str_eq(ev.kind, "approval_needed") {
         console.println("\n[{}] Approval required (auto-approving in CLI mode): {}", ev.step_id, ev.text)
         _ = approve_step_db(eng, run_id, ev.step_id, "")
-      } else if bytes.equal(ev.kind, "step_failed") || bytes.equal(ev.kind, "run_failed") {
+      } else if str_eq(ev.kind, "step_failed") || str_eq(ev.kind, "run_failed") {
         console.eprintln("\n[error] {}", ev.text)
       }
     }
     run := get_run(eng, loop_arena, run_id) catch { return 1 }
-    if bytes.equal(run.status, "completed") {
+    if str_eq(run.status, "completed") {
       console.println("\n\nRun {} completed.", run_id)
       return 0
     }
-    if bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") {
+    if str_eq(run.status, "failed") || str_eq(run.status, "cancelled") {
       console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
       return 1
     }
@@ -254,32 +251,32 @@ fn cmd_run(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
   }
 }
 
-fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
-  parent_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
-  role: []const u8 = "Subagent"
-  provider: []const u8 = ""
-  model: []const u8 = ""
-  prompt: []const u8 = ""
+fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
+  parent_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
+  role: str = "Subagent"
+  provider: str = ""
+  model: str = ""
+  prompt: str = ""
   use_wt := false
   i: usize = 0
   for i < args.len {
     a := args[i]
-    if bytes.equal(a, "--parent") && i + 1 < args.len {
+    if str_eq(a, "--parent") && i + 1 < args.len {
       parent_id = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--role") && i + 1 < args.len {
+    } else if str_eq(a, "--role") && i + 1 < args.len {
       role = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--provider") && i + 1 < args.len {
+    } else if str_eq(a, "--provider") && i + 1 < args.len {
       provider = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--model") && i + 1 < args.len {
+    } else if str_eq(a, "--model") && i + 1 < args.len {
       model = args[i + 1]
       i += 2
-    } else if (bytes.equal(a, "--prompt") || bytes.equal(a, "-p")) && i + 1 < args.len {
+    } else if (str_eq(a, "--prompt") || str_eq(a, "-p")) && i + 1 < args.len {
       prompt = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--worktree") {
+    } else if str_eq(a, "--worktree") {
       use_wt = true
       i += 1
     } else {
@@ -304,32 +301,32 @@ fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_html_render(arena: *mem.Arena, args: [][]const u8) i32 {
-  run_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
-  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
-  title: []const u8 = "Interactive HTML"
-  file_path: []const u8 = ""
-  html_inline: []const u8 = ""
+fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
+  run_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
+  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  title: str = "Interactive HTML"
+  file_path: str = ""
+  html_inline: str = ""
   height: i64 = 480
   i: usize = 0
   for i < args.len {
     a := args[i]
-    if bytes.equal(a, "--run") && i + 1 < args.len {
+    if str_eq(a, "--run") && i + 1 < args.len {
       run_id = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+    } else if str_eq(a, "--url") && i + 1 < args.len {
       base_url = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--title") && i + 1 < args.len {
+    } else if str_eq(a, "--title") && i + 1 < args.len {
       title = args[i + 1]
       i += 2
-    } else if (bytes.equal(a, "--file") || bytes.equal(a, "--path") || bytes.equal(a, "-f")) && i + 1 < args.len {
+    } else if (str_eq(a, "--file") || str_eq(a, "--path") || str_eq(a, "-f")) && i + 1 < args.len {
       file_path = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--html") && i + 1 < args.len {
+    } else if str_eq(a, "--html") && i + 1 < args.len {
       html_inline = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--height") && i + 1 < args.len {
+    } else if str_eq(a, "--height") && i + 1 < args.len {
       h := parse.value<i64>(args[i + 1]) catch 480
       if h >= 120 && h <= 2000 { height = h }
       i += 2
@@ -342,12 +339,12 @@ fn cmd_html_render(arena: *mem.Arena, args: [][]const u8) i32 {
     return 2
   }
   if html_inline.len == 0 && file_path.len > 0 {
-    html_inline = fs.read_all(arena, file_path, 2 * mem.MiB) catch {
+    html_inline = read_text_capped(arena, file_path, 2 * mem.MiB) catch {
       console.eprintln("duet html-render: could not read {}", file_path)
       return 1
     }
   }
-  if bytes.trim(html_inline).len == 0 {
+  if strings.trim(html_inline).len == 0 {
     console.eprintln("duet html-render: --file or --html is required")
     return 2
   }
@@ -365,7 +362,7 @@ fn cmd_html_render(arena: *mem.Arena, args: [][]const u8) i32 {
   pool := http.ClientPool{ timeout_ns: 15 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], #cast([]const u8, req_body), 0) catch err {
     console.eprintln("duet html-render: HTTP error: {}", err)
     return 1
   }
@@ -379,11 +376,11 @@ fn cmd_html_render(arena: *mem.Arena, args: [][]const u8) i32 {
 
 fn build_shorthand_ask_spec(
   arena: *mem.Arena,
-  question: []const u8,
-  qtype: []const u8,
-  options_csv: []const u8,
-  placeholder: []const u8,
-) []const u8 {
+  question: str,
+  qtype: str,
+  options_csv: str,
+  placeholder: str,
+) str {
   eff_type := qtype
   if eff_type.len == 0 {
     if options_csv.len > 0 { eff_type = "single" } else { eff_type = "text" }
@@ -411,7 +408,7 @@ fn build_shorthand_ask_spec(
         }
         k += 1
       }
-      tok := bytes.trim(options_csv[pos..next_comma])
+      tok := strings.trim(options_csv[pos..next_comma])
       if tok.len > 0 {
         if !first { strings.push_byte(&b, ',') }
         first = false
@@ -423,71 +420,71 @@ fn build_shorthand_ask_spec(
     strings.push(&b, `],"allowOther":true`)
   }
   strings.push(&b, `}]}`)
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
-fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
-  run_id: []const u8 = process.environment_or(arena, "DUET_RUN_ID", "")
-  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
-  title: []const u8 = ""
-  description: []const u8 = ""
-  spec_json: []const u8 = ""
-  spec_file: []const u8 = ""
-  question: []const u8 = ""
-  qtype: []const u8 = ""
-  options_csv: []const u8 = ""
-  placeholder: []const u8 = ""
+fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
+  run_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
+  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  title: str = ""
+  description: str = ""
+  spec_json: str = ""
+  spec_file: str = ""
+  question: str = ""
+  qtype: str = ""
+  options_csv: str = ""
+  placeholder: str = ""
   is_secret := false
-  delivery: []const u8 = "value"
+  delivery: str = "value"
   timeout_sec: i64 = 600
 
   i: usize = 0
   for i < args.len {
     a := args[i]
-    if bytes.equal(a, "--run") && i + 1 < args.len {
+    if str_eq(a, "--run") && i + 1 < args.len {
       run_id = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+    } else if str_eq(a, "--url") && i + 1 < args.len {
       base_url = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--json") && i + 1 < args.len {
+    } else if str_eq(a, "--json") && i + 1 < args.len {
       spec_json = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--file") && i + 1 < args.len {
+    } else if str_eq(a, "--file") && i + 1 < args.len {
       spec_file = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--title") && i + 1 < args.len {
+    } else if str_eq(a, "--title") && i + 1 < args.len {
       title = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--description") && i + 1 < args.len {
+    } else if str_eq(a, "--description") && i + 1 < args.len {
       description = args[i + 1]
       i += 2
-    } else if (bytes.equal(a, "--question") || bytes.equal(a, "-q")) && i + 1 < args.len {
+    } else if (str_eq(a, "--question") || str_eq(a, "-q")) && i + 1 < args.len {
       question = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--type") && i + 1 < args.len {
+    } else if str_eq(a, "--type") && i + 1 < args.len {
       qtype = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--options") && i + 1 < args.len {
+    } else if str_eq(a, "--options") && i + 1 < args.len {
       options_csv = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--placeholder") && i + 1 < args.len {
+    } else if str_eq(a, "--placeholder") && i + 1 < args.len {
       placeholder = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--multi") {
+    } else if str_eq(a, "--multi") {
       qtype = "multi"
       i += 1
-    } else if bytes.equal(a, "--confirm") {
+    } else if str_eq(a, "--confirm") {
       qtype = "confirm"
       i += 1
-    } else if bytes.equal(a, "--secret") {
+    } else if str_eq(a, "--secret") {
       is_secret = true
       if qtype.len == 0 { qtype = "secret" }
       i += 1
-    } else if bytes.equal(a, "--delivery") && i + 1 < args.len {
+    } else if str_eq(a, "--delivery") && i + 1 < args.len {
       delivery = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--timeout") && i + 1 < args.len {
+    } else if str_eq(a, "--timeout") && i + 1 < args.len {
       t := parse.value<i64>(args[i + 1]) catch 600
       if t >= 5 && t <= 3600 { timeout_sec = t }
       i += 2
@@ -500,7 +497,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
     return 2
   }
   if spec_json.len == 0 && spec_file.len > 0 {
-    spec_json = fs.read_all(arena, spec_file, 256 * mem.KiB) catch {
+    spec_json = read_text_capped(arena, spec_file, 256 * mem.KiB) catch {
       console.eprintln("duet ask: could not read {}", spec_file)
       return 1
     }
@@ -519,7 +516,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
       if t.len > 0 { title = t }
       d := json_str(parsed, "description")
       if description.len == 0 && d.len > 0 { description = d }
-      if bytes.contains(spec_json, `"secret"`) { is_secret = true }
+      if strings.contains(spec_json, `"secret"`) { is_secret = true }
     }
   }
   if title.len == 0 {
@@ -539,7 +536,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
   pool := http.ClientPool{ timeout_ns: 10 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], req_body, 0) catch err {
+  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], #cast([]const u8, req_body), 0) catch err {
     console.eprintln("duet ask: failed contacting duet server: {}", err)
     return 1
   }
@@ -547,7 +544,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("duet ask: server returned {}: {}", c_resp.status, c_resp.body)
     return 1
   }
-  created := json.unmarshal<RunPromptRecord>(arena, c_resp.body) catch {
+  created := json.unmarshal_bytes<RunPromptRecord>(arena, c_resp.body) catch {
     console.eprintln("duet ask: invalid server response")
     return 1
   }
@@ -564,12 +561,12 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
       continue
     }
     if p_resp.status == 200 {
-      cur := json.unmarshal<RunPromptRecord>(poll_arena, p_resp.body) catch {
+      cur := json.unmarshal_bytes<RunPromptRecord>(poll_arena, p_resp.body) catch {
         time.sleep(250 * time.Millisecond)
         continue
       }
-      if bytes.equal(cur.status, "answered") {
-        if is_secret && bytes.equal(delivery, "file") {
+      if str_eq(cur.status, "answered") {
+        if is_secret && str_eq(delivery, "file") {
           parsed := json.parse(poll_arena, cur.response_json) catch nil
           ans_obj := json.object_get(parsed, "answers")
           sec_val := json_str(ans_obj, "q1")
@@ -582,7 +579,7 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
         console.println("{}", cur.response_json)
         return 0
       }
-      if bytes.equal(cur.status, "dismissed") {
+      if str_eq(cur.status, "dismissed") {
         console.println("{}", `{"dismissed":true}`)
         return 3
       }
@@ -593,29 +590,29 @@ fn cmd_ask(arena: *mem.Arena, args: [][]const u8) i32 {
   return 4
 }
 
-fn cmd_html_preview(arena: *mem.Arena, args: [][]const u8) i32 {
-  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
-  file_path: []const u8 = ""
-  html_inline: []const u8 = ""
+fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {
+  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  file_path: str = ""
+  html_inline: str = ""
   width: i64 = 728
-  appearance: []const u8 = "dark"
+  appearance: str = "dark"
   i: usize = 0
   for i < args.len {
     a := args[i]
-    if (bytes.equal(a, "--file") || bytes.equal(a, "--path") || bytes.equal(a, "-f")) && i + 1 < args.len {
+    if (str_eq(a, "--file") || str_eq(a, "--path") || str_eq(a, "-f")) && i + 1 < args.len {
       file_path = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--html") && i + 1 < args.len {
+    } else if str_eq(a, "--html") && i + 1 < args.len {
       html_inline = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--width") && i + 1 < args.len {
+    } else if str_eq(a, "--width") && i + 1 < args.len {
       w := parse.value<i64>(args[i + 1]) catch 728
       if w >= 240 && w <= 1600 { width = w }
       i += 2
-    } else if bytes.equal(a, "--appearance") && i + 1 < args.len {
+    } else if str_eq(a, "--appearance") && i + 1 < args.len {
       appearance = args[i + 1]
       i += 2
-    } else if bytes.equal(a, "--url") && i + 1 < args.len {
+    } else if str_eq(a, "--url") && i + 1 < args.len {
       base_url = args[i + 1]
       i += 2
     } else {
@@ -632,7 +629,7 @@ fn cmd_html_preview(arena: *mem.Arena, args: [][]const u8) i32 {
   pool := http.ClientPool{ timeout_ns: 30 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], #cast([]const u8, req_body), 0) catch err {
     console.eprintln("duet html-preview: {}", err)
     return 1
   }
@@ -641,30 +638,30 @@ fn cmd_html_preview(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_open(arena: *mem.Arena, args: [][]const u8, port_override: u16) i32 {
-  target_dir: []const u8 = "."
+fn cmd_open(arena: *mem.Arena, args: []str, port_override: u16) i32 {
+  target_dir: str = "."
   for a in args {
-    if bytes.starts_with(a, "--") { continue }
+    if strings.starts_with(a, "--") { continue }
     target_dir = a
     break
   }
   pwd := process.environment_or(arena, "PWD", ".")
   resolved := target_dir
-  if bytes.equal(target_dir, ".") || target_dir.len == 0 {
+  if str_eq(target_dir, ".") || target_dir.len == 0 {
     resolved = pwd
   } else if target_dir[0] != '/' {
     resolved = strings.format(arena, "{}/{}", pwd, target_dir)
   }
-  base_url: []const u8 = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
   if port_override > 0 {
     base_url = strings.format(arena, "http://127.0.0.1:{}", port_override)
   }
   url := strings.format(arena, "{}/api/open-dir", base_url)
-  req_body: []const u8 = json.marshal<OpenDirRequest>(arena, OpenDirRequest{ dir: resolved }) catch "{}"
+  req_body: str = json.marshal<OpenDirRequest>(arena, OpenDirRequest{ dir: resolved }) catch "{}"
   pool := http.ClientPool{ timeout_ns: 5 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], #cast([]const u8, req_body), 0) catch err {
     console.eprintln("duet open: could not reach Duet at {} ({}). Start with `duet serve`.", base_url, err)
     return 1
   }
@@ -687,40 +684,40 @@ fn main() i32 {
   }
 
   sub := program.args[1]
-  if bytes.equal(sub, "help") || bytes.equal(sub, "--help") || bytes.equal(sub, "-h") {
+  if str_eq(sub, "help") || str_eq(sub, "--help") || str_eq(sub, "-h") {
     print_usage()
     return 0
   }
 
-  config_path: []const u8 = "duet.dcf"
-  web_dir: []const u8 = "web/dist"
+  config_path: str = "duet.dcf"
+  web_dir: str = "web/dist"
   port_override: u16 = 0
   launch_app := false
   launch_open := false
-  relay_secret: []const u8 = process.environment_or(arena, "DUET_RELAY_SECRET", "")
+  relay_secret: str = process.environment_or(arena, "DUET_RELAY_SECRET", "")
 
   idx: usize = 2
   for idx < program.args.len {
     a := program.args[idx]
-    if bytes.equal(a, "--config") && idx + 1 < program.args.len {
+    if str_eq(a, "--config") && idx + 1 < program.args.len {
       config_path = program.args[idx + 1]
       idx += 2
-    } else if bytes.equal(a, "--web") && idx + 1 < program.args.len {
+    } else if str_eq(a, "--web") && idx + 1 < program.args.len {
       web_dir = program.args[idx + 1]
       idx += 2
-    } else if bytes.equal(a, "--secret") && idx + 1 < program.args.len {
+    } else if str_eq(a, "--secret") && idx + 1 < program.args.len {
       relay_secret = program.args[idx + 1]
       idx += 2
-    } else if bytes.equal(a, "--port") && idx + 1 < program.args.len {
+    } else if str_eq(a, "--port") && idx + 1 < program.args.len {
       parsed := parse.value<u64>(program.args[idx + 1]) catch 0
       if parsed > 0 && parsed <= 65535 {
         port_override = #cast(u16, parsed)
       }
       idx += 2
-    } else if bytes.equal(a, "--app") {
+    } else if str_eq(a, "--app") {
       launch_app = true
       idx += 1
-    } else if bytes.equal(a, "--open") {
+    } else if str_eq(a, "--open") {
       launch_open = true
       idx += 1
     } else {
@@ -728,7 +725,7 @@ fn main() i32 {
     }
   }
 
-  if bytes.equal(sub, "relay") {
+  if str_eq(sub, "relay") {
     rport: u16 = 8443
     if port_override > 0 { rport = port_override }
     run_relay_server(arena, rport, relay_secret, web_dir) catch err {
@@ -737,19 +734,19 @@ fn main() i32 {
     }
     return 0
   }
-  if bytes.equal(sub, "mcp") {
+  if str_eq(sub, "mcp") {
     return cmd_mcp_server(arena)
   }
-  if bytes.equal(sub, "html-preview") {
+  if str_eq(sub, "html-preview") {
     return cmd_html_preview(arena, program.args[2..])
   }
-  if bytes.equal(sub, "html-render") {
+  if str_eq(sub, "html-render") {
     return cmd_html_render(arena, program.args[2..])
   }
-  if bytes.equal(sub, "ask") {
+  if str_eq(sub, "ask") {
     return cmd_ask(arena, program.args[2..])
   }
-  if bytes.equal(sub, "open") {
+  if str_eq(sub, "open") {
     return cmd_open(arena, program.args[2..], port_override)
   }
 
@@ -765,19 +762,19 @@ fn main() i32 {
   }
   defer close_engine(eng)
 
-  if bytes.equal(sub, "providers") {
+  if str_eq(sub, "providers") {
     return cmd_providers(eng, arena)
   }
-  if bytes.equal(sub, "workflows") {
+  if str_eq(sub, "workflows") {
     return cmd_workflows(eng, arena)
   }
-  if bytes.equal(sub, "run") {
+  if str_eq(sub, "run") {
     return cmd_run(eng, arena, program.args[2..])
   }
-  if bytes.equal(sub, "delegate") {
+  if str_eq(sub, "delegate") {
     return cmd_delegate(eng, arena, program.args[2..])
   }
-  if bytes.equal(sub, "serve") {
+  if str_eq(sub, "serve") {
     port := eng.config.port
     if port_override > 0 { port = port_override }
     if launch_app || launch_open {

@@ -1,6 +1,5 @@
 // Safe project file tree/reader, Git status/diff/log inspector, and GitHub PR viewer.
 
-use "core/bytes"
 use "core/io"
 use "heap/encoding/json"
 use "heap/mem"
@@ -9,28 +8,28 @@ use "std/fs"
 use "std/process"
 use "std/time"
 
-fn is_ignored_name(name: []const u8) bool {
-  return bytes.equal(name, ".git") ||
-    bytes.equal(name, ".jj") ||
-    bytes.equal(name, ".duet") ||
-    bytes.equal(name, "node_modules") ||
-    bytes.equal(name, "dist") ||
-    bytes.equal(name, "build") ||
-    bytes.equal(name, "target") ||
-    bytes.equal(name, "__pycache__")
+fn is_ignored_name(name: str) bool {
+  return str_eq(name, ".git") ||
+    str_eq(name, ".jj") ||
+    str_eq(name, ".duet") ||
+    str_eq(name, "node_modules") ||
+    str_eq(name, "dist") ||
+    str_eq(name, "build") ||
+    str_eq(name, "target") ||
+    str_eq(name, "__pycache__")
 }
 
-fn is_safe_rel_path(path: []const u8) bool {
+fn is_safe_rel_path(path: str) bool {
   if path.len == 0 { return false }
   if path[0] == '/' || path[0] == '\\' { return false }
-  if bytes.contains(path, "..") { return false }
+  if strings.contains(path, "..") { return false }
   return true
 }
 
 fn collect_tree_recursive(
   arena: *mem.Arena,
-  root: []const u8,
-  rel_prefix: []const u8,
+  root: str,
+  rel_prefix: str,
   depth: usize,
   out: []FileTreeEntry,
   count: *usize,
@@ -69,7 +68,7 @@ fn collect_tree_recursive(
   }
 }
 
-fn list_project_files(arena: *mem.Arena, root: []const u8) []FileTreeEntry {
+fn list_project_files(arena: *mem.Arena, root: str) []FileTreeEntry {
   base := root
   if base.len == 0 { base = "." }
   buf := mem.push_array<FileTreeEntry>(arena, 400)
@@ -78,12 +77,12 @@ fn list_project_files(arena: *mem.Arena, root: []const u8) []FileTreeEntry {
   return buf[..count]
 }
 
-fn read_project_file(arena: *mem.Arena, root: []const u8, rel_path: []const u8) FileReadResponse!io.IoErr {
+fn read_project_file(arena: *mem.Arena, root: str, rel_path: str) FileReadResponse!io.IoErr {
   if !is_safe_rel_path(rel_path) { fail .InvalidInput }
   base := root
   if base.len == 0 { base = "." }
   full := strings.format(arena, "{}/{}", base, rel_path)
-  raw := try fs.read_all(arena, full, 512 * mem.KiB)
+  raw := try read_text_capped(arena, full, 512 * mem.KiB)
   // Detect binary files cleanly (NUL byte in first 512 bytes).
   check_len := raw.len
   if check_len > 512 { check_len = 512 }
@@ -107,9 +106,9 @@ fn read_project_file(arena: *mem.Arena, root: []const u8, rel_path: []const u8) 
 
 fn write_project_file(
   arena: *mem.Arena,
-  root: []const u8,
-  rel_path: []const u8,
-  content: []const u8,
+  root: str,
+  rel_path: str,
+  content: str,
 ) FileWriteResponse {
   if !is_safe_rel_path(rel_path) {
     return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid relative file path" }
@@ -117,7 +116,7 @@ fn write_project_file(
   base := root
   if base.len == 0 { base = "." }
   full := strings.format(arena, "{}/{}", base, rel_path)
-  fs.write_all(full, content) catch err {
+  fs.write_text(full, content) catch err {
     return FileWriteResponse{
       ok: false,
       path: rel_path,
@@ -132,19 +131,18 @@ fn write_project_file(
   }
 }
 
-fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) FileSearchResponse {
-  q := bytes.trim(query)
+fn search_project_files(arena: *mem.Arena, root: str, query: str) FileSearchResponse {
+  q := strings.trim(query)
   if q.len == 0 {
     return FileSearchResponse{ query: "", truncated: false }
   }
   dir := root
   if dir.len == 0 { dir = "." }
 
-  empty_b: []u8
-  rg_exe := process.find_executable(arena, "rg") catch { break empty_b }
-  raw_out: []const u8 = ""
+  rg_exe := process.find_executable(arena, "rg") catch ""
+  raw_out: str = ""
   if rg_exe.len > 0 {
-    argv: [11][]const u8 = [
+    argv: [11]str = [
       rg_exe,
       "--line-number",
       "--no-heading",
@@ -157,12 +155,12 @@ fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) 
       q,
       ".",
     ]
-    cap := run_lab_cmd(arena, rg_exe, argv[..], dir) catch { break process.Captured{} }
+    cap := run_lab_cmd(arena, rg_exe, argv[..], dir) catch { break CmdCaptured{} }
     raw_out = cap.output
   } else {
-    grep_exe := process.find_executable(arena, "grep") catch { break empty_b }
+    grep_exe := process.find_executable(arena, "grep") catch ""
     if grep_exe.len > 0 {
-      argv: [8][]const u8 = [
+      argv: [8]str = [
         grep_exe,
         "-rnI",
         "-F",
@@ -172,7 +170,7 @@ fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) 
         q,
         ".",
       ]
-      cap := run_lab_cmd(arena, grep_exe, argv[..], dir) catch { break process.Captured{} }
+      cap := run_lab_cmd(arena, grep_exe, argv[..], dir) catch { break CmdCaptured{} }
       raw_out = cap.output
     }
   }
@@ -182,22 +180,22 @@ fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) 
   hit_count: usize = 0
   truncated := false
 
-  for line in bytes.lines(raw_out) {
+  for line in strings.lines(raw_out) {
     if line.len == 0 { continue }
     if hit_count >= max_hits {
       truncated = true
       break
     }
-    first_colon := bytes.find_byte(line, ':') catch { continue }
+    first_colon := strings.find_byte(line, ':') catch { continue }
     if first_colon == 0 || first_colon + 1 >= line.len { continue }
     rest := line[first_colon + 1..]
-    second_colon := bytes.find_byte(rest, ':') catch { continue }
+    second_colon := strings.find_byte(rest, ':') catch { continue }
     if second_colon == 0 || second_colon + 1 > rest.len { continue }
     rel := line[..first_colon]
-    if bytes.starts_with(rel, "./") { rel = rel[2..] }
+    if strings.starts_with(rel, "./") { rel = rel[2..] }
     ln_str := rest[..second_colon]
     ln := parse_u64_simple(ln_str)
-    snippet := bytes.trim(rest[second_colon + 1..])
+    snippet := strings.trim(rest[second_colon + 1..])
     if snippet.len > 220 { snippet = snippet[..220] }
     hits_buf[hit_count] = FileSearchHit{
       path: rel,
@@ -214,7 +212,7 @@ fn search_project_files(arena: *mem.Arena, root: []const u8, query: []const u8) 
   }
 }
 
-fn parse_u64_simple(s: []const u8) u64 {
+fn parse_u64_simple(s: str) u64 {
   val: u64 = 0
   for b in s {
     if b < '0' || b > '9' { break }
@@ -223,26 +221,26 @@ fn parse_u64_simple(s: []const u8) u64 {
   return val
 }
 
-fn get_git_diffstat(arena: *mem.Arena, cwd: []const u8) GitDiffStatResponse {
+fn get_git_diffstat(arena: *mem.Arena, cwd: str) GitDiffStatResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  branch_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
-  branch := bytes.trim(run_git_capture(arena, dir, branch_args[..]))
+  branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
+  branch := strings.trim(run_git_capture(arena, dir, branch_args[..]))
   if branch.len == 0 {
     return GitDiffStatResponse{ is_repo: false }
   }
-  num_args: [3][]const u8 = ["diff", "HEAD", "--numstat"]
+  num_args: [3]str = ["diff", "HEAD", "--numstat"]
   num_raw := run_git_capture(arena, dir, num_args[..])
   files: u64 = 0
   ins: u64 = 0
   del: u64 = 0
-  for line in bytes.lines(num_raw) {
+  for line in strings.lines(num_raw) {
     if line.len == 0 { continue }
     parts := strings.split(arena, line, "\t")
     if parts.len >= 3 {
       files += 1
-      if !bytes.equal(parts[0], "-") { ins += parse_u64_simple(parts[0]) }
-      if !bytes.equal(parts[1], "-") { del += parse_u64_simple(parts[1]) }
+      if !str_eq(parts[0], "-") { ins += parse_u64_simple(parts[0]) }
+      if !str_eq(parts[1], "-") { del += parse_u64_simple(parts[1]) }
     }
   }
   return GitDiffStatResponse{
@@ -254,11 +252,10 @@ fn get_git_diffstat(arena: *mem.Arena, cwd: []const u8) GitDiffStatResponse {
   }
 }
 
-fn run_git_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []const u8 {
-  empty_b: []u8
-  git_b := process.find_executable(arena, "git") catch { break empty_b }
+fn run_git_capture(arena: *mem.Arena, cwd: str, args: []str) str {
+  git_b := process.find_executable(arena, "git") catch ""
   if git_b.len == 0 { return "" }
-  argv := mem.push_array<[]const u8>(arena, args.len + 1)
+  argv := mem.push_array<str>(arena, args.len + 1)
   argv[0] = git_b
   for a, i in args {
     argv[i + 1] = a
@@ -268,44 +265,44 @@ fn run_git_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []con
   return cap.output
 }
 
-fn get_git_overview(arena: *mem.Arena, cwd: []const u8) GitOverviewResponse {
+fn get_git_overview(arena: *mem.Arena, cwd: str) GitOverviewResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
 
-  branch_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
-  branch := bytes.trim(run_git_capture(arena, dir, branch_args[..]))
+  branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
+  branch := strings.trim(run_git_capture(arena, dir, branch_args[..]))
   if branch.len == 0 {
     return GitOverviewResponse{ is_repo: false, branch: "", diff: "" }
   }
 
-  status_args: [2][]const u8 = ["status", "--porcelain=v1"]
+  status_args: [2]str = ["status", "--porcelain=v1"]
   status_raw := run_git_capture(arena, dir, status_args[..])
   changed_buf := mem.push_array<GitChangedFile>(arena, 200)
   changed_cnt: usize = 0
-  for line in bytes.lines(status_raw) {
+  for line in strings.lines(status_raw) {
     if line.len < 4 || changed_cnt >= changed_buf.len { continue }
-    code := bytes.trim(line[..2])
-    path := bytes.trim(line[3..])
+    code := strings.trim(line[..2])
+    path := strings.trim(line[3..])
     if path.len == 0 { continue }
     changed_buf[changed_cnt] = GitChangedFile{ status: code, path: path }
     changed_cnt += 1
   }
 
   // Working tree diff (staged + unstaged against HEAD); if clean, show last commit patch!
-  diff_args: [2][]const u8 = ["diff", "HEAD"]
+  diff_args: [2]str = ["diff", "HEAD"]
   diff_text := run_git_capture(arena, dir, diff_args[..])
-  diff_label: []const u8 = "Working tree vs HEAD"
-  if bytes.trim(diff_text).len == 0 {
-    last_args: [4][]const u8 = ["show", "--stat", "--patch", "HEAD"]
+  diff_label: str = "Working tree vs HEAD"
+  if strings.trim(diff_text).len == 0 {
+    last_args: [4]str = ["show", "--stat", "--patch", "HEAD"]
     diff_text = run_git_capture(arena, dir, last_args[..])
     diff_label = "Latest commit (HEAD)"
   }
 
-  log_args: [4][]const u8 = ["log", "-n", "12", "--format=%h\t%s\t%cr\t%an"]
+  log_args: [4]str = ["log", "-n", "12", "--format=%h\t%s\t%cr\t%an"]
   log_raw := run_git_capture(arena, dir, log_args[..])
   commit_buf := mem.push_array<GitCommitInfo>(arena, 20)
   commit_cnt: usize = 0
-  for line in bytes.lines(log_raw) {
+  for line in strings.lines(log_raw) {
     if line.len == 0 || commit_cnt >= commit_buf.len { continue }
     parts := strings.split(arena, line, "\t")
     if parts.len >= 4 {
@@ -329,26 +326,25 @@ fn get_git_overview(arena: *mem.Arena, cwd: []const u8) GitOverviewResponse {
   }
 }
 
-fn get_git_file_diff(arena: *mem.Arena, cwd: []const u8, path: []const u8) []const u8 {
+fn get_git_file_diff(arena: *mem.Arena, cwd: str, path: str) str {
   dir := cwd
   if dir.len == 0 { dir = "." }
   if !is_safe_rel_path(path) { return "" }
-  args: [4][]const u8 = ["diff", "HEAD", "--", path]
+  args: [4]str = ["diff", "HEAD", "--", path]
   diff := run_git_capture(arena, dir, args[..])
-  if bytes.trim(diff).len > 0 { return diff }
-  show_args: [4][]const u8 = ["show", "HEAD", "--", path]
+  if strings.trim(diff).len > 0 { return diff }
+  show_args: [4]str = ["show", "HEAD", "--", path]
   return run_git_capture(arena, dir, show_args[..])
 }
 
-fn list_github_prs(arena: *mem.Arena, cwd: []const u8) PrListResponse {
+fn list_github_prs(arena: *mem.Arena, cwd: str) PrListResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  empty_b: []u8
-  gh_b := process.find_executable(arena, "gh") catch { break empty_b }
+  gh_b := process.find_executable(arena, "gh") catch ""
   if gh_b.len == 0 {
     return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
   }
-  argv: [8][]const u8 = [
+  argv: [8]str = [
     gh_b,
     "pr",
     "list",
@@ -359,7 +355,7 @@ fn list_github_prs(arena: *mem.Arena, cwd: []const u8) PrListResponse {
     "--state",
   ]
   // Pass --state open as 9th arg cleanly.
-  argv9: [9][]const u8 = [
+  argv9: [9]str = [
     gh_b,
     "pr",
     "list",
@@ -375,7 +371,7 @@ fn list_github_prs(arena: *mem.Arena, cwd: []const u8) PrListResponse {
     return PrListResponse{ available: false, error: strings.format(arena, "gh failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    msg := bytes.trim(cap.errors)
+    msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
     return PrListResponse{ available: true, error: msg }
   }
@@ -407,17 +403,16 @@ fn list_github_prs(arena: *mem.Arena, cwd: []const u8) PrListResponse {
   return PrListResponse{ available: true, prs: items }
 }
 
-fn get_github_pr_detail(arena: *mem.Arena, cwd: []const u8, number: []const u8) PrDetailResponse {
+fn get_github_pr_detail(arena: *mem.Arena, cwd: str, number: str) PrDetailResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  empty_b: []u8
-  gh_b := process.find_executable(arena, "gh") catch { break empty_b }
+  gh_b := process.find_executable(arena, "gh") catch ""
   if gh_b.len == 0 {
     return PrDetailResponse{ error: "`gh` CLI not found on PATH" }
   }
-  view_argv: [5][]const u8 = [gh_b, "pr", "view", number, "--json"]
+  view_argv: [5]str = [gh_b, "pr", "view", number, "--json"]
   _ = view_argv
-  view_argv6: [6][]const u8 = [
+  view_argv6: [6]str = [
     gh_b,
     "pr",
     "view",
@@ -429,14 +424,14 @@ fn get_github_pr_detail(arena: *mem.Arena, cwd: []const u8, number: []const u8) 
     return PrDetailResponse{ error: strings.format(arena, "gh pr view failed: {}", err) }
   }
   if vcap.exit.code != 0 {
-    return PrDetailResponse{ error: bytes.trim(vcap.errors) }
+    return PrDetailResponse{ error: strings.trim(vcap.errors) }
   }
   root := json.parse(arena, vcap.output) catch {
     return PrDetailResponse{ error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
-  diff_argv: [4][]const u8 = [gh_b, "pr", "diff", number]
-  dcap := run_lab_cmd(arena, gh_b, diff_argv[..], dir) catch process.Captured{}
+  diff_argv: [4]str = [gh_b, "pr", "diff", number]
+  dcap := run_lab_cmd(arena, gh_b, diff_argv[..], dir) catch { break CmdCaptured{} }
   return PrDetailResponse{
     number: json.object_get(root, "number").text,
     title: json_str(root, "title"),
@@ -450,8 +445,8 @@ fn get_github_pr_detail(arena: *mem.Arena, cwd: []const u8, number: []const u8) 
   }
 }
 
-fn strip_quotes(val: []const u8) []const u8 {
-  t := bytes.trim(val)
+fn strip_quotes(val: str) str {
+  t := strings.trim(val)
   if t.len >= 2 {
     if (t[0] == '"' && t[t.len - 1] == '"') || (t[0] == '\'' && t[t.len - 1] == '\'') {
       return t[1..t.len - 1]
@@ -460,20 +455,20 @@ fn strip_quotes(val: []const u8) []const u8 {
   return t
 }
 
-fn parse_skill_frontmatter(raw: []const u8, fallback_name: []const u8) SkillInfo {
+fn parse_skill_frontmatter(raw: str, fallback_name: str) SkillInfo {
   name := fallback_name
-  desc: []const u8 = ""
-  if !bytes.starts_with(raw, "---") {
+  desc: str = ""
+  if !strings.starts_with(raw, "---") {
     return SkillInfo{ name: name, description: desc }
   }
   // Scan lines inside frontmatter block.
   pos: usize = 0
   seen_open := false
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch raw.len - pos
-    line := bytes.trim(raw[pos..pos + nl])
+    nl := strings.find_byte(raw[pos..], '\n') catch raw.len - pos
+    line := strings.trim(raw[pos..pos + nl])
     pos = pos + nl + 1
-    if bytes.equal(line, "---") {
+    if str_eq(line, "---") {
       if !seen_open {
         seen_open = true
         continue
@@ -481,10 +476,10 @@ fn parse_skill_frontmatter(raw: []const u8, fallback_name: []const u8) SkillInfo
       break
     }
     if !seen_open { continue }
-    if bytes.starts_with(line, "name:") {
+    if strings.starts_with(line, "name:") {
       v := strip_quotes(line[5..])
       if v.len > 0 { name = v }
-    } else if bytes.starts_with(line, "description:") {
+    } else if strings.starts_with(line, "description:") {
       v := strip_quotes(line[12..])
       if v.len > 0 { desc = v }
     }
@@ -492,17 +487,17 @@ fn parse_skill_frontmatter(raw: []const u8, fallback_name: []const u8) SkillInfo
   return SkillInfo{ name: name, description: desc }
 }
 
-fn skill_already_present(items: []SkillInfo, count: usize, name: []const u8) bool {
+fn skill_already_present(items: []SkillInfo, count: usize, name: str) bool {
   for i in 0..count {
-    if bytes.equal(items[i].name, name) { return true }
+    if str_eq(items[i].name, name) { return true }
   }
   return false
 }
 
 fn scan_skills_dir(
   arena: *mem.Arena,
-  base_dir: []const u8,
-  source_label: []const u8,
+  base_dir: str,
+  source_label: str,
   out: []SkillInfo,
   count: *usize,
 ) {
@@ -512,7 +507,7 @@ fn scan_skills_dir(
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
     skill_md := strings.format(arena, "{}/{}/SKILL.md", base_dir, entry.name)
     if !fs.exists(skill_md) { continue }
-    raw := fs.read_all(arena, skill_md, 128 * mem.KiB) catch { continue }
+    raw := read_text_capped(arena, skill_md, 128 * mem.KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, entry.name)
     if skill_already_present(out, count.*, parsed.name) { continue }
     out[count.*] = SkillInfo{
@@ -525,7 +520,7 @@ fn scan_skills_dir(
   }
 }
 
-fn list_skills(arena: *mem.Arena, cwd: []const u8) []SkillInfo {
+fn list_skills(arena: *mem.Arena, cwd: str) []SkillInfo {
   dir := cwd
   if dir.len == 0 { dir = "." }
   buf := mem.push_array<SkillInfo>(arena, 200)
@@ -546,11 +541,11 @@ fn list_skills(arena: *mem.Arena, cwd: []const u8) []SkillInfo {
   return buf[..count]
 }
 
-fn read_skill_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) SkillReadResponse!io.IoErr {
+fn read_skill_by_name(arena: *mem.Arena, cwd: str, name: str) SkillReadResponse!io.IoErr {
   skills := list_skills(arena, cwd)
   for s in skills {
-    if bytes.equal(s.name, name) {
-      raw := try fs.read_all(arena, s.path, 256 * mem.KiB)
+    if str_eq(s.name, name) {
+      raw := try read_text_capped(arena, s.path, 256 * mem.KiB)
       return SkillReadResponse{
         name: s.name,
         description: s.description,
@@ -562,31 +557,31 @@ fn read_skill_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) Skil
   fail .NotFound
 }
 
-fn command_already_present(items: []CommandInfo, count: usize, name: []const u8) bool {
+fn command_already_present(items: []CommandInfo, count: usize, name: str) bool {
   for i in 0..count {
-    if bytes.equal(items[i].name, name) { return true }
+    if str_eq(items[i].name, name) { return true }
   }
   return false
 }
 
-fn first_meaningful_line(raw: []const u8) []const u8 {
+fn first_meaningful_line(raw: str) str {
   pos: usize = 0
   in_frontmatter := false
-  if bytes.starts_with(raw, "---") {
+  if strings.starts_with(raw, "---") {
     in_frontmatter = true
-    nl := bytes.find_byte(raw, '\n') catch raw.len
+    nl := strings.find_byte(raw, '\n') catch raw.len
     pos = nl + 1
   }
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch raw.len - pos
-    line := bytes.trim(raw[pos..pos + nl])
+    nl := strings.find_byte(raw[pos..], '\n') catch raw.len - pos
+    line := strings.trim(raw[pos..pos + nl])
     pos = pos + nl + 1
     if in_frontmatter {
-      if bytes.equal(line, "---") { in_frontmatter = false }
+      if str_eq(line, "---") { in_frontmatter = false }
       continue
     }
     if line.len == 0 { continue }
-    clean := bytes.trim(bytes.strip_prefix(line, "#"))
+    clean := strings.trim(strings.strip_prefix(line, "#"))
     if clean.len > 90 { return clean[..90] }
     return clean
   }
@@ -595,8 +590,8 @@ fn first_meaningful_line(raw: []const u8) []const u8 {
 
 fn scan_commands_dir(
   arena: *mem.Arena,
-  base_dir: []const u8,
-  source_label: []const u8,
+  base_dir: str,
+  source_label: str,
   out: []CommandInfo,
   count: *usize,
 ) {
@@ -604,11 +599,11 @@ fn scan_commands_dir(
   for entry in entries {
     if count.* >= out.len { return }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
-    if !bytes.ends_with(entry.name, ".md") { continue }
+    if !strings.ends_with(entry.name, ".md") { continue }
     stem := entry.name[..entry.name.len - 3]
     if stem.len == 0 { continue }
     full := strings.format(arena, "{}/{}", base_dir, entry.name)
-    raw := fs.read_all(arena, full, 128 * mem.KiB) catch { continue }
+    raw := read_text_capped(arena, full, 128 * mem.KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, stem)
     desc := parsed.description
     if desc.len == 0 { desc = first_meaningful_line(raw) }
@@ -623,7 +618,7 @@ fn scan_commands_dir(
   }
 }
 
-fn list_custom_commands(arena: *mem.Arena, cwd: []const u8) []CommandInfo {
+fn list_custom_commands(arena: *mem.Arena, cwd: str) []CommandInfo {
   dir := cwd
   if dir.len == 0 { dir = "." }
   buf := mem.push_array<CommandInfo>(arena, 200)
@@ -641,11 +636,11 @@ fn list_custom_commands(arena: *mem.Arena, cwd: []const u8) []CommandInfo {
   return buf[..count]
 }
 
-fn read_custom_command_by_name(arena: *mem.Arena, cwd: []const u8, name: []const u8) CommandReadResponse!io.IoErr {
+fn read_custom_command_by_name(arena: *mem.Arena, cwd: str, name: str) CommandReadResponse!io.IoErr {
   cmds := list_custom_commands(arena, cwd)
   for c in cmds {
-    if bytes.equal(c.name, name) {
-      raw := try fs.read_all(arena, c.path, 256 * mem.KiB)
+    if str_eq(c.name, name) {
+      raw := try read_text_capped(arena, c.path, 256 * mem.KiB)
       return CommandReadResponse{
         name: c.name,
         description: c.description,
@@ -660,23 +655,22 @@ fn read_custom_command_by_name(arena: *mem.Arena, cwd: []const u8, name: []const
 // ============================================================
 // GIT WORKTREES, PER-TURN DIFF SNAPSHOTS & REWIND
 // ============================================================
-fn create_git_worktree(arena: *mem.Arena, repo_dir: []const u8, run_id: []const u8) WorktreeInfo {
+fn create_git_worktree(arena: *mem.Arena, repo_dir: str, run_id: str) WorktreeInfo {
   dir := repo_dir
   if dir.len == 0 { dir = "." }
-  empty_b: []u8
-  git_b := process.find_executable(arena, "git") catch { break empty_b }
+  git_b := process.find_executable(arena, "git") catch ""
   if git_b.len == 0 {
     return WorktreeInfo{ ok: false, error: "git not found on PATH" }
   }
   // Ensure repo root exists.
-  top_argv: [3][]const u8 = [git_b, "rev-parse", "--show-toplevel"]
+  top_argv: [3]str = [git_b, "rev-parse", "--show-toplevel"]
   top_cap := run_lab_cmd(arena, git_b, top_argv[..], dir) catch {
     return WorktreeInfo{ ok: false, error: "not inside a git repository" }
   }
   if top_cap.exit.code != 0 {
     return WorktreeInfo{ ok: false, error: "not inside a git repository" }
   }
-  repo_root := bytes.trim(top_cap.output)
+  repo_root := strings.trim(top_cap.output)
   wt_base := strings.format(arena, "{}/.duet/worktrees", repo_root)
   fs.make_directory_all(wt_base) catch {}
 
@@ -685,22 +679,22 @@ fn create_git_worktree(arena: *mem.Arena, repo_dir: []const u8, run_id: []const 
   branch := strings.format(arena, "duet/{}", short)
   wt_path := strings.format(arena, "{}/{}", wt_base, run_id)
 
-  argv: [6][]const u8 = [git_b, "worktree", "add", "-b", branch, wt_path]
+  argv: [6]str = [git_b, "worktree", "add", "-b", branch, wt_path]
   cap := run_lab_cmd(arena, git_b, argv[..], repo_root) catch err {
     return WorktreeInfo{ ok: false, error: strings.format(arena, "git worktree add failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    msg := bytes.trim(cap.errors)
-    if msg.len == 0 { msg = bytes.trim(cap.output) }
+    msg := strings.trim(cap.errors)
+    if msg.len == 0 { msg = strings.trim(cap.output) }
     return WorktreeInfo{ ok: false, error: msg }
   }
   return WorktreeInfo{ ok: true, path: wt_path, branch: branch }
 }
 
-fn capture_git_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
+fn capture_git_diff_snapshot(arena: *mem.Arena, cwd: str) str {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  d_args: [2][]const u8 = ["diff", "HEAD"]
+  d_args: [2]str = ["diff", "HEAD"]
   d := run_git_capture(arena, dir, d_args[..])
   if d.len > 32768 {
     return strings.format(arena, "{}\n... (diff truncated)", d[..32768])
@@ -708,13 +702,12 @@ fn capture_git_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
   return d
 }
 
-fn rewind_git_worktree(arena: *mem.Arena, cwd: []const u8) bool {
+fn rewind_git_worktree(arena: *mem.Arena, cwd: str) bool {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  empty_b: []u8
-  git_b := process.find_executable(arena, "git") catch { break empty_b }
+  git_b := process.find_executable(arena, "git") catch ""
   if git_b.len == 0 { return false }
-  argv: [4][]const u8 = [git_b, "checkout", "--", "."]
+  argv: [4]str = [git_b, "checkout", "--", "."]
   cap := run_lab_cmd(arena, git_b, argv[..], dir) catch { return false }
   return cap.exit.code == 0
 }
@@ -731,10 +724,10 @@ fn b64_val(c: u8) i32 {
   return -1
 }
 
-fn decode_base64(arena: *mem.Arena, src: []const u8) []u8 {
+fn decode_base64(arena: *mem.Arena, src: str) []u8 {
   // Strip optional data:...;base64, prefix
   payload := src
-  comma := bytes.find_byte(payload, ',') catch payload.len
+  comma := strings.find_byte(payload, ',') catch payload.len
   if comma < payload.len && comma < 64 {
     payload = payload[comma + 1..]
   }
@@ -760,7 +753,7 @@ fn decode_base64(arena: *mem.Arena, src: []const u8) []u8 {
   return out[..out_len]
 }
 
-fn sanitize_upload_name(arena: *mem.Arena, raw: []const u8) []const u8 {
+fn sanitize_upload_name(arena: *mem.Arena, raw: str) str {
   out := mem.push_bytes(arena, 80)
   n: usize = 0
   for i in 0..raw.len {
@@ -773,11 +766,11 @@ fn sanitize_upload_name(arena: *mem.Arena, raw: []const u8) []const u8 {
     }
   }
   if n == 0 { return "attachment.bin" }
-  return out[..n]
+  return strings.from_bytes(out[..n])
 }
 
 struct OpenAiWhisperJson {
-  text: []const u8,
+  text: str,
 }
 
 fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest) VoiceTranscribeResponse {
@@ -786,11 +779,11 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
     return VoiceTranscribeResponse{ ok: false, error: "Empty audio recording" }
   }
   fs.make_directory_all(".duet/uploads") catch {}
-  ext: []const u8 = "webm"
-  if bytes.contains(req.mime_type, "wav") { ext = "wav" }
-  else if bytes.contains(req.mime_type, "ogg") { ext = "ogg" }
-  else if bytes.contains(req.mime_type, "mp4") || bytes.contains(req.mime_type, "m4a") { ext = "m4a" }
-  else if bytes.contains(req.mime_type, "mpeg") || bytes.contains(req.mime_type, "mp3") { ext = "mp3" }
+  ext: str = "webm"
+  if strings.contains(req.mime_type, "wav") { ext = "wav" }
+  else if strings.contains(req.mime_type, "ogg") { ext = "ogg" }
+  else if strings.contains(req.mime_type, "mp4") || strings.contains(req.mime_type, "m4a") { ext = "m4a" }
+  else if strings.contains(req.mime_type, "mpeg") || strings.contains(req.mime_type, "mp3") { ext = "mp3" }
 
   tmp_path := strings.format(arena, ".duet/uploads/voice-{}.{}", unix_ms(), ext)
   fs.write_all(tmp_path, decoded) catch err {
@@ -800,13 +793,12 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
 
   // 1. Try OpenAI Whisper API when OPENAI_API_KEY is available
   api_key := process.environment_or(arena, "OPENAI_API_KEY", "")
-  empty_b: []u8
   if api_key.len > 0 {
-    curl_bin := process.find_executable(arena, "curl") catch { break empty_b }
+    curl_bin := process.find_executable(arena, "curl") catch ""
     if curl_bin.len > 0 {
       auth_hdr := strings.format(arena, "Authorization: Bearer {}", api_key)
       file_arg := strings.format(arena, "file=@{}", tmp_path)
-      argv: [11][]const u8 = [
+      argv: [11]str = [
         curl_bin,
         "-sS",
         "-X",
@@ -819,15 +811,15 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
         "-F",
         "model=whisper-1",
       ]
-      cap := run_lab_cmd(arena, curl_bin, argv[..], ".") catch { break process.Captured{} }
-      if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+      cap := run_lab_cmd(arena, curl_bin, argv[..], ".") catch { break CmdCaptured{} }
+      if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
         parsed := json.unmarshal<OpenAiWhisperJson>(arena, cap.output) catch {
           break OpenAiWhisperJson{}
         }
-        if bytes.trim(parsed.text).len > 0 {
+        if strings.trim(parsed.text).len > 0 {
           return VoiceTranscribeResponse{
             ok: true,
-            text: bytes.trim(parsed.text),
+            text: strings.trim(parsed.text),
             engine: "openai-whisper",
           }
         }
@@ -836,25 +828,25 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
   }
 
   // 2. Fallback: local whisper CLI (`whisper-cli` or `whisper`)
-  whisper_cli := process.find_executable(arena, "whisper-cli") catch { break empty_b }
+  whisper_cli := process.find_executable(arena, "whisper-cli") catch ""
   if whisper_cli.len > 0 {
-    argv: [3][]const u8 = [whisper_cli, "-nt", tmp_path]
-    cap := run_lab_cmd(arena, whisper_cli, argv[..], ".") catch { break process.Captured{} }
-    if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+    argv: [3]str = [whisper_cli, "-nt", tmp_path]
+    cap := run_lab_cmd(arena, whisper_cli, argv[..], ".") catch { break CmdCaptured{} }
+    if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
       return VoiceTranscribeResponse{
         ok: true,
-        text: bytes.trim(cap.output),
+        text: strings.trim(cap.output),
         engine: "whisper-cli",
       }
     }
   }
 
-  whisper_py := process.find_executable(arena, "whisper") catch { break empty_b }
+  whisper_py := process.find_executable(arena, "whisper") catch ""
   if whisper_py.len > 0 {
-    argv: [6][]const u8 = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
-    cap := run_lab_cmd(arena, whisper_py, argv[..], ".") catch { break process.Captured{} }
+    argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
+    cap := run_lab_cmd(arena, whisper_py, argv[..], ".") catch { break CmdCaptured{} }
     if cap.exit.code == 0 {
-      out_trim := bytes.trim(cap.output)
+      out_trim := strings.trim(cap.output)
       if out_trim.len > 0 {
         return VoiceTranscribeResponse{
           ok: true,
@@ -871,7 +863,7 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
   }
 }
 
-fn save_uploaded_image(arena: *mem.Arena, name: []const u8, data_b64: []const u8) UploadResponse!io.IoErr {
+fn save_uploaded_image(arena: *mem.Arena, name: str, data_b64: str) UploadResponse!io.IoErr {
   fs.make_directory_all(".duet/uploads") catch {}
   safe := sanitize_upload_name(arena, name)
   fname := strings.format(arena, "{}-{}", unix_ms(), safe)
@@ -892,27 +884,27 @@ fn save_uploaded_image(arena: *mem.Arena, name: []const u8, data_b64: []const u8
   }
 }
 
-fn is_tui_editor(name: []const u8) bool {
-  return bytes.equal(name, "vi") ||
-    bytes.equal(name, "vim") ||
-    bytes.equal(name, "nvim") ||
-    bytes.equal(name, "nano") ||
-    bytes.equal(name, "hx") ||
-    bytes.equal(name, "helix") ||
-    bytes.equal(name, "micro")
+fn is_tui_editor(name: str) bool {
+  return str_eq(name, "vi") ||
+    str_eq(name, "vim") ||
+    str_eq(name, "nvim") ||
+    str_eq(name, "nano") ||
+    str_eq(name, "hx") ||
+    str_eq(name, "helix") ||
+    str_eq(name, "micro")
 }
 
-fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResponse {
+fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   target := rel_or_abs
-  if !bytes.starts_with(target, "/") {
+  if !strings.starts_with(target, "/") {
     // Use physical kernel CWD (pwd -P) rather than inherited PWD, which systemd leaves pointing at $HOME.
     cwd := cu_resolve_abs_cwd(arena)
-    if cwd.len > 0 && bytes.starts_with(cwd, "/") {
+    if cwd.len > 0 && strings.starts_with(cwd, "/") {
       target = strings.format(arena, "{}/{}", cwd, target)
     }
   }
 
-  candidates: [9][]const u8 = [
+  candidates: [9]str = [
     process.environment_or(arena, "VISUAL", ""),
     process.environment_or(arena, "EDITOR", ""),
     "zed",
@@ -923,13 +915,12 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResp
     "xdg-open",
     "open",
   ]
-  chosen_exe: []const u8 = ""
-  chosen_name: []const u8 = ""
+  chosen_exe: str = ""
+  chosen_name: str = ""
   for cand, idx in candidates {
     if cand.len == 0 { continue }
     if idx == 1 && is_tui_editor(cand) { continue }
-    empty_b: []u8
-    found := process.find_executable(arena, cand) catch { break empty_b }
+    found := process.find_executable(arena, cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -944,7 +935,7 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResp
     }
   }
 
-  argv: [2][]const u8 = [chosen_exe, target]
+  argv: [2]str = [chosen_exe, target]
   spawn_arena := mem.arena_alloc(0)
   env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
@@ -984,20 +975,19 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResp
   }
 }
 
-fn open_file_external(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigResponse {
+fn open_file_external(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   target := rel_or_abs
-  if !bytes.starts_with(target, "/") {
+  if !strings.starts_with(target, "/") {
     cwd := cu_resolve_abs_cwd(arena)
-    if cwd.len > 0 && bytes.starts_with(cwd, "/") {
+    if cwd.len > 0 && strings.starts_with(cwd, "/") {
       target = strings.format(arena, "{}/{}", cwd, target)
     }
   }
-  candidates: [2][]const u8 = ["xdg-open", "open"]
-  chosen_exe: []const u8 = ""
-  chosen_name: []const u8 = ""
+  candidates: [2]str = ["xdg-open", "open"]
+  chosen_exe: str = ""
+  chosen_name: str = ""
   for cand in candidates {
-    empty_b: []u8
-    found := process.find_executable(arena, cand) catch { break empty_b }
+    found := process.find_executable(arena, cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -1011,7 +1001,7 @@ fn open_file_external(arena: *mem.Arena, rel_or_abs: []const u8) OpenConfigRespo
       error: "no desktop opener (xdg-open/open) found on PATH",
     }
   }
-  argv: [2][]const u8 = [chosen_exe, target]
+  argv: [2]str = [chosen_exe, target]
   spawn_arena := mem.arena_alloc(0)
   env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
@@ -1056,7 +1046,7 @@ fn ascii_lower_byte(c: u8) u8 {
   return c
 }
 
-fn contains_ascii_ci(haystack: []const u8, needle: []const u8) bool {
+fn contains_ascii_ci(haystack: str, needle: str) bool {
   if needle.len == 0 { return true }
   if needle.len > haystack.len { return false }
   limit := haystack.len - needle.len + 1
@@ -1073,7 +1063,7 @@ fn contains_ascii_ci(haystack: []const u8, needle: []const u8) bool {
   return false
 }
 
-fn trim_trailing_slash(path: []const u8) []const u8 {
+fn trim_trailing_slash(path: str) str {
   end := path.len
   for end > 1 && path[end - 1] == '/' {
     end -= 1
@@ -1081,7 +1071,7 @@ fn trim_trailing_slash(path: []const u8) []const u8 {
   return path[..end]
 }
 
-fn parent_dir_of(path: []const u8) []const u8 {
+fn parent_dir_of(path: str) str {
   clean := trim_trailing_slash(path)
   if clean.len <= 1 { return clean }
   idx := clean.len
@@ -1095,8 +1085,8 @@ fn parent_dir_of(path: []const u8) []const u8 {
   return ""
 }
 
-fn expand_home_path(arena: *mem.Arena, raw: []const u8) []const u8 {
-  trimmed := bytes.trim(raw)
+fn expand_home_path(arena: *mem.Arena, raw: str) str {
+  trimmed := strings.trim(raw)
   if trimmed.len == 0 { return "" }
   if trimmed[0] == '~' {
     home := process.environment_or(arena, "HOME", "")
@@ -1110,14 +1100,14 @@ fn expand_home_path(arena: *mem.Arena, raw: []const u8) []const u8 {
   return trimmed
 }
 
-fn detect_dir_vcs(arena: *mem.Arena, dir_path: []const u8) []const u8 {
+fn detect_dir_vcs(arena: *mem.Arena, dir_path: str) str {
   clean := trim_trailing_slash(dir_path)
   if fs.exists(strings.format(arena, "{}/.jj", clean)) { return "jj" }
   if fs.exists(strings.format(arena, "{}/.git", clean)) { return "git" }
   return ""
 }
 
-fn default_projects_parent(arena: *mem.Arena) []const u8 {
+fn default_projects_parent(arena: *mem.Arena) str {
   pwd := process.environment_or(arena, "PWD", "")
   if pwd.len > 1 && pwd[0] == '/' {
     p := parent_dir_of(pwd)
@@ -1128,7 +1118,7 @@ fn default_projects_parent(arena: *mem.Arena) []const u8 {
   home := process.environment_or(arena, "HOME", "")
   if home.len > 0 {
     clean_home := trim_trailing_slash(home)
-    candidates: [4][]const u8 = ["projects", "dev", "code", "src"]
+    candidates: [4]str = ["projects", "dev", "code", "src"]
     for sub in candidates {
       cand := strings.format(arena, "{}/{}", clean_home, sub)
       if fs.exists(cand) { return cand }
@@ -1141,13 +1131,13 @@ fn default_projects_parent(arena: *mem.Arena) []const u8 {
 fn push_unique_project(
   out: []DiscoveredProject,
   count: *usize,
-  name: []const u8,
-  path: []const u8,
-  vcs: []const u8,
+  name: str,
+  path: str,
+  vcs: str,
 ) {
   if count.* >= out.len { return }
   for i in 0..count.* {
-    if bytes.equal(out[i].path, path) { return }
+    if str_eq(out[i].path, path) { return }
   }
   out[count.*] = DiscoveredProject{
     name: name,
@@ -1159,9 +1149,9 @@ fn push_unique_project(
 
 fn scan_projects_dir(
   arena: *mem.Arena,
-  root: []const u8,
+  root: str,
   only_repos: bool,
-  query: []const u8,
+  query: str,
   out: []DiscoveredProject,
   count: *usize,
 ) {
@@ -1174,7 +1164,7 @@ fn scan_projects_dir(
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
     if is_ignored_name(entry.name) { continue }
     full := strings.format(arena, "{}/{}", clean_root, entry.name)
-    if bytes.equal(clean_root, "/") {
+    if str_eq(clean_root, "/") {
       full = strings.format(arena, "/{}", entry.name)
     }
     vcs := detect_dir_vcs(arena, full)
@@ -1186,9 +1176,9 @@ fn scan_projects_dir(
   }
 }
 
-fn discover_projects(arena: *mem.Arena, raw_query: []const u8) ProjectDiscoverResponse {
+fn discover_projects(arena: *mem.Arena, raw_query: str) ProjectDiscoverResponse {
   def_parent := default_projects_parent(arena)
-  q := bytes.trim(raw_query)
+  q := strings.trim(raw_query)
   out := mem.push_array<DiscoveredProject>(arena, 64)
   count: usize = 0
 
@@ -1225,10 +1215,10 @@ fn discover_projects(arena: *mem.Arena, raw_query: []const u8) ProjectDiscoverRe
   home := process.environment_or(arena, "HOME", "")
   if home.len > 0 {
     clean_home := trim_trailing_slash(home)
-    roots: [6][]const u8 = ["projects", "dev", "code", "src", "work", "repos"]
+    roots: [6]str = ["projects", "dev", "code", "src", "work", "repos"]
     for sub in roots {
       cand := strings.format(arena, "{}/{}", clean_home, sub)
-      if bytes.equal(cand, def_parent) { continue }
+      if str_eq(cand, def_parent) { continue }
       scan_projects_dir(arena, cand, true, q, out, &count)
     }
   }
@@ -1240,11 +1230,11 @@ fn discover_projects(arena: *mem.Arena, raw_query: []const u8) ProjectDiscoverRe
 }
 
 fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjectResponse {
-  name := bytes.trim(req.name)
+  name := strings.trim(req.name)
   if name.len == 0 {
     return CreateProjectResponse{ ok: false, error: "Project name is required" }
   }
-  if bytes.contains(name, "/") || bytes.contains(name, "\\") || bytes.contains(name, "..") {
+  if strings.contains(name, "/") || strings.contains(name, "\\") || strings.contains(name, "..") {
     return CreateProjectResponse{ ok: false, error: "Project name cannot contain path separators or .." }
   }
 
@@ -1254,7 +1244,7 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
   }
   clean_parent := trim_trailing_slash(parent)
   full_path := strings.format(arena, "{}/{}", clean_parent, name)
-  if bytes.equal(clean_parent, "/") {
+  if str_eq(clean_parent, "/") {
     full_path = strings.format(arena, "/{}", name)
   }
 
@@ -1267,11 +1257,10 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
     }
   }
 
-  vcs := bytes.trim(req.vcs)
-  actual_vcs: []const u8 = detect_dir_vcs(arena, full_path)
-  if bytes.equal(vcs, "jj") && !bytes.equal(actual_vcs, "jj") {
-    empty_b: []u8
-    jj_bin := process.find_executable(arena, "jj") catch { break empty_b }
+  vcs := strings.trim(req.vcs)
+  actual_vcs: str = detect_dir_vcs(arena, full_path)
+  if str_eq(vcs, "jj") && !str_eq(actual_vcs, "jj") {
+    jj_bin := process.find_executable(arena, "jj") catch ""
     if jj_bin.len == 0 {
       return CreateProjectResponse{
         ok: false,
@@ -1280,7 +1269,7 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         error: "Created directory, but `jj` was not found on PATH",
       }
     }
-    argv: [3][]const u8 = [jj_bin, "git", "init"]
+    argv: [3]str = [jj_bin, "git", "init"]
     cap := run_lab_cmd(arena, jj_bin, argv[..], full_path) catch err {
       return CreateProjectResponse{
         ok: false,
@@ -1294,13 +1283,12 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `jj git init` exited {}: {}", cap.exit.code, bytes.trim(cap.errors)),
+        error: strings.format(arena, "Directory created, but `jj git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
       }
     }
     actual_vcs = "jj"
-  } else if bytes.equal(vcs, "git") && actual_vcs.len == 0 {
-    empty_b: []u8
-    git_bin := process.find_executable(arena, "git") catch { break empty_b }
+  } else if str_eq(vcs, "git") && actual_vcs.len == 0 {
+    git_bin := process.find_executable(arena, "git") catch ""
     if git_bin.len == 0 {
       return CreateProjectResponse{
         ok: false,
@@ -1309,7 +1297,7 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         error: "Created directory, but `git` was not found on PATH",
       }
     }
-    argv: [2][]const u8 = [git_bin, "init"]
+    argv: [2]str = [git_bin, "init"]
     cap := run_lab_cmd(arena, git_bin, argv[..], full_path) catch err {
       return CreateProjectResponse{
         ok: false,
@@ -1323,7 +1311,7 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `git init` exited {}: {}", cap.exit.code, bytes.trim(cap.errors)),
+        error: strings.format(arena, "Directory created, but `git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
       }
     }
     actual_vcs = "git"
@@ -1337,12 +1325,12 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
   }
 }
 
-fn inspect_project_context(arena: *mem.Arena, raw_cwd: []const u8) ProjectContextResponse {
-  cwd := trim_trailing_slash(bytes.trim(raw_cwd))
+fn inspect_project_context(arena: *mem.Arena, raw_cwd: str) ProjectContextResponse {
+  cwd := trim_trailing_slash(strings.trim(raw_cwd))
   if cwd.len == 0 { cwd = "." }
 
-  candidates: [5][]const u8 = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", "CONVENTIONS.md"]
-  rules := mem.push_array<[]const u8>(arena, 5)
+  candidates: [5]str = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", "CONVENTIONS.md"]
+  rules := mem.push_array<str>(arena, 5)
   rcnt: usize = 0
   for name in candidates {
     full := strings.format(arena, "{}/{}", cwd, name)
@@ -1352,8 +1340,8 @@ fn inspect_project_context(arena: *mem.Arena, raw_cwd: []const u8) ProjectContex
     }
   }
 
-  vcmd: []const u8 = ""
-  vlabel: []const u8 = ""
+  vcmd: str = ""
+  vlabel: str = ""
   if fs.exists(strings.format(arena, "{}/deck.dcf", cwd)) {
     vcmd = "deck run check && deck run test"
     vlabel = "deck check + test"
@@ -1391,9 +1379,9 @@ fn inspect_project_context(arena: *mem.Arena, raw_cwd: []const u8) ProjectContex
 }
 
 fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) ProjectVerifyResponse {
-  cwd := trim_trailing_slash(bytes.trim(req.cwd))
+  cwd := trim_trailing_slash(strings.trim(req.cwd))
   if cwd.len == 0 { cwd = "." }
-  cmd := bytes.trim(req.command)
+  cmd := strings.trim(req.command)
   if cmd.len == 0 {
     ctx := inspect_project_context(arena, cwd)
     cmd = ctx.verify_cmd
@@ -1408,11 +1396,10 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
   }
 
   start_ms := unix_ms()
-  empty_b: []u8
-  bash_found := process.find_executable(arena, "bash") catch { break empty_b }
-  bash_bin: []const u8 = bash_found
+  bash_found := process.find_executable(arena, "bash") catch ""
+  bash_bin: str = bash_found
   if bash_bin.len == 0 { bash_bin = "/bin/sh" }
-  argv: [3][]const u8 = [bash_bin, "-c", cmd]
+  argv: [3]str = [bash_bin, "-c", cmd]
   cap := run_lab_cmd(arena, bash_bin, argv[..], cwd) catch err {
     return ProjectVerifyResponse{
       ok: false,
@@ -1429,7 +1416,7 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
     if strings.len(&b) > 0 { strings.push(&b, "\n") }
     strings.push(&b, cap.errors)
   }
-  combined := bytes.trim(strings.bytes(&b))
+  combined := strings.trim(strings.text(&b))
   // Keep payload crisp (tail last 12 KiB if huge)
   if combined.len > 12288 {
     combined = combined[combined.len - 12288..]
@@ -1443,19 +1430,18 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
   }
 }
 
-fn get_pr_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) PrChecksResponse {
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+fn get_pr_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrChecksResponse {
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrChecksResponse{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
   }
-  argv: [6][]const u8 = [gh, "pr", "checks", pr_number, "--json", "name,state,bucket,workflow,link"]
+  argv: [6]str = [gh, "pr", "checks", pr_number, "--json", "name,state,bucket,workflow,link"]
   cap := run_lab_cmd(arena, gh, argv[..], cwd) catch {
     return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Failed running `gh pr checks`" }
   }
-  raw := bytes.trim(cap.output)
+  raw := strings.trim(cap.output)
   items := mem.push_array<PrCheckItem>(arena, 64)
   cnt: usize = 0
   has_fail := false
@@ -1468,7 +1454,7 @@ fn get_pr_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) 
         it := json.at(arr, i)
         bucket := json_str(it, "bucket")
         st := json_str(it, "state")
-        if bytes.equal(bucket, "fail") || bytes.equal(st, "FAILURE") || bytes.equal(st, "ERROR") {
+        if str_eq(bucket, "fail") || str_eq(st, "FAILURE") || str_eq(st, "ERROR") {
           has_fail = true
         }
         items[cnt] = PrCheckItem{
@@ -1482,18 +1468,18 @@ fn get_pr_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) 
       }
     }
   }
-  failed_logs: []const u8 = ""
+  failed_logs: str = ""
   if has_fail {
-    id_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-    id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
-    id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+    id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+    id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+    id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
     if json.is_array(id_arr) && json.count(id_arr) > 0 {
       first := json.at(id_arr, 0)
       db_id := json.object_get(first, "databaseId")
       if db_id != nil && db_id.text.len > 0 {
-        lf_argv: [5][]const u8 = [gh, "run", "view", db_id.text, "--log-failed"]
-        lf_cap := run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
-        txt := bytes.trim(lf_cap.output)
+        lf_argv: [5]str = [gh, "run", "view", db_id.text, "--log-failed"]
+        lf_cap := run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        txt := strings.trim(lf_cap.output)
         if txt.len > 8192 { txt = txt[txt.len - 8192..] }
         failed_logs = txt
       }
@@ -1508,20 +1494,19 @@ fn get_pr_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) 
   }
 }
 
-fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []const u8) PrRerunResponse {
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrRerunResponse {
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrRerunResponse{ ok: false, error: "`gh` CLI not found on PATH" }
   }
   _ = pr_number
-  j_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+  j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
   j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch {
     return PrRerunResponse{ ok: false, error: "Could not list failed workflow runs" }
   }
-  arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+  arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
   if !json.is_array(arr) || json.count(arr) == 0 {
     return PrRerunResponse{ ok: false, error: "No failed CI runs found to rerun" }
   }
@@ -1530,12 +1515,12 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []c
   if db_id == nil || db_id.text.len == 0 {
     return PrRerunResponse{ ok: false, error: "Could not resolve failed workflow run ID" }
   }
-  rr_argv: [5][]const u8 = [gh, "run", "rerun", db_id.text, "--failed"]
+  rr_argv: [5]str = [gh, "run", "rerun", db_id.text, "--failed"]
   rr_cap := run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
     return PrRerunResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
   }
   if rr_cap.exit.code != 0 {
-    return PrRerunResponse{ ok: false, error: bytes.trim(rr_cap.errors) }
+    return PrRerunResponse{ ok: false, error: strings.trim(rr_cap.errors) }
   }
   return PrRerunResponse{
     ok: true,
@@ -1544,21 +1529,20 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []c
   }
 }
 
-fn open_url_external(arena: *mem.Arena, raw_url: []const u8) OpenUrlResponse {
-  target := bytes.trim(raw_url)
-  if !bytes.starts_with(target, "https://") && !bytes.starts_with(target, "http://") {
+fn open_url_external(arena: *mem.Arena, raw_url: str) OpenUrlResponse {
+  target := strings.trim(raw_url)
+  if !strings.starts_with(target, "https://") && !strings.starts_with(target, "http://") {
     return OpenUrlResponse{
       ok: false,
       url: target,
       error: "Only http:// and https:// URLs can be opened externally",
     }
   }
-  candidates: [2][]const u8 = ["xdg-open", "open"]
-  chosen_exe: []const u8 = ""
-  chosen_name: []const u8 = ""
+  candidates: [2]str = ["xdg-open", "open"]
+  chosen_exe: str = ""
+  chosen_name: str = ""
   for cand in candidates {
-    empty_b: []u8
-    found := process.find_executable(arena, cand) catch { break empty_b }
+    found := process.find_executable(arena, cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -1572,7 +1556,7 @@ fn open_url_external(arena: *mem.Arena, raw_url: []const u8) OpenUrlResponse {
       error: "no desktop opener (xdg-open/open) found on PATH",
     }
   }
-  argv: [2][]const u8 = [chosen_exe, target]
+  argv: [2]str = [chosen_exe, target]
   spawn_arena := mem.arena_alloc(0)
   env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
@@ -1612,22 +1596,22 @@ fn open_url_external(arena: *mem.Arena, raw_url: []const u8) OpenUrlResponse {
   }
 }
 
-fn extract_github_pr_repo(url: []const u8) []const u8 {
+fn extract_github_pr_repo(url: str) str {
   // Parse "owner/repo" from "https://github.com/owner/repo/pull/123..."
   needle := "github.com/"
-  idx := bytes.find(url, needle) catch { return "" }
+  idx := strings.find(url, needle) catch { return "" }
   rest := url[idx + needle.len..]
-  s1 := bytes.find_byte(rest, '/') catch { return "" }
+  s1 := strings.find_byte(rest, '/') catch { return "" }
   if s1 == 0 || s1 + 1 >= rest.len { return "" }
   after_owner := rest[s1 + 1..]
-  s2 := bytes.find_byte(after_owner, '/') catch after_owner.len
+  s2 := strings.find_byte(after_owner, '/') catch after_owner.len
   if s2 == 0 { return "" }
   return rest[..s1 + 1 + s2]
 }
 
-fn extract_actions_run_id(link: []const u8) []const u8 {
+fn extract_actions_run_id(link: str) str {
   needle := "/actions/runs/"
-  idx := bytes.find(link, needle) catch { return "" }
+  idx := strings.find(link, needle) catch { return "" }
   rest := link[idx + needle.len..]
   end: usize = 0
   for end < rest.len && rest[end] >= '0' && rest[end] <= '9' {
@@ -1636,30 +1620,30 @@ fn extract_actions_run_id(link: []const u8) []const u8 {
   return rest[..end]
 }
 
-fn classify_check_bucket(status: []const u8, conclusion: []const u8, state: []const u8) []const u8 {
-  if bytes.equal(conclusion, "SUCCESS") || bytes.equal(state, "SUCCESS") {
+fn classify_check_bucket(status: str, conclusion: str, state: str) str {
+  if str_eq(conclusion, "SUCCESS") || str_eq(state, "SUCCESS") {
     return "pass"
   }
-  if bytes.equal(conclusion, "NEUTRAL") || bytes.equal(conclusion, "SKIPPED") || bytes.equal(conclusion, "STALE") {
+  if str_eq(conclusion, "NEUTRAL") || str_eq(conclusion, "SKIPPED") || str_eq(conclusion, "STALE") {
     return "skipping"
   }
-  if bytes.equal(conclusion, "FAILURE") ||
-    bytes.equal(conclusion, "ERROR") ||
-    bytes.equal(conclusion, "TIMED_OUT") ||
-    bytes.equal(conclusion, "ACTION_REQUIRED") ||
-    bytes.equal(conclusion, "STARTUP_FAILURE") ||
-    bytes.equal(conclusion, "CANCELLED") ||
-    bytes.equal(state, "FAILURE") ||
-    bytes.equal(state, "ERROR") {
+  if str_eq(conclusion, "FAILURE") ||
+    str_eq(conclusion, "ERROR") ||
+    str_eq(conclusion, "TIMED_OUT") ||
+    str_eq(conclusion, "ACTION_REQUIRED") ||
+    str_eq(conclusion, "STARTUP_FAILURE") ||
+    str_eq(conclusion, "CANCELLED") ||
+    str_eq(state, "FAILURE") ||
+    str_eq(state, "ERROR") {
     return "fail"
   }
-  if bytes.equal(status, "IN_PROGRESS") ||
-    bytes.equal(status, "QUEUED") ||
-    bytes.equal(status, "WAITING") ||
-    bytes.equal(status, "PENDING") ||
-    bytes.equal(status, "REQUESTED") ||
-    bytes.equal(state, "PENDING") ||
-    bytes.equal(state, "EXPECTED") {
+  if str_eq(status, "IN_PROGRESS") ||
+    str_eq(status, "QUEUED") ||
+    str_eq(status, "WAITING") ||
+    str_eq(status, "PENDING") ||
+    str_eq(status, "REQUESTED") ||
+    str_eq(state, "PENDING") ||
+    str_eq(state, "EXPECTED") {
     return "pending"
   }
   if conclusion.len == 0 && state.len == 0 {
@@ -1670,25 +1654,24 @@ fn classify_check_bucket(status: []const u8, conclusion: []const u8, state: []co
 
 fn inspect_github_pr(
   arena: *mem.Arena,
-  raw_dir: []const u8,
-  raw_target: []const u8,
+  raw_dir: str,
+  raw_target: str,
   include_diff: bool,
   include_logs: bool,
 ) PrInspectResponse {
   empty_checks: []PrCheckItem
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  target := bytes.trim(raw_target)
+  target := strings.trim(raw_target)
   if target.len == 0 {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "PR number or URL is required" }
   }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "`gh` CLI not found on PATH" }
   }
   fields := "number,title,body,state,isDraft,author,headRefName,baseRefName,url,additions,deletions,changedFiles,reviewDecision,mergeable,updatedAt,statusCheckRollup"
-  argv: [6][]const u8 = [gh, "pr", "view", target, "--json", fields]
+  argv: [6]str = [gh, "pr", "view", target, "--json", fields]
   vcap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
     return PrInspectResponse{
       ok: false,
@@ -1697,12 +1680,12 @@ fn inspect_github_pr(
     }
   }
   if vcap.exit.code != 0 {
-    msg := bytes.trim(vcap.errors)
-    if msg.len == 0 { msg = bytes.trim(vcap.output) }
+    msg := strings.trim(vcap.errors)
+    if msg.len == 0 { msg = strings.trim(vcap.output) }
     if msg.len == 0 { msg = "Could not load pull request via gh CLI" }
     return PrInspectResponse{ ok: false, checks: empty_checks, error: msg }
   }
-  root := json.parse(arena, bytes.trim(vcap.output)) catch {
+  root := json.parse(arena, strings.trim(vcap.output)) catch {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
@@ -1713,7 +1696,7 @@ fn inspect_github_pr(
   num_v := json.object_get(root, "number")
   pr_url := json_str(root, "url")
   repo := extract_github_pr_repo(pr_url)
-  if repo.len == 0 && bytes.starts_with(target, "https://github.com/") {
+  if repo.len == 0 && strings.starts_with(target, "https://github.com/") {
     repo = extract_github_pr_repo(target)
   }
 
@@ -1723,7 +1706,7 @@ fn inspect_github_pr(
   pass_cnt: i64 = 0
   fail_cnt: i64 = 0
   pend_cnt: i64 = 0
-  first_failed_run_id: []const u8 = ""
+  first_failed_run_id: str = ""
 
   if json.is_array(rollup) {
     rn := json.count(rollup)
@@ -1743,15 +1726,15 @@ fn inspect_github_pr(
       display_state := cconc
       if display_state.len == 0 { display_state = cstate }
       if display_state.len == 0 { display_state = cst }
-      if bytes.equal(bucket, "pass") {
+      if str_eq(bucket, "pass") {
         pass_cnt += 1
-      } else if bytes.equal(bucket, "fail") {
+      } else if str_eq(bucket, "fail") {
         fail_cnt += 1
         if first_failed_run_id.len == 0 {
           rid := extract_actions_run_id(link)
           if rid.len > 0 { first_failed_run_id = rid }
         }
-      } else if bytes.equal(bucket, "pending") {
+      } else if str_eq(bucket, "pending") {
         pend_cnt += 1
       }
       checks_buf[cnt] = PrCheckItem{
@@ -1765,22 +1748,22 @@ fn inspect_github_pr(
     }
   }
 
-  failed_logs: []const u8 = ""
+  failed_logs: str = ""
   if include_logs && fail_cnt > 0 {
     run_id := first_failed_run_id
     if run_id.len == 0 {
       if repo.len > 0 {
-        id_argv: [9][]const u8 = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
-        id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+        id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
+        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
         }
       } else {
-        id_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
-        id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+        id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
@@ -1788,24 +1771,24 @@ fn inspect_github_pr(
       }
     }
     if run_id.len > 0 {
-      lf_cap := process.Captured{}
+      lf_cap := CmdCaptured{}
       if repo.len > 0 {
-        lf_argv: [7][]const u8 = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
-        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
+        lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
+        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
       } else {
-        lf_argv: [5][]const u8 = [gh, "run", "view", run_id, "--log-failed"]
-        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
+        lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
+        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
       }
-      txt := bytes.trim(lf_cap.output)
+      txt := strings.trim(lf_cap.output)
       if txt.len > 10240 { txt = txt[txt.len - 10240..] }
       failed_logs = txt
     }
   }
 
-  diff_out: []const u8 = ""
+  diff_out: str = ""
   if include_diff {
-    diff_argv: [4][]const u8 = [gh, "pr", "diff", target]
-    dcap := run_lab_cmd(arena, gh, diff_argv[..], cwd) catch process.Captured{}
+    diff_argv: [4]str = [gh, "pr", "diff", target]
+    dcap := run_lab_cmd(arena, gh, diff_argv[..], cwd) catch { break CmdCaptured{} }
     if dcap.exit.code == 0 {
       raw_diff := dcap.output
       if raw_diff.len > 204800 { raw_diff = raw_diff[..204800] }
@@ -1820,9 +1803,9 @@ fn inspect_github_pr(
   cfiles: i64 = 0
   if cf_v != nil && cf_v.text.len > 0 { cfiles = parse.value<i64>(cf_v.text) catch 0 }
 
-  num_str: []const u8 = ""
+  num_str: str = ""
   if num_v != nil { num_str = num_v.text }
-  author_login: []const u8 = ""
+  author_login: str = ""
   if author_obj != nil { author_login = json_str(author_obj, "login") }
 
   return PrInspectResponse{
@@ -1854,25 +1837,24 @@ fn inspect_github_pr(
 }
 
 fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
-  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
-  target := bytes.trim(req.url)
-  if target.len == 0 { target = bytes.trim(req.number) }
+  target := strings.trim(req.url)
+  if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 {
     return PrActionResponse{ ok: false, error: "PR URL or number is required" }
   }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
   }
   flag := "--squash"
-  if bytes.equal(req.method, "merge") {
+  if str_eq(req.method, "merge") {
     flag = "--merge"
-  } else if bytes.equal(req.method, "rebase") {
+  } else if str_eq(req.method, "rebase") {
     flag = "--rebase"
   }
-  argv: [7][]const u8
+  argv: [7]str
   n: usize = 0
   argv[n] = gh
   n += 1
@@ -1892,8 +1874,8 @@ fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionRespo
     return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr merge failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    err_s := bytes.trim(cap.errors)
-    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    err_s := strings.trim(cap.errors)
+    if err_s.len == 0 { err_s = strings.trim(cap.output) }
     return PrActionResponse{ ok: false, error: err_s }
   }
   msg := first_line_trimmed(cap.output)
@@ -1902,47 +1884,45 @@ fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionRespo
 }
 
 fn ready_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
-  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
-  target := bytes.trim(req.url)
-  if target.len == 0 { target = bytes.trim(req.number) }
+  target := strings.trim(req.url)
+  if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 {
     return PrActionResponse{ ok: false, error: "PR URL or number is required" }
   }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
   }
-  argv: [4][]const u8 = [gh, "pr", "ready", target]
+  argv: [4]str = [gh, "pr", "ready", target]
   cap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
     return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr ready failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    err_s := bytes.trim(cap.errors)
-    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    err_s := strings.trim(cap.errors)
+    if err_s.len == 0 { err_s = strings.trim(cap.output) }
     return PrActionResponse{ ok: false, error: err_s }
   }
   return PrActionResponse{ ok: true, message: "Marked PR ready for review", url: target }
 }
 
 fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
-  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
-  target := bytes.trim(req.url)
-  if target.len == 0 { target = bytes.trim(req.number) }
+  target := strings.trim(req.url)
+  if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 {
     return PrActionResponse{ ok: false, error: "PR URL or number is required" }
   }
-  empty_b: []u8
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
   }
   info := inspect_github_pr(arena, cwd, target, false, false)
-  run_id: []const u8 = ""
+  run_id: str = ""
   for chk in info.checks {
-    if bytes.equal(chk.bucket, "fail") {
+    if str_eq(chk.bucket, "fail") {
       rid := extract_actions_run_id(chk.link)
       if rid.len > 0 {
         run_id = rid
@@ -1952,17 +1932,17 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
   }
   if run_id.len == 0 {
     if info.repo.len > 0 {
-      j_argv: [9][]const u8 = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break process.Captured{} }
-      arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+      j_argv: [9]str = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
+      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break CmdCaptured{} }
+      arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
         if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
       }
     } else {
-      j_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break process.Captured{} }
-      arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+      j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break CmdCaptured{} }
+      arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
         if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
@@ -1972,21 +1952,21 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
   if run_id.len == 0 {
     return PrActionResponse{ ok: false, error: "No failed GitHub Actions run found to rerun" }
   }
-  rr_cap := process.Captured{}
+  rr_cap := CmdCaptured{}
   if info.repo.len > 0 {
-    rr_argv: [7][]const u8 = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
+    rr_argv: [7]str = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
     rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
       return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
     }
   } else {
-    rr_argv: [5][]const u8 = [gh, "run", "rerun", run_id, "--failed"]
+    rr_argv: [5]str = [gh, "run", "rerun", run_id, "--failed"]
     rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
       return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
     }
   }
   if rr_cap.exit.code != 0 {
-    err_s := bytes.trim(rr_cap.errors)
-    if err_s.len == 0 { err_s = bytes.trim(rr_cap.output) }
+    err_s := strings.trim(rr_cap.errors)
+    if err_s.len == 0 { err_s = strings.trim(rr_cap.output) }
     return PrActionResponse{ ok: false, error: err_s }
   }
   return PrActionResponse{
@@ -1998,12 +1978,12 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
 
 fn parse_github_issues_json(
   arena: *mem.Arena,
-  raw_json: []const u8,
-  workspace: []const u8,
-  dir: []const u8,
+  raw_json: str,
+  workspace: str,
+  dir: str,
 ) []IssueSummary {
   empty_items: []IssueSummary
-  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  arr := json.parse(arena, strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
@@ -2019,15 +1999,15 @@ fn parse_github_issues_json(
     title := json_str(item, "title")
     if num == 0 && title.len == 0 { continue }
     author_v := json.object_get(item, "author")
-    author: []const u8 = ""
+    author: str = ""
     if author_v != nil { author = json_str(author_v, "login") }
     labels_v := json.object_get(item, "labels")
-    empty_lbls: [][]const u8
+    empty_lbls: []str
     lbls := empty_lbls
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lbuf := mem.push_array<str>(arena, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -2058,16 +2038,15 @@ fn parse_github_issues_json(
   return out[..cnt]
 }
 
-fn list_github_issues(arena: *mem.Arena, raw_dir: []const u8, workspace: []const u8) IssuesListResponse {
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+fn list_github_issues(arena: *mem.Arena, raw_dir: str, workspace: str) IssuesListResponse {
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  empty_b: []u8
   empty_items: []IssueSummary
-  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  gh := process.find_executable(arena, "gh") catch ""
   if gh.len == 0 {
     return IssuesListResponse{ available: false, items: empty_items, error: "`gh` CLI not found on PATH" }
   }
-  argv: [9][]const u8 = [
+  argv: [9]str = [
     gh,
     "issue",
     "list",
@@ -2086,7 +2065,7 @@ fn list_github_issues(arena: *mem.Arena, raw_dir: []const u8, workspace: []const
     }
   }
   if cap.exit.code != 0 {
-    msg := bytes.trim(cap.errors)
+    msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
     return IssuesListResponse{ available: true, items: empty_items, error: msg }
   }
@@ -2094,9 +2073,9 @@ fn list_github_issues(arena: *mem.Arena, raw_dir: []const u8, workspace: []const
   return IssuesListResponse{ available: true, items: items, error: "" }
 }
 
-fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: []const u8, repo: []const u8) []IssueSummary {
+fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: str, repo: str) []IssueSummary {
   empty_items: []IssueSummary
-  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  arr := json.parse(arena, strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
@@ -2115,15 +2094,15 @@ fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: []const u8, repo: 
     title := json_str(item, "title")
     if num == 0 && title.len == 0 { continue }
     user_v := json.object_get(item, "user")
-    author: []const u8 = ""
+    author: str = ""
     if user_v != nil { author = json_str(user_v, "login") }
     labels_v := json.object_get(item, "labels")
-    empty_lbls: [][]const u8
+    empty_lbls: []str
     lbls := empty_lbls
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lbuf := mem.push_array<str>(arena, ln)
         lc: usize = 0
         for j in 0..ln {
           nm := json_str(json.at(labels_v, j), "name")
@@ -2153,12 +2132,11 @@ fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: []const u8, repo: 
   return out[..cnt]
 }
 
-fn list_github_rest_issues(arena: *mem.Arena, token: []const u8, repos_csv: []const u8) []IssueSummary {
+fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []IssueSummary {
   empty_items: []IssueSummary
-  raw_repos := bytes.trim(repos_csv)
+  raw_repos := strings.trim(repos_csv)
   if raw_repos.len == 0 { return empty_items }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return empty_items }
 
   buf := mem.push_array<IssueSummary>(arena, 24)
@@ -2166,33 +2144,33 @@ fn list_github_rest_issues(arena: *mem.Arena, token: []const u8, repos_csv: []co
   start: usize = 0
   for i in 0..raw_repos.len + 1 {
     if i == raw_repos.len || raw_repos[i] == ',' || raw_repos[i] == '\n' {
-      repo := bytes.trim(raw_repos[start..i])
+      repo := strings.trim(raw_repos[start..i])
       start = i + 1
-      if repo.len == 0 || !bytes.contains(repo, "/") || total >= 20 { continue }
+      if repo.len == 0 || !strings.contains(repo, "/") || total >= 20 { continue }
       url := strings.format(arena, "https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
-      tok := bytes.trim(token)
-      cap := process.Captured{}
+      tok := strings.trim(token)
+      cap := CmdCaptured{}
       if tok.len > 0 {
         auth_h := strings.format(arena, "Authorization: Bearer {}", tok)
-        argv: [10][]const u8 = [
+        argv: [10]str = [
           curl, "-sS", "--max-time", "8",
           "-H", "Accept: application/vnd.github+json",
           "-H", auth_h,
           "-H", "User-Agent: duet",
         ]
-        argv11: [11][]const u8 = [
+        argv11: [11]str = [
           argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
           argv[6], argv[7], argv[8], argv[9], url,
         ]
-        cap = run_lab_cmd(arena, curl, argv11[..], ".") catch { break process.Captured{} }
+        cap = run_lab_cmd(arena, curl, argv11[..], ".") catch { break CmdCaptured{} }
       } else {
-        argv9: [9][]const u8 = [
+        argv9: [9]str = [
           curl, "-sS", "--max-time", "8",
           "-H", "Accept: application/vnd.github+json",
           "-H", "User-Agent: duet",
           url,
         ]
-        cap = run_lab_cmd(arena, curl, argv9[..], ".") catch { break process.Captured{} }
+        cap = run_lab_cmd(arena, curl, argv9[..], ".") catch { break CmdCaptured{} }
       }
       if cap.exit.code != 0 || cap.output.len == 0 { continue }
       items := parse_github_rest_issues_json(arena, cap.output, repo)
@@ -2206,9 +2184,9 @@ fn list_github_rest_issues(arena: *mem.Arena, token: []const u8, repos_csv: []co
   return buf[..total]
 }
 
-fn parse_linear_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSummary {
+fn parse_linear_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
   empty_items: []IssueSummary
-  root := json.parse(arena, bytes.trim(raw_json)) catch nil
+  root := json.parse(arena, strings.trim(raw_json)) catch nil
   data := json.object_get(root, "data")
   issues_obj := json.object_get(data, "issues")
   nodes := json.object_get(issues_obj, "nodes")
@@ -2228,28 +2206,28 @@ fn parse_linear_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSumm
       num = parse.value<u64>(num_v.text) catch 0
     }
     state_v := json.object_get(nd, "state")
-    st_name: []const u8 = "open"
+    st_name: str = "open"
     if state_v != nil {
       sn := json_str(state_v, "name")
       if sn.len > 0 { st_name = sn }
     }
     team_v := json.object_get(nd, "team")
-    team_key: []const u8 = "linear"
+    team_key: str = "linear"
     if team_v != nil {
       tk := json_str(team_v, "key")
       if tk.len > 0 { team_key = tk }
     }
     assignee_v := json.object_get(nd, "assignee")
-    author: []const u8 = ""
+    author: str = ""
     if assignee_v != nil { author = json_str(assignee_v, "name") }
     labels_obj := json.object_get(nd, "labels")
     labels_nodes := json.object_get(labels_obj, "nodes")
-    empty_lbls: [][]const u8
+    empty_lbls: []str
     lbls := empty_lbls
     if json.is_array(labels_nodes) {
       ln := json.count(labels_nodes)
       if ln > 0 {
-        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lbuf := mem.push_array<str>(arena, ln)
         lc: usize = 0
         for j in 0..ln {
           nm := json_str(json.at(labels_nodes, j), "name")
@@ -2279,15 +2257,14 @@ fn parse_linear_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSumm
   return out[..cnt]
 }
 
-fn list_linear_issues(arena: *mem.Arena, api_key: []const u8, team_key: []const u8) []IssueSummary {
+fn list_linear_issues(arena: *mem.Arena, api_key: str, team_key: str) []IssueSummary {
   empty_items: []IssueSummary
-  key := bytes.trim(api_key)
+  key := strings.trim(api_key)
   if key.len == 0 { return empty_items }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return empty_items }
-  tk := bytes.trim(team_key)
-  gql: []const u8 = ""
+  tk := strings.trim(team_key)
+  gql: str = ""
   if tk.len > 0 {
     gql = strings.format(
       arena,
@@ -2298,7 +2275,7 @@ fn list_linear_issues(arena: *mem.Arena, api_key: []const u8, team_key: []const 
     gql = `{"query":"query { issues(first: 12, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier number title url updatedAt state { name } team { key } assignee { name } labels { nodes { name } } } } }"}`
   }
   auth_h := strings.format(arena, "Authorization: {}", key)
-  argv: [13][]const u8 = [
+  argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-H", auth_h,
@@ -2310,9 +2287,9 @@ fn list_linear_issues(arena: *mem.Arena, api_key: []const u8, team_key: []const 
   return parse_linear_issues_json(arena, cap.output)
 }
 
-fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSummary {
+fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
   empty_items: []IssueSummary
-  arr := json.parse(arena, bytes.trim(raw_json)) catch nil
+  arr := json.parse(arena, strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
@@ -2328,21 +2305,21 @@ fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSumm
     title := json_str(item, "title")
     if iid == 0 && title.len == 0 { continue }
     refs_v := json.object_get(item, "references")
-    key: []const u8 = strings.format(arena, "#{}", iid)
+    key: str = strings.format(arena, "#{}", iid)
     if refs_v != nil {
       sh := json_str(refs_v, "short")
       if sh.len > 0 { key = sh }
     }
     author_v := json.object_get(item, "author")
-    author: []const u8 = ""
+    author: str = ""
     if author_v != nil { author = json_str(author_v, "username") }
     labels_v := json.object_get(item, "labels")
-    empty_lbls: [][]const u8
+    empty_lbls: []str
     lbls := empty_lbls
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lbuf := mem.push_array<str>(arena, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -2372,31 +2349,30 @@ fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: []const u8) []IssueSumm
   return out[..cnt]
 }
 
-fn list_gitlab_issues(arena: *mem.Arena, raw_url: []const u8, token: []const u8) []IssueSummary {
+fn list_gitlab_issues(arena: *mem.Arena, raw_url: str, token: str) []IssueSummary {
   empty_items: []IssueSummary
-  tok := bytes.trim(token)
+  tok := strings.trim(token)
   if tok.len == 0 { return empty_items }
-  base := trim_trailing_slash(bytes.trim(raw_url))
+  base := trim_trailing_slash(strings.trim(raw_url))
   if base.len == 0 { base = "https://gitlab.com" }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format(arena, "{}/api/v4/issues?state=opened&per_page=12", base)
   hdr := strings.format(arena, "PRIVATE-TOKEN: {}", tok)
-  argv: [7][]const u8 = [curl, "-sS", "--max-time", "8", "-H", hdr, url]
+  argv: [7]str = [curl, "-sS", "--max-time", "8", "-H", hdr, url]
   cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
   return parse_gitlab_issues_json(arena, cap.output)
 }
 
-fn parse_jira_issues_json(arena: *mem.Arena, raw_json: []const u8, raw_base_url: []const u8) []IssueSummary {
+fn parse_jira_issues_json(arena: *mem.Arena, raw_json: str, raw_base_url: str) []IssueSummary {
   empty_items: []IssueSummary
-  root := json.parse(arena, bytes.trim(raw_json)) catch nil
+  root := json.parse(arena, strings.trim(raw_json)) catch nil
   arr := json.object_get(root, "issues")
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
-  base := trim_trailing_slash(bytes.trim(raw_base_url))
+  base := trim_trailing_slash(strings.trim(raw_base_url))
   out := mem.push_array<IssueSummary>(arena, n)
   cnt: usize = 0
   for i in 0..n {
@@ -2406,27 +2382,27 @@ fn parse_jira_issues_json(arena: *mem.Arena, raw_json: []const u8, raw_base_url:
     title := json_str(fields, "summary")
     if key.len == 0 && title.len == 0 { continue }
     st_v := json.object_get(fields, "status")
-    st_name: []const u8 = "open"
+    st_name: str = "open"
     if st_v != nil {
       sn := json_str(st_v, "name")
       if sn.len > 0 { st_name = sn }
     }
     asg_v := json.object_get(fields, "assignee")
-    author: []const u8 = ""
+    author: str = ""
     if asg_v != nil { author = json_str(asg_v, "displayName") }
     proj_v := json.object_get(fields, "project")
-    ws_name: []const u8 = "jira"
+    ws_name: str = "jira"
     if proj_v != nil {
       pk := json_str(proj_v, "key")
       if pk.len > 0 { ws_name = pk }
     }
     labels_v := json.object_get(fields, "labels")
-    empty_lbls: [][]const u8
+    empty_lbls: []str
     lbls := empty_lbls
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<[]const u8>(arena, ln)
+        lbuf := mem.push_array<str>(arena, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -2457,19 +2433,18 @@ fn parse_jira_issues_json(arena: *mem.Arena, raw_json: []const u8, raw_base_url:
   return out[..cnt]
 }
 
-fn list_jira_issues(arena: *mem.Arena, raw_url: []const u8, email: []const u8, token: []const u8) []IssueSummary {
+fn list_jira_issues(arena: *mem.Arena, raw_url: str, email: str, token: str) []IssueSummary {
   empty_items: []IssueSummary
-  base := trim_trailing_slash(bytes.trim(raw_url))
-  em := bytes.trim(email)
-  tok := bytes.trim(token)
+  base := trim_trailing_slash(strings.trim(raw_url))
+  em := strings.trim(email)
+  tok := strings.trim(token)
   if base.len == 0 || em.len == 0 || tok.len == 0 { return empty_items }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format(arena, "{}/rest/api/3/search/jql", base)
   cred := strings.format(arena, "{}:{}", em, tok)
   body := `{"jql":"statusCategory != Done ORDER BY updated DESC","maxResults":12,"fields":["summary","status","assignee","labels","project","updated"]}`
-  argv: [13][]const u8 = [
+  argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-u", cred,
     "-H", "Content-Type: application/json",
@@ -2483,20 +2458,19 @@ fn list_jira_issues(arena: *mem.Arena, raw_url: []const u8, email: []const u8, t
 // ============================================================
 // WORKTREE CHANGED FILES, CONFLICT RADAR, MERGE & KNOWLEDGE STUDIO
 // ============================================================
-fn list_worktree_changed_files(arena: *mem.Arena, wt_path: []const u8) [][]const u8 {
-  empty_files: [][]const u8
-  dir := trim_trailing_slash(bytes.trim(wt_path))
+fn list_worktree_changed_files(arena: *mem.Arena, wt_path: str) []str {
+  empty_files: []str
+  dir := trim_trailing_slash(strings.trim(wt_path))
   if dir.len == 0 || !fs.exists(dir) { return empty_files }
-  empty_b: []u8
-  git := process.find_executable(arena, "git") catch { break empty_b }
+  git := process.find_executable(arena, "git") catch ""
   if git.len == 0 { return empty_files }
 
-  buf := mem.push_array<[]const u8>(arena, 128)
+  buf := mem.push_array<str>(arena, 128)
   cnt: usize = 0
 
   // 1. Uncommitted working tree changes
-  st_argv: [4][]const u8 = [git, "status", "--porcelain", "-uall"]
-  st_cap := run_lab_cmd(arena, git, st_argv[..], dir) catch { break process.Captured{} }
+  st_argv: [4]str = [git, "status", "--porcelain", "-uall"]
+  st_cap := run_lab_cmd(arena, git, st_argv[..], dir) catch { break CmdCaptured{} }
   if st_cap.exit.code == 0 && st_cap.output.len > 0 {
     start: usize = 0
     for i in 0..st_cap.output.len + 1 {
@@ -2504,11 +2478,11 @@ fn list_worktree_changed_files(arena: *mem.Arena, wt_path: []const u8) [][]const
         ln := st_cap.output[start..i]
         start = i + 1
         if ln.len > 3 {
-          fp := bytes.trim(ln[3..])
+          fp := strings.trim(ln[3..])
           if fp.len > 0 && cnt < buf.len {
             dup := false
             for j in 0..cnt {
-              if bytes.equal(buf[j], fp) {
+              if str_eq(buf[j], fp) {
                 dup = true
                 break
               }
@@ -2524,21 +2498,21 @@ fn list_worktree_changed_files(arena: *mem.Arena, wt_path: []const u8) [][]const
   }
 
   // 2. Also include files committed on the worktree branch relative to HEAD~1 / main / master
-  base_cands: [2][]const u8 = ["main", "master"]
+  base_cands: [2]str = ["main", "master"]
   for bc in base_cands {
-    d_argv: [4][]const u8 = [git, "diff", "--name-only", strings.format(arena, "{}...HEAD", bc)]
+    d_argv: [4]str = [git, "diff", "--name-only", strings.format(arena, "{}...HEAD", bc)]
     d_cap := run_lab_cmd(arena, git, d_argv[..], dir) catch { continue }
     if d_cap.exit.code != 0 { continue }
     if d_cap.output.len > 0 {
       s2: usize = 0
       for i in 0..d_cap.output.len + 1 {
         if i == d_cap.output.len || d_cap.output[i] == '\n' {
-          fp := bytes.trim(d_cap.output[s2..i])
+          fp := strings.trim(d_cap.output[s2..i])
           s2 = i + 1
           if fp.len > 0 && cnt < buf.len {
             dup := false
             for j in 0..cnt {
-              if bytes.equal(buf[j], fp) {
+              if str_eq(buf[j], fp) {
                 dup = true
                 break
               }
@@ -2560,53 +2534,52 @@ fn list_worktree_changed_files(arena: *mem.Arena, wt_path: []const u8) [][]const
 struct WorktreeMergeResult {
   ok: bool,
   merged: bool,
-  conflict_files: [][]const u8,
-  detail: []const u8,
-  error: []const u8,
+  conflict_files: []str,
+  detail: str,
+  error: str,
 }
 
 fn apply_worktree_to_base(
   arena: *mem.Arena,
-  wt_path: []const u8,
-  wt_branch: []const u8,
-  raw_base_dir: []const u8,
+  wt_path: str,
+  wt_branch: str,
+  raw_base_dir: str,
 ) WorktreeMergeResult {
-  empty_cf: [][]const u8
-  wt := trim_trailing_slash(bytes.trim(wt_path))
-  base := trim_trailing_slash(bytes.trim(raw_base_dir))
+  empty_cf: []str
+  wt := trim_trailing_slash(strings.trim(wt_path))
+  base := trim_trailing_slash(strings.trim(raw_base_dir))
   if wt.len == 0 || !fs.exists(wt) {
     return WorktreeMergeResult{ ok: false, error: "Worktree directory not found on disk" }
   }
   if base.len == 0 { base = "." }
-  empty_b: []u8
-  git := process.find_executable(arena, "git") catch { break empty_b }
+  git := process.find_executable(arena, "git") catch ""
   if git.len == 0 {
     return WorktreeMergeResult{ ok: false, error: "git not found on PATH" }
   }
 
   // If the worktree has uncommitted changes, stage & commit them on the worktree branch first so merge is atomic.
-  st_argv: [3][]const u8 = [git, "status", "--porcelain"]
-  st_cap := run_lab_cmd(arena, git, st_argv[..], wt) catch { break process.Captured{} }
-  if bytes.trim(st_cap.output).len > 0 {
-    add_argv: [3][]const u8 = [git, "add", "-A"]
-    _ = run_lab_cmd(arena, git, add_argv[..], wt) catch { break process.Captured{} }
-    cm_argv: [4][]const u8 = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
-    _ = run_lab_cmd(arena, git, cm_argv[..], wt) catch { break process.Captured{} }
+  st_argv: [3]str = [git, "status", "--porcelain"]
+  st_cap := run_lab_cmd(arena, git, st_argv[..], wt) catch { break CmdCaptured{} }
+  if strings.trim(st_cap.output).len > 0 {
+    add_argv: [3]str = [git, "add", "-A"]
+    _ = run_lab_cmd(arena, git, add_argv[..], wt) catch { break CmdCaptured{} }
+    cm_argv: [4]str = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
+    _ = run_lab_cmd(arena, git, cm_argv[..], wt) catch { break CmdCaptured{} }
   }
 
   // Resolve branch or commit SHA from worktree HEAD
-  target_ref := bytes.trim(wt_branch)
+  target_ref := strings.trim(wt_branch)
   if target_ref.len == 0 {
-    rev_argv: [3][]const u8 = [git, "rev-parse", "HEAD"]
-    rev_cap := run_lab_cmd(arena, git, rev_argv[..], wt) catch { break process.Captured{} }
-    target_ref = bytes.trim(rev_cap.output)
+    rev_argv: [3]str = [git, "rev-parse", "HEAD"]
+    rev_cap := run_lab_cmd(arena, git, rev_argv[..], wt) catch { break CmdCaptured{} }
+    target_ref = strings.trim(rev_cap.output)
   }
   if target_ref.len == 0 {
     return WorktreeMergeResult{ ok: false, error: "Could not resolve worktree commit/branch" }
   }
 
   // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
-  m_argv: [4][]const u8 = [git, "merge", "--no-edit", target_ref]
+  m_argv: [4]str = [git, "merge", "--no-edit", target_ref]
   m_cap := run_lab_cmd(arena, git, m_argv[..], base) catch err {
     return WorktreeMergeResult{ ok: false, error: strings.format(arena, "git merge failed: {}", err) }
   }
@@ -2620,15 +2593,15 @@ fn apply_worktree_to_base(
   }
 
   // Collect conflicting filenames before aborting
-  u_argv: [4][]const u8 = [git, "diff", "--name-only", "--diff-filter=U"]
-  u_cap := run_lab_cmd(arena, git, u_argv[..], base) catch { break process.Captured{} }
-  cbuf := mem.push_array<[]const u8>(arena, 32)
+  u_argv: [4]str = [git, "diff", "--name-only", "--diff-filter=U"]
+  u_cap := run_lab_cmd(arena, git, u_argv[..], base) catch { break CmdCaptured{} }
+  cbuf := mem.push_array<str>(arena, 32)
   ccnt: usize = 0
   if u_cap.output.len > 0 {
     s0: usize = 0
     for i in 0..u_cap.output.len + 1 {
       if i == u_cap.output.len || u_cap.output[i] == '\n' {
-        fp := bytes.trim(u_cap.output[s0..i])
+        fp := strings.trim(u_cap.output[s0..i])
         s0 = i + 1
         if fp.len > 0 && ccnt < cbuf.len {
           cbuf[ccnt] = fp
@@ -2637,11 +2610,11 @@ fn apply_worktree_to_base(
       }
     }
   }
-  ab_argv: [3][]const u8 = [git, "merge", "--abort"]
-  _ = run_lab_cmd(arena, git, ab_argv[..], base) catch { break process.Captured{} }
+  ab_argv: [3]str = [git, "merge", "--abort"]
+  _ = run_lab_cmd(arena, git, ab_argv[..], base) catch { break CmdCaptured{} }
 
-  err_msg := bytes.trim(m_cap.errors)
-  if err_msg.len == 0 { err_msg = bytes.trim(m_cap.output) }
+  err_msg := strings.trim(m_cap.errors)
+  if err_msg.len == 0 { err_msg = strings.trim(m_cap.output) }
   if err_msg.len == 0 { err_msg = "Merge conflict detected (merge aborted cleanly)" }
   return WorktreeMergeResult{
     ok: false,
@@ -2652,22 +2625,21 @@ fn apply_worktree_to_base(
   }
 }
 
-fn read_knowledge_docs(arena: *mem.Arena, raw_dir: []const u8) []KnowledgeDocItem {
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+fn read_knowledge_docs(arena: *mem.Arena, raw_dir: str) []KnowledgeDocItem {
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  specs: [3][3][]const u8 = [
+  specs: [3][3]str = [
     ["agents", "AGENTS.md", "AGENTS.md"],
     ["claude", "CLAUDE.md", "CLAUDE.md"],
     ["duet_rules", ".duet/instructions.md", ".duet/instructions.md"],
   ]
   out := mem.push_array<KnowledgeDocItem>(arena, 3)
-  empty_b: []u8
   for sp, i in specs {
     full := strings.format(arena, "{}/{}", cwd, sp[2])
     ex := fs.exists(full)
-    body: []const u8 = ""
+    body: str = ""
     if ex {
-      raw := fs.read_all(arena, full, 256 * mem.KiB) catch { break empty_b }
+      raw := read_text_capped(arena, full, 256 * mem.KiB) catch ""
       body = raw
     }
     out[i] = KnowledgeDocItem{
@@ -2681,17 +2653,17 @@ fn read_knowledge_docs(arena: *mem.Arena, raw_dir: []const u8) []KnowledgeDocIte
   return out
 }
 
-fn save_knowledge_doc(arena: *mem.Arena, raw_dir: []const u8, rel_path: []const u8, content: []const u8) bool {
-  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+fn save_knowledge_doc(arena: *mem.Arena, raw_dir: str, rel_path: str, content: str) bool {
+  cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  p := bytes.trim(rel_path)
-  if !bytes.equal(p, "AGENTS.md") && !bytes.equal(p, "CLAUDE.md") && !bytes.equal(p, ".duet/instructions.md") {
+  p := strings.trim(rel_path)
+  if !str_eq(p, "AGENTS.md") && !str_eq(p, "CLAUDE.md") && !str_eq(p, ".duet/instructions.md") {
     return false
   }
-  if bytes.equal(p, ".duet/instructions.md") {
+  if str_eq(p, ".duet/instructions.md") {
     fs.make_directory_all(strings.format(arena, "{}/.duet", cwd)) catch {}
   }
   full := strings.format(arena, "{}/{}", cwd, p)
-  fs.write_all(full, content) catch { return false }
+  fs.write_text(full, content) catch { return false }
   return true
 }

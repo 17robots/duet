@@ -1,7 +1,6 @@
 // Linux desktop shell: GTK 3 + WebKitGTK 4.1 (matching Trackr's native Dyn window).
 #target(kernel: linux)
 
-use "core/bytes"
 use "core/parse"
 use "heap/c"
 use "heap/mem"
@@ -23,18 +22,18 @@ struct GdkRGBA {
   alpha: f64,
 }
 
-extern fn set_program_name "g_set_prgname"(name: c.string)
+extern fn set_program_name "g_set_prgname"(name: cstr)
 extern fn gtk_start "gtk_init_check"(argc: rawptr, argv: rawptr) c.int
 extern fn window_new "gtk_window_new"(kind: c.int) rawptr
-extern fn window_set_title "gtk_window_set_title"(window: rawptr, title: c.string)
-extern fn window_set_icon_name "gtk_window_set_icon_name"(window: rawptr, name: c.string)
+extern fn window_set_title "gtk_window_set_title"(window: rawptr, title: cstr)
+extern fn window_set_icon_name "gtk_window_set_icon_name"(window: rawptr, name: cstr)
 extern fn window_set_default_size "gtk_window_set_default_size"(window: rawptr, width: c.int, height: c.int)
 extern fn window_get_size "gtk_window_get_size"(window: rawptr, width: *c.int, height: *c.int)
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
 extern fn widget_show_all "gtk_widget_show_all"(widget: rawptr)
 extern fn widget_visible "gtk_widget_get_visible"(widget: rawptr) c.int
 extern fn css_provider_new "gtk_css_provider_new"() rawptr
-extern fn css_provider_load "gtk_css_provider_load_from_data"(provider: rawptr, data: c.string, length: isize, err: rawptr) c.int
+extern fn css_provider_load "gtk_css_provider_load_from_data"(provider: rawptr, data: cstr, length: isize, err: rawptr) c.int
 extern fn screen_default "gdk_screen_get_default"() rawptr
 extern fn style_add_provider "gtk_style_context_add_provider_for_screen"(screen: rawptr, provider: rawptr, priority: u32)
 extern fn main_iteration "gtk_main_iteration_do"(blocking: c.int) c.int
@@ -44,8 +43,8 @@ extern fn web_view_new "webkit_web_view_new"() rawptr
 extern fn web_view_set_bg "webkit_web_view_set_background_color"(view: rawptr, rgba: *const GdkRGBA)
 extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
-extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: c.string)
-extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: c.string, base_uri: c.string)
+extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: cstr)
+extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: cstr, base_uri: cstr)
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
@@ -60,7 +59,7 @@ extern fn mem_pressure_set_kill "webkit_memory_pressure_settings_set_kill_thresh
 extern fn mem_pressure_set_poll "webkit_memory_pressure_settings_set_poll_interval"(settings: rawptr, secs: f64)
 extern fn data_manager_set_mem_pressure "webkit_website_data_manager_set_memory_pressure_settings"(settings: rawptr)
 
-fn window_state_path(arena: *mem.Arena) []const u8 {
+fn window_state_path(arena: *mem.Arena) str {
   home := process.environment_or(arena, "HOME", "")
   if home.len == 0 { return "" }
   dir := strings.format(arena, "{}/.local/share/duet", home)
@@ -73,9 +72,9 @@ fn load_window_size(arena: *mem.Arena, out_w: *c.int, out_h: *c.int) {
   out_h.* = 900
   path := window_state_path(arena)
   if path.len == 0 { return }
-  raw := fs.read_all(arena, path, 64) catch { return }
-  trimmed := bytes.trim(raw)
-  x_pos := bytes.find_byte(trimmed, 'x') catch { return }
+  raw := fs.read_text(arena, path) catch { return }
+  trimmed := strings.trim(raw)
+  x_pos := strings.find_byte(trimmed, 'x') catch { return }
   if x_pos == 0 || x_pos + 1 >= trimmed.len { return }
   w := parse.value<u64>(trimmed[..x_pos]) catch 0
   h := parse.value<u64>(trimmed[x_pos + 1..]) catch 0
@@ -85,7 +84,7 @@ fn load_window_size(arena: *mem.Arena, out_w: *c.int, out_h: *c.int) {
   }
 }
 
-fn theme_bg_path(arena: *mem.Arena) []const u8 {
+fn theme_bg_path(arena: *mem.Arena) str {
   home := process.environment_or(arena, "HOME", "")
   if home.len == 0 { return "" }
   dir := strings.format(arena, "{}/.local/share/duet", home)
@@ -100,12 +99,11 @@ fn hex_nibble(ch: u8) i32 {
   return -1
 }
 
-fn load_theme_bg_hex(arena: *mem.Arena) []const u8 {
+fn load_theme_bg_hex(arena: *mem.Arena) str {
   path := theme_bg_path(arena)
   if path.len > 0 {
-    empty_b: []u8
-    raw := fs.read_all(arena, path, 32) catch { break empty_b }
-    trimmed := bytes.trim(raw)
+    raw := fs.read_text(arena, path) catch ""
+    trimmed := strings.trim(raw)
     if trimmed.len == 7 && trimmed[0] == '#' {
       valid := true
       for i in 1..7 {
@@ -117,7 +115,7 @@ fn load_theme_bg_hex(arena: *mem.Arena) []const u8 {
   return "#0c0c0d"
 }
 
-fn parse_hex_rgba(hex: []const u8) GdkRGBA {
+fn parse_hex_rgba(hex: str) GdkRGBA {
   if hex.len == 7 && hex[0] == '#' {
     r := hex_nibble(hex[1]) * 16 + hex_nibble(hex[2])
     g := hex_nibble(hex[3]) * 16 + hex_nibble(hex[4])
@@ -139,19 +137,19 @@ fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
   path := window_state_path(arena)
   if path.len == 0 { return }
   txt := strings.format(arena, "{}x{}\n", w, h)
-  _ = fs.write_all(path, txt) catch {}
+  _ = fs.write_text(path, txt) catch {}
 }
 
-fn platform_self_exe(arena: *mem.Arena, argv0: []const u8) []const u8 {
-  exe: []const u8 = fs.read_link(arena, "/proc/self/exe") catch ""
+fn platform_self_exe(arena: *mem.Arena, argv0: str) str {
+  exe: str = fs.read_link(arena, "/proc/self/exe") catch ""
   if exe.len > 0 { return exe }
   if argv0.len > 0 && fs.exists(argv0) { return argv0 }
-  found: []const u8 = process.find_executable(arena, "duet-desktop") catch ""
+  found: str = process.find_executable(arena, "duet-desktop") catch ""
   return found
 }
 
-fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, server: *LocalServer) i32 {
-  set_program_name(c.string_from_bytes(arena, "duet") catch nil)
+fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *LocalServer) i32 {
+  set_program_name(c.cstr_from_str(arena, "duet") catch nil)
   if gtk_start(nil, nil) == 0 {
     console.eprintln("duet-desktop: no display to open a window on")
     return 1
@@ -163,7 +161,7 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
     prov := css_provider_new()
     if prov != nil {
       css := strings.format(arena, "window, .background {{ background-color: {}; }}", bg_hex)
-      _ = css_provider_load(prov, c.string_from_bytes(arena, css) catch nil, -1, nil)
+      _ = css_provider_load(prov, c.cstr_from_str(arena, css) catch nil, -1, nil)
       // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION = 600
       style_add_provider(screen, prov, 600)
       object_unref(prov)
@@ -171,8 +169,8 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   }
 
   window := window_new(0)
-  window_set_title(window, c.string_from_bytes(arena, "duet") catch nil)
-  window_set_icon_name(window, c.string_from_bytes(arena, "duet") catch nil)
+  window_set_title(window, c.cstr_from_str(arena, "duet") catch nil)
+  window_set_icon_name(window, c.cstr_from_str(arena, "duet") catch nil)
   init_w: c.int = 1440
   init_h: c.int = 900
   load_window_size(arena, &init_w, &init_h)
@@ -211,9 +209,9 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
 
   container_add(window, view)
   if problem.len > 0 {
-    web_view_load_html(view, c.string_from_bytes(arena, problem_page(arena, problem)) catch nil, nil)
+    web_view_load_html(view, c.cstr_from_str(arena, problem_page(arena, problem)) catch nil, nil)
   } else {
-    web_view_load(view, c.string_from_bytes(arena, url) catch nil)
+    web_view_load(view, c.cstr_from_str(arena, url) catch nil)
   }
   widget_show_all(window)
 

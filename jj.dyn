@@ -2,7 +2,6 @@
 // (jj workspace add / git worktree add), jj op restore rewind, and live
 // connection health checks (Providers, MCP servers, Remote SSH / duet peers, Webhooks).
 
-use "core/bytes"
 use "core/io"
 use "heap/encoding/json"
 use "heap/mem"
@@ -13,13 +12,12 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-fn run_jj_raw(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) process.Captured!io.IoErr {
+fn run_jj_raw(arena: *mem.Arena, cwd: str, args: []str) CmdCaptured!io.IoErr {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  empty_b: []u8
-  jj_bin := process.find_executable(arena, "jj") catch { break empty_b }
+  jj_bin := process.find_executable(arena, "jj") catch ""
   if jj_bin.len == 0 { fail .NotFound }
-  argv := mem.push_array<[]const u8>(arena, args.len + 3)
+  argv := mem.push_array<str>(arena, args.len + 3)
   argv[0] = jj_bin
   argv[1] = "--no-pager"
   argv[2] = "--color=never"
@@ -29,23 +27,22 @@ fn run_jj_raw(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) process.Ca
   return try run_lab_cmd(arena, jj_bin, argv[..], dir)
 }
 
-fn run_jj_capture(arena: *mem.Arena, cwd: []const u8, args: [][]const u8) []const u8 {
+fn run_jj_capture(arena: *mem.Arena, cwd: str, args: []str) str {
   cap := run_jj_raw(arena, cwd, args) catch { return "" }
   if cap.exit.code != 0 { return "" }
   return cap.output
 }
 
-fn first_line_trimmed(s: []const u8) []const u8 {
-  trimmed := bytes.trim(s)
-  nl := bytes.find_byte(trimmed, '\n') catch trimmed.len
-  return bytes.trim(trimmed[..nl])
+fn first_line_trimmed(s: str) str {
+  trimmed := strings.trim(s)
+  nl := strings.find_byte(trimmed, '\n') catch trimmed.len
+  return strings.trim(trimmed[..nl])
 }
 
-fn detect_tool_version(arena: *mem.Arena, bin_name: []const u8) []const u8 {
-  empty_b: []u8
-  bin := process.find_executable(arena, bin_name) catch { break empty_b }
+fn detect_tool_version(arena: *mem.Arena, bin_name: str) str {
+  bin := process.find_executable(arena, bin_name) catch ""
   if bin.len == 0 { return "" }
-  argv: [2][]const u8 = [bin, "--version"]
+  argv: [2]str = [bin, "--version"]
   cap := run_lab_cmd(arena, bin, argv[..], ".") catch { return "installed" }
   line := first_line_trimmed(cap.output)
   if line.len == 0 { return "installed" }
@@ -56,9 +53,8 @@ fn detect_vcs_tools(arena: *mem.Arena) VcsToolsStatus {
   jj_v := detect_tool_version(arena, "jj")
   git_v := detect_tool_version(arena, "git")
   gh_v := detect_tool_version(arena, "gh")
-  empty_b: []u8
-  ssh_bin := process.find_executable(arena, "ssh") catch { break empty_b }
-  ts_bin := process.find_executable(arena, "tailscale") catch { break empty_b }
+  ssh_bin := process.find_executable(arena, "ssh") catch ""
+  ts_bin := process.find_executable(arena, "tailscale") catch ""
   return VcsToolsStatus{
     jj_available: jj_v.len > 0,
     jj_version: jj_v,
@@ -71,17 +67,17 @@ fn detect_vcs_tools(arena: *mem.Arena) VcsToolsStatus {
   }
 }
 
-fn detect_jj_root(arena: *mem.Arena, cwd: []const u8) []const u8 {
-  args: [1][]const u8 = ["root"]
-  return bytes.trim(run_jj_capture(arena, cwd, args[..]))
+fn detect_jj_root(arena: *mem.Arena, cwd: str) str {
+  args: [1]str = ["root"]
+  return strings.trim(run_jj_capture(arena, cwd, args[..]))
 }
 
-fn capture_jj_op_id(arena: *mem.Arena, cwd: []const u8) []const u8 {
-  args: [7][]const u8 = ["op", "log", "--no-graph", "--limit", "1", "-T", `id.short(12) ++ "\n"`]
+fn capture_jj_op_id(arena: *mem.Arena, cwd: str) str {
+  args: [7]str = ["op", "log", "--no-graph", "--limit", "1", "-T", `id.short(12) ++ "\n"`]
   return first_line_trimmed(run_jj_capture(arena, cwd, args[..]))
 }
 
-fn create_jj_workspace(arena: *mem.Arena, repo_dir: []const u8, run_id: []const u8, base_ref: []const u8) WorktreeInfo {
+fn create_jj_workspace(arena: *mem.Arena, repo_dir: str, run_id: str, base_ref: str) WorktreeInfo {
   root := detect_jj_root(arena, repo_dir)
   if root.len == 0 {
     return WorktreeInfo{ ok: false, vcs: "jj", error: "not inside a jj repository" }
@@ -95,25 +91,25 @@ fn create_jj_workspace(arena: *mem.Arena, repo_dir: []const u8, run_id: []const 
   ws_path := strings.format(arena, "{}/{}", ws_base, run_id)
 
   if base_ref.len > 0 {
-    args: [7][]const u8 = ["workspace", "add", ws_path, "--name", ws_name, "-r", base_ref]
+    args: [7]str = ["workspace", "add", ws_path, "--name", ws_name, "-r", base_ref]
     cap := run_jj_raw(arena, root, args[..]) catch err {
       return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
     }
     if cap.exit.code != 0 {
-      msg := bytes.trim(cap.errors)
-      if msg.len == 0 { msg = bytes.trim(cap.output) }
+      msg := strings.trim(cap.errors)
+      if msg.len == 0 { msg = strings.trim(cap.output) }
       return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
     }
     return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
   }
 
-  args: [5][]const u8 = ["workspace", "add", ws_path, "--name", ws_name]
+  args: [5]str = ["workspace", "add", ws_path, "--name", ws_name]
   cap := run_jj_raw(arena, root, args[..]) catch err {
     return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    msg := bytes.trim(cap.errors)
-    if msg.len == 0 { msg = bytes.trim(cap.output) }
+    msg := strings.trim(cap.errors)
+    if msg.len == 0 { msg = strings.trim(cap.output) }
     return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
   }
   return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
@@ -123,17 +119,17 @@ fn create_jj_workspace(arena: *mem.Arena, repo_dir: []const u8, run_id: []const 
 // otherwise falls back to git worktree.
 fn create_isolated_workspace(
   arena: *mem.Arena,
-  repo_dir: []const u8,
-  run_id: []const u8,
-  vcs_preferred: []const u8,
-  base_ref: []const u8,
+  repo_dir: str,
+  run_id: str,
+  vcs_preferred: str,
+  base_ref: str,
 ) WorktreeInfo {
-  if !bytes.equal(vcs_preferred, "git") {
+  if !str_eq(vcs_preferred, "git") {
     root := detect_jj_root(arena, repo_dir)
     if root.len > 0 {
       return create_jj_workspace(arena, root, run_id, base_ref)
     }
-    if bytes.equal(vcs_preferred, "jj") {
+    if str_eq(vcs_preferred, "jj") {
       return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
     }
   }
@@ -147,10 +143,10 @@ fn create_isolated_workspace(
   }
 }
 
-fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
+fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: str) str {
   root := detect_jj_root(arena, cwd)
   if root.len > 0 {
-    args: [2][]const u8 = ["diff", "--git"]
+    args: [2]str = ["diff", "--git"]
     d := run_jj_capture(arena, cwd, args[..])
     if d.len > 32768 {
       return strings.format(arena, "{}\n... (diff truncated)", d[..32768])
@@ -160,25 +156,25 @@ fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: []const u8) []const u8 {
   return capture_git_diff_snapshot(arena, cwd)
 }
 
-fn rewind_vcs_workspace(arena: *mem.Arena, cwd: []const u8, op_id: []const u8) bool {
+fn rewind_vcs_workspace(arena: *mem.Arena, cwd: str, op_id: str) bool {
   root := detect_jj_root(arena, cwd)
   if root.len > 0 {
     if op_id.len > 0 {
-      args: [3][]const u8 = ["op", "restore", op_id]
+      args: [3]str = ["op", "restore", op_id]
       cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
       return cap.exit.code == 0
     }
-    args: [1][]const u8 = ["restore"]
+    args: [1]str = ["restore"]
     cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
     return cap.exit.code == 0
   }
   return rewind_git_worktree(arena, cwd)
 }
 
-fn next_tab_field(line: []const u8, pos: *usize) []const u8 {
+fn next_tab_field(line: str, pos: *usize) str {
   if pos.* >= line.len { return "" }
   rest := line[pos.*..]
-  tab := bytes.find_byte(rest, '\t') catch rest.len
+  tab := strings.find_byte(rest, '\t') catch rest.len
   out := rest[..tab]
   if tab < rest.len {
     pos.* += tab + 1
@@ -188,13 +184,13 @@ fn next_tab_field(line: []const u8, pos: *usize) []const u8 {
   return out
 }
 
-fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusResponse {
+fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
   jj_v := detect_tool_version(arena, "jj")
   git_v := detect_tool_version(arena, "git")
-  git_args: [2][]const u8 = ["rev-parse", "--is-inside-work-tree"]
-  is_git := bytes.equal(bytes.trim(run_git_capture(arena, dir, git_args[..])), "true")
+  git_args: [2]str = ["rev-parse", "--is-inside-work-tree"]
+  is_git := str_eq(strings.trim(run_git_capture(arena, dir, git_args[..])), "true")
 
   root := detect_jj_root(arena, dir)
   if root.len == 0 {
@@ -214,16 +210,16 @@ fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusRe
 
   // Parse change list via tab-delimited jj template
   log_tmpl := `change_id.short(8) ++ "\t" ++ commit_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ empty ++ "\t" ++ conflict ++ "\t" ++ current_working_copy ++ "\t" ++ author.name() ++ "\t" ++ committer.timestamp().ago() ++ "\t" ++ description.first_line() ++ "\n"`
-  log_args: [6][]const u8 = ["log", "--no-graph", "--limit", "25", "-T", log_tmpl]
+  log_args: [6]str = ["log", "--no-graph", "--limit", "25", "-T", log_tmpl]
   log_out := run_jj_capture(arena, dir, log_args[..])
 
   changes_buf := mem.push_array<JjChangeInfo>(arena, 32)
   change_cnt: usize = 0
-  cur_change_id: []const u8 = ""
+  cur_change_id: str = ""
 
   p: usize = 0
   for p < log_out.len && change_cnt < 32 {
-    nl := bytes.find_byte(log_out[p..], '\n') catch (log_out.len - p)
+    nl := strings.find_byte(log_out[p..], '\n') catch (log_out.len - p)
     line := log_out[p..p + nl]
     p += nl
     if p < log_out.len && log_out[p] == '\n' { p += 1 }
@@ -239,17 +235,17 @@ fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusRe
     author := next_tab_field(line, &fpos)
     when := next_tab_field(line, &fpos)
     desc := ""
-    if fpos < line.len { desc = bytes.trim(line[fpos..]) }
-    is_wc := bytes.equal(wc_s, "true")
+    if fpos < line.len { desc = strings.trim(line[fpos..]) }
+    is_wc := str_eq(wc_s, "true")
     if is_wc { cur_change_id = cid }
 
     changes_buf[change_cnt] = JjChangeInfo{
       change_id: cid,
       commit_id: commit,
-      bookmarks: bytes.trim(bm),
+      bookmarks: strings.trim(bm),
       description: desc,
-      empty: bytes.equal(empty_s, "true"),
-      conflict: bytes.equal(conflict_s, "true"),
+      empty: str_eq(empty_s, "true"),
+      conflict: str_eq(conflict_s, "true"),
       working_copy: is_wc,
       author: author,
       when: when,
@@ -259,13 +255,13 @@ fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusRe
 
   // Parse jj workspaces
   ws_tmpl := `name ++ "\t" ++ target.change_id().short(8) ++ "\t" ++ target.description().first_line() ++ "\n"`
-  ws_args: [4][]const u8 = ["workspace", "list", "-T", ws_tmpl]
+  ws_args: [4]str = ["workspace", "list", "-T", ws_tmpl]
   ws_out := run_jj_capture(arena, dir, ws_args[..])
   ws_buf := mem.push_array<JjWorkspaceInfo>(arena, 32)
   ws_cnt: usize = 0
   wp: usize = 0
   for wp < ws_out.len && ws_cnt < 32 {
-    nl := bytes.find_byte(ws_out[wp..], '\n') catch (ws_out.len - wp)
+    nl := strings.find_byte(ws_out[wp..], '\n') catch (ws_out.len - wp)
     line := ws_out[wp..wp + nl]
     wp += nl
     if wp < ws_out.len && ws_out[wp] == '\n' { wp += 1 }
@@ -274,14 +270,14 @@ fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusRe
     wname := next_tab_field(line, &fpos)
     wcid := next_tab_field(line, &fpos)
     wdesc := ""
-    if fpos < line.len { wdesc = bytes.trim(line[fpos..]) }
+    if fpos < line.len { wdesc = strings.trim(line[fpos..]) }
     ws_buf[ws_cnt] = JjWorkspaceInfo{ name: wname, change_id: wcid, description: wdesc }
     ws_cnt += 1
   }
 
   target_rev := rev
   if target_rev.len == 0 { target_rev = "@" }
-  diff_args: [4][]const u8 = ["diff", "--git", "-r", target_rev]
+  diff_args: [4]str = ["diff", "--git", "-r", target_rev]
   diff := run_jj_capture(arena, dir, diff_args[..])
   if diff.len > 65536 {
     diff = strings.format(arena, "{}\n... (diff truncated)", diff[..65536])
@@ -305,49 +301,49 @@ fn get_jj_status(arena: *mem.Arena, cwd: []const u8, rev: []const u8) JjStatusRe
 fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionResponse {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
-  if bytes.equal(req.action, "new") {
+  if str_eq(req.action, "new") {
     if req.rev.len > 0 {
-      args: [2][]const u8 = ["new", req.rev]
+      args: [2]str = ["new", req.rev]
       cap := run_jj_raw(arena, dir, args[..]) catch err {
         return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
       }
-      return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+      return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
     }
-    args: [1][]const u8 = ["new"]
+    args: [1]str = ["new"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if bytes.equal(req.action, "describe") {
+  if str_eq(req.action, "describe") {
     rev := req.rev
     if rev.len == 0 { rev = "@" }
-    args: [5][]const u8 = ["describe", "-r", rev, "-m", req.message]
+    args: [5]str = ["describe", "-r", rev, "-m", req.message]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj describe failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if bytes.equal(req.action, "squash") {
-    args: [1][]const u8 = ["squash"]
+  if str_eq(req.action, "squash") {
+    args: [1]str = ["squash"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj squash failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if bytes.equal(req.action, "undo") {
-    args: [1][]const u8 = ["undo"]
+  if str_eq(req.action, "undo") {
+    args: [1]str = ["undo"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj undo failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  if bytes.equal(req.action, "git_push") {
-    args: [2][]const u8 = ["git", "push"]
+  if str_eq(req.action, "git_push") {
+    args: [2]str = ["git", "push"]
     cap := run_jj_raw(arena, dir, args[..]) catch err {
       return JjActionResponse{ ok: false, error: strings.format(arena, "jj git push failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: bytes.trim(cap.output), error: bytes.trim(cap.errors) }
+    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   return JjActionResponse{ ok: false, error: "unknown jj action" }
 }
@@ -358,7 +354,7 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
 fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) ConnectionTestResponse {
   t0 := unix_ms()
 
-  if bytes.equal(conn.kind, "provider") {
+  if str_eq(conn.kind, "provider") {
     if conn.command.len > 0 {
       ver := detect_tool_version(arena, conn.command)
       dt := unix_ms() - t0
@@ -375,7 +371,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     if conn.endpoint.len > 0 {
       // Probe base or /models URL
       probe_url := conn.endpoint
-      if bytes.ends_with(probe_url, "/chat/completions") {
+      if strings.ends_with(probe_url, "/chat/completions") {
         probe_url = strings.format(arena, "{}/models", probe_url[..probe_url.len - "/chat/completions".len])
       }
       hdrs: [1]http.Header
@@ -417,10 +413,9 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     return ConnectionTestResponse{ ok: false, status: "error", detail: "no command or endpoint configured", latency_ms: 0 }
   }
 
-  if bytes.equal(conn.kind, "mcp") {
+  if str_eq(conn.kind, "mcp") {
     if conn.command.len > 0 {
-      empty_b: []u8
-      found := process.find_executable(arena, conn.command) catch { break empty_b }
+      found := process.find_executable(arena, conn.command) catch ""
       dt := unix_ms() - t0
       if found.len > 0 {
         return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "stdio binary: {}", found), latency_ms: dt }
@@ -441,7 +436,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
         return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "HTTP MCP unreachable: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
-      st: []const u8 = "error"
+      st: str = "error"
       if resp.status < 500 { st = "connected" }
       return ConnectionTestResponse{
         ok: resp.status < 500,
@@ -453,14 +448,13 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     return ConnectionTestResponse{ ok: false, status: "error", detail: "configure stdio command or HTTP URL", latency_ms: 0 }
   }
 
-  if bytes.equal(conn.kind, "remote") {
+  if str_eq(conn.kind, "remote") {
     if conn.target.len > 0 {
-      empty_b: []u8
-      ssh_bin := process.find_executable(arena, "ssh") catch { break empty_b }
+      ssh_bin := process.find_executable(arena, "ssh") catch ""
       if ssh_bin.len == 0 {
         return ConnectionTestResponse{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
       }
-      argv: [7][]const u8 = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", conn.target, "true"]
+      argv: [7]str = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", conn.target, "true"]
       cap := run_lab_cmd(arena, ssh_bin, argv[..], ".") catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "ssh error: {}", err), latency_ms: dt }
@@ -475,8 +469,8 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
     }
     if conn.endpoint.len > 0 {
       health_url := conn.endpoint
-      if !bytes.ends_with(health_url, "/api/health") {
-        if bytes.ends_with(health_url, "/") {
+      if !strings.ends_with(health_url, "/api/health") {
+        if strings.ends_with(health_url, "/") {
           health_url = strings.format(arena, "{}api/health", health_url)
         } else {
           health_url = strings.format(arena, "{}/api/health", health_url)
@@ -499,20 +493,19 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
   }
 
   // Webhook check
-  if bytes.starts_with(conn.endpoint, "http://") || bytes.starts_with(conn.endpoint, "https://") {
+  if strings.starts_with(conn.endpoint, "http://") || strings.starts_with(conn.endpoint, "https://") {
     return ConnectionTestResponse{ ok: true, status: "ready", detail: "webhook URL valid", latency_ms: unix_ms() - t0 }
   }
   return ConnectionTestResponse{ ok: false, status: "error", detail: "webhook URL must start with http:// or https://", latency_ms: 0 }
 }
 
-fn marshal_json_str(arena: *mem.Arena, s: []const u8, fallback: []const u8) []const u8 {
-  empty_b: []u8
-  res := json.marshal<[]const u8>(arena, s) catch { break empty_b }
+fn marshal_json_str(arena: *mem.Arena, s: str, fallback: str) str {
+  res := json.marshal<str>(arena, s) catch ""
   if res.len == 0 { return fallback }
   return res
 }
 
-fn resolve_duet_binary_path(arena: *mem.Arena) []const u8 {
+fn resolve_duet_binary_path(arena: *mem.Arena) str {
   // Prefer the built duet binary inside the repo or on PATH
   cwd := cu_resolve_abs_cwd(arena)
   if cwd.len > 0 {
@@ -520,21 +513,20 @@ fn resolve_duet_binary_path(arena: *mem.Arena) []const u8 {
     if fs.exists(cand) { return cand }
   }
   if fs.exists("build/duet") { return "build/duet" }
-  empty_b: []u8
-  found := process.find_executable(arena, "duet") catch { break empty_b }
+  found := process.find_executable(arena, "duet") catch ""
   if found.len > 0 { return found }
   return ""
 }
 
 // Writes built-in Duet Host MCP server + enabled user MCP connections to `.duet/mcp-runtime.json`
 // so CLI agents (e.g. Claude `--mcp-config`) automatically get native `duet` tools.
-fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
+fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
   conns := list_connections(eng, arena)
   duet_bin := resolve_duet_binary_path(arena)
   mcp_count: usize = 0
   if duet_bin.len > 0 { mcp_count += 1 }
   for c in conns {
-    if c.enabled && bytes.equal(c.kind, "mcp") { mcp_count += 1 }
+    if c.enabled && str_eq(c.kind, "mcp") { mcp_count += 1 }
   }
   if mcp_count == 0 { return "" }
 
@@ -549,7 +541,7 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
     strings.push(&b, `,"args":["mcp"]}`)
   }
   for c in conns {
-    if !c.enabled || !bytes.equal(c.kind, "mcp") { continue }
+    if !c.enabled || !str_eq(c.kind, "mcp") { continue }
     if !first { strings.push(&b, ",") }
     first = false
     name_json := marshal_json_str(arena, c.name, `"mcp"`)
@@ -586,11 +578,11 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) []const u8 {
   }
   strings.push(&b, `}}`)
   path := ".duet/mcp-runtime.json"
-  fs.write_all(path, strings.bytes(&b)) catch { return "" }
+  fs.write_text(path, strings.text(&b)) catch { return "" }
   return path
 }
 
-fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: []const u8) ProviderConfig!io.IoErr {
+fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: str) ProviderConfig!io.IoErr {
   has_cfg := true
   found := find_provider(&eng.config, id) catch {
     has_cfg = false
@@ -599,16 +591,16 @@ fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: []const u8) ProviderCo
   if has_cfg { return found }
   conns := list_connections(eng, arena)
   for c in conns {
-    if !c.enabled || !bytes.equal(c.kind, "provider") { continue }
-    if bytes.equal(c.id, id) || bytes.equal(c.name, id) {
-      pkind: []const u8 = "openai-http"
+    if !c.enabled || !str_eq(c.kind, "provider") { continue }
+    if str_eq(c.id, id) || str_eq(c.name, id) {
+      pkind: str = "openai-http"
       if c.command.len > 0 {
-        if bytes.contains(c.command, "claude") { pkind = "claude-cli" }
-        else if bytes.contains(c.command, "codex") { pkind = "codex-cli" }
-        else if bytes.contains(c.command, "gemini") { pkind = "gemini-cli" }
-        else if bytes.contains(c.command, "agy") || bytes.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
+        if strings.contains(c.command, "claude") { pkind = "claude-cli" }
+        else if strings.contains(c.command, "codex") { pkind = "codex-cli" }
+        else if strings.contains(c.command, "gemini") { pkind = "gemini-cli" }
+        else if strings.contains(c.command, "agy") || strings.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
       }
-      empty_args: [][]const u8
+      empty_args: []str
       return ProviderConfig{
         id: c.id,
         label: c.name,
@@ -629,7 +621,7 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
   conns := list_connections(eng, arena)
   extra_cnt: usize = 0
   for c in conns {
-    if c.enabled && bytes.equal(c.kind, "provider") { extra_cnt += 1 }
+    if c.enabled && str_eq(c.kind, "provider") { extra_cnt += 1 }
   }
   if extra_cnt == 0 { return base }
   out := mem.push_array<ProviderStatus>(arena, base.len + extra_cnt)
@@ -639,16 +631,16 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
     idx += 1
   }
   for c in conns {
-    if !c.enabled || !bytes.equal(c.kind, "provider") { continue }
-    pkind: []const u8 = "openai-http"
+    if !c.enabled || !str_eq(c.kind, "provider") { continue }
+    pkind: str = "openai-http"
     if c.command.len > 0 { pkind = "custom-cli" }
     avail := true
     det := c.detail
     if det.len == 0 {
       if c.endpoint.len > 0 { det = c.endpoint } else { det = c.command }
     }
-    if bytes.equal(c.status, "error") { avail = false }
-    auth_st: []const u8 = "not_logged_in"
+    if str_eq(c.status, "error") { avail = false }
+    auth_st: str = "not_logged_in"
     if avail { auth_st = "ready" }
     out[idx] = ProviderStatus{
       id: c.id,
@@ -674,7 +666,7 @@ fn refresh_providers_cache(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
   sync.lock(&eng.providers_lock)
   if eng.providers_cache_arena != nil {
     mem.arena_reset(eng.providers_cache_arena)
-    encoded: []const u8 = json.marshal<[]ProviderStatus>(eng.providers_cache_arena, fresh) catch ""
+    encoded: str = json.marshal<[]ProviderStatus>(eng.providers_cache_arena, fresh) catch ""
     if encoded.len > 0 {
       eng.providers_cache_json = encoded
       eng.providers_cache_at = unix_ms()
@@ -700,7 +692,7 @@ fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
   return refresh_providers_cache(eng, arena)
 }
 
-fn get_providers_cached_json(eng: *Engine, arena: *mem.Arena) []const u8 {
+fn get_providers_cached_json(eng: *Engine, arena: *mem.Arena) str {
   sync.lock(&eng.providers_lock)
   if eng.providers_cache_json.len > 0 {
     cached := strings.clone(arena, eng.providers_cache_json)
@@ -719,29 +711,29 @@ fn get_providers_cached_json(eng: *Engine, arena: *mem.Arena) []const u8 {
 // VCS SHIP FLOW (STATUS, COMMIT / DESCRIBE, PR CREATE + CI CHECKS)
 // ============================================================
 struct GhCheckItem {
-  name: []const u8,
-  context: []const u8,
-  status: []const u8,
-  state: []const u8,
-  conclusion: []const u8,
+  name: str,
+  context: str,
+  status: str,
+  state: str,
+  conclusion: str,
 }
 
 struct GhPrViewJson {
   number: i64,
-  title: []const u8,
-  url: []const u8,
-  state: []const u8,
+  title: str,
+  url: str,
+  state: str,
   statusCheckRollup: []GhCheckItem,
 }
 
-fn count_non_empty_lines(raw: []const u8) usize {
-  trimmed := bytes.trim(raw)
+fn count_non_empty_lines(raw: str) usize {
+  trimmed := strings.trim(raw)
   if trimmed.len == 0 { return 0 }
   cnt: usize = 0
   p: usize = 0
   for p < trimmed.len {
-    nl := bytes.find_byte(trimmed[p..], '\n') catch (trimmed.len - p)
-    line := bytes.trim(trimmed[p..p + nl])
+    nl := strings.find_byte(trimmed[p..], '\n') catch (trimmed.len - p)
+    line := strings.trim(trimmed[p..p + nl])
     if line.len > 0 { cnt += 1 }
     p += nl
     if p < trimmed.len && trimmed[p] == '\n' { p += 1 }
@@ -749,7 +741,7 @@ fn count_non_empty_lines(raw: []const u8) usize {
   return cnt
 }
 
-fn get_vcs_ship_status(arena: *mem.Arena, cwd: []const u8) VcsShipStatusResponse {
+fn get_vcs_ship_status(arena: *mem.Arena, cwd: str) VcsShipStatusResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
   empty_checks: []VcsShipCheck
@@ -759,40 +751,39 @@ fn get_vcs_ship_status(arena: *mem.Arena, cwd: []const u8) VcsShipStatusResponse
   if jj_root.len > 0 {
     res.is_repo = true
     res.vcs_kind = "jj"
-    ch_args: [6][]const u8 = ["log", "--no-graph", "-r", "@", "-T", `change_id.short(8) ++ " " ++ bookmarks`]
+    ch_args: [6]str = ["log", "--no-graph", "-r", "@", "-T", `change_id.short(8) ++ " " ++ bookmarks`]
     res.branch = first_line_trimmed(run_jj_capture(arena, dir, ch_args[..]))
     if res.branch.len == 0 { res.branch = "@" }
-    st_args: [2][]const u8 = ["diff", "--summary"]
+    st_args: [2]str = ["diff", "--summary"]
     st_out := run_jj_capture(arena, dir, st_args[..])
     res.changed_count = count_non_empty_lines(st_out)
     res.has_changes = res.changed_count > 0
-    stat_args: [2][]const u8 = ["diff", "--stat"]
-    res.diff_stat = bytes.trim(run_jj_capture(arena, dir, stat_args[..]))
+    stat_args: [2]str = ["diff", "--stat"]
+    res.diff_stat = strings.trim(run_jj_capture(arena, dir, stat_args[..]))
   } else {
-    g_chk: [2][]const u8 = ["rev-parse", "--is-inside-work-tree"]
-    if bytes.equal(bytes.trim(run_git_capture(arena, dir, g_chk[..])), "true") {
+    g_chk: [2]str = ["rev-parse", "--is-inside-work-tree"]
+    if str_eq(strings.trim(run_git_capture(arena, dir, g_chk[..])), "true") {
       res.is_repo = true
       res.vcs_kind = "git"
-      br_args: [3][]const u8 = ["rev-parse", "--abbrev-ref", "HEAD"]
+      br_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
       res.branch = first_line_trimmed(run_git_capture(arena, dir, br_args[..]))
-      st_args: [2][]const u8 = ["status", "--porcelain"]
+      st_args: [2]str = ["status", "--porcelain"]
       st_out := run_git_capture(arena, dir, st_args[..])
       res.changed_count = count_non_empty_lines(st_out)
       res.has_changes = res.changed_count > 0
-      stat_args: [2][]const u8 = ["diff", "--stat"]
-      res.diff_stat = bytes.trim(run_git_capture(arena, dir, stat_args[..]))
+      stat_args: [2]str = ["diff", "--stat"]
+      res.diff_stat = strings.trim(run_git_capture(arena, dir, stat_args[..]))
     }
   }
 
   if !res.is_repo { return res }
 
   // Best-effort live PR + CI check status via `gh pr view`
-  empty_b: []u8
-  gh_bin := process.find_executable(arena, "gh") catch { break empty_b }
+  gh_bin := process.find_executable(arena, "gh") catch ""
   if gh_bin.len > 0 {
-    argv: [5][]const u8 = [gh_bin, "pr", "view", "--json", "number,title,url,state,statusCheckRollup"]
+    argv: [5]str = [gh_bin, "pr", "view", "--json", "number,title,url,state,statusCheckRollup"]
     cap := run_lab_cmd(arena, gh_bin, argv[..], dir) catch { return res }
-    if cap.exit.code == 0 && bytes.trim(cap.output).len > 0 {
+    if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
       parsed := json.unmarshal<GhPrViewJson>(arena, cap.output) catch { return res }
       if parsed.number > 0 {
         res.pr_number = strings.format_i64(arena, parsed.number)
@@ -820,47 +811,46 @@ fn get_vcs_ship_status(arena: *mem.Arena, cwd: []const u8) VcsShipStatusResponse
   return res
 }
 
-fn run_vcs_commit(arena: *mem.Arena, cwd: []const u8, message: []const u8) VcsCommitResponse {
+fn run_vcs_commit(arena: *mem.Arena, cwd: str, message: str) VcsCommitResponse {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  msg := bytes.trim(message)
+  msg := strings.trim(message)
   if msg.len == 0 {
     return VcsCommitResponse{ ok: false, error: "Commit message is required" }
   }
 
   jj_root := detect_jj_root(arena, dir)
   if jj_root.len > 0 {
-    d_args: [3][]const u8 = ["describe", "-m", msg]
+    d_args: [3]str = ["describe", "-m", msg]
     cap := run_jj_raw(arena, dir, d_args[..]) catch err {
       return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: strings.format(arena, "jj describe failed: {}", err) }
     }
     if cap.exit.code != 0 {
-      err_s := bytes.trim(cap.errors)
-      if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+      err_s := strings.trim(cap.errors)
+      if err_s.len == 0 { err_s = strings.trim(cap.output) }
       return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: err_s }
     }
-    n_args: [1][]const u8 = ["new"]
-    _ = run_jj_raw(arena, dir, n_args[..]) catch { break process.Captured{} }
-    out := bytes.trim(cap.errors)
+    n_args: [1]str = ["new"]
+    _ = run_jj_raw(arena, dir, n_args[..]) catch { break CmdCaptured{} }
+    out := strings.trim(cap.errors)
     if out.len == 0 { out = "Described change and started new working copy." }
     return VcsCommitResponse{ ok: true, vcs_kind: "jj", output: out }
   }
 
-  empty_b: []u8
-  git_bin := process.find_executable(arena, "git") catch { break empty_b }
+  git_bin := process.find_executable(arena, "git") catch ""
   if git_bin.len == 0 {
     return VcsCommitResponse{ ok: false, vcs_kind: "git", error: "git not found on PATH" }
   }
-  add_argv: [3][]const u8 = [git_bin, "add", "-A"]
-  _ = run_lab_cmd(arena, git_bin, add_argv[..], dir) catch { break process.Captured{} }
+  add_argv: [3]str = [git_bin, "add", "-A"]
+  _ = run_lab_cmd(arena, git_bin, add_argv[..], dir) catch { break CmdCaptured{} }
 
-  cm_argv: [4][]const u8 = [git_bin, "commit", "-m", msg]
+  cm_argv: [4]str = [git_bin, "commit", "-m", msg]
   cap := run_lab_cmd(arena, git_bin, cm_argv[..], dir) catch err {
     return VcsCommitResponse{ ok: false, vcs_kind: "git", error: strings.format(arena, "git commit failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    err_s := bytes.trim(cap.errors)
-    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    err_s := strings.trim(cap.errors)
+    if err_s.len == 0 { err_s = strings.trim(cap.output) }
     return VcsCommitResponse{ ok: false, vcs_kind: "git", error: err_s }
   }
   out := first_line_trimmed(cap.output)
@@ -871,17 +861,16 @@ fn run_vcs_commit(arena: *mem.Arena, cwd: []const u8, message: []const u8) VcsCo
 fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCreateResponse {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
-  title := bytes.trim(req.title)
+  title := strings.trim(req.title)
   if title.len == 0 {
     return VcsPrCreateResponse{ ok: false, error: "PR title is required" }
   }
-  empty_b: []u8
-  gh_bin := process.find_executable(arena, "gh") catch { break empty_b }
+  gh_bin := process.find_executable(arena, "gh") catch ""
   if gh_bin.len == 0 {
     return VcsPrCreateResponse{ ok: false, error: "GitHub CLI (gh) not found on PATH" }
   }
 
-  argv: [10][]const u8
+  argv: [10]str
   n: usize = 0
   argv[n] = gh_bin
   n += 1
@@ -901,10 +890,10 @@ fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCre
     argv[n] = "--draft"
     n += 1
   }
-  if bytes.trim(req.base).len > 0 {
+  if strings.trim(req.base).len > 0 {
     argv[n] = "--base"
     n += 1
-    argv[n] = bytes.trim(req.base)
+    argv[n] = strings.trim(req.base)
     n += 1
   }
 
@@ -912,18 +901,18 @@ fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCre
     return VcsPrCreateResponse{ ok: false, error: strings.format(arena, "gh pr create failed: {}", err) }
   }
   if cap.exit.code != 0 {
-    err_s := bytes.trim(cap.errors)
-    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    err_s := strings.trim(cap.errors)
+    if err_s.len == 0 { err_s = strings.trim(cap.output) }
     return VcsPrCreateResponse{ ok: false, error: err_s }
   }
-  out := bytes.trim(cap.output)
+  out := strings.trim(cap.output)
   url := first_line_trimmed(out)
   // Find https:// line if output has multiple lines
   p: usize = 0
   for p < out.len {
-    nl := bytes.find_byte(out[p..], '\n') catch (out.len - p)
-    line := bytes.trim(out[p..p + nl])
-    if bytes.starts_with(line, "https://") || bytes.starts_with(line, "http://") {
+    nl := strings.find_byte(out[p..], '\n') catch (out.len - p)
+    line := strings.trim(out[p..p + nl])
+    if strings.starts_with(line, "https://") || strings.starts_with(line, "http://") {
       url = line
       break
     }
@@ -938,7 +927,7 @@ fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCre
 // ============================================================
 struct RemoteRunCreatedResp {
   run: RunRecord,
-  run_id: []const u8,
+  run_id: str,
 }
 
 fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, conn: *const ConnectionRecord) HandoffRunResponse {
@@ -951,7 +940,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
     strings.push(&b, "\n\n")
   }
   strings.push(&b, "Original prompt:\n")
-  p_trim := bytes.trim(run.prompt)
+  p_trim := strings.trim(run.prompt)
   if p_trim.len > 1200 { p_trim = p_trim[..1200] }
   strings.push(&b, p_trim)
   strings.push(&b, "\n")
@@ -959,20 +948,20 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
     last := steps[steps.len - 1]
     if last.output.len > 0 {
       strings.push(&b, "\nLatest assistant output:\n")
-      out_trim := bytes.trim(last.output)
+      out_trim := strings.trim(last.output)
       if out_trim.len > 1600 { out_trim = out_trim[..1600] }
       strings.push(&b, out_trim)
       strings.push(&b, "\n")
     }
   }
-  handoff_prompt := strings.bytes(&b)
+  handoff_prompt := strings.text(&b)
 
   if conn.endpoint.len > 0 {
-    base := bytes.trim(conn.endpoint)
-    if bytes.ends_with(base, "/") { base = base[..base.len - 1] }
+    base := strings.trim(conn.endpoint)
+    if strings.ends_with(base, "/") { base = base[..base.len - 1] }
     post_url := strings.format(arena, "{}/api/runs", base)
     cwd_val := conn.scope
-    if cwd_val.len == 0 || bytes.equal(cwd_val, "global") { cwd_val = "." }
+    if cwd_val.len == 0 || str_eq(cwd_val, "global") { cwd_val = "." }
     payload := CreateRunRequest{
       workspace: run.workspace,
       workflow: "quick",
@@ -983,12 +972,11 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
       effort: run.effort,
       mode: run.interaction_mode,
     }
-    empty_b: []u8
-    body := json.marshal<CreateRunRequest>(arena, payload) catch { break empty_b }
+    body := json.marshal<CreateRunRequest>(arena, payload) catch ""
     hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 10 * time.Second }
     defer http.pool_close(&pool)
-    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], body, 2) catch err {
+    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], #cast([]const u8, body), 2) catch err {
       return HandoffRunResponse{
         ok: false,
         mode: "peer",
@@ -1002,7 +990,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
         error: strings.format(arena, "Remote peer returned HTTP {}", resp.status),
       }
     }
-    parsed := json.unmarshal<RemoteRunCreatedResp>(arena, resp.body) catch {
+    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(arena, resp.body) catch {
       break RemoteRunCreatedResp{}
     }
     rem_id := parsed.run.id
@@ -1019,7 +1007,7 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
 
   if conn.target.len > 0 {
     rem_cwd := conn.scope
-    if rem_cwd.len == 0 || bytes.equal(rem_cwd, "global") { rem_cwd = "~" }
+    if rem_cwd.len == 0 || str_eq(rem_cwd, "global") { rem_cwd = "~" }
     emit_event(eng, run.id, "", "info", strings.format(arena, "Opened SSH handoff to {} ({})", conn.name, conn.target))
     return HandoffRunResponse{
       ok: true,

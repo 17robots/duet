@@ -2,10 +2,9 @@
 // and generic Markdown / JSON file & clipboard imports.
 // Never mutates any external application's files or databases.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
-use cstr "heap/c"
+use c_ffi "heap/c"
 use "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -15,24 +14,24 @@ use "vendor/sqlite"
 
 #link("sqlite3")
 
-extern fn import_sqlite_open_v2 "sqlite3_open_v2"(name: cstr.string, database: *rawptr, flags: i32, vfs: cstr.string) i32
+extern fn import_sqlite_open_v2 "sqlite3_open_v2"(name: c_ffi.string, database: *rawptr, flags: i32, vfs: c_ffi.string) i32
 
 struct ImportedTurn {
-  user_text: []const u8,
-  assistant_text: []const u8,
-  provider: []const u8,
-  model: []const u8,
+  user_text: str,
+  assistant_text: str,
+  provider: str,
+  model: str,
   started_at: i64,
   finished_at: i64,
-  t3_run_id: []const u8,
+  t3_run_id: str,
   is_running: bool,
 }
 
 // Opens an external SQLite database strictly READ-ONLY (SQLITE_OPEN_READONLY = 1).
-fn open_external_sqlite_ro(path: []const u8) sqlite.Database!io.IoErr {
+fn open_external_sqlite_ro(path: str) sqlite.Database!io.IoErr {
   if !fs.exists(path) { fail .NotFound }
   path_buf: [1024]u8
-  cpath := try cstr.string_into(path_buf[..], path)
+  cpath := try c_ffi.string_into(path_buf[..], #cast([]const u8, path))
   db: rawptr = nil
   code := import_sqlite_open_v2(cpath, &db, 1, nil)
   if code != 0 {
@@ -40,23 +39,23 @@ fn open_external_sqlite_ro(path: []const u8) sqlite.Database!io.IoErr {
     fail .PermissionDenied
   }
   pragma_buf: [256]u8
-  sqlite.execute(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=1000;", pragma_buf[..]) catch {}
+  sq_execute(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=1000;", pragma_buf[..]) catch {}
   return db
 }
 
-fn path_basename(path: []const u8) []const u8 {
+fn path_basename(path: str) str {
   clean := trim_trailing_slash(path)
   if clean.len == 0 { return "" }
-  idx := bytes.find_last_byte(clean, '/') catch { return clean }
+  idx := strings.find_last_byte(clean, '/') catch { return clean }
   if idx + 1 >= clean.len { return clean }
   return clean[idx + 1..]
 }
 
-fn home_dir(arena: *mem.Arena) []const u8 {
+fn home_dir(arena: *mem.Arena) str {
   return trim_trailing_slash(process.environment_or(arena, "HOME", ""))
 }
 
-fn antigravity_cli_has_conversation(arena: *mem.Arena, sid: []const u8) bool {
+fn antigravity_cli_has_conversation(arena: *mem.Arena, sid: str) bool {
   if sid.len == 0 { return false }
   home := home_dir(arena)
   if home.len == 0 { return false }
@@ -64,7 +63,7 @@ fn antigravity_cli_has_conversation(arena: *mem.Arena, sid: []const u8) bool {
   return fs.exists(conv_db)
 }
 
-fn ends_with_ascii_ci(s: []const u8, suf: []const u8) bool {
+fn ends_with_ascii_ci(s: str, suf: str) bool {
   if s.len < suf.len { return false }
   off := s.len - suf.len
   for i in 0..suf.len {
@@ -77,7 +76,7 @@ fn ends_with_ascii_ci(s: []const u8, suf: []const u8) bool {
   return true
 }
 
-fn is_image_ext(path: []const u8) bool {
+fn is_image_ext(path: str) bool {
   return ends_with_ascii_ci(path, ".png") ||
     ends_with_ascii_ci(path, ".jpg") ||
     ends_with_ascii_ci(path, ".jpeg") ||
@@ -86,7 +85,7 @@ fn is_image_ext(path: []const u8) bool {
     ends_with_ascii_ci(path, ".svg")
 }
 
-fn image_ext_from_mime(mime: []const u8) []const u8 {
+fn image_ext_from_mime(mime: str) str {
   if contains_ascii_ci(mime, "png") { return ".png" }
   if contains_ascii_ci(mime, "jpeg") || contains_ascii_ci(mime, "jpg") { return ".jpg" }
   if contains_ascii_ci(mime, "webp") { return ".webp" }
@@ -95,7 +94,7 @@ fn image_ext_from_mime(mime: []const u8) []const u8 {
   return ".png"
 }
 
-fn fnv1a64_hex(arena: *mem.Arena, data: []const u8) []const u8 {
+fn fnv1a64_hex(arena: *mem.Arena, data: str) str {
   h: u64 = 0xcbf29ce484222325
   for i in 0..data.len {
     b: u64 = data[i]
@@ -108,10 +107,10 @@ fn fnv1a64_hex(arena: *mem.Arena, data: []const u8) []const u8 {
     shift := #cast(u64, (15 - j) * 4)
     buf[j] = hex_chars[#cast(usize, (h >> shift) & 15)]
   }
-  return buf[..]
+  return strings.from_bytes(buf[..])
 }
 
-fn copy_local_image_to_uploads(arena: *mem.Arena, src_path: []const u8, dest_fname: []const u8) []const u8 {
+fn copy_local_image_to_uploads(arena: *mem.Arena, src_path: str, dest_fname: str) str {
   if src_path.len == 0 || dest_fname.len == 0 { return "" }
   rel_path := strings.format(arena, ".duet/uploads/{}", dest_fname)
   if fs.exists(rel_path) {
@@ -127,26 +126,26 @@ fn copy_local_image_to_uploads(arena: *mem.Arena, src_path: []const u8, dest_fna
   return dest_fname
 }
 
-fn strip_t3_context_images(arena: *mem.Arena, text: []const u8) []const u8 {
-  if !bytes.contains(text, "t3-context://") { return text }
+fn strip_t3_context_images(arena: *mem.Arena, text: str) str {
+  if !strings.contains(text, "t3-context://") { return text }
   b := strings.make_builder(arena, text.len)
   i: usize = 0
   for i < text.len {
     if i + 2 < text.len && text[i] == '!' && text[i + 1] == '[' {
-      close_br := bytes.find_byte(text[i + 2..], ']') catch {
+      close_br := strings.find_byte(text[i + 2..], ']') catch {
         strings.push_byte(&b, text[i])
         i += 1
         continue
       }
       after_br := i + 2 + close_br + 1
       if after_br < text.len && text[after_br] == '(' {
-        close_pr := bytes.find_byte(text[after_br + 1..], ')') catch {
+        close_pr := strings.find_byte(text[after_br + 1..], ')') catch {
           strings.push_byte(&b, text[i])
           i += 1
           continue
         }
         url := text[after_br + 1..after_br + 1 + close_pr]
-        if bytes.starts_with(url, "t3-context://") {
+        if strings.starts_with(url, "t3-context://") {
           i = after_br + 1 + close_pr + 1
           // Skip a single trailing newline left behind by the stripped placeholder
           if i < text.len && text[i] == '\r' { i += 1 }
@@ -158,10 +157,10 @@ fn strip_t3_context_images(arena: *mem.Arena, text: []const u8) []const u8 {
     strings.push_byte(&b, text[i])
     i += 1
   }
-  return bytes.trim(strings.bytes(&b))
+  return strings.trim(strings.text(&b))
 }
 
-fn extract_t3_attachment_markers(arena: *mem.Arena, home: []const u8, attachments_json: []const u8) []const u8 {
+fn extract_t3_attachment_markers(arena: *mem.Arena, home: str, attachments_json: str) str {
   if home.len == 0 || attachments_json.len < 4 { return "" }
   arr := json.parse(arena, attachments_json) catch { return "" }
   if !json.is_array(arr) { return "" }
@@ -169,7 +168,7 @@ fn extract_t3_attachment_markers(arena: *mem.Arena, home: []const u8, attachment
   if n == 0 { return "" }
 
   b := strings.make_builder(arena, 256)
-  exts: [6][]const u8 = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
+  exts: [6]str = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
   for i in 0..n {
     item := json.at(arr, i)
     if !json.is_object(item) { continue }
@@ -178,12 +177,12 @@ fn extract_t3_attachment_markers(arena: *mem.Arena, home: []const u8, attachment
     att_type := json_str(item, "type")
     att_mime := json_str(item, "mimeType")
     att_name := json_str(item, "name")
-    is_img := bytes.equal(att_type, "image") || bytes.starts_with(att_mime, "image/") || is_image_ext(att_name)
+    is_img := str_eq(att_type, "image") || strings.starts_with(att_mime, "image/") || is_image_ext(att_name)
     if !is_img { continue }
 
     pref_ext := image_ext_from_mime(att_mime)
-    src_path: []const u8 = ""
-    matched_ext: []const u8 = pref_ext
+    src_path: str = ""
+    matched_ext: str = pref_ext
     cand0 := strings.format(arena, "{}/.t3/userdata/attachments/{}{}", home, att_id, pref_ext)
     if fs.exists(cand0) {
       src_path = cand0
@@ -208,35 +207,35 @@ fn extract_t3_attachment_markers(arena: *mem.Arena, home: []const u8, attachment
     if disp_name.len == 0 { disp_name = strings.format(arena, "image{}", matched_ext) }
     strings.push_format(&b, "[Attached image \"{}\" saved at: .duet/uploads/{}]\n\n", disp_name, copied)
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
-fn rewrite_local_markdown_images(arena: *mem.Arena, text: []const u8) []const u8 {
-  if !bytes.contains(text, "![") { return text }
+fn rewrite_local_markdown_images(arena: *mem.Arena, text: str) str {
+  if !strings.contains(text, "![") { return text }
   b := strings.make_builder(arena, text.len + 64)
   changed := false
   i: usize = 0
   for i < text.len {
     if i + 2 < text.len && text[i] == '!' && text[i + 1] == '[' {
-      close_br := bytes.find_byte(text[i + 2..], ']') catch {
+      close_br := strings.find_byte(text[i + 2..], ']') catch {
         strings.push_byte(&b, text[i])
         i += 1
         continue
       }
       after_br := i + 2 + close_br + 1
       if after_br < text.len && text[after_br] == '(' {
-        close_pr := bytes.find_byte(text[after_br + 1..], ')') catch {
+        close_pr := strings.find_byte(text[after_br + 1..], ')') catch {
           strings.push_byte(&b, text[i])
           i += 1
           continue
         }
         alt := text[i + 2..i + 2 + close_br]
-        raw_url := bytes.trim(text[after_br + 1..after_br + 1 + close_pr])
+        raw_url := strings.trim(text[after_br + 1..after_br + 1 + close_pr])
         local_path := raw_url
-        if bytes.starts_with(local_path, "file://") {
+        if strings.starts_with(local_path, "file://") {
           local_path = local_path[7..]
         }
-        if bytes.starts_with(local_path, "/") && !bytes.starts_with(local_path, "/api/") && is_image_ext(local_path) {
+        if strings.starts_with(local_path, "/") && !strings.starts_with(local_path, "/api/") && is_image_ext(local_path) {
           h := fnv1a64_hex(arena, local_path)
           base := sanitize_upload_name(arena, path_basename(local_path))
           if base.len > 48 { base = base[base.len - 48..] }
@@ -255,10 +254,10 @@ fn rewrite_local_markdown_images(arena: *mem.Arena, text: []const u8) []const u8
     i += 1
   }
   if !changed { return text }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
-fn parse_uint_slice(s: []const u8) i64 {
+fn parse_uint_slice(s: str) i64 {
   v: i64 = 0
   for i in 0..s.len {
     ch := s[i]
@@ -269,7 +268,7 @@ fn parse_uint_slice(s: []const u8) i64 {
 }
 
 // Converts ISO-8601 UTC timestamp ("2026-12-13T17:27:00.123Z") to Unix milliseconds.
-fn parse_iso_ms(s: []const u8) i64 {
+fn parse_iso_ms(s: str) i64 {
   if s.len < 19 { return 0 }
   if s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
     return 0
@@ -309,7 +308,7 @@ fn parse_iso_ms(s: []const u8) i64 {
   return secs * 1000 + ms
 }
 
-fn map_external_provider(eng: *Engine, raw_provider: []const u8, raw_model: []const u8) []const u8 {
+fn map_external_provider(eng: *Engine, raw_provider: str, raw_model: str) str {
   if contains_ascii_ci(raw_provider, "claude") || contains_ascii_ci(raw_provider, "anthropic") || contains_ascii_ci(raw_model, "claude") {
     return "claude"
   }
@@ -328,76 +327,76 @@ fn map_external_provider(eng: *Engine, raw_provider: []const u8, raw_model: []co
   return "claude"
 }
 
-fn normalize_text_snippet(arena: *mem.Arena, raw: []const u8, max_len: usize) []const u8 {
-  trimmed := bytes.trim(raw)
+fn normalize_text_snippet(arena: *mem.Arena, raw: str, max_len: usize) str {
+  trimmed := strings.trim(raw)
   if trimmed.len == 0 { return "" }
   // Strip common XML-like injected wrapper blocks (<skill ...>...</skill>, <system-reminder>, etc.)
   s := trimmed
   for s.len > 0 {
-    if bytes.starts_with(s, "<skill") ||
-      bytes.starts_with(s, "<system-reminder") ||
-      bytes.starts_with(s, "<environment_context") ||
-      bytes.starts_with(s, "<permissions") ||
-      bytes.starts_with(s, "<skills_instructions") ||
-      bytes.starts_with(s, "<t3_code_instructions") ||
-      bytes.starts_with(s, "<t3_context") ||
-      bytes.starts_with(s, "<local-command-") ||
-      bytes.starts_with(s, "<command-name") ||
-      bytes.starts_with(s, "<command-message") ||
-      bytes.starts_with(s, "<command-args")
+    if strings.starts_with(s, "<skill") ||
+      strings.starts_with(s, "<system-reminder") ||
+      strings.starts_with(s, "<environment_context") ||
+      strings.starts_with(s, "<permissions") ||
+      strings.starts_with(s, "<skills_instructions") ||
+      strings.starts_with(s, "<t3_code_instructions") ||
+      strings.starts_with(s, "<t3_context") ||
+      strings.starts_with(s, "<local-command-") ||
+      strings.starts_with(s, "<command-name") ||
+      strings.starts_with(s, "<command-message") ||
+      strings.starts_with(s, "<command-args")
     {
-      close_idx := bytes.find(s, "</") catch s.len
+      close_idx := strings.find(s, "</") catch s.len
       if close_idx < s.len {
-        after := bytes.find_byte(s[close_idx..], '>') catch s.len
+        after := strings.find_byte(s[close_idx..], '>') catch s.len
         if close_idx + after < s.len {
-          s = bytes.trim(s[close_idx + after + 1..])
+          s = strings.trim(s[close_idx + after + 1..])
           continue
         }
       }
-      gt := bytes.find_byte(s, '>') catch s.len
+      gt := strings.find_byte(s, '>') catch s.len
       if gt < s.len {
-        s = bytes.trim(s[gt + 1..])
+        s = strings.trim(s[gt + 1..])
         continue
       }
     }
     break
   }
   if s.len == 0 { s = trimmed }
-  nl := bytes.find_byte(s, '\n') catch s.len
-  line := bytes.trim(s[..nl])
+  nl := strings.find_byte(s, '\n') catch s.len
+  line := strings.trim(s[..nl])
   if line.len == 0 { line = s }
   if line.len <= max_len { return strings.clone(arena, line) }
   cut := max_len
   for cut > max_len / 2 && line[cut] != ' ' { cut -= 1 }
   if cut <= max_len / 2 { cut = max_len }
-  return strings.format(arena, "{}…", bytes.trim(line[..cut]))
+  return strings.format(arena, "{}…", strings.trim(line[..cut]))
 }
 
-fn is_system_wrapper_only(raw: []const u8) bool {
-  s := bytes.trim(raw)
+fn is_system_wrapper_only(raw: str) bool {
+  s := strings.trim(raw)
   if s.len == 0 { return true }
-  return bytes.starts_with(s, "<environment_context") ||
-    bytes.starts_with(s, "<permissions") ||
-    bytes.starts_with(s, "<skills_instructions") ||
-    bytes.starts_with(s, "<collaboration_mode") ||
-    bytes.starts_with(s, "<INSTRUCTIONS") ||
-    bytes.starts_with(s, "<turn_aborted")
+  return strings.starts_with(s, "<environment_context") ||
+    strings.starts_with(s, "<permissions") ||
+    strings.starts_with(s, "<skills_instructions") ||
+    strings.starts_with(s, "<collaboration_mode") ||
+    strings.starts_with(s, "<INSTRUCTIONS") ||
+    strings.starts_with(s, "<turn_aborted")
 }
 
-fn strip_leading_wrapper_blocks(raw: []const u8) []const u8 {
-  s := bytes.trim(raw)
+fn strip_leading_wrapper_blocks(raw: str) str {
+  s := strings.trim(raw)
   for s.len > 0 {
-    if bytes.starts_with(s, "<t3_code_instructions") ||
-      bytes.starts_with(s, "<system-reminder") ||
-      bytes.starts_with(s, "<environment_context") ||
-      bytes.starts_with(s, "<permissions") ||
-      bytes.starts_with(s, "<skills_instructions")
+    if strings.starts_with(s, "<t3_code_instructions") ||
+      strings.starts_with(s, "<system-reminder") ||
+      strings.starts_with(s, "<environment_context") ||
+      strings.starts_with(s, "<permissions") ||
+      strings.starts_with(s, "<skills_instructions")
     {
-      close_idx := bytes.find(s, "</") catch s.len
+      close_idx := strings.find(s, "</") catch s.len
       if close_idx < s.len {
-        after := bytes.find_byte(s[close_idx..], '>') catch s.len
+        after := strings.find_byte(s[close_idx..], '>') catch s.len
         if close_idx + after < s.len {
-          s = bytes.trim(s[close_idx + after + 1..])
+          s = strings.trim(s[close_idx + after + 1..])
           continue
         }
       }
@@ -411,22 +410,22 @@ fn push_import_project(
   arena: *mem.Arena,
   out: []ImportProjectItem,
   count: *usize,
-  source: []const u8,
-  raw_name: []const u8,
-  raw_path: []const u8,
+  source: str,
+  raw_name: str,
+  raw_path: str,
 ) {
   if count.* >= out.len { return }
-  clean := trim_trailing_slash(bytes.trim(raw_path))
-  if clean.len == 0 || bytes.equal(clean, ".") || bytes.equal(clean, "/") { return }
+  clean := trim_trailing_slash(strings.trim(raw_path))
+  if clean.len == 0 || str_eq(clean, ".") || str_eq(clean, "/") { return }
   for i in 0..count.* {
-    if bytes.equal(out[i].source, source) && bytes.equal(out[i].path, clean) {
+    if str_eq(out[i].source, source) && str_eq(out[i].path, clean) {
       return
     }
   }
-  name := bytes.trim(raw_name)
+  name := strings.trim(raw_name)
   if name.len == 0 { name = path_basename(clean) }
   exists := fs.exists(clean)
-  vcs: []const u8 = ""
+  vcs: str = ""
   if exists { vcs = detect_dir_vcs(arena, clean) }
   out[count.*] = ImportProjectItem{
     source: source,
@@ -443,17 +442,17 @@ fn push_import_mcp(
   arena: *mem.Arena,
   out: []ImportMcpItem,
   count: *usize,
-  source: []const u8,
-  name: []const u8,
-  command: []const u8,
-  args: []const u8,
-  endpoint: []const u8,
-  scope: []const u8,
+  source: str,
+  name: str,
+  command: str,
+  args: str,
+  endpoint: str,
+  scope: str,
 ) {
   if count.* >= out.len || name.len == 0 { return }
   if command.len == 0 && endpoint.len == 0 { return }
   for i in 0..count.* {
-    if bytes.equal(out[i].source, source) && bytes.equal(out[i].name, name) {
+    if str_eq(out[i].source, source) && str_eq(out[i].name, name) {
       return
     }
   }
@@ -471,7 +470,7 @@ fn push_import_mcp(
   count.* += 1
 }
 
-fn join_json_string_array(arena: *mem.Arena, arr: *const json.Value) []const u8 {
+fn join_json_string_array(arena: *mem.Arena, arr: *const json.Value) str {
   if !json.is_array(arr) { return "" }
   n := json.count(arr)
   if n == 0 { return "" }
@@ -480,7 +479,7 @@ fn join_json_string_array(arena: *mem.Arena, arr: *const json.Value) []const u8 
     item := json.at(arr, i)
     if json.is_string(item) && item.text.len > 0 {
       if strings.len(&b) > 0 { strings.push(&b, " ") }
-      if bytes.contains(item.text, " ") {
+      if strings.contains(item.text, " ") {
         strings.push(&b, "\"")
         strings.push(&b, item.text)
         strings.push(&b, "\"")
@@ -489,15 +488,15 @@ fn join_json_string_array(arena: *mem.Arena, arr: *const json.Value) []const u8 
       }
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn extract_mcp_servers_from_object(
   eng: *Engine,
   arena: *mem.Arena,
   mcp_obj: *const json.Value,
-  source: []const u8,
-  scope: []const u8,
+  source: str,
+  scope: str,
   out: []ImportMcpItem,
   count: *usize,
 ) {
@@ -523,7 +522,7 @@ fn extract_mcp_servers_from_object(
                 strings.push(&b, it.text)
               }
             }
-            args_str = strings.bytes(&b)
+            args_str = strings.text(&b)
           }
         }
       }
@@ -539,13 +538,13 @@ fn extract_mcp_servers_from_object(
 fn extract_mcp_servers_from_json_file(
   eng: *Engine,
   arena: *mem.Arena,
-  path: []const u8,
-  source: []const u8,
+  path: str,
+  source: str,
   out: []ImportMcpItem,
   count: *usize,
 ) {
   if !fs.exists(path) { return }
-  raw := fs.read_all(arena, path, 2 * mem.MiB) catch { return }
+  raw := read_text_capped(arena, path, 2 * mem.MiB) catch { return }
   root := json.parse(arena, raw) catch { return }
   if !json.is_object(root) { return }
   extract_mcp_servers_from_object(eng, arena, json.object_get(root, "mcpServers"), source, "global", out, count)
@@ -574,7 +573,7 @@ fn extract_mcp_servers_from_json_file(
 // ============================================================
 // 1. T3 CODE SCANNER & IMPORTER (~/.t3/userdata/statev2.sqlite)
 // ============================================================
-fn t3_db_path(arena: *mem.Arena) []const u8 {
+fn t3_db_path(arena: *mem.Arena) str {
   home := home_dir(arena)
   if home.len == 0 { return "" }
   v2 := strings.format(arena, "{}/.t3/userdata/statev2.sqlite", home)
@@ -584,7 +583,7 @@ fn t3_db_path(arena: *mem.Arena) []const u8 {
   return ""
 }
 
-fn parse_t3_resume_session_id(arena: *mem.Arena, cursor_json: []const u8, fallback_sid: []const u8) []const u8 {
+fn parse_t3_resume_session_id(arena: *mem.Arena, cursor_json: str, fallback_sid: str) str {
   if cursor_json.len > 0 {
     root := json.parse(arena, cursor_json) catch { return fallback_sid }
     if json.is_object(root) {
@@ -599,7 +598,7 @@ fn parse_t3_resume_session_id(arena: *mem.Arena, cursor_json: []const u8, fallba
   return fallback_sid
 }
 
-fn parse_t3_model_name(arena: *mem.Arena, model_json: []const u8) []const u8 {
+fn parse_t3_model_name(arena: *mem.Arena, model_json: str) str {
   if model_json.len == 0 { return "" }
   root := json.parse(arena, model_json) catch { return "" }
   if !json.is_object(root) { return "" }
@@ -652,7 +651,7 @@ fn scan_t3_code(
 
   // Projects
   p_prep_ok := true
-  p_prep := sqlite.prepare(
+  p_prep := sq_prepare(
     db,
     "SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 64",
   ) catch {
@@ -664,8 +663,8 @@ fn scan_t3_code(
     defer sqlite.finalize(&stmt)
     sqlite.query(&stmt) catch {}
     for sqlite.next(&stmt) catch false {
-      title := sqlite.text(arena, &stmt, 0)
-      root := sqlite.text(arena, &stmt, 1)
+      title := sq_text(arena, &stmt, 0)
+      root := sq_text(arena, &stmt, 1)
       push_import_project(arena, projects, proj_count, "t3code", title, root)
     }
     sqlite.done(&stmt)
@@ -674,7 +673,7 @@ fn scan_t3_code(
   // Threads + sessions + message counts (latest 250).
   // Prefer T3 Code v2 live orchestration_v2_projection_threads, falling back to legacy v1 projection_threads.
   v2_ok := true
-  v2_prep := sqlite.prepare(
+  v2_prep := sq_prepare(
     db,
     `SELECT t.thread_id,
             t.title,
@@ -710,7 +709,7 @@ fn scan_t3_code(
   t_prep := v2_prep
   is_v2_schema := v2_ok
   if !v2_ok {
-    t_prep = sqlite.prepare(
+    t_prep = sq_prepare(
       db,
       `SELECT t.thread_id,
               t.title,
@@ -750,23 +749,23 @@ fn scan_t3_code(
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt) catch {}
   for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-    tid := sqlite.text(arena, &stmt, 0)
-    raw_title := sqlite.text(arena, &stmt, 1)
-    cwd := sqlite.text(arena, &stmt, 2)
-    proj_title := sqlite.text(arena, &stmt, 3)
-    prov_name := sqlite.text(arena, &stmt, 4)
-    model_raw := sqlite.text(arena, &stmt, 5)
-    cursor_json := sqlite.text(arena, &stmt, 6)
-    fallback_sid := sqlite.text(arena, &stmt, 7)
-    updated_str := sqlite.text(arena, &stmt, 8)
+    tid := sq_text(arena, &stmt, 0)
+    raw_title := sq_text(arena, &stmt, 1)
+    cwd := sq_text(arena, &stmt, 2)
+    proj_title := sq_text(arena, &stmt, 3)
+    prov_name := sq_text(arena, &stmt, 4)
+    model_raw := sq_text(arena, &stmt, 5)
+    cursor_json := sq_text(arena, &stmt, 6)
+    fallback_sid := sq_text(arena, &stmt, 7)
+    updated_str := sq_text(arena, &stmt, 8)
     msg_cnt := sqlite.integer(&stmt, 9)
-    settled_ov := sqlite.text(arena, &stmt, 10)
-    settled_at_str := sqlite.text(arena, &stmt, 11)
-    unsettled_at_str := sqlite.text(arena, &stmt, 12)
-    archived_at_str := sqlite.text(arena, &stmt, 13)
+    settled_ov := sq_text(arena, &stmt, 10)
+    settled_at_str := sq_text(arena, &stmt, 11)
+    unsettled_at_str := sq_text(arena, &stmt, 12)
+    archived_at_str := sq_text(arena, &stmt, 13)
     if msg_cnt <= 0 { continue }
 
-    is_settled := bytes.equal(settled_ov, "settled") ||
+    is_settled := str_eq(settled_ov, "settled") ||
       archived_at_str.len > 0 ||
       (settled_at_str.len > 0 && unsettled_at_str.len == 0)
 
@@ -774,11 +773,11 @@ fn scan_t3_code(
     if !is_v2_schema { model = parse_t3_model_name(arena, model_raw) }
     mapped_prov := map_external_provider(eng, prov_name, model)
     sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-    if bytes.equal(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+    if str_eq(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
       sid = ""
     }
     // Mark resumable for CLI providers that natively support resuming by session/conversation ID
-    resumable := sid.len > 0 && (bytes.equal(mapped_prov, "claude") || bytes.equal(mapped_prov, "codex") || bytes.equal(mapped_prov, "antigravity"))
+    resumable := sid.len > 0 && (str_eq(mapped_prov, "claude") || str_eq(mapped_prov, "codex") || str_eq(mapped_prov, "antigravity"))
     ext_ref := strings.format(arena, "t3code:{}", tid)
     already := has_imported_external_ref_db(eng, ext_ref, "")
 
@@ -821,15 +820,15 @@ fn scan_t3_code(
 }
 
 fn compute_t3_settled(
-  settled_ov: []const u8,
-  settled_at_str: []const u8,
-  unsettled_at_str: []const u8,
-  archived_at_str: []const u8,
-  deleted_at_str: []const u8,
+  settled_ov: str,
+  settled_at_str: str,
+  unsettled_at_str: str,
+  archived_at_str: str,
+  deleted_at_str: str,
 ) bool {
   if deleted_at_str.len > 0 || archived_at_str.len > 0 { return true }
-  if bytes.equal(settled_ov, "settled") { return true }
-  if bytes.equal(settled_ov, "active") || bytes.equal(settled_ov, "unsettled") { return false }
+  if str_eq(settled_ov, "settled") { return true }
+  if str_eq(settled_ov, "active") || str_eq(settled_ov, "unsettled") { return false }
   if settled_at_str.len == 0 { return false }
   if unsettled_at_str.len == 0 { return true }
   return parse_iso_ms(settled_at_str) > parse_iso_ms(unsettled_at_str)
@@ -839,31 +838,31 @@ fn load_t3_thread_turns_with_db(
   eng: *Engine,
   arena: *mem.Arena,
   db: sqlite.Database,
-  thread_id: []const u8,
-  out_title: *[]const u8,
-  out_cwd: *[]const u8,
-  out_provider: *[]const u8,
-  out_model: *[]const u8,
-  out_session_id: *[]const u8,
+  thread_id: str,
+  out_title: *str,
+  out_cwd: *str,
+  out_provider: *str,
+  out_model: *str,
+  out_session_id: *str,
   out_settled: *bool,
   out_settled_at: *i64,
 ) []ImportedTurn!io.IoErr {
   // Try T3 Code v2 orchestration_v2_projection_threads first, then fall back to legacy v1 projection_threads.
   found_v2 := false
-  raw_title: []const u8 = ""
-  cwd: []const u8 = "."
-  prov_name: []const u8 = ""
-  model_raw: []const u8 = ""
-  cursor_json: []const u8 = ""
-  fallback_sid: []const u8 = ""
-  settled_ov: []const u8 = ""
-  settled_at_str: []const u8 = ""
-  unsettled_at_str: []const u8 = ""
-  archived_at_str: []const u8 = ""
-  deleted_at_str: []const u8 = ""
+  raw_title: str = ""
+  cwd: str = "."
+  prov_name: str = ""
+  model_raw: str = ""
+  cursor_json: str = ""
+  fallback_sid: str = ""
+  settled_ov: str = ""
+  settled_at_str: str = ""
+  unsettled_at_str: str = ""
+  archived_at_str: str = ""
+  deleted_at_str: str = ""
 
   v2_prep_ok := true
-  v2_m_prep := sqlite.prepare(
+  v2_m_prep := sq_prepare(
     db,
     `SELECT t.title,
             COALESCE(p.workspace_root, '.'),
@@ -894,24 +893,24 @@ fn load_t3_thread_turns_with_db(
     if v2_q_ok {
       if sqlite.next(&v2_stmt) catch false {
         found_v2 = true
-        raw_title = sqlite.text(arena, &v2_stmt, 0)
-        cwd = sqlite.text(arena, &v2_stmt, 1)
-        prov_name = sqlite.text(arena, &v2_stmt, 2)
-        model_raw = sqlite.text(arena, &v2_stmt, 3)
-        cursor_json = sqlite.text(arena, &v2_stmt, 4)
-        fallback_sid = sqlite.text(arena, &v2_stmt, 5)
-        settled_ov = sqlite.text(arena, &v2_stmt, 6)
-        settled_at_str = sqlite.text(arena, &v2_stmt, 7)
-        unsettled_at_str = sqlite.text(arena, &v2_stmt, 8)
-        archived_at_str = sqlite.text(arena, &v2_stmt, 9)
-        deleted_at_str = sqlite.text(arena, &v2_stmt, 10)
+        raw_title = sq_text(arena, &v2_stmt, 0)
+        cwd = sq_text(arena, &v2_stmt, 1)
+        prov_name = sq_text(arena, &v2_stmt, 2)
+        model_raw = sq_text(arena, &v2_stmt, 3)
+        cursor_json = sq_text(arena, &v2_stmt, 4)
+        fallback_sid = sq_text(arena, &v2_stmt, 5)
+        settled_ov = sq_text(arena, &v2_stmt, 6)
+        settled_at_str = sq_text(arena, &v2_stmt, 7)
+        unsettled_at_str = sq_text(arena, &v2_stmt, 8)
+        archived_at_str = sq_text(arena, &v2_stmt, 9)
+        deleted_at_str = sq_text(arena, &v2_stmt, 10)
       }
       sqlite.done(&v2_stmt)
     }
   }
 
   if !found_v2 {
-    m_prep := try sqlite.prepare(
+    m_prep := try sq_prepare(
       db,
       `SELECT t.title,
               COALESCE(p.workspace_root, '.'),
@@ -937,17 +936,17 @@ fn load_t3_thread_turns_with_db(
       sqlite.done(&m_stmt)
       fail .NotFound
     }
-    raw_title = sqlite.text(arena, &m_stmt, 0)
-    cwd = sqlite.text(arena, &m_stmt, 1)
-    prov_name = sqlite.text(arena, &m_stmt, 2)
-    model_raw = sqlite.text(arena, &m_stmt, 3)
-    cursor_json = sqlite.text(arena, &m_stmt, 4)
-    fallback_sid = sqlite.text(arena, &m_stmt, 5)
-    settled_ov = sqlite.text(arena, &m_stmt, 6)
-    settled_at_str = sqlite.text(arena, &m_stmt, 7)
-    unsettled_at_str = sqlite.text(arena, &m_stmt, 8)
-    archived_at_str = sqlite.text(arena, &m_stmt, 9)
-    deleted_at_str = sqlite.text(arena, &m_stmt, 10)
+    raw_title = sq_text(arena, &m_stmt, 0)
+    cwd = sq_text(arena, &m_stmt, 1)
+    prov_name = sq_text(arena, &m_stmt, 2)
+    model_raw = sq_text(arena, &m_stmt, 3)
+    cursor_json = sq_text(arena, &m_stmt, 4)
+    fallback_sid = sq_text(arena, &m_stmt, 5)
+    settled_ov = sq_text(arena, &m_stmt, 6)
+    settled_at_str = sq_text(arena, &m_stmt, 7)
+    unsettled_at_str = sq_text(arena, &m_stmt, 8)
+    archived_at_str = sq_text(arena, &m_stmt, 9)
+    deleted_at_str = sq_text(arena, &m_stmt, 10)
     sqlite.done(&m_stmt)
   }
 
@@ -955,10 +954,10 @@ fn load_t3_thread_turns_with_db(
   if !found_v2 { model = parse_t3_model_name(arena, model_raw) }
   mapped_prov := map_external_provider(eng, prov_name, model)
   sid := parse_t3_resume_session_id(arena, cursor_json, fallback_sid)
-  if bytes.equal(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
+  if str_eq(mapped_prov, "antigravity") && !antigravity_cli_has_conversation(arena, sid) {
     sid = ""
   }
-  if !bytes.equal(mapped_prov, "claude") && !bytes.equal(mapped_prov, "codex") && !bytes.equal(mapped_prov, "antigravity") {
+  if !str_eq(mapped_prov, "claude") && !str_eq(mapped_prov, "codex") && !str_eq(mapped_prov, "antigravity") {
     sid = ""
   }
   out_title.* = normalize_text_snippet(arena, raw_title, 72)
@@ -976,7 +975,7 @@ fn load_t3_thread_turns_with_db(
   }
 
   // Most recent 160 messages in chronological order (keeps latest context & avoids unbounded bloat)
-  msg_sql: []const u8 = `SELECT role, text, created_at, attachments_json, run_id FROM (
+  msg_sql: str = `SELECT role, text, created_at, attachments_json, run_id FROM (
        SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, '' AS run_id, message_id
        FROM projection_thread_messages
        WHERE thread_id = ?1
@@ -999,7 +998,7 @@ fn load_t3_thread_turns_with_db(
      )
      ORDER BY created_at ASC, message_id ASC`
   }
-  q_prep := try sqlite.prepare(db, msg_sql)
+  q_prep := try sq_prepare(db, msg_sql)
   q_stmt := q_prep.statement
   defer sqlite.finalize(&q_stmt)
   try sqlite.query(&q_stmt, thread_id)
@@ -1013,34 +1012,34 @@ fn load_t3_thread_turns_with_db(
   cur_asst := strings.make_builder(arena, 256)
   cur_started: i64 = 0
   cur_finished: i64 = 0
-  cur_t3_run_id: []const u8 = ""
+  cur_t3_run_id: str = ""
 
   for sqlite.next(&q_stmt) catch false {
-    role := sqlite.text(arena, &q_stmt, 0)
-    raw_txt := sqlite.text(arena, &q_stmt, 1)
-    ts := parse_iso_ms(sqlite.text(arena, &q_stmt, 2))
-    att_json := sqlite.text(arena, &q_stmt, 3)
-    msg_run_id := sqlite.text(arena, &q_stmt, 4)
+    role := sq_text(arena, &q_stmt, 0)
+    raw_txt := sq_text(arena, &q_stmt, 1)
+    ts := parse_iso_ms(sq_text(arena, &q_stmt, 2))
+    att_json := sq_text(arena, &q_stmt, 3)
+    msg_run_id := sq_text(arena, &q_stmt, 4)
     txt := strip_leading_wrapper_blocks(raw_txt)
-    att_markers: []const u8 = ""
-    if bytes.equal(role, "user") {
+    att_markers: str = ""
+    if str_eq(role, "user") {
       txt = strip_t3_context_images(arena, txt)
       att_markers = extract_t3_attachment_markers(arena, home, att_json)
     }
     if txt.len == 0 && att_markers.len == 0 { continue }
 
-    if bytes.equal(role, "user") {
+    if str_eq(role, "user") {
       // T3 Code provider-native subagents write both a prompt message and a step:0:user
       // transcript message with identical text; skip consecutive duplicate user prompts.
-      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && bytes.equal(txt, strings.bytes(&cur_user)) {
+      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && str_eq(txt, strings.text(&cur_user)) {
         if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
         if ts > cur_finished { cur_finished = ts }
         continue
       }
       if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: strings.bytes(&cur_user),
-          assistant_text: strings.bytes(&cur_asst),
+          user_text: strings.text(&cur_user),
+          assistant_text: strings.text(&cur_asst),
           provider: mapped_prov,
           model: model,
           started_at: cur_started,
@@ -1061,7 +1060,7 @@ fn load_t3_thread_turns_with_db(
       if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
-    } else if bytes.equal(role, "assistant") {
+    } else if str_eq(role, "assistant") {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
       if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
@@ -1073,8 +1072,8 @@ fn load_t3_thread_turns_with_db(
 
   if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
     turns[t_cnt] = ImportedTurn{
-      user_text: strings.bytes(&cur_user),
-      assistant_text: strings.bytes(&cur_asst),
+      user_text: strings.text(&cur_user),
+      assistant_text: strings.text(&cur_asst),
       provider: mapped_prov,
       model: model,
       started_at: cur_started,
@@ -1089,7 +1088,7 @@ fn load_t3_thread_turns_with_db(
   if found_v2 && t_cnt > 0 {
     found_run_row := false
     r_ok := true
-    r_prep := sqlite.prepare(
+    r_prep := sq_prepare(
       db,
       `SELECT run_id, status, COALESCE(requested_at, '')
        FROM orchestration_v2_projection_runs
@@ -1108,12 +1107,12 @@ fn load_t3_thread_turns_with_db(
       if rq_ok {
         if sqlite.next(&r_stmt) catch false {
           found_run_row = true
-          latest_rid := sqlite.text(arena, &r_stmt, 0)
-          latest_st := sqlite.text(arena, &r_stmt, 1)
-          latest_req_ms := parse_iso_ms(sqlite.text(arena, &r_stmt, 2))
-          if bytes.equal(latest_st, "running") || bytes.equal(latest_st, "queued") {
+          latest_rid := sq_text(arena, &r_stmt, 0)
+          latest_st := sq_text(arena, &r_stmt, 1)
+          latest_req_ms := parse_iso_ms(sq_text(arena, &r_stmt, 2))
+          if str_eq(latest_st, "running") || str_eq(latest_st, "queued") {
             last_idx := t_cnt - 1
-            if turns[last_idx].t3_run_id.len == 0 || bytes.equal(turns[last_idx].t3_run_id, latest_rid) || turns[last_idx].assistant_text.len == 0 {
+            if turns[last_idx].t3_run_id.len == 0 || str_eq(turns[last_idx].t3_run_id, latest_rid) || turns[last_idx].assistant_text.len == 0 {
               turns[last_idx].t3_run_id = latest_rid
               turns[last_idx].is_running = true
               turns[last_idx].finished_at = 0
@@ -1141,7 +1140,7 @@ fn load_t3_thread_turns_with_db(
     }
     if !found_run_row {
       n_ok := true
-      n_prep := sqlite.prepare(
+      n_prep := sq_prepare(
         db,
         `SELECT COALESCE(n.status, ''), COALESCE(n.started_at, ''), COALESCE(n.completed_at, '')
          FROM orchestration_v2_projection_threads t
@@ -1160,11 +1159,11 @@ fn load_t3_thread_turns_with_db(
         sqlite.query(&n_stmt, thread_id) catch { nq_ok = false }
         if nq_ok {
           if sqlite.next(&n_stmt) catch false {
-            n_st := sqlite.text(arena, &n_stmt, 0)
-            n_start := parse_iso_ms(sqlite.text(arena, &n_stmt, 1))
-            n_done := parse_iso_ms(sqlite.text(arena, &n_stmt, 2))
+            n_st := sq_text(arena, &n_stmt, 0)
+            n_start := parse_iso_ms(sq_text(arena, &n_stmt, 1))
+            n_done := parse_iso_ms(sq_text(arena, &n_stmt, 2))
             last_idx := t_cnt - 1
-            if bytes.equal(n_st, "running") {
+            if str_eq(n_st, "running") {
               turns[last_idx].is_running = true
               turns[last_idx].finished_at = 0
               if n_start > 0 && turns[last_idx].started_at == 0 {
@@ -1184,7 +1183,7 @@ fn load_t3_thread_turns_with_db(
 
 // Stable imported turn step_id keyed by turn timestamp so sliding-window queries on
 // long (>240 message) threads never renumber existing turns or remount images/HTML cards.
-fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: usize) []const u8 {
+fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: usize) str {
   t := turns[idx]
   if t.started_at > 0 {
     dup: usize = 0
@@ -1199,7 +1198,7 @@ fn imported_turn_step_id(arena: *mem.Arena, turns: []const ImportedTurn, idx: us
   return strings.format(arena, "step-{}", idx + 1)
 }
 
-fn truncate_utf8_bytes(s: []const u8, max_bytes: usize) []const u8 {
+fn truncate_utf8_bytes(s: str, max_bytes: usize) str {
   if s.len <= max_bytes { return s }
   end := max_bytes
   // Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never slice mid-codepoint.
@@ -1209,17 +1208,59 @@ fn truncate_utf8_bytes(s: []const u8, max_bytes: usize) []const u8 {
   return s[..end]
 }
 
+fn extract_first_github_pr_url(arena: *mem.Arena, text: str) str {
+  needle := "https://github.com/"
+  pos: usize = 0
+  for pos < text.len {
+    rel := strings.find(text[pos..], needle) catch { return "" }
+    start := pos + rel
+    rest := text[start + needle.len..]
+    s1 := strings.find_byte(rest, '/') catch { return "" }
+    if s1 == 0 || s1 + 1 >= rest.len {
+      pos = start + needle.len
+      continue
+    }
+    after_owner := rest[s1 + 1..]
+    s2 := strings.find_byte(after_owner, '/') catch {
+      pos = start + needle.len
+      continue
+    }
+    if s2 == 0 || s2 + 6 >= after_owner.len {
+      pos = start + needle.len
+      continue
+    }
+    after_repo := after_owner[s2..]
+    if !strings.starts_with(after_repo, "/pull/") {
+      pos = start + needle.len
+      continue
+    }
+    digits := after_repo[6..]
+    d_len: usize = 0
+    for d_len < digits.len && digits[d_len] >= '0' && digits[d_len] <= '9' {
+      d_len += 1
+    }
+    if d_len > 0 {
+      owner := rest[..s1]
+      repo := after_owner[..s2]
+      num := digits[..d_len]
+      return strings.format(arena, "https://github.com/{}/{}/pull/{}", owner, repo, num)
+    }
+    pos = start + needle.len
+  }
+  return ""
+}
+
 fn load_t3_activities_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
-  thread_id: []const u8,
-  duet_run_id: []const u8,
+  thread_id: str,
+  duet_run_id: str,
   turns: []ImportedTurn,
 ) []EventRecord {
   empty: []EventRecord
   if turns.len == 0 { return empty }
   prep_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     db,
     `SELECT run_id, type, status,
             COALESCE(json_extract(payload_json, '$.startedAt'), updated_at, ''),
@@ -1257,18 +1298,18 @@ fn load_t3_activities_with_db(
   cnt: usize = 0
   earliest_turn_ts := turns[0].started_at
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
-    item_rid := sqlite.text(arena, &stmt, 0)
-    item_type := sqlite.text(arena, &stmt, 1)
-    item_status := sqlite.text(arena, &stmt, 2)
-    ts := parse_iso_ms(sqlite.text(arena, &stmt, 3))
-    p_text := bytes.trim(sqlite.text(arena, &stmt, 4))
-    p_title := bytes.trim(sqlite.text(arena, &stmt, 5))
-    p_input := bytes.trim(sqlite.text(arena, &stmt, 6))
-    p_tool := bytes.trim(sqlite.text(arena, &stmt, 7))
-    p_output := bytes.trim(sqlite.text(arena, &stmt, 8))
-    p_steps := bytes.trim(sqlite.text(arena, &stmt, 9))
-    p_query := bytes.trim(sqlite.text(arena, &stmt, 10))
-    p_path := bytes.trim(sqlite.text(arena, &stmt, 11))
+    item_rid := sq_text(arena, &stmt, 0)
+    item_type := sq_text(arena, &stmt, 1)
+    item_status := sq_text(arena, &stmt, 2)
+    ts := parse_iso_ms(sq_text(arena, &stmt, 3))
+    p_text := strings.trim(sq_text(arena, &stmt, 4))
+    p_title := strings.trim(sq_text(arena, &stmt, 5))
+    p_input := strings.trim(sq_text(arena, &stmt, 6))
+    p_tool := strings.trim(sq_text(arena, &stmt, 7))
+    p_output := strings.trim(sq_text(arena, &stmt, 8))
+    p_steps := strings.trim(sq_text(arena, &stmt, 9))
+    p_query := strings.trim(sq_text(arena, &stmt, 10))
+    p_path := strings.trim(sq_text(arena, &stmt, 11))
 
     // Match item's T3 run_id to one of our imported turns; if a turn spanned multiple
     // T3 runs (continuation/wakeup/subagent resume) or run_id is empty, fall back to
@@ -1278,7 +1319,7 @@ fn load_t3_activities_with_db(
       j := turns.len
       for j > 0 {
         j -= 1
-        if bytes.equal(turns[j].t3_run_id, item_rid) {
+        if str_eq(turns[j].t3_run_id, item_rid) {
           matched_idx = #cast(i64, j)
           break
         }
@@ -1300,12 +1341,12 @@ fn load_t3_activities_with_db(
     }
     if matched_idx < 0 { continue }
 
-    kind: []const u8 = "tool"
-    ev_text: []const u8 = ""
-    if bytes.equal(item_type, "reasoning") {
+    kind: str = "tool"
+    ev_text: str = ""
+    if str_eq(item_type, "reasoning") {
       kind = "thought"
       ev_text = truncate_utf8_bytes(p_text, 2400)
-    } else if bytes.equal(item_type, "command_execution") {
+    } else if str_eq(item_type, "command_execution") {
       kind = "command"
       if p_input.len > 0 {
         ev_text = p_input
@@ -1315,7 +1356,34 @@ fn load_t3_activities_with_db(
         ev_text = "Ran command"
       }
       ev_text = truncate_utf8_bytes(ev_text, 260)
-    } else if bytes.equal(item_type, "web_search") {
+      // If a command (e.g. `gh pr create`) printed a GitHub PR URL, also pin a pr_linked event to this exact turn
+      if cnt + 1 < out.len && strings.contains(p_output, "github.com/") && strings.contains(p_output, "/pull/") {
+        pr_u := extract_first_github_pr_url(arena, p_output)
+        if pr_u.len > 0 {
+          step_id_cmd := imported_turn_step_id(arena, turns, #cast(usize, matched_idx))
+          out[cnt] = EventRecord{
+            run_id: duet_run_id,
+            step_id: step_id_cmd,
+            kind: "pr_linked",
+            text: pr_u,
+            ts: ts,
+          }
+          cnt += 1
+        }
+      }
+    } else if str_eq(item_type, "dynamic_tool") &&
+      (strings.contains(p_tool, "link_pull_request") || strings.contains(p_tool, "pull_request_create")) &&
+      (strings.contains(p_output, "/pull/") || strings.contains(p_input, "/pull/")) {
+      pr_u := extract_first_github_pr_url(arena, p_output)
+      if pr_u.len == 0 { pr_u = extract_first_github_pr_url(arena, p_input) }
+      if pr_u.len > 0 {
+        kind = "pr_linked"
+        ev_text = pr_u
+      } else {
+        kind = "tool"
+        ev_text = p_tool
+      }
+    } else if str_eq(item_type, "web_search") {
       kind = "tool"
       if p_query.len > 0 {
         ev_text = strings.format(arena, "Search: {}", truncate_utf8_bytes(p_query, 200))
@@ -1326,7 +1394,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = "Web search"
       }
-    } else if bytes.equal(item_type, "file_change") {
+    } else if str_eq(item_type, "file_change") {
       kind = "tool"
       if p_path.len > 0 {
         ev_text = strings.format(arena, "Edit {}", truncate_utf8_bytes(p_path, 200))
@@ -1335,7 +1403,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = "Changed files"
       }
-    } else if bytes.equal(item_type, "dynamic_tool") && bytes.contains(p_tool, "html_render") && p_output.len > 0 {
+    } else if str_eq(item_type, "dynamic_tool") && strings.contains(p_tool, "html_render") && p_output.len > 0 {
       // Import T3 Code html_render attachments into native Duet interactive HTML cards
       out_val := json.parse(arena, p_output) catch nil
       hr := json.object_get(out_val, "htmlRender")
@@ -1372,7 +1440,7 @@ fn load_t3_activities_with_db(
         kind = "tool"
         ev_text = p_tool
       }
-    } else if bytes.equal(item_type, "todo_list") && p_steps.len > 2 {
+    } else if str_eq(item_type, "todo_list") && p_steps.len > 2 {
       kind = "tasks"
       ev_text = p_steps
     } else {
@@ -1384,7 +1452,7 @@ fn load_t3_activities_with_db(
       } else {
         ev_text = item_type
       }
-      if bytes.equal(item_status, "running") && !bytes.starts_with(ev_text, "Running") {
+      if str_eq(item_status, "running") && !strings.starts_with(ev_text, "Running") {
         ev_text = strings.format(arena, "{}…", ev_text)
       }
       ev_text = truncate_utf8_bytes(ev_text, 240)
@@ -1407,8 +1475,8 @@ fn load_t3_activities_with_db(
 fn load_t3_prompts_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
-  thread_id: []const u8,
-  duet_run_id: []const u8,
+  thread_id: str,
+  duet_run_id: str,
   turns: []ImportedTurn,
   out_has_pending: *bool,
 ) []RunPromptRecord {
@@ -1416,7 +1484,7 @@ fn load_t3_prompts_with_db(
   empty: []RunPromptRecord
   if turns.len == 0 { return empty }
   prep_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     db,
     `SELECT turn_item_id, run_id, type, status, started_at, completed_at,
             questions_json, ti_ans, rr_st, rr_ans, raw_title, raw_label, raw_reason
@@ -1459,22 +1527,22 @@ fn load_t3_prompts_with_db(
   out := mem.push_array<RunPromptRecord>(arena, 32)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
-    item_id := sqlite.text(arena, &stmt, 0)
-    item_rid := sqlite.text(arena, &stmt, 1)
-    item_type := sqlite.text(arena, &stmt, 2)
-    ti_st := sqlite.text(arena, &stmt, 3)
-    created_ms := parse_iso_ms(sqlite.text(arena, &stmt, 4))
-    completed_ms := parse_iso_ms(sqlite.text(arena, &stmt, 5))
-    q_json := bytes.trim(sqlite.text(arena, &stmt, 6))
-    ti_ans := bytes.trim(sqlite.text(arena, &stmt, 7))
-    rr_st := sqlite.text(arena, &stmt, 8)
-    rr_ans := bytes.trim(sqlite.text(arena, &stmt, 9))
-    raw_title := bytes.trim(sqlite.text(arena, &stmt, 10))
-    raw_label := bytes.trim(sqlite.text(arena, &stmt, 11))
-    raw_reason := bytes.trim(sqlite.text(arena, &stmt, 12))
+    item_id := sq_text(arena, &stmt, 0)
+    item_rid := sq_text(arena, &stmt, 1)
+    item_type := sq_text(arena, &stmt, 2)
+    ti_st := sq_text(arena, &stmt, 3)
+    created_ms := parse_iso_ms(sq_text(arena, &stmt, 4))
+    completed_ms := parse_iso_ms(sq_text(arena, &stmt, 5))
+    q_json := strings.trim(sq_text(arena, &stmt, 6))
+    ti_ans := strings.trim(sq_text(arena, &stmt, 7))
+    rr_st := sq_text(arena, &stmt, 8)
+    rr_ans := strings.trim(sq_text(arena, &stmt, 9))
+    raw_title := strings.trim(sq_text(arena, &stmt, 10))
+    raw_label := strings.trim(sq_text(arena, &stmt, 11))
+    raw_reason := strings.trim(sq_text(arena, &stmt, 12))
 
-    is_pending := bytes.equal(rr_st, "pending") || bytes.equal(ti_st, "waiting") || bytes.equal(ti_st, "pending")
-    is_dismissed := bytes.equal(rr_st, "cancelled") || bytes.equal(rr_st, "rejected") || bytes.equal(ti_st, "cancelled") || bytes.equal(ti_st, "failed")
+    is_pending := str_eq(rr_st, "pending") || str_eq(ti_st, "waiting") || str_eq(ti_st, "pending")
+    is_dismissed := str_eq(rr_st, "cancelled") || str_eq(rr_st, "rejected") || str_eq(ti_st, "cancelled") || str_eq(ti_st, "failed")
 
     // Map strictly to the turn that issued this prompt.
     // Only fall back to the latest turn for actively pending prompts so older historical
@@ -1484,7 +1552,7 @@ fn load_t3_prompts_with_db(
       j := turns.len
       for j > 0 {
         j -= 1
-        if bytes.equal(turns[j].t3_run_id, item_rid) {
+        if str_eq(turns[j].t3_run_id, item_rid) {
           matched_idx = #cast(i64, j)
           break
         }
@@ -1514,7 +1582,7 @@ fn load_t3_prompts_with_db(
     step_id := imported_turn_step_id(arena, turns, #cast(usize, matched_idx))
     pid := strings.format(arena, "t3prm_{}", fnv1a64_hex(arena, item_id))
 
-    status: []const u8 = "answered"
+    status: str = "answered"
     if is_pending {
       status = "pending"
       out_has_pending.* = true
@@ -1522,11 +1590,11 @@ fn load_t3_prompts_with_db(
       status = "dismissed"
     }
 
-    is_secret := bytes.equal(item_type, "secret_request")
-    spec_json: []const u8 = ""
-    resp_json: []const u8 = ""
+    is_secret := str_eq(item_type, "secret_request")
+    spec_json: str = ""
+    resp_json: str = ""
     title := raw_title
-    desc: []const u8 = ""
+    desc: str = ""
 
     if is_secret {
       if title.len == 0 { title = raw_label }
@@ -1534,7 +1602,7 @@ fn load_t3_prompts_with_db(
       desc = raw_reason
       q_esc := marshal_json_str(arena, title, `"Secret Input"`)
       spec_json = strings.format(arena, `{{"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{}}}]}}`, q_esc)
-      if bytes.equal(status, "answered") {
+      if str_eq(status, "answered") {
         resp_json = `{"redacted":true}`
       }
     } else {
@@ -1550,7 +1618,7 @@ fn load_t3_prompts_with_db(
 
     if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
     ans_ts := completed_ms
-    if bytes.equal(status, "pending") { ans_ts = 0 }
+    if str_eq(status, "pending") { ans_ts = 0 }
 
     out[cnt] = RunPromptRecord{
       id: pid,
@@ -1570,8 +1638,8 @@ fn load_t3_prompts_with_db(
   return out[..cnt]
 }
 
-fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: []const u8) i64 {
-  prep := sqlite.prepare(
+fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: str) i64 {
+  prep := sq_prepare(
     db,
     `SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
      WHERE thread_id = ?1
@@ -1593,7 +1661,7 @@ fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: []const u8) i6
 // ============================================================
 // 2. CLAUDE CODE SCANNER & IMPORTER (~/.claude, ~/.claude.json)
 // ============================================================
-fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) []const u8 {
+fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) str {
   if json.is_string(content) {
     return strings.clone(arena, content.text)
   }
@@ -1603,7 +1671,7 @@ fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) []
     for i in 0..n {
       item := json.at(content, i)
       t := json_str(item, "type")
-      if bytes.equal(t, "text") {
+      if str_eq(t, "text") {
         txt := json_str(item, "text")
         if txt.len > 0 {
           if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
@@ -1611,24 +1679,24 @@ fn extract_claude_content_text(arena: *mem.Arena, content: *const json.Value) []
         }
       }
     }
-    return strings.bytes(&b)
+    return strings.text(&b)
   }
   return ""
 }
 
 struct ClaudeSessionMeta {
   valid: bool,
-  session_id: []const u8,
-  cwd: []const u8,
-  title: []const u8,
-  model: []const u8,
+  session_id: str,
+  cwd: str,
+  title: str,
+  model: str,
   message_count: i64,
   updated_at: i64,
-  file_path: []const u8,
+  file_path: str,
 }
 
-fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSessionMeta {
-  raw := fs.read_all(arena, file_path, 2 * mem.MiB) catch {
+fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: str) ClaudeSessionMeta {
+  raw := read_text_capped(arena, file_path, 2 * mem.MiB) catch {
     return ClaudeSessionMeta{}
   }
   if raw.len == 0 { return ClaudeSessionMeta{} }
@@ -1636,17 +1704,17 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSes
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
 
-  sid: []const u8 = ""
-  cwd: []const u8 = ""
-  title: []const u8 = ""
-  model: []const u8 = ""
+  sid: str = ""
+  cwd: str = ""
+  title: str = ""
+  model: str = ""
   msg_cnt: i64 = 0
   last_ts: i64 = 0
 
   pos: usize = 0
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
-    line := bytes.trim(raw[pos..pos + nl])
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := strings.trim(raw[pos..pos + nl])
     pos = pos + nl + 1
     if line.len < 2 || line[0] != '{' { continue }
 
@@ -1669,7 +1737,7 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSes
     }
 
     typ := json_str(root, "type")
-    if bytes.equal(typ, "user") {
+    if str_eq(typ, "user") {
       msg := json.object_get(root, "message")
       txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
       clean := strip_leading_wrapper_blocks(txt)
@@ -1677,19 +1745,19 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSes
         msg_cnt += 1
         if title.len == 0 {
           cand := normalize_text_snippet(arena, clean, 72)
-          if cand.len > 0 && !bytes.starts_with(cand, "<") {
+          if cand.len > 0 && !strings.starts_with(cand, "<") {
             title = cand
           }
         }
       }
-    } else if bytes.equal(typ, "assistant") {
+    } else if str_eq(typ, "assistant") {
       msg := json.object_get(root, "message")
       m := json_str(msg, "model")
-      if m.len > 0 && !bytes.equal(m, "<synthetic>") {
+      if m.len > 0 && !str_eq(m, "<synthetic>") {
         model = strings.clone(arena, m)
       }
       txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
-      if bytes.trim(txt).len > 0 {
+      if strings.trim(txt).len > 0 {
         msg_cnt += 1
       }
     }
@@ -1699,7 +1767,7 @@ fn inspect_claude_jsonl_meta(arena: *mem.Arena, file_path: []const u8) ClaudeSes
     return ClaudeSessionMeta{}
   }
   // Skip internal T3 Code delegated subagent transcripts so they don't clutter top-level chats
-  if bytes.starts_with(title, "[T3 Code: the agent in T3 thread") {
+  if strings.starts_with(title, "[T3 Code: the agent in T3 thread") {
     return ClaudeSessionMeta{}
   }
   if title.len == 0 { title = "Claude Code Session" }
@@ -1748,7 +1816,7 @@ fn scan_claude_code(
   // MCP servers + projects from ~/.claude.json and ~/.claude/settings.json
   if fs.exists(claude_json) {
     extract_mcp_servers_from_json_file(eng, arena, claude_json, "claude", mcps, mcp_count)
-    raw: []const u8 = fs.read_all(arena, claude_json, 2 * mem.MiB) catch ""
+    raw: str = read_text_capped(arena, claude_json, 2 * mem.MiB) catch ""
     if raw.len > 0 {
       root := json.parse(arena, raw) catch nil
       if root != nil {
@@ -1781,8 +1849,8 @@ fn scan_claude_code(
       sub := strings.format(arena, "{}/{}", projects_dir, pdir.name)
       files := fs.list(arena, sub) catch empty_entries
       for f in files {
-        if f.kind != .File || !bytes.ends_with(f.name, ".jsonl") { continue }
-        if bytes.starts_with(f.name, "agent-") { continue }
+        if f.kind != .File || !strings.ends_with(f.name, ".jsonl") { continue }
+        if strings.starts_with(f.name, "agent-") { continue }
         full := strings.format(arena, "{}/{}", sub, f.name)
         meta := inspect_claude_jsonl_meta(arena, full)
         if !meta.valid { continue }
@@ -1861,10 +1929,10 @@ fn scan_claude_code(
   }
 }
 
-fn find_claude_session_file(arena: *mem.Arena, session_id: []const u8, hint_path: []const u8) []const u8 {
+fn find_claude_session_file(arena: *mem.Arena, session_id: str, hint_path: str) str {
   home := home_dir(arena)
   claude_root := strings.format(arena, "{}/.claude/projects", home)
-  if hint_path.len > 0 && bytes.starts_with(hint_path, claude_root) && !bytes.contains(hint_path, "..") && fs.exists(hint_path) {
+  if hint_path.len > 0 && strings.starts_with(hint_path, claude_root) && !strings.contains(hint_path, "..") && fs.exists(hint_path) {
     return hint_path
   }
   if !fs.exists(claude_root) { return "" }
@@ -1881,15 +1949,15 @@ fn find_claude_session_file(arena: *mem.Arena, session_id: []const u8, hint_path
 
 fn load_claude_thread_turns(
   arena: *mem.Arena,
-  session_id: []const u8,
-  hint_path: []const u8,
-  out_title: *[]const u8,
-  out_cwd: *[]const u8,
-  out_model: *[]const u8,
+  session_id: str,
+  hint_path: str,
+  out_title: *str,
+  out_cwd: *str,
+  out_model: *str,
 ) []ImportedTurn!io.IoErr {
   fpath := find_claude_session_file(arena, session_id, hint_path)
   if fpath.len == 0 { fail .NotFound }
-  raw := try fs.read_all(arena, fpath, 8 * mem.MiB)
+  raw := try read_text_capped(arena, fpath, 8 * mem.MiB)
 
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
@@ -1900,14 +1968,14 @@ fn load_claude_thread_turns(
   cur_asst := strings.make_builder(arena, 256)
   cur_started: i64 = 0
   cur_finished: i64 = 0
-  cwd: []const u8 = "."
-  title: []const u8 = ""
-  model: []const u8 = ""
+  cwd: str = "."
+  title: str = ""
+  model: str = ""
 
   pos: usize = 0
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
-    line := bytes.trim(raw[pos..pos + nl])
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := strings.trim(raw[pos..pos + nl])
     pos = pos + nl + 1
     if line.len < 2 || line[0] != '{' { continue }
 
@@ -1915,13 +1983,13 @@ fn load_claude_thread_turns(
     root := json.parse(scratch, line) catch { continue }
     if !json.is_object(root) { continue }
 
-    if bytes.equal(cwd, ".") {
+    if str_eq(cwd, ".") {
       cpath := json_str(root, "cwd")
       if cpath.len > 0 { cwd = strings.clone(arena, cpath) }
     }
     ts := parse_iso_ms(json_str(root, "timestamp"))
     typ := json_str(root, "type")
-    if bytes.equal(typ, "user") {
+    if str_eq(typ, "user") {
       msg := json.object_get(root, "message")
       raw_txt := extract_claude_content_text(scratch, json.object_get(msg, "content"))
       txt := strip_leading_wrapper_blocks(raw_txt)
@@ -1932,8 +2000,8 @@ fn load_claude_thread_turns(
       }
       if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: strings.bytes(&cur_user),
-          assistant_text: strings.bytes(&cur_asst),
+          user_text: strings.text(&cur_user),
+          assistant_text: strings.text(&cur_asst),
           provider: "claude",
           model: model,
           started_at: cur_started,
@@ -1949,13 +2017,13 @@ fn load_claude_thread_turns(
       strings.push(&cur_user, txt)
       if cur_started == 0 { cur_started = ts }
       cur_finished = ts
-    } else if bytes.equal(typ, "assistant") {
+    } else if str_eq(typ, "assistant") {
       msg := json.object_get(root, "message")
       m := json_str(msg, "model")
-      if m.len > 0 && !bytes.equal(m, "<synthetic>") {
+      if m.len > 0 && !str_eq(m, "<synthetic>") {
         model = strings.clone(arena, m)
       }
-      txt := bytes.trim(extract_claude_content_text(scratch, json.object_get(msg, "content")))
+      txt := strings.trim(extract_claude_content_text(scratch, json.object_get(msg, "content")))
       if txt.len == 0 { continue }
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
@@ -1966,8 +2034,8 @@ fn load_claude_thread_turns(
 
   if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
     turns[t_cnt] = ImportedTurn{
-      user_text: strings.bytes(&cur_user),
-      assistant_text: strings.bytes(&cur_asst),
+      user_text: strings.text(&cur_user),
+      assistant_text: strings.text(&cur_asst),
       provider: "claude",
       model: model,
       started_at: cur_started,
@@ -1985,7 +2053,7 @@ fn load_claude_thread_turns(
 // ============================================================
 // 3. CODEX SCANNER & IMPORTER (~/.codex/state_5.sqlite + config.toml)
 // ============================================================
-fn codex_db_path(arena: *mem.Arena) []const u8 {
+fn codex_db_path(arena: *mem.Arena) str {
   home := home_dir(arena)
   if home.len == 0 { return "" }
   dir := strings.format(arena, "{}/.codex", home)
@@ -1995,9 +2063,9 @@ fn codex_db_path(arena: *mem.Arena) []const u8 {
   if fs.exists(p5) { return p5 }
   empty_entries: []fs.DirectoryEntry
   entries := fs.list(arena, dir) catch empty_entries
-  best: []const u8 = ""
+  best: str = ""
   for e in entries {
-    if e.kind == .File && bytes.starts_with(e.name, "state_") && bytes.ends_with(e.name, ".sqlite") {
+    if e.kind == .File && strings.starts_with(e.name, "state_") && strings.ends_with(e.name, ".sqlite") {
       cand := strings.format(arena, "{}/{}", dir, e.name)
       if best.len == 0 || cand.len >= best.len { best = cand }
     }
@@ -2005,19 +2073,19 @@ fn codex_db_path(arena: *mem.Arena) []const u8 {
   return best
 }
 
-fn parse_toml_string_val(raw: []const u8) []const u8 {
-  t := bytes.trim(raw)
+fn parse_toml_string_val(raw: str) str {
+  t := strings.trim(raw)
   if t.len >= 2 && (t[0] == '"' || t[0] == '\'') && t[t.len - 1] == t[0] {
     return t[1..t.len - 1]
   }
   return t
 }
 
-fn parse_toml_args_array(arena: *mem.Arena, raw: []const u8) []const u8 {
-  t := bytes.trim(raw)
+fn parse_toml_args_array(arena: *mem.Arena, raw: str) str {
+  t := strings.trim(raw)
   if t.len < 2 || t[0] != '[' { return "" }
-  end := bytes.find_last_byte(t, ']') catch t.len
-  inner := bytes.trim(t[1..end])
+  end := strings.find_last_byte(t, ']') catch t.len
+  inner := strings.trim(t[1..end])
   if inner.len == 0 { return "" }
   b := strings.make_builder(arena, 256)
   pos: usize = 0
@@ -2035,37 +2103,37 @@ fn parse_toml_args_array(arena: *mem.Arena, raw: []const u8) []const u8 {
     } else {
       start := pos
       for pos < inner.len && inner[pos] != ',' { pos += 1 }
-      tok := bytes.trim(inner[start..pos])
+      tok := strings.trim(inner[start..pos])
       if tok.len > 0 {
         if strings.len(&b) > 0 { strings.push(&b, " ") }
         strings.push(&b, tok)
       }
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn parse_codex_config_toml(
   eng: *Engine,
   arena: *mem.Arena,
-  toml_path: []const u8,
+  toml_path: str,
   projects: []ImportProjectItem,
   proj_count: *usize,
   mcps: []ImportMcpItem,
   mcp_count: *usize,
 ) {
   if !fs.exists(toml_path) { return }
-  raw := fs.read_all(arena, toml_path, 512 * mem.KiB) catch { return }
+  raw := read_text_capped(arena, toml_path, 512 * mem.KiB) catch { return }
 
-  cur_mcp_name: []const u8 = ""
-  cur_mcp_cmd: []const u8 = ""
-  cur_mcp_args: []const u8 = ""
-  cur_mcp_url: []const u8 = ""
+  cur_mcp_name: str = ""
+  cur_mcp_cmd: str = ""
+  cur_mcp_args: str = ""
+  cur_mcp_url: str = ""
 
   pos: usize = 0
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
-    line := bytes.trim(raw[pos..pos + nl])
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := strings.trim(raw[pos..pos + nl])
     pos = pos + nl + 1
     if line.len == 0 || line[0] == '#' { continue }
 
@@ -2077,16 +2145,16 @@ fn parse_codex_config_toml(
         cur_mcp_args = ""
         cur_mcp_url = ""
       }
-      sec := bytes.trim(line[1..line.len - 1])
-      if bytes.starts_with(sec, "projects.") {
+      sec := strings.trim(line[1..line.len - 1])
+      if strings.starts_with(sec, "projects.") {
         p := parse_toml_string_val(sec[9..])
         if p.len > 0 && p[0] == '/' {
           push_import_project(arena, projects, proj_count, "codex", "", p)
         }
-      } else if bytes.starts_with(sec, "mcp_servers.") {
+      } else if strings.starts_with(sec, "mcp_servers.") {
         rest := sec[12..]
         // Ignore nested tables like [mcp_servers.foo.env]
-        if !bytes.contains(rest, ".") {
+        if !strings.contains(rest, ".") {
           cur_mcp_name = parse_toml_string_val(rest)
         }
       }
@@ -2094,15 +2162,15 @@ fn parse_codex_config_toml(
     }
 
     if cur_mcp_name.len > 0 {
-      eq := bytes.find_byte(line, '=') catch line.len
+      eq := strings.find_byte(line, '=') catch line.len
       if eq < line.len {
-        k := bytes.trim(line[..eq])
-        v := bytes.trim(line[eq + 1..])
-        if bytes.equal(k, "command") {
+        k := strings.trim(line[..eq])
+        v := strings.trim(line[eq + 1..])
+        if str_eq(k, "command") {
           cur_mcp_cmd = parse_toml_string_val(v)
-        } else if bytes.equal(k, "args") {
+        } else if str_eq(k, "args") {
           cur_mcp_args = parse_toml_args_array(arena, v)
-        } else if bytes.equal(k, "url") {
+        } else if str_eq(k, "url") {
           cur_mcp_url = parse_toml_string_val(v)
         }
       }
@@ -2151,7 +2219,7 @@ fn scan_codex(
     if db != nil {
       defer sqlite.close(db)
       prep_ok := true
-      prep := sqlite.prepare(
+      prep := sq_prepare(
         db,
         `SELECT id, title, cwd, COALESCE(rollout_path, ''), updated_at
          FROM threads
@@ -2170,10 +2238,10 @@ fn scan_codex(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt) catch {}
         for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-          tid := sqlite.text(arena, &stmt, 0)
-          raw_title := sqlite.text(arena, &stmt, 1)
-          cwd := sqlite.text(arena, &stmt, 2)
-          rollout := sqlite.text(arena, &stmt, 3)
+          tid := sq_text(arena, &stmt, 0)
+          raw_title := sq_text(arena, &stmt, 1)
+          cwd := sq_text(arena, &stmt, 2)
+          rollout := sq_text(arena, &stmt, 3)
           upd := sqlite.integer(&stmt, 4)
           if upd > 0 && upd < 100000000000 { upd = upd * 1000 }
           if cwd.len > 0 {
@@ -2218,7 +2286,7 @@ fn scan_codex(
   }
 }
 
-fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) []const u8 {
+fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) str {
   if json.is_string(content) { return strings.clone(arena, content.text) }
   if json.is_array(content) {
     b := strings.make_builder(arena, 256)
@@ -2226,7 +2294,7 @@ fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) []c
     for i in 0..n {
       item := json.at(content, i)
       t := json_str(item, "type")
-      if bytes.equal(t, "input_text") || bytes.equal(t, "output_text") || bytes.equal(t, "text") {
+      if str_eq(t, "input_text") || str_eq(t, "output_text") || str_eq(t, "text") {
         txt := json_str(item, "text")
         if txt.len > 0 {
           if strings.len(&b) > 0 { strings.push(&b, "\n\n") }
@@ -2234,29 +2302,29 @@ fn extract_codex_content_text(arena: *mem.Arena, content: *const json.Value) []c
         }
       }
     }
-    return strings.bytes(&b)
+    return strings.text(&b)
   }
   return ""
 }
 
 fn load_codex_thread_turns(
   arena: *mem.Arena,
-  thread_id: []const u8,
-  hint_rollout: []const u8,
-  out_title: *[]const u8,
-  out_cwd: *[]const u8,
+  thread_id: str,
+  hint_rollout: str,
+  out_title: *str,
+  out_cwd: *str,
 ) []ImportedTurn!io.IoErr {
   db_path := codex_db_path(arena)
   rollout := hint_rollout
-  cwd: []const u8 = "."
-  title: []const u8 = ""
+  cwd: str = "."
+  title: str = ""
 
   if db_path.len > 0 {
     db := open_external_sqlite_ro(db_path) catch nil
     if db != nil {
       defer sqlite.close(db)
       prep_ok := true
-      prep := sqlite.prepare(db, "SELECT title, cwd, COALESCE(rollout_path, '') FROM threads WHERE id = ?1 LIMIT 1") catch {
+      prep := sq_prepare(db, "SELECT title, cwd, COALESCE(rollout_path, '') FROM threads WHERE id = ?1 LIMIT 1") catch {
         prep_ok = false
         break sqlite.Prepared{}
       }
@@ -2265,10 +2333,10 @@ fn load_codex_thread_turns(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt, thread_id) catch {}
         if sqlite.next(&stmt) catch false {
-          title = normalize_text_snippet(arena, sqlite.text(arena, &stmt, 0), 72)
-          cpath := sqlite.text(arena, &stmt, 1)
+          title = normalize_text_snippet(arena, sq_text(arena, &stmt, 0), 72)
+          cpath := sq_text(arena, &stmt, 1)
           if cpath.len > 0 { cwd = cpath }
-          rpath := sqlite.text(arena, &stmt, 2)
+          rpath := sq_text(arena, &stmt, 2)
           if rpath.len > 0 { rollout = rpath }
         }
         sqlite.done(&stmt)
@@ -2281,8 +2349,8 @@ fn load_codex_thread_turns(
 
   home := home_dir(arena)
   codex_root := strings.format(arena, "{}/.codex/", home)
-  if rollout.len > 0 && bytes.starts_with(rollout, codex_root) && !bytes.contains(rollout, "..") && fs.exists(rollout) {
-    raw: []const u8 = fs.read_all(arena, rollout, 8 * mem.MiB) catch ""
+  if rollout.len > 0 && strings.starts_with(rollout, codex_root) && !strings.contains(rollout, "..") && fs.exists(rollout) {
+    raw: str = read_text_capped(arena, rollout, 8 * mem.MiB) catch ""
     if raw.len > 0 {
       scratch := mem.arena_alloc(0)
       defer mem.arena_release(scratch)
@@ -2293,8 +2361,8 @@ fn load_codex_thread_turns(
 
       pos: usize = 0
       for pos < raw.len {
-        nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
-        line := bytes.trim(raw[pos..pos + nl])
+        nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+        line := strings.trim(raw[pos..pos + nl])
         pos = pos + nl + 1
         if line.len < 2 || line[0] != '{' { continue }
 
@@ -2306,15 +2374,15 @@ fn load_codex_thread_turns(
         if !json.is_object(payload) { continue }
         ts := parse_iso_ms(json_str(root, "timestamp"))
 
-        if bytes.equal(typ, "response_item") && bytes.equal(json_str(payload, "type"), "message") {
+        if str_eq(typ, "response_item") && str_eq(json_str(payload, "type"), "message") {
           role := json_str(payload, "role")
-          txt := bytes.trim(extract_codex_content_text(scratch, json.object_get(payload, "content")))
+          txt := strings.trim(extract_codex_content_text(scratch, json.object_get(payload, "content")))
           if txt.len == 0 || is_system_wrapper_only(txt) { continue }
-          if bytes.equal(role, "user") {
+          if str_eq(role, "user") {
             if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
               turns[t_cnt] = ImportedTurn{
-                user_text: strings.bytes(&cur_user),
-                assistant_text: strings.bytes(&cur_asst),
+                user_text: strings.text(&cur_user),
+                assistant_text: strings.text(&cur_asst),
                 provider: "codex",
                 started_at: cur_ts,
                 finished_at: ts,
@@ -2327,21 +2395,21 @@ fn load_codex_thread_turns(
             if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
             strings.push(&cur_user, txt)
             if cur_ts == 0 { cur_ts = ts }
-          } else if bytes.equal(role, "assistant") {
+          } else if str_eq(role, "assistant") {
             if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
             strings.push(&cur_asst, txt)
             if cur_ts == 0 { cur_ts = ts }
           }
-        } else if bytes.equal(typ, "event_msg") {
+        } else if str_eq(typ, "event_msg") {
           etyp := json_str(payload, "type")
-          if bytes.equal(etyp, "agent_message") {
-            amsg := bytes.trim(json_str(payload, "message"))
+          if str_eq(etyp, "agent_message") {
+            amsg := strings.trim(json_str(payload, "message"))
             if amsg.len > 0 {
               if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
               strings.push(&cur_asst, amsg)
             }
-          } else if bytes.equal(etyp, "task_complete") {
-            last_msg := bytes.trim(json_str(payload, "last_agent_message"))
+          } else if str_eq(etyp, "task_complete") {
+            last_msg := strings.trim(json_str(payload, "last_agent_message"))
             if last_msg.len > 0 && strings.len(&cur_asst) == 0 {
               strings.push(&cur_asst, last_msg)
             }
@@ -2350,8 +2418,8 @@ fn load_codex_thread_turns(
       }
       if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: strings.bytes(&cur_user),
-          assistant_text: strings.bytes(&cur_asst),
+          user_text: strings.text(&cur_user),
+          assistant_text: strings.text(&cur_asst),
           provider: "codex",
           started_at: cur_ts,
           finished_at: cur_ts,
@@ -2379,7 +2447,7 @@ fn load_codex_thread_turns(
 // ============================================================
 // 4. OPENCODE SCANNER & IMPORTER (~/.local/share/opencode/opencode.db)
 // ============================================================
-fn strip_jsonc_line_comments(arena: *mem.Arena, raw: []const u8) []const u8 {
+fn strip_jsonc_line_comments(arena: *mem.Arena, raw: str) str {
   b := strings.make_builder(arena, 256)
   in_str := false
   esc := false
@@ -2411,7 +2479,7 @@ fn strip_jsonc_line_comments(arena: *mem.Arena, raw: []const u8) []const u8 {
     strings.push_byte(&b, ch)
     i += 1
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn scan_opencode(
@@ -2449,7 +2517,7 @@ fn scan_opencode(
   cfg_path := cfg_json
   if !fs.exists(cfg_path) { cfg_path = cfg_jsonc }
   if fs.exists(cfg_path) {
-    raw: []const u8 = fs.read_all(arena, cfg_path, 512 * mem.KiB) catch ""
+    raw: str = read_text_capped(arena, cfg_path, 512 * mem.KiB) catch ""
     if raw.len > 0 {
       cleaned := strip_jsonc_line_comments(arena, raw)
       root := json.parse(arena, cleaned) catch nil
@@ -2465,7 +2533,7 @@ fn scan_opencode(
     if db != nil {
       defer sqlite.close(db)
       p_ok := true
-      p_prep := sqlite.prepare(db, "SELECT COALESCE(name, ''), worktree FROM project ORDER BY time_updated DESC LIMIT 64") catch {
+      p_prep := sq_prepare(db, "SELECT COALESCE(name, ''), worktree FROM project ORDER BY time_updated DESC LIMIT 64") catch {
         p_ok = false
         break sqlite.Prepared{}
       }
@@ -2474,15 +2542,15 @@ fn scan_opencode(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt) catch {}
         for sqlite.next(&stmt) catch false {
-          pname := sqlite.text(arena, &stmt, 0)
-          wt := sqlite.text(arena, &stmt, 1)
+          pname := sq_text(arena, &stmt, 0)
+          wt := sq_text(arena, &stmt, 1)
           push_import_project(arena, projects, proj_count, "opencode", pname, wt)
         }
         sqlite.done(&stmt)
       }
 
       s_ok := true
-      s_prep := sqlite.prepare(
+      s_prep := sq_prepare(
         db,
         `SELECT s.id, s.title, s.directory, COALESCE(s.model, ''), s.time_updated,
                 (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS msg_cnt,
@@ -2500,10 +2568,10 @@ fn scan_opencode(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt) catch {}
         for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-          sid := sqlite.text(arena, &stmt, 0)
-          raw_title := sqlite.text(arena, &stmt, 1)
-          dir := sqlite.text(arena, &stmt, 2)
-          model := sqlite.text(arena, &stmt, 3)
+          sid := sq_text(arena, &stmt, 0)
+          raw_title := sq_text(arena, &stmt, 1)
+          dir := sq_text(arena, &stmt, 2)
+          model := sq_text(arena, &stmt, 3)
           upd := sqlite.integer(&stmt, 4)
           msg_cnt := sqlite.integer(&stmt, 5)
           t_arch := sqlite.integer(&stmt, 6)
@@ -2552,11 +2620,11 @@ fn scan_opencode(
 fn load_opencode_thread_turns(
   eng: *Engine,
   arena: *mem.Arena,
-  session_id: []const u8,
-  out_title: *[]const u8,
-  out_cwd: *[]const u8,
-  out_provider: *[]const u8,
-  out_model: *[]const u8,
+  session_id: str,
+  out_title: *str,
+  out_cwd: *str,
+  out_provider: *str,
+  out_model: *str,
   out_settled: *bool,
   out_settled_at: *i64,
 ) []ImportedTurn!io.IoErr {
@@ -2565,7 +2633,7 @@ fn load_opencode_thread_turns(
   db := try open_external_sqlite_ro(db_path)
   defer sqlite.close(db)
 
-  s_prep := try sqlite.prepare(db, "SELECT title, directory, COALESCE(model, ''), COALESCE(time_archived, 0) FROM session WHERE id = ?1 LIMIT 1")
+  s_prep := try sq_prepare(db, "SELECT title, directory, COALESCE(model, ''), COALESCE(time_archived, 0) FROM session WHERE id = ?1 LIMIT 1")
   s_stmt := s_prep.statement
   defer sqlite.finalize(&s_stmt)
   try sqlite.query(&s_stmt, session_id)
@@ -2573,9 +2641,9 @@ fn load_opencode_thread_turns(
     sqlite.done(&s_stmt)
     fail .NotFound
   }
-  title := normalize_text_snippet(arena, sqlite.text(arena, &s_stmt, 0), 72)
-  cwd := sqlite.text(arena, &s_stmt, 1)
-  model := sqlite.text(arena, &s_stmt, 2)
+  title := normalize_text_snippet(arena, sq_text(arena, &s_stmt, 0), 72)
+  cwd := sq_text(arena, &s_stmt, 1)
+  model := sq_text(arena, &s_stmt, 2)
   t_arch := sqlite.integer(&s_stmt, 3)
   sqlite.done(&s_stmt)
 
@@ -2587,7 +2655,7 @@ fn load_opencode_thread_turns(
   out_settled.* = t_arch > 0
   if t_arch > 0 { out_settled_at.* = t_arch }
 
-  q_prep := try sqlite.prepare(
+  q_prep := try sq_prepare(
     db,
     `SELECT m.data, p.data, m.time_created
      FROM message m
@@ -2611,24 +2679,24 @@ fn load_opencode_thread_turns(
 
   for sqlite.next(&q_stmt) catch false {
     mem.arena_reset(scratch)
-    m_raw := sqlite.text(scratch, &q_stmt, 0)
-    p_raw := sqlite.text(scratch, &q_stmt, 1)
+    m_raw := sq_text(scratch, &q_stmt, 0)
+    p_raw := sq_text(scratch, &q_stmt, 1)
     ts := sqlite.integer(&q_stmt, 2)
 
     m_obj := json.parse(scratch, m_raw) catch { continue }
     p_obj := json.parse(scratch, p_raw) catch { continue }
-    if !bytes.equal(json_str(p_obj, "type"), "text") { continue }
+    if !str_eq(json_str(p_obj, "type"), "text") { continue }
     syn := json.object_get(p_obj, "synthetic")
     if json.is_bool(syn) && syn.boolean { continue }
-    txt := bytes.trim(json_str(p_obj, "text"))
+    txt := strings.trim(json_str(p_obj, "text"))
     if txt.len == 0 { continue }
 
     role := json_str(m_obj, "role")
-    if bytes.equal(role, "user") {
+    if str_eq(role, "user") {
       if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: strings.bytes(&cur_user),
-          assistant_text: strings.bytes(&cur_asst),
+          user_text: strings.text(&cur_user),
+          assistant_text: strings.text(&cur_asst),
           provider: prov,
           model: model,
           started_at: cur_ts,
@@ -2642,7 +2710,7 @@ fn load_opencode_thread_turns(
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
       strings.push(&cur_user, txt)
       if cur_ts == 0 { cur_ts = ts }
-    } else if bytes.equal(role, "assistant") {
+    } else if str_eq(role, "assistant") {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
       if cur_ts == 0 { cur_ts = ts }
@@ -2652,8 +2720,8 @@ fn load_opencode_thread_turns(
 
   if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
     turns[t_cnt] = ImportedTurn{
-      user_text: strings.bytes(&cur_user),
-      assistant_text: strings.bytes(&cur_asst),
+      user_text: strings.text(&cur_user),
+      assistant_text: strings.text(&cur_asst),
       provider: prov,
       model: model,
       started_at: cur_ts,
@@ -2736,14 +2804,14 @@ fn scan_external_apps(eng: *Engine, arena: *mem.Arena) ImportScanResponse {
 fn create_imported_run_from_turns(
   eng: *Engine,
   arena: *mem.Arena,
-  source_label: []const u8,
-  external_ref: []const u8,
-  title: []const u8,
-  workspace: []const u8,
-  cwd: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  session_id: []const u8,
+  source_label: str,
+  external_ref: str,
+  title: str,
+  workspace: str,
+  cwd: str,
+  provider: str,
+  model: str,
+  session_id: str,
   turns: []ImportedTurn,
   activities: []EventRecord,
   emit_sse: bool,
@@ -2751,9 +2819,9 @@ fn create_imported_run_from_turns(
   settled_at: i64,
 ) ImportedRunInfo!io.IoErr {
   now := unix_ms()
-  ws := bytes.trim(workspace)
+  ws := strings.trim(workspace)
   if ws.len == 0 { ws = "home" }
-  run_cwd := bytes.trim(cwd)
+  run_cwd := strings.trim(cwd)
   if run_cwd.len == 0 { run_cwd = "." }
   prov := provider
   if prov.len == 0 { prov = eng.config.default_provider }
@@ -2764,7 +2832,7 @@ fn create_imported_run_from_turns(
   if turns.len > 0 && turns[0].user_text.len > 0 {
     first_prompt = turns[0].user_text
   }
-  run_title := bytes.trim(title)
+  run_title := strings.trim(title)
   if run_title.len == 0 {
     run_title = derive_auto_title(arena, first_prompt, "Imported Thread")
   }
@@ -2772,7 +2840,7 @@ fn create_imported_run_from_turns(
   step_cnt := turns.len
   if step_cnt == 0 { step_cnt = 1 }
   steps := mem.push_array<StepRecord>(arena, step_cnt)
-  empty_needs: [][]const u8
+  empty_needs: []str
 
   if turns.len == 0 {
     steps[0] = StepRecord{
@@ -2793,7 +2861,7 @@ fn create_imported_run_from_turns(
   } else {
     for t, i in turns {
       step_id := imported_turn_step_id(arena, turns, i)
-      step_title: []const u8 = "Agent"
+      step_title: str = "Agent"
       if i > 0 { step_title = "Reply" }
       sp := t.provider
       if sp.len == 0 { sp = prov }
@@ -2803,7 +2871,7 @@ fn create_imported_run_from_turns(
       if st_ts == 0 { st_ts = now }
       fn_ts := t.finished_at
       if fn_ts == 0 { fn_ts = st_ts }
-      st_status: []const u8 = "completed"
+      st_status: str = "completed"
       if t.is_running {
         st_status = "running"
         fn_ts = 0
@@ -2832,15 +2900,15 @@ fn create_imported_run_from_turns(
   if updated_ts == 0 { updated_ts = steps[step_cnt - 1].started_at }
   if updated_ts == 0 { updated_ts = now }
 
-  run_status: []const u8 = "completed"
+  run_status: str = "completed"
   run_finished := updated_ts
-  if steps[step_cnt - 1].status.len > 0 && bytes.equal(steps[step_cnt - 1].status, "running") {
+  if steps[step_cnt - 1].status.len > 0 && str_eq(steps[step_cnt - 1].status, "running") {
     run_status = "running"
     run_finished = 0
   }
 
   settled_ts: i64 = 0
-  settle_note: []const u8 = ""
+  settle_note: str = ""
   if settled {
     settled_ts = settled_at
     if settled_ts == 0 { settled_ts = updated_ts }
@@ -2888,7 +2956,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
   skipped_threads: usize = 0
   imported_mcps: usize = 0
   skipped_mcps: usize = 0
-  err_buf := mem.push_array<[]const u8>(arena, max_runs + req.mcps.len + 1)
+  err_buf := mem.push_array<str>(arena, max_runs + req.mcps.len + 1)
   err_cnt: usize = 0
 
   // Reuse a single scratch arena per imported thread so bulk imports stay low-memory,
@@ -2911,19 +2979,19 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       continue
     }
 
-    title: []const u8 = ""
-    cwd: []const u8 = "."
-    provider: []const u8 = ""
-    model: []const u8 = ""
-    session_id: []const u8 = ""
+    title: str = ""
+    cwd: str = "."
+    provider: str = ""
+    model: str = ""
+    session_id: str = ""
     settled := false
     settled_at: i64 = 0
-    source_label: []const u8 = sel.source
+    source_label: str = sel.source
     empty_turns: []ImportedTurn
     turns := empty_turns
     load_ok := false
 
-    if bytes.equal(sel.source, "t3code") {
+    if str_eq(sel.source, "t3code") {
       source_label = "T3 Code"
       if !t3_db_tried {
         t3_db_tried = true
@@ -2943,7 +3011,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
           break empty_turns
         }
       }
-    } else if bytes.equal(sel.source, "claude") {
+    } else if str_eq(sel.source, "claude") {
       source_label = "Claude Code"
       provider = "claude"
       session_id = sel.external_id
@@ -2952,7 +3020,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
         load_ok = false
         break empty_turns
       }
-    } else if bytes.equal(sel.source, "codex") {
+    } else if str_eq(sel.source, "codex") {
       source_label = "Codex"
       provider = "codex"
       session_id = sel.external_id
@@ -2961,7 +3029,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
         load_ok = false
         break empty_turns
       }
-    } else if bytes.equal(sel.source, "opencode") {
+    } else if str_eq(sel.source, "opencode") {
       source_label = "OpenCode"
       load_ok = true
       turns = load_opencode_thread_turns(eng, scratch, sel.external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
@@ -2978,7 +3046,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       continue
     }
 
-    ws := bytes.trim(sel.workspace)
+    ws := strings.trim(sel.workspace)
     if ws.len == 0 {
       ws = path_basename(cwd)
       if ws.len == 0 { ws = "home" }
@@ -2986,7 +3054,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
 
     empty_acts: []EventRecord
     acts := empty_acts
-    if bytes.equal(sel.source, "t3code") && t3_db_open {
+    if str_eq(sel.source, "t3code") && t3_db_open {
       acts = load_t3_activities_with_db(scratch, t3_db, sel.external_id, "", turns)
     }
 
@@ -3021,7 +3089,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       resumable: info.resumable,
       settled: info.settled,
     }
-    if bytes.equal(sel.source, "t3code") && t3_db_open {
+    if str_eq(sel.source, "t3code") && t3_db_open {
       has_p := false
       prms := load_t3_prompts_with_db(scratch, t3_db, sel.external_id, info.run_id, turns, &has_p)
       if prms.len > 0 {
@@ -3075,7 +3143,7 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
 // ============================================================
 // 6. GENERIC FILE / PASTE IMPORTER (MCP JSON, CHAT JSON, MARKDOWN)
 // ============================================================
-fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider: []const u8) []ImportedTurn {
+fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: str, provider: str) []ImportedTurn {
   turns := mem.push_array<ImportedTurn>(arena, 200)
   t_cnt: usize = 0
   cur_user := strings.make_builder(arena, 256)
@@ -3084,34 +3152,34 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
 
   pos: usize = 0
   for pos < raw.len {
-    nl := bytes.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
     line := raw[pos..pos + nl]
-    trimmed := bytes.trim(line)
+    trimmed := strings.trim(line)
     pos = pos + nl + 1
 
-    is_user_hdr := bytes.equal(trimmed, "## User") ||
-      bytes.equal(trimmed, "### User") ||
-      bytes.equal(trimmed, "## Prompt") ||
-      bytes.equal(trimmed, "### Prompt") ||
-      bytes.equal(trimmed, "## Human") ||
-      bytes.equal(trimmed, "**User:**") ||
-      bytes.equal(trimmed, "**You:**") ||
-      bytes.starts_with(trimmed, "User: ") ||
-      bytes.starts_with(trimmed, "You: ")
-    is_asst_hdr := bytes.equal(trimmed, "## Assistant") ||
-      bytes.equal(trimmed, "### Assistant") ||
-      bytes.equal(trimmed, "## Response") ||
-      bytes.equal(trimmed, "### Response") ||
-      bytes.equal(trimmed, "## Claude") ||
-      bytes.equal(trimmed, "## Agent") ||
-      bytes.equal(trimmed, "**Assistant:**") ||
-      bytes.starts_with(trimmed, "Assistant: ")
+    is_user_hdr := str_eq(trimmed, "## User") ||
+      str_eq(trimmed, "### User") ||
+      str_eq(trimmed, "## Prompt") ||
+      str_eq(trimmed, "### Prompt") ||
+      str_eq(trimmed, "## Human") ||
+      str_eq(trimmed, "**User:**") ||
+      str_eq(trimmed, "**You:**") ||
+      strings.starts_with(trimmed, "User: ") ||
+      strings.starts_with(trimmed, "You: ")
+    is_asst_hdr := str_eq(trimmed, "## Assistant") ||
+      str_eq(trimmed, "### Assistant") ||
+      str_eq(trimmed, "## Response") ||
+      str_eq(trimmed, "### Response") ||
+      str_eq(trimmed, "## Claude") ||
+      str_eq(trimmed, "## Agent") ||
+      str_eq(trimmed, "**Assistant:**") ||
+      strings.starts_with(trimmed, "Assistant: ")
 
     if is_user_hdr {
       if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: bytes.trim(strings.bytes(&cur_user)),
-          assistant_text: bytes.trim(strings.bytes(&cur_asst)),
+          user_text: strings.trim(strings.text(&cur_user)),
+          assistant_text: strings.trim(strings.text(&cur_asst)),
           provider: provider,
         }
         t_cnt += 1
@@ -3119,10 +3187,10 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
         cur_asst = strings.make_builder(arena, 256)
       }
       mode = 1
-      if bytes.starts_with(trimmed, "User: ") {
+      if strings.starts_with(trimmed, "User: ") {
         strings.push(&cur_user, trimmed[6..])
         strings.push(&cur_user, "\n")
-      } else if bytes.starts_with(trimmed, "You: ") {
+      } else if strings.starts_with(trimmed, "You: ") {
         strings.push(&cur_user, trimmed[5..])
         strings.push(&cur_user, "\n")
       }
@@ -3130,7 +3198,7 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
     }
     if is_asst_hdr {
       mode = 2
-      if bytes.starts_with(trimmed, "Assistant: ") {
+      if strings.starts_with(trimmed, "Assistant: ") {
         strings.push(&cur_asst, trimmed[11..])
         strings.push(&cur_asst, "\n")
       }
@@ -3148,8 +3216,8 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
 
   if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
     turns[t_cnt] = ImportedTurn{
-      user_text: bytes.trim(strings.bytes(&cur_user)),
-      assistant_text: bytes.trim(strings.bytes(&cur_asst)),
+      user_text: strings.trim(strings.text(&cur_user)),
+      assistant_text: strings.trim(strings.text(&cur_asst)),
       provider: provider,
     }
     t_cnt += 1
@@ -3157,7 +3225,7 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
 
   // Fallback: plain markdown document imported as a single context turn
   if t_cnt == 0 {
-    clean := bytes.trim(raw)
+    clean := strings.trim(raw)
     if clean.len > 0 {
       turns[0] = ImportedTurn{
         user_text: "Imported document",
@@ -3170,7 +3238,7 @@ fn parse_markdown_transcript_turns(arena: *mem.Arena, raw: []const u8, provider:
   return turns[..t_cnt]
 }
 
-fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider: []const u8) []ImportedTurn {
+fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider: str) []ImportedTurn {
   turns := mem.push_array<ImportedTurn>(arena, 200)
   t_cnt: usize = 0
   cur_user := strings.make_builder(arena, 256)
@@ -3184,14 +3252,14 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
     if role.len == 0 { role = json_str(item, "sender") }
     txt := extract_claude_content_text(arena, json.object_get(item, "content"))
     if txt.len == 0 { txt = json_str(item, "text") }
-    txt = bytes.trim(txt)
+    txt = strings.trim(txt)
     if txt.len == 0 { continue }
 
-    if bytes.equal(role, "user") || bytes.equal(role, "human") {
+    if str_eq(role, "user") || str_eq(role, "human") {
       if strings.len(&cur_asst) > 0 && t_cnt < turns.len {
         turns[t_cnt] = ImportedTurn{
-          user_text: strings.bytes(&cur_user),
-          assistant_text: strings.bytes(&cur_asst),
+          user_text: strings.text(&cur_user),
+          assistant_text: strings.text(&cur_asst),
           provider: provider,
         }
         t_cnt += 1
@@ -3200,7 +3268,7 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
       }
       if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
       strings.push(&cur_user, txt)
-    } else if bytes.equal(role, "assistant") || bytes.equal(role, "model") || bytes.equal(role, "bot") {
+    } else if str_eq(role, "assistant") || str_eq(role, "model") || str_eq(role, "bot") {
       if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
       strings.push(&cur_asst, txt)
     }
@@ -3208,8 +3276,8 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
 
   if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
     turns[t_cnt] = ImportedTurn{
-      user_text: strings.bytes(&cur_user),
-      assistant_text: strings.bytes(&cur_asst),
+      user_text: strings.text(&cur_user),
+      assistant_text: strings.text(&cur_asst),
       provider: provider,
     }
     t_cnt += 1
@@ -3218,24 +3286,24 @@ fn parse_json_messages_array(arena: *mem.Arena, arr: *const json.Value, provider
 }
 
 fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileRequest) ImportFileResponse {
-  content := bytes.trim(req.content)
+  content := strings.trim(req.content)
   if content.len == 0 {
     return ImportFileResponse{ ok: false, error: "File or pasted content is empty" }
   }
-  prov := bytes.trim(req.provider)
+  prov := strings.trim(req.provider)
   if prov.len == 0 { prov = eng.config.default_provider }
   if prov.len == 0 { prov = "claude" }
 
-  ws := bytes.trim(req.workspace)
+  ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "home" }
-  cwd := bytes.trim(req.cwd)
+  cwd := strings.trim(req.cwd)
   if cwd.len == 0 { cwd = "." }
 
   // Try parsing as JSON (supporting JSONC line comments too)
   cleaned_json := strip_jsonc_line_comments(arena, content)
   parsed_json := json.parse(arena, cleaned_json) catch nil
 
-  if parsed_json != nil && (bytes.equal(req.kind, "mcp") || bytes.equal(req.kind, "auto") || req.kind.len == 0) {
+  if parsed_json != nil && (str_eq(req.kind, "mcp") || str_eq(req.kind, "auto") || req.kind.len == 0) {
     if json.is_object(parsed_json) {
       mcp_node := json.object_get(parsed_json, "mcpServers")
       if !json.is_object(mcp_node) { mcp_node = json.object_get(parsed_json, "mcp") }
@@ -3271,13 +3339,13 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
         }
       }
     }
-    if bytes.equal(req.kind, "mcp") {
+    if str_eq(req.kind, "mcp") {
       return ImportFileResponse{ ok: false, error: `Expected JSON with an "mcpServers" or "mcp" object` }
     }
   }
 
   // Otherwise import as a chat thread (JSON messages, duet export, or Markdown transcript)
-  title := bytes.trim(req.title)
+  title := strings.trim(req.title)
   empty_turns: []ImportedTurn
   turns := empty_turns
 
@@ -3331,7 +3399,7 @@ fn import_from_file(eng: *Engine, arena: *mem.Arena, req: *const ImportFileReque
   if title.len == 0 && req.filename.len > 0 {
     // Strip extension from filename
     fname := path_basename(req.filename)
-    dot := bytes.find_last_byte(fname, '.') catch fname.len
+    dot := strings.find_last_byte(fname, '.') catch fname.len
     if dot > 0 { title = fname[..dot] } else { title = fname }
   }
   if title.len == 0 { title = "Imported Thread" }
@@ -3386,7 +3454,7 @@ g_t3_sig_cursor: usize = 0
 g_t3_db_stat_sig: u64 = 0
 g_t3_db_stat_count: usize = 0
 
-fn t3_db_files_stat_sig(arena: *mem.Arena, db_path: []const u8) u64 {
+fn t3_db_files_stat_sig(arena: *mem.Arena, db_path: str) u64 {
   if db_path.len == 0 { return 0 }
   h: u64 = 14695981039346656037
   has_meta := true
@@ -3416,8 +3484,8 @@ fn t3_db_files_stat_sig(arena: *mem.Arena, db_path: []const u8) u64 {
 fn imported_run_content_changed(
   eng: *Engine,
   arena: *mem.Arena,
-  run_id: []const u8,
-  run_status: []const u8,
+  run_id: str,
+  run_status: str,
   steps: []StepRecord,
   activities: []EventRecord,
 ) bool {
@@ -3426,21 +3494,21 @@ fn imported_run_content_changed(
     has_cur = false
     break RunRecord{}
   }
-  if has_cur && !bytes.equal(cur.status, run_status) { return true }
+  if has_cur && !str_eq(cur.status, run_status) { return true }
   existing_steps := get_run_steps(eng, arena, run_id)
   imp_cnt: usize = 0
   for es in existing_steps {
-    if bytes.starts_with(es.step_id, "step-") { imp_cnt += 1 }
+    if strings.starts_with(es.step_id, "step-") { imp_cnt += 1 }
   }
   if imp_cnt != steps.len { return true }
   cur_idx: usize = 0
   for es in existing_steps {
-    if !bytes.starts_with(es.step_id, "step-") { continue }
+    if !strings.starts_with(es.step_id, "step-") { continue }
     ns := steps[cur_idx]
-    if !bytes.equal(es.step_id, ns.step_id) ||
-       !bytes.equal(es.status, ns.status) ||
-       !bytes.equal(es.prompt, ns.prompt) ||
-       !bytes.equal(es.output, ns.output) {
+    if !str_eq(es.step_id, ns.step_id) ||
+       !str_eq(es.status, ns.status) ||
+       !str_eq(es.prompt, ns.prompt) ||
+       !str_eq(es.output, ns.output) {
       return true
     }
     cur_idx += 1
@@ -3450,33 +3518,33 @@ fn imported_run_content_changed(
   for i in 0..activities.len {
     oe := existing_evs[i]
     ne := activities[i]
-    if !bytes.equal(oe.step_id, ne.step_id) ||
-       !bytes.equal(oe.kind, ne.kind) ||
-       !bytes.equal(oe.text, ne.text) {
+    if !str_eq(oe.step_id, ne.step_id) ||
+       !str_eq(oe.kind, ne.kind) ||
+       !str_eq(oe.text, ne.text) {
       return true
     }
   }
   return false
 }
 
-fn t3_sig_matches(run_id: []const u8, sig: u64) bool {
+fn t3_sig_matches(run_id: str, sig: u64) bool {
   if sig == 0 || run_id.len == 0 || run_id.len > 64 { return false }
   sync.lock(&g_t3_sig_lock)
   defer sync.unlock(&g_t3_sig_lock)
   for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && bytes.equal(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len], run_id) {
+    if g_t3_sigs[i].used && str_eq(strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]), run_id) {
       return g_t3_sigs[i].sig == sig
     }
   }
   return false
 }
 
-fn t3_sig_store(run_id: []const u8, sig: u64) {
+fn t3_sig_store(run_id: str, sig: u64) {
   if sig == 0 || run_id.len == 0 || run_id.len > 64 { return }
   sync.lock(&g_t3_sig_lock)
   defer sync.unlock(&g_t3_sig_lock)
   for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && bytes.equal(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len], run_id) {
+    if g_t3_sigs[i].used && str_eq(strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]), run_id) {
       g_t3_sigs[i].sig = sig
       return
     }
@@ -3497,7 +3565,7 @@ fn fnv_mix_u64(h: u64, v: u64) u64 {
 fn t3_thread_latest_ms_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
-  thread_id: []const u8,
+  thread_id: str,
   out_running: *bool,
   out_settled: *bool,
   out_sig: *u64,
@@ -3506,7 +3574,7 @@ fn t3_thread_latest_ms_with_db(
   out_settled.* = false
   out_sig.* = 0
   v2_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     db,
     `SELECT COALESCE(t.updated_at, ''),
             COALESCE((SELECT m.updated_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC LIMIT 1), ''),
@@ -3542,24 +3610,24 @@ fn t3_thread_latest_ms_with_db(
     if q_ok {
       best: i64 = 0
       if sqlite.next(&stmt) catch false {
-        t0 := parse_iso_ms(sqlite.text(arena, &stmt, 0))
-        t1 := parse_iso_ms(sqlite.text(arena, &stmt, 1))
-        t2 := parse_iso_ms(sqlite.text(arena, &stmt, 2))
-        t3 := parse_iso_ms(sqlite.text(arena, &stmt, 3))
-        st := sqlite.text(arena, &stmt, 4)
+        t0 := parse_iso_ms(sq_text(arena, &stmt, 0))
+        t1 := parse_iso_ms(sq_text(arena, &stmt, 1))
+        t2 := parse_iso_ms(sq_text(arena, &stmt, 2))
+        t3 := parse_iso_ms(sq_text(arena, &stmt, 3))
+        st := sq_text(arena, &stmt, 4)
         msg_cnt := sqlite.integer(&stmt, 5)
         last_msg_len := sqlite.integer(&stmt, 6)
         last_ord := sqlite.integer(&stmt, 7)
         last_item_len := sqlite.integer(&stmt, 8)
         rr_pend := sqlite.integer(&stmt, 9)
         rr_tot := sqlite.integer(&stmt, 10)
-        s_ov := sqlite.text(arena, &stmt, 11)
-        s_at := sqlite.text(arena, &stmt, 12)
-        u_at := sqlite.text(arena, &stmt, 13)
-        a_at := sqlite.text(arena, &stmt, 14)
-        d_at := sqlite.text(arena, &stmt, 15)
+        s_ov := sq_text(arena, &stmt, 11)
+        s_at := sq_text(arena, &stmt, 12)
+        u_at := sq_text(arena, &stmt, 13)
+        a_at := sq_text(arena, &stmt, 14)
+        d_at := sq_text(arena, &stmt, 15)
         out_settled.* = compute_t3_settled(s_ov, s_at, u_at, a_at, d_at)
-        if bytes.equal(st, "running") || bytes.equal(st, "queued") || rr_pend > 0 {
+        if str_eq(st, "running") || str_eq(st, "queued") || rr_pend > 0 {
           out_running.* = true
         }
         best = t0
@@ -3583,7 +3651,7 @@ fn t3_thread_latest_ms_with_db(
     }
   }
   v1_ok := true
-  prep1 := sqlite.prepare(
+  prep1 := sq_prepare(
     db,
     `SELECT COALESCE(t.updated_at, ''),
             COALESCE((SELECT MAX(m.updated_at) FROM projection_thread_messages m WHERE m.thread_id = t.thread_id), ''),
@@ -3606,14 +3674,14 @@ fn t3_thread_latest_ms_with_db(
     if q_ok {
       best: i64 = 0
       if sqlite.next(&stmt1) catch false {
-        t0 := parse_iso_ms(sqlite.text(arena, &stmt1, 0))
-        t1 := parse_iso_ms(sqlite.text(arena, &stmt1, 1))
+        t0 := parse_iso_ms(sq_text(arena, &stmt1, 0))
+        t1 := parse_iso_ms(sq_text(arena, &stmt1, 1))
         out_settled.* = compute_t3_settled(
-          sqlite.text(arena, &stmt1, 2),
-          sqlite.text(arena, &stmt1, 3),
-          sqlite.text(arena, &stmt1, 4),
-          sqlite.text(arena, &stmt1, 5),
-          sqlite.text(arena, &stmt1, 6),
+          sq_text(arena, &stmt1, 2),
+          sq_text(arena, &stmt1, 3),
+          sq_text(arena, &stmt1, 4),
+          sq_text(arena, &stmt1, 5),
+          sq_text(arena, &stmt1, 6),
         )
         best = t0
         if t1 > best { best = t1 }
@@ -3628,7 +3696,7 @@ fn t3_thread_latest_ms_with_db(
 fn t3_subagents_rollup_with_db(
   arena: *mem.Arena,
   db: sqlite.Database,
-  parent_t3_id: []const u8,
+  parent_t3_id: str,
   out_count: *i64,
   out_running: *bool,
   out_sig: *u64,
@@ -3637,7 +3705,7 @@ fn t3_subagents_rollup_with_db(
   out_running.* = false
   out_sig.* = 0
   prep_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     db,
     `SELECT COUNT(*),
             COALESCE(MAX(c.updated_at), ''),
@@ -3672,7 +3740,7 @@ fn t3_subagents_rollup_with_db(
   defer sqlite.done(&stmt)
   if sqlite.next(&stmt) catch false {
     cnt := sqlite.integer(&stmt, 0)
-    max_ms := parse_iso_ms(sqlite.text(arena, &stmt, 1))
+    max_ms := parse_iso_ms(sq_text(arena, &stmt, 1))
     run_cnt := sqlite.integer(&stmt, 2)
     item_cnt := sqlite.integer(&stmt, 3)
     msg_cnt := sqlite.integer(&stmt, 4)
@@ -3693,23 +3761,23 @@ fn t3_subagents_rollup_with_db(
 }
 
 struct T3SubagentMeta {
-  thread_id: []const u8,
-  title: []const u8,
-  provider: []const u8,
-  model: []const u8,
+  thread_id: str,
+  title: str,
+  provider: str,
+  model: str,
   created_ms: i64,
   updated_ms: i64,
-  status: []const u8,
+  status: str,
   started_ms: i64,
   completed_ms: i64,
 }
 
-fn map_t3_subagent_status(run_st: []const u8, node_st: []const u8) []const u8 {
+fn map_t3_subagent_status(run_st: str, node_st: str) str {
   st := run_st
   if st.len == 0 { st = node_st }
-  if bytes.equal(st, "running") || bytes.equal(st, "queued") { return "running" }
-  if bytes.equal(st, "failed") || bytes.equal(st, "error") { return "failed" }
-  if bytes.equal(st, "cancelled") || bytes.equal(st, "interrupted") { return "cancelled" }
+  if str_eq(st, "running") || str_eq(st, "queued") { return "running" }
+  if str_eq(st, "failed") || str_eq(st, "error") { return "failed" }
+  if str_eq(st, "cancelled") || str_eq(st, "interrupted") { return "cancelled" }
   return "completed"
 }
 
@@ -3717,15 +3785,15 @@ fn sync_t3_subagents_for_parent(
   eng: *Engine,
   arena: *mem.Arena,
   db: sqlite.Database,
-  parent_t3_id: []const u8,
-  parent_duet_id: []const u8,
-  parent_workspace: []const u8,
-  parent_cwd: []const u8,
+  parent_t3_id: str,
+  parent_duet_id: str,
+  parent_workspace: str,
+  parent_cwd: str,
   force: bool,
 ) bool {
   if parent_t3_id.len == 0 || parent_duet_id.len == 0 { return false }
   prep_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     db,
     `SELECT c.thread_id,
             c.title,
@@ -3767,30 +3835,30 @@ fn sync_t3_subagents_for_parent(
     if !q_ok { return false }
     defer sqlite.done(&stmt)
     for (sqlite.next(&stmt) catch false) && cnt < list.len {
-      raw_title := sqlite.text(arena, &stmt, 1)
+      raw_title := sq_text(arena, &stmt, 1)
       t := normalize_text_snippet(arena, raw_title, 72)
       if t.len == 0 { t = "Subagent" }
-      run_st := sqlite.text(arena, &stmt, 6)
-      node_st := sqlite.text(arena, &stmt, 7)
+      run_st := sq_text(arena, &stmt, 6)
+      node_st := sq_text(arena, &stmt, 7)
       list[cnt] = T3SubagentMeta{
-        thread_id: sqlite.text(arena, &stmt, 0),
+        thread_id: sq_text(arena, &stmt, 0),
         title: t,
-        provider: sqlite.text(arena, &stmt, 2),
-        model: sqlite.text(arena, &stmt, 3),
-        created_ms: parse_iso_ms(sqlite.text(arena, &stmt, 4)),
-        updated_ms: parse_iso_ms(sqlite.text(arena, &stmt, 5)),
+        provider: sq_text(arena, &stmt, 2),
+        model: sq_text(arena, &stmt, 3),
+        created_ms: parse_iso_ms(sq_text(arena, &stmt, 4)),
+        updated_ms: parse_iso_ms(sq_text(arena, &stmt, 5)),
         status: map_t3_subagent_status(run_st, node_st),
-        started_ms: parse_iso_ms(sqlite.text(arena, &stmt, 8)),
-        completed_ms: parse_iso_ms(sqlite.text(arena, &stmt, 9)),
+        started_ms: parse_iso_ms(sq_text(arena, &stmt, 8)),
+        completed_ms: parse_iso_ms(sq_text(arena, &stmt, 9)),
       }
       cnt += 1
     }
   }
   if cnt == 0 { return false }
 
-  ws := bytes.trim(parent_workspace)
+  ws := strings.trim(parent_workspace)
   if ws.len == 0 { ws = "home" }
-  fallback_cwd := bytes.trim(parent_cwd)
+  fallback_cwd := strings.trim(parent_cwd)
   if fallback_cwd.len == 0 { fallback_cwd = "." }
 
   sub_arena := mem.arena_alloc(0)
@@ -3809,9 +3877,9 @@ fn sync_t3_subagents_for_parent(
     c_sig: u64 = 0
     c_latest_ms := t3_thread_latest_ms_with_db(sub_arena, db, meta.thread_id, &c_running, &c_src_settled, &c_sig)
     st_code: u64 = 1
-    if bytes.equal(meta.status, "running") { st_code = 2 }
-    else if bytes.equal(meta.status, "failed") { st_code = 3 }
-    else if bytes.equal(meta.status, "cancelled") { st_code = 4 }
+    if str_eq(meta.status, "running") { st_code = 2 }
+    else if str_eq(meta.status, "failed") { st_code = 3 }
+    else if str_eq(meta.status, "cancelled") { st_code = 4 }
     c_sig = fnv_mix_u64(c_sig, st_code)
     c_sig = fnv_mix_u64(c_sig, #cast(u64, meta.completed_ms))
 
@@ -3819,11 +3887,11 @@ fn sync_t3_subagents_for_parent(
       continue
     }
 
-    c_title: []const u8 = ""
-    c_cwd: []const u8 = "."
-    c_prov: []const u8 = ""
-    c_model: []const u8 = ""
-    c_sid: []const u8 = ""
+    c_title: str = ""
+    c_cwd: str = "."
+    c_prov: str = ""
+    c_model: str = ""
+    c_sid: str = ""
     c_settled := false
     c_settled_at: i64 = 0
     empty_turns: []ImportedTurn
@@ -3842,13 +3910,13 @@ fn sync_t3_subagents_for_parent(
     ) catch empty_turns
 
     if c_title.len == 0 { c_title = meta.title }
-    if c_cwd.len == 0 || bytes.equal(c_cwd, ".") { c_cwd = fallback_cwd }
+    if c_cwd.len == 0 || str_eq(c_cwd, ".") { c_cwd = fallback_cwd }
     if c_prov.len == 0 { c_prov = map_external_provider(eng, meta.provider, meta.model) }
     if c_prov.len == 0 { c_prov = eng.config.default_provider }
     if c_prov.len == 0 { c_prov = "antigravity" }
     if c_model.len == 0 { c_model = meta.model }
 
-    is_running := bytes.equal(meta.status, "running")
+    is_running := str_eq(meta.status, "running")
     start_ts := meta.started_ms
     if start_ts == 0 { start_ts = meta.created_ms }
     if start_ts == 0 { start_ts = now }
@@ -3873,7 +3941,7 @@ fn sync_t3_subagents_for_parent(
     step_cnt := turns.len
     if step_cnt == 0 { step_cnt = 1 }
     steps := mem.push_array<StepRecord>(sub_arena, step_cnt)
-    empty_needs: [][]const u8
+    empty_needs: []str
     if turns.len == 0 {
       steps[0] = StepRecord{
         run_id: target_id,
@@ -3893,7 +3961,7 @@ fn sync_t3_subagents_for_parent(
     } else {
       for t, ti in turns {
         step_id := imported_turn_step_id(sub_arena, turns, ti)
-        step_title: []const u8 = "Subagent"
+        step_title: str = "Subagent"
         if ti > 0 { step_title = "Reply" }
         sp := t.provider
         if sp.len == 0 { sp = c_prov }
@@ -3902,7 +3970,7 @@ fn sync_t3_subagents_for_parent(
         st_ts := t.started_at
         if st_ts == 0 { st_ts = start_ts }
         fn_ts := t.finished_at
-        st_status: []const u8 = "completed"
+        st_status: str = "completed"
         if ti == turns.len - 1 {
           st_status = meta.status
           if is_running {
@@ -3981,11 +4049,11 @@ fn sync_t3_subagents_for_parent(
 fn sync_imported_run_internal(
   eng: *Engine,
   arena: *mem.Arena,
-  run_id: []const u8,
-  ext_ref: []const u8,
-  parent_workspace: []const u8,
-  parent_cwd: []const u8,
-  existing_status: []const u8,
+  run_id: str,
+  ext_ref: str,
+  parent_workspace: str,
+  parent_cwd: str,
+  existing_status: str,
   existing_archived: bool,
   existing_updated: i64,
   t3_db: sqlite.Database,
@@ -3995,7 +4063,7 @@ fn sync_imported_run_internal(
   if has_local_running_child(eng, run_id) {
     return SyncRunResponse{ ok: true, changed: false, run_id: run_id, detail: "Skipped while running locally" }
   }
-  colon := bytes.find_byte(ext_ref, ':') catch {
+  colon := strings.find_byte(ext_ref, ':') catch {
     return SyncRunResponse{ ok: false, run_id: run_id, detail: "Not a syncable external thread" }
   }
   if colon == 0 || colon + 1 >= ext_ref.len {
@@ -4004,14 +4072,14 @@ fn sync_imported_run_internal(
   source := ext_ref[..colon]
   external_id := ext_ref[colon + 1..]
 
-  title: []const u8 = ""
-  cwd: []const u8 = "."
-  provider: []const u8 = ""
-  model: []const u8 = ""
-  session_id: []const u8 = ""
+  title: str = ""
+  cwd: str = "."
+  provider: str = ""
+  model: str = ""
+  session_id: str = ""
   settled := false
   settled_at: i64 = 0
-  source_label: []const u8 = source
+  source_label: str = source
   src_latest_ms: i64 = 0
   empty_turns: []ImportedTurn
   turns := empty_turns
@@ -4022,7 +4090,7 @@ fn sync_imported_run_internal(
   prompts_changed := false
   has_pending_prompt := false
 
-  if bytes.equal(source, "t3code") {
+  if str_eq(source, "t3code") {
     source_label = "T3 Code"
     local_db: sqlite.Database
     local_open := false
@@ -4082,13 +4150,13 @@ fn sync_imported_run_internal(
     }
     if sub_cnt > 0 {
       eff_cwd := cwd
-      if eff_cwd.len == 0 || bytes.equal(eff_cwd, ".") { eff_cwd = parent_cwd }
+      if eff_cwd.len == 0 || str_eq(eff_cwd, ".") { eff_cwd = parent_cwd }
       subagents_changed = sync_t3_subagents_for_parent(eng, arena, use_db, external_id, run_id, parent_workspace, eff_cwd, force)
     }
     if (load_ok || subagents_changed || prompts_changed) && src_sig != 0 {
       t3_sig_store(run_id, src_sig)
     }
-  } else if bytes.equal(source, "claude") {
+  } else if str_eq(source, "claude") {
     source_label = "Claude Code"
     provider = "claude"
     session_id = external_id
@@ -4097,7 +4165,7 @@ fn sync_imported_run_internal(
       load_ok = false
       break empty_turns
     }
-  } else if bytes.equal(source, "codex") {
+  } else if str_eq(source, "codex") {
     source_label = "Codex"
     provider = "codex"
     session_id = external_id
@@ -4106,7 +4174,7 @@ fn sync_imported_run_internal(
       load_ok = false
       break empty_turns
     }
-  } else if bytes.equal(source, "opencode") {
+  } else if str_eq(source, "opencode") {
     source_label = "OpenCode"
     load_ok = true
     turns = load_opencode_thread_turns(eng, arena, external_id, &title, &cwd, &provider, &model, &settled, &settled_at) catch {
@@ -4127,12 +4195,12 @@ fn sync_imported_run_internal(
   if prov.len == 0 { prov = "claude" }
 
   steps := mem.push_array<StepRecord>(arena, turns.len)
-  empty_needs: [][]const u8
+  empty_needs: []str
   latest_step_ts: i64 = src_latest_ms
   any_running := false
   for t, i in turns {
     step_id := imported_turn_step_id(arena, turns, i)
-    step_title: []const u8 = "Agent"
+    step_title: str = "Agent"
     if i > 0 { step_title = "Reply" }
     sp := t.provider
     if sp.len == 0 { sp = prov }
@@ -4141,7 +4209,7 @@ fn sync_imported_run_internal(
     st_ts := t.started_at
     if st_ts == 0 { st_ts = now }
     fn_ts := t.finished_at
-    st_status: []const u8 = "completed"
+    st_status: str = "completed"
     if t.is_running {
       st_status = "running"
       fn_ts = 0
@@ -4168,7 +4236,7 @@ fn sync_imported_run_internal(
     }
   }
   if latest_step_ts == 0 { latest_step_ts = now }
-  run_status: []const u8 = "completed"
+  run_status: str = "completed"
   if has_pending_prompt {
     run_status = "waiting_input"
   } else if any_running {
@@ -4177,7 +4245,7 @@ fn sync_imported_run_internal(
 
   // Sync external settle / unsettle state from T3 Code or OpenCode into Duet immediately.
   archive_changed := false
-  if (bytes.equal(source, "t3code") || bytes.equal(source, "opencode")) && settled != existing_archived {
+  if (str_eq(source, "t3code") || str_eq(source, "opencode")) && settled != existing_archived {
     if set_run_archived(eng, run_id, settled) {
       archive_changed = true
       if settled {
@@ -4238,12 +4306,12 @@ fn sync_imported_run_internal(
     return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
   }
   // Emit instant lifecycle SSE transition so Working / Home Live / rail badges update in 0ms.
-  if !bytes.equal(existing_status, run_status) {
-    if bytes.equal(run_status, "running") {
+  if !str_eq(existing_status, run_status) {
+    if str_eq(run_status, "running") {
       emit_event(eng, run_id, "", "run_started", source_label)
-    } else if bytes.equal(run_status, "waiting_input") {
+    } else if str_eq(run_status, "waiting_input") {
       emit_event(eng, run_id, "", "prompt_needed", source_label)
-    } else if bytes.equal(run_status, "completed") {
+    } else if str_eq(run_status, "completed") {
       emit_event(eng, run_id, "", "run_completed", source_label)
     }
   }
@@ -4258,7 +4326,7 @@ fn sync_imported_run_internal(
   }
 }
 
-fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, force: bool) SyncRunResponse {
+fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: str, force: bool) SyncRunResponse {
   run := get_run(eng, arena, run_id) catch {
     return SyncRunResponse{ ok: false, run_id: run_id, detail: "Thread not found" }
   }
@@ -4279,7 +4347,7 @@ fn sync_imported_run_by_id(eng: *Engine, arena: *mem.Arena, run_id: []const u8, 
 //     they appear in Duet's Working tab & Home Live strip within <1s without manual import.
 fn sync_t3_recent_threads_pass(eng: *Engine, arena: *mem.Arena, t3_db: sqlite.Database) usize {
   prep_ok := true
-  prep := sqlite.prepare(
+  prep := sq_prepare(
     t3_db,
     `SELECT t.thread_id,
             COALESCE(t.title, ''),
@@ -4319,26 +4387,26 @@ fn sync_t3_recent_threads_pass(eng: *Engine, arena: *mem.Arena, t3_db: sqlite.Da
 
   for sqlite.next(&stmt) catch false {
     mem.arena_reset(row_arena)
-    tid := sqlite.text(row_arena, &stmt, 0)
+    tid := sq_text(row_arena, &stmt, 0)
     if tid.len == 0 { continue }
-    raw_title := sqlite.text(row_arena, &stmt, 1)
-    cwd := sqlite.text(row_arena, &stmt, 2)
-    proj_title := sqlite.text(row_arena, &stmt, 3)
-    upd_ms := parse_iso_ms(sqlite.text(row_arena, &stmt, 4))
-    s_ov := sqlite.text(row_arena, &stmt, 5)
-    s_at := sqlite.text(row_arena, &stmt, 6)
-    u_at := sqlite.text(row_arena, &stmt, 7)
-    a_at := sqlite.text(row_arena, &stmt, 8)
-    d_at := sqlite.text(row_arena, &stmt, 9)
+    raw_title := sq_text(row_arena, &stmt, 1)
+    cwd := sq_text(row_arena, &stmt, 2)
+    proj_title := sq_text(row_arena, &stmt, 3)
+    upd_ms := parse_iso_ms(sq_text(row_arena, &stmt, 4))
+    s_ov := sq_text(row_arena, &stmt, 5)
+    s_at := sq_text(row_arena, &stmt, 6)
+    u_at := sq_text(row_arena, &stmt, 7)
+    a_at := sq_text(row_arena, &stmt, 8)
+    d_at := sq_text(row_arena, &stmt, 9)
     msg_cnt := sqlite.integer(&stmt, 10)
 
     is_settled := compute_t3_settled(s_ov, s_at, u_at, a_at, d_at)
     ext_ref := strings.format(row_arena, "t3code:{}", tid)
 
     ex_archived := false
-    ex_ws: []const u8 = ""
-    ex_cwd: []const u8 = "."
-    ex_status: []const u8 = ""
+    ex_ws: str = ""
+    ex_cwd: str = "."
+    ex_status: str = ""
     ex_upd: i64 = 0
     ex_id := find_run_sync_state_by_external_ref_db(
       eng,
@@ -4370,11 +4438,11 @@ fn sync_t3_recent_threads_pass(eng: *Engine, arena: *mem.Arena, t3_db: sqlite.Da
     if is_settled || msg_cnt <= 0 { continue }
     if upd_ms == 0 || now - upd_ms > 30 * 60 * 1000 { continue }
 
-    t_title: []const u8 = raw_title
-    t_cwd: []const u8 = cwd
-    t_prov: []const u8 = ""
-    t_model: []const u8 = ""
-    t_sid: []const u8 = ""
+    t_title: str = raw_title
+    t_cwd: str = cwd
+    t_prov: str = ""
+    t_model: str = ""
+    t_sid: str = ""
     t_settled := false
     t_settled_at: i64 = 0
     empty_turns: []ImportedTurn
@@ -4394,7 +4462,7 @@ fn sync_t3_recent_threads_pass(eng: *Engine, arena: *mem.Arena, t3_db: sqlite.Da
     if turns.len == 0 || t_settled { continue }
 
     ws_name := path_basename(t_cwd)
-    if ws_name.len == 0 { ws_name = bytes.trim(proj_title) }
+    if ws_name.len == 0 { ws_name = strings.trim(proj_title) }
     if ws_name.len == 0 { ws_name = "home" }
     acts := load_t3_activities_with_db(row_arena, t3_db, tid, "", turns)
     info := create_imported_run_from_turns(
@@ -4431,7 +4499,7 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
 
   t3_cand_count: usize = 0
   for c in candidates {
-    if bytes.starts_with(c.external_ref, "t3code:") { t3_cand_count += 1 }
+    if strings.starts_with(c.external_ref, "t3code:") { t3_cand_count += 1 }
   }
   t3_path := t3_db_path(arena)
   t3_stat_sig: u64 = 0
@@ -4476,9 +4544,9 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
   }
 
   for c in candidates {
-    is_t3 := bytes.starts_with(c.external_ref, "t3code:")
-    is_oc := bytes.starts_with(c.external_ref, "opencode:")
-    is_jsonl := bytes.starts_with(c.external_ref, "claude:") || bytes.starts_with(c.external_ref, "codex:")
+    is_t3 := strings.starts_with(c.external_ref, "t3code:")
+    is_oc := strings.starts_with(c.external_ref, "opencode:")
+    is_jsonl := strings.starts_with(c.external_ref, "claude:") || strings.starts_with(c.external_ref, "codex:")
     if !is_t3 && !is_oc && !is_jsonl { continue }
     if is_t3 && skip_t3 { continue }
     if is_jsonl && !include_jsonl && !force { continue }

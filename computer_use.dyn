@@ -4,7 +4,6 @@
 // - Window focus/close, app launch, Wayland/X11 clipboard, and pointer/keyboard drivers
 //   (ydotool, wtype, dotool, xdotool) with safety modes, emergency kill switch & audit log.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
@@ -14,33 +13,33 @@ use "std/fs"
 use "std/process"
 use "std/time"
 
-fn cu_resolve_abs_cwd(arena: *mem.Arena) []const u8 {
+fn cu_resolve_abs_cwd(arena: *mem.Arena) str {
   // Always prefer physical kernel CWD (`pwd -P`) because systemd sets WorkingDirectory
   // while leaving inherited `PWD` pointing at $HOME.
   pwd_bin := discover_binary(arena, "pwd")
   if pwd_bin.len > 0 {
-    argv: [2][]const u8 = [pwd_bin, "-P"]
-    cap := run_lab_cmd(arena, pwd_bin, argv[..], ".") catch { break process.Captured{} }
-    out := bytes.trim(cap.output)
-    if out.len > 0 && bytes.starts_with(out, "/") {
+    argv: [2]str = [pwd_bin, "-P"]
+    cap := run_lab_cmd(arena, pwd_bin, argv[..], ".") catch { break CmdCaptured{} }
+    out := strings.trim(cap.output)
+    if out.len > 0 && strings.starts_with(out, "/") {
       return trim_trailing_slash(out)
     }
   }
-  pwd := bytes.trim(process.environment_or(arena, "PWD", ""))
-  if pwd.len > 0 && bytes.starts_with(pwd, "/") {
+  pwd := strings.trim(process.environment_or(arena, "PWD", ""))
+  if pwd.len > 0 && strings.starts_with(pwd, "/") {
     return trim_trailing_slash(pwd)
   }
   return "."
 }
 
-fn cu_detect_screenshot_backend(arena: *mem.Arena) []const u8 {
+fn cu_detect_screenshot_backend(arena: *mem.Arena) str {
   if discover_binary(arena, "niri").len > 0 { return "niri" }
   if discover_binary(arena, "grim").len > 0 { return "grim" }
   if discover_binary(arena, "scrot").len > 0 { return "scrot" }
   return ""
 }
 
-fn cu_detect_input_backend(arena: *mem.Arena) []const u8 {
+fn cu_detect_input_backend(arena: *mem.Arena) str {
   has_ydotool := discover_binary(arena, "ydotool").len > 0
   has_wtype := discover_binary(arena, "wtype").len > 0
   has_dotool := discover_binary(arena, "dotool").len > 0
@@ -53,7 +52,7 @@ fn cu_detect_input_backend(arena: *mem.Arena) []const u8 {
   return ""
 }
 
-fn cu_detect_clipboard_backend(arena: *mem.Arena) []const u8 {
+fn cu_detect_clipboard_backend(arena: *mem.Arena) str {
   if discover_binary(arena, "wl-copy").len > 0 && discover_binary(arena, "wl-paste").len > 0 {
     return "wl-clipboard"
   }
@@ -72,11 +71,11 @@ fn cu_load_logs(eng: *Engine, arena: *mem.Arena) []ComputerActionLog {
 fn cu_append_log(
   eng: *Engine,
   arena: *mem.Arena,
-  action: []const u8,
-  target: []const u8,
+  action: str,
+  target: str,
   ok: bool,
-  detail: []const u8,
-  screenshot_url: []const u8,
+  detail: str,
+  screenshot_url: str,
 ) {
   existing := cu_load_logs(eng, arena)
   max_keep: usize = 24
@@ -104,7 +103,7 @@ fn cu_list_niri_outputs(arena: *mem.Arena) []ComputerOutputInfo {
   empty: []ComputerOutputInfo
   niri := discover_binary(arena, "niri")
   if niri.len == 0 { return empty }
-  argv: [4][]const u8 = [niri, "msg", "--json", "outputs"]
+  argv: [4]str = [niri, "msg", "--json", "outputs"]
   cap := run_lab_cmd(arena, niri, argv[..], ".") catch { return empty }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty }
   root := json.parse(arena, cap.output) catch { return empty }
@@ -139,7 +138,7 @@ fn cu_list_niri_windows(arena: *mem.Arena) []ComputerWindowInfo {
   empty: []ComputerWindowInfo
   niri := discover_binary(arena, "niri")
   if niri.len == 0 { return empty }
-  argv: [4][]const u8 = [niri, "msg", "--json", "windows"]
+  argv: [4]str = [niri, "msg", "--json", "windows"]
   cap := run_lab_cmd(arena, niri, argv[..], ".") catch { return empty }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty }
   root := json.parse(arena, cap.output) catch { return empty }
@@ -180,9 +179,9 @@ fn computer_get_status(eng: *Engine, arena: *mem.Arena) ComputerStatusResponse {
   ss_bk := cu_detect_screenshot_backend(arena)
   in_bk := cu_detect_input_backend(arena)
   cb_bk := cu_detect_clipboard_backend(arena)
-  hint: []const u8 = ""
+  hint: str = ""
   if in_bk.len == 0 {
-    if bytes.equal(sess, "wayland") {
+    if str_eq(sess, "wayland") {
       hint = "Install ydotool + wtype (e.g. `sudo pacman -S ydotool wtype && systemctl --user enable --now ydotool`) for synthetic mouse/keyboard control. Screenshots, window focus/close, app launch & clipboard already work natively via Niri."
     } else {
       hint = "Install xdotool for synthetic mouse/keyboard control."
@@ -190,7 +189,7 @@ fn computer_get_status(eng: *Engine, arena: *mem.Arena) ComputerStatusResponse {
   }
   mode := get_kv_setting_db(eng, arena, "computer.safety_mode")
   if mode.len == 0 { mode = "confirm" }
-  halted := bytes.equal(get_kv_setting_db(eng, arena, "computer.halted"), "1")
+  halted := str_eq(get_kv_setting_db(eng, arena, "computer.halted"), "1")
   return ComputerStatusResponse{
     ok: true,
     session_type: sess,
@@ -208,7 +207,7 @@ fn computer_get_status(eng: *Engine, arena: *mem.Arena) ComputerStatusResponse {
 }
 
 fn computer_set_safety(eng: *Engine, arena: *mem.Arena, req: *const ComputerSafetyRequest) ComputerStatusResponse {
-  if bytes.equal(req.safety_mode, "observe") || bytes.equal(req.safety_mode, "confirm") || bytes.equal(req.safety_mode, "auto") {
+  if str_eq(req.safety_mode, "observe") || str_eq(req.safety_mode, "confirm") || str_eq(req.safety_mode, "auto") {
     set_kv_setting_db(eng, "computer.safety_mode", req.safety_mode)
   }
   if req.halted {
@@ -227,14 +226,14 @@ fn computer_capture_screenshot(eng: *Engine, arena: *mem.Arena, req: *const Comp
   rel_path := strings.format(arena, ".duet/uploads/{}", fname)
   abs_cwd := cu_resolve_abs_cwd(arena)
   abs_path := strings.format(arena, "{}/{}", abs_cwd, rel_path)
-  target_label: []const u8 = "screen"
+  target_label: str = "screen"
 
   niri := discover_binary(arena, "niri")
   if niri.len > 0 {
     if req.window_id > 0 {
       target_label = strings.format(arena, "window:{}", req.window_id)
       wid_str := strings.format(arena, "{}", req.window_id)
-      argv: [10][]const u8 = [
+      argv: [10]str = [
         niri,
         "msg",
         "action",
@@ -246,14 +245,14 @@ fn computer_capture_screenshot(eng: *Engine, arena: *mem.Arena, req: *const Comp
         "--path",
         abs_path,
       ]
-      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break process.Captured{} }
+      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code != 0 {
         return ComputerScreenshotResponse{ ok: false, error: "niri screenshot-window failed" }
       }
     } else {
-      ptr_val: []const u8 = "true"
+      ptr_val: str = "true"
       if !req.show_pointer { ptr_val = "false" }
-      argv: [10][]const u8 = [
+      argv: [10]str = [
         niri,
         "msg",
         "action",
@@ -265,7 +264,7 @@ fn computer_capture_screenshot(eng: *Engine, arena: *mem.Arena, req: *const Comp
         "--path",
         abs_path,
       ]
-      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break process.Captured{} }
+      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code != 0 {
         return ComputerScreenshotResponse{ ok: false, error: "niri screenshot-screen failed" }
       }
@@ -281,16 +280,16 @@ fn computer_capture_screenshot(eng: *Engine, arena: *mem.Arena, req: *const Comp
   } else {
     grim := discover_binary(arena, "grim")
     if grim.len > 0 {
-      argv: [2][]const u8 = [grim, abs_path]
-      cap := run_lab_cmd(arena, grim, argv[..], ".") catch { break process.Captured{} }
+      argv: [2]str = [grim, abs_path]
+      cap := run_lab_cmd(arena, grim, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code != 0 {
         return ComputerScreenshotResponse{ ok: false, error: "grim screenshot failed" }
       }
     } else {
       scrot := discover_binary(arena, "scrot")
       if scrot.len > 0 {
-        argv: [2][]const u8 = [scrot, abs_path]
-        cap := run_lab_cmd(arena, scrot, argv[..], ".") catch { break process.Captured{} }
+        argv: [2]str = [scrot, abs_path]
+        cap := run_lab_cmd(arena, scrot, argv[..], ".") catch { break CmdCaptured{} }
         if cap.exit.code != 0 {
           return ComputerScreenshotResponse{ ok: false, error: "scrot screenshot failed" }
         }
@@ -315,7 +314,7 @@ fn computer_capture_screenshot(eng: *Engine, arena: *mem.Arena, req: *const Comp
 }
 
 fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const ComputerActionRequest) ComputerActionResponse {
-  if bytes.equal(get_kv_setting_db(eng, arena, "computer.halted"), "1") {
+  if str_eq(get_kv_setting_db(eng, arena, "computer.halted"), "1") {
     return ComputerActionResponse{
       ok: false,
       action: req.action,
@@ -323,7 +322,7 @@ fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const Computer
     }
   }
   mode := get_kv_setting_db(eng, arena, "computer.safety_mode")
-  if bytes.equal(mode, "observe") && !bytes.equal(req.action, "clipboard_get") {
+  if str_eq(mode, "observe") && !str_eq(req.action, "clipboard_get") {
     return ComputerActionResponse{
       ok: false,
       action: req.action,
@@ -333,57 +332,57 @@ fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const Computer
 
   act := req.action
   ok := false
-  detail: []const u8 = ""
-  output: []const u8 = ""
-  err_msg: []const u8 = ""
-  target: []const u8 = ""
+  detail: str = ""
+  output: str = ""
+  err_msg: str = ""
+  target: str = ""
 
-  if bytes.equal(act, "focus_window") {
+  if str_eq(act, "focus_window") {
     niri := discover_binary(arena, "niri")
     if niri.len == 0 || req.window_id <= 0 {
       err_msg = "niri and a valid window_id are required"
     } else {
       wid := strings.format(arena, "{}", req.window_id)
       target = strings.format(arena, "window:{}", req.window_id)
-      argv: [6][]const u8 = [niri, "msg", "action", "focus-window", "--id", wid]
-      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break process.Captured{} }
+      argv: [6]str = [niri, "msg", "action", "focus-window", "--id", wid]
+      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Focused window {}", req.window_id) }
       else { err_msg = "Failed focusing window" }
     }
-  } else if bytes.equal(act, "close_window") {
+  } else if str_eq(act, "close_window") {
     niri := discover_binary(arena, "niri")
     if niri.len == 0 || req.window_id <= 0 {
       err_msg = "niri and a valid window_id are required"
     } else {
       wid := strings.format(arena, "{}", req.window_id)
       target = strings.format(arena, "window:{}", req.window_id)
-      argv: [6][]const u8 = [niri, "msg", "action", "close-window", "--id", wid]
-      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break process.Captured{} }
+      argv: [6]str = [niri, "msg", "action", "close-window", "--id", wid]
+      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Closed window {}", req.window_id) }
       else { err_msg = "Failed closing window" }
     }
-  } else if bytes.equal(act, "launch_app") {
+  } else if str_eq(act, "launch_app") {
     niri := discover_binary(arena, "niri")
-    cmd := bytes.trim(req.text)
+    cmd := strings.trim(req.text)
     if niri.len == 0 || cmd.len == 0 {
       err_msg = "niri and a command/app name are required"
     } else {
       target = cmd
       sh := discover_binary(arena, "sh")
-      argv: [8][]const u8 = [niri, "msg", "action", "spawn", "--", sh, "-lc", cmd]
-      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break process.Captured{} }
+      argv: [8]str = [niri, "msg", "action", "spawn", "--", sh, "-lc", cmd]
+      cap := run_lab_cmd(arena, niri, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Launched {}", cmd) }
       else { err_msg = "Failed launching app" }
     }
-  } else if bytes.equal(act, "clipboard_get") {
+  } else if str_eq(act, "clipboard_get") {
     wlp := discover_binary(arena, "wl-paste")
     target = "clipboard"
     if wlp.len > 0 {
-      argv: [2][]const u8 = [wlp, "--no-newline"]
-      cap := run_lab_cmd(arena, wlp, argv[..], ".") catch { break process.Captured{} }
+      argv: [2]str = [wlp, "--no-newline"]
+      cap := run_lab_cmd(arena, wlp, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       output = cap.output
       if ok { detail = strings.format(arena, "Read {} bytes from clipboard", output.len) }
@@ -391,58 +390,58 @@ fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const Computer
     } else {
       err_msg = "wl-paste not installed"
     }
-  } else if bytes.equal(act, "clipboard_set") {
+  } else if str_eq(act, "clipboard_set") {
     wlc := discover_binary(arena, "wl-copy")
     target = "clipboard"
     if wlc.len > 0 {
-      argv: [3][]const u8 = [wlc, "--", req.text]
-      cap := run_lab_cmd(arena, wlc, argv[..], ".") catch { break process.Captured{} }
+      argv: [3]str = [wlc, "--", req.text]
+      cap := run_lab_cmd(arena, wlc, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Copied {} bytes to clipboard", req.text.len) }
       else { err_msg = "wl-copy failed" }
     } else {
       err_msg = "wl-copy not installed"
     }
-  } else if bytes.equal(act, "click") || bytes.equal(act, "double_click") || bytes.equal(act, "right_click") || bytes.equal(act, "move") {
+  } else if str_eq(act, "click") || str_eq(act, "double_click") || str_eq(act, "right_click") || str_eq(act, "move") {
     target = strings.format(arena, "({},{})", req.x, req.y)
     ydo := discover_binary(arena, "ydotool")
     xdo := discover_binary(arena, "xdotool")
     xs := strings.format(arena, "{}", req.x)
     ys := strings.format(arena, "{}", req.y)
     if ydo.len > 0 {
-      mv: [6][]const u8 = [ydo, "mousemove", "--absolute", "-x", xs, "-y"]
+      mv: [6]str = [ydo, "mousemove", "--absolute", "-x", xs, "-y"]
       // ydotool mousemove --absolute -x X -y Y
-      mv_full: [7][]const u8 = [ydo, "mousemove", "--absolute", "-x", xs, "-y", ys]
+      mv_full: [7]str = [ydo, "mousemove", "--absolute", "-x", xs, "-y", ys]
       _ = mv
-      cap_m := run_lab_cmd(arena, ydo, mv_full[..], ".") catch { break process.Captured{} }
+      cap_m := run_lab_cmd(arena, ydo, mv_full[..], ".") catch { break CmdCaptured{} }
       ok = cap_m.exit.code == 0
-      if ok && !bytes.equal(act, "move") {
-        btn: []const u8 = "0xC0"
-        if bytes.equal(act, "right_click") { btn = "0xC1" }
-        ck: [3][]const u8 = [ydo, "click", btn]
-        cap_c := run_lab_cmd(arena, ydo, ck[..], ".") catch { break process.Captured{} }
+      if ok && !str_eq(act, "move") {
+        btn: str = "0xC0"
+        if str_eq(act, "right_click") { btn = "0xC1" }
+        ck: [3]str = [ydo, "click", btn]
+        cap_c := run_lab_cmd(arena, ydo, ck[..], ".") catch { break CmdCaptured{} }
         ok = cap_c.exit.code == 0
-        if ok && bytes.equal(act, "double_click") {
-          _ = run_lab_cmd(arena, ydo, ck[..], ".") catch { break process.Captured{} }
+        if ok && str_eq(act, "double_click") {
+          _ = run_lab_cmd(arena, ydo, ck[..], ".") catch { break CmdCaptured{} }
         }
       }
       if ok { detail = strings.format(arena, "{} at {}", act, target) }
       else { err_msg = "ydotool failed (is ydotoold running?)" }
     } else if xdo.len > 0 {
-      if bytes.equal(act, "move") {
-        argv: [4][]const u8 = [xdo, "mousemove", xs, ys]
-        cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break process.Captured{} }
+      if str_eq(act, "move") {
+        argv: [4]str = [xdo, "mousemove", xs, ys]
+        cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break CmdCaptured{} }
         ok = cap.exit.code == 0
       } else {
-        btn: []const u8 = "1"
-        if bytes.equal(act, "right_click") { btn = "3" }
-        if bytes.equal(act, "double_click") {
-          argv: [8][]const u8 = [xdo, "mousemove", xs, ys, "click", "--repeat", "2", btn]
-          cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break process.Captured{} }
+        btn: str = "1"
+        if str_eq(act, "right_click") { btn = "3" }
+        if str_eq(act, "double_click") {
+          argv: [8]str = [xdo, "mousemove", xs, ys, "click", "--repeat", "2", btn]
+          cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break CmdCaptured{} }
           ok = cap.exit.code == 0
         } else {
-          argv: [6][]const u8 = [xdo, "mousemove", xs, ys, "click", btn]
-          cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break process.Captured{} }
+          argv: [6]str = [xdo, "mousemove", xs, ys, "click", btn]
+          cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break CmdCaptured{} }
           ok = cap.exit.code == 0
         }
       }
@@ -451,58 +450,58 @@ fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const Computer
     } else {
       err_msg = "Pointer driver not installed — run `sudo pacman -S ydotool wtype` on Wayland (or `xdotool` on X11)"
     }
-  } else if bytes.equal(act, "type") {
+  } else if str_eq(act, "type") {
     target = strings.format(arena, "{} chars", req.text.len)
     wt := discover_binary(arena, "wtype")
     ydo := discover_binary(arena, "ydotool")
     xdo := discover_binary(arena, "xdotool")
     if wt.len > 0 {
-      argv: [3][]const u8 = [wt, "--", req.text]
-      cap := run_lab_cmd(arena, wt, argv[..], ".") catch { break process.Captured{} }
+      argv: [3]str = [wt, "--", req.text]
+      cap := run_lab_cmd(arena, wt, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Typed {} chars via wtype", req.text.len) }
       else { err_msg = "wtype failed" }
     } else if ydo.len > 0 {
-      argv: [4][]const u8 = [ydo, "type", "--", req.text]
-      cap := run_lab_cmd(arena, ydo, argv[..], ".") catch { break process.Captured{} }
+      argv: [4]str = [ydo, "type", "--", req.text]
+      cap := run_lab_cmd(arena, ydo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Typed {} chars via ydotool", req.text.len) }
       else { err_msg = "ydotool type failed" }
     } else if xdo.len > 0 {
-      argv: [4][]const u8 = [xdo, "type", "--clearmodifiers", req.text]
-      cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break process.Captured{} }
+      argv: [4]str = [xdo, "type", "--clearmodifiers", req.text]
+      cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Typed {} chars via xdotool", req.text.len) }
       else { err_msg = "xdotool type failed" }
     } else {
       err_msg = "Keyboard driver not installed — run `sudo pacman -S wtype ydotool` on Wayland"
     }
-  } else if bytes.equal(act, "key") {
+  } else if str_eq(act, "key") {
     target = req.key
     wt := discover_binary(arena, "wtype")
     xdo := discover_binary(arena, "xdotool")
     if wt.len > 0 {
-      argv: [3][]const u8 = [wt, "-k", req.key]
-      cap := run_lab_cmd(arena, wt, argv[..], ".") catch { break process.Captured{} }
+      argv: [3]str = [wt, "-k", req.key]
+      cap := run_lab_cmd(arena, wt, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Sent key {}", req.key) }
       else { err_msg = "wtype key failed" }
     } else if xdo.len > 0 {
-      argv: [3][]const u8 = [xdo, "key", req.key]
-      cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break process.Captured{} }
+      argv: [3]str = [xdo, "key", req.key]
+      cap := run_lab_cmd(arena, xdo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Sent key {}", req.key) }
       else { err_msg = "xdotool key failed" }
     } else {
       err_msg = "Keyboard driver not installed — run `sudo pacman -S wtype ydotool`"
     }
-  } else if bytes.equal(act, "scroll") {
+  } else if str_eq(act, "scroll") {
     target = strings.format(arena, "dy={}", req.delta_y)
     ydo := discover_binary(arena, "ydotool")
     if ydo.len > 0 {
       dy := strings.format(arena, "{}", req.delta_y)
-      argv: [5][]const u8 = [ydo, "mousemove", "--wheel", "--", dy]
-      cap := run_lab_cmd(arena, ydo, argv[..], ".") catch { break process.Captured{} }
+      argv: [5]str = [ydo, "mousemove", "--wheel", "--", dy]
+      cap := run_lab_cmd(arena, ydo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format(arena, "Scrolled {}", dy) }
       else { err_msg = "ydotool scroll failed" }
@@ -513,8 +512,8 @@ fn computer_execute_action(eng: *Engine, arena: *mem.Arena, req: *const Computer
     err_msg = strings.format(arena, "Unknown computer action: {}", act)
   }
 
-  ss_url: []const u8 = ""
-  ss_path: []const u8 = ""
+  ss_url: str = ""
+  ss_path: str = ""
   if ok && req.capture_after {
     time.sleep(150 * time.Millisecond)
     ss_req := ComputerScreenshotRequest{ window_id: req.window_id, show_pointer: true }

@@ -1,7 +1,6 @@
 // Native Dyn HTTP REST API, live Server-Sent Events (/api/stream), and Solid 2.0
 // static asset server.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
@@ -43,7 +42,7 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
   ]
   try http.respond(
     response,
-    encoded,
+    #cast([]const u8, encoded),
     http.ResponseOptions{
       status: status,
       content_type: "application/json; charset=utf-8",
@@ -52,7 +51,7 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
   )
 }
 
-fn send_api_error(response: *http.Response, status: u16, msg: []const u8) !io.IoErr {
+fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
   try send_json_value<ApiError>(response, status, ApiError{ error: msg })
 }
 
@@ -91,7 +90,7 @@ fn api_providers(response: *http.Response, request: *const http.Request, app: *S
 fn api_config_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  raw := fs.read_all(arena, app.eng.config_path, 256 * mem.KiB) catch {
+  raw := read_text_capped(arena, app.eng.config_path, 256 * mem.KiB) catch {
     try send_api_error(response, 500, "failed to read config file")
     return
   }
@@ -109,14 +108,14 @@ fn api_config_get(response: *http.Response, request: *const http.Request, app: *
 fn api_config_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<SaveConfigRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SaveConfigRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
   fs.make_directory_all(".duet") catch {}
   now := time.monotonic_ns()
   tmp_path := strings.format(arena, ".duet/config-validate-{}.dcf", now)
-  fs.write_all(tmp_path, req.source) catch err {
+  fs.write_text(tmp_path, req.source) catch err {
     try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
       ok: false,
       error: strings.format(arena, "failed writing temp config: {}", err),
@@ -144,7 +143,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     })
     return
   }
-  fs.write_all(app.eng.config_path, req.source) catch err {
+  fs.write_text(app.eng.config_path, req.source) catch err {
     sync.unlock(&app.eng.lock)
     try send_json_value<SaveConfigResponse>(response, 500, SaveConfigResponse{
       ok: false,
@@ -168,7 +167,7 @@ fn apply_config_mutation(eng: *Engine, arena: *mem.Arena, next_cfg: *const DuetC
   fs.make_directory_all(".duet") catch {}
   now := time.monotonic_ns()
   tmp_path := strings.format(arena, ".duet/config-mut-{}.dcf", now)
-  fs.write_all(tmp_path, source) catch err {
+  fs.write_text(tmp_path, source) catch err {
     return ProviderMutationResponse{
       ok: false,
       error: strings.format(arena, "failed writing temp config: {}", err),
@@ -186,7 +185,7 @@ fn apply_config_mutation(eng: *Engine, arena: *mem.Arena, next_cfg: *const DuetC
     sync.unlock(&eng.lock)
     return ProviderMutationResponse{ ok: false, error: "failed decoding resolved DCF config" }
   }
-  fs.write_all(eng.config_path, source) catch err {
+  fs.write_text(eng.config_path, source) catch err {
     sync.unlock(&eng.lock)
     return ProviderMutationResponse{ ok: false, error: strings.format(arena, "failed writing config: {}", err) }
   }
@@ -204,11 +203,11 @@ fn apply_config_mutation(eng: *Engine, arena: *mem.Arena, next_cfg: *const DuetC
 fn api_provider_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<UpsertProviderRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpsertProviderRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
-  id := bytes.trim(req.id)
+  id := strings.trim(req.id)
   if id.len == 0 {
     try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
       ok: false,
@@ -216,15 +215,15 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     })
     return
   }
-  label := bytes.trim(req.label)
+  label := strings.trim(req.label)
   if label.len == 0 { label = id }
-  kind := bytes.trim(req.kind)
+  kind := strings.trim(req.kind)
   if kind.len == 0 { kind = "openai-http" }
 
   cur := app.eng.config
   found_idx: isize = -1
   for p, i in cur.providers {
-    if bytes.equal(p.id, id) {
+    if str_eq(p.id, id) {
       found_idx = #cast(isize, i)
       break
     }
@@ -240,10 +239,10 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     id: id,
     label: label,
     kind: kind,
-    command: bytes.trim(req.command),
-    endpoint: bytes.trim(req.endpoint),
-    model: bytes.trim(req.model),
-    api_key_env: bytes.trim(req.api_key_env),
+    command: strings.trim(req.command),
+    endpoint: strings.trim(req.endpoint),
+    model: strings.trim(req.model),
+    api_key_env: strings.trim(req.api_key_env),
     extra_args: req.extra_args,
   }
   if found_idx >= 0 {
@@ -279,7 +278,7 @@ fn api_provider_delete(response: *http.Response, request: *const http.Request, a
   kept := mem.push_array<ProviderConfig>(arena, cur.providers.len)
   n: usize = 0
   for p in cur.providers {
-    if !bytes.equal(p.id, id) {
+    if !str_eq(p.id, id) {
       kept[n] = p
       n += 1
     }
@@ -292,7 +291,7 @@ fn api_provider_delete(response: *http.Response, request: *const http.Request, a
     return
   }
   next_def := cur.default_provider
-  if bytes.equal(next_def, id) && n > 0 {
+  if str_eq(next_def, id) && n > 0 {
     next_def = kept[0].id
   }
   next_cfg := DuetConfig{
@@ -315,7 +314,7 @@ fn api_provider_set_default(response: *http.Response, request: *const http.Reque
   cur := app.eng.config
   exists := false
   for p in cur.providers {
-    if bytes.equal(p.id, id) {
+    if str_eq(p.id, id) {
       exists = true
       break
     }
@@ -387,7 +386,7 @@ fn api_files_read(response: *http.Response, request: *const http.Request, app: *
 fn api_files_write(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<FileWriteRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<FileWriteRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid file write payload")
     return
   }
@@ -466,7 +465,7 @@ fn api_projects_discover(response: *http.Response, request: *const http.Request,
 fn api_projects_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<CreateProjectRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<CreateProjectRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid project create payload")
     return
   }
@@ -488,7 +487,7 @@ fn api_projects_context(response: *http.Response, request: *const http.Request, 
 fn api_projects_verify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ProjectVerifyRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ProjectVerifyRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid verify request JSON")
     return
   }
@@ -505,19 +504,19 @@ fn api_git_overview(response: *http.Response, request: *const http.Request, app:
   try send_json_value<GitOverviewResponse>(response, 200, res)
 }
 
-fn parse_diff_audit_output(arena: *mem.Arena, raw_text: []const u8) DiffAuditJsonPayload {
-  trimmed := bytes.trim(raw_text)
+fn parse_diff_audit_output(arena: *mem.Arena, raw_text: str) DiffAuditJsonPayload {
+  trimmed := strings.trim(raw_text)
   empty_findings: []DiffAuditFinding
   if trimmed.len == 0 {
     return DiffAuditJsonPayload{ summary: "No findings reported.", findings: empty_findings }
   }
   // Extract outer JSON object `{ ... }` if model wrapped it in markdown fences or prose
   has_obj := true
-  s_obj := bytes.find_byte(trimmed, '{') catch {
+  s_obj := strings.find_byte(trimmed, '{') catch {
     has_obj = false
     break 0
   }
-  e_obj := bytes.find_last_byte(trimmed, '}') catch {
+  e_obj := strings.find_last_byte(trimmed, '}') catch {
     has_obj = false
     break 0
   }
@@ -534,11 +533,11 @@ fn parse_diff_audit_output(arena: *mem.Arena, raw_text: []const u8) DiffAuditJso
   }
   // Also accept raw JSON array `[ ... ]`
   has_arr := true
-  s_arr := bytes.find_byte(trimmed, '[') catch {
+  s_arr := strings.find_byte(trimmed, '[') catch {
     has_arr = false
     break 0
   }
-  e_arr := bytes.find_last_byte(trimmed, ']') catch {
+  e_arr := strings.find_last_byte(trimmed, ']') catch {
     has_arr = false
     break 0
   }
@@ -565,24 +564,24 @@ fn parse_diff_audit_output(arena: *mem.Arena, raw_text: []const u8) DiffAuditJso
 fn pick_audit_provider(
   eng: *Engine,
   arena: *mem.Arena,
-  author_provider: []const u8,
-  requested: []const u8,
+  author_provider: str,
+  requested: str,
 ) ProviderStatus {
   all := detect_all_providers(eng, arena)
   if requested.len > 0 {
     for p in all {
-      if bytes.equal(p.id, requested) { return p }
+      if str_eq(p.id, requested) { return p }
     }
   }
   // Prefer an available non-mock provider DIFFERENT from the author for genuine cross-model review
   for p in all {
-    if p.available && !bytes.equal(p.kind, "mock") && !bytes.equal(p.id, author_provider) {
+    if p.available && !str_eq(p.kind, "mock") && !str_eq(p.id, author_provider) {
       return p
     }
   }
   // Fallback: any available non-mock provider
   for p in all {
-    if p.available && !bytes.equal(p.kind, "mock") {
+    if p.available && !str_eq(p.kind, "mock") {
       return p
     }
   }
@@ -596,16 +595,16 @@ fn pick_audit_provider(
 fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<DiffAuditRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<DiffAuditRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
-  cwd := bytes.trim(req.dir)
+  cwd := strings.trim(req.dir)
   if cwd.len == 0 { cwd = "." }
-  diff := bytes.trim(req.diff)
+  diff := strings.trim(req.diff)
   if diff.len == 0 {
     ov := get_git_overview(arena, cwd)
-    diff = bytes.trim(ov.diff)
+    diff = strings.trim(ov.diff)
   }
   empty_findings: []DiffAuditFinding
   if diff.len == 0 {
@@ -622,7 +621,7 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
   if diff.len > 20480 {
     diff = diff[..20480]
   }
-  reviewer := pick_audit_provider(app.eng, arena, bytes.trim(req.author_provider), bytes.trim(req.provider))
+  reviewer := pick_audit_provider(app.eng, arena, strings.trim(req.author_provider), strings.trim(req.provider))
   audit_prompt := strings.format(
     arena,
     "Perform a concise, high-signal code review audit of this unified diff. Focus ONLY on real bugs, logic errors, security/race issues, regressions, and tricky edge cases. Ignore formatting nits unless clearly broken.\n\nReturn ONLY raw JSON matching this exact schema (no markdown prose outside JSON):\n{{\"summary\":\"1-sentence overall verdict\",\"findings\":[{{\"file\":\"relative/path\",\"line\":42,\"severity\":\"bug|edge|nit\",\"title\":\"Short title\",\"comment\":\"Concrete explanation and exact fix\"}}]}}\n\nIf the diff looks clean, return {{\"summary\":\"Clean diff — no bugs found.\",\"findings\":[]}}.\n\n```diff\n{}\n```",
@@ -696,21 +695,20 @@ fn api_terminals_tail(response: *http.Response, request: *const http.Request, ap
 fn api_desktop_notify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<DesktopNotifyRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<DesktopNotifyRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid notify payload")
     return
   }
-  title := bytes.trim(req.title)
+  title := strings.trim(req.title)
   if title.len == 0 { title = "duet" }
-  body := bytes.trim(req.body)
-  urg := bytes.trim(req.urgency)
-  if !bytes.equal(urg, "low") && !bytes.equal(urg, "critical") {
+  body := strings.trim(req.body)
+  urg := strings.trim(req.urgency)
+  if !str_eq(urg, "low") && !str_eq(urg, "critical") {
     urg = "normal"
   }
-  empty_b: []u8
-  ns := process.find_executable(arena, "notify-send") catch { break empty_b }
+  ns := process.find_executable(arena, "notify-send") catch ""
   if ns.len > 0 {
-    argv: [8][]const u8 = [
+    argv: [8]str = [
       ns,
       "--app-name=duet",
       "--icon=duet",
@@ -720,18 +718,18 @@ fn api_desktop_notify(response: *http.Response, request: *const http.Request, ap
       title,
       body,
     ]
-    _ = run_lab_cmd(arena, ns, argv[..], ".") catch { break process.Captured{} }
+    _ = run_lab_cmd(arena, ns, argv[..], ".") catch { break CmdCaptured{} }
   }
   try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
 }
 
-fn sanitize_ws_name_from_dir(arena: *mem.Arena, dir: []const u8) []const u8 {
-  trimmed := bytes.trim(dir)
+fn sanitize_ws_name_from_dir(arena: *mem.Arena, dir: str) str {
+  trimmed := strings.trim(dir)
   for trimmed.len > 1 && trimmed[trimmed.len - 1] == '/' {
     trimmed = trimmed[..trimmed.len - 1]
   }
   base := trimmed
-  slash := bytes.find_last_byte(trimmed, '/') catch trimmed.len
+  slash := strings.find_last_byte(trimmed, '/') catch trimmed.len
   if slash < trimmed.len && slash + 1 < trimmed.len {
     base = trimmed[slash + 1..]
   }
@@ -751,18 +749,18 @@ fn sanitize_ws_name_from_dir(arena: *mem.Arena, dir: []const u8) []const u8 {
     }
   }
   if n == 0 { return "main" }
-  return out[..n]
+  return strings.from_bytes(out[..n])
 }
 
 fn api_open_dir(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<OpenDirRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<OpenDirRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid open-dir payload")
     return
   }
-  dir := bytes.trim(req.dir)
-  if dir.len == 0 || bytes.equal(dir, ".") {
+  dir := strings.trim(req.dir)
+  if dir.len == 0 || str_eq(dir, ".") {
     dir = process.environment_or(arena, "PWD", ".")
   }
   ws := sanitize_ws_name_from_dir(arena, dir)
@@ -811,7 +809,7 @@ fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, ap
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   number := try http.param(request, "number")
-  req := json.unmarshal<PrViewedToggleRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PrViewedToggleRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -861,14 +859,14 @@ fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: 
   diff_buf: [16]u8
   logs_buf: [16]u8
   dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
-  pr_url := bytes.trim(http.query_or(request, "url", url_buf[..], "") catch "")
-  pr_num := bytes.trim(http.query_or(request, "number", num_buf[..], "") catch "")
-  diff_q := bytes.trim(http.query_or(request, "diff", diff_buf[..], "") catch "")
-  logs_q := bytes.trim(http.query_or(request, "logs", logs_buf[..], "") catch "")
+  pr_url := strings.trim(http.query_or(request, "url", url_buf[..], "") catch "")
+  pr_num := strings.trim(http.query_or(request, "number", num_buf[..], "") catch "")
+  diff_q := strings.trim(http.query_or(request, "diff", diff_buf[..], "") catch "")
+  logs_q := strings.trim(http.query_or(request, "logs", logs_buf[..], "") catch "")
   target := pr_url
   if target.len == 0 { target = pr_num }
-  include_diff := bytes.equal(diff_q, "1") || bytes.equal(diff_q, "true")
-  include_logs := bytes.equal(logs_q, "1") || bytes.equal(logs_q, "true")
+  include_diff := str_eq(diff_q, "1") || str_eq(diff_q, "true")
+  include_logs := str_eq(logs_q, "1") || str_eq(logs_q, "true")
   res := inspect_github_pr(arena, dir, target, include_diff, include_logs)
   try send_json_value<PrInspectResponse>(response, 200, res)
 }
@@ -877,7 +875,7 @@ fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *S
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PrActionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -891,7 +889,7 @@ fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *S
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PrActionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -905,7 +903,7 @@ fn api_prs_rerun_target(response: *http.Response, request: *const http.Request, 
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PrActionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -919,7 +917,7 @@ fn api_open_url(response: *http.Response, request: *const http.Request, app: *Se
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<OpenUrlRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<OpenUrlRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -934,8 +932,8 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
   defer mem.arena_release(arena)
   dir_buf: [512]u8
   ws_buf: [128]u8
-  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], "") catch "")
-  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+  dir := strings.trim(http.query_or(request, "dir", dir_buf[..], "") catch "")
+  ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
   if dir.len > 0 {
     res := list_github_issues(arena, dir, ws)
     try send_json_value<IssuesListResponse>(response, 200, res)
@@ -947,13 +945,13 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
   settings := load_app_settings(app.eng, arena)
   all_buf := mem.push_array<IssueSummary>(arena, 40)
   total: usize = 0
-  seen_dirs: [8][]const u8
+  seen_dirs: [8]str
   seen_cnt: usize = 0
   any_avail := false
-  last_err: []const u8 = ""
+  last_err: str = ""
 
   // 1. Connected Linear issues
-  if bytes.trim(settings.linear_api_key).len > 0 {
+  if strings.trim(settings.linear_api_key).len > 0 {
     any_avail = true
     lin := list_linear_issues(arena, settings.linear_api_key, settings.linear_team_key)
     for it in lin {
@@ -964,7 +962,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
   }
 
   // 2. Connected GitHub REST API repos
-  if bytes.trim(settings.github_repos).len > 0 {
+  if strings.trim(settings.github_repos).len > 0 {
     any_avail = true
     ghr := list_github_rest_issues(arena, settings.github_token, settings.github_repos)
     for it in ghr {
@@ -975,7 +973,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
   }
 
   // 3. Connected GitLab issues
-  if bytes.trim(settings.gitlab_token).len > 0 {
+  if strings.trim(settings.gitlab_token).len > 0 {
     any_avail = true
     gl := list_gitlab_issues(arena, settings.gitlab_url, settings.gitlab_token)
     for it in gl {
@@ -986,7 +984,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
   }
 
   // 4. Connected Jira issues
-  if bytes.trim(settings.jira_url).len > 0 && bytes.trim(settings.jira_token).len > 0 {
+  if strings.trim(settings.jira_url).len > 0 && strings.trim(settings.jira_token).len > 0 {
     any_avail = true
     jr := list_jira_issues(arena, settings.jira_url, settings.jira_email, settings.jira_token)
     for it in jr {
@@ -998,14 +996,14 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
 
   // 5. Local workspace repos via `gh` CLI (up to 4 unique repos)
   for w in ws_list {
-    if bytes.equal(w.workspace, "home") || w.cwd.len == 0 || bytes.equal(w.cwd, ".") { continue }
+    if str_eq(w.workspace, "home") || w.cwd.len == 0 || str_eq(w.cwd, ".") { continue }
     if seen_cnt >= 4 || total >= 36 { break }
     git_dir := strings.format(arena, "{}/.git", trim_trailing_slash(w.cwd))
     jj_dir := strings.format(arena, "{}/.jj", trim_trailing_slash(w.cwd))
     if !fs.exists(git_dir) && !fs.exists(jj_dir) { continue }
     dup := false
     for j in 0..seen_cnt {
-      if bytes.equal(seen_dirs[j], w.cwd) {
+      if str_eq(seen_dirs[j], w.cwd) {
         dup = true
         break
       }
@@ -1023,7 +1021,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     }
   }
 
-  err_out: []const u8 = ""
+  err_out: str = ""
   if total == 0 { err_out = last_err }
   try send_json_value<IssuesListResponse>(response, 200, IssuesListResponse{
     available: any_avail,
@@ -1035,17 +1033,17 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
 fn api_bridge_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<BridgeTestRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<BridgeTestRequest>(arena, request.body) catch {
     break BridgeTestRequest{}
   }
-  msg := bytes.trim(req.message)
+  msg := strings.trim(req.message)
   if msg.len == 0 {
     msg = "✦ Duet Home Conductor bridge connected!"
   }
   settings := load_app_settings(app.eng, arena)
-  has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
-  has_dc := bytes.trim(settings.discord_webhook_url).len > 0
-  has_dc_bot := bytes.trim(settings.discord_bot_token).len > 0 && bytes.trim(settings.discord_channel_id).len > 0
+  has_tg := strings.trim(settings.telegram_bot_token).len > 0 && strings.trim(settings.telegram_chat_id).len > 0
+  has_dc := strings.trim(settings.discord_webhook_url).len > 0
+  has_dc_bot := strings.trim(settings.discord_bot_token).len > 0 && strings.trim(settings.discord_channel_id).len > 0
   if !has_tg && !has_dc && !has_dc_bot {
     try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
       ok: false,
@@ -1067,20 +1065,20 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
     dc_bot_ok = send_discord_bot_message(arena, settings.discord_bot_token, settings.discord_channel_id, msg)
   }
   ok := (!has_tg || tg_ok) && (!has_dc || dc_ok) && (!has_dc_bot || dc_bot_ok)
-  tg_part: []const u8 = ""
+  tg_part: str = ""
   if has_tg {
     if tg_ok { tg_part = "Telegram ✓  " } else { tg_part = "Telegram ✗  " }
   }
-  dc_part: []const u8 = ""
+  dc_part: str = ""
   if has_dc {
     if dc_ok { dc_part = "Discord Webhook ✓  " } else { dc_part = "Discord Webhook ✗  " }
   }
-  dcb_part: []const u8 = ""
+  dcb_part: str = ""
   if has_dc_bot {
     if dc_bot_ok { dcb_part = "Discord Bot ✓" } else { dcb_part = "Discord Bot ✗" }
   }
-  detail := bytes.trim(strings.format(arena, "{}{}{}", tg_part, dc_part, dcb_part))
-  err_out: []const u8 = ""
+  detail := strings.trim(strings.format(arena, "{}{}{}", tg_part, dc_part, dcb_part))
+  err_out: str = ""
   if !ok { err_out = "One or more bridge channels failed to deliver." }
   try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
     ok: ok,
@@ -1092,7 +1090,7 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
 fn api_race_scorecard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<RaceScorecardRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RaceScorecardRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
@@ -1101,8 +1099,8 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
   for rid in req.run_ids {
     run := get_run(app.eng, arena, rid) catch { continue }
     steps := get_run_steps(app.eng, arena, rid)
-    prov: []const u8 = ""
-    mod: []const u8 = ""
+    prov: str = ""
+    mod: str = ""
     if steps.len > 0 {
       prov = steps[0].provider
       mod = steps[0].model
@@ -1113,7 +1111,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
     v_ran := false
     v_ok := false
     v_ms: i64 = 0
-    v_out: []const u8 = ""
+    v_out: str = ""
     if req.run_verify && dir.len > 0 {
       vres := run_project_verify(arena, &ProjectVerifyRequest{ cwd: dir, command: req.command })
       v_ran = true
@@ -1153,7 +1151,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
 fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<RaceAdoptRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RaceAdoptRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
@@ -1162,9 +1160,9 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
     return
   }
   applied := false
-  detail: []const u8 = "Winner selected"
+  detail: str = "Winner selected"
   if req.apply_changes && winner.worktree_path.len > 0 {
-    base := bytes.trim(req.base_dir)
+    base := strings.trim(req.base_dir)
     if base.len == 0 { base = "." }
     mres := apply_worktree_to_base(arena, winner.worktree_path, winner.worktree_branch, base)
     if !mres.ok {
@@ -1183,7 +1181,7 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
 
   cleaned_losers: u64 = 0
   for lid in req.loser_run_ids {
-    if bytes.equal(lid, winner.id) { continue }
+    if str_eq(lid, winner.id) { continue }
     lrun := get_run(app.eng, arena, lid) catch { continue }
     if lrun.worktree_path.len > 0 {
       cleanup_isolated_workspace(app.eng, arena, &lrun)
@@ -1207,8 +1205,8 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
   defer mem.arena_release(arena)
   dir_buf: [512]u8
   ws_buf: [128]u8
-  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
-  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+  dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
   wt_runs := list_active_worktree_runs_db(app.eng, arena, ws)
 
   wt_items := mem.push_array<WorktreeThreadItem>(arena, wt_runs.len)
@@ -1217,7 +1215,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
     if !fs.exists(r.worktree_path) { continue }
     files := list_worktree_changed_files(arena, r.worktree_path)
     ds := get_git_diffstat(arena, r.worktree_path)
-    title := bytes.trim(r.title)
+    title := strings.trim(r.title)
     if title.len == 0 { title = r.id }
     wt_items[wt_cnt] = WorktreeThreadItem{
       run_id: r.id,
@@ -1242,7 +1240,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
       if ov_cnt >= overlap_buf.len { break }
       already := false
       for k in 0..ov_cnt {
-        if bytes.equal(overlap_buf[k].file, f) {
+        if str_eq(overlap_buf[k].file, f) {
           already = true
           break
         }
@@ -1253,7 +1251,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
       hit_cnt: usize = 0
       for j in 0..active_wts.len {
         for f2 in active_wts[j].files {
-          if bytes.equal(f2, f) {
+          if str_eq(f2, f) {
             hit_cnt += 1
             break
           }
@@ -1261,13 +1259,13 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
       }
       if hit_cnt < 2 { continue }
 
-      rids := mem.push_array<[]const u8>(arena, hit_cnt)
-      brs := mem.push_array<[]const u8>(arena, hit_cnt)
-      tits := mem.push_array<[]const u8>(arena, hit_cnt)
+      rids := mem.push_array<str>(arena, hit_cnt)
+      brs := mem.push_array<str>(arena, hit_cnt)
+      tits := mem.push_array<str>(arena, hit_cnt)
       hi: usize = 0
       for j in 0..active_wts.len {
         for f2 in active_wts[j].files {
-          if bytes.equal(f2, f) {
+          if str_eq(f2, f) {
             active_wts[j].overlapping = true
             rids[hi] = active_wts[j].run_id
             brs[hi] = active_wts[j].branch
@@ -1297,7 +1295,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
 fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<MergeWorktreeRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<MergeWorktreeRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
@@ -1305,7 +1303,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     try send_api_error(response, 404, "run not found")
     return
   }
-  empty_cf: [][]const u8
+  empty_cf: []str
   if run.worktree_path.len == 0 {
     try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
       ok: false,
@@ -1314,7 +1312,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     })
     return
   }
-  base := bytes.trim(req.base_dir)
+  base := strings.trim(req.base_dir)
   if base.len == 0 { base = "." }
   mres := apply_worktree_to_base(arena, run.worktree_path, run.worktree_branch, base)
   if !mres.ok {
@@ -1340,7 +1338,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     _ = settle_run_db(app.eng, run.id, "Merged via Merge Queue")
     cleaned = true
   }
-  ver_err: []const u8 = ""
+  ver_err: str = ""
   if !verified { ver_err = "Merged, but post-merge verify command failed" }
   try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
     ok: verified,
@@ -1357,19 +1355,19 @@ fn api_webhook_trigger(response: *http.Response, request: *const http.Request, a
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   settings := load_app_settings(app.eng, arena)
-  expected_secret := bytes.trim(settings.webhook_trigger_secret)
+  expected_secret := strings.trim(settings.webhook_trigger_secret)
   if expected_secret.len > 0 {
     sec_buf: [256]u8
-    got := bytes.trim(http.query_or(request, "secret", sec_buf[..], "") catch "")
+    got := strings.trim(http.query_or(request, "secret", sec_buf[..], "") catch "")
     if got.len == 0 {
-      got = bytes.trim(http.request_header(request, "X-Duet-Secret") catch "")
+      got = strings.trim(http.request_header(request, "X-Duet-Secret") catch "")
     }
-    if !bytes.equal(got, expected_secret) {
+    if !str_eq(got, expected_secret) {
       try send_api_error(response, 401, "invalid webhook secret")
       return
     }
   }
-  parsed := parse_webhook_trigger_payload(arena, request.body, settings.webhook_trigger_label)
+  parsed := parse_webhook_trigger_payload(arena, strings.from_bytes(request.body), settings.webhook_trigger_label)
   if !parsed.should_dispatch {
     try send_json_value<WebhookTriggerResponse>(response, 200, WebhookTriggerResponse{
       ok: true,
@@ -1403,8 +1401,8 @@ fn api_knowledge_get(response: *http.Response, request: *const http.Request, app
   defer mem.arena_release(arena)
   dir_buf: [512]u8
   ws_buf: [128]u8
-  dir := bytes.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
-  ws := bytes.trim(http.query_or(request, "workspace", ws_buf[..], "home") catch "home")
+  dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "home") catch "home")
   mem_rec := get_project_memory_db(app.eng, arena, ws)
   docs := read_knowledge_docs(arena, dir)
   skills := list_skills(arena, dir)
@@ -1421,7 +1419,7 @@ fn api_knowledge_save(response: *http.Response, request: *const http.Request, ap
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<KnowledgeSaveRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<KnowledgeSaveRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
@@ -1444,7 +1442,7 @@ fn api_html_preview(response: *http.Response, request: *const http.Request, app:
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<HtmlPreviewRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<HtmlPreviewRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1466,7 +1464,7 @@ fn api_browser_status(response: *http.Response, request: *const http.Request, ap
 fn api_browser_command(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<BrowserCommandRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<BrowserCommandRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1486,7 +1484,7 @@ fn api_lab_languages(response: *http.Response, request: *const http.Request, app
 fn api_lab_run(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<LabRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<LabRunRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1497,7 +1495,7 @@ fn api_lab_run(response: *http.Response, request: *const http.Request, app: *Ser
 fn api_workflows_validate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ValidateWorkflowRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ValidateWorkflowRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1508,7 +1506,7 @@ fn api_workflows_validate(response: *http.Response, request: *const http.Request
 fn api_workflows_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<SaveWorkflowRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SaveWorkflowRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1542,7 +1540,7 @@ fn build_run_detail(eng: *Engine, arena: *mem.Arena, run: RunRecord) RunDetailRe
   children := mem.push_array<SubagentSummary>(arena, child_runs.len)
   empty_evs: []EventRecord
   for c, i in child_runs {
-    if bytes.equal(c.status, "running") || bytes.equal(c.status, "waiting_approval") || bytes.equal(c.status, "waiting_input") {
+    if str_eq(c.status, "running") || str_eq(c.status, "waiting_approval") || str_eq(c.status, "waiting_input") {
       children[i] = SubagentSummary{
         run: c,
         steps: get_run_steps(eng, arena, c.id),
@@ -1576,11 +1574,11 @@ fn build_run_detail(eng: *Engine, arena: *mem.Arena, run: RunRecord) RunDetailRe
 fn api_runs_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<CreateRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<CreateRunRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  if bytes.trim(req.prompt).len == 0 && bytes.trim(req.workflow).len == 0 {
+  if strings.trim(req.prompt).len == 0 && strings.trim(req.workflow).len == 0 {
     try send_api_error(response, 400, "prompt or workflow is required")
     return
   }
@@ -1612,11 +1610,11 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   parent_id := try http.param(request, "id")
-  req := json.unmarshal<DelegateRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<DelegateRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  if bytes.trim(req.prompt).len == 0 {
+  if strings.trim(req.prompt).len == 0 {
     try send_api_error(response, 400, "subagent prompt is required")
     return
   }
@@ -1635,16 +1633,16 @@ fn api_run_promote(response: *http.Response, request: *const http.Request, app: 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<PromoteRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PromoteRunRequest>(arena, request.body) catch {
     break PromoteRunRequest{}
   }
   existing := get_run(app.eng, arena, run_id) catch {
     try send_api_error(response, 404, "run not found")
     return
   }
-  ws := bytes.trim(req.workspace)
+  ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = existing.workspace }
-  if ws.len == 0 || bytes.equal(ws, "home") { ws = "main" }
+  if ws.len == 0 || str_eq(ws, "home") { ws = "main" }
   promote_run_to_project_db(app.eng, run_id, ws, req.cwd)
   updated := get_run(app.eng, arena, run_id) catch existing
   try send_json_value<RunDetailResponse>(response, 200, build_run_detail(app.eng, arena, updated))
@@ -1654,17 +1652,17 @@ fn api_run_launch_thread(response: *http.Response, request: *const http.Request,
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   parent_id := try http.param(request, "id")
-  req := json.unmarshal<LaunchThreadRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<LaunchThreadRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid launch-thread payload")
     return
   }
-  if bytes.trim(req.prompt).len == 0 {
+  if strings.trim(req.prompt).len == 0 {
     try send_api_error(response, 400, "prompt is required")
     return
   }
-  ws := bytes.trim(req.workspace)
+  ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "main" }
-  prov := bytes.trim(req.provider)
+  prov := strings.trim(req.provider)
   if prov.len == 0 { prov = app.eng.config.default_provider }
   create := CreateRunRequest{
     workspace: ws,
@@ -1684,8 +1682,8 @@ fn api_run_launch_thread(response: *http.Response, request: *const http.Request,
     try send_api_error(response, 400, strings.format(arena, "failed launching thread: {}", err))
     return
   }
-  if bytes.trim(req.title).len > 0 {
-    meta := UpdateRunMetaRequest{ title: bytes.trim(req.title), set_title: true }
+  if strings.trim(req.title).len > 0 {
+    meta := UpdateRunMetaRequest{ title: strings.trim(req.title), set_title: true }
     _ = update_run_meta_db(app.eng, new_id, &meta)
   }
   created := get_run(app.eng, arena, new_id) catch {
@@ -1702,7 +1700,7 @@ fn api_run_board_list(response: *http.Response, request: *const http.Request, ap
   // If called from a subagent run_id, resolve up to its parent Lead's board automatically.
   board_id := run_id
   rec := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
-  if bytes.equal(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
+  if str_eq(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
     board_id = rec.parent_run_id
   }
   notes := list_board_notes_db(app.eng, arena, board_id)
@@ -1713,18 +1711,18 @@ fn api_run_board_post(response: *http.Response, request: *const http.Request, ap
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<PostBoardNoteRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PostBoardNoteRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid board note payload")
     return
   }
-  if bytes.trim(req.content).len == 0 && bytes.trim(req.files).len == 0 {
+  if strings.trim(req.content).len == 0 && strings.trim(req.files).len == 0 {
     try send_api_error(response, 400, "content or files is required")
     return
   }
   board_id := run_id
   author := req.author
   rec := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
-  if bytes.equal(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
+  if str_eq(rec.thread_kind, "subagent") && rec.parent_run_id.len > 0 {
     board_id = rec.parent_run_id
     if author.len == 0 && rec.role.len > 0 { author = rec.role }
   }
@@ -1744,7 +1742,7 @@ fn api_memory_get(response: *http.Response, request: *const http.Request, app: *
 fn api_memory_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<UpsertProjectMemoryRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpsertProjectMemoryRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid project memory payload")
     return
   }
@@ -1760,18 +1758,18 @@ fn api_workspaces_list(response: *http.Response, request: *const http.Request, a
 }
 
 struct ThemeBgRequest {
-  bg: []const u8,
+  bg: str,
 }
 
 fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   _ = app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ThemeBgRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ThemeBgRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid theme-bg payload")
     return
   }
-  bg := bytes.trim(req.bg)
+  bg := strings.trim(req.bg)
   if bg.len != 7 || bg[0] != '#' {
     try send_api_error(response, 400, "bg must be #RRGGBB")
     return
@@ -1789,7 +1787,7 @@ fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: 
     dir := strings.format(arena, "{}/.local/share/duet", home)
     _ = fs.make_directory_all(dir) catch {}
     path := strings.format(arena, "{}/theme-bg.txt", dir)
-    _ = fs.write_all(path, strings.format(arena, "{}\n", bg)) catch {}
+    _ = fs.write_text(path, strings.format(arena, "{}\n", bg)) catch {}
   }
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: "" })
 }
@@ -1797,13 +1795,13 @@ fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: 
 fn api_ui_open_pane(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<OpenPaneRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<OpenPaneRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid open-pane payload")
     return
   }
-  kind := bytes.trim(req.kind)
+  kind := strings.trim(req.kind)
   if kind.len == 0 { kind = "diff" }
-  payload: []const u8 = json.marshal<OpenPaneRequest>(
+  payload: str = json.marshal<OpenPaneRequest>(
     arena,
     OpenPaneRequest{ kind: kind, workspace: req.workspace, dir: req.dir, target: req.target },
   ) catch "{}"
@@ -1819,15 +1817,15 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
     try send_api_error(response, 404, "run not found")
     return
   }
-  req := json.unmarshal<RewindRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RewindRequest>(arena, request.body) catch {
     break RewindRequest{}
   }
-  ok := rewind_vcs_workspace(arena, run.cwd, bytes.trim(req.op_id))
+  ok := rewind_vcs_workspace(arena, run.cwd, strings.trim(req.op_id))
   if !ok {
     try send_api_error(response, 400, "rewind failed or not inside a jj/git repository")
     return
   }
-  msg: []const u8 = "Rewound working tree changes"
+  msg: str = "Rewound working tree changes"
   if req.op_id.len > 0 {
     msg = strings.format(arena, "Restored jj operation {}", req.op_id)
   }
@@ -1843,11 +1841,11 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
     try send_api_error(response, 404, "run not found")
     return
   }
-  req := json.unmarshal<RewindBranchRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RewindBranchRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
-  prompt := bytes.trim(req.prompt)
+  prompt := strings.trim(req.prompt)
   if prompt.len == 0 {
     try send_api_error(response, 400, "edited prompt is required")
     return
@@ -1855,18 +1853,18 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
 
   rewound_ok := false
   if req.rewind_code {
-    rewound_ok = rewind_vcs_workspace(arena, run.cwd, bytes.trim(req.op_id))
+    rewound_ok = rewind_vcs_workspace(arena, run.cwd, strings.trim(req.op_id))
   }
 
-  ws := bytes.trim(req.workspace)
+  ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = run.workspace }
   if ws.len == 0 { ws = "main" }
-  prov := bytes.trim(req.provider)
+  prov := strings.trim(req.provider)
   if prov.len == 0 { prov = app.eng.config.default_provider }
-  mod := bytes.trim(req.model)
+  mod := strings.trim(req.model)
 
-  prev_step := bytes.trim(req.prev_step_id)
-  new_id: []const u8 = ""
+  prev_step := strings.trim(req.prev_step_id)
+  new_id: str = ""
   if prev_step.len > 0 {
     new_id = fork_run_db(app.eng, arena, run_id, prev_step, ws) catch {
       try send_api_error(response, 400, "failed to branch from prior step")
@@ -1929,7 +1927,7 @@ fn api_jj_status(response: *http.Response, request: *const http.Request, app: *S
 fn api_jj_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<JjActionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<JjActionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -1949,7 +1947,7 @@ fn api_import_scan(response: *http.Response, request: *const http.Request, app: 
 fn api_import_apply(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ImportApplyRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ImportApplyRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid import request JSON")
     return
   }
@@ -1960,7 +1958,7 @@ fn api_import_apply(response: *http.Response, request: *const http.Request, app:
 fn api_import_file(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ImportFileRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ImportFileRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid file import request JSON")
     return
   }
@@ -1997,7 +1995,7 @@ fn api_computer_status(response: *http.Response, request: *const http.Request, a
 fn api_computer_screenshot(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ComputerScreenshotRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ComputerScreenshotRequest>(arena, request.body) catch {
     break ComputerScreenshotRequest{ window_id: 0, show_pointer: true }
   }
   res := computer_capture_screenshot(app.eng, arena, &req)
@@ -2009,7 +2007,7 @@ fn api_computer_screenshot(response: *http.Response, request: *const http.Reques
 fn api_computer_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ComputerActionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ComputerActionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid computer action JSON")
     return
   }
@@ -2022,7 +2020,7 @@ fn api_computer_action(response: *http.Response, request: *const http.Request, a
 fn api_computer_safety(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<ComputerSafetyRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ComputerSafetyRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid safety payload JSON")
     return
   }
@@ -2048,7 +2046,7 @@ fn api_connect_claim(response: *http.Response, request: *const http.Request, app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   ctx := #cast(*ConnContext, request.context)
-  req := json.unmarshal<ClaimPairingRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ClaimPairingRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid pairing claim JSON")
     return
   }
@@ -2068,11 +2066,11 @@ fn api_connect_device_revoke(response: *http.Response, request: *const http.Requ
 fn api_connect_public_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<SetPublicUrlRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SetPublicUrlRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON")
     return
   }
-  set_kv_setting_db(app.eng, "connect_public_url", trim_trailing_slash(bytes.trim(req.public_url)))
+  set_kv_setting_db(app.eng, "connect_public_url", trim_trailing_slash(strings.trim(req.public_url)))
   res := build_connect_status(app.eng, arena, app.port, app.bind_all)
   try send_json_value<ConnectStatusResponse>(response, 200, res)
 }
@@ -2080,24 +2078,24 @@ fn api_connect_public_url(response: *http.Response, request: *const http.Request
 fn api_connect_push_token(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<RegisterPushTokenRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RegisterPushTokenRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid push token JSON")
     return
   }
   qbuf: [256]u8
   bearer := extract_request_device_token(request, qbuf[..])
-  ok := save_device_push_token_db(app.eng, bearer, bytes.trim(req.push_token))
+  ok := save_device_push_token_db(app.eng, bearer, strings.trim(req.push_token))
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok })
 }
 
 fn api_connect_tailscale_serve(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<TailscaleServeRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<TailscaleServeRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid tailscale serve request")
     return
   }
-  res := toggle_tailscale_serve(app.eng, arena, app.port, app.bind_all, bytes.trim(req.mode))
+  res := toggle_tailscale_serve(app.eng, arena, app.port, app.bind_all, strings.trim(req.mode))
   status: u16 = 200
   if !res.ok { status = 400 }
   try send_json_value<TailscaleServeResponse>(response, status, res)
@@ -2113,7 +2111,7 @@ fn api_connect_remotes_list(response: *http.Response, request: *const http.Reque
 fn api_connect_remotes_pair(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<PairRemoteHostRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<PairRemoteHostRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid remote pair JSON")
     return
   }
@@ -2133,7 +2131,7 @@ fn api_connect_remotes_launch(response: *http.Response, request: *const http.Req
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   id := try http.param(request, "id")
-  req := json.unmarshal<RemoteLaunchRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RemoteLaunchRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid remote launch JSON")
     return
   }
@@ -2147,7 +2145,7 @@ fn api_connect_remote_session(response: *http.Response, request: *const http.Req
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   id := try http.param(request, "id")
-  url: []const u8 = ""
+  url: str = ""
   tok := get_linked_host_token_db(app.eng, arena, id, &url)
   if tok.len == 0 || url.len == 0 {
     try send_json_value<RemoteSessionResponse>(
@@ -2158,9 +2156,9 @@ fn api_connect_remote_session(response: *http.Response, request: *const http.Req
     return
   }
   hosts := list_linked_hosts_db(app.eng, arena)
-  name: []const u8 = id
+  name: str = id
   for h in hosts {
-    if bytes.equal(h.id, id) {
+    if str_eq(h.id, id) {
       name = h.name
       break
     }
@@ -2183,7 +2181,7 @@ fn api_connect_relay_get(response: *http.Response, request: *const http.Request,
 fn api_connect_relay_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<RelayConfigRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RelayConfigRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid relay config JSON")
     return
   }
@@ -2198,13 +2196,13 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<HtmlRenderRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<HtmlRenderRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
   html_src := req.html
   if html_src.len == 0 && req.path.len > 0 {
-    html_src = fs.read_all(arena, req.path, 2 * mem.MiB) catch {
+    html_src = read_text_capped(arena, req.path, 2 * mem.MiB) catch {
       try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
         ok: false,
         error: strings.format(arena, "Could not read HTML file: {}", req.path),
@@ -2212,7 +2210,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
       return
     }
   }
-  if bytes.trim(html_src).len == 0 {
+  if strings.trim(html_src).len == 0 {
     try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
       ok: false,
       error: "Either html or path is required",
@@ -2224,7 +2222,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
   rid := strings.format(arena, "html_{}", unix_ms())
   fname := strings.format(arena, "{}_{}.html", sanitize_upload_name(arena, run_id), rid)
   dest := strings.format(arena, ".duet/uploads/{}", fname)
-  fs.write_all(dest, html_src) catch {
+  fs.write_text(dest, html_src) catch {
     try send_api_error(response, 500, "failed writing html render artifact")
     return
   }
@@ -2236,7 +2234,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
       step_id = steps[steps.len - 1].step_id
     }
   }
-  title := bytes.trim(req.title)
+  title := strings.trim(req.title)
   if title.len == 0 { title = "Interactive HTML" }
   h := req.height
   if h < 120 { h = 420 }
@@ -2275,7 +2273,7 @@ fn api_run_prompts_create(response: *http.Response, request: *const http.Request
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<CreatePromptRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<CreatePromptRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2288,7 +2286,7 @@ fn api_run_prompts_create(response: *http.Response, request: *const http.Request
   }
   rec := create_run_prompt_db(app.eng, arena, run_id, &eff)
   run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
-  if bytes.equal(run.status, "running") {
+  if str_eq(run.status, "running") {
     update_run_status(app.eng, run_id, "waiting_input", "", false)
   }
   emit_event(app.eng, run_id, eff.step_id, "prompt_needed", rec.title)
@@ -2313,7 +2311,7 @@ fn api_run_prompt_answer(response: *http.Response, request: *const http.Request,
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
   pid := try http.param(request, "pid")
-  req := json.unmarshal<AnswerPromptRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<AnswerPromptRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2324,7 +2322,7 @@ fn api_run_prompt_answer(response: *http.Response, request: *const http.Request,
   }
   if !has_pending_run_prompts_db(app.eng, run_id) {
     run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
-    if bytes.equal(run.status, "waiting_input") {
+    if str_eq(run.status, "waiting_input") {
       update_run_status(app.eng, run_id, "running", "", false)
     }
   }
@@ -2344,7 +2342,7 @@ fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request
   }
   if !has_pending_run_prompts_db(app.eng, run_id) {
     run := get_run(app.eng, arena, run_id) catch { break RunRecord{} }
-    if bytes.equal(run.status, "waiting_input") {
+    if str_eq(run.status, "waiting_input") {
       update_run_status(app.eng, run_id, "running", "", false)
     }
   }
@@ -2356,7 +2354,7 @@ fn api_run_tasks_update(response: *http.Response, request: *const http.Request, 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<UpdateTasksRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpdateTasksRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2379,7 +2377,7 @@ fn api_sync_state_get(response: *http.Response, request: *const http.Request, ap
 fn api_sync_state_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<SyncStatePayload>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SyncStatePayload>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid sync state JSON")
     return
   }
@@ -2392,7 +2390,7 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
   try send_json_value<SyncStatePayload>(response, 200, saved)
 }
 
-fn parse_i64_decimal(s: []const u8) i64 {
+fn parse_i64_decimal(s: str) i64 {
   v: i64 = 0
   for i in 0..s.len {
     ch := s[i]
@@ -2421,8 +2419,7 @@ fn get_cached_vcs_tools(eng: *Engine, arena: *mem.Arena, force: bool) VcsToolsSt
     }
   }
   tools := detect_vcs_tools(arena)
-  empty_b: []u8
-  encoded := json.marshal<VcsToolsStatus>(arena, tools) catch { break empty_b }
+  encoded := json.marshal<VcsToolsStatus>(arena, tools) catch ""
   if encoded.len > 2 {
     set_setting_raw(eng, "vcs_tools_cache_json", encoded)
     set_setting_raw(eng, "vcs_tools_cache_ts", strings.format_i64(arena, now))
@@ -2434,7 +2431,7 @@ fn api_connections_list(response: *http.Response, request: *const http.Request, 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   ref_buf: [16]u8
-  force := bytes.equal(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
+  force := str_eq(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
   payload := ConnectionsListResponse{
     connections: list_connections(app.eng, arena),
     tools: get_cached_vcs_tools(app.eng, arena, force),
@@ -2445,11 +2442,11 @@ fn api_connections_list(response: *http.Response, request: *const http.Request, 
 fn api_connections_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<UpsertConnectionRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpsertConnectionRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  if bytes.trim(req.name).len == 0 {
+  if strings.trim(req.name).len == 0 {
     try send_api_error(response, 400, "connection name is required")
     return
   }
@@ -2495,7 +2492,7 @@ fn api_settings_get(response: *http.Response, request: *const http.Request, app:
 fn api_settings_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<AppSettings>(arena, request.body) catch {
+  req := json.unmarshal_bytes<AppSettings>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2507,7 +2504,7 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
 fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<UploadRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UploadRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2518,32 +2515,31 @@ fn api_upload_create(response: *http.Response, request: *const http.Request, app
   try send_json_value<UploadResponse>(response, 201, res)
 }
 
-fn generate_upload_thumbnail(arena: *mem.Arena, src_path: []const u8, thumb_path: []const u8, max_px: i64) bool {
+fn generate_upload_thumbnail(arena: *mem.Arena, src_path: str, thumb_path: str, max_px: i64) bool {
   fs.make_directory_all(".duet/uploads/.thumbs") catch {}
   if fs.exists(thumb_path) { return true }
-  cwd: []const u8 = process.current_directory(arena) catch ""
+  cwd: str = process.current_directory(arena) catch ""
   abs_src := src_path
   abs_thumb := thumb_path
-  if cwd.len > 0 && !bytes.starts_with(thumb_path, "/") {
+  if cwd.len > 0 && !strings.starts_with(thumb_path, "/") {
     abs_src = strings.format(arena, "{}/{}", cwd, src_path)
     abs_thumb = strings.format(arena, "{}/{}", cwd, thumb_path)
   }
   size_arg := strings.format(arena, "{}x{}", max_px, max_px)
   // Prefer vipsthumbnail (~8ms, ~5 MB RAM, crisp WebP output), fall back to ffmpeg.
   // Note: vipsthumbnail resolves relative -o paths against the input directory, so pass absolute path.
-  empty_exe: []u8
-  v_exe: []const u8 = process.find_executable(arena, "vipsthumbnail") catch empty_exe
+  v_exe: str = process.find_executable(arena, "vipsthumbnail") catch ""
   if v_exe.len > 0 {
-    v_argv: [6][]const u8 = [v_exe, abs_src, "--size", size_arg, "-o", abs_thumb]
-    v_res := run_lab_cmd(arena, v_exe, v_argv[..], ".") catch { break process.Captured{} }
+    v_argv: [6]str = [v_exe, abs_src, "--size", size_arg, "-o", abs_thumb]
+    v_res := run_lab_cmd(arena, v_exe, v_argv[..], ".") catch { break CmdCaptured{} }
     if v_res.exit.code == 0 && fs.exists(thumb_path) { return true }
   }
 
-  f_exe: []const u8 = process.find_executable(arena, "ffmpeg") catch empty_exe
+  f_exe: str = process.find_executable(arena, "ffmpeg") catch ""
   if f_exe.len > 0 {
     vf_arg := strings.format(arena, "scale='min({},iw)':-2", max_px)
-    f_argv: [11][]const u8 = [f_exe, "-y", "-loglevel", "error", "-i", abs_src, "-vf", vf_arg, "-quality", "82", abs_thumb]
-    f_res := run_lab_cmd(arena, f_exe, f_argv[..], ".") catch { break process.Captured{} }
+    f_argv: [11]str = [f_exe, "-y", "-loglevel", "error", "-i", abs_src, "-vf", vf_arg, "-quality", "82", abs_thumb]
+    f_res := run_lab_cmd(arena, f_exe, f_argv[..], ".") catch { break CmdCaptured{} }
     return f_res.exit.code == 0 && fs.exists(thumb_path)
   }
   return false
@@ -2554,7 +2550,7 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := try http.param(request, "name")
-  if !is_safe_rel_path(name) || bytes.contains(name, "/") {
+  if !is_safe_rel_path(name) || strings.contains(name, "/") {
     try send_api_error(response, 400, "invalid upload name")
     return
   }
@@ -2568,10 +2564,10 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
   w_buf: [32]u8
   w_str := http.query_or(request, "w", w_buf[..], "") catch ""
   is_raster :=
-    bytes.ends_with(name, ".png") ||
-    bytes.ends_with(name, ".jpg") ||
-    bytes.ends_with(name, ".jpeg") ||
-    bytes.ends_with(name, ".webp")
+    strings.ends_with(name, ".png") ||
+    strings.ends_with(name, ".jpg") ||
+    strings.ends_with(name, ".jpeg") ||
+    strings.ends_with(name, ".webp")
   if w_str.len > 0 && is_raster {
     req_w := parse.value<i64>(w_str) catch 0
     if req_w >= 128 && req_w <= 1200 {
@@ -2597,16 +2593,16 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
     try send_api_error(response, 404, "upload not found")
     return
   }
-  ct: []const u8 = "application/octet-stream"
-  if bytes.ends_with(name, ".png") { ct = "image/png" }
-  else if bytes.ends_with(name, ".jpg") || bytes.ends_with(name, ".jpeg") { ct = "image/jpeg" }
-  else if bytes.ends_with(name, ".webp") { ct = "image/webp" }
-  else if bytes.ends_with(name, ".gif") { ct = "image/gif" }
-  else if bytes.ends_with(name, ".svg") { ct = "image/svg+xml" }
-  else if bytes.ends_with(name, ".html") || bytes.ends_with(name, ".htm") { ct = "text/html; charset=utf-8" }
-  else if bytes.ends_with(name, ".pdf") { ct = "application/pdf" }
-  else if bytes.ends_with(name, ".json") { ct = "application/json" }
-  else if bytes.ends_with(name, ".txt") || bytes.ends_with(name, ".md") || bytes.ends_with(name, ".log") || bytes.ends_with(name, ".csv") {
+  ct: str = "application/octet-stream"
+  if strings.ends_with(name, ".png") { ct = "image/png" }
+  else if strings.ends_with(name, ".jpg") || strings.ends_with(name, ".jpeg") { ct = "image/jpeg" }
+  else if strings.ends_with(name, ".webp") { ct = "image/webp" }
+  else if strings.ends_with(name, ".gif") { ct = "image/gif" }
+  else if strings.ends_with(name, ".svg") { ct = "image/svg+xml" }
+  else if strings.ends_with(name, ".html") || strings.ends_with(name, ".htm") { ct = "text/html; charset=utf-8" }
+  else if strings.ends_with(name, ".pdf") { ct = "application/pdf" }
+  else if strings.ends_with(name, ".json") { ct = "application/json" }
+  else if strings.ends_with(name, ".txt") || strings.ends_with(name, ".md") || strings.ends_with(name, ".log") || strings.ends_with(name, ".csv") {
     ct = "text/plain; charset=utf-8"
   }
   hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" }]
@@ -2623,7 +2619,7 @@ fn api_upload_open(response: *http.Response, request: *const http.Request, app: 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   name := try http.param(request, "name")
-  if !is_safe_rel_path(name) || bytes.contains(name, "/") {
+  if !is_safe_rel_path(name) || strings.contains(name, "/") {
     try send_api_error(response, 400, "invalid upload name")
     return
   }
@@ -2641,7 +2637,7 @@ fn api_upload_open(response: *http.Response, request: *const http.Request, app: 
 fn api_voice_transcribe(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<VoiceTranscribeRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<VoiceTranscribeRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2661,11 +2657,11 @@ fn api_schedules_list(response: *http.Response, request: *const http.Request, ap
 fn api_schedules_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<CreateScheduleRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<CreateScheduleRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  if bytes.trim(req.prompt).len == 0 {
+  if strings.trim(req.prompt).len == 0 {
     try send_api_error(response, 400, "prompt is required")
     return
   }
@@ -2708,10 +2704,10 @@ fn api_run_resume(response: *http.Response, request: *const http.Request, app: *
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<ResumeRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ResumeRunRequest>(arena, request.body) catch {
     break ResumeRunRequest{}
   }
-  if !clear_run_rate_limit(app.eng, run_id, bytes.trim(req.provider), bytes.trim(req.model)) {
+  if !clear_run_rate_limit(app.eng, run_id, strings.trim(req.provider), strings.trim(req.model)) {
     try send_api_error(response, 404, "run not found")
     return
   }
@@ -2728,7 +2724,7 @@ fn api_discovery_get(response: *http.Response, request: *const http.Request, app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   ref_buf: [16]u8
-  force := bytes.equal(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
+  force := str_eq(http.query_or(request, "refresh", ref_buf[..], "") catch "", "1")
   now := unix_ms()
   if !force {
     ts_str := get_setting_raw(app.eng, arena, "discovery_cache_ts", "0")
@@ -2767,11 +2763,11 @@ fn api_discovery_check_updates(response: *http.Response, request: *const http.Re
 fn api_discovery_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<UpdateToolRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpdateToolRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  res := run_tool_update(app.eng, arena, bytes.trim(req.id))
+  res := run_tool_update(app.eng, arena, strings.trim(req.id))
   status: u16 = 200
   if !res.ok { status = 400 }
   try send_json_value<UpdateToolResponse>(response, status, res)
@@ -2781,11 +2777,11 @@ fn api_run_workspace(response: *http.Response, request: *const http.Request, app
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<WorkspaceMoveRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<WorkspaceMoveRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  _ = move_run_workspace(app.eng, run_id, bytes.trim(req.workspace))
+  _ = move_run_workspace(app.eng, run_id, strings.trim(req.workspace))
   emit_event(app.eng, run_id, "", "workspace_moved", req.workspace)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
 }
@@ -2848,13 +2844,13 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
     try send_api_error(response, 404, "run not found")
     return
   }
-  req := json.unmarshal<SettleRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SettleRunRequest>(arena, request.body) catch {
     break SettleRunRequest{}
   }
 
   committed := false
   cleaned := false
-  if bytes.trim(req.commit_message).len > 0 {
+  if strings.trim(req.commit_message).len > 0 {
     dir := run.worktree_path
     if dir.len == 0 { dir = run.cwd }
     cm := run_vcs_commit(arena, dir, req.commit_message)
@@ -2874,8 +2870,8 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
     cleaned = true
   }
 
-  _ = settle_run_db(app.eng, run_id, bytes.trim(req.note))
-  emit_event(app.eng, run_id, "", "run_settled", bytes.trim(req.note))
+  _ = settle_run_db(app.eng, run_id, strings.trim(req.note))
+  emit_event(app.eng, run_id, "", "run_settled", strings.trim(req.note))
   try send_json_value<SettleRunResponse>(response, 200, SettleRunResponse{
     ok: true,
     run_id: run_id,
@@ -2887,10 +2883,10 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
 fn api_runs_settle_all(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<SettleAllRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<SettleAllRequest>(arena, request.body) catch {
     break SettleAllRequest{}
   }
-  ids := settle_all_finished_db(app.eng, arena, bytes.trim(req.workspace), bytes.trim(req.note))
+  ids := settle_all_finished_db(app.eng, arena, strings.trim(req.workspace), strings.trim(req.note))
   for id in ids {
     has_r := true
     r := get_run(app.eng, arena, id) catch {
@@ -2900,7 +2896,7 @@ fn api_runs_settle_all(response: *http.Response, request: *const http.Request, a
     if has_r {
       cleanup_isolated_workspace(app.eng, arena, &r)
     }
-    emit_event(app.eng, id, "", "run_settled", bytes.trim(req.note))
+    emit_event(app.eng, id, "", "run_settled", strings.trim(req.note))
   }
   try send_json_value<SettleAllResponse>(response, 200, SettleAllResponse{
     ok: true,
@@ -2912,7 +2908,7 @@ fn api_run_meta(response: *http.Response, request: *const http.Request, app: *Se
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<UpdateRunMetaRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<UpdateRunMetaRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -2928,10 +2924,10 @@ fn api_run_fork(response: *http.Response, request: *const http.Request, app: *Se
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<ForkRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<ForkRunRequest>(arena, request.body) catch {
     break ForkRunRequest{}
   }
-  new_id := fork_run_db(app.eng, arena, run_id, bytes.trim(req.step_id), bytes.trim(req.workspace)) catch {
+  new_id := fork_run_db(app.eng, arena, run_id, strings.trim(req.step_id), strings.trim(req.workspace)) catch {
     try send_api_error(response, 404, "failed to fork thread")
     return
   }
@@ -2992,7 +2988,7 @@ fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, a
 fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<VcsCommitRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<VcsCommitRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -3005,22 +3001,21 @@ fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *
 fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<VcsPrCreateRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<VcsPrCreateRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
   res := run_vcs_pr_create(arena, &req)
-  if res.ok && bytes.trim(req.run_id).len > 0 && res.url.len > 0 {
+  if res.ok && strings.trim(req.run_id).len > 0 && res.url.len > 0 {
     ev_obj := PrOpenedEventPayload{
       url: res.url,
-      title: bytes.trim(req.title),
+      title: strings.trim(req.title),
       draft: req.draft,
     }
-    empty_b: []u8
-    raw_payload := json.marshal<PrOpenedEventPayload>(arena, ev_obj) catch { break empty_b }
-    payload: []const u8 = raw_payload
+    raw_payload := json.marshal<PrOpenedEventPayload>(arena, ev_obj) catch ""
+    payload: str = raw_payload
     if payload.len == 0 { payload = res.url }
-    emit_event(app.eng, bytes.trim(req.run_id), bytes.trim(req.step_id), "pr_opened", payload)
+    emit_event(app.eng, strings.trim(req.run_id), strings.trim(req.step_id), "pr_opened", payload)
   }
   status: u16 = 200
   if !res.ok { status = 400 }
@@ -3031,7 +3026,7 @@ fn api_run_handoff(response: *http.Response, request: *const http.Request, app: 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<HandoffRunRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<HandoffRunRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -3039,7 +3034,7 @@ fn api_run_handoff(response: *http.Response, request: *const http.Request, app: 
     try send_api_error(response, 404, "run not found")
     return
   }
-  conn := get_connection(app.eng, arena, bytes.trim(req.connection_id)) catch {
+  conn := get_connection(app.eng, arena, strings.trim(req.connection_id)) catch {
     try send_api_error(response, 404, "remote connection not found")
     return
   }
@@ -3059,14 +3054,14 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := parse_note_request(arena, request.body)
-  note := bytes.trim(req.note)
+  req := parse_note_request(arena, strings.from_bytes(request.body))
+  note := strings.trim(req.note)
   if note.len == 0 {
     try send_api_error(response, 400, "steering note is required")
     return
   }
-  update_run_options(app.eng, run_id, bytes.trim(req.effort), bytes.trim(req.mode))
-  step_id := append_steer_step(app.eng, run_id, note, req.provider, bytes.trim(req.model))
+  update_run_options(app.eng, run_id, strings.trim(req.effort), strings.trim(req.mode))
+  step_id := append_steer_step(app.eng, run_id, note, req.provider, strings.trim(req.model))
   if step_id.len == 0 {
     try send_api_error(response, 404, "failed to append steering step")
     return
@@ -3080,7 +3075,7 @@ fn api_run_loop(response: *http.Response, request: *const http.Request, app: *Se
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  req := json.unmarshal<RunLoopRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<RunLoopRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON body")
     return
   }
@@ -3089,7 +3084,7 @@ fn api_run_loop(response: *http.Response, request: *const http.Request, app: *Se
     return
   }
   if req.max_iters > 0 {
-    cmd_desc := bytes.trim(req.command)
+    cmd_desc := strings.trim(req.command)
     if cmd_desc.len == 0 { cmd_desc = "auto-detect" }
     emit_event(
       app.eng,
@@ -3109,8 +3104,8 @@ fn api_step_approve(response: *http.Response, request: *const http.Request, app:
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
   step_id := try http.param(request, "step")
-  req := parse_note_request(arena, request.body)
-  if !approve_step_db(app.eng, run_id, step_id, bytes.trim(req.note)) {
+  req := parse_note_request(arena, strings.from_bytes(request.body))
+  if !approve_step_db(app.eng, run_id, step_id, strings.trim(req.note)) {
     try send_api_error(response, 400, "step is not waiting for approval")
     return
   }
@@ -3123,8 +3118,8 @@ fn api_step_reject(response: *http.Response, request: *const http.Request, app: 
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
   step_id := try http.param(request, "step")
-  req := parse_note_request(arena, request.body)
-  if !reject_step_db(app.eng, run_id, step_id, bytes.trim(req.note)) {
+  req := parse_note_request(arena, strings.from_bytes(request.body))
+  if !reject_step_db(app.eng, run_id, step_id, strings.trim(req.note)) {
     try send_api_error(response, 400, "step is not waiting for approval")
     return
   }
@@ -3137,8 +3132,8 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
   step_id := try http.param(request, "step")
-  req := parse_note_request(arena, request.body)
-  if !reset_step_for_retry(app.eng, run_id, step_id, bytes.trim(req.note)) {
+  req := parse_note_request(arena, strings.from_bytes(request.body))
+  if !reset_step_for_retry(app.eng, run_id, step_id, strings.trim(req.note)) {
     try send_api_error(response, 400, "failed to reset step")
     return
   }
@@ -3152,7 +3147,7 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
 fn api_terminals_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  req := json.unmarshal<CreateTerminalRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<CreateTerminalRequest>(arena, request.body) catch {
     break CreateTerminalRequest{}
   }
   info := spawn_terminal_session(app.eng, arena, req) catch err {
@@ -3166,7 +3161,7 @@ fn api_terminals_input(response: *http.Response, request: *const http.Request, a
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   id := try http.param(request, "id")
-  req := json.unmarshal<TerminalInputRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<TerminalInputRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -3181,7 +3176,7 @@ fn api_terminals_resize(response: *http.Response, request: *const http.Request, 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   id := try http.param(request, "id")
-  req := json.unmarshal<TerminalResizeRequest>(arena, request.body) catch {
+  req := json.unmarshal_bytes<TerminalResizeRequest>(arena, request.body) catch {
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
@@ -3242,21 +3237,17 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
       }
       cursor += n
       sync.unlock(&app.eng.term_lock)
-      encoded := json.marshal<TerminalChunkEvent>(loop_arena, TerminalChunkEvent{ data: chunk_buf[..n] }) catch { continue }
-      frame := http.sse_event(frame_buf, "data", "", encoded) catch { continue }
+      encoded := json.marshal<TerminalChunkEvent>(loop_arena, TerminalChunkEvent{ data: strings.from_bytes(chunk_buf[..n]) }) catch { continue }
+      frame := http.sse_event(frame_buf, "data", "", #cast([]const u8, encoded)) catch { continue }
       io.write(writer, frame) catch { return }
       continue
     }
     if slot.exited {
       code := slot.exit_code
       sync.unlock(&app.eng.term_lock)
-      empty_exit: []u8
-      encoded_buf := json.marshal<TerminalExitEvent>(loop_arena, TerminalExitEvent{ code: code }) catch {
-        break empty_exit
-      }
-      encoded: []const u8 = encoded_buf
+      encoded := json.marshal<TerminalExitEvent>(loop_arena, TerminalExitEvent{ code: code }) catch ""
       if encoded.len == 0 { encoded = `{"code":0}` }
-      frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
+      frame := http.sse_event(frame_buf, "exit", "", #cast([]const u8, encoded)) catch { return }
       io.write(writer, frame) catch {}
       return
     }
@@ -3291,7 +3282,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
 
   once_buf: [16]u8
   once_text := http.query_or(request, "once", once_buf[..], "") catch ""
-  once_mode := bytes.equal(once_text, "1") || bytes.equal(once_text, "true")
+  once_mode := str_eq(once_text, "1") || str_eq(once_text, "true")
 
   headers: [2]http.Header = [
     http.Header{ name: "Cache-Control", value: "no-cache" },
@@ -3330,7 +3321,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
       for ev in events {
         encoded := json.marshal<EventRecord>(loop_arena, ev) catch { continue }
         id_text := strings.format_i64(loop_arena, ev.id)
-        frame := http.sse_event(frame_buf, "duet", id_text, encoded) catch { continue }
+        frame := http.sse_event(frame_buf, "duet", #cast([]const u8, id_text), #cast([]const u8, encoded)) catch { continue }
         io.write(writer, frame) catch { return }
         cursor = ev.id
       }
@@ -3362,21 +3353,21 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
   }
 }
 
-fn static_content_type(path: []const u8) []const u8 {
-  if bytes.ends_with(path, ".html") { return "text/html; charset=utf-8" }
-  if bytes.ends_with(path, ".js") || bytes.ends_with(path, ".mjs") { return "application/javascript; charset=utf-8" }
-  if bytes.ends_with(path, ".css") { return "text/css; charset=utf-8" }
-  if bytes.ends_with(path, ".svg") { return "image/svg+xml" }
-  if bytes.ends_with(path, ".png") { return "image/png" }
-  if bytes.ends_with(path, ".webp") { return "image/webp" }
-  if bytes.ends_with(path, ".ico") { return "image/x-icon" }
-  if bytes.ends_with(path, ".json") || bytes.ends_with(path, ".webmanifest") { return "application/json; charset=utf-8" }
-  if bytes.ends_with(path, ".woff2") { return "font/woff2" }
+fn static_content_type(path: str) str {
+  if strings.ends_with(path, ".html") { return "text/html; charset=utf-8" }
+  if strings.ends_with(path, ".js") || strings.ends_with(path, ".mjs") { return "application/javascript; charset=utf-8" }
+  if strings.ends_with(path, ".css") { return "text/css; charset=utf-8" }
+  if strings.ends_with(path, ".svg") { return "image/svg+xml" }
+  if strings.ends_with(path, ".png") { return "image/png" }
+  if strings.ends_with(path, ".webp") { return "image/webp" }
+  if strings.ends_with(path, ".ico") { return "image/x-icon" }
+  if strings.ends_with(path, ".json") || strings.ends_with(path, ".webmanifest") { return "application/json; charset=utf-8" }
+  if strings.ends_with(path, ".woff2") { return "font/woff2" }
   return "application/octet-stream"
 }
 
 fn serve_static_fallback(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  if bytes.starts_with(request.path, "/api/") {
+  if strings.starts_with(request.path, "/api/") {
     try send_api_error(response, 404, "API route not found")
     return
   }
@@ -3390,7 +3381,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   }
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  rel := bytes.strip_prefix(request.path, "/")
+  rel := strings.strip_prefix(request.path, "/")
   if rel.len == 0 { rel = "index.html" }
   if !is_safe_rel_path(rel) {
     try http.text(response, 404, "not found\n")
@@ -3399,7 +3390,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   target_rel := rel
   full_path := strings.format(arena, "{}/{}", app.eng.web_dir, target_rel)
   if !fs.exists(full_path) {
-    if bytes.starts_with(rel, "assets/") {
+    if strings.starts_with(rel, "assets/") {
       try http.text(response, 404, "not found\n")
       return
     }
@@ -3410,8 +3401,8 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     try http.text(response, 404, "not found\n")
     return
   }
-  cache: []const u8 = "no-store, must-revalidate"
-  if bytes.starts_with(target_rel, "assets/") {
+  cache: str = "no-store, must-revalidate"
+  if strings.starts_with(target_rel, "assets/") {
     cache = "public, max-age=31536000, immutable"
   }
   hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: cache }]
@@ -3426,23 +3417,23 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   )
 }
 
-fn parse_note_request(arena: *mem.Arena, body: []const u8) NoteRequest {
+fn parse_note_request(arena: *mem.Arena, body: str) NoteRequest {
   return json.unmarshal<NoteRequest>(arena, body) catch {
     return NoteRequest{}
   }
 }
 
-fn extract_request_device_token(request: *const http.Request, qbuf: []u8) []const u8 {
+fn extract_request_device_token(request: *const http.Request, qbuf: []u8) str {
   auth := http.request_header(request, "Authorization") catch ""
-  if bytes.starts_with(auth, "Bearer ") || bytes.starts_with(auth, "bearer ") {
-    return bytes.trim(auth[7..])
+  if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
+    return strings.trim(auth[7..])
   }
   hdr := http.request_header(request, "X-Duet-Token") catch ""
-  if hdr.len > 0 { return bytes.trim(hdr) }
+  if hdr.len > 0 { return strings.trim(hdr) }
   qtok := http.query_or(request, "token", qbuf, "") catch ""
-  if qtok.len > 0 { return bytes.trim(qtok) }
+  if qtok.len > 0 { return strings.trim(qtok) }
   ck := http.cookie(request, "duet_token") catch ""
-  if ck.len > 0 { return bytes.trim(ck) }
+  if ck.len > 0 { return strings.trim(ck) }
   return ""
 }
 
@@ -3451,7 +3442,7 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   app := ctx.app
 
   // CORS preflight for native/Expo/mobile web clients
-  if bytes.equal(request.method, "OPTIONS") {
+  if str_eq(request.method, "OPTIONS") {
     cors_headers: [4]http.Header = [
       http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
       http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
@@ -3463,11 +3454,11 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   }
 
   // Enforce paired-device auth on every non-loopback /api/* request
-  if !ctx.peer.is_loopback && bytes.starts_with(request.path, "/api/") {
-    is_public := bytes.equal(request.path, "/api/health") || bytes.equal(request.path, "/api/connect/claim")
+  if !ctx.peer.is_loopback && strings.starts_with(request.path, "/api/") {
+    is_public := str_eq(request.path, "/api/health") || str_eq(request.path, "/api/connect/claim")
     if !is_public {
       // Only local desktop may mint new pairing codes or toggle host Tailscale serve
-      if bytes.equal(request.path, "/api/connect/pair") || bytes.equal(request.path, "/api/connect/tailscale-serve") {
+      if str_eq(request.path, "/api/connect/pair") || str_eq(request.path, "/api/connect/tailscale-serve") {
         try send_api_error(response, 403, "This action can only be run from localhost")
         return
       }

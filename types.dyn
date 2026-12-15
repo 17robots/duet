@@ -2,152 +2,152 @@
 // the DAG runner, and the JSON/SSE HTTP API.
 
 struct ProviderConfig {
-  id: []const u8,
-  label: []const u8,
-  kind: []const u8,
-  command: []const u8,
-  endpoint: []const u8,
-  model: []const u8,
-  api_key_env: []const u8,
-  extra_args: [][]const u8,
+  id: str,
+  label: str,
+  kind: str,
+  command: str,
+  endpoint: str,
+  model: str,
+  api_key_env: str,
+  extra_args: []str,
 }
 
 struct DuetConfig {
-  default_provider: []const u8,
+  default_provider: str,
   port: u16,
-  database: []const u8,
-  workflows_dir: []const u8,
+  database: str,
+  workflows_dir: str,
   providers: []ProviderConfig,
 }
 
 struct ProviderStatus {
-  id: []const u8,
-  label: []const u8,
-  kind: []const u8,
-  model: []const u8,
-  command: []const u8,
-  endpoint: []const u8,
-  api_key_env: []const u8,
+  id: str,
+  label: str,
+  kind: str,
+  model: str,
+  command: str,
+  endpoint: str,
+  api_key_env: str,
   available: bool,
-  detail: []const u8,
-  auth_status: []const u8,
-  login_cmd: []const u8,
+  detail: str,
+  auth_status: str,
+  login_cmd: str,
 }
 
 struct UpsertProviderRequest {
-  id: []const u8,
-  label: []const u8,
-  kind: []const u8,
-  command: []const u8,
-  endpoint: []const u8,
-  model: []const u8,
-  api_key_env: []const u8,
-  extra_args: [][]const u8,
+  id: str,
+  label: str,
+  kind: str,
+  command: str,
+  endpoint: str,
+  model: str,
+  api_key_env: str,
+  extra_args: []str,
 }
 
 struct ProviderMutationResponse {
   ok: bool,
-  error: []const u8,
-  default_provider: []const u8,
+  error: str,
+  default_provider: str,
   providers: []ProviderStatus,
 }
 
 struct StepDef {
-  id: []const u8,
-  title: []const u8,
-  kind: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  needs: [][]const u8,
-  prompt: []const u8,
-  system: []const u8,
-  command: []const u8,
+  id: str,
+  title: str,
+  kind: str,
+  provider: str,
+  model: str,
+  needs: []str,
+  prompt: str,
+  system: str,
+  command: str,
   approval: bool,
   retry: u32,
 }
 
 struct WorkflowDef {
-  name: []const u8,
-  description: []const u8,
-  cwd: []const u8,
+  name: str,
+  description: str,
+  cwd: str,
   steps: []StepDef,
 }
 
 struct WorkflowFileInfo {
-  file: []const u8,
+  file: str,
   valid: bool,
-  error: []const u8,
+  error: str,
   workflow: WorkflowDef,
 }
 
 struct SaveWorkflowRequest {
-  name: []const u8,
-  source: []const u8,
-  original_file: []const u8,
+  name: str,
+  source: str,
+  original_file: str,
 }
 
 struct SaveWorkflowResponse {
   ok: bool,
-  file: []const u8,
+  file: str,
   workflow: WorkflowFileInfo,
-  error: []const u8,
+  error: str,
 }
 
 struct RunRecord {
-  id: []const u8,
-  workspace: []const u8,
-  workflow_name: []const u8,
-  title: []const u8,
-  prompt: []const u8,
-  status: []const u8,
-  cwd: []const u8,
-  session_id: []const u8,
+  id: str,
+  workspace: str,
+  workflow_name: str,
+  title: str,
+  prompt: str,
+  status: str,
+  cwd: str,
+  session_id: str,
   archived: bool,
   pinned: bool,
   settled_at: i64,
-  settle_note: []const u8,
-  parent_run_id: []const u8,
-  thread_kind: []const u8,
-  role: []const u8,
-  worktree_path: []const u8,
-  worktree_branch: []const u8,
-  vcs_kind: []const u8,
-  effort: []const u8,
-  interaction_mode: []const u8,
+  settle_note: str,
+  parent_run_id: str,
+  thread_kind: str,
+  role: str,
+  worktree_path: str,
+  worktree_branch: str,
+  vcs_kind: str,
+  effort: str,
+  interaction_mode: str,
   resume_at: i64,
-  rate_limit_msg: []const u8,
+  rate_limit_msg: str,
   input_tokens: i64,
   output_tokens: i64,
   cost_micros: i64,
   created_at: i64,
   updated_at: i64,
   finished_at: i64,
-  error: []const u8,
-  external_ref: []const u8,
+  error: str,
+  external_ref: str,
   verify_loop_max: i64,
-  verify_loop_cmd: []const u8,
+  verify_loop_cmd: str,
 }
 
 struct StepRecord {
-  run_id: []const u8,
-  step_id: []const u8,
-  title: []const u8,
-  kind: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  needs: [][]const u8,
-  prompt: []const u8,
-  system: []const u8,
-  command: []const u8,
-  status: []const u8,
+  run_id: str,
+  step_id: str,
+  title: str,
+  kind: str,
+  provider: str,
+  model: str,
+  needs: []str,
+  prompt: str,
+  system: str,
+  command: str,
+  status: str,
   approval_required: bool,
   approved: bool,
   retry_max: u32,
   attempt: u32,
-  output: []const u8,
-  diff_snapshot: []const u8,
-  op_id: []const u8,
-  error: []const u8,
+  output: str,
+  diff_snapshot: str,
+  op_id: str,
+  error: str,
   started_at: i64,
   finished_at: i64,
   seq: i64,
@@ -155,127 +155,127 @@ struct StepRecord {
 
 struct EventRecord {
   id: i64,
-  run_id: []const u8,
-  step_id: []const u8,
-  kind: []const u8,
-  text: []const u8,
+  run_id: str,
+  step_id: str,
+  kind: str,
+  text: str,
   ts: i64,
 }
 
 struct CreateRunRequest {
-  workspace: []const u8,
-  workflow: []const u8,
-  prompt: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  cwd: []const u8,
-  parent_run_id: []const u8,
-  thread_kind: []const u8,
-  role: []const u8,
+  workspace: str,
+  workflow: str,
+  prompt: str,
+  provider: str,
+  model: str,
+  cwd: str,
+  parent_run_id: str,
+  thread_kind: str,
+  role: str,
   use_worktree: bool,
-  effort: []const u8,
-  mode: []const u8,
+  effort: str,
+  mode: str,
   verify_loop_max: i64,
-  verify_loop_cmd: []const u8,
+  verify_loop_cmd: str,
 }
 
 struct RunLoopRequest {
   max_iters: i64,
-  command: []const u8,
+  command: str,
 }
 
 struct DelegateRequest {
-  role: []const u8,
-  prompt: []const u8,
-  provider: []const u8,
-  model: []const u8,
+  role: str,
+  prompt: str,
+  provider: str,
+  model: str,
   use_worktree: bool,
-  effort: []const u8,
-  workspace: []const u8,
-  cwd: []const u8,
-  files_owned: []const u8,
+  effort: str,
+  workspace: str,
+  cwd: str,
+  files_owned: str,
 }
 
 struct BoardNoteRecord {
   id: i64,
-  run_id: []const u8,
-  author: []const u8,
-  topic: []const u8,
-  content: []const u8,
-  files: []const u8,
+  run_id: str,
+  author: str,
+  topic: str,
+  content: str,
+  files: str,
   created_at: i64,
 }
 
 struct PostBoardNoteRequest {
-  author: []const u8,
-  topic: []const u8,
-  content: []const u8,
-  files: []const u8,
+  author: str,
+  topic: str,
+  content: str,
+  files: str,
 }
 
 struct ProjectMemoryRecord {
-  workspace: []const u8,
-  cwd: []const u8,
-  content: []const u8,
+  workspace: str,
+  cwd: str,
+  content: str,
   updated_at: i64,
 }
 
 struct UpsertProjectMemoryRequest {
-  workspace: []const u8,
-  cwd: []const u8,
-  content: []const u8,
+  workspace: str,
+  cwd: str,
+  content: str,
 }
 
 struct OpenPaneRequest {
-  kind: []const u8,
-  workspace: []const u8,
-  dir: []const u8,
-  target: []const u8,
+  kind: str,
+  workspace: str,
+  dir: str,
+  target: str,
 }
 
 struct WorkspaceSummaryItem {
-  workspace: []const u8,
-  cwd: []const u8,
+  workspace: str,
+  cwd: str,
   active_runs: u64,
   running_runs: u64,
   settled_runs: u64,
 }
 
 struct PromoteRunRequest {
-  workspace: []const u8,
-  cwd: []const u8,
+  workspace: str,
+  cwd: str,
 }
 
 struct LaunchThreadRequest {
-  workspace: []const u8,
-  cwd: []const u8,
-  title: []const u8,
-  prompt: []const u8,
-  provider: []const u8,
-  model: []const u8,
+  workspace: str,
+  cwd: str,
+  title: str,
+  prompt: str,
+  provider: str,
+  model: str,
   use_worktree: bool,
-  effort: []const u8,
+  effort: str,
 }
 
 struct WorkspaceMoveRequest {
-  workspace: []const u8,
+  workspace: str,
 }
 
 struct NoteRequest {
-  note: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  effort: []const u8,
-  mode: []const u8,
+  note: str,
+  provider: str,
+  model: str,
+  effort: str,
+  mode: str,
 }
 
 struct ValidateWorkflowRequest {
-  source: []const u8,
+  source: str,
 }
 
 struct ValidateWorkflowResponse {
   valid: bool,
-  error: []const u8,
+  error: str,
   workflow: WorkflowDef,
 }
 
@@ -294,7 +294,7 @@ struct RunDetailResponse {
 }
 
 struct BootstrapResponse {
-  default_provider: []const u8,
+  default_provider: str,
   port: u16,
   providers: []ProviderStatus,
   workflows: []WorkflowFileInfo,
@@ -302,38 +302,38 @@ struct BootstrapResponse {
 }
 
 struct ApiError {
-  error: []const u8,
+  error: str,
 }
 
 struct ApiOk {
   ok: bool,
-  run_id: []const u8,
+  run_id: str,
 }
 
 struct StepOutputResult {
   ok: bool,
-  output: []const u8,
-  error: []const u8,
+  output: str,
+  error: str,
   rate_limited: bool,
   resume_at: i64,
 }
 
 struct CreateTerminalRequest {
-  cwd: []const u8,
+  cwd: str,
   cols: u16,
   rows: u16,
-  ssh_target: []const u8,
+  ssh_target: str,
 }
 
 struct TerminalInfo {
-  id: []const u8,
-  shell: []const u8,
-  cwd: []const u8,
+  id: str,
+  shell: str,
+  cwd: str,
   exited: bool,
 }
 
 struct TerminalInputRequest {
-  data: []const u8,
+  data: str,
 }
 
 struct TerminalResizeRequest {
@@ -342,7 +342,7 @@ struct TerminalResizeRequest {
 }
 
 struct TerminalChunkEvent {
-  data: []const u8,
+  data: str,
 }
 
 struct TerminalExitEvent {
@@ -350,19 +350,19 @@ struct TerminalExitEvent {
 }
 
 struct LabLanguageInfo {
-  id: []const u8,
-  label: []const u8,
-  ext: []const u8,
-  tool: []const u8,
+  id: str,
+  label: str,
+  ext: str,
+  tool: str,
   available: bool,
   supports_check: bool,
-  detail: []const u8,
+  detail: str,
 }
 
 struct LabRunRequest {
-  language: []const u8,
-  source: []const u8,
-  mode: []const u8,
+  language: str,
+  source: str,
+  mode: str,
 }
 
 struct LabRunResponse {
@@ -370,212 +370,212 @@ struct LabRunResponse {
   exit_code: u32,
   timed_out: bool,
   duration_ms: i64,
-  stdout: []const u8,
-  stderr: []const u8,
+  stdout: str,
+  stderr: str,
 }
 
 struct FileTreeEntry {
-  path: []const u8,
-  name: []const u8,
+  path: str,
+  name: str,
   is_dir: bool,
   depth: usize,
 }
 
 struct FileReadResponse {
-  path: []const u8,
+  path: str,
   size: usize,
   binary: bool,
-  content: []const u8,
+  content: str,
 }
 
 struct FileWriteRequest {
-  dir: []const u8,
-  path: []const u8,
-  content: []const u8,
+  dir: str,
+  path: str,
+  content: str,
 }
 
 struct FileWriteResponse {
   ok: bool,
-  path: []const u8,
+  path: str,
   size: usize,
-  error: []const u8,
+  error: str,
 }
 
 struct FileSearchHit {
-  path: []const u8,
+  path: str,
   line: u64,
-  text: []const u8,
+  text: str,
 }
 
 struct FileSearchResponse {
-  query: []const u8,
+  query: str,
   hits: []FileSearchHit,
   truncated: bool,
 }
 
 struct GitDiffStatResponse {
   is_repo: bool,
-  branch: []const u8,
+  branch: str,
   files: u64,
   insertions: u64,
   deletions: u64,
 }
 
 struct TerminalTailResponse {
-  id: []const u8,
-  cwd: []const u8,
-  output: []const u8,
+  id: str,
+  cwd: str,
+  output: str,
 }
 
 struct DesktopNotifyRequest {
-  title: []const u8,
-  body: []const u8,
-  urgency: []const u8,
+  title: str,
+  body: str,
+  urgency: str,
 }
 
 struct OpenDirRequest {
-  dir: []const u8,
+  dir: str,
 }
 
 struct OpenDirResponse {
   ok: bool,
-  workspace: []const u8,
-  dir: []const u8,
+  workspace: str,
+  dir: str,
 }
 
 struct GitChangedFile {
-  status: []const u8,
-  path: []const u8,
+  status: str,
+  path: str,
 }
 
 struct GitCommitInfo {
-  hash: []const u8,
-  subject: []const u8,
-  when: []const u8,
-  author: []const u8,
+  hash: str,
+  subject: str,
+  when: str,
+  author: str,
 }
 
 struct GitOverviewResponse {
   is_repo: bool,
-  branch: []const u8,
-  diff_label: []const u8,
-  diff: []const u8,
+  branch: str,
+  diff_label: str,
+  diff: str,
   changed: []GitChangedFile,
   commits: []GitCommitInfo,
 }
 
 struct PrSummary {
-  number: []const u8,
-  title: []const u8,
-  state: []const u8,
-  author: []const u8,
-  head_ref: []const u8,
-  base_ref: []const u8,
-  url: []const u8,
-  updated_at: []const u8,
+  number: str,
+  title: str,
+  state: str,
+  author: str,
+  head_ref: str,
+  base_ref: str,
+  url: str,
+  updated_at: str,
   is_draft: bool,
 }
 
 struct PrListResponse {
   available: bool,
-  error: []const u8,
+  error: str,
   prs: []PrSummary,
 }
 
 struct PrDetailResponse {
-  number: []const u8,
-  title: []const u8,
-  body: []const u8,
-  state: []const u8,
-  author: []const u8,
-  head_ref: []const u8,
-  base_ref: []const u8,
-  url: []const u8,
-  diff: []const u8,
-  error: []const u8,
+  number: str,
+  title: str,
+  body: str,
+  state: str,
+  author: str,
+  head_ref: str,
+  base_ref: str,
+  url: str,
+  diff: str,
+  error: str,
 }
 
 struct FileDiffResponse {
-  path: []const u8,
-  diff: []const u8,
+  path: str,
+  diff: str,
 }
 
 struct ConfigResponse {
-  path: []const u8,
-  source: []const u8,
-  default_provider: []const u8,
+  path: str,
+  source: str,
+  default_provider: str,
   port: u16,
-  database: []const u8,
-  workflows_dir: []const u8,
+  database: str,
+  workflows_dir: str,
 }
 
 struct SaveConfigRequest {
-  source: []const u8,
+  source: str,
 }
 
 struct SaveConfigResponse {
   ok: bool,
-  error: []const u8,
-  default_provider: []const u8,
+  error: str,
+  default_provider: str,
   providers: []ProviderStatus,
 }
 
 struct OpenConfigResponse {
   ok: bool,
-  editor: []const u8,
-  path: []const u8,
-  error: []const u8,
+  editor: str,
+  path: str,
+  error: str,
 }
 
 struct SkillInfo {
-  name: []const u8,
-  description: []const u8,
-  source: []const u8,
-  path: []const u8,
+  name: str,
+  description: str,
+  source: str,
+  path: str,
 }
 
 struct SkillReadResponse {
-  name: []const u8,
-  description: []const u8,
-  source: []const u8,
-  content: []const u8,
+  name: str,
+  description: str,
+  source: str,
+  content: str,
 }
 
 struct CommandInfo {
-  name: []const u8,
-  description: []const u8,
-  source: []const u8,
-  path: []const u8,
+  name: str,
+  description: str,
+  source: str,
+  path: str,
 }
 
 struct CommandReadResponse {
-  name: []const u8,
-  description: []const u8,
-  source: []const u8,
-  content: []const u8,
+  name: str,
+  description: str,
+  source: str,
+  content: str,
 }
 
 struct UploadRequest {
-  name: []const u8,
-  data_base64: []const u8,
+  name: str,
+  data_base64: str,
 }
 
 struct UploadResponse {
-  name: []const u8,
-  path: []const u8,
-  url: []const u8,
+  name: str,
+  path: str,
+  url: str,
   size: usize,
 }
 
 struct ScheduleRecord {
-  id: []const u8,
-  name: []const u8,
-  workspace: []const u8,
-  workflow: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  prompt: []const u8,
-  cwd: []const u8,
+  id: str,
+  name: str,
+  workspace: str,
+  workflow: str,
+  provider: str,
+  model: str,
+  prompt: str,
+  cwd: str,
   interval_mins: i64,
   enabled: bool,
   last_run_at: i64,
@@ -584,115 +584,115 @@ struct ScheduleRecord {
 }
 
 struct CreateScheduleRequest {
-  name: []const u8,
-  workspace: []const u8,
-  workflow: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  prompt: []const u8,
-  cwd: []const u8,
+  name: str,
+  workspace: str,
+  workflow: str,
+  provider: str,
+  model: str,
+  prompt: str,
+  cwd: str,
   interval_mins: i64,
 }
 
 struct WorktreeInfo {
   ok: bool,
-  vcs: []const u8,
-  path: []const u8,
-  branch: []const u8,
-  error: []const u8,
+  vcs: str,
+  path: str,
+  branch: str,
+  error: str,
 }
 
 struct RewindRequest {
-  op_id: []const u8,
+  op_id: str,
 }
 
 struct JjChangeInfo {
-  change_id: []const u8,
-  commit_id: []const u8,
-  bookmarks: []const u8,
-  description: []const u8,
+  change_id: str,
+  commit_id: str,
+  bookmarks: str,
+  description: str,
   empty: bool,
   conflict: bool,
   working_copy: bool,
-  author: []const u8,
-  when: []const u8,
+  author: str,
+  when: str,
 }
 
 struct JjWorkspaceInfo {
-  name: []const u8,
-  change_id: []const u8,
-  description: []const u8,
+  name: str,
+  change_id: str,
+  description: str,
 }
 
 struct JjStatusResponse {
   is_jj: bool,
   is_git: bool,
-  root: []const u8,
-  jj_version: []const u8,
-  git_version: []const u8,
-  current_change_id: []const u8,
-  op_id: []const u8,
-  diff_rev: []const u8,
-  diff: []const u8,
+  root: str,
+  jj_version: str,
+  git_version: str,
+  current_change_id: str,
+  op_id: str,
+  diff_rev: str,
+  diff: str,
   changes: []JjChangeInfo,
   workspaces: []JjWorkspaceInfo,
-  error: []const u8,
+  error: str,
 }
 
 struct JjActionRequest {
-  cwd: []const u8,
-  action: []const u8,
-  rev: []const u8,
-  message: []const u8,
+  cwd: str,
+  action: str,
+  rev: str,
+  message: str,
 }
 
 struct JjActionResponse {
   ok: bool,
-  output: []const u8,
-  error: []const u8,
+  output: str,
+  error: str,
 }
 
 struct VcsToolsStatus {
   jj_available: bool,
-  jj_version: []const u8,
+  jj_version: str,
   git_available: bool,
-  git_version: []const u8,
+  git_version: str,
   gh_available: bool,
-  gh_version: []const u8,
+  gh_version: str,
   ssh_available: bool,
   tailscale_available: bool,
 }
 
 struct ConnectionRecord {
-  id: []const u8,
-  kind: []const u8,
-  name: []const u8,
+  id: str,
+  kind: str,
+  name: str,
   enabled: bool,
-  endpoint: []const u8,
-  command: []const u8,
-  args: []const u8,
-  model: []const u8,
-  api_key_env: []const u8,
-  target: []const u8,
-  scope: []const u8,
-  status: []const u8,
-  detail: []const u8,
+  endpoint: str,
+  command: str,
+  args: str,
+  model: str,
+  api_key_env: str,
+  target: str,
+  scope: str,
+  status: str,
+  detail: str,
   created_at: i64,
   updated_at: i64,
 }
 
 struct UpsertConnectionRequest {
-  id: []const u8,
-  kind: []const u8,
-  name: []const u8,
+  id: str,
+  kind: str,
+  name: str,
   enabled: bool,
-  endpoint: []const u8,
-  command: []const u8,
-  args: []const u8,
-  model: []const u8,
-  api_key_env: []const u8,
-  target: []const u8,
-  scope: []const u8,
+  endpoint: str,
+  command: str,
+  args: str,
+  model: str,
+  api_key_env: str,
+  target: str,
+  scope: str,
 }
 
 struct ConnectionsListResponse {
@@ -702,56 +702,56 @@ struct ConnectionsListResponse {
 
 struct ConnectionTestResponse {
   ok: bool,
-  status: []const u8,
-  detail: []const u8,
+  status: str,
+  detail: str,
   latency_ms: i64,
 }
 
 struct AppSettings {
-  vcs_preferred: []const u8,
-  vcs_base_ref: []const u8,
+  vcs_preferred: str,
+  vcs_base_ref: str,
   vcs_auto_cleanup: bool,
-  default_effort: []const u8,
-  default_mode: []const u8,
+  default_effort: str,
+  default_mode: str,
   auto_minimize_sides: bool,
   notify_enabled: bool,
   sound_enabled: bool,
-  workspace_presets_json: []const u8,
-  system_prompt: []const u8,
-  post_edit_hook: []const u8,
+  workspace_presets_json: str,
+  system_prompt: str,
+  post_edit_hook: str,
   auto_audit_conductor: bool,
-  telegram_bot_token: []const u8,
-  telegram_chat_id: []const u8,
-  discord_webhook_url: []const u8,
-  github_token: []const u8,
-  github_repos: []const u8,
-  linear_api_key: []const u8,
-  linear_team_key: []const u8,
-  gitlab_url: []const u8,
-  gitlab_token: []const u8,
-  jira_url: []const u8,
-  jira_email: []const u8,
-  jira_token: []const u8,
-  hidden_providers: []const u8,
-  discord_bot_token: []const u8,
-  discord_channel_id: []const u8,
-  webhook_trigger_secret: []const u8,
-  webhook_trigger_label: []const u8,
+  telegram_bot_token: str,
+  telegram_chat_id: str,
+  discord_webhook_url: str,
+  github_token: str,
+  github_repos: str,
+  linear_api_key: str,
+  linear_team_key: str,
+  gitlab_url: str,
+  gitlab_token: str,
+  jira_url: str,
+  jira_email: str,
+  jira_token: str,
+  hidden_providers: str,
+  discord_bot_token: str,
+  discord_channel_id: str,
+  webhook_trigger_secret: str,
+  webhook_trigger_label: str,
 }
 
 struct DiscoveredTool {
-  id: []const u8,
-  name: []const u8,
-  category: []const u8,
-  binary: []const u8,
-  path: []const u8,
+  id: str,
+  name: str,
+  category: str,
+  binary: str,
+  path: str,
   found: bool,
-  version: []const u8,
-  latest_version: []const u8,
+  version: str,
+  latest_version: str,
   update_available: bool,
-  auth_status: []const u8,
-  auth_detail: []const u8,
-  update_cmd: []const u8,
+  auth_status: str,
+  auth_detail: str,
+  update_cmd: str,
 }
 
 struct DiscoveryResponse {
@@ -760,48 +760,48 @@ struct DiscoveryResponse {
 }
 
 struct ResumeRunRequest {
-  provider: []const u8,
-  model: []const u8,
+  provider: str,
+  model: str,
 }
 
 struct UpdateToolRequest {
-  id: []const u8,
+  id: str,
 }
 
 struct UpdateToolResponse {
   ok: bool,
-  output: []const u8,
-  error: []const u8,
+  output: str,
+  error: str,
 }
 
 struct SettleInfoResponse {
-  run_id: []const u8,
-  cwd: []const u8,
-  vcs_kind: []const u8,
-  branch: []const u8,
-  worktree_path: []const u8,
+  run_id: str,
+  cwd: str,
+  vcs_kind: str,
+  branch: str,
+  worktree_path: str,
   has_changes: bool,
   changed_count: usize,
-  diff_stat: []const u8,
+  diff_stat: str,
 }
 
 struct SettleRunRequest {
-  note: []const u8,
+  note: str,
   cleanup_worktree: bool,
-  commit_message: []const u8,
+  commit_message: str,
 }
 
 struct SettleRunResponse {
   ok: bool,
-  run_id: []const u8,
+  run_id: str,
   committed: bool,
   cleaned: bool,
-  error: []const u8,
+  error: str,
 }
 
 struct SettleAllRequest {
-  workspace: []const u8,
-  note: []const u8,
+  workspace: str,
+  note: str,
 }
 
 struct SettleAllResponse {
@@ -810,36 +810,36 @@ struct SettleAllResponse {
 }
 
 struct UpdateRunMetaRequest {
-  title: []const u8,
+  title: str,
   set_title: bool,
   pinned: bool,
   set_pinned: bool,
 }
 
 struct ForkRunRequest {
-  step_id: []const u8,
-  workspace: []const u8,
+  step_id: str,
+  workspace: str,
 }
 
 struct CompactRunResponse {
   ok: bool,
-  run_id: []const u8,
-  summary: []const u8,
+  run_id: str,
+  summary: str,
 }
 
 struct RunSearchHit {
   run: RunRecord,
-  snippet: []const u8,
-  match_source: []const u8,
+  snippet: str,
+  match_source: str,
 }
 
 struct RunExportResponse {
-  filename: []const u8,
-  markdown: []const u8,
+  filename: str,
+  markdown: str,
 }
 
 struct UsageBucket {
-  key: []const u8,
+  key: str,
   runs: i64,
   input_tokens: i64,
   output_tokens: i64,
@@ -858,155 +858,155 @@ struct UsageSummaryResponse {
 }
 
 struct VcsShipCheck {
-  name: []const u8,
-  status: []const u8,
-  conclusion: []const u8,
+  name: str,
+  status: str,
+  conclusion: str,
 }
 
 struct VcsShipStatusResponse {
   is_repo: bool,
-  vcs_kind: []const u8,
-  branch: []const u8,
+  vcs_kind: str,
+  branch: str,
   has_changes: bool,
   changed_count: usize,
-  diff_stat: []const u8,
-  pr_number: []const u8,
-  pr_title: []const u8,
-  pr_url: []const u8,
-  pr_state: []const u8,
+  diff_stat: str,
+  pr_number: str,
+  pr_title: str,
+  pr_url: str,
+  pr_state: str,
   checks: []VcsShipCheck,
 }
 
 struct VcsCommitRequest {
-  cwd: []const u8,
-  message: []const u8,
+  cwd: str,
+  message: str,
 }
 
 struct VcsCommitResponse {
   ok: bool,
-  vcs_kind: []const u8,
-  output: []const u8,
-  error: []const u8,
+  vcs_kind: str,
+  output: str,
+  error: str,
 }
 
 struct VcsPrCreateRequest {
-  cwd: []const u8,
-  title: []const u8,
-  body: []const u8,
+  cwd: str,
+  title: str,
+  body: str,
   draft: bool,
-  base: []const u8,
-  run_id: []const u8,
-  step_id: []const u8,
+  base: str,
+  run_id: str,
+  step_id: str,
 }
 
 struct VcsPrCreateResponse {
   ok: bool,
-  url: []const u8,
-  output: []const u8,
-  error: []const u8,
+  url: str,
+  output: str,
+  error: str,
 }
 
 struct HandoffRunRequest {
-  connection_id: []const u8,
+  connection_id: str,
 }
 
 struct HandoffRunResponse {
   ok: bool,
-  mode: []const u8,
-  remote_run_id: []const u8,
-  remote_url: []const u8,
-  ssh_target: []const u8,
-  ssh_cwd: []const u8,
-  ssh_cmd: []const u8,
-  detail: []const u8,
-  error: []const u8,
+  mode: str,
+  remote_run_id: str,
+  remote_url: str,
+  ssh_target: str,
+  ssh_cwd: str,
+  ssh_cmd: str,
+  detail: str,
+  error: str,
 }
 
 struct VoiceTranscribeRequest {
-  mime_type: []const u8,
-  data_base64: []const u8,
+  mime_type: str,
+  data_base64: str,
 }
 
 struct VoiceTranscribeResponse {
   ok: bool,
-  text: []const u8,
-  engine: []const u8,
-  error: []const u8,
+  text: str,
+  engine: str,
+  error: str,
 }
 
 struct DiscoveredProject {
-  name: []const u8,
-  path: []const u8,
-  vcs: []const u8,
+  name: str,
+  path: str,
+  vcs: str,
 }
 
 struct ProjectDiscoverResponse {
-  default_parent: []const u8,
+  default_parent: str,
   projects: []DiscoveredProject,
 }
 
 struct CreateProjectRequest {
-  name: []const u8,
-  parent_dir: []const u8,
-  vcs: []const u8,
+  name: str,
+  parent_dir: str,
+  vcs: str,
 }
 
 struct CreateProjectResponse {
   ok: bool,
-  name: []const u8,
-  path: []const u8,
-  vcs: []const u8,
-  error: []const u8,
+  name: str,
+  path: str,
+  vcs: str,
+  error: str,
 }
 
 // ============================================================
 // IMPORT FROM OTHER APPS (T3 Code, Claude Code, Codex, OpenCode, File)
 // ============================================================
 struct ImportProjectItem {
-  source: []const u8,
-  name: []const u8,
-  path: []const u8,
-  vcs: []const u8,
+  source: str,
+  name: str,
+  path: str,
+  vcs: str,
   exists: bool,
 }
 
 struct ImportThreadItem {
-  source: []const u8,
-  external_id: []const u8,
-  external_ref: []const u8,
-  title: []const u8,
-  cwd: []const u8,
-  project_name: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  session_id: []const u8,
+  source: str,
+  external_id: str,
+  external_ref: str,
+  title: str,
+  cwd: str,
+  project_name: str,
+  provider: str,
+  model: str,
+  session_id: str,
   resumable: bool,
   message_count: i64,
   updated_at: i64,
   already_imported: bool,
   settled: bool,
-  source_path: []const u8,
+  source_path: str,
 }
 
 struct ImportMcpItem {
-  source: []const u8,
-  name: []const u8,
-  command: []const u8,
-  args: []const u8,
-  endpoint: []const u8,
-  scope: []const u8,
+  source: str,
+  name: str,
+  command: str,
+  args: str,
+  endpoint: str,
+  scope: str,
   already_imported: bool,
 }
 
 struct ImportSourceSummary {
-  id: []const u8,
-  label: []const u8,
+  id: str,
+  label: str,
   detected: bool,
-  location: []const u8,
+  location: str,
   project_count: usize,
   thread_count: usize,
   mcp_count: usize,
-  detail: []const u8,
+  detail: str,
 }
 
 struct ImportScanResponse {
@@ -1018,18 +1018,18 @@ struct ImportScanResponse {
 }
 
 struct ImportThreadSelection {
-  source: []const u8,
-  external_id: []const u8,
-  workspace: []const u8,
-  source_path: []const u8,
+  source: str,
+  external_id: str,
+  workspace: str,
+  source_path: str,
 }
 
 struct ImportMcpSelection {
-  name: []const u8,
-  command: []const u8,
-  args: []const u8,
-  endpoint: []const u8,
-  scope: []const u8,
+  name: str,
+  command: str,
+  args: str,
+  endpoint: str,
+  scope: str,
 }
 
 struct ImportApplyRequest {
@@ -1038,10 +1038,10 @@ struct ImportApplyRequest {
 }
 
 struct ImportedRunInfo {
-  run_id: []const u8,
-  workspace: []const u8,
-  title: []const u8,
-  source: []const u8,
+  run_id: str,
+  workspace: str,
+  title: str,
+  source: str,
   resumable: bool,
   settled: bool,
 }
@@ -1052,16 +1052,16 @@ struct ImportApplyResponse {
   skipped_threads: usize,
   imported_mcps: usize,
   skipped_mcps: usize,
-  errors: [][]const u8,
+  errors: []str,
 }
 
 struct SyncRunResponse {
   ok: bool,
   changed: bool,
-  run_id: []const u8,
-  source: []const u8,
+  run_id: str,
+  source: str,
   step_count: usize,
-  detail: []const u8,
+  detail: str,
 }
 
 struct SyncAllResponse {
@@ -1071,15 +1071,15 @@ struct SyncAllResponse {
 }
 
 struct ComputerOutputInfo {
-  name: []const u8,
+  name: str,
   width: i64,
   height: i64,
 }
 
 struct ComputerWindowInfo {
   id: i64,
-  title: []const u8,
-  app_id: []const u8,
+  title: str,
+  app_id: str,
   workspace_id: i64,
   is_focused: bool,
 }
@@ -1087,22 +1087,22 @@ struct ComputerWindowInfo {
 struct ComputerActionLog {
   id: i64,
   ts: i64,
-  action: []const u8,
-  target: []const u8,
+  action: str,
+  target: str,
   ok: bool,
-  detail: []const u8,
-  screenshot_url: []const u8,
+  detail: str,
+  screenshot_url: str,
 }
 
 struct ComputerStatusResponse {
   ok: bool,
-  session_type: []const u8,
-  desktop: []const u8,
-  screenshot_backend: []const u8,
-  input_backend: []const u8,
-  clipboard_backend: []const u8,
-  input_install_hint: []const u8,
-  safety_mode: []const u8,
+  session_type: str,
+  desktop: str,
+  screenshot_backend: str,
+  input_backend: str,
+  clipboard_backend: str,
+  input_install_hint: str,
+  safety_mode: str,
   halted: bool,
   outputs: []ComputerOutputInfo,
   windows: []ComputerWindowInfo,
@@ -1116,461 +1116,461 @@ struct ComputerScreenshotRequest {
 
 struct ComputerScreenshotResponse {
   ok: bool,
-  url: []const u8,
-  path: []const u8,
-  target: []const u8,
+  url: str,
+  path: str,
+  target: str,
   ts: i64,
-  error: []const u8,
+  error: str,
 }
 
 struct ComputerActionRequest {
-  action: []const u8,
+  action: str,
   window_id: i64,
   x: i64,
   y: i64,
   delta_y: i64,
-  text: []const u8,
-  key: []const u8,
+  text: str,
+  key: str,
   capture_after: bool,
 }
 
 struct ComputerActionResponse {
   ok: bool,
-  action: []const u8,
-  detail: []const u8,
-  output: []const u8,
-  screenshot_url: []const u8,
-  screenshot_path: []const u8,
-  error: []const u8,
+  action: str,
+  detail: str,
+  output: str,
+  screenshot_url: str,
+  screenshot_path: str,
+  error: str,
 }
 
 struct ComputerSafetyRequest {
-  safety_mode: []const u8,
+  safety_mode: str,
   halted: bool,
 }
 
 struct ImportFileRequest {
-  filename: []const u8,
-  content: []const u8,
-  kind: []const u8,
-  title: []const u8,
-  workspace: []const u8,
-  cwd: []const u8,
-  provider: []const u8,
+  filename: str,
+  content: str,
+  kind: str,
+  title: str,
+  workspace: str,
+  cwd: str,
+  provider: str,
 }
 
 struct ImportFileResponse {
   ok: bool,
-  kind: []const u8,
-  run_id: []const u8,
-  workspace: []const u8,
-  title: []const u8,
+  kind: str,
+  run_id: str,
+  workspace: str,
+  title: str,
   turn_count: usize,
   imported_mcps: usize,
   skipped_mcps: usize,
-  error: []const u8,
+  error: str,
 }
 
 // ============================================================
 // DUET CONNECT — TAILSCALE PAIRING, DEVICE AUTH & LIVE SYNC
 // ============================================================
 struct PairedDeviceRecord {
-  id: []const u8,
-  name: []const u8,
-  platform: []const u8,
-  last_ip: []const u8,
+  id: str,
+  name: str,
+  platform: str,
+  last_ip: str,
   created_at: i64,
   last_seen_at: i64,
 }
 
 struct ActivePairingCode {
-  code: []const u8,
+  code: str,
   expires_at: i64,
-  qr_payload: []const u8,
-  deep_link: []const u8,
+  qr_payload: str,
+  deep_link: str,
 }
 
 struct ConnectStatusResponse {
-  host_name: []const u8,
+  host_name: str,
   port: u16,
-  bind_mode: []const u8,
+  bind_mode: str,
   tailscale_online: bool,
-  tailscale_ip: []const u8,
-  tailscale_dns: []const u8,
-  lan_ip: []const u8,
-  public_url: []const u8,
-  primary_url: []const u8,
-  urls: [][]const u8,
+  tailscale_ip: str,
+  tailscale_dns: str,
+  lan_ip: str,
+  public_url: str,
+  primary_url: str,
+  urls: []str,
   pairing: ActivePairingCode,
   devices: []PairedDeviceRecord,
 }
 
 struct ClaimPairingRequest {
-  code: []const u8,
-  device_name: []const u8,
-  platform: []const u8,
+  code: str,
+  device_name: str,
+  platform: str,
 }
 
 struct ClaimPairingResponse {
   ok: bool,
-  device_id: []const u8,
-  token: []const u8,
-  host_name: []const u8,
-  primary_url: []const u8,
-  urls: [][]const u8,
-  error: []const u8,
+  device_id: str,
+  token: str,
+  host_name: str,
+  primary_url: str,
+  urls: []str,
+  error: str,
 }
 
 struct SetPublicUrlRequest {
-  public_url: []const u8,
+  public_url: str,
 }
 
 struct SyncStatePayload {
   version: i64,
-  workspaces_json: []const u8,
-  workspace_dirs_json: []const u8,
-  active_workspace: []const u8,
-  read_cursors_json: []const u8,
+  workspaces_json: str,
+  workspace_dirs_json: str,
+  active_workspace: str,
+  read_cursors_json: str,
   updated_at: i64,
 }
 
 struct RegisterPushTokenRequest {
-  push_token: []const u8,
+  push_token: str,
 }
 
 struct TailscaleServeRequest {
-  mode: []const u8, // "serve" | "funnel" | "off"
+  mode: str, // "serve" | "funnel" | "off"
 }
 
 struct TailscaleServeResponse {
   ok: bool,
-  mode: []const u8,
-  url: []const u8,
-  output: []const u8,
-  error: []const u8,
+  mode: str,
+  url: str,
+  output: str,
+  error: str,
   status: ConnectStatusResponse,
 }
 
 struct LinkedRemoteHost {
-  id: []const u8,
-  name: []const u8,
-  url: []const u8,
+  id: str,
+  name: str,
+  url: str,
   created_at: i64,
 }
 
 struct PairRemoteHostRequest {
-  url: []const u8,
-  code: []const u8,
-  name: []const u8,
+  url: str,
+  code: str,
+  name: str,
 }
 
 struct PairRemoteHostResponse {
   ok: bool,
   host: LinkedRemoteHost,
-  error: []const u8,
+  error: str,
 }
 
 struct RemoteLaunchRequest {
-  workspace: []const u8,
-  prompt: []const u8,
-  provider: []const u8,
-  model: []const u8,
+  workspace: str,
+  prompt: str,
+  provider: str,
+  model: str,
 }
 
 struct RemoteLaunchResponse {
   ok: bool,
-  remote_run_id: []const u8,
-  remote_url: []const u8,
-  error: []const u8,
+  remote_run_id: str,
+  remote_url: str,
+  error: str,
 }
 
 struct ProjectContextResponse {
-  cwd: []const u8,
-  rules_files: [][]const u8,
-  verify_cmd: []const u8,
-  verify_label: []const u8,
+  cwd: str,
+  rules_files: []str,
+  verify_cmd: str,
+  verify_label: str,
 }
 
 struct ProjectVerifyRequest {
-  cwd: []const u8,
-  command: []const u8,
+  cwd: str,
+  command: str,
 }
 
 struct ProjectVerifyResponse {
   ok: bool,
-  command: []const u8,
+  command: str,
   exit_code: u32,
   duration_ms: i64,
-  output: []const u8,
+  output: str,
 }
 
 struct RelayConfigRequest {
   enabled: bool,
-  url: []const u8,
-  secret: []const u8,
-  machine_name: []const u8,
+  url: str,
+  secret: str,
+  machine_name: str,
 }
 
 struct RelayStatusResponse {
   enabled: bool,
   connected: bool,
-  url: []const u8,
-  machine_id: []const u8,
-  machine_name: []const u8,
-  public_machine_url: []const u8,
+  url: str,
+  machine_id: str,
+  machine_name: str,
+  public_machine_url: str,
   has_secret: bool,
-  last_error: []const u8,
+  last_error: str,
   last_ping_at: i64,
 }
 
 struct RelayMachineInfo {
-  id: []const u8,
-  name: []const u8,
+  id: str,
+  name: str,
   online: bool,
   last_seen: i64,
-  url: []const u8,
+  url: str,
 }
 
 struct RelayMachinesResponse {
-  service: []const u8,
+  service: str,
   machines: []RelayMachineInfo,
 }
 
 struct RelayRegisterRequest {
-  machine_id: []const u8,
-  name: []const u8,
-  secret: []const u8,
+  machine_id: str,
+  name: str,
+  secret: str,
 }
 
 struct RelayPollResponse {
   has_request: bool,
-  req_id: []const u8,
-  method: []const u8,
-  path: []const u8,
-  content_type: []const u8,
-  auth_header: []const u8,
-  body_b64: []const u8,
+  req_id: str,
+  method: str,
+  path: str,
+  content_type: str,
+  auth_header: str,
+  body_b64: str,
 }
 
 struct RelayRespondRequest {
-  req_id: []const u8,
-  secret: []const u8,
+  req_id: str,
+  secret: str,
   status: u16,
-  content_type: []const u8,
-  body_b64: []const u8,
+  content_type: str,
+  body_b64: str,
 }
 
 struct RemoteSessionResponse {
   ok: bool,
-  id: []const u8,
-  name: []const u8,
-  url: []const u8,
-  token: []const u8,
-  error: []const u8,
+  id: str,
+  name: str,
+  url: str,
+  token: str,
+  error: str,
 }
 
 // ============================================================
 // INTERACTIVE HTML RENDERS & MULTI-TYPE AGENT PROMPT INPUTS
 // ============================================================
 struct HtmlRenderRequest {
-  step_id: []const u8,
-  title: []const u8,
-  html: []const u8,
-  path: []const u8,
+  step_id: str,
+  title: str,
+  html: str,
+  path: str,
   height: i64,
 }
 
 struct HtmlRenderResponse {
   ok: bool,
-  id: []const u8,
-  title: []const u8,
-  url: []const u8,
+  id: str,
+  title: str,
+  url: str,
   height: i64,
-  error: []const u8,
+  error: str,
 }
 
 struct RunPromptRecord {
-  id: []const u8,
-  run_id: []const u8,
-  step_id: []const u8,
-  title: []const u8,
-  description: []const u8,
-  spec_json: []const u8,
-  status: []const u8,
-  response_json: []const u8,
+  id: str,
+  run_id: str,
+  step_id: str,
+  title: str,
+  description: str,
+  spec_json: str,
+  status: str,
+  response_json: str,
   is_secret: bool,
   created_at: i64,
   answered_at: i64,
 }
 
 struct CreatePromptRequest {
-  step_id: []const u8,
-  title: []const u8,
-  description: []const u8,
-  spec_json: []const u8,
+  step_id: str,
+  title: str,
+  description: str,
+  spec_json: str,
   is_secret: bool,
 }
 
 struct AnswerPromptRequest {
-  response_json: []const u8,
+  response_json: str,
 }
 
 struct UpdateTasksRequest {
-  step_id: []const u8,
-  tasks_json: []const u8,
+  step_id: str,
+  tasks_json: str,
 }
 
 // ============================================================
 // HTML PREVIEW (HEADLESS SELF-CHECK) & SHARED BROWSER AUTOMATION
 // ============================================================
 struct HtmlPreviewRequest {
-  path: []const u8,
-  html: []const u8,
+  path: str,
+  html: str,
   width: i64,
-  appearance: []const u8,
+  appearance: str,
 }
 
 struct HtmlPreviewResponse {
   ok: bool,
   width: i64,
   content_height: i64,
-  screenshot_path: []const u8,
-  screenshot_url: []const u8,
-  console_json: []const u8,
-  error: []const u8,
+  screenshot_path: str,
+  screenshot_url: str,
+  console_json: str,
+  error: str,
 }
 
 struct BrowserCommandRequest {
-  action: []const u8,
-  url: []const u8,
-  target: []const u8,
-  value: []const u8,
-  expression: []const u8,
+  action: str,
+  url: str,
+  target: str,
+  value: str,
+  expression: str,
 }
 
 struct BrowserCommandResponse {
   ok: bool,
   running: bool,
-  url: []const u8,
-  title: []const u8,
-  elements: []const u8,
-  text: []const u8,
-  value_json: []const u8,
-  screenshot_path: []const u8,
-  screenshot_url: []const u8,
-  error: []const u8,
+  url: str,
+  title: str,
+  elements: str,
+  text: str,
+  value_json: str,
+  screenshot_path: str,
+  screenshot_url: str,
+  error: str,
 }
 
 // ============================================================
 // PR REVIEW DEPTH — VIEWED TRACKING & CI CHECKS / RERUN
 // ============================================================
 struct PrViewedToggleRequest {
-  dir: []const u8,
-  path: []const u8,
+  dir: str,
+  path: str,
   viewed: bool,
 }
 
 struct PrViewedFilesResponse {
-  pr_number: []const u8,
-  files: [][]const u8,
+  pr_number: str,
+  files: []str,
 }
 
 struct PrCheckItem {
-  name: []const u8,
-  state: []const u8,
-  bucket: []const u8,
-  workflow: []const u8,
-  link: []const u8,
+  name: str,
+  state: str,
+  bucket: str,
+  workflow: str,
+  link: str,
 }
 
 struct PrChecksResponse {
   ok: bool,
-  pr_number: []const u8,
+  pr_number: str,
   checks: []PrCheckItem,
-  failed_logs: []const u8,
-  error: []const u8,
+  failed_logs: str,
+  error: str,
 }
 
 struct PrRerunResponse {
   ok: bool,
-  message: []const u8,
-  error: []const u8,
+  message: str,
+  error: str,
 }
 
 // ============================================================
 // CROSS-MODEL AI DIFF AUDIT (INLINE BUGBOT)
 // ============================================================
 struct DiffAuditRequest {
-  dir: []const u8,
-  diff: []const u8,
-  author_provider: []const u8,
-  provider: []const u8,
+  dir: str,
+  diff: str,
+  author_provider: str,
+  provider: str,
 }
 
 struct DiffAuditFinding {
-  file: []const u8,
+  file: str,
   line: i64,
-  severity: []const u8,
-  title: []const u8,
-  comment: []const u8,
+  severity: str,
+  title: str,
+  comment: str,
 }
 
 struct DiffAuditJsonPayload {
-  summary: []const u8,
+  summary: str,
   findings: []DiffAuditFinding,
 }
 
 struct DiffAuditResponse {
   ok: bool,
-  reviewer_provider: []const u8,
-  reviewer_model: []const u8,
-  summary: []const u8,
+  reviewer_provider: str,
+  reviewer_model: str,
+  summary: str,
   findings: []DiffAuditFinding,
-  error: []const u8,
+  error: str,
 }
 
 struct RewindBranchRequest {
-  step_id: []const u8,
-  prev_step_id: []const u8,
-  prompt: []const u8,
+  step_id: str,
+  prev_step_id: str,
+  prompt: str,
   rewind_code: bool,
-  op_id: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  workspace: []const u8,
+  op_id: str,
+  provider: str,
+  model: str,
+  workspace: str,
 }
 
 // ============================================================
 // GITHUB ISSUES INBOX & TELEGRAM / DISCORD BRIDGE
 // ============================================================
 struct IssueSummary {
-  source: []const u8,
-  key: []const u8,
+  source: str,
+  key: str,
   number: u64,
-  title: []const u8,
-  state: []const u8,
-  author: []const u8,
-  labels: [][]const u8,
-  url: []const u8,
-  updated_at: []const u8,
-  workspace: []const u8,
-  dir: []const u8,
+  title: str,
+  state: str,
+  author: str,
+  labels: []str,
+  url: str,
+  updated_at: str,
+  workspace: str,
+  dir: str,
 }
 
 struct IssuesListResponse {
   available: bool,
   items: []IssueSummary,
-  error: []const u8,
+  error: str,
 }
 
 struct BridgeTestRequest {
-  message: []const u8,
+  message: str,
 }
 
 struct BridgeTestResponse {
   ok: bool,
-  detail: []const u8,
-  error: []const u8,
+  detail: str,
+  error: str,
 }
 
 // ============================================================
@@ -1578,25 +1578,25 @@ struct BridgeTestResponse {
 // KNOWLEDGE STUDIO & PROVIDER ANALYTICS
 // ============================================================
 struct RaceScorecardRequest {
-  run_ids: [][]const u8,
+  run_ids: []str,
   run_verify: bool,
-  command: []const u8,
+  command: str,
 }
 
 struct RaceEntryResult {
-  run_id: []const u8,
-  provider: []const u8,
-  model: []const u8,
-  status: []const u8,
-  worktree_branch: []const u8,
-  worktree_path: []const u8,
+  run_id: str,
+  provider: str,
+  model: str,
+  status: str,
+  worktree_branch: str,
+  worktree_path: str,
   additions: i64,
   deletions: i64,
   files_changed: i64,
   verify_ran: bool,
   verify_ok: bool,
   verify_ms: i64,
-  verify_output: []const u8,
+  verify_output: str,
   duration_ms: i64,
   cost_micros: i64,
 }
@@ -1606,9 +1606,9 @@ struct RaceScorecardResponse {
 }
 
 struct RaceAdoptRequest {
-  winner_run_id: []const u8,
-  loser_run_ids: [][]const u8,
-  base_dir: []const u8,
+  winner_run_id: str,
+  loser_run_ids: []str,
+  base_dir: str,
   apply_changes: bool,
 }
 
@@ -1616,38 +1616,38 @@ struct RaceAdoptResponse {
   ok: bool,
   applied: bool,
   cleaned_losers: u64,
-  detail: []const u8,
-  error: []const u8,
+  detail: str,
+  error: str,
 }
 
 struct ConflictFileEntry {
-  file: []const u8,
-  run_ids: [][]const u8,
-  branches: [][]const u8,
-  titles: [][]const u8,
+  file: str,
+  run_ids: []str,
+  branches: []str,
+  titles: []str,
 }
 
 struct WorktreeThreadItem {
-  run_id: []const u8,
-  title: []const u8,
-  status: []const u8,
-  branch: []const u8,
-  worktree_path: []const u8,
-  files: [][]const u8,
+  run_id: str,
+  title: str,
+  status: str,
+  branch: str,
+  worktree_path: str,
+  files: []str,
   additions: i64,
   deletions: i64,
   overlapping: bool,
 }
 
 struct ConflictRadarResponse {
-  dir: []const u8,
+  dir: str,
   worktrees: []WorktreeThreadItem,
   overlaps: []ConflictFileEntry,
 }
 
 struct MergeWorktreeRequest {
-  run_id: []const u8,
-  base_dir: []const u8,
+  run_id: str,
+  base_dir: str,
   run_verify: bool,
   cleanup: bool,
 }
@@ -1657,44 +1657,44 @@ struct MergeWorktreeResponse {
   merged: bool,
   verified: bool,
   cleaned: bool,
-  conflict_files: [][]const u8,
-  detail: []const u8,
-  error: []const u8,
+  conflict_files: []str,
+  detail: str,
+  error: str,
 }
 
 struct WebhookTriggerResponse {
   ok: bool,
   dispatched: bool,
-  run_id: []const u8,
-  detail: []const u8,
-  error: []const u8,
+  run_id: str,
+  detail: str,
+  error: str,
 }
 
 struct KnowledgeDocItem {
-  id: []const u8,
-  label: []const u8,
-  path: []const u8,
+  id: str,
+  label: str,
+  path: str,
   exists: bool,
-  content: []const u8,
+  content: str,
 }
 
 struct KnowledgeListResponse {
-  dir: []const u8,
-  workspace: []const u8,
+  dir: str,
+  workspace: str,
   memory: ProjectMemoryRecord,
   docs: []KnowledgeDocItem,
   skills: []SkillInfo,
 }
 
 struct KnowledgeSaveRequest {
-  workspace: []const u8,
-  dir: []const u8,
-  path: []const u8,
-  content: []const u8,
+  workspace: str,
+  dir: str,
+  path: str,
+  content: str,
 }
 
 struct ProviderMetricItem {
-  provider: []const u8,
+  provider: str,
   total_runs: u64,
   completed_runs: u64,
   failed_runs: u64,
@@ -1715,59 +1715,59 @@ struct AnalyticsResponse {
 
 struct PrInspectResponse {
   ok: bool,
-  number: []const u8,
-  repo: []const u8,
-  title: []const u8,
-  body: []const u8,
-  state: []const u8,
+  number: str,
+  repo: str,
+  title: str,
+  body: str,
+  state: str,
   is_draft: bool,
-  author: []const u8,
-  head_ref: []const u8,
-  base_ref: []const u8,
-  url: []const u8,
+  author: str,
+  head_ref: str,
+  base_ref: str,
+  url: str,
   additions: i64,
   deletions: i64,
   changed_files: i64,
-  review_decision: []const u8,
-  mergeable: []const u8,
-  updated_at: []const u8,
+  review_decision: str,
+  mergeable: str,
+  updated_at: str,
   checks: []PrCheckItem,
   checks_pass: i64,
   checks_fail: i64,
   checks_pending: i64,
-  failed_logs: []const u8,
-  diff: []const u8,
-  error: []const u8,
+  failed_logs: str,
+  diff: str,
+  error: str,
 }
 
 struct PrActionRequest {
-  url: []const u8,
-  number: []const u8,
-  dir: []const u8,
-  method: []const u8,
+  url: str,
+  number: str,
+  dir: str,
+  method: str,
   delete_branch: bool,
 }
 
 struct PrActionResponse {
   ok: bool,
-  message: []const u8,
-  url: []const u8,
-  error: []const u8,
+  message: str,
+  url: str,
+  error: str,
 }
 
 struct OpenUrlRequest {
-  url: []const u8,
+  url: str,
 }
 
 struct OpenUrlResponse {
   ok: bool,
-  opener: []const u8,
-  url: []const u8,
-  error: []const u8,
+  opener: str,
+  url: str,
+  error: str,
 }
 
 struct PrOpenedEventPayload {
-  url: []const u8,
-  title: []const u8,
+  url: str,
+  title: str,
   draft: bool,
 }

@@ -1,7 +1,6 @@
 // Parallel DAG scheduler, prompt template interpolation, approval gates, retries,
 // cancellation, and live steering.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
@@ -15,11 +14,11 @@ use "std/thread/posix"
 use "std/time"
 
 // Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders.
-fn render_template(arena: *mem.Arena, template: []const u8, input: []const u8, steps: []const StepRecord) []const u8 {
+fn render_template(arena: *mem.Arena, template: str, input: str, steps: []const StepRecord) str {
   current := strings.replace(arena, template, "{{input}}", input)
   for step in steps {
     token := strings.format(arena, "{{{{steps.{}.output}}}}", step.step_id)
-    if bytes.contains(current, token) {
+    if strings.contains(current, token) {
       current = strings.replace(arena, current, token, step.output)
     }
   }
@@ -55,21 +54,21 @@ struct StepExecArgs {
 fn should_mark_run_failed(steps: []const StepRecord) bool {
   if steps.len == 0 { return false }
   last := steps[steps.len - 1]
-  if bytes.starts_with(last.step_id, "steer_") {
-    if bytes.equal(last.status, "completed") { return false }
-    if bytes.equal(last.status, "failed") || bytes.equal(last.status, "rejected") { return true }
+  if strings.starts_with(last.step_id, "steer_") {
+    if str_eq(last.status, "completed") { return false }
+    if str_eq(last.status, "failed") || str_eq(last.status, "rejected") { return true }
   }
   for s in steps {
-    if bytes.equal(s.status, "failed") || bytes.equal(s.status, "rejected") {
+    if str_eq(s.status, "failed") || str_eq(s.status, "rejected") {
       return true
     }
   }
   return false
 }
 
-fn find_step_in_slice(steps: []const StepRecord, id: []const u8) *const StepRecord {
+fn find_step_in_slice(steps: []const StepRecord, id: str) *const StepRecord {
   for *s in steps {
-    if bytes.equal(s.step_id, id) { return s }
+    if str_eq(s.step_id, id) { return s }
   }
   return nil
 }
@@ -78,7 +77,7 @@ fn all_needs_completed(step: *const StepRecord, steps: []const StepRecord) bool 
   for need in step.needs {
     dep := find_step_in_slice(steps, need)
     if dep == nil { return false }
-    if !bytes.equal(dep.status, "completed") { return false }
+    if !str_eq(dep.status, "completed") { return false }
   }
   return true
 }
@@ -87,7 +86,7 @@ fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
   for need in step.needs {
     dep := find_step_in_slice(steps, need)
     if dep == nil { return true }
-    if bytes.equal(dep.status, "failed") || bytes.equal(dep.status, "rejected") || bytes.equal(dep.status, "cancelled") || bytes.equal(dep.status, "skipped") {
+    if str_eq(dep.status, "failed") || str_eq(dep.status, "rejected") || str_eq(dep.status, "cancelled") || str_eq(dep.status, "skipped") {
       return true
     }
   }
@@ -99,9 +98,9 @@ fn step_worker_entry(args: *StepExecArgs) {
   defer mem.arena_release(arena)
 
   eng := args.eng
-  run_id := args.run_id[..args.run_id_len]
-  step_id := args.step_id[..args.step_id_len]
-  cwd := args.cwd[..args.cwd_len]
+  run_id := strings.from_bytes(args.run_id[..args.run_id_len])
+  step_id := strings.from_bytes(args.step_id[..args.step_id_len])
+  cwd := strings.from_bytes(args.cwd[..args.cwd_len])
 
   run := get_run(eng, arena, run_id) catch { return }
   steps := get_run_steps(eng, arena, run_id)
@@ -114,27 +113,27 @@ fn step_worker_entry(args: *StepExecArgs) {
   // Only inject prior text context manually if we don't have a native CLI session to resume
   // (e.g., switching providers mid-thread, mock, or HTTP adapters).
   has_native_resume := false
-  if run.session_id.len > 0 && bytes.starts_with(step.step_id, "steer_") {
+  if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
     prov_check := find_provider(&eng.config, step.provider) catch {
       break ProviderConfig{}
     }
-    if bytes.equal(prov_check.kind, "claude-cli") ||
-      bytes.equal(prov_check.kind, "codex-cli") ||
-      bytes.equal(prov_check.kind, "antigravity-cli")
+    if str_eq(prov_check.kind, "claude-cli") ||
+      str_eq(prov_check.kind, "codex-cli") ||
+      str_eq(prov_check.kind, "antigravity-cli")
     {
       // Ensure the prior step used the same provider before resuming its native session.
-      if steps.len >= 2 && bytes.equal(steps[0].provider, step.provider) {
+      if steps.len >= 2 && str_eq(steps[0].provider, step.provider) {
         has_native_resume = true
       }
     }
   }
 
-  if bytes.starts_with(step.step_id, "steer_") && !has_native_resume {
+  if strings.starts_with(step.step_id, "steer_") && !has_native_resume {
     ctx := strings.make_builder(arena, 2048)
     strings.push(&ctx, "Previous thread context:\n")
     strings.push_format(&ctx, "Initial prompt: {}\n", run.prompt)
     for prev in steps {
-      if bytes.equal(prev.step_id, step.step_id) { break }
+      if str_eq(prev.step_id, step.step_id) { break }
       if prev.output.len > 0 {
         snippet := prev.output
         if snippet.len > 1200 { snippet = snippet[..1200] }
@@ -142,7 +141,7 @@ fn step_worker_entry(args: *StepExecArgs) {
       }
     }
     strings.push_format(&ctx, "\nFollow-up instruction:\n{}", rendered_prompt)
-    rendered_prompt = strings.bytes(&ctx)
+    rendered_prompt = strings.text(&ctx)
   }
 
   max_attempts: u32 = step.retry_max + 1
@@ -168,11 +167,11 @@ fn step_worker_entry(args: *StepExecArgs) {
       set_step_op_id(eng, run_id, step_id, pre_op)
     }
 
-    resume_id: []const u8 = ""
+    resume_id: str = ""
     if has_native_resume { resume_id = run.session_id }
     eff_mode := run.interaction_mode
     // Once the user approves the execution step of a Plan-mode thread, unlock edits!
-    if bytes.equal(eff_mode, "plan") && bytes.equal(step.step_id, "execute") {
+    if str_eq(eff_mode, "plan") && str_eq(step.step_id, "execute") {
       eff_mode = "default"
     }
     res := execute_step_adapter(
@@ -228,7 +227,7 @@ fn step_worker_entry(args: *StepExecArgs) {
 }
 
 // Drives a single run through its DAG until all steps finish, fail, or cancel.
-fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
+fn run_coordinator_loop(eng: *Engine, run_id: str) {
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
 
@@ -238,10 +237,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
   for {
     mem.arena_reset(scratch)
     run := get_run(eng, scratch, run_id) catch { return }
-    if bytes.equal(run.status, "cancelled") {
+    if str_eq(run.status, "cancelled") {
       steps_cancel := get_run_steps(eng, scratch, run_id)
       for s in steps_cancel {
-        if bytes.equal(s.status, "pending") || bytes.equal(s.status, "waiting_approval") {
+        if str_eq(s.status, "pending") || str_eq(s.status, "waiting_approval") {
           update_step_state(eng, run_id, s.step_id, "cancelled", s.attempt, s.output, "Run cancelled", false, true)
         }
       }
@@ -257,20 +256,20 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     launched_any := false
 
     for s in steps {
-      if bytes.equal(s.status, "running") {
+      if str_eq(s.status, "running") {
         running_count += 1
-      } else if bytes.equal(s.status, "waiting_approval") {
+      } else if str_eq(s.status, "waiting_approval") {
         waiting_count += 1
-      } else if bytes.equal(s.status, "rate_limited") {
+      } else if str_eq(s.status, "rate_limited") {
         rate_limited_count += 1
-      } else if bytes.equal(s.status, "pending") {
+      } else if str_eq(s.status, "pending") {
         if any_need_blocked(&s, steps) {
           update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
           emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
           launched_any = true
         } else if all_needs_completed(&s, steps) {
           // Gate step or approval-gated step pauses until user approves.
-          if bytes.equal(s.kind, "gate") {
+          if str_eq(s.kind, "gate") {
             if s.approved {
               update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
               emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
@@ -350,8 +349,8 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
       } else {
         // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
         settings := load_app_settings(eng, scratch)
-        hook_cmd := bytes.trim(settings.post_edit_hook)
-        if hook_cmd.len > 0 && run.cwd.len > 0 && !bytes.equal(run.workflow_name, "import") && steps.len > last_hook_step_count {
+        hook_cmd := strings.trim(settings.post_edit_hook)
+        if hook_cmd.len > 0 && run.cwd.len > 0 && !str_eq(run.workflow_name, "import") && steps.len > last_hook_step_count {
           last_hook_step_count = steps.len
           hres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
           if hres.ok {
@@ -362,15 +361,15 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
         }
 
         // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
-        if run.verify_loop_max > 0 && !bytes.equal(run.workflow_name, "import") {
+        if run.verify_loop_max > 0 && !str_eq(run.workflow_name, "import") {
           loop_count: i64 = 0
-          last_prov: []const u8 = ""
-          last_model: []const u8 = ""
+          last_prov: str = ""
+          last_model: str = ""
           for st in steps {
-            if bytes.starts_with(st.step_id, "loop_") {
+            if strings.starts_with(st.step_id, "loop_") {
               loop_count += 1
             }
-            if bytes.equal(st.kind, "agent") {
+            if str_eq(st.kind, "agent") {
               if st.provider.len > 0 { last_prov = st.provider }
               if st.model.len > 0 { last_model = st.model }
             }
@@ -448,7 +447,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
     }
 
     if waiting_count > 0 && running_count == 0 {
-      if !bytes.equal(run.status, "waiting_approval") {
+      if !str_eq(run.status, "waiting_approval") {
         update_run_status(eng, run_id, "waiting_approval", "", false)
         has_ap := true
         r_ap := get_run(eng, scratch, run_id) catch {
@@ -460,7 +459,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
           fire_mobile_push(eng, "approval", &r_ap)
         }
       }
-    } else if !bytes.equal(run.status, "running") {
+    } else if !str_eq(run.status, "running") {
       update_run_status(eng, run_id, "running", "", false)
     }
 
@@ -473,12 +472,12 @@ fn run_coordinator_loop(eng: *Engine, run_id: []const u8) {
 
 fn detached_run_entry(args: *DetachedRunArgs) {
   run_id_copy: [64]u8
-  n := copy_small(run_id_copy[..], args.run_id[..args.run_id_len])
+  n := copy_small(run_id_copy[..], strings.from_bytes(args.run_id[..args.run_id_len]))
   eng := args.eng
-  run_coordinator_loop(eng, run_id_copy[..n])
+  run_coordinator_loop(eng, strings.from_bytes(run_id_copy[..n]))
 }
 
-fn spawn_run_coordinator(eng: *Engine, run_id: []const u8) !io.IoErr {
+fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
   coord_arena := mem.arena_alloc(0)
   dargs := mem.push<DetachedRunArgs>(coord_arena)
   dargs.* = DetachedRunArgs{ eng: eng }
@@ -486,17 +485,17 @@ fn spawn_run_coordinator(eng: *Engine, run_id: []const u8) !io.IoErr {
   _ = try posix.spawn<DetachedRunArgs>(coord_arena, detached_run_entry, dargs, thread.SpawnOptions{})
 }
 
-fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background: bool) []const u8!io.IoErr {
+fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background: bool) str!io.IoErr {
   now := unix_ms()
   run_id := next_run_id(eng, arena)
 
   cwd := req.cwd
   if cwd.len == 0 { cwd = "." }
 
-  wf_name: []const u8 = "quick"
+  wf_name: str = "quick"
   steps: []StepRecord
 
-  if req.workflow.len > 0 && !bytes.equal(req.workflow, "quick") {
+  if req.workflow.len > 0 && !str_eq(req.workflow, "quick") {
     wf := try find_workflow_by_name_cached(eng, arena, req.workflow)
     wf_name = wf.name
     if req.cwd.len == 0 && wf.cwd.len > 0 {
@@ -536,8 +535,8 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     // Zero-config quick run: single agent step, or 2-step Plan -> Approval -> Execute when mode == "plan".
     prov := req.provider
     if prov.len == 0 { prov = eng.config.default_provider }
-    empty_needs: [][]const u8
-    if bytes.equal(req.mode, "plan") {
+    empty_needs: []str
+    if str_eq(req.mode, "plan") {
       steps = mem.push_array<StepRecord>(arena, 2)
       steps[0] = StepRecord{
         run_id: run_id,
@@ -556,7 +555,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
         attempt: 0,
         seq: 0,
       }
-      exec_needs := mem.push_array<[]const u8>(arena, 1)
+      exec_needs := mem.push_array<str>(arena, 1)
       exec_needs[0] = "plan"
       steps[1] = StepRecord{
         run_id: run_id,
@@ -602,11 +601,11 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   imode := req.mode
   if imode.len == 0 { imode = "default" }
 
-  wt_path: []const u8 = ""
-  wt_branch: []const u8 = ""
-  vcs_kind: []const u8 = ""
+  wt_path: str = ""
+  wt_branch: str = ""
+  vcs_kind: str = ""
   app_set := load_app_settings(eng, arena)
-  if detect_jj_root(arena, cwd).len > 0 && !bytes.equal(app_set.vcs_preferred, "git") {
+  if detect_jj_root(arena, cwd).len > 0 && !str_eq(app_set.vcs_preferred, "git") {
     vcs_kind = "jj"
   }
   if req.use_worktree {
@@ -640,7 +639,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     effort: req.effort,
     interaction_mode: imode,
     verify_loop_max: vloop_max,
-    verify_loop_cmd: bytes.trim(req.verify_loop_cmd),
+    verify_loop_cmd: strings.trim(req.verify_loop_cmd),
     created_at: now,
     updated_at: now,
   }
@@ -662,9 +661,9 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
 fn spawn_subagent_run(
   eng: *Engine,
   arena: *mem.Arena,
-  parent_id: []const u8,
+  parent_id: str,
   req: DelegateRequest,
-) []const u8!io.IoErr {
+) str!io.IoErr {
   parent := try get_run(eng, arena, parent_id)
   if count_active_subagents_db(eng, parent_id) >= 6 {
     fail .InvalidInput
@@ -673,16 +672,16 @@ fn spawn_subagent_run(
   if role.len == 0 { role = "Subagent" }
   prov := req.provider
   if prov.len == 0 { prov = eng.config.default_provider }
-  target_ws := bytes.trim(req.workspace)
+  target_ws := strings.trim(req.workspace)
   if target_ws.len == 0 { target_ws = parent.workspace }
-  target_cwd := bytes.trim(req.cwd)
+  target_cwd := strings.trim(req.cwd)
   if target_cwd.len == 0 { target_cwd = parent.cwd }
   // Subagents execute their assigned slice directly rather than recursively entering Conductor mode.
   child_mode := parent.interaction_mode
-  if bytes.equal(child_mode, "conductor") {
+  if str_eq(child_mode, "conductor") {
     child_mode = "default"
   }
-  if bytes.trim(req.files_owned).len > 0 {
+  if strings.trim(req.files_owned).len > 0 {
     _ = add_board_note_db(
       eng,
       arena,
@@ -690,7 +689,7 @@ fn spawn_subagent_run(
       role,
       "file_claim",
       strings.format(arena, "Claimed files for worker {}", role),
-      bytes.trim(req.files_owned),
+      strings.trim(req.files_owned),
     )
   }
   create := CreateRunRequest{
@@ -714,7 +713,7 @@ struct SchedulerArgs {
   eng: *Engine,
 }
 
-fn hash_bytes_fnv(data: []const u8) u64 {
+fn hash_bytes_fnv(data: str) u64 {
   h: u64 = 5381
   for b in data {
     h = ((h & 0x00FFFFFFFFFFFFFF) * 33 + b) % 1844674407370955155
@@ -723,8 +722,7 @@ fn hash_bytes_fnv(data: []const u8) u64 {
 }
 
 fn check_config_hot_reload(eng: *Engine, scratch: *mem.Arena, last_hash: *u64) {
-  empty_b: []u8
-  raw := fs.read_all(scratch, eng.config_path, 256 * mem.KiB) catch { break empty_b }
+  raw := read_text_capped(scratch, eng.config_path, 256 * mem.KiB) catch ""
   if raw.len == 0 { return }
   h := hash_bytes_fnv(raw)
   if last_hash.* == 0 {
@@ -757,7 +755,7 @@ fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
   max_age_ms: i64 = 5 * 60 * 1000
   for ent in entries {
     name := ent.name
-    if !bytes.starts_with(name, "duet-secret-") || !bytes.ends_with(name, ".txt") { continue }
+    if !strings.starts_with(name, "duet-secret-") || !strings.ends_with(name, ".txt") { continue }
     mid := name[12..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
@@ -771,23 +769,22 @@ fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
 fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
   pid_path := ".duet/browser.pid"
   if !fs.exists(pid_path) { return }
-  empty_b: []u8
-  raw_ts := fs.read_all(arena, ".duet/browser-last-used.txt", 128) catch empty_b
-  last_ms := parse.value<i64>(bytes.trim(raw_ts)) catch 0
+  raw_ts := read_text_capped(arena, ".duet/browser-last-used.txt", 128) catch ""
+  last_ms := parse.value<i64>(strings.trim(raw_ts)) catch 0
   idle_limit_ms: i64 = 5 * 60 * 1000
   if last_ms > 0 && now_ms - last_ms < idle_limit_ms { return }
 
-  raw_pid := fs.read_all(arena, pid_path, 64) catch empty_b
-  pid_txt := bytes.trim(raw_pid)
+  raw_pid := read_text_capped(arena, pid_path, 64) catch ""
+  pid_txt := strings.trim(raw_pid)
   if pid_txt.len > 0 {
-    kill_exe: []const u8 = process.find_executable(arena, "kill") catch empty_b
+    kill_exe: str = process.find_executable(arena, "kill") catch ""
     if kill_exe.len > 0 {
       // Send SIGTERM to the detached headless Chrome process group.
       neg_pid := strings.format(arena, "-{}", pid_txt)
-      argv: [3][]const u8 = [kill_exe, "-TERM", neg_pid]
-      _ = run_lab_cmd(arena, kill_exe, argv[..], ".") catch { break process.Captured{} }
-      argv2: [3][]const u8 = [kill_exe, "-TERM", pid_txt]
-      _ = run_lab_cmd(arena, kill_exe, argv2[..], ".") catch { break process.Captured{} }
+      argv: [3]str = [kill_exe, "-TERM", neg_pid]
+      _ = run_lab_cmd(arena, kill_exe, argv[..], ".") catch { break CmdCaptured{} }
+      argv2: [3]str = [kill_exe, "-TERM", pid_txt]
+      _ = run_lab_cmd(arena, kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
     }
   }
   fs.remove(pid_path) catch {}
@@ -798,12 +795,11 @@ fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
 // TELEGRAM & DISCORD BRIDGE TO PERSISTENT HOME CONDUCTOR
 // (0 CPU / 0 network overhead when unconfigured)
 // ============================================================
-fn send_telegram_message(arena: *mem.Arena, bot_token: []const u8, chat_id: []const u8, text: []const u8) bool {
-  tok := bytes.trim(bot_token)
-  cid := bytes.trim(chat_id)
+fn send_telegram_message(arena: *mem.Arena, bot_token: str, chat_id: str, text: str) bool {
+  tok := strings.trim(bot_token)
+  cid := strings.trim(chat_id)
   if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 3500 { clipped = clipped[..3500] }
@@ -814,30 +810,29 @@ fn send_telegram_message(arena: *mem.Arena, bot_token: []const u8, chat_id: []co
     marshal_json_str(arena, cid, `""`),
     marshal_json_str(arena, clipped, `""`),
   )
-  argv: [10][]const u8 = [
+  argv: [10]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-d", body,
   ]
   // Note: pass url as 11th arg cleanly
-  argv11: [11][]const u8 = [
+  argv11: [11]str = [
     argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
     argv[6], argv[7], argv[8], argv[9], url,
   ]
   cap := run_lab_cmd(arena, curl, argv11[..], ".") catch { return false }
-  return cap.exit.code == 0 && bytes.contains(cap.output, `"ok":true`)
+  return cap.exit.code == 0 && strings.contains(cap.output, `"ok":true`)
 }
 
-fn send_discord_webhook(arena: *mem.Arena, webhook_url: []const u8, text: []const u8) bool {
-  url := bytes.trim(webhook_url)
+fn send_discord_webhook(arena: *mem.Arena, webhook_url: str, text: str) bool {
+  url := strings.trim(webhook_url)
   if url.len == 0 || text.len == 0 { return false }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 1800 { clipped = clipped[..1800] }
   body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
-  argv: [11][]const u8 = [
+  argv: [11]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-d", body, url,
@@ -846,29 +841,28 @@ fn send_discord_webhook(arena: *mem.Arena, webhook_url: []const u8, text: []cons
   return cap.exit.code == 0
 }
 
-fn send_discord_bot_message(arena: *mem.Arena, bot_token: []const u8, channel_id: []const u8, text: []const u8) bool {
-  tok := bytes.trim(bot_token)
-  cid := bytes.trim(channel_id)
+fn send_discord_bot_message(arena: *mem.Arena, bot_token: str, channel_id: str, text: str) bool {
+  tok := strings.trim(bot_token)
+  cid := strings.trim(channel_id)
   if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 1900 { clipped = clipped[..1900] }
   url := strings.format(arena, "https://discord.com/api/v10/channels/{}/messages", cid)
   auth_h := strings.format(arena, "Authorization: Bot {}", tok)
   body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
-  argv: [13][]const u8 = [
+  argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-H", auth_h,
     "-d", body, url,
   ]
   cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return false }
-  return cap.exit.code == 0 && bytes.contains(cap.output, `"id"`)
+  return cap.exit.code == 0 && strings.contains(cap.output, `"id"`)
 }
 
-fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: []const u8, verify_loop_max: i64) []const u8 {
+fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: str, verify_loop_max: i64) str {
   home_id := find_latest_home_conductor_run(eng, arena)
   if home_id.len > 0 {
     sid := append_steer_step(eng, home_id, prompt, eng.config.default_provider, "")
@@ -897,27 +891,26 @@ fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: []const u
 }
 
 fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
-  tok := bytes.trim(get_setting_raw(eng, arena, "discord_bot_token", ""))
-  cid := bytes.trim(get_setting_raw(eng, arena, "discord_channel_id", ""))
+  tok := strings.trim(get_setting_raw(eng, arena, "discord_bot_token", ""))
+  cid := strings.trim(get_setting_raw(eng, arena, "discord_channel_id", ""))
   if tok.len == 0 || cid.len == 0 { return }
 
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return }
 
-  last_id := bytes.trim(get_setting_raw(eng, arena, "discord_last_message_id", ""))
-  url: []const u8 = ""
+  last_id := strings.trim(get_setting_raw(eng, arena, "discord_last_message_id", ""))
+  url: str = ""
   if last_id.len > 0 {
     url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=5&after={}", cid, last_id)
   } else {
     url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=1", cid)
   }
   auth_h := strings.format(arena, "Authorization: Bot {}", tok)
-  argv: [7][]const u8 = [curl, "-sS", "--max-time", "6", "-H", auth_h, url]
+  argv: [7]str = [curl, "-sS", "--max-time", "6", "-H", auth_h, url]
   cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
-  arr := json.parse(arena, bytes.trim(cap.output)) catch nil
+  arr := json.parse(arena, strings.trim(cap.output)) catch nil
   if !json.is_array(arr) { return }
   cnt := json.count(arr)
   if cnt == 0 { return }
@@ -931,7 +924,7 @@ fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
     return
   }
 
-  newest_seen: []const u8 = last_id
+  newest_seen: str = last_id
   // Discord returns newest-first; iterate oldest-first (cnt-1 down to 0)
   idx := cnt
   for idx > 0 {
@@ -942,32 +935,32 @@ fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
     author := json.object_get(msg, "author")
     bot_v := json.object_get(author, "bot")
     if bot_v != nil && bot_v.kind == .Bool && bot_v.boolean { continue }
-    txt := bytes.trim(json_str(msg, "content"))
+    txt := strings.trim(json_str(msg, "content"))
     if txt.len == 0 { continue }
     _ = dispatch_to_home_conductor(eng, arena, txt, 0)
     _ = send_discord_bot_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
   }
-  if newest_seen.len > 0 && !bytes.equal(newest_seen, last_id) {
+  if newest_seen.len > 0 && !str_eq(newest_seen, last_id) {
     set_setting_raw(eng, "discord_last_message_id", newest_seen)
   }
 }
 
 struct ParsedWebhookTrigger {
   should_dispatch: bool,
-  prompt: []const u8,
-  detail: []const u8,
+  prompt: str,
+  detail: str,
 }
 
-fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigger_label: []const u8) ParsedWebhookTrigger {
-  root := json.parse(arena, bytes.trim(raw_body)) catch nil
+fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label: str) ParsedWebhookTrigger {
+  root := json.parse(arena, strings.trim(raw_body)) catch nil
   if !json.is_object(root) {
     return ParsedWebhookTrigger{ should_dispatch: false, detail: "Invalid JSON payload" }
   }
-  wanted := bytes.trim(trigger_label)
+  wanted := strings.trim(trigger_label)
   if wanted.len == 0 { wanted = "duet" }
 
   // 1. Direct generic trigger `{ "prompt": "..." }`
-  direct_p := bytes.trim(json_str(root, "prompt"))
+  direct_p := strings.trim(json_str(root, "prompt"))
   if direct_p.len > 0 {
     return ParsedWebhookTrigger{
       should_dispatch: true,
@@ -982,13 +975,13 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigge
     act := json_str(root, "action")
     lbl_obj := json.object_get(root, "label")
     lbl_name := json_str(lbl_obj, "name")
-    if bytes.equal(act, "labeled") && !bytes.equal(lbl_name, wanted) {
+    if str_eq(act, "labeled") && !str_eq(lbl_name, wanted) {
       return ParsedWebhookTrigger{
         should_dispatch: false,
         detail: strings.format(arena, "Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
       }
     }
-    if !bytes.equal(act, "labeled") && !bytes.equal(act, "opened") && !bytes.equal(act, "assigned") {
+    if !str_eq(act, "labeled") && !str_eq(act, "opened") && !str_eq(act, "assigned") {
       return ParsedWebhookTrigger{
         should_dispatch: false,
         detail: strings.format(arena, "Ignored GitHub issue action `{}`", act),
@@ -1001,7 +994,7 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigge
     repo_obj := json.object_get(root, "repository")
     repo_name := json_str(repo_obj, "full_name")
     num_v := json.object_get(gh_issue, "number")
-    num_txt: []const u8 = ""
+    num_txt: str = ""
     if num_v != nil { num_txt = num_v.text }
     prompt := strings.format(
       arena,
@@ -1018,7 +1011,7 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigge
   // 3. Linear Issue webhook (`type: "Issue"`, `data: { identifier, title, description, url }`)
   ev_type := json_str(root, "type")
   lin_data := json.object_get(root, "data")
-  if bytes.equal(ev_type, "Issue") && json.is_object(lin_data) {
+  if str_eq(ev_type, "Issue") && json.is_object(lin_data) {
     ident := json_str(lin_data, "identifier")
     title := json_str(lin_data, "title")
     url := json_str(lin_data, "url")
@@ -1040,25 +1033,25 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: []const u8, trigge
 }
 
 fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, succeeded: bool) {
-  if !bytes.equal(run.workspace, "home") || !bytes.equal(run.interaction_mode, "conductor") {
+  if !str_eq(run.workspace, "home") || !str_eq(run.interaction_mode, "conductor") {
     return
   }
   settings := load_app_settings(eng, arena)
-  has_tg := bytes.trim(settings.telegram_bot_token).len > 0 && bytes.trim(settings.telegram_chat_id).len > 0
-  has_dc := bytes.trim(settings.discord_webhook_url).len > 0
-  has_dc_bot := bytes.trim(settings.discord_bot_token).len > 0 && bytes.trim(settings.discord_channel_id).len > 0
+  has_tg := strings.trim(settings.telegram_bot_token).len > 0 && strings.trim(settings.telegram_chat_id).len > 0
+  has_dc := strings.trim(settings.discord_webhook_url).len > 0
+  has_dc_bot := strings.trim(settings.discord_bot_token).len > 0 && strings.trim(settings.discord_channel_id).len > 0
   if !has_tg && !has_dc && !has_dc_bot { return }
 
   steps := get_run_steps(eng, arena, run.id)
-  reply: []const u8 = ""
+  reply: str = ""
   for s in steps {
-    if bytes.trim(s.output).len > 0 { reply = bytes.trim(s.output) }
+    if strings.trim(s.output).len > 0 { reply = strings.trim(s.output) }
   }
   if reply.len == 0 {
     if succeeded { reply = "Done." } else { reply = run.error }
   }
   if reply.len > 1500 { reply = reply[..1500] }
-  prefix: []const u8 = "✦ Home Conductor"
+  prefix: str = "✦ Home Conductor"
   if !succeeded { prefix = "✗ Home Conductor (failed)" }
   msg := strings.format(arena, "{}\n\n{}", prefix, reply)
   if has_tg {
@@ -1072,10 +1065,10 @@ fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecor
   }
 }
 
-fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) []const u8 {
+fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) str {
   all := list_runs(eng, arena, 40)
   for r in all {
-    if bytes.equal(r.workspace, "home") && !r.archived && bytes.equal(r.interaction_mode, "conductor") && !bytes.equal(r.thread_kind, "subagent") {
+    if str_eq(r.workspace, "home") && !r.archived && str_eq(r.interaction_mode, "conductor") && !str_eq(r.thread_kind, "subagent") {
       return r.id
     }
   }
@@ -1083,7 +1076,7 @@ fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) []const u8 {
 }
 
 fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
-  tok := bytes.trim(get_setting_raw(eng, arena, "telegram_bot_token", ""))
+  tok := strings.trim(get_setting_raw(eng, arena, "telegram_bot_token", ""))
   if tok.len == 0 { return }
 
   if last_update_id.* == 0 {
@@ -1091,13 +1084,12 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
     last_update_id.* = parse.value<i64>(saved) catch 0
   }
 
-  empty_b: []u8
-  curl := process.find_executable(arena, "curl") catch { break empty_b }
+  curl := process.find_executable(arena, "curl") catch ""
   if curl.len == 0 { return }
 
   offset := last_update_id.* + 1
   url := strings.format(arena, "https://api.telegram.org/bot{}/getUpdates?timeout=0&limit=5&offset={}", tok, offset)
-  argv: [5][]const u8 = [curl, "-sS", "--max-time", "6", url]
+  argv: [5]str = [curl, "-sS", "--max-time", "6", url]
   cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
@@ -1107,7 +1099,7 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
   cnt := json.count(res_arr)
   if cnt == 0 { return }
 
-  allowed_chat := bytes.trim(get_setting_raw(eng, arena, "telegram_chat_id", ""))
+  allowed_chat := strings.trim(get_setting_raw(eng, arena, "telegram_chat_id", ""))
   advanced := false
 
   for i in 0..cnt {
@@ -1122,7 +1114,7 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
     }
     msg_v := json.object_get(upd, "message")
     if msg_v == nil { continue }
-    txt := bytes.trim(json_str(msg_v, "text"))
+    txt := strings.trim(json_str(msg_v, "text"))
     if txt.len == 0 { continue }
     chat_v := json.object_get(msg_v, "chat")
     chat_id_v := json.object_get(chat_v, "id")
@@ -1131,7 +1123,7 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
     if allowed_chat.len == 0 {
       allowed_chat = cid
       set_setting_raw(eng, "telegram_chat_id", cid)
-    } else if !bytes.equal(allowed_chat, cid) {
+    } else if !str_eq(allowed_chat, cid) {
       continue
     }
 
@@ -1171,7 +1163,7 @@ fn cleanup_stale_cu_screenshots(arena: *mem.Arena, now_ms: i64) {
   max_age_ms: i64 = 24 * 60 * 60 * 1000
   for ent in entries {
     name := ent.name
-    if !bytes.starts_with(name, "cu-") || !bytes.ends_with(name, ".png") { continue }
+    if !strings.starts_with(name, "cu-") || !strings.ends_with(name, ".png") { continue }
     mid := name[3..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
@@ -1276,19 +1268,19 @@ fn start_scheduler_loop(eng: *Engine) {
   }
 }
 
-fn cancel_run(eng: *Engine, run_id: []const u8) {
+fn cancel_run(eng: *Engine, run_id: str) {
   update_run_status(eng, run_id, "cancelled", "Stopped by user", true)
   cancel_in_flight_steps(eng, run_id)
   kill_run_children(eng, run_id)
   emit_event(eng, run_id, "", "run_cancelled", "Stopped by user")
 }
 
-fn resume_run_if_stopped(eng: *Engine, run_id: []const u8) {
+fn resume_run_if_stopped(eng: *Engine, run_id: str) {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run := get_run(eng, arena, run_id) catch { return }
   _ = set_run_archived(eng, run_id, false)
-  if bytes.equal(run.status, "completed") || bytes.equal(run.status, "failed") || bytes.equal(run.status, "cancelled") || bytes.equal(run.status, "rate_limited") {
+  if str_eq(run.status, "completed") || str_eq(run.status, "failed") || str_eq(run.status, "cancelled") || str_eq(run.status, "rate_limited") {
     update_run_status(eng, run_id, "running", "", false)
     spawn_run_coordinator(eng, run_id) catch {}
   }

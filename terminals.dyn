@@ -2,7 +2,6 @@
 // Supports interactive shells (bash/zsh/sh), live SSE output streaming,
 // raw keystroke input, window resize (SIGWINCH), and clean teardown.
 
-use "core/bytes"
 use "core/io"
 use "heap/mem"
 use "heap/strings"
@@ -38,16 +37,16 @@ struct TermReaderArgs {
   slot_index: usize,
 }
 
-fn find_terminal_slot_locked(eng: *Engine, id: []const u8) isize {
+fn find_terminal_slot_locked(eng: *Engine, id: str) isize {
   for *slot, i in eng.terminals[..] {
-    if slot.active && bytes.equal(slot.id_buf[..slot.id_len], id) {
+    if slot.active && str_eq(strings.from_bytes(slot.id_buf[..slot.id_len]), id) {
       return #cast(isize, i)
     }
   }
   return -1
 }
 
-fn append_terminal_bytes_locked(slot: *TerminalSlot, data: []const u8) {
+fn append_terminal_bytes_locked(slot: *TerminalSlot, data: str) {
   if slot.ring.len == 0 { return }
   for b in data {
     pos := #cast(usize, slot.total_written % slot.ring.len)
@@ -104,7 +103,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     sync.lock(&eng.term_lock)
     s := &eng.terminals[idx]
     if s.active {
-      append_terminal_bytes_locked(s, buf[..n])
+      append_terminal_bytes_locked(s, strings.from_bytes(buf[..n]))
       sync.condition_broadcast(&eng.term_cond)
     }
     sync.unlock(&eng.term_lock)
@@ -144,8 +143,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   // Pick user's $SHELL or fall back cleanly to bash / sh.
   shell := process.environment_or(term_arena, "SHELL", "")
   if shell.len == 0 {
-    empty_b: []u8
-    bash := process.find_executable(term_arena, "bash") catch { break empty_b }
+    bash := process.find_executable(term_arena, "bash") catch ""
     if bash.len > 0 {
       shell = bash
     } else {
@@ -162,10 +160,10 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   if rows == 0 { rows = 30 }
 
   base_env := inherit_environment(term_arena)
-  env := mem.push_array<[]const u8>(term_arena, base_env.len + 2)
+  env := mem.push_array<str>(term_arena, base_env.len + 2)
   ec: usize = 0
   for item in base_env {
-    if !bytes.starts_with(item, "TERM=") && !bytes.starts_with(item, "COLORTERM=") {
+    if !strings.starts_with(item, "TERM=") && !strings.starts_with(item, "COLORTERM=") {
       env[ec] = item
       ec += 1
     }
@@ -184,15 +182,14 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   }
   term: *pty.Terminal = nil
   if req.ssh_target.len > 0 {
-    empty_s: []u8
-    ssh_exe := process.find_executable(term_arena, "ssh") catch { break empty_s }
+    ssh_exe := process.find_executable(term_arena, "ssh") catch ""
     if ssh_exe.len == 0 { fail .NotFound }
     spawn_bin = ssh_exe
     label_shell = strings.format(term_arena, "ssh {}", req.ssh_target)
-    ssh_argv: [3][]const u8 = [ssh_exe, "-t", req.ssh_target]
+    ssh_argv: [3]str = [ssh_exe, "-t", req.ssh_target]
     term = try pty.spawn(term_arena, spawn_bin, ssh_argv[..], opts)
   } else {
-    argv: [1][]const u8 = [shell]
+    argv: [1]str = [shell]
     term = try pty.spawn(term_arena, spawn_bin, argv[..], opts)
   }
   errdefer pty.close(term)
@@ -226,7 +223,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   }
 }
 
-fn write_terminal_input(eng: *Engine, id: []const u8, data: []const u8) !io.IoErr {
+fn write_terminal_input(eng: *Engine, id: str, data: str) !io.IoErr {
   sync.lock(&eng.term_lock)
   idx := find_terminal_slot_locked(eng, id)
   if idx < 0 {
@@ -243,7 +240,7 @@ fn write_terminal_input(eng: *Engine, id: []const u8, data: []const u8) !io.IoEr
 
   offset: usize = 0
   for offset < data.len {
-    written := pty.write(term, data[offset..]) catch err {
+    written := pty.write(term, #cast([]const u8, data[offset..])) catch err {
       if err == .WouldBlock {
         time.sleep(5 * time.Millisecond)
         continue
@@ -255,7 +252,7 @@ fn write_terminal_input(eng: *Engine, id: []const u8, data: []const u8) !io.IoEr
   }
 }
 
-fn resize_terminal_session(eng: *Engine, id: []const u8, cols: u16, rows: u16) !io.IoErr {
+fn resize_terminal_session(eng: *Engine, id: str, cols: u16, rows: u16) !io.IoErr {
   if cols == 0 || rows == 0 { fail .InvalidInput }
   sync.lock(&eng.term_lock)
   idx := find_terminal_slot_locked(eng, id)
@@ -273,7 +270,7 @@ fn resize_terminal_session(eng: *Engine, id: []const u8, cols: u16, rows: u16) !
   try pty.resize(term, pty.Size{ columns: cols, rows: rows })
 }
 
-fn close_terminal_session(eng: *Engine, id: []const u8) bool {
+fn close_terminal_session(eng: *Engine, id: str) bool {
   sync.lock(&eng.term_lock)
   idx := find_terminal_slot_locked(eng, id)
   if idx < 0 {
@@ -296,7 +293,7 @@ fn close_terminal_session(eng: *Engine, id: []const u8) bool {
   return true
 }
 
-fn strip_ansi_bytes(arena: *mem.Arena, raw: []const u8) []const u8 {
+fn strip_ansi_bytes(arena: *mem.Arena, raw: str) str {
   out := mem.push_array<u8>(arena, raw.len)
   n: usize = 0
   i: usize = 0
@@ -341,10 +338,10 @@ fn strip_ansi_bytes(arena: *mem.Arena, raw: []const u8) []const u8 {
     }
     i += 1
   }
-  return out[..n]
+  return strings.from_bytes(out[..n])
 }
 
-fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: []const u8, dir: []const u8, max_bytes: usize) TerminalTailResponse {
+fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: str, dir: str, max_bytes: usize) TerminalTailResponse {
   limit := max_bytes
   if limit == 0 || limit > 16384 { limit = 6000 }
   sync.lock(&eng.term_lock)
@@ -357,8 +354,8 @@ fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: []const u8, dir: []co
     best_written: u64 = 0
     for *slot, i in eng.terminals[..] {
       if !slot.active { continue }
-      cwd_s := slot.cwd_buf[..slot.cwd_len]
-      matches_dir := dir.len == 0 || bytes.equal(cwd_s, dir)
+      cwd_s := strings.from_bytes(slot.cwd_buf[..slot.cwd_len])
+      matches_dir := dir.len == 0 || str_eq(cwd_s, dir)
       if matches_dir && (target_idx < 0 || slot.total_written >= best_written) {
         target_idx = #cast(isize, i)
         best_written = slot.total_written
@@ -379,8 +376,8 @@ fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: []const u8, dir: []co
     return TerminalTailResponse{}
   }
   slot := &eng.terminals[#cast(usize, target_idx)]
-  tid := strings.clone(arena, slot.id_buf[..slot.id_len])
-  tcwd := strings.clone(arena, slot.cwd_buf[..slot.cwd_len])
+  tid := strings.clone(arena, strings.from_bytes(slot.id_buf[..slot.id_len]))
+  tcwd := strings.clone(arena, strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
   total := slot.total_written
   start: u64 = 0
   if total > limit {
@@ -390,7 +387,7 @@ fn read_terminal_tail(eng: *Engine, arena: *mem.Arena, id: []const u8, dir: []co
   got := read_terminal_range_locked(slot, start, raw_buf)
   sync.unlock(&eng.term_lock)
 
-  clean := strip_ansi_bytes(arena, raw_buf[..got])
+  clean := strip_ansi_bytes(arena, strings.from_bytes(raw_buf[..got]))
   return TerminalTailResponse{
     id: tid,
     cwd: tcwd,
