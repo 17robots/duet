@@ -763,7 +763,6 @@ export function App() {
   };
   const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
   const [liveColWidths, setLiveColWidths] = createSignal<Record<string, ColumnWidthPreset>>({});
-  const [homeRepoFilter, setHomeRepoFilter] = createSignal<string>("");
   const [liveActivityHints, setLiveActivityHints] = createSignal<Record<string, string>>({});
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
@@ -1055,47 +1054,7 @@ export function App() {
   const columnsForWorkspace = (ws: string): NiriColumn[] =>
     ws === HOME_WS ? homeCombinedColumns() : (columnsByWs()[ws] ?? []);
 
-  // Repo filter chips for ⌂ Home when live threads span multiple projects
-  const homeRepoChips = createMemo(() => {
-    const counts = new Map<string, number>();
-    const allHome = homeCombinedColumns();
-    for (const c of allHome) {
-      const firstId = c.runIds[0];
-      const rec = firstId ? runsById().get(firstId) : undefined;
-      const rWs = rec?.workspace || HOME_WS;
-      counts.set(rWs, (counts.get(rWs) ?? 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .map(([ws, count]) => ({ ws, count }))
-      .sort((a, b) => {
-        if (a.ws === HOME_WS) return -1;
-        if (b.ws === HOME_WS) return 1;
-        return b.count - a.count || a.ws.localeCompare(b.ws);
-      });
-  });
-
-  // Reset Home repo filter automatically if that repo no longer has any columns on Home
-  createEffect(
-    () => [homeRepoFilter(), homeRepoChips()] as const,
-    ([flt, chips]) => {
-      if (flt && !chips.some((c) => c.ws === flt)) {
-        setHomeRepoFilter("");
-      }
-    },
-  );
-
-  const activeColumns = createMemo(() => {
-    const ws = activeWorkspace();
-    if (ws !== HOME_WS) return columnsByWs()[ws] ?? [];
-    const all = homeCombinedColumns();
-    const flt = homeRepoFilter();
-    if (!flt) return all;
-    return all.filter((c) => {
-      const firstId = c.runIds[0];
-      const rec = firstId ? runsById().get(firstId) : undefined;
-      return (rec?.workspace || HOME_WS) === flt;
-    });
-  });
+  const activeColumns = createMemo(() => columnsForWorkspace(activeWorkspace()));
   const focusedColId = createMemo(() => {
     const cols = activeColumns();
     const saved = focusedColByWs()[activeWorkspace()];
@@ -7321,7 +7280,7 @@ export function App() {
           <div class="ws-menu-anchor">
             <button
               type="button"
-              class={`ws-crumb-btn ${wsMenuOpen() ? "open" : ""}`}
+              class={`ws-crumb-btn ${isHomeWorkspace(activeWorkspace()) ? "is-home" : ""} ${wsMenuOpen() ? "open" : ""}`}
               onClick={() => {
                 setNewMenuOpen(false);
                 setMachineMenuOpen(false);
@@ -7333,6 +7292,11 @@ export function App() {
               <span class="ws-crumb-name">
                 {isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
               </span>
+              <Show when={isHomeWorkspace(activeWorkspace()) && liveActiveCount() > 0}>
+                <span class="ws-home-live-tag" title="Live threads across all projects">
+                  ⚡ {liveActiveCount()}
+                </span>
+              </Show>
               <IconChevronDown size={11} class="pill-caret" />
             </button>
 
@@ -8944,38 +8908,6 @@ export function App() {
                   </div>
                 );
               }}
-            </Show>
-            <Show
-              when={
-                !zenFocusMode() &&
-                isHomeWorkspace(activeWorkspace()) &&
-                (homeRepoChips().length >= 2 || homeRepoFilter().length > 0)
-              }
-            >
-              <div class="home-repo-filter-bar" onMouseDown={(e) => e.stopPropagation()}>
-                <span class="home-repo-filter-lbl">⚡ Live</span>
-                <button
-                  type="button"
-                  class={`home-repo-chip ${homeRepoFilter() === "" ? "active" : ""}`}
-                  onClick={() => setHomeRepoFilter("")}
-                >
-                  All <strong>{homeCombinedColumns().length}</strong>
-                </button>
-                <For each={homeRepoChips()} keyed={(c) => c.ws}>
-                  {(chip) => (
-                    <button
-                      type="button"
-                      class={`home-repo-chip ${homeRepoFilter() === chip().ws ? "active" : ""}`}
-                      onClick={() =>
-                        setHomeRepoFilter((cur) => (cur === chip().ws ? "" : chip().ws))
-                      }
-                    >
-                      <span>{chip().ws === HOME_WS ? "⌂ Home" : `/${chip().ws}`}</span>
-                      <strong>{chip().count}</strong>
-                    </button>
-                  )}
-                </For>
-              </div>
             </Show>
             <div
               class="niri-strip"
