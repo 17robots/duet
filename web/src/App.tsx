@@ -1055,6 +1055,40 @@ export function App() {
     return s;
   });
 
+  // Exact set of run IDs currently hydrated in the visible viewport (or focused in Zen mode).
+  // Keeps LRU eviction & SSE run_synced refetches strictly O(visible columns) instead of O(all 100+ columns).
+  const hydratedRunIds = createMemo<Set<string>>(
+    () => {
+      const s = new Set<string>();
+      if (zenFocusMode()) {
+        const fc = focusedCol();
+        if (fc) {
+          for (const id of fc.runIds) {
+            if (!isVirtualPaneId(id)) s.add(id);
+          }
+        }
+        return s;
+      }
+      const hyd = hydratedColIds();
+      for (const c of activeColumns()) {
+        if (c.collapsed || !hyd.has(c.id)) continue;
+        for (const id of c.runIds) {
+          if (!isVirtualPaneId(id)) s.add(id);
+        }
+      }
+      return s;
+    },
+    {
+      equals: (a, b) => {
+        if (a.size !== b.size) return false;
+        for (const id of a) {
+          if (!b.has(id)) return false;
+        }
+        return true;
+      },
+    },
+  );
+
   const glideToColumn = (colId: string, instant = false) => {
     const token = ++glideSeq;
     cancelStripGlide();
@@ -1413,7 +1447,7 @@ export function App() {
   const inFlightDetails = new Set<string>();
   const pendingRefetchDetails = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
-  const MAX_CACHED_RUN_DETAILS = 12;
+  const MAX_CACHED_RUN_DETAILS = 8;
 
   const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;
@@ -1436,8 +1470,9 @@ export function App() {
         if (!cur) {
           nextMap = { ...prev, [runId]: incoming };
         } else {
-          // Structural sharing: preserve identical StepRecord and EventRecord object references
-          // so SolidJS skips re-rendering RichText / ActivityWindow on unchanged historical turns.
+          // Structural sharing: preserve identical RunRecord, StepRecord, EventRecord,
+          // SubagentSummary, and Prompt object references so SolidJS skips re-rendering
+          // RichText / ActivityWindow / SubagentCard on unchanged historical turns.
           const prevStepMap = new Map(cur.steps.map((s) => [s.step_id, s]));
           let stepsChanged = cur.steps.length !== incoming.steps.length;
           const mergedSteps = incoming.steps.map((ns, idx) => {
@@ -1473,7 +1508,8 @@ export function App() {
           const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
           let evsChanged = cur.events.length !== incoming.events.length;
           const mergedEvents = incoming.events.map((ne, idx) => {
-            const oe = prevEvMap.get(ne.id);
+            const byId = prevEvMap.get(ne.id);
+            const oe = byId ?? cur.events[idx];
             if (oe && oe.kind === ne.kind && oe.step_id === ne.step_id && oe.text === ne.text) {
               if (cur.events[idx] !== oe) evsChanged = true;
               return oe;
@@ -1482,27 +1518,84 @@ export function App() {
             return ne;
           });
 
+          const curChildren = cur.children ?? [];
+          const incChildren = incoming.children ?? [];
+          const prevChildMap = new Map(curChildren.map((c) => [c.run.id, c]));
+          let childrenChanged = curChildren.length !== incChildren.length;
+          const mergedChildren = incChildren.map((nc, idx) => {
+            const oc = prevChildMap.get(nc.run.id);
+            if (
+              oc &&
+              oc.run.status === nc.run.status &&
+              oc.run.updated_at === nc.run.updated_at &&
+              oc.run.finished_at === nc.run.finished_at &&
+              oc.run.title === nc.run.title &&
+              oc.run.role === nc.run.role &&
+              oc.steps.length === nc.steps.length &&
+              oc.events.length === nc.events.length &&
+              (nc.steps.length === 0 ||
+                (oc.steps[nc.steps.length - 1]?.status === nc.steps[nc.steps.length - 1]?.status &&
+                  oc.steps[nc.steps.length - 1]?.output === nc.steps[nc.steps.length - 1]?.output)) &&
+              (nc.events.length === 0 ||
+                (oc.events[nc.events.length - 1]?.id === nc.events[nc.events.length - 1]?.id &&
+                  oc.events[nc.events.length - 1]?.text === nc.events[nc.events.length - 1]?.text))
+            ) {
+              if (curChildren[idx] !== oc) childrenChanged = true;
+              return oc;
+            }
+            childrenChanged = true;
+            return nc;
+          });
+
+          const curPrompts = cur.prompts ?? [];
+          const incPrompts = incoming.prompts ?? [];
+          let promptsChanged = curPrompts.length !== incPrompts.length;
+          if (!promptsChanged) {
+            for (let pi = 0; pi < incPrompts.length; pi++) {
+              if (
+                curPrompts[pi].id !== incPrompts[pi].id ||
+                curPrompts[pi].status !== incPrompts[pi].status ||
+                curPrompts[pi].response_json !== incPrompts[pi].response_json
+              ) {
+                promptsChanged = true;
+                break;
+              }
+            }
+          }
+
+          const runSame =
+            cur.run.status === incoming.run.status &&
+            cur.run.title === incoming.run.title &&
+            cur.run.updated_at === incoming.run.updated_at &&
+            cur.run.finished_at === incoming.run.finished_at &&
+            cur.run.archived === incoming.run.archived &&
+            cur.run.error === incoming.run.error &&
+            cur.run.rate_limit_msg === incoming.run.rate_limit_msg &&
+            cur.run.resume_at === incoming.run.resume_at &&
+            cur.run.workspace === incoming.run.workspace;
+
+          if (runSame && !stepsChanged && !evsChanged && !childrenChanged && !promptsChanged) {
+            return prev;
+          }
+
           const nextDetail: RunDetailResponse = {
             ...incoming,
+            run: runSame ? cur.run : incoming.run,
             steps: stepsChanged ? mergedSteps : cur.steps,
             events: evsChanged ? mergedEvents : cur.events,
+            children: childrenChanged ? mergedChildren : curChildren,
+            prompts: promptsChanged ? incPrompts : curPrompts,
           };
           nextMap = { ...prev, [runId]: nextDetail };
         }
 
-        // Bounded LRU eviction: cap retained thread details in JS heap while preserving all
-        // currently open columns and actively running threads.
+        // Bounded LRU eviction: cap retained thread details in JS heap while preserving
+        // currently hydrated columns (not all 100+ off-screen workspace columns).
         const keys = Object.keys(nextMap);
         if (keys.length > MAX_CACHED_RUN_DETAILS) {
-          const keep = activeWsOpenRunIds();
+          const keep = hydratedRunIds();
           const evictable = keys
-            .filter(
-              (k) =>
-                k !== runId &&
-                !keep.has(k) &&
-                nextMap[k]?.run.status !== "running" &&
-                nextMap[k]?.run.status !== "waiting_approval",
-            )
+            .filter((k) => k !== runId && !keep.has(k))
             .sort((a, b) => (detailAccessOrder.get(a) ?? 0) - (detailAccessOrder.get(b) ?? 0));
           let overflow = keys.length - MAX_CACHED_RUN_DETAILS;
           for (const k of evictable) {
@@ -3218,6 +3311,39 @@ export function App() {
       };
 
       let needsFullList = false;
+      const pendingSyncRuns = new Set<string>();
+      let syncFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const flushPendingRuns = (ids: string[]) => {
+        const hyd = hydratedRunIds();
+        const loaded = detailsMap();
+        let staleToEvict: string[] | null = null;
+        for (const id of ids) {
+          if (hyd.has(id)) {
+            void ensureRunDetail(id, true);
+          } else if (loaded[id]) {
+            // Off-screen cached detail changed: evict stale entry instead of eagerly
+            // downloading hundreds of KB in the background for a non-visible column.
+            if (!staleToEvict) staleToEvict = [];
+            staleToEvict.push(id);
+          }
+        }
+        if (staleToEvict && staleToEvict.length > 0) {
+          const toDrop = staleToEvict;
+          setDetailsMap((prev) => {
+            let next: Record<string, RunDetailResponse> | null = null;
+            for (const id of toDrop) {
+              if (prev[id] && !hydratedRunIds().has(id)) {
+                if (!next) next = { ...prev };
+                delete next[id];
+                detailAccessOrder.delete(id);
+              }
+            }
+            return next ?? prev;
+          });
+        }
+      };
+
       const scheduleRefresh = (runId: string, refreshList = false) => {
         if (runId) pendingRuns.add(runId);
         if (refreshList) needsFullList = true;
@@ -3237,14 +3363,23 @@ export function App() {
               })
               .catch(() => {});
           }
-          const loaded = detailsMap();
-          const openNow = activeWsOpenRunIds();
-          for (const id of ids) {
-            if (loaded[id] || openNow.has(id)) {
-              void ensureRunDetail(id, true);
-            }
-          }
+          flushPendingRuns(ids);
         }, 20);
+      };
+
+      const scheduleSyncedRefresh = (runId: string, refreshList = false) => {
+        if (refreshList) {
+          scheduleRefresh(runId, true);
+          return;
+        }
+        if (runId) pendingSyncRuns.add(runId);
+        if (syncFlushTimer) return;
+        syncFlushTimer = setTimeout(() => {
+          syncFlushTimer = null;
+          const ids = Array.from(pendingSyncRuns);
+          pendingSyncRuns.clear();
+          flushPendingRuns(ids);
+        }, 250);
       };
 
       const applyInstantLifecycle = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
@@ -3358,9 +3493,9 @@ export function App() {
             return;
           }
           if (ev.kind === "run_synced") {
-            // Avoid re-fetching all 300+ runs on every 700ms live sync if we already know this run.
+            // Coalesce bursty T3 live sync notifications and only refetch hydrated columns.
             const known = runsById().has(ev.run_id);
-            scheduleRefresh(ev.run_id, !known);
+            scheduleSyncedRefresh(ev.run_id, !known);
             return;
           }
           if (ev.kind === "sync_state") {
@@ -3736,6 +3871,7 @@ export function App() {
 
       return () => {
         if (flushTimer) clearTimeout(flushTimer);
+        if (syncFlushTimer) clearTimeout(syncFlushTimer);
         if (streamFlushRaf !== null) cancelAnimationFrame(streamFlushRaf);
         if (streamFlushFallbackTimer !== null) clearTimeout(streamFlushFallbackTimer);
         es.close();

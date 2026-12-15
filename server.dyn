@@ -1462,11 +1462,28 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
 fn build_run_detail(eng: *Engine, arena: *mem.Arena, run: RunRecord) RunDetailResponse {
   child_runs := list_child_runs(eng, arena, run.id)
   children := mem.push_array<SubagentSummary>(arena, child_runs.len)
+  empty_evs: []EventRecord
   for c, i in child_runs {
-    children[i] = SubagentSummary{
-      run: c,
-      steps: get_run_steps(eng, arena, c.id),
-      events: get_run_events(eng, arena, c.id, 0, 200),
+    if bytes.equal(c.status, "running") || bytes.equal(c.status, "waiting_approval") || bytes.equal(c.status, "waiting_input") {
+      children[i] = SubagentSummary{
+        run: c,
+        steps: get_run_steps(eng, arena, c.id),
+        events: get_run_events(eng, arena, c.id, 0, 40),
+      }
+    } else {
+      // Completed/historical subagents are shown as compact clickable rows (clicking opens
+      // full /api/runs/:id, and inline peek fetches on demand). Keeping their summary compact
+      // cuts parent payload size ~8x (e.g. 3.89 MB -> ~480 KB for 61 subagents).
+      c_steps := get_compact_child_steps_db(eng, arena, c.id)
+      c_evs := empty_evs
+      if c_steps.len == 0 || c_steps[0].output.len == 0 {
+        c_evs = get_latest_child_activity_db(eng, arena, c.id)
+      }
+      children[i] = SubagentSummary{
+        run: c,
+        steps: c_steps,
+        events: c_evs,
+      }
     }
   }
   return RunDetailResponse{

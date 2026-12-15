@@ -525,3 +525,135 @@ fn test_instant_sse_sync_payloads() {
     testing.expect(!bytes.equal(de.kind, "chunk"), "ephemeral chunk tokens must never be persisted to SQLite")
   }
 }
+
+fn test_incremental_sync_and_compact_subagents() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "init_engine_with_db_path should succeed")
+    return
+  }
+  defer close_engine(eng)
+
+  empty_needs: [][]const u8
+  parent_id := "run-sync-parent-1"
+  parent_run := RunRecord{
+    id: parent_id,
+    workspace: "duet",
+    workflow_name: "import",
+    title: "Parent Sync Thread",
+    prompt: "Hello",
+    status: "running",
+    cwd: ".",
+    created_at: 1000,
+    updated_at: 1000,
+    external_ref: "t3code:parent-1",
+  }
+  steps1 := mem.push_array<StepRecord>(arena, 2)
+  steps1[0] = StepRecord{
+    run_id: parent_id, step_id: "step-1", title: "Agent", kind: "agent",
+    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p1",
+    status: "completed", output: "out1", started_at: 1000, finished_at: 1100, seq: 1,
+  }
+  steps1[1] = StepRecord{
+    run_id: parent_id, step_id: "step-2", title: "Reply", kind: "agent",
+    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p2",
+    status: "running", output: "partial", started_at: 1200, finished_at: 0, seq: 2,
+  }
+  acts1 := mem.push_array<EventRecord>(arena, 3)
+  acts1[0] = EventRecord{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
+  acts1[1] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
+  acts1[2] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
+
+  insert_imported_run_db(eng, parent_run, steps1, acts1, parent_run.external_ref) catch {
+    testing.expect(false, "insert_imported_run_db should succeed")
+    return
+  }
+
+  // Identical content must report unchanged (zero DB writes)
+  testing.expect(!imported_run_content_changed(eng, arena, parent_id, "running", steps1, acts1), "identical imported steps+activities should report unchanged")
+
+  before_evs := get_imported_activity_events_db(eng, arena, parent_id)
+  testing.expect(before_evs.len == 3, "should have 3 initial activities")
+  id0 := before_evs[0].id
+  id1 := before_evs[1].id
+  id2 := before_evs[2].id
+  ev_id_before := eng.last_event_id
+
+  // Append 1 new activity and update step-2 output: prefix events 0..2 MUST keep exact same SQLite IDs!
+  steps2 := mem.push_array<StepRecord>(arena, 2)
+  steps2[0] = steps1[0]
+  steps2[1] = steps1[1]
+  steps2[1].output = "partial + more"
+  acts2 := mem.push_array<EventRecord>(arena, 4)
+  acts2[0] = acts1[0]
+  acts2[1] = acts1[1]
+  acts2[2] = acts1[2]
+  acts2[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Edit bar", ts: 1230 }
+
+  testing.expect(imported_run_content_changed(eng, arena, parent_id, "running", steps2, acts2), "modified output/activities should report changed")
+  replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1230, steps2, acts2) catch {
+    testing.expect(false, "incremental replace_imported_steps_db should succeed")
+    return
+  }
+
+  after_evs := get_imported_activity_events_db(eng, arena, parent_id)
+  testing.expect(after_evs.len == 4, "should have 4 activities after incremental append")
+  testing.expect(after_evs[0].id == id0 && after_evs[1].id == id1 && after_evs[2].id == id2, "unchanged prefix activities must preserve exact SQLite event IDs")
+  testing.expect(eng.last_event_id == ev_id_before + 1, "incremental append should allocate only 1 new event ID, not rewrite all 4")
+  testing.expect(!imported_run_content_changed(eng, arena, parent_id, "running", steps2, acts2), "re-check after sync must report unchanged")
+
+  // Sliding-window shift (like LIMIT 600 dropping oldest item and appending 1 newest item):
+  // must delete only the 1 dropped front row and insert only 1 new row, keeping middle IDs identical!
+  id3 := after_evs[3].id
+  ev_id_before_slide := eng.last_event_id
+  acts3 := mem.push_array<EventRecord>(arena, 4)
+  acts3[0] = acts2[1]
+  acts3[1] = acts2[2]
+  acts3[2] = acts2[3]
+  acts3[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "git status", ts: 1240 }
+  replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1240, steps2, acts3) catch {
+    testing.expect(false, "sliding-window replace_imported_steps_db should succeed")
+    return
+  }
+  slid_evs := get_imported_activity_events_db(eng, arena, parent_id)
+  testing.expect(slid_evs.len == 4, "should still have 4 activities after sliding window shift")
+  testing.expect(slid_evs[0].id == id1 && slid_evs[1].id == id2 && slid_evs[2].id == id3, "sliding window shift must preserve exact SQLite event IDs for overlapping rows")
+  testing.expect(eng.last_event_id == ev_id_before_slide + 1, "sliding window shift should allocate only 1 new event ID")
+
+  // Verify build_run_detail returns compact summary for completed subagent and full events for running subagent
+  long_out := mem.push_array<u8>(arena, 1200)
+  for j in 0..1200 { long_out[j] = 'a' }
+  done_sub := RunRecord{
+    id: "run-sub-done", workspace: "duet", workflow_name: "import", title: "Done Sub",
+    prompt: "Check perf", status: "completed", cwd: ".", parent_run_id: parent_id,
+    thread_kind: "subagent", role: "Auditor", created_at: 1050, updated_at: 1150, finished_at: 1150,
+  }
+  done_steps := mem.push_array<StepRecord>(arena, 2)
+  done_steps[0] = StepRecord{
+    run_id: done_sub.id, step_id: "step-1", title: "Subagent", kind: "agent",
+    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "Check perf",
+    status: "completed", output: "first", started_at: 1050, finished_at: 1100, seq: 1,
+  }
+  done_steps[1] = StepRecord{
+    run_id: done_sub.id, step_id: "step-2", title: "Reply", kind: "agent",
+    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "more",
+    status: "completed", output: long_out, started_at: 1100, finished_at: 1150, seq: 2,
+  }
+  done_acts := mem.push_array<EventRecord>(arena, 5)
+  for j in 0..5 {
+    done_acts[j] = EventRecord{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
+  }
+  insert_imported_run_db(eng, done_sub, done_steps, done_acts, "t3code:sub-done") catch {
+    testing.expect(false, "insert completed subagent should succeed")
+    return
+  }
+
+  parent_now := get_run(eng, arena, parent_id) catch { return }
+  detail := build_run_detail(eng, arena, parent_now)
+  testing.expect(detail.children.len == 1, "parent detail should include 1 child")
+  testing.expect(detail.children[0].steps.len == 1, "completed child summary should compact to 1 latest step")
+  testing.expect(detail.children[0].steps[0].output.len < 400, "completed child output preview should be clipped")
+  testing.expect(detail.children[0].events.len == 0, "completed child with output should omit full historical events")
+}

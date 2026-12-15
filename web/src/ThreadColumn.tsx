@@ -50,6 +50,7 @@ export const MODEL_PRESETS: Record<string, string[]> = {
 
 // Shared 30s cache for project context checks so multiple columns in the same workspace
 // do not fire duplicate /api/projects/context requests on mount or workspace switch.
+const MAX_PROJECT_CTX_CACHE = 24;
 const projectCtxCache = new Map<string, { ts: number; promise: Promise<ProjectContextResponse | null> }>();
 
 function getCachedProjectContext(dir: string): Promise<ProjectContextResponse | null> {
@@ -57,6 +58,10 @@ function getCachedProjectContext(dir: string): Promise<ProjectContextResponse | 
   const hit = projectCtxCache.get(dir);
   if (hit && now - hit.ts < 30_000) return hit.promise;
   const promise = api.projectsContext(dir).catch(() => null);
+  if (projectCtxCache.size >= MAX_PROJECT_CTX_CACHE) {
+    const oldest = projectCtxCache.keys().next().value;
+    if (oldest !== undefined) projectCtxCache.delete(oldest);
+  }
   projectCtxCache.set(dir, { ts: now, promise });
   return promise;
 }

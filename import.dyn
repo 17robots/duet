@@ -3132,6 +3132,81 @@ struct T3SigEntry {
 g_t3_sig_lock: sync.Mutex
 g_t3_sigs: [MaxT3SigCache]T3SigEntry
 g_t3_sig_cursor: usize = 0
+g_t3_db_stat_sig: u64 = 0
+g_t3_db_stat_count: usize = 0
+
+fn t3_db_files_stat_sig(arena: *mem.Arena, db_path: []const u8) u64 {
+  if db_path.len == 0 { return 0 }
+  h: u64 = 14695981039346656037
+  has_meta := true
+  meta := fs.metadata(db_path) catch {
+    has_meta = false
+    break fs.Metadata{}
+  }
+  if has_meta {
+    h = fnv_mix_u64(h, meta.size)
+    h = fnv_mix_u64(h, #cast(u64, meta.modified_seconds))
+    h = fnv_mix_u64(h, meta.modified_nanoseconds)
+  }
+  wal_path := strings.format(arena, "{}-wal", db_path)
+  has_wal := true
+  wmeta := fs.metadata(wal_path) catch {
+    has_wal = false
+    break fs.Metadata{}
+  }
+  if has_wal {
+    h = fnv_mix_u64(h, wmeta.size)
+    h = fnv_mix_u64(h, #cast(u64, wmeta.modified_seconds))
+    h = fnv_mix_u64(h, wmeta.modified_nanoseconds)
+  }
+  return h
+}
+
+fn imported_run_content_changed(
+  eng: *Engine,
+  arena: *mem.Arena,
+  run_id: []const u8,
+  run_status: []const u8,
+  steps: []StepRecord,
+  activities: []EventRecord,
+) bool {
+  has_cur := true
+  cur := get_run(eng, arena, run_id) catch {
+    has_cur = false
+    break RunRecord{}
+  }
+  if has_cur && !bytes.equal(cur.status, run_status) { return true }
+  existing_steps := get_run_steps(eng, arena, run_id)
+  imp_cnt: usize = 0
+  for es in existing_steps {
+    if bytes.starts_with(es.step_id, "step-") { imp_cnt += 1 }
+  }
+  if imp_cnt != steps.len { return true }
+  cur_idx: usize = 0
+  for es in existing_steps {
+    if !bytes.starts_with(es.step_id, "step-") { continue }
+    ns := steps[cur_idx]
+    if !bytes.equal(es.step_id, ns.step_id) ||
+       !bytes.equal(es.status, ns.status) ||
+       !bytes.equal(es.prompt, ns.prompt) ||
+       !bytes.equal(es.output, ns.output) {
+      return true
+    }
+    cur_idx += 1
+  }
+  existing_evs := get_imported_activity_events_db(eng, arena, run_id)
+  if existing_evs.len != activities.len { return true }
+  for i in 0..activities.len {
+    oe := existing_evs[i]
+    ne := activities[i]
+    if !bytes.equal(oe.step_id, ne.step_id) ||
+       !bytes.equal(oe.kind, ne.kind) ||
+       !bytes.equal(oe.text, ne.text) {
+      return true
+    }
+  }
+  return false
+}
 
 fn t3_sig_matches(run_id: []const u8, sig: u64) bool {
   if sig == 0 || run_id.len == 0 || run_id.len > 64 { return false }
@@ -3603,6 +3678,11 @@ fn sync_t3_subagents_for_parent(
       if c_sig != 0 { t3_sig_store(target_id, c_sig) }
       any_changed = true
     } else {
+      ensure_subagent_parent_db(eng, existing_id, parent_duet_id)
+      if !imported_run_content_changed(eng, sub_arena, existing_id, meta.status, steps, activities) {
+        if c_sig != 0 { t3_sig_store(existing_id, c_sig) }
+        continue
+      }
       replace_imported_steps_db(eng, existing_id, c_title, first_prompt, c_sid, meta.status, upd_ts, steps, activities) catch {
         continue
       }
@@ -3688,7 +3768,9 @@ fn sync_imported_run_internal(
     if sub_running { src_running = true }
     if sub_latest_ms > src_latest_ms { src_latest_ms = sub_latest_ms }
     if sub_sig != 0 { src_sig = fnv_mix_u64(src_sig, sub_sig) }
-    missing_subagents := sub_cnt > 0 && count_child_runs_db(eng, run_id) < sub_cnt
+    expected_subs := sub_cnt
+    if expected_subs > 64 { expected_subs = 64 }
+    missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     if !force && !missing_subagents && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -3796,46 +3878,7 @@ fn sync_imported_run_internal(
   if any_running { run_status = "running" }
 
   // Compare against currently stored imported steps & activities so identical polls do zero writes.
-  existing_steps := get_run_steps(eng, arena, run_id)
-  imp_cnt: usize = 0
-  for es in existing_steps {
-    if bytes.starts_with(es.step_id, "step-") { imp_cnt += 1 }
-  }
-  changed := imp_cnt != steps.len
-  if !changed {
-    cur_idx: usize = 0
-    for es in existing_steps {
-      if !bytes.starts_with(es.step_id, "step-") { continue }
-      ns := steps[cur_idx]
-      if !bytes.equal(es.step_id, ns.step_id) || !bytes.equal(es.status, ns.status) || !bytes.equal(es.prompt, ns.prompt) || !bytes.equal(es.output, ns.output) {
-        changed = true
-        break
-      }
-      cur_idx += 1
-    }
-  }
-  if !changed {
-    existing_evs := get_run_events(eng, arena, run_id, 0, 2000)
-    ev_cnt: usize = 0
-    last_ev_text: []const u8 = ""
-    for ev in existing_evs {
-      if bytes.starts_with(ev.step_id, "step-") && (
-        bytes.equal(ev.kind, "thought") ||
-        bytes.equal(ev.kind, "command") ||
-        bytes.equal(ev.kind, "tool") ||
-        bytes.equal(ev.kind, "html_render") ||
-        bytes.equal(ev.kind, "tasks")
-      ) {
-        ev_cnt += 1
-        last_ev_text = ev.text
-      }
-    }
-    if ev_cnt != activities.len {
-      changed = true
-    } else if activities.len > 0 && !bytes.equal(last_ev_text, activities[activities.len - 1].text) {
-      changed = true
-    }
-  }
+  changed := imported_run_content_changed(eng, arena, run_id, run_status, steps, activities)
   if !changed {
     if subagents_changed {
       emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced subagents from {}", source_label))
@@ -3893,6 +3936,25 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
     return SyncAllResponse{ ok: true, synced_count: 0, checked_count: 0 }
   }
 
+  t3_cand_count: usize = 0
+  for c in candidates {
+    if bytes.starts_with(c.external_ref, "t3code:") { t3_cand_count += 1 }
+  }
+  t3_path := ""
+  t3_stat_sig: u64 = 0
+  skip_t3 := false
+  if t3_cand_count > 0 {
+    t3_path = t3_db_path(arena)
+    t3_stat_sig = t3_db_files_stat_sig(arena, t3_path)
+    if !force && t3_stat_sig != 0 {
+      sync.lock(&g_t3_sig_lock)
+      if g_t3_db_stat_sig == t3_stat_sig && g_t3_db_stat_count == t3_cand_count {
+        skip_t3 = true
+      }
+      sync.unlock(&g_t3_sig_lock)
+    }
+  }
+
   t3_db: sqlite.Database
   t3_db_open := false
   t3_db_tried := false
@@ -3910,14 +3972,14 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
     is_oc := bytes.starts_with(c.external_ref, "opencode:")
     is_jsonl := bytes.starts_with(c.external_ref, "claude:") || bytes.starts_with(c.external_ref, "codex:")
     if !is_t3 && !is_oc && !is_jsonl { continue }
+    if is_t3 && skip_t3 { continue }
     if is_jsonl && !include_jsonl && !force { continue }
 
     if is_t3 && !t3_db_tried {
       t3_db_tried = true
-      db_path := t3_db_path(arena)
-      if db_path.len > 0 {
+      if t3_path.len > 0 {
         t3_db_open = true
-        t3_db = open_external_sqlite_ro(db_path) catch {
+        t3_db = open_external_sqlite_ro(t3_path) catch {
           t3_db_open = false
           break t3_db
         }
@@ -3931,6 +3993,13 @@ fn sync_active_imported_runs(eng: *Engine, arena: *mem.Arena, include_jsonl: boo
     if res.ok && res.changed {
       synced += 1
     }
+  }
+
+  if !skip_t3 && t3_db_open && t3_stat_sig != 0 {
+    sync.lock(&g_t3_sig_lock)
+    g_t3_db_stat_sig = t3_stat_sig
+    g_t3_db_stat_count = t3_cand_count
+    sync.unlock(&g_t3_sig_lock)
   }
 
   return SyncAllResponse{

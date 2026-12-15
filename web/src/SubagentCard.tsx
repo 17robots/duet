@@ -1,8 +1,9 @@
-import { Show, createMemo, createSignal } from "solid-js";
+import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
+import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
-import type { SubagentSummary } from "./types";
+import type { RunDetailResponse, SubagentSummary } from "./types";
 
 function formatDur(startMs: number, endMs: number, nowMs: number): string {
   if (!startMs) return "";
@@ -36,10 +37,30 @@ export function SubagentCard(props: SubagentCardProps) {
   const [expanded, setExpanded] = createSignal(props.defaultExpanded ?? false);
   const [steerOpen, setSteerOpen] = createSignal(false);
   const [steerText, setSteerText] = createSignal("");
+  const [peekDetail, setPeekDetail] = createSignal<RunDetailResponse | null>(null);
+  const [peekLoading, setPeekLoading] = createSignal(false);
 
-  const run = () => props.subagent.run;
-  const steps = () => props.subagent.steps;
-  const events = () => props.subagent.events;
+  // Completed subagent summaries are shipped compact from the server; lazily fetch full
+  // output + events only when the user actually expands inline peek.
+  createEffect(
+    () => ({ exp: expanded(), id: props.subagent.run.id, st: props.subagent.run.status }),
+    ({ exp, id, st }) => {
+      if (!exp || !id || st === "running") return;
+      if (peekDetail()?.run.id === id) return;
+      setPeekLoading(true);
+      void api
+        .runDetail(id)
+        .then((d) => {
+          if (d.run.id === id) setPeekDetail(d);
+        })
+        .catch(() => {})
+        .finally(() => setPeekLoading(false));
+    },
+  );
+
+  const run = () => peekDetail()?.run ?? props.subagent.run;
+  const steps = () => peekDetail()?.steps ?? props.subagent.steps;
+  const events = () => peekDetail()?.events ?? props.subagent.events;
   const isExternalT3 = () => (run().external_ref || "").startsWith("t3code:");
 
   const modelBadge = createMemo(() => {
@@ -182,7 +203,7 @@ export function SubagentCard(props: SubagentCardProps) {
               {statusLabel()}
               <Show when={run().created_at > 0}>
                 {" · "}
-                {formatDur(run().created_at, run().finished_at, props.nowMs)}
+                {formatDur(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
               </Show>
             </span>
             <span class="subagent-open-arrow" aria-hidden="true">↗</span>
@@ -241,14 +262,21 @@ export function SubagentCard(props: SubagentCardProps) {
             when={outputText()}
             fallback={
               <div class="turn-streaming" style="padding: 4px 0;">
-                <Show when={run().status === "running"} fallback={<span>{run().error || "No output yet."}</span>}>
+                <Show
+                  when={run().status === "running" || peekLoading()}
+                  fallback={<span>{run().error || "No output yet."}</span>}
+                >
                   <span class="wave-dots" aria-hidden="true">
                     <span />
                     <span />
                     <span />
                   </span>
                   <span class="shimmer-text">
-                    {latestLiveAction() ? "Streaming subagent activity…" : "Subagent thinking…"}
+                    {peekLoading()
+                      ? "Loading subagent output…"
+                      : latestLiveAction()
+                        ? "Streaming subagent activity…"
+                        : "Subagent thinking…"}
                   </span>
                 </Show>
               </div>

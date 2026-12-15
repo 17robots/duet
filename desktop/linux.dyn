@@ -182,11 +182,11 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   // WKFastMalloc arenas, decoded images, and JS heap compact proactively instead of ballooning.
   mps := mem_pressure_new()
   if mps != nil {
-    mem_pressure_set_limit(mps, 160)
-    mem_pressure_set_conservative(mps, 0.45)
-    mem_pressure_set_strict(mps, 0.70)
+    mem_pressure_set_limit(mps, 128)
+    mem_pressure_set_conservative(mps, 0.40)
+    mem_pressure_set_strict(mps, 0.65)
     mem_pressure_set_kill(mps, 0.0)
-    mem_pressure_set_poll(mps, 5.0)
+    mem_pressure_set_poll(mps, 3.0)
     data_manager_set_mem_pressure(mps)
     mem_pressure_free(mps)
   }

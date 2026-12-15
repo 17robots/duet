@@ -135,6 +135,10 @@ async function loadDirContext(dir: string): Promise<DirCache> {
       commands: [...commands].sort((a, b) => a.name.localeCompare(b.name)),
       ts: Date.now(),
     };
+    if (dirCache.size >= 24) {
+      const oldest = dirCache.keys().next().value;
+      if (oldest !== undefined) dirCache.delete(oldest);
+    }
     dirCache.set(key, entry);
     dirInFlight.delete(key);
     return entry;
