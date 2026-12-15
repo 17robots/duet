@@ -1247,7 +1247,7 @@ export function App() {
     (isOv, prevOv) => {
       if (isOv) {
         colElementRefs.clear();
-        scrollOvToTarget(activeWorkspace(), focusedColId(), true);
+        scrollOvToTarget(liveMode() ? "__live__" : activeWorkspace(), focusedColId(), true);
       } else if (prevOv && !zenFocusMode()) {
         const cur = focusedColId();
         if (cur) glideToColumn(cur, true);
@@ -1265,6 +1265,19 @@ export function App() {
       }
     },
   );
+
+  const selectOverviewLiveColumn = (targetColId: string) => {
+    setLiveMode(true);
+    setLiveFocusedColId(targetColId);
+    setZenFocusMode(false);
+    setOverviewMode(false);
+    const targetCol = liveColumns().find((c) => c.id === targetColId);
+    if (targetCol) {
+      const activeId = targetCol.runIds[0];
+      if (activeId) markRunRead(activeId);
+    }
+    glideToColumn(targetColId, true);
+  };
 
   const selectOverviewColumn = (targetWs: string, targetColId: string) => {
     setLiveMode(false);
@@ -4053,7 +4066,7 @@ export function App() {
             }
             setSettledDrawerOpen(false);
           } else {
-            setSettledTab("all");
+            setSettledTab("working");
             setSettledDrawerOpen(true);
           }
           return;
@@ -7682,7 +7695,7 @@ export function App() {
                           type="button"
                           class="menu-row"
                           onClick={() => {
-                            setSettledTab("all");
+                            setSettledTab("working");
                             setSettledDrawerOpen((v) => !v);
                             setLayoutMenuOpen(false);
                           }}
@@ -8087,10 +8100,112 @@ export function App() {
               }}
             >
               <div class="ov-workspaces">
+                {/* Cross-project ⚡ Live ribbon at top of Expanded-Out Overview */}
+                <Show when={liveColumns().length > 0}>
+                  <section
+                    ref={(el) => ovRibbonRefs.set("__live__", el)}
+                    class={`ov-ribbon ov-live-ribbon ${liveMode() ? "active" : ""}`}
+                  >
+                    <div class="ov-ribbon-meta">
+                      <button
+                        type="button"
+                        class={`ov-ws-label ${liveMode() ? "active" : ""}`}
+                        style="background:transparent;border:none;cursor:pointer;padding:0;"
+                        title="Open cross-project ⚡ Live strip"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          enterLiveMode();
+                        }}
+                      >
+                        ⚡ live
+                      </button>
+                      <span class="ov-ws-count">{liveColumns().length}</span>
+                      <Show when={liveColumns().length > 3}>
+                        <div class="ov-scroll-nav">
+                          <button
+                            type="button"
+                            class="ov-scroll-btn"
+                            title="Scroll Live row left"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              scrollOvStrip("__live__", -1);
+                            }}
+                          >
+                            ‹
+                          </button>
+                          <button
+                            type="button"
+                            class="ov-scroll-btn"
+                            title="Scroll Live row right"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              scrollOvStrip("__live__", 1);
+                            }}
+                          >
+                            ›
+                          </button>
+                        </div>
+                      </Show>
+                      <span class="ws-row-dir" style="margin-left:4px;">
+                        All repos · running, waiting input & unread
+                      </span>
+                    </div>
+                    <div
+                      class="ov-strip"
+                      ref={(el) => ovStripRefs.set("__live__", el)}
+                      onWheel={(e) => {
+                        if (e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
+                          e.preventDefault();
+                          e.currentTarget.scrollLeft += e.deltaY;
+                        }
+                      }}
+                    >
+                      <For each={liveColumns()} keyed={(c) => c.id}>
+                        {(col, i) => {
+                          const baseW = () => overviewBaseWidth(col().width);
+                          const scaledW = () => Math.round(baseW() * OVERVIEW_SCALE);
+                          const scaledH = () => Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE);
+                          const isFocused = () => liveMode() && focusedColId() === col().id;
+                          const colSt = () => columnPrimaryStatus(col());
+                          const badge = () => statusMeta(colSt());
+                          const runWs = () => runsById().get(col().runIds[0])?.workspace || "main";
+                          return (
+                            <div
+                              ref={(el) => ovSlotRefs.set(col().id, el)}
+                              class={`ov-window-slot ${isFocused() ? "focused" : ""}`}
+                              style={`width:${scaledW()}px; height:${scaledH}px;`}
+                              onClick={() => selectOverviewLiveColumn(col().id)}
+                            >
+                              <div
+                                class="ov-window-inner"
+                                style={`width:${baseW()}px; height:${OVERVIEW_BASE_HEIGHT}px; transform:scale(${OVERVIEW_SCALE});`}
+                              >
+                                {renderColumnInner(col, runWs, i, () => liveColumns().length)}
+                              </div>
+                              <span class={`ov-status-badge status-pill st-${badge().cls}`}>
+                                <Show when={colSt() === "running"}>
+                                  <span class="mini-spinner" />
+                                </Show>
+                                <Show when={colSt() === "waiting_approval" || colSt() === "waiting_input"}>
+                                  <span class="t-dot warn" />
+                                </Show>
+                                <Show when={badge().icon}>
+                                  <span>{badge().icon}</span>
+                                </Show>
+                                <span>/{runWs()} · {badge().label}</span>
+                              </span>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </section>
+                </Show>
+
                 <For each={visibleWorkspaces()} keyed={(ws) => ws}>
                   {(ws) => {
                     const cols = () => columnsByWs()[ws()] ?? [];
-                    const isActiveWs = () => activeWorkspace() === ws();
+                    const isActiveWs = () => !liveMode() && activeWorkspace() === ws();
                     const isEmpty = () => cols().length === 0;
                     return (
                       <section
@@ -8234,7 +8349,7 @@ export function App() {
                                     <Show when={colSt() === "running"}>
                                       <span class="mini-spinner" />
                                     </Show>
-                                    <Show when={colSt() === "waiting_approval"}>
+                                    <Show when={colSt() === "waiting_approval" || colSt() === "waiting_input"}>
                                       <span class="t-dot warn" />
                                     </Show>
                                     <Show when={badge().icon}>
