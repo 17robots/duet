@@ -6252,7 +6252,9 @@ export function App() {
                     cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread") ||
                     "Thread";
                   const snippet = cleanPromptText(rec?.prompt || "", "").slice(0, 260);
-                  const wsLabel = ws() === HOME_WS ? "Home" : ws();
+                  const realWs = (rec?.workspace || "").trim() || ws();
+                  const wsLabel = realWs === HOME_WS ? "Home" : `/${realWs}`;
+                  const isLiveCol = col().id.startsWith("live-");
                   const srcTag = importSourceLabel(rec?.external_ref, rec?.workflow_name);
                   const loadingNow = shouldHydrate() && !detailsMap()[rid()];
                   return (
@@ -6269,7 +6271,7 @@ export function App() {
                             class={`t-dot ${
                               st === "running"
                                 ? "running"
-                                : st === "waiting_approval" || st === "rate_limited"
+                                : st === "waiting_approval" || st === "waiting_input" || st === "rate_limited"
                                   ? "warn"
                                   : st === "failed" || st === "rejected"
                                     ? "err"
@@ -6277,7 +6279,23 @@ export function App() {
                             }`}
                           />
                           <span class="tp-title">{title}</span>
-                          <span class="tp-tag proj-tag">{wsLabel}</span>
+                          <Show
+                            when={isLiveCol && realWs !== HOME_WS}
+                            fallback={<span class="tp-tag proj-tag">{wsLabel}</span>}
+                          >
+                            <button
+                              type="button"
+                              class="tp-tag proj-tag live-jump-tag"
+                              title={`Jump to this thread in /${realWs}`}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (rec) jumpToRun(rec);
+                              }}
+                            >
+                              {wsLabel} ↗
+                            </button>
+                          </Show>
                           <Show when={srcTag}>
                             <span class="tp-tag">{srcTag}</span>
                           </Show>
@@ -6312,6 +6330,15 @@ export function App() {
                     overviewMode={overviewMode()}
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
+                    isLiveMirror={col().id.startsWith("live-")}
+                    onJumpToProject={
+                      col().id.startsWith("live-")
+                        ? () => {
+                            const r = detailsMap()[rid()]?.run ?? runsById().get(rid());
+                            if (r) jumpToRun(r);
+                          }
+                        : undefined
+                    }
                     canConsumeRight={colIndex() < totalCols() - 1}
                     nowMs={nowMs()}
                     defaultProvider={defaultProvider()}
@@ -8024,10 +8051,23 @@ export function App() {
                       >
                         <div class="ov-ribbon-meta">
                           <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
-                            {isHome() ? (liveActiveCount() > 0 ? "⌂ home · ⚡ live" : "⌂ home") : ws()}
+                            {isHome() ? "⌂ home" : ws()}
                           </span>
-                          <Show when={cols().length > 0}>
-                            <span class="ov-ws-count">{cols().length}</span>
+                          <Show
+                            when={
+                              isHome()
+                                ? (columnsByWs()[HOME_WS]?.length ?? 0) > 0
+                                : cols().length > 0
+                            }
+                          >
+                            <span class="ov-ws-count">
+                              {isHome() ? (columnsByWs()[HOME_WS]?.length ?? 0) : cols().length}
+                            </span>
+                          </Show>
+                          <Show when={isHome() && liveActiveCount() > 0}>
+                            <span class="ov-live-pill" title="Active, waiting-for-input, or unread threads across all projects">
+                              ⚡ live <strong>{liveActiveCount()}</strong>
+                            </span>
                           </Show>
                           <Show when={cols().length > 3}>
                             <div class="ov-scroll-nav">
@@ -8154,10 +8194,34 @@ export function App() {
                                     <Show when={badge().icon}>
                                       <span>{badge().icon}</span>
                                     </Show>
-                                    <span>{badge().label}</span>
+                                    <span>
+                                      {col().id.startsWith("live-") && primaryRunId()
+                                        ? `/${runsById().get(primaryRunId())?.workspace || "main"} · ${badge().label}`
+                                        : badge().label}
+                                    </span>
                                   </span>
 
                                   <div class="ov-card-actions">
+                                    <Show when={col().id.startsWith("live-") && primaryRunId()}>
+                                      {(rid) => {
+                                        const targetRun = () => runsById().get(rid());
+                                        const targetWs = () => targetRun()?.workspace || "main";
+                                        return (
+                                          <button
+                                            type="button"
+                                            class="ov-settle-chip"
+                                            title={`Jump to this thread in /${targetWs()}`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const r = targetRun();
+                                              if (r) jumpToRun(r);
+                                            }}
+                                          >
+                                            ↗ /{targetWs()}
+                                          </button>
+                                        );
+                                      }}
+                                    </Show>
                                     <Show when={primaryRunId()}>
                                       {(rid) => (
                                         <button

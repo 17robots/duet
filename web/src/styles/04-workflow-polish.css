@@ -1960,6 +1960,38 @@
   color: var(--ok);
 }
 
+.ov-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--focus-border);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 560;
+}
+
+.ov-live-pill strong {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.live-jump-tag {
+  cursor: pointer;
+  color: var(--accent);
+  border-color: var(--focus-border);
+  background: var(--accent-soft);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.live-jump-tag:hover {
+  background: var(--surface-3);
+  border-color: var(--accent);
+}
+
 .vtabs-tabs {
   flex: 1;
   min-width: 0;

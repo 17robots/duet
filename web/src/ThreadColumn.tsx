@@ -358,6 +358,8 @@ export interface ThreadPaneProps {
   onSpawnRight: () => void;
   onSpawnSideChat: (prefill?: string, turnContext?: string) => void;
   projectFree?: boolean;
+  isLiveMirror?: boolean;
+  onJumpToProject?: () => void;
   unread?: boolean;
   workspaces?: string[];
   onMoveToWorkspace?: (targetWs: string) => void;
@@ -1868,11 +1870,38 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
                   <span>{baseName()}</span>
                 </button>
+                <Show when={props.isLiveMirror && !isHome() && props.onJumpToProject}>
+                  <button
+                    type="button"
+                    class="tp-tag proj-tag live-jump-tag"
+                    title={`Jump to this thread inside /${curWs()} workspace`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      props.onJumpToProject?.();
+                    }}
+                  >
+                    ↗ /{curWs()}
+                  </button>
+                </Show>
                 <Show when={projMenuOpen()}>
                   <div
                     class="glass-menu proj-move-popover"
                     onMouseDown={(e) => e.stopPropagation()}
                   >
+                    <Show when={props.isLiveMirror && !isHome() && props.onJumpToProject}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setProjMenuOpen(false);
+                          props.onJumpToProject?.();
+                        }}
+                      >
+                        <span class="menu-glyph">↗</span>
+                        <span class="menu-row-label">Open in /{curWs()} workspace</span>
+                      </button>
+                      <div class="menu-divider" />
+                    </Show>
                     <Show when={!isHome() && props.onOpenProjectFiles}>
                       <button
                         type="button"
