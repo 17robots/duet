@@ -125,20 +125,20 @@ export function ActivityWindow(props: ActivityWindowProps) {
     }
     const dur = elapsed();
     const head = dur ? `Worked for ${dur}` : "Thought process";
-    const meta: string[] = [];
-    if (thoughtCount() > 0) {
-      meta.push(`${thoughtCount()} ${thoughtCount() === 1 ? "thought" : "thoughts"}`);
-    }
-    const actionCount = cmdCount() + toolCount();
+    const actions: string[] = [];
     if (cmdCount() > 0) {
-      meta.push(`${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
+      actions.push(`ran ${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
     }
     if (toolCount() > 0) {
-      meta.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
-    } else if (actionCount === 0 && thoughtCount() === 0) {
-      meta.push(`${items().length} steps`);
+      actions.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
     }
-    return meta.length > 0 ? `${head} · ${meta.join(" · ")}` : head;
+    if (actions.length > 0) {
+      return `${head} · ${actions.join(", ")}`;
+    }
+    if (thoughtCount() > 0) {
+      return `${head} · ${thoughtCount()} ${thoughtCount() === 1 ? "thought" : "thoughts"}`;
+    }
+    return items().length > 0 ? `${head} · ${items().length} steps` : head;
   });
 
   // Auto-scroll live peek or expanded window while streaming

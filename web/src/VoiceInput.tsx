@@ -462,7 +462,6 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             onClick={() => toggleVoice()}
           >
             <IconMic size={12} />
-            <span class="voice-idle-lbl">Voice</span>
           </button>
         }
       >

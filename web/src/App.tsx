@@ -7657,21 +7657,8 @@ export function App() {
             </span>
           </button>
 
-          {/* Ambient Live Status Summary across threads */}
+          {/* Ambient Live Status Summary — only surface urgent attention items in the quiet topbar */}
           <div class="chrome-status-strip">
-            <Show when={globalStatusCounts().running > 0}>
-              <button
-                type="button"
-                class="status-pill st-running clickable"
-                onClick={() => {
-                  const r = globalStatusCounts().firstRunning;
-                  if (r) jumpToRun(r);
-                }}
-              >
-                <span class="mini-spinner" />
-                <span>{globalStatusCounts().running} running</span>
-              </button>
-            </Show>
             <Show when={globalStatusCounts().approval > 0}>
               <button
                 type="button"
@@ -9018,7 +9005,7 @@ export function App() {
                 };
                 return (
             <div
-              class={isWsActive() ? "niri-strip" : "niri-strip-warm"}
+              class={`${isWsActive() ? "niri-strip" : "niri-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""}`}
               data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => stripRefs.set(stripWs(), el)}
               onScroll={() => {
@@ -9458,7 +9445,7 @@ export function App() {
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
             <Show when={!overviewMode() && activeColumns().length > 1}>
-              <div class="floating-minimap">
+              <div class={`floating-minimap ${activeColumns().length <= 2 ? "quiet-few" : ""}`}>
                 <Show when={minimapSlice().windowed}>
                   <button
                     type="button"

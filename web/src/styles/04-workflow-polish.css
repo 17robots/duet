@@ -1102,19 +1102,19 @@
   display: inline;
   padding: 1px 5px;
   margin: 0 1px;
-  border-radius: 5px;
-  border: 1px solid rgba(125, 211, 252, 0.22);
-  background: rgba(125, 211, 252, 0.08);
-  color: var(--accent);
+  border-radius: 4px;
+  border: none;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
   font-family: var(--mono);
   font-size: 0.88em;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .md-file-ref:hover {
-  background: rgba(125, 211, 252, 0.16);
-  border-color: rgba(125, 211, 252, 0.45);
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--accent);
   text-decoration: underline;
 }
 
@@ -1517,24 +1517,24 @@
   display: inline-flex;
   align-items: center;
   height: 24px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  padding: 0 9px;
-  gap: 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 0 7px;
+  gap: 7px;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .vtabs-top-pill:hover {
   background: var(--surface-3);
-  border-color: var(--border-strong);
+  border-color: transparent;
 }
 
 .vtabs-top-pill.open {
   background: var(--accent-soft);
-  border-color: var(--focus-border);
+  border-color: transparent;
 }
 
 .vtabs-top-seg {
@@ -1584,23 +1584,23 @@
   top: 0;
   bottom: 0;
   left: 0;
-  width: 320px;
+  width: 284px;
   max-width: calc(100vw - 24px);
   z-index: 65;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 10px 12px;
-  background: var(--surface);
-  border-right: 1px solid var(--border-strong);
-  box-shadow: 12px 0 36px rgba(0, 0, 0, 0.42);
+  gap: 6px;
+  padding: 8px 8px 10px;
+  background: var(--canvas);
+  border-right: 1px solid var(--border);
+  box-shadow: 10px 0 30px rgba(0, 0, 0, 0.45);
   animation: vtabsSlideIn 140ms var(--ease-snap);
 }
 
 .vtabs-sidebar.is-pinned {
   position: relative;
-  width: 300px;
-  max-width: 300px;
+  width: 268px;
+  max-width: 268px;
   min-height: 0;
   z-index: 20;
   border-right: 1px solid var(--border);
@@ -1634,12 +1634,11 @@
 
 .vtabs-total {
   font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 0 7px;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  background: transparent;
+  border: none;
+  padding: 0 2px;
   height: 18px;
   display: inline-flex;
   align-items: center;
@@ -1648,24 +1647,32 @@
 .vtabs-head-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
+}
+
+.vtabs-search-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .vtabs-search-wrap {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 1;
+  min-width: 0;
 }
 
 .vtabs-search-input {
   width: 100%;
-  height: 30px;
-  padding: 0 26px 0 10px;
-  border-radius: 8px;
+  height: 27px;
+  padding: 0 24px 0 9px;
+  border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--text);
-  font-size: 12px;
+  font-size: 11.8px;
   outline: none;
   transition: border-color var(--dur-fast) var(--ease);
 }
@@ -1719,24 +1726,26 @@
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-soft);
   font-size: 12px;
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .vtabs-live-banner:hover {
-  background: var(--surface-3);
-  border-color: var(--border-strong);
+  background: var(--surface-2);
+  border-color: transparent;
+  color: var(--text);
 }
 
 .vtabs-live-banner.active {
-  background: var(--accent-soft);
-  border-color: var(--focus-border);
+  background: var(--surface-3);
+  border-color: transparent;
+  color: var(--text);
 }
 
 .vtabs-live-left {
@@ -1912,13 +1921,13 @@
   align-items: center;
   gap: 5px;
   height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-soft);
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
   font-size: 11.5px;
-  font-weight: 560;
+  font-weight: 520;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1927,13 +1936,13 @@
 
 .live-strip-pill:hover {
   background: var(--surface-3);
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text);
 }
 
 .live-strip-pill.active {
   background: var(--accent-soft);
-  border-color: var(--focus-border);
+  border-color: transparent;
   color: var(--text);
 }
 
@@ -2003,26 +2012,26 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .vtabs-filter-chip:hover {
-  color: var(--text);
-  border-color: var(--border-strong);
+  color: var(--text-soft);
+  background: var(--surface-2);
 }
 
 .vtabs-filter-chip.active {
-  background: var(--accent-soft);
-  border-color: var(--focus-border);
+  background: var(--surface-3);
+  border-color: transparent;
   color: var(--text);
 }
 
@@ -2133,31 +2142,57 @@
 .vtabs-tabs {
   flex: 1;
   min-width: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 0 0 3px;
+  gap: 2px;
+}
+
+.vtabs-tabs .seg-btn {
+  border-radius: 5px;
+  height: 23px;
+  padding: 0 6px;
+  font-size: 11.2px;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+}
+
+.vtabs-tabs .seg-btn:hover {
+  color: var(--text-soft);
+  background: var(--surface-2);
+}
+
+.vtabs-tabs .seg-btn.active {
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .vtabs-scope-btn {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
+  height: 25px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .vtabs-scope-btn:hover {
-  color: var(--text);
-  border-color: var(--border-strong);
+  color: var(--text-soft);
+  background: var(--surface-2);
 }
 
 .vtabs-scope-btn.active {
-  background: var(--accent-soft);
-  border-color: var(--focus-border);
+  background: var(--surface-3);
+  border-color: transparent;
   color: var(--text);
 }
 
@@ -2182,9 +2217,9 @@
   position: relative;
   display: flex;
   align-items: center;
-  border-radius: 8px;
+  border-radius: 6px;
   border: 1px solid transparent;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease);
 }
 
 .vtab-row:hover,
@@ -2193,8 +2228,8 @@
 }
 
 .vtab-row.focused {
-  background: var(--accent-soft);
-  border-color: var(--focus-border);
+  background: var(--surface-3);
+  border-color: transparent;
 }
 
 .vtab-row.is-settled .vtab-title {
@@ -2275,12 +2310,11 @@
 }
 
 .vtab-open-pill {
-  font-size: 9.5px;
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-radius: 999px;
-  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  padding: 0;
   line-height: 15px;
 }
 
@@ -2332,7 +2366,7 @@
 
 .vtab-act-btn.del:hover {
   background: rgba(239, 68, 68, 0.16);
-  color: var(--red);
+  color: var(--err);
 }
 
 .vtabs-more-btn {

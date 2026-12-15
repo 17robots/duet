@@ -1799,45 +1799,49 @@ button.conn-badge.clickable:hover {
    CURATED THEMES, ACCENT OVERRIDES & INTERFACE SCALE
    ============================================================ */
 :root {
-  --glass-bg: rgba(18, 21, 30, 0.92);
-  --code-bg: #0b0d12;
-  --thought-bg: rgba(165, 180, 252, 0.055);
-  --cmd-bg: rgba(8, 10, 15, 0.72);
+  --glass-bg: rgba(15, 16, 19, 0.96);
+  --code-bg: #111215;
+  --thought-bg: rgba(255, 255, 255, 0.025);
+  --cmd-bg: rgba(255, 255, 255, 0.025);
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 [data-theme="codex"] {
-  --canvas: #0c0c0d;
-  --surface: #121214;
-  --surface-elevated: #19191c;
-  --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --focus-ring: rgba(244, 244, 245, 0.36);
-  --text: #f2f2f3;
-  --text-soft: #b8b8be;
-  --text-muted: #7c7c84;
-  --text-dim: #525259;
+  --canvas: #09090b;
+  --surface: #0f1012;
+  --surface-elevated: #151619;
+  --surface-2: rgba(255, 255, 255, 0.036);
+  --surface-3: rgba(255, 255, 255, 0.072);
+  --border: rgba(255, 255, 255, 0.062);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --focus-ring: rgba(244, 244, 245, 0.24);
+  --focus-border: rgba(244, 244, 245, 0.22);
+  --accent-soft: rgba(255, 255, 255, 0.075);
+  --text: #f1f1f3;
+  --text-soft: #b3b4bc;
+  --text-muted: #787a84;
+  --text-dim: #4e505a;
   --accent: #f4f4f5;
   --accent-indigo: #a1a1aa;
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #f87171;
-  --glass-bg: rgba(18, 18, 20, 0.96);
-  --code-bg: #161619;
-  --thought-bg: rgba(255, 255, 255, 0.03);
-  --cmd-bg: rgba(255, 255, 255, 0.035);
+  --glass-bg: rgba(15, 16, 18, 0.96);
+  --code-bg: #111215;
+  --thought-bg: rgba(255, 255, 255, 0.025);
+  --cmd-bg: rgba(255, 255, 255, 0.025);
 }
 
 [data-theme="codex"] .msg-user-bubble {
-  background: #1d1d20;
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #18181b;
+  border: none;
 }
 
 [data-theme="codex"] .tp-composer,
 [data-theme="codex"] .draft-composer {
-  background: #161618;
-  border-color: rgba(255, 255, 255, 0.11);
-  border-radius: 16px;
+  background: #141417;
+  border-color: rgba(255, 255, 255, 0.09);
+  border-radius: 13px;
 }
 
 [data-theme="codex"] .send-btn,
@@ -1945,6 +1949,12 @@ button.conn-badge.clickable:hover {
   --canvas: #eef0f4;
   --surface: #ffffff;
   --surface-elevated: #f6f7fa;
+  --surface-2: rgba(15, 23, 42, 0.04);
+  --surface-3: rgba(15, 23, 42, 0.075);
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --focus-border: rgba(37, 99, 235, 0.32);
+  --warn-soft: rgba(217, 119, 6, 0.1);
+  --warn-border: rgba(217, 119, 6, 0.32);
   --border: rgba(15, 23, 42, 0.1);
   --border-strong: rgba(15, 23, 42, 0.2);
   --focus-ring: rgba(2, 132, 199, 0.34);
@@ -2459,10 +2469,14 @@ button.conn-badge.clickable:hover {
 }
 
 .t3-step-row.cmd {
-  padding: 5px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--cmd-bg);
+  padding: 2px 4px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+}
+
+.t3-step-row.cmd:hover {
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .t3-cmd-ico {
@@ -2649,10 +2663,22 @@ button.conn-badge.clickable:hover {
   font-family: var(--mono);
   font-size: 10.5px;
   color: var(--text-dim);
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  padding: 2px 5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.usage-pill:hover,
+.usage-pill.open {
+  background: var(--surface-3);
+  color: var(--text-soft);
 }
 
 /* ============================================================

@@ -889,6 +889,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [editingTitle, setEditingTitle] = createSignal(false);
   const [titleDraft, setTitleDraft] = createSignal("");
   const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
+  const [composerToolsOpen, setComposerToolsOpen] = createSignal(false);
   const [settleOpen, setSettleOpen] = createSignal(false);
   const [settleInfo, setSettleInfo] = createSignal<SettleInfoResponse | null>(null);
   const [settleNote, setSettleNote] = createSignal("");
@@ -1898,10 +1899,13 @@ export function ThreadPane(props: ThreadPaneProps) {
       onMouseDown={() => {
         if (projMenuOpen()) setProjMenuOpen(false);
         if (outlineOpen()) setOutlineOpen(false);
+        if (moreMenuOpen()) setMoreMenuOpen(false);
+        if (settleOpen()) setSettleOpen(false);
+        if (composerToolsOpen()) setComposerToolsOpen(false);
         props.onFocus();
       }}
     >
-      {/* Clean single-line T3 header with explicit status badge + Side Chat & Focus controls */}
+      {/* Sleek single-line T3-style header: status dot + title + minimal hover-revealed actions */}
       <header class={`tp-header ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
           <Show when={!props.overviewMode && !props.zenFocused && props.onDragColumnStart}>
@@ -1939,17 +1943,19 @@ export function ThreadPane(props: ThreadPaneProps) {
             when={run().status !== "completed"}
             fallback={<span class="t-dot ok" title="Done" />}
           >
-            <span class={`status-pill st-${stMeta().cls}`}>
+            <span class={`tp-status-inline st-${stMeta().cls}`} title={stMeta().label}>
               <Show when={run().status === "running"}>
                 <span class="mini-spinner" />
               </Show>
-              <Show when={run().status === "waiting_approval"}>
+              <Show when={run().status === "waiting_approval" || run().status === "waiting_input" || run().status === "rate_limited"}>
                 <span class="t-dot warn" />
               </Show>
-              <Show when={stMeta().icon}>
-                <span class="status-icon">{stMeta().icon}</span>
+              <Show when={run().status === "failed" || run().status === "rejected" || run().status === "cancelled"}>
+                <span class="t-dot err" />
               </Show>
-              <span>{stMeta().label}</span>
+              <Show when={run().status !== "running"}>
+                <span>{stMeta().label}</span>
+              </Show>
               <Show when={run().status === "running" && run().created_at > 0}>
                 <span class="status-dur">
                   {(() => {
@@ -2050,7 +2056,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <div class="menu-anchor">
                 <button
                   type="button"
-                  class={`tp-tag proj-tag ${isHome() ? "home" : ""} ${projMenuOpen() ? "active" : ""}`}
+                  class={`tp-tag proj-tag ${isHome() ? "home" : ""} ${projMenuOpen() ? "active" : ""} ${!props.isLiveMirror ? "tp-quiet-meta" : ""}`}
                   title={fullTip()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2140,15 +2146,6 @@ export function ThreadPane(props: ThreadPaneProps) {
               </div>
             );
           })()}
-          <span class="tp-tag prov-tag tp-quiet-meta">
-            <ProviderIcon
-              provider={steps()[0]?.provider || props.defaultProvider}
-              model={steps()[0]?.model}
-              preferModel={Boolean(steps()[0]?.model)}
-              size={11}
-            />
-            <span>{primaryTag()}</span>
-          </span>
           <Show when={sourceAppTag()}>
             <Show
               when={canLiveSync() && props.onSyncRun}
@@ -2320,7 +2317,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <div class="menu-anchor">
                 <button
                   type="button"
-                  class={`icon-btn turns-outline-btn ${outlineOpen() ? "active" : ""}`}
+                  class={`icon-btn turns-outline-btn tp-hover-only ${outlineOpen() ? "active" : ""}`}
                   title="Jump to any turn in this thread"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2399,38 +2396,11 @@ export function ThreadPane(props: ThreadPaneProps) {
             <Show when={props.sideOf && props.onMinimizeSideChat}>
               <button
                 type="button"
-                class="icon-btn"
+                class="icon-btn tp-hover-only"
                 title="Minimize side chat to dock"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onMinimizeSideChat?.();
-                }}
-              >
-                —
-              </button>
-            </Show>
-            <Show when={!props.sideOf && props.onMinimizeToDock}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Park thread in rail (hide from strip without settling · Alt+Shift+M)"
-                aria-label="Park thread in rail"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onMinimizeToDock?.();
-                }}
-              >
-                ⊟
-              </button>
-            </Show>
-            <Show when={!props.sideOf && props.onCollapseColumn}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Collapse column to spine (Alt+M)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCollapseColumn?.();
                 }}
               >
                 —
@@ -2458,7 +2428,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 <Show when={!props.projectFree && !props.sideOf}>
                   <button
                     type="button"
-                    class={`icon-btn pr-header-btn ${shipOpen() ? "active" : ""}`}
+                    class={`icon-btn pr-header-btn tp-hover-only ${shipOpen() ? "active" : ""}`}
                     title="Commit or open a GitHub Pull Request (/ship)"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -2497,8 +2467,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               }}
             </Show>
 
-            {/* Compact Conductor Board toggle in header (replaces bulky top subagent chips bar) */}
-            <Show when={isConductorThread() || boardNotes().length > 0}>
+            {/* Compact Conductor Board toggle in header (shown only when notes exist or open) */}
+            <Show when={boardOpen() || boardNotes().length > 0}>
               <button
                 type="button"
                 class={`icon-btn ${boardOpen() ? "active" : ""}`}
@@ -2508,7 +2478,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   setBoardOpen((v) => !v);
                 }}
               >
-                <span>✦ Board{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
+                <span>✦{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
               </button>
             </Show>
 
@@ -2516,7 +2486,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             <div class="menu-anchor">
               <button
                 type="button"
-                class={`icon-btn settle-trigger ${settleOpen() ? "active" : ""}`}
+                class={`icon-btn settle-trigger tp-hover-only ${settleOpen() ? "active" : ""}`}
                 title="Settle thread (/settle)"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -2643,6 +2613,72 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <IconGitPr size={13} />
                       <span class="menu-row-label">Ship (Commit / PR)</span>
                       <kbd>/ship</kbd>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onSpawnSideChat();
+                    }}
+                  >
+                    <IconBranch size={13} />
+                    <span class="menu-row-label">Open Side Chat</span>
+                    <kbd>Alt+S</kbd>
+                  </button>
+                  <Show when={!props.zenFocused}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onCycleWidth();
+                      }}
+                    >
+                      <span class="menu-glyph">{WIDTH_LABELS[props.columnWidth]}</span>
+                      <span class="menu-row-label">Cycle column width</span>
+                      <kbd>Alt+R</kbd>
+                    </button>
+                    <Show when={props.isStacked}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onExpel();
+                        }}
+                      >
+                        <span class="menu-glyph">↗</span>
+                        <span class="menu-row-label">Expel pane from stack</span>
+                        <kbd>Alt+E</kbd>
+                      </button>
+                    </Show>
+                    <Show when={!props.isStacked && props.canConsumeRight}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onConsumeRight();
+                        }}
+                      >
+                        <span class="menu-glyph">⇳</span>
+                        <span class="menu-row-label">Stack right column</span>
+                        <kbd>Alt+C</kbd>
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onSpawnRight();
+                      }}
+                    >
+                      <span class="menu-glyph">+</span>
+                      <span class="menu-row-label">New thread right</span>
+                      <kbd>Alt+N</kbd>
                     </button>
                   </Show>
                   <Show when={props.onCollapseColumn}>
@@ -2800,18 +2836,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
             <button
               type="button"
-              class="icon-btn"
-              title="Open a Side Chat from this thread (Alt+S or /side)"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onSpawnSideChat();
-              }}
-            >
-              <IconBranch size={13} />
-            </button>
-            <button
-              type="button"
-              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
+              class={`icon-btn tp-hover-only ${props.zenFocused ? "active" : ""}`}
               title={props.zenFocused ? "Return to Niri strip (Alt+F)" : "Focus on this thread (Alt+F)"}
               onClick={(e) => {
                 e.stopPropagation();
@@ -2823,55 +2848,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             <Show when={!props.zenFocused}>
               <button
                 type="button"
-                class="icon-btn"
-                title="Cycle column width (Alt+R)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth();
-                }}
-              >
-                {WIDTH_LABELS[props.columnWidth]}
-              </button>
-              <Show when={props.isStacked}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Expel pane (Alt+E)"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onExpel();
-                  }}
-                >
-                  ↗
-                </button>
-              </Show>
-              <Show when={!props.isStacked && props.canConsumeRight}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Stack right column (Alt+C)"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onConsumeRight();
-                  }}
-                >
-                  ⇳
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title="New thread right (Alt+N)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onSpawnRight();
-                }}
-              >
-                +
-              </button>
-              <button
-                type="button"
-                class="icon-btn"
+                class="icon-btn tp-hover-only"
                 title="Close column (Alt+W)"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -4293,6 +4270,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                   void openShipDrawer();
                   return;
                 }
+                if (cmd === "verify") {
+                  void runVerifyCheck();
+                  return;
+                }
                 if (cmd === "compact") {
                   props.onCompactRun();
                   return;
@@ -4353,6 +4334,32 @@ export function ThreadPane(props: ThreadPaneProps) {
                   setComposerEffort(ef);
                 }}
               />
+              {/* Active-only Verify / Loop pills when armed or busy */}
+              <Show when={verifyBusy()}>
+                <span class="composer-pill tinted" title={`Running ${projCtx()?.verify_cmd || "verify"}`}>
+                  <span class="mini-spinner" />
+                  <span>Checking…</span>
+                </span>
+              </Show>
+              <Show when={(run().verify_loop_max ?? 0) > 0}>
+                <button
+                  type="button"
+                  class="composer-pill tinted"
+                  title={`Loop until green armed (${run().verify_loop_max} rounds · ${run().verify_loop_cmd || projCtx()?.verify_cmd}) — click to disable`}
+                  onClick={() => {
+                    void api
+                      .setRunLoop(run().id, 0, "")
+                      .then(() => {
+                        props.onNotify?.("Verify loop disarmed");
+                        props.onRefreshDetail?.();
+                      })
+                      .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
+                  }}
+                >
+                  <span>↻ {run().verify_loop_max}</span>
+                </button>
+              </Show>
+              <div class="spacer" />
               <button
                 type="button"
                 class="composer-pill quiet"
@@ -4384,46 +4391,66 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onError={(msg) => props.onNotify?.(msg)}
               />
               <Show when={!props.projectFree && projCtx()?.verify_cmd}>
-                <button
-                  type="button"
-                  class={`composer-pill quiet verify-pill ${verifyBusy() ? "busy" : ""}`}
-                  disabled={verifyBusy()}
-                  title={`Run ${projCtx()?.verify_cmd}`}
-                  onClick={() => void runVerifyCheck()}
-                >
-                  <IconCheck size={11} />
-                  <span>{verifyBusy() ? "Checking…" : "Verify"}</span>
-                </button>
-                <button
-                  type="button"
-                  class={`composer-pill quiet ${(run().verify_loop_max ?? 0) > 0 ? "tinted" : ""}`}
-                  title={
-                    (run().verify_loop_max ?? 0) > 0
-                      ? `Loop until green armed (${run().verify_loop_max} rounds · ${run().verify_loop_cmd || projCtx()?.verify_cmd}) — click to disable`
-                      : `Loop until green: auto-run ${projCtx()?.verify_cmd} after turns and iterate up to 4× until green`
-                  }
-                  onClick={() => {
-                    const active = (run().verify_loop_max ?? 0) > 0;
-                    const nextMax = active ? 0 : 4;
-                    void api
-                      .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
-                      .then(() => {
-                        props.onNotify?.(
-                          active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
-                        );
-                        props.onRefreshDetail?.();
-                      })
-                      .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
-                  }}
-                >
-                  <span>
-                    {(run().verify_loop_max ?? 0) > 0
-                      ? `↻ Loop (${run().verify_loop_max})`
-                      : "↻ Loop"}
-                  </span>
-                </button>
+                <div class="menu-anchor">
+                  <button
+                    type="button"
+                    class={`composer-pill quiet ${composerToolsOpen() ? "open" : ""}`}
+                    title="Verify & Loop tools (/verify · /loop)"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setComposerToolsOpen((v) => !v);
+                    }}
+                  >
+                    <IconCheck size={12} />
+                  </button>
+                  <Show when={composerToolsOpen()}>
+                    <div
+                      class="glass-menu composer-tools-pop"
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        class="menu-row"
+                        disabled={verifyBusy()}
+                        onClick={() => {
+                          setComposerToolsOpen(false);
+                          void runVerifyCheck();
+                        }}
+                      >
+                        <IconCheck size={12} />
+                        <span class="menu-row-label">
+                          {verifyBusy() ? "Running verify…" : "Run verify check"}
+                        </span>
+                        <kbd>/verify</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        class={`menu-row ${(run().verify_loop_max ?? 0) > 0 ? "active" : ""}`}
+                        onClick={() => {
+                          setComposerToolsOpen(false);
+                          const active = (run().verify_loop_max ?? 0) > 0;
+                          const nextMax = active ? 0 : 4;
+                          void api
+                            .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
+                            .then(() => {
+                              props.onNotify?.(
+                                active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
+                              );
+                              props.onRefreshDetail?.();
+                            })
+                            .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
+                        }}
+                      >
+                        <span class="menu-glyph">↻</span>
+                        <span class="menu-row-label">
+                          {(run().verify_loop_max ?? 0) > 0 ? "Disable verify loop" : "Loop until green (4×)"}
+                        </span>
+                        <kbd>/loop</kbd>
+                      </button>
+                    </div>
+                  </Show>
+                </div>
               </Show>
-              <div class="spacer" />
               <Show when={threadUsage().totalTok > 0 || threadUsageOpen()}>
                 <div class="menu-anchor">
                   <button
@@ -4447,8 +4474,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </Show>
                     <span>
                       {contextBudget().used > 0
-                        ? `${contextBudget().pct}% · ${fmtTok(contextBudget().used)}/${fmtTok(contextBudget().maxCtx)}`
-                        : usageLabel() || `${steps().length} ${steps().length === 1 ? "turn" : "turns"}`}
+                        ? `${contextBudget().pct}%`
+                        : usageLabel() || `${steps().length}t`}
                     </span>
                   </button>
                   <Show when={threadUsageOpen()}>

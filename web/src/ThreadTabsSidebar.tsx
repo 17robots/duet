@@ -616,8 +616,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           >
             <span class="vtabs-live-left">
               <span class={(props.runningCount ?? 0) > 0 ? "t-dot running" : (props.attentionCount ?? 0) > 0 ? "t-dot warn" : "t-dot ok"} />
-              <strong>⌂ Home · ⚡ Live</strong>
-              <span class="vtabs-live-sub">All repos</span>
+              <strong>⌂ Home · Live</strong>
             </span>
             <span class="vtabs-live-counts">
               <Show when={(props.runningCount ?? 0) > 0}>
@@ -631,28 +630,48 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </button>
         </Show>
 
-        <div class="vtabs-search-wrap">
-          <input
-            ref={searchRef}
-            class="vtabs-search-input"
-            type="text"
-            placeholder="Search active, parked & settled… (Esc for keys)"
-            value={props.search}
-            onInput={(e) => props.onSearchChange(e.currentTarget.value)}
-          />
-          <Show when={props.search.length > 0}>
-            <button
-              type="button"
-              class="vtabs-search-clear"
-              aria-label="Clear search"
-              onClick={() => {
-                props.onSearchChange("");
-                searchRef?.focus();
-              }}
-            >
-              ×
-            </button>
-          </Show>
+        <div class="vtabs-search-row">
+          <div class="vtabs-search-wrap">
+            <input
+              ref={searchRef}
+              class="vtabs-search-input"
+              type="text"
+              placeholder="Search threads…"
+              value={props.search}
+              onInput={(e) => props.onSearchChange(e.currentTarget.value)}
+            />
+            <Show when={props.search.length > 0}>
+              <button
+                type="button"
+                class="vtabs-search-clear"
+                aria-label="Clear search"
+                onClick={() => {
+                  props.onSearchChange("");
+                  searchRef?.focus();
+                }}
+              >
+                ×
+              </button>
+            </Show>
+          </div>
+          <button
+            type="button"
+            class={`vtabs-scope-btn ${!wsOnly() && grouped() && props.tab !== "settled" ? "active" : ""}`}
+            disabled={wsOnly() || props.tab === "settled"}
+            title="Group threads by project workspace"
+            aria-label="Group threads by project workspace"
+            onClick={toggleGrouped}
+          >
+            ⊞
+          </button>
+          <button
+            type="button"
+            class={`vtabs-scope-btn ${wsOnly() ? "active" : ""}`}
+            title={wsOnly() ? "Showing current workspace only — click for all projects" : "Showing all projects — click for current workspace only"}
+            onClick={() => setWsOnly((v) => !v)}
+          >
+            {wsOnly() ? (props.activeWorkspace === HOME_WS ? "⌂" : `/${props.activeWorkspace}`) : "All"}
+          </button>
         </div>
 
         <div class="vtabs-controls">
@@ -691,8 +710,16 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </div>
 
-        {/* Quick Status Filter Pills */}
-        <Show when={props.tab !== "settled"}>
+        {/* Quick Status Filter Chips — shown only when active filters or running/waiting/unread items exist */}
+        <Show
+          when={
+            props.tab !== "settled" &&
+            (statusFilter() !== "all" ||
+              subFilterCounts().running > 0 ||
+              subFilterCounts().waiting > 0 ||
+              subFilterCounts().unread > 0)
+          }
+        >
           <div class="vtabs-status-filters">
             <button
               type="button"
@@ -702,63 +729,49 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             >
               All
             </button>
-            <button
-              type="button"
-              class={`vtabs-filter-chip ${statusFilter() === "running" ? "active" : ""}`}
-              title="Filter running threads (r)"
-              onClick={() => setStatusFilter((f) => (f === "running" ? "all" : "running"))}
-            >
-              <span class="t-dot running" />
-              <span>Running</span>
-              <Show when={subFilterCounts().running > 0}>
-                <strong>{subFilterCounts().running}</strong>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={`vtabs-filter-chip ${statusFilter() === "waiting" ? "active" : ""}`}
-              title="Filter threads waiting for input or approval (w)"
-              onClick={() => setStatusFilter((f) => (f === "waiting" ? "all" : "waiting"))}
-            >
-              <span class="t-dot warn" />
-              <span>Needs you</span>
-              <Show when={subFilterCounts().waiting > 0}>
-                <strong>{subFilterCounts().waiting}</strong>
-              </Show>
-            </button>
-            <button
-              type="button"
-              class={`vtabs-filter-chip ${statusFilter() === "unread" ? "active" : ""}`}
-              title="Filter unread threads (u)"
-              onClick={() => setStatusFilter((f) => (f === "unread" ? "all" : "unread"))}
-            >
-              <span>Unread</span>
-              <Show when={subFilterCounts().unread > 0}>
-                <strong>{subFilterCounts().unread}</strong>
-              </Show>
-            </button>
+            <Show when={subFilterCounts().running > 0 || statusFilter() === "running"}>
+              <button
+                type="button"
+                class={`vtabs-filter-chip ${statusFilter() === "running" ? "active" : ""}`}
+                title="Filter running threads (r)"
+                onClick={() => setStatusFilter((f) => (f === "running" ? "all" : "running"))}
+              >
+                <span class="t-dot running" />
+                <span>Running</span>
+                <Show when={subFilterCounts().running > 0}>
+                  <strong>{subFilterCounts().running}</strong>
+                </Show>
+              </button>
+            </Show>
+            <Show when={subFilterCounts().waiting > 0 || statusFilter() === "waiting"}>
+              <button
+                type="button"
+                class={`vtabs-filter-chip ${statusFilter() === "waiting" ? "active" : ""}`}
+                title="Filter threads waiting for input or approval (w)"
+                onClick={() => setStatusFilter((f) => (f === "waiting" ? "all" : "waiting"))}
+              >
+                <span class="t-dot warn" />
+                <span>Needs you</span>
+                <Show when={subFilterCounts().waiting > 0}>
+                  <strong>{subFilterCounts().waiting}</strong>
+                </Show>
+              </button>
+            </Show>
+            <Show when={subFilterCounts().unread > 0 || statusFilter() === "unread"}>
+              <button
+                type="button"
+                class={`vtabs-filter-chip ${statusFilter() === "unread" ? "active" : ""}`}
+                title="Filter unread threads (u)"
+                onClick={() => setStatusFilter((f) => (f === "unread" ? "all" : "unread"))}
+              >
+                <span>Unread</span>
+                <Show when={subFilterCounts().unread > 0}>
+                  <strong>{subFilterCounts().unread}</strong>
+                </Show>
+              </button>
+            </Show>
           </div>
         </Show>
-
-        <div class="vtabs-subcontrols">
-          <button
-            type="button"
-            class={`vtabs-scope-btn ${!wsOnly() && grouped() && props.tab !== "settled" ? "active" : ""}`}
-            disabled={wsOnly() || props.tab === "settled"}
-            title="Group threads by project workspace"
-            onClick={toggleGrouped}
-          >
-            ⊞ By project
-          </button>
-          <button
-            type="button"
-            class={`vtabs-scope-btn ${wsOnly() ? "active" : ""}`}
-            title="Filter to current workspace only"
-            onClick={() => setWsOnly((v) => !v)}
-          >
-            {wsOnly() ? (props.activeWorkspace === HOME_WS ? "⌂ Home only" : `/${props.activeWorkspace} only`) : "All projects"}
-          </button>
-        </div>
 
         <div class="vtabs-list" role="listbox">
           <Show
