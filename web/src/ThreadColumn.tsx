@@ -417,6 +417,15 @@ export interface ThreadPaneProps {
   isLiveMirror?: boolean;
   onJumpToProject?: () => void;
   unread?: boolean;
+  unreadStartIndex?: number;
+  muted?: boolean;
+  onToggleMute?: () => void;
+  onHeaderDblClick?: () => void;
+  onHeaderMiddleClick?: () => void;
+  onHeaderContextMenu?: (e: MouseEvent) => void;
+  quoteTargets?: Array<{ paneId: string; title: string; ws: string; isDraft: boolean }>;
+  incomingQuote?: { seq: number; text: string };
+  onQuoteToPane?: (targetPaneId: string, targetWs: string, text: string) => void;
   workspaces?: string[];
   onMoveToWorkspace?: (targetWs: string) => void;
   onDragColumnStart?: (e: DragEvent) => void;
@@ -1667,6 +1676,27 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [syncingNow, setSyncingNow] = createSignal(false);
 
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
+  const [quoteMenuStepId, setQuoteMenuStepId] = createSignal("");
+  let lastAppliedQuoteSeq = 0;
+
+  createEffect(
+    () => props.incomingQuote,
+    (q) => {
+      if (!q || q.seq === lastAppliedQuoteSeq) return;
+      lastAppliedQuoteSeq = q.seq;
+      setComposerText((prev) => {
+        const sep = prev.trim() ? "\n\n" : "";
+        return `${prev}${sep}${q.text}`;
+      });
+      requestAnimationFrame(() => {
+        const ta = document.querySelector(`[data-run-input="${props.detail.run.id}"]`) as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.focus();
+          ta.selectionStart = ta.selectionEnd = ta.value.length;
+        }
+      });
+    },
+  );
   const [switchProv, setSwitchProv] = createSignal("");
   const [projCtx, setProjCtx] = createSignal<ProjectContextResponse | null>(null);
   const [verifyBusy, setVerifyBusy] = createSignal(false);
@@ -1935,7 +1965,28 @@ export function ThreadPane(props: ThreadPaneProps) {
       }}
     >
       {/* Sleek single-line T3-style header: status dot + title + minimal hover-revealed actions */}
-      <header class={`tp-header ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+      <header
+        class={`tp-header ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}
+        onDblClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button, input, textarea, a, .tp-title, .glass-menu")) return;
+          props.onHeaderDblClick?.();
+        }}
+        onMouseDown={(e) => {
+          if (e.button === 1 && !props.overviewMode) e.preventDefault();
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1 && !props.overviewMode && props.onHeaderMiddleClick) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onHeaderMiddleClick();
+          }
+        }}
+        onContextMenu={(e) => {
+          if (props.overviewMode || !props.onHeaderContextMenu) return;
+          props.onHeaderContextMenu(e);
+        }}
+      >
         <div class="tp-header-left">
           <Show when={!props.overviewMode && !props.zenFocused && props.onDragColumnStart}>
             <span
@@ -2014,6 +2065,19 @@ export function ThreadPane(props: ThreadPaneProps) {
               }}
             >
               ★
+            </button>
+          </Show>
+          <Show when={props.muted}>
+            <button
+              type="button"
+              class="tp-mute-pill"
+              title="Notifications muted for this thread — click to unmute"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onToggleMute?.();
+              }}
+            >
+              🔕
             </button>
           </Show>
 
@@ -2642,6 +2706,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <IconGitPr size={13} />
                       <span class="menu-row-label">Ship (Commit / PR)</span>
                       <kbd>/ship</kbd>
+                    </button>
+                  </Show>
+                  <Show when={props.onToggleMute}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onToggleMute?.();
+                      }}
+                    >
+                      <span class="menu-row-label">
+                        {props.muted ? "🔔 Unmute notifications" : "🔕 Mute notifications"}
+                      </span>
                     </button>
                   </Show>
                   <button
@@ -3472,12 +3550,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                 const m = findMatches();
                 return m.length > 0 && m[findIdx()] === step().step_id;
               };
+              const showUnreadDivider = () => {
+                const uIdx = props.unreadStartIndex;
+                if (uIdx === undefined || uIdx < 0) return false;
+                const fullIdx = steps().findIndex((s) => s.step_id === step().step_id);
+                return fullIdx === uIdx && fullIdx > 0;
+              };
 
               return (
                 <div
                   data-turn-id={step().step_id}
                   class={`turn-block st-${step().status} ${isFindHit() ? "find-hit-active" : ""}`}
                 >
+                  <Show when={showUnreadDivider()}>
+                    <div class="unread-turn-divider" aria-label="New unread turns below">
+                      <span class="unread-turn-line" />
+                      <span class="unread-turn-pill">New</span>
+                      <span class="unread-turn-line" />
+                    </div>
+                  </Show>
                   <Show when={showTurnUserBubble()}>
                     <UserMessageBubble
                       raw={step().prompt}
@@ -3598,12 +3689,14 @@ export function ThreadPane(props: ThreadPaneProps) {
                             <button
                               type="button"
                               class="gate-btn approve"
+                              title={`Approve (${formatChord(props.keybinds?.approveFocused || "Alt+Y")} · Approve & Next ${formatChord(props.keybinds?.approveAndNext || "Alt+Shift+Y")})`}
                               onClick={() => {
                                 props.onApprove(step().step_id, noteValue().trim());
                                 setNote("");
                               }}
                             >
-                              Approve
+                              <span>Approve</span>
+                              <kbd class="gate-kbd">{formatChord(props.keybinds?.approveFocused || "Alt+Y")}</kbd>
                             </button>
                             <button
                               type="button"
@@ -3717,6 +3810,53 @@ export function ThreadPane(props: ThreadPaneProps) {
                           >
                             <span>⑂ Fork here</span>
                           </button>
+                          <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
+                            <div class="menu-anchor">
+                              <button
+                                type="button"
+                                class={`turn-act-btn ${quoteMenuStepId() === step().step_id ? "active" : ""}`}
+                                title="Quote this response into another open column's composer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const targets = props.quoteTargets ?? [];
+                                  if (targets.length === 1) {
+                                    props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
+                                    setQuoteMenuStepId("");
+                                  } else {
+                                    setQuoteMenuStepId((cur) => (cur === step().step_id ? "" : step().step_id));
+                                  }
+                                }}
+                              >
+                                <span>↪ Quote</span>
+                              </button>
+                              <Show when={quoteMenuStepId() === step().step_id}>
+                                <div
+                                  class="glass-menu quote-target-pop"
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                >
+                                  <div class="menu-section-label">Send quote to column</div>
+                                  <div class="menu-list">
+                                    <For each={props.quoteTargets ?? []} keyed={(t) => t.paneId}>
+                                      {(tgt) => (
+                                        <button
+                                          type="button"
+                                          class="menu-row"
+                                          onClick={() => {
+                                            setQuoteMenuStepId("");
+                                            props.onQuoteToPane?.(tgt().paneId, tgt().ws, step().output);
+                                          }}
+                                        >
+                                          <span class="menu-row-label">{tgt().title}</span>
+                                          <span class="spacer" />
+                                          <span class="menu-row-path">/{tgt().ws}</span>
+                                        </button>
+                                      )}
+                                    </For>
+                                  </div>
+                                </div>
+                              </Show>
+                            </div>
+                          </Show>
                           <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
                             <button
                               type="button"

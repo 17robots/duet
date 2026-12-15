@@ -540,6 +540,17 @@ export function FilesPane(props: FilesPaneProps) {
                         type="button"
                         class={`tree-row ${entry().is_dir ? "dir" : "file"} ${selectedPath() === entry().path ? "active" : ""}`}
                         style={`padding-left: ${10 + entry().depth * 12}px;`}
+                        draggable={entry().is_dir ? undefined : "true"}
+                        title={entry().is_dir ? entry().path : `${entry().path} (drag into any chat composer to attach @file)`}
+                        onDragStart={(e) => {
+                          if (entry().is_dir) return;
+                          e.dataTransfer?.setData(
+                            "text/x-duet-file",
+                            JSON.stringify({ path: entry().path, label: entry().name }),
+                          );
+                          e.dataTransfer?.setData("text/plain", `@${entry().path}`);
+                          if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+                        }}
                         onClick={() => {
                           if (entry().is_dir) toggleDir(entry().path);
                           else void openFile(entry().path);

@@ -853,8 +853,10 @@ export function MentionComposer(props: MentionComposerProps) {
     <div
       class={`mention-composer-wrap ${dragActive() ? "drag-over" : ""}`}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) {
+        const types = e.dataTransfer?.types ?? [];
+        if (types.includes("Files") || types.includes("text/x-duet-file")) {
           e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
           setDragActive(true);
         }
       }}
@@ -864,6 +866,30 @@ export function MentionComposer(props: MentionComposerProps) {
       }}
       onDrop={(e) => {
         setDragActive(false);
+        const duetFileRaw = e.dataTransfer?.getData("text/x-duet-file");
+        if (duetFileRaw) {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            const parsed = JSON.parse(duetFileRaw) as { path?: string; label?: string };
+            const fPath = (parsed.path || "").trim();
+            if (fPath) {
+              const key = `file:${fPath}`;
+              if (!props.tags.some((t) => t.key === key)) {
+                props.onTagsChange([
+                  ...props.tags,
+                  {
+                    kind: "file",
+                    key,
+                    path: fPath,
+                    label: (parsed.label || fPath.split("/").pop() || fPath).trim(),
+                  },
+                ]);
+              }
+            }
+          } catch {}
+          return;
+        }
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
           handleDroppedOrPickedFiles(e.dataTransfer.files);

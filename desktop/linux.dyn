@@ -22,6 +22,23 @@ struct GdkRGBA {
   alpha: f64,
 }
 
+struct GdkEventKey {
+  kind: i32,
+  window: rawptr,
+  send_event: i8,
+  time: u32,
+  state: u32,
+  keyval: u32,
+}
+
+struct DesktopWindowState {
+  window: rawptr,
+  view: rawptr,
+  zoom_pct: i32,
+  fullscreen: bool,
+  base_host: str,
+}
+
 extern fn set_program_name "g_set_prgname"(name: cstr)
 extern fn gtk_start "gtk_init_check"(argc: rawptr, argv: rawptr) c.int
 extern fn window_new "gtk_window_new"(kind: c.int) rawptr
@@ -29,6 +46,10 @@ extern fn window_set_title "gtk_window_set_title"(window: rawptr, title: cstr)
 extern fn window_set_icon_name "gtk_window_set_icon_name"(window: rawptr, name: cstr)
 extern fn window_set_default_size "gtk_window_set_default_size"(window: rawptr, width: c.int, height: c.int)
 extern fn window_get_size "gtk_window_get_size"(window: rawptr, width: *c.int, height: *c.int)
+extern fn window_fullscreen "gtk_window_fullscreen"(window: rawptr)
+extern fn window_unfullscreen "gtk_window_unfullscreen"(window: rawptr)
+extern fn show_uri_on_window "gtk_show_uri_on_window"(parent: rawptr, uri: cstr, timestamp: u32, err: rawptr) c.int
+extern fn signal_connect_data "g_signal_connect_data"(instance: rawptr, detailed_signal: cstr, handler: rawptr, data: rawptr, destroy_data: rawptr, connect_flags: c.int) u64
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
 extern fn widget_show_all "gtk_widget_show_all"(widget: rawptr)
 extern fn widget_visible "gtk_widget_get_visible"(widget: rawptr) c.int
@@ -45,6 +66,13 @@ extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: cstr)
 extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: cstr, base_uri: cstr)
+extern fn web_view_reload "webkit_web_view_reload"(view: rawptr)
+extern fn web_view_reload_bypass "webkit_web_view_reload_bypass_cache"(view: rawptr)
+extern fn web_view_set_zoom "webkit_web_view_set_zoom_level"(view: rawptr, zoom: f64)
+extern fn nav_policy_action "webkit_navigation_policy_decision_get_navigation_action"(decision: rawptr) rawptr
+extern fn nav_action_request "webkit_navigation_action_get_request"(action: rawptr) rawptr
+extern fn uri_request_uri "webkit_uri_request_get_uri"(request: rawptr) cstr
+extern fn policy_decision_ignore "webkit_policy_decision_ignore"(decision: rawptr)
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
@@ -140,6 +168,146 @@ fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
   _ = fs.write_text(path, txt) catch {}
 }
 
+fn zoom_state_path(arena: *mem.Arena) str {
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.local/share/duet", home)
+  _ = fs.make_directory_all(dir) catch {}
+  return strings.format(arena, "{}/zoom.txt", dir)
+}
+
+fn load_zoom_pct(arena: *mem.Arena) i32 {
+  path := zoom_state_path(arena)
+  if path.len == 0 { return 100 }
+  raw := fs.read_text(arena, path) catch { return 100 }
+  val := parse.value<u64>(strings.trim(raw)) catch 100
+  if val >= 60 && val <= 200 {
+    return #cast(i32, val)
+  }
+  return 100
+}
+
+fn save_zoom_pct(pct: i32) {
+  if pct < 60 || pct > 200 { return }
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  path := zoom_state_path(tmp)
+  if path.len == 0 { return }
+  txt := strings.format(tmp, "{}\n", pct)
+  _ = fs.write_text(path, txt) catch {}
+}
+
+fn apply_zoom(st: *DesktopWindowState, next_pct: i32) {
+  clamped := next_pct
+  if clamped < 60 { clamped = 60 }
+  if clamped > 200 { clamped = 200 }
+  st.zoom_pct = clamped
+  web_view_set_zoom(st.view, #cast(f64, clamped) / 100.0)
+  save_zoom_pct(clamped)
+}
+
+fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawptr) c.int {
+  if ev == nil || user_data == nil { return 0 }
+  st := #cast(*DesktopWindowState, user_data)
+  ctrl := (ev.state & 4) != 0
+  shift := (ev.state & 1) != 0
+  alt := (ev.state & 8) != 0
+  kv := ev.keyval
+
+  // F11 toggles fullscreen cleanly
+  if kv == 0xffc8 && !ctrl && !alt {
+    if st.fullscreen {
+      window_unfullscreen(st.window)
+      st.fullscreen = false
+    } else {
+      window_fullscreen(st.window)
+      st.fullscreen = true
+    }
+    return 1
+  }
+
+  // F5 or Ctrl+R reloads (Ctrl+Shift+R bypasses cache)
+  if kv == 0xffc2 {
+    if ctrl || shift {
+      web_view_reload_bypass(st.view)
+    } else {
+      web_view_reload(st.view)
+    }
+    return 1
+  }
+  if ctrl && !alt && (kv == 0x072 || kv == 0x052) {
+    if shift {
+      web_view_reload_bypass(st.view)
+    } else {
+      web_view_reload(st.view)
+    }
+    return 1
+  }
+
+  // Persisted UI Zoom: Ctrl+= / Ctrl++ / Ctrl+KP_Add, Ctrl+- / Ctrl+KP_Subtract, Ctrl+0 / Ctrl+KP_0
+  if ctrl && !alt {
+    if kv == 0x03d || kv == 0x02b || kv == 0xffab {
+      apply_zoom(st, st.zoom_pct + 10)
+      return 1
+    }
+    if kv == 0x02d || kv == 0xffad {
+      apply_zoom(st, st.zoom_pct - 10)
+      return 1
+    }
+    if kv == 0x030 || kv == 0xffb0 {
+      apply_zoom(st, 100)
+      return 1
+    }
+  }
+  return 0
+}
+
+fn is_local_duet_uri(uri: str, base_host: str) bool {
+  if strings.starts_with(uri, "http://127.0.0.1:") ||
+    strings.starts_with(uri, "http://localhost:") ||
+    strings.starts_with(uri, "http://[::1]:") ||
+    strings.starts_with(uri, "about:") ||
+    strings.starts_with(uri, "data:") ||
+    strings.starts_with(uri, "blob:") {
+    return true
+  }
+  if base_host.len > 0 && strings.starts_with(uri, base_host) {
+    return true
+  }
+  return false
+}
+
+fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, user_data: rawptr) c.int {
+  if decision == nil || user_data == nil { return 0 }
+  // 0 = NAVIGATION_ACTION, 1 = NEW_WINDOW_ACTION
+  if decision_type != 0 && decision_type != 1 { return 0 }
+  action := nav_policy_action(decision)
+  if action == nil { return 0 }
+  req := nav_action_request(action)
+  if req == nil { return 0 }
+  raw_uri := uri_request_uri(req)
+  if raw_uri == nil { return 0 }
+  uri := c.str_from_cstr(raw_uri, 8192) catch { return 0 }
+  st := #cast(*DesktopWindowState, user_data)
+  if !strings.starts_with(uri, "http://") && !strings.starts_with(uri, "https://") {
+    return 0
+  }
+  if decision_type == 1 || !is_local_duet_uri(uri, st.base_host) {
+    _ = show_uri_on_window(st.window, raw_uri, 0, nil)
+    policy_decision_ignore(decision)
+    return 1
+  }
+  return 0
+}
+
+fn url_origin(url: str) str {
+  if url.len < 8 { return "" }
+  scheme_end := strings.find(url, "://") catch { return "" }
+  rest := url[scheme_end + 3..]
+  slash := strings.find_byte(rest, '/') catch rest.len
+  return url[..scheme_end + 3 + slash]
+}
+
 fn platform_self_exe(arena: *mem.Arena, argv0: str) str {
   exe: str = fs.read_link(arena, "/proc/self/exe") catch ""
   if exe.len > 0 { return exe }
@@ -208,6 +376,19 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   if process.environment_or(arena, "DUET_DEVTOOLS", "").len > 0 {
     settings_developer_extras(settings, 1)
   }
+
+  state := DesktopWindowState{
+    window: window,
+    view: view,
+    zoom_pct: load_zoom_pct(arena),
+    fullscreen: false,
+    base_host: url_origin(url),
+  }
+  if state.zoom_pct != 100 {
+    web_view_set_zoom(view, #cast(f64, state.zoom_pct) / 100.0)
+  }
+  _ = signal_connect_data(window, c.cstr_from_str(arena, "key-press-event") catch nil, #cast(rawptr, on_window_key_press), &state, nil, 0)
+  _ = signal_connect_data(view, c.cstr_from_str(arena, "decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), &state, nil, 0)
 
   container_add(window, view)
   if problem.len > 0 {

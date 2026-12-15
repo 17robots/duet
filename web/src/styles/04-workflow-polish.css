@@ -3961,3 +3961,166 @@
   color: #059669;
   background: rgba(16, 185, 129, 0.1);
 }
+
+/* ============================================================
+   USABILITY UPGRADES: RESIZE HANDLE, CONTEXT MENU, UNREAD LINE,
+   APPROVAL KEYCAP, MUTE PILL & CROSS-AGENT QUOTE PICKER
+   ============================================================ */
+.niri-col.is-resizing {
+  transition: none !important;
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  right: -6px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.col-resize-handle::after {
+  content: "";
+  width: 2px;
+  height: 36px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease), height 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease);
+}
+
+.col-resize-handle:hover::after,
+.niri-col.is-resizing .col-resize-handle::after {
+  opacity: 1;
+  height: 72px;
+  background: var(--accent);
+}
+
+/* Right-click floating context menu */
+.duet-ctx-menu {
+  position: fixed;
+  min-width: 214px;
+  max-width: 268px;
+  z-index: 120;
+  animation: ctx-menu-in 95ms var(--ease-neovide);
+}
+
+@keyframes ctx-menu-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale3d(0.97, 0.97, 1);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+.ctx-menu-head {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.duet-ctx-menu .menu-row.danger {
+  color: var(--err);
+}
+
+.duet-ctx-menu .menu-row.danger:hover {
+  background: rgba(251, 113, 133, 0.12);
+}
+
+/* Unread "New" hairline divider inside thread stream */
+.unread-turn-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+  user-select: none;
+}
+
+.unread-turn-line {
+  flex: 1 1 0;
+  height: 1px;
+  background: rgba(125, 211, 252, 0.34);
+}
+
+.unread-turn-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.38);
+  background: rgba(125, 211, 252, 0.1);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Per-thread muted notification chip in column header */
+.tp-mute-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.tp-mute-pill:hover {
+  opacity: 1;
+  background: var(--surface-3);
+}
+
+/* Subtle keyboard hint on Approve gate button */
+.gate-btn.approve {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gate-kbd {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.24);
+  color: inherit;
+  opacity: 0.85;
+}
+
+/* Cross-agent Quote target menu anchored cleanly to turn hover actions */
+.quote-target-pop {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 210px;
+  max-width: 280px;
+  z-index: 65;
+}
+
+[data-theme="paper"] .unread-turn-line {
+  background: rgba(2, 132, 199, 0.32);
+}
+
+[data-theme="paper"] .unread-turn-pill {
+  border-color: rgba(2, 132, 199, 0.35);
+  background: rgba(2, 132, 199, 0.08);
+}

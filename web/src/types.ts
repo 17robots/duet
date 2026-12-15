@@ -784,6 +784,8 @@ export interface NiriColumn {
   tabbed?: boolean;
   /** Collapsed in-place on the Niri strip as a slim vertical spine. */
   collapsed?: boolean;
+  /** Optional custom pixel width set by dragging the right column edge (cleared on preset switch or double-click). */
+  customWidthPx?: number;
 }
 
 export interface ImportProjectItem {

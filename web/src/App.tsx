@@ -339,6 +339,33 @@ export function App() {
   const [sharedBrowser, setSharedBrowser] = createSignal<SharedBrowserUpdate | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
+  const [unreadStartIdxByRun, setUnreadStartIdxByRun] = createSignal<Record<string, number>>({});
+  const [mutedRunIds, setMutedRunIds] = createSignal<string[]>(
+    (() => {
+      try {
+        const raw = localStorage.getItem("duet.mutedRuns.v1");
+        const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        return [];
+      }
+    })(),
+  );
+  const [quoteInbox, setQuoteInbox] = createSignal<Record<string, { seq: number; text: string }>>({});
+  const [liveColCustomWidths, setLiveColCustomWidths] = createSignal<Record<string, number>>({});
+  const [resizingColId, setResizingColId] = createSignal<string | null>(null);
+  const [ctxMenu, setCtxMenu] = createSignal<{
+    x: number;
+    y: number;
+    title: string;
+    items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      sep?: boolean;
+      onSelect: () => void;
+    }>;
+  } | null>(null);
   const [closedHistory, setClosedHistory] = createSignal<ClosedPaneEntry[]>([]);
   const [wsModelPrefs, setWsModelPrefs] = createSignal<Record<string, WsModelPref>>(
     loadWsModelPrefs(),
@@ -614,14 +641,124 @@ export function App() {
 
   const isRunUnread = (runId: string) => unreadRunIds().includes(runId);
 
+  const isRunMuted = (runId: string) => Boolean(runId) && mutedRunIds().includes(runId);
+
+  const toggleMuteRun = (runId: string) => {
+    if (!runId || isVirtualPaneId(runId)) return;
+    setMutedRunIds((prev) => {
+      const next = prev.includes(runId) ? prev.filter((x) => x !== runId) : [...prev, runId];
+      try {
+        localStorage.setItem("duet.mutedRuns.v1", JSON.stringify(next));
+      } catch {}
+      showToast(next.includes(runId) ? "🔕 Muted notifications for this thread" : "🔔 Unmuted notifications for this thread");
+      return next;
+    });
+  };
+
   const markRunUnread = (runId: string) => {
     if (!runId || isVirtualPaneId(runId)) return;
     setUnreadRunIds((prev) => (prev.includes(runId) ? prev : [...prev, runId]));
+    setUnreadStartIdxByRun((prev) => {
+      if (prev[runId] !== undefined) return prev;
+      const stepCount = detailsMap()[runId]?.steps.length ?? 0;
+      return { ...prev, [runId]: Math.max(0, stepCount - 1) };
+    });
+  };
+
+  const clearRunUnreadDivider = (runId: string) => {
+    if (!runId) return;
+    setUnreadStartIdxByRun((prev) => {
+      if (prev[runId] === undefined) return prev;
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
   };
 
   const markRunRead = (runId: string) => {
     if (!runId) return;
     setUnreadRunIds((prev) => (prev.includes(runId) ? prev.filter((x) => x !== runId) : prev));
+  };
+
+  // Clear unread hairline divider once the user navigates away from a thread they've read
+  let prevViewedRunId = "";
+  const noteViewedRun = (runId: string) => {
+    if (prevViewedRunId && prevViewedRunId !== runId && !isRunUnread(prevViewedRunId)) {
+      clearRunUnreadDivider(prevViewedRunId);
+    }
+    if (runId && !isVirtualPaneId(runId)) {
+      prevViewedRunId = runId;
+    }
+  };
+
+  // MRU Back / Forward navigation stack across workspaces & columns (Alt+- / Alt+=)
+  let navHistory: Array<{ ws: string; colId: string }> = [];
+  let navCursor = -1;
+  let navWalking = false;
+
+  const recordNavVisit = (ws: string, colId: string) => {
+    if (navWalking || !ws) return;
+    const cur = navCursor >= 0 ? navHistory[navCursor] : null;
+    if (cur && cur.ws === ws && cur.colId === colId) return;
+    if (navCursor < navHistory.length - 1) {
+      navHistory = navHistory.slice(0, navCursor + 1);
+    }
+    navHistory.push({ ws, colId });
+    if (navHistory.length > 60) {
+      navHistory.shift();
+    }
+    navCursor = navHistory.length - 1;
+  };
+
+  const navigateHistory = (delta: -1 | 1) => {
+    const nextIdx = navCursor + delta;
+    if (nextIdx < 0 || nextIdx >= navHistory.length) {
+      showToast(delta < 0 ? "At start of navigation history" : "At latest navigation entry");
+      return;
+    }
+    const entry = navHistory[nextIdx];
+    navCursor = nextIdx;
+    navWalking = true;
+    try {
+      ensureWorkspaceRegistered(entry.ws);
+      setActiveWorkspace(entry.ws);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      const cols = columnsForWorkspace(entry.ws);
+      const target = cols.find((c) => c.id === entry.colId) ?? cols[cols.length - 1];
+      if (target) {
+        setFocusedColByWs((prev) => ({ ...prev, [entry.ws]: target.id }));
+        const activeId = target.runIds[target.activePane] ?? target.runIds[0];
+        if (activeId) {
+          markRunRead(activeId);
+          noteViewedRun(activeId);
+        }
+        glideToColumn(target.id, true);
+      }
+    } finally {
+      navWalking = false;
+    }
+  };
+
+  // Floating context menu helper (clamped cleanly inside viewport)
+  const openContextMenu = (
+    e: MouseEvent,
+    title: string,
+    items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      sep?: boolean;
+      onSelect: () => void;
+    }>,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuW = 228;
+    const estH = Math.min(360, 36 + items.length * 30);
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - estH - 8));
+    setCtxMenu({ x, y, title, items });
   };
 
   const colHasUnread = (col: NiriColumn) => {
@@ -1421,10 +1558,14 @@ export function App() {
         if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
       }
       const activeId = targetCol.runIds[targetCol.activePane] ?? targetCol.runIds[0];
-      if (activeId) markRunRead(activeId);
+      if (activeId) {
+        markRunRead(activeId);
+        noteViewedRun(activeId);
+      }
     }
     setActiveWorkspace(targetWs);
     setFocusedColByWs((prev) => ({ ...prev, [targetWs]: targetColId }));
+    recordNavVisit(targetWs, targetColId);
     setZenFocusMode(false);
     setOverviewMode(false);
     glideToColumn(targetColId, true);
@@ -1462,8 +1603,12 @@ export function App() {
         if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
       }
       const activeId = col.runIds[col.activePane] ?? col.runIds[0];
-      if (activeId) markRunRead(activeId);
+      if (activeId) {
+        markRunRead(activeId);
+        noteViewedRun(activeId);
+      }
     }
+    recordNavVisit(ws, colId);
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
         glideToColumn(colId);
@@ -1492,7 +1637,11 @@ export function App() {
         return c.activePane === clamped ? c : { ...c, activePane: clamped };
       }),
     }));
-    if (targetRunId) markRunRead(targetRunId);
+    if (targetRunId) {
+      markRunRead(targetRunId);
+      noteViewedRun(targetRunId);
+    }
+    recordNavVisit(ws, colId);
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
         glideToColumn(colId);
@@ -1525,9 +1674,15 @@ export function App() {
         for (const id of tCol.runIds) {
           if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
         }
+        const activeId = tCol.runIds[tCol.activePane] ?? tCol.runIds[0];
+        if (activeId) {
+          markRunRead(activeId);
+          noteViewedRun(activeId);
+        }
       }
     }
     setActiveWorkspace(ws);
+    recordNavVisit(ws, targetColId);
     setWsMenuOpen(false);
     setWsCreateOpen(false);
     setOverviewMode(false);
@@ -3091,20 +3246,120 @@ export function App() {
     }
   };
 
-  const jumpToNextAttention = () => {
-    const list = attentionRuns();
+  const jumpToNextAttention = (skipRunId = "") => {
+    const list = attentionRuns().filter((x) => !skipRunId || x.run.id !== skipRunId);
     if (list.length === 0) {
       showToast("All clear — no threads need attention.");
       return;
     }
     const curCol = focusedCol();
     const curRunId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
-    const lastId = lastAttentionRunId() || curRunId;
+    const lastId = skipRunId || lastAttentionRunId() || curRunId;
     const curIdx = list.findIndex((x) => x.run.id === lastId);
     const nextItem = list[(curIdx + 1) % list.length];
     if (!nextItem) return;
     setLastAttentionRunId(nextItem.run.id);
     jumpToRun(nextItem.run);
+  };
+
+  // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
+  const approveFocusedGate = async (jumpNext = false) => {
+    const curCol = focusedCol();
+    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    if (!runId || isVirtualPaneId(runId)) {
+      if (jumpNext) jumpToNextAttention();
+      else showToast("No waiting approval in focused column.");
+      return;
+    }
+    let detail = detailsMap()[runId];
+    if (!detail) {
+      try {
+        detail = await api.runDetail(runId);
+        setDetailsMap((prev) => ({ ...prev, [runId]: detail! }));
+      } catch {
+        // ignore
+      }
+    }
+    const gateStep = detail?.steps.find((s) => s.status === "waiting_approval");
+    if (!gateStep) {
+      if (jumpNext) {
+        jumpToNextAttention(runId);
+      } else {
+        showToast("No waiting approval in this thread.");
+      }
+      return;
+    }
+    try {
+      await api.approveStep(runId, gateStep.step_id, "");
+      showToast(`✓ Approved "${gateStep.title || "step"}"`);
+      void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
+      if (jumpNext) {
+        jumpToNextAttention(runId);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Approve failed");
+    }
+  };
+
+  // Cross-agent Quote: list other open chat/draft columns to quote a reply into
+  const quoteTargetsFor = (sourceRunId: string) => {
+    const out: Array<{ paneId: string; title: string; ws: string; isDraft: boolean }> = [];
+    const seen = new Set<string>();
+    const curWs = activeWorkspace();
+    const orderedWs = [curWs, ...workspaces().filter((w) => w !== curWs)];
+    for (const w of orderedWs) {
+      const cols = columnsForWorkspace(w);
+      for (const c of cols) {
+        for (const pid of c.runIds) {
+          if (pid === sourceRunId || seen.has(pid)) continue;
+          if (isToolPaneId(pid)) continue;
+          seen.add(pid);
+          const summary = paneSummary(pid);
+          out.push({
+            paneId: pid,
+            title: summary.label,
+            ws: w,
+            isDraft: pid.startsWith("draft-"),
+          });
+        }
+      }
+    }
+    return out;
+  };
+
+  const sendQuoteToPane = (targetPaneId: string, targetWs: string, sourceTitle: string, rawText: string) => {
+    const cleanBody = rawText.trim().slice(0, 2600);
+    if (!cleanBody) return;
+    const quoted = cleanBody
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n");
+    const block = `> From "${sourceTitle}":\n${quoted}\n\n`;
+    if (targetPaneId.startsWith("draft-")) {
+      setDrafts((prev) => {
+        const cur = prev[targetPaneId];
+        if (!cur) return prev;
+        const sep = cur.prompt.trim() ? "\n\n" : "";
+        return { ...prev, [targetPaneId]: { ...cur, prompt: `${cur.prompt}${sep}${block}` } };
+      });
+    } else {
+      setQuoteInbox((prev) => ({
+        ...prev,
+        [targetPaneId]: { seq: (prev[targetPaneId]?.seq ?? 0) + 1, text: block },
+      }));
+    }
+    // Focus the destination column
+    const cols = columnsForWorkspace(targetWs);
+    const dstCol = cols.find((c) => c.runIds.includes(targetPaneId));
+    if (dstCol) {
+      setActiveWorkspace(targetWs);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      const pIdx = Math.max(0, dstCol.runIds.indexOf(targetPaneId));
+      focusPane(dstCol.id, pIdx, targetWs, true);
+    }
+    const targetSummary = paneSummary(targetPaneId);
+    showToast(`↪ Quoted into "${targetSummary.label}"`);
   };
 
   // Quick Spin-Up launcher (Alt+X): fire off a new chat into any workspace row
@@ -4180,8 +4435,9 @@ export function App() {
               }
             }
 
-            // Gentle glass completion/attention chimes (Web Audio API)
-            if (soundEnabled()) {
+            // Gentle glass completion/attention chimes (Web Audio API) — respect per-thread mute
+            const muted = Boolean(ev.run_id && isRunMuted(ev.run_id));
+            if (soundEnabled() && !muted) {
               if (ev.kind === "run_completed") playDoneChime();
               else if (
                 ev.kind === "approval_needed" ||
@@ -4210,6 +4466,7 @@ export function App() {
             }
             if (
               notifyEnabled() &&
+              !muted &&
               (ev.kind === "run_completed" ||
                 ev.kind === "run_failed" ||
                 ev.kind === "approval_needed" ||
@@ -4217,31 +4474,47 @@ export function App() {
                 ev.kind === "rate_limited" ||
                 ev.kind === "rate_limit_resumed")
             ) {
-              const title =
-                ev.kind === "approval_needed"
-                  ? "duet · Approval needed"
-                  : ev.kind === "prompt_needed"
-                    ? "duet · Input requested"
-                    : ev.kind === "run_failed"
-                      ? "duet · Thread error"
-                      : ev.kind === "rate_limited"
-                        ? "duet · Usage limit hit (auto-resume armed)"
-                        : ev.kind === "rate_limit_resumed"
-                          ? "duet · Usage reset — resumed"
-                          : "duet · Thread done";
-              const body = (
-                (rec?.title || "").trim() ||
-                cleanPromptText(rec?.prompt || "") ||
-                ev.text ||
-                "Run updated"
-              ).slice(0, 120);
-              const urg =
-                ev.kind === "approval_needed" || ev.kind === "prompt_needed" || ev.kind === "run_failed"
-                  ? "critical"
-                  : "normal";
-              void api.desktopNotify(title, body, urg);
-              if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-                new Notification(title, { body });
+              const curC = focusedCol();
+              const curPaneId =
+                curC && !curC.collapsed
+                  ? curC.runIds[curC.activePane] ?? curC.runIds[0]
+                  : "";
+              const activelyWatching =
+                !document.hidden &&
+                document.hasFocus() &&
+                !overviewMode() &&
+                curPaneId === ev.run_id;
+              if (!activelyWatching) {
+                const title =
+                  ev.kind === "approval_needed"
+                    ? "duet · Approval needed"
+                    : ev.kind === "prompt_needed"
+                      ? "duet · Input requested"
+                      : ev.kind === "run_failed"
+                        ? "duet · Thread error"
+                        : ev.kind === "rate_limited"
+                          ? "duet · Usage limit hit (auto-resume armed)"
+                          : ev.kind === "rate_limit_resumed"
+                            ? "duet · Usage reset — resumed"
+                            : "duet · Thread done";
+                const body = (
+                  (rec?.title || "").trim() ||
+                  cleanPromptText(rec?.prompt || "") ||
+                  ev.text ||
+                  "Run updated"
+                ).slice(0, 120);
+                const urg =
+                  ev.kind === "approval_needed" || ev.kind === "prompt_needed" || ev.kind === "run_failed"
+                    ? "critical"
+                    : "normal";
+                void api.desktopNotify(title, body, urg);
+                if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+                  const n = new Notification(title, { body });
+                  n.onclick = () => {
+                    window.focus();
+                    if (rec) jumpToRun(rec);
+                  };
+                }
               }
             }
           }
@@ -4344,6 +4617,10 @@ export function App() {
           return;
         }
         if (e.key === "Escape") {
+          if (ctxMenu()) {
+            setCtxMenu(null);
+            return;
+          }
           if (openThreadOpen()) {
             setOpenThreadOpen(false);
             return;
@@ -4631,6 +4908,18 @@ export function App() {
         } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "a") {
           e.preventDefault();
           setAttentionInboxOpen((v) => !v);
+        } else if (matchChord(e, kb.navBack)) {
+          e.preventDefault();
+          navigateHistory(-1);
+        } else if (matchChord(e, kb.navForward)) {
+          e.preventDefault();
+          navigateHistory(1);
+        } else if (matchChord(e, kb.approveAndNext)) {
+          e.preventDefault();
+          void approveFocusedGate(true);
+        } else if (matchChord(e, kb.approveFocused)) {
+          e.preventDefault();
+          void approveFocusedGate(false);
         } else if (matchChord(e, kb.toggleCollapse)) {
           e.preventDefault();
           if (idx >= 0) toggleCollapseColumn(cols[idx].id);
@@ -5058,10 +5347,210 @@ export function App() {
     }
   };
 
+  const setColumnCustomWidth = (colId: string, px: number | undefined, ws = activeWorkspace()) => {
+    if (colId.startsWith("live-")) {
+      setLiveColCustomWidths((prev) => {
+        const next = { ...prev };
+        if (px === undefined) delete next[colId];
+        else next[colId] = Math.round(px);
+        return next;
+      });
+      return;
+    }
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, customWidthPx: px === undefined ? undefined : Math.round(px) } : c)),
+    }));
+  };
+
+  const startColumnResize = (e: MouseEvent, colId: string, ws = activeWorkspace()) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const colEl = colElementRefs.get(colId);
+    if (!colEl) return;
+    const startX = e.clientX;
+    const startW = colEl.getBoundingClientRect().width;
+    const maxW = Math.max(480, window.innerWidth - 48);
+    setResizingColId(colId);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: MouseEvent) => {
+      const nextW = Math.max(320, Math.min(maxW, Math.round(startW + (ev.clientX - startX))));
+      setColumnCustomWidth(colId, nextW, ws);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setResizingColId(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const toggleColumnFullHalf = (colId: string, ws = activeWorkspace()) => {
+    if (colId.startsWith("live-")) {
+      const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
+      setColumnCustomWidth(colId, undefined, ws);
+      setLiveColWidths((prev) => ({ ...prev, [colId]: cur === "full" ? "half" : "full" }));
+      glideToColumn(colId);
+      return;
+    }
+    const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId);
+    if (!col) return;
+    const nextW: ColumnWidthPreset = col.width === "full" && !col.customWidthPx ? "half" : "full";
+    setColumnWidth(colId, nextW, ws);
+  };
+
+  const closeOtherColumnsInWorkspace = (keepColId: string, ws = activeWorkspace()) => {
+    const cols = columnsByWs()[ws] ?? [];
+    const others = cols.filter((c) => c.id !== keepColId);
+    if (others.length === 0) return;
+    for (const c of others) {
+      for (const pid of c.runIds) {
+        if (!isVirtualPaneId(pid)) {
+          minimizeThreadToDock(pid, ws);
+        } else {
+          closePane(c.id, pid, ws);
+        }
+      }
+    }
+    focusColumn(keepColId, ws, true);
+    showToast(`Kept focused column · tucked ${others.length} other${others.length === 1 ? "" : "s"}`);
+  };
+
+  const openWorkspaceContextMenu = (e: MouseEvent, ws: string) => {
+    const isHome = isHomeWorkspace(ws);
+    const list = visibleWorkspaces();
+    const pos = list.indexOf(ws);
+    const items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      sep?: boolean;
+      onSelect: () => void;
+    }> = [
+      {
+        label: isHome ? "New scratch chat in Home" : `New chat in /${ws}`,
+        hint: formatChord(keybinds().newChat),
+        onSelect: () => {
+          goToWorkspace(ws);
+          spawnDraftColumn("quick", ws);
+        },
+      },
+      {
+        label: isHome ? "Settle finished (all rows)" : `Settle finished in /${ws}`,
+        onSelect: () => void settleAllAction(isHome ? "" : ws),
+      },
+      {
+        label: "Open Niri Overview",
+        hint: formatChord(keybinds().toggleOverview),
+        sep: true,
+        onSelect: () => {
+          setZenFocusMode(false);
+          setOverviewMode(true);
+        },
+      },
+    ];
+    if (!isHome && pos > 1) {
+      items.push({
+        label: "Move row up",
+        hint: formatChord(keybinds().moveWsUp),
+        onSelect: () => moveWorkspaceOrder(ws, -1),
+      });
+    }
+    if (!isHome && pos >= 0 && pos < list.length - 1) {
+      items.push({
+        label: "Move row down",
+        hint: formatChord(keybinds().moveWsDown),
+        onSelect: () => moveWorkspaceOrder(ws, 1),
+      });
+    }
+    items.push({
+      label: railHidden() ? "Pin workspace rail" : "Hide workspace rail",
+      hint: formatChord(keybinds().toggleRail),
+      sep: true,
+      onSelect: () => toggleRailHidden(),
+    });
+    openContextMenu(e, isHome ? "⌂ Home" : `/${ws}`, items);
+  };
+
+  const openColumnContextMenu = (e: MouseEvent, colId: string, paneId: string, ws: string) => {
+    const col = columnsForWorkspace(ws).find((c) => c.id === colId);
+    const summary = paneSummary(paneId);
+    const isRun = !isVirtualPaneId(paneId);
+    const hasOthers = columnsForWorkspace(ws).length > 1;
+    const items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      sep?: boolean;
+      onSelect: () => void;
+    }> = [
+      {
+        label: zenFocusMode() ? "Exit Zen Focus" : "Zen Focus",
+        hint: formatChord(keybinds().toggleFocus),
+        onSelect: () => {
+          focusColumn(colId, ws);
+          setOverviewMode(false);
+          setZenFocusMode((v) => !v);
+        },
+      },
+      {
+        label: col?.width === "full" && !col.customWidthPx ? "Restore 50% width" : "Expand 100% width",
+        hint: "Dbl-click",
+        onSelect: () => toggleColumnFullHalf(colId, ws),
+      },
+    ];
+    if (col?.customWidthPx || liveColCustomWidths()[colId]) {
+      items.push({
+        label: "Reset custom width",
+        onSelect: () => setColumnCustomWidth(colId, undefined, ws),
+      });
+    }
+    if (isRun) {
+      items.push(
+        {
+          label: "Park to Mission Rail",
+          hint: formatChord(keybinds().minimizeToDock),
+          sep: true,
+          onSelect: () => minimizeThreadToDock(paneId, ws),
+        },
+        {
+          label: "Fork thread beside",
+          onSelect: () => void forkRunAction(paneId, "", ws),
+        },
+        {
+          label: isRunMuted(paneId) ? "🔔 Unmute notifications" : "🔕 Mute notifications",
+          onSelect: () => toggleMuteRun(paneId),
+        },
+      );
+    }
+    if (hasOthers && !colId.startsWith("live-")) {
+      items.push({
+        label: "Tuck other columns in row",
+        sep: true,
+        onSelect: () => closeOtherColumnsInWorkspace(colId, ws),
+      });
+    }
+    items.push({
+      label: "Close column",
+      hint: formatChord(keybinds().closePane),
+      danger: true,
+      sep: !hasOthers,
+      onSelect: () => closePane(colId, paneId, ws),
+    });
+    openContextMenu(e, summary.label, items);
+  };
+
   const cycleColumnWidth = (colId: string, ws = activeWorkspace()) => {
     const presets = appearance().presetWidths;
     if (colId.startsWith("live-")) {
       const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
+      setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: nextWidthFromPresets(cur, presets) }));
       glideToColumn(colId);
       return;
@@ -5069,7 +5558,7 @@ export function App() {
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) =>
-        c.id === colId ? { ...c, width: nextWidthFromPresets(c.width, presets) } : c,
+        c.id === colId ? { ...c, width: nextWidthFromPresets(c.width, presets), customWidthPx: undefined } : c,
       ),
     }));
     if (overviewMode()) {
@@ -5081,13 +5570,14 @@ export function App() {
 
   const setColumnWidth = (colId: string, width: ColumnWidthPreset, ws = activeWorkspace()) => {
     if (colId.startsWith("live-")) {
+      setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: width }));
       glideToColumn(colId);
       return;
     }
     setColumnsByWs((prev) => ({
       ...prev,
-      [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, width } : c)),
+      [ws]: (prev[ws] ?? []).map((c) => (c.id === colId ? { ...c, width, customWidthPx: undefined } : c)),
     }));
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
@@ -5112,7 +5602,7 @@ export function App() {
           const first = c.runIds[0] || "";
           const isSide = Boolean(sideMeta()[first]);
           if (isToolPaneId(first) || isSide) return c;
-          return { ...c, width };
+          return { ...c, width, customWidthPx: undefined };
         });
       }
       return next;
@@ -5128,7 +5618,7 @@ export function App() {
         next[ws] = cols.map((c) => {
           const first = c.runIds[0] || "";
           if (!isToolPaneId(first)) return c;
-          return { ...c, width };
+          return { ...c, width, customWidthPx: undefined };
         });
       }
       return next;
@@ -5140,7 +5630,7 @@ export function App() {
   const applyWorkspaceColumnsWidth = (width: ColumnWidthPreset, ws = activeWorkspace()) => {
     setColumnsByWs((prev) => ({
       ...prev,
-      [ws]: (prev[ws] ?? []).map((c) => ({ ...c, width })),
+      [ws]: (prev[ws] ?? []).map((c) => ({ ...c, width, customWidthPx: undefined })),
     }));
     const cur = focusedColId();
     if (cur) glideToColumn(cur);
@@ -6137,7 +6627,20 @@ export function App() {
                   const info = () => paneSummary(rid());
                   const active = () => activeIdx() === idx();
                   return (
-                    <div class={`niri-tab-pill ${active() ? "active" : ""} ${isRunUnread(rid()) ? "unread" : ""}`}>
+                    <div
+                      class={`niri-tab-pill ${active() ? "active" : ""} ${isRunUnread(rid()) ? "unread" : ""}`}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) e.preventDefault();
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1 && !overviewMode()) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!isVirtualPaneId(rid())) minimizeThreadToDock(rid(), ws());
+                          else closePane(col().id, rid(), ws());
+                        }
+                      }}
+                    >
                       <button
                         type="button"
                         class="niri-tab-hit"
@@ -7143,6 +7646,20 @@ export function App() {
                     }
                     projectFree={isHomeWorkspace(detail().run.workspace || ws())}
                     unread={isRunUnread(rid())}
+                    unreadStartIndex={unreadStartIdxByRun()[rid()]}
+                    muted={isRunMuted(rid())}
+                    onToggleMute={() => toggleMuteRun(rid())}
+                    onHeaderDblClick={() => toggleColumnFullHalf(col().id, ws())}
+                    onHeaderMiddleClick={() => minimizeThreadToDock(rid(), ws())}
+                    onHeaderContextMenu={(e) => openColumnContextMenu(e, col().id, rid(), ws())}
+                    quoteTargets={quoteTargetsFor(rid())}
+                    incomingQuote={quoteInbox()[rid()]}
+                    onQuoteToPane={(targetId, targetWs, text) => {
+                      const srcTitle =
+                        (detail().run.title || "").trim() ||
+                        cleanPromptText(detail().run.prompt || "", "Thread").slice(0, 48);
+                      sendQuoteToPane(targetId, targetWs, srcTitle, text);
+                    }}
                     workspaces={workspaces()}
                     onMoveToWorkspace={(targetWs) =>
                       moveRunToWorkspaceAction(rid(), col().id, ws(), targetWs)
@@ -7409,6 +7926,7 @@ export function App() {
                         .catch((err) => showError(err.message))
                     }
                     onSteer={(note, prov, model, eff, mode) => {
+                      clearRunUnreadDivider(rid());
                       rememberWsModelPref(ws(), {
                         provider: prov,
                         model,
@@ -8529,6 +9047,7 @@ export function App() {
       <main
         class={`niri-stage ${railHidden() ? "rail-hidden" : ""} ${settledDrawerOpen() && vtabsPinned() ? "vtabs-pinned" : ""}`}
         onMouseDown={() => {
+          if (ctxMenu()) setCtxMenu(null);
           if (machineMenuOpen()) {
             setMachineMenuOpen(false);
             return;
@@ -8566,8 +9085,9 @@ export function App() {
                     <button
                       type="button"
                       class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} st-${st()}`}
-                      title={isHome() ? `Home (${count()}) · Alt+0` : `/${ws()} (${count()})`}
+                      title={isHome() ? `Home (${count()}) · Alt+0 · right-click for actions` : `/${ws()} (${count()}) · right-click for actions`}
                       onClick={() => goToWorkspace(ws())}
+                      onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
                     >
                       <Show when={!isHome()} fallback={<span class="ws-home-glyph">⌂</span>}>
                         <span class="ws-dot-pill" />
@@ -8643,6 +9163,7 @@ export function App() {
                         setAltPeek(false);
                         goToWorkspace(ws());
                       }}
+                      onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
                     >
                       <Show when={isHome() || idx() <= 9}>
                         <span class={`ws-peek-num ${altPeek() ? "lit" : ""}`}>
@@ -9289,8 +9810,13 @@ export function App() {
                   scheduleStripHydrate();
                 }
               }}
-              onWheel={() => {
-                if (isWsActive()) cancelStripGlide();
+              onWheel={(e) => {
+                if (!isWsActive()) return;
+                cancelStripGlide();
+                if (e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
+                  e.preventDefault();
+                  e.currentTarget.scrollLeft += e.deltaY;
+                }
               }}
               onTouchStart={() => {
                 if (isWsActive()) cancelStripGlide();
@@ -9605,10 +10131,13 @@ export function App() {
                   const isDragging = () => stripDragColId() === col().id;
                   const isDropTarget = () =>
                     stripDropTargetId() === col().id && stripDragColId() !== col().id;
+                  const customW = () =>
+                    col().id.startsWith("live-") ? liveColCustomWidths()[col().id] : col().customWidthPx;
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
-                      class={`${isWsActive() ? "niri-col" : "niri-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""}`}
+                      class={`${isWsActive() ? "niri-col" : "niri-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
+                      style={!isCollapsed() && customW() ? `width: ${customW()}px;` : undefined}
                       onMouseDown={() => focusColumn(col().id, stripWs())}
                       onDragOver={(e) => {
                         if (!stripDragColId() || stripDragColId() === col().id) return;
@@ -9696,6 +10225,18 @@ export function App() {
                           false,
                           isWsActive,
                         )}
+                      </Show>
+                      <Show when={isWsActive() && !isCollapsed()}>
+                        <div
+                          class="col-resize-handle"
+                          title="Drag to resize column width · Double-click to reset to preset"
+                          onMouseDown={(e) => startColumnResize(e, col().id, stripWs())}
+                          onDblClick={(e) => {
+                            e.stopPropagation();
+                            setColumnCustomWidth(col().id, undefined, stripWs());
+                            showToast("Reset column to preset width");
+                          }}
+                        />
                       </Show>
                     </div>
                   );
@@ -10333,6 +10874,46 @@ export function App() {
               onError={(msg) => showError(msg)}
             />
           </Loading>
+        )}
+      </Show>
+
+      {/* Floating Right-Click Context Menu */}
+      <Show when={ctxMenu()}>
+        {(m) => (
+          <div
+            class="glass-menu duet-ctx-menu"
+            style={`left:${m().x}px; top:${m().y}px;`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div class="ctx-menu-head">{m().title}</div>
+            <div class="menu-list">
+              <For each={m().items}>
+                {(item) => (
+                  <>
+                    <Show when={item.sep}>
+                      <div class="menu-divider" />
+                    </Show>
+                    <button
+                      type="button"
+                      class={`menu-row ${item.danger ? "danger" : ""}`}
+                      onClick={() => {
+                        const fn = item.onSelect;
+                        setCtxMenu(null);
+                        fn();
+                      }}
+                    >
+                      <span class="menu-row-label">{item.label}</span>
+                      <Show when={item.hint}>
+                        <span class="spacer" />
+                        <span class="kbd">{item.hint}</span>
+                      </Show>
+                    </button>
+                  </>
+                )}
+              </For>
+            </div>
+          </div>
         )}
       </Show>
 

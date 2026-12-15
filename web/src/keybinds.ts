@@ -28,6 +28,10 @@ export type KeybindActionId =
   | "sideChat"
   | "quickLaunch"
   | "jumpAttention"
+  | "navBack"
+  | "navForward"
+  | "approveFocused"
+  | "approveAndNext"
   | "newTerminal"
   | "openFiles"
   | "openDiff"
@@ -99,6 +103,10 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
   { id: "quickLaunch", group: "Open & Views", label: "Quick spin-up chat into any row", defaultChord: "Alt+X" },
   { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
+  { id: "navBack", group: "Workspaces", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
+  { id: "navForward", group: "Workspaces", label: "Navigate forward in visit history", defaultChord: "Alt+=" },
+  { id: "approveFocused", group: "Chat & Input", label: "Approve waiting gate in focused thread", defaultChord: "Alt+Y" },
+  { id: "approveAndNext", group: "Chat & Input", label: "Approve waiting gate & jump to next attention", defaultChord: "Alt+Shift+Y" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
