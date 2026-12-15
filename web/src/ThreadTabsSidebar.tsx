@@ -48,6 +48,7 @@ export interface ThreadTabsSidebarProps {
   workspaceOrder?: string[];
   onReorderWorkspace?: (sourceWs: string, targetWs: string, pos: "before" | "after") => void;
   ctrlPeek?: boolean;
+  altPeek?: boolean;
   onRegisterJumpIndex?: (fn: ((idx1Based: number) => boolean) | null) => void;
 }
 
@@ -946,6 +947,25 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                         <span class="vtabs-group-name">
                           {grp().ws === HOME_WS ? "⌂ Home" : `/${grp().ws}`}
                         </span>
+                        <Show
+                          when={(() => {
+                            if (grp().ws === HOME_WS) return "0";
+                            const ord = props.workspaceOrder ?? [];
+                            const i = ord.indexOf(grp().ws);
+                            if (i < 0) return "";
+                            const num = ord[0] === HOME_WS ? i : i + 1;
+                            return num >= 1 && num <= 9 ? String(num) : "";
+                          })()}
+                        >
+                          {(wsNum) => (
+                            <span
+                              class={`vtabs-ws-kbd ${props.altPeek ? "lit" : ""}`}
+                              title={`Jump to workspace with Alt+${wsNum()}`}
+                            >
+                              {wsNum()}
+                            </span>
+                          )}
+                        </Show>
                         <span class="vtabs-group-cnt">{grp().runs.length}</span>
                       </button>
                       <div class="vtabs-group-badges">

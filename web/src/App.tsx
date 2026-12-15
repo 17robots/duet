@@ -769,6 +769,8 @@ export function App() {
   } | null>(null);
   const [ctrlPeek, setCtrlPeek] = createSignal(false);
   let ctrlPeekTimer: number | null = null;
+  const [altPeek, setAltPeek] = createSignal(false);
+  let altPeekTimer: number | null = null;
   let sidebarJumpFn: ((idx1Based: number) => boolean) | null = null;
 
   // Command Palette / Code Lab modal
@@ -4567,6 +4569,33 @@ export function App() {
           if (ctrlPeek()) setCtrlPeek(false);
         }
 
+        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges
+        if (
+          e.key === "Alt" &&
+          !e.repeat &&
+          !e.ctrlKey &&
+          !e.shiftKey &&
+          !e.metaKey &&
+          !modalOpen() &&
+          !openThreadOpen() &&
+          !quickLaunchOpen() &&
+          !importModalOpen() &&
+          !connectModalOpen()
+        ) {
+          if (altPeekTimer) window.clearTimeout(altPeekTimer);
+          altPeekTimer = window.setTimeout(() => {
+            setAltPeek(true);
+            altPeekTimer = null;
+          }, 85);
+          return;
+        } else if (e.key !== "Alt" && !e.altKey) {
+          if (altPeekTimer) {
+            window.clearTimeout(altPeekTimer);
+            altPeekTimer = null;
+          }
+          if (altPeek()) setAltPeek(false);
+        }
+
         // Alt+1..9 quick jump to project workspace vertically by index (Alt+0 = Home)
         const altDigitMatch =
           /^(?:Digit|Numpad)([1-9])$/.exec(e.code) ||
@@ -4749,31 +4778,49 @@ export function App() {
         }
       };
 
-      const clearCtrlPeek = () => {
+      const clearModifierPeeks = () => {
         if (ctrlPeekTimer) {
           window.clearTimeout(ctrlPeekTimer);
           ctrlPeekTimer = null;
         }
         if (ctrlPeek()) setCtrlPeek(false);
+        if (altPeekTimer) {
+          window.clearTimeout(altPeekTimer);
+          altPeekTimer = null;
+        }
+        if (altPeek()) setAltPeek(false);
       };
 
       const onKeyUp = (e: KeyboardEvent) => {
-        if (e.key === "Control" || !e.ctrlKey) clearCtrlPeek();
+        if (e.key === "Control" || !e.ctrlKey) {
+          if (ctrlPeekTimer) {
+            window.clearTimeout(ctrlPeekTimer);
+            ctrlPeekTimer = null;
+          }
+          if (ctrlPeek()) setCtrlPeek(false);
+        }
+        if (e.key === "Alt" || !e.altKey) {
+          if (altPeekTimer) {
+            window.clearTimeout(altPeekTimer);
+            altPeekTimer = null;
+          }
+          if (altPeek()) setAltPeek(false);
+        }
       };
 
       window.addEventListener("keydown", onKeyDown, true);
       window.addEventListener("keyup", onKeyUp, true);
-      window.addEventListener("blur", clearCtrlPeek);
+      window.addEventListener("blur", clearModifierPeeks);
       window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
         document.removeEventListener("visibilitychange", onVisibility);
         window.clearTimeout(autoParkBoot);
         window.clearInterval(autoParkTimer);
-        clearCtrlPeek();
+        clearModifierPeeks();
         window.removeEventListener("keydown", onKeyDown, true);
         window.removeEventListener("keyup", onKeyUp, true);
-        window.removeEventListener("blur", clearCtrlPeek);
+        window.removeEventListener("blur", clearModifierPeeks);
         window.removeEventListener("focus", onWindowFocus);
       };
     },
@@ -7406,7 +7453,7 @@ export function App() {
 
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
     >
       {/* Top-edge 8px hover trigger when Top Chrome Bar is hidden */}
       <Show when={topbarHidden()}>
@@ -8463,9 +8510,9 @@ export function App() {
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
-        {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and edge-reveal when hidden */}
+        {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
         <nav
-          class={`ws-dots-rail ${railPeekOpen() ? "peek-open" : ""} ${railHidden() ? "is-hidden" : ""}`}
+          class={`ws-dots-rail ${railPeekOpen() || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""}`}
           aria-label="Workspaces"
           onMouseEnter={openRailPeek}
           onMouseLeave={scheduleCloseRailPeek}
@@ -8557,9 +8604,15 @@ export function App() {
                       class={`ws-peek-row ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""}`}
                       onClick={() => {
                         setRailPeekOpen(false);
+                        setAltPeek(false);
                         goToWorkspace(ws());
                       }}
                     >
+                      <Show when={isHome() || idx() <= 9}>
+                        <span class={`ws-peek-num ${altPeek() ? "lit" : ""}`}>
+                          {isHome() ? 0 : idx()}
+                        </span>
+                      </Show>
                       <span
                         class={`ws-peek-dot ${
                           st() === "running"
@@ -8586,9 +8639,6 @@ export function App() {
                       </Show>
                       <Show when={count() > 0}>
                         <span class="ws-peek-count">{count()}</span>
-                      </Show>
-                      <Show when={isHome() || idx() <= 9}>
-                        <span class="ws-peek-kbd">Alt+{isHome() ? 0 : idx()}</span>
                       </Show>
                     </button>
                     <Show when={isHome() && idx() === 0}>
@@ -8697,6 +8747,7 @@ export function App() {
           workspaceOrder={workspaces()}
           onReorderWorkspace={(srcWs, tgtWs, pos) => moveWorkspaceTo(srcWs, tgtWs, pos)}
           ctrlPeek={ctrlPeek()}
+          altPeek={altPeek()}
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
           }}

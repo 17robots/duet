@@ -1359,8 +1359,16 @@ select {
 }
 
 .compositor-shell.ctrl-peek .ov-ws-kbd,
+.compositor-shell.alt-peek .ov-ws-kbd,
 .ov-ribbon:hover .ov-ws-kbd {
-  opacity: 0.72;
+  opacity: 0.92;
+}
+
+.compositor-shell.alt-peek .ov-ws-kbd {
+  color: var(--text);
+  background: var(--surface-3);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 
 /* Hold-Ctrl 1..9 quick-jump peek badges (strip columns & active Overview cards) */

@@ -1840,12 +1840,50 @@
   cursor: grabbing;
 }
 
-.ws-peek-kbd {
+.ws-peek-num {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.ws-peek-num.lit {
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.vtabs-ws-kbd {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
   font-family: var(--mono);
   font-size: 9.5px;
+  font-weight: 600;
   color: var(--text-dim);
-  margin-left: 2px;
-  flex-shrink: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.vtabs-ws-kbd.lit {
+  opacity: 1;
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .vtabs-group-head {
@@ -2463,22 +2501,22 @@
 /* Hover Quick-Peek Panel alongside left rail */
 .ws-rail-peek {
   position: absolute;
-  left: 28px;
+  left: 24px;
   top: 50%;
-  min-width: 168px;
-  max-width: 224px;
+  min-width: 176px;
+  max-width: 232px;
   padding: 6px;
-  border-radius: 11px;
+  border-radius: 10px;
   border: 1px solid var(--border-strong);
-  background: var(--surface-2, #14171f);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  background: var(--glass-bg, #111216);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
   display: flex;
   flex-direction: column;
   gap: 2px;
   opacity: 0;
   pointer-events: none;
   transform: translate3d(-8px, -50%, 0);
-  transition: opacity 140ms var(--ease), transform 160ms var(--ease-snap);
+  transition: opacity 105ms var(--ease-neovide), transform 115ms var(--ease-neovide);
   will-change: transform, opacity;
   z-index: 50;
 }
