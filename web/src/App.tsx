@@ -1134,7 +1134,6 @@ export function App() {
   const hydratedColIds = createMemo<Set<string>>(
     () => {
       void stripScrollTick();
-      if (overviewMode()) return new Set<string>();
       const cols = activeColumns();
       const out = new Set<string>();
       if (cols.length <= 4) {
@@ -1349,12 +1348,11 @@ export function App() {
   };
 
   // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
-  // and immediately snap the remounted Niri strip back to the chosen column when leaving Overview.
+  // and immediately snap the kept-mounted Niri strip back to the chosen column when leaving Overview.
   createEffect(
     () => overviewMode(),
     (isOv, prevOv) => {
       if (isOv) {
-        colElementRefs.clear();
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
       } else if (prevOv && !zenFocusMode()) {
         const cur = focusedColId();
@@ -6405,7 +6403,7 @@ export function App() {
             >
               {(() => {
                 const shouldHydrate = () =>
-                  isZen || (!overviewMode() && hydratedColIds().has(col().id));
+                  isZen || hydratedColIds().has(col().id);
                 const runRec = () => detailsMap()[rid()]?.run ?? runsById().get(rid());
                 const renderLightweightShell = () => {
                   const rec = runRec();
@@ -8190,17 +8188,15 @@ export function App() {
           }}
         />
 
-        {/* View 1: Frameless Niri Expanded-Out Overview */}
-        <Show
-          when={!overviewMode()}
-          fallback={
-            <div
-              ref={(el) => (ovContainerRef = el)}
-              class="niri-overview"
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget) setOverviewMode(false);
-              }}
-            >
+        {/* View 1: Frameless Niri Expanded-Out Overview (mounted only while open; strip stays warm via display:none) */}
+        <Show when={overviewMode()}>
+          <div
+            ref={(el) => (ovContainerRef = el)}
+            class="niri-overview"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setOverviewMode(false);
+            }}
+          >
               <div class="ov-workspaces">
                 <For each={visibleWorkspaces()} keyed={(ws) => ws}>
                   {(ws) => {
@@ -8454,8 +8450,9 @@ export function App() {
                 </For>
               </div>
             </div>
-          }
-        >
+        </Show>
+
+        <div class="niri-main-view" style={overviewMode() ? "display:none" : undefined}>
           {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Niri Strip */}
           <Show
             when={!zenFocusMode() || !focusedCol()}
@@ -9035,7 +9032,7 @@ export function App() {
             </div>
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
-            <Show when={activeColumns().length > 1}>
+            <Show when={!overviewMode() && activeColumns().length > 1}>
               <div class="floating-minimap">
                 <Show when={minimapSlice().windowed}>
                   <button
@@ -9100,7 +9097,7 @@ export function App() {
               </div>
             </Show>
             {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
-            <Show when={minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0}>
+            <Show when={!overviewMode() && (minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0)}>
               <div class="right-dock-cluster">
                 <Show when={minimizedThreads().length > 0}>
                   <div class="min-dock-anchor">
@@ -9302,7 +9299,7 @@ export function App() {
               </div>
             </Show>
           </Show>
-        </Show>
+        </div>
       </main>
 
       {/* Quick Spin-Up Bar (Alt+X) — pick any row and fire off a chat without leaving your spot */}

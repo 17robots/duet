@@ -1210,6 +1210,29 @@ export function ThreadPane(props: ThreadPaneProps) {
     });
   };
 
+  let activeTurnRaf: number | null = null;
+  const scheduleActiveTurnScan = () => {
+    if (activeTurnRaf !== null) return;
+    if (steps().length < 3) return;
+    activeTurnRaf = requestAnimationFrame(() => {
+      activeTurnRaf = null;
+      if (!streamRef) return;
+      const stRect = streamRef.getBoundingClientRect();
+      const midY = stRect.top + stRect.height * 0.35;
+      const nodes = streamRef.querySelectorAll("[data-turn-id]");
+      let bestId = "";
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i] as HTMLElement;
+        const r = node.getBoundingClientRect();
+        if (r.top <= midY) bestId = node.dataset.turnId || "";
+        else break;
+      }
+      if (bestId && bestId !== activeTurnId()) {
+        setActiveTurnId(bestId);
+      }
+    });
+  };
+
   const handleStreamScroll = () => {
     if (!streamRef) return;
     const curTop = streamRef.scrollTop;
@@ -1226,6 +1249,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const inProgrammatic = now < programmaticScrollUntil;
     const hasUserScrollIntent = now < userScrollIntentUntil;
 
+    let pinnedNow = false;
     if (atBottom) {
       if (!stickBottom()) setStickBottom(true);
       setHasUnreadBelow(false);
@@ -1234,26 +1258,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
       // Content grew/shrank or bottom tray changed height while pinned — stay locked to bottom!
       pinStreamToBottom();
+      pinnedNow = true;
     }
 
     // Seamless auto-load earlier turns when scrolling near top
-    if (streamRef.scrollTop < 140 && hiddenTurnCount() > 0 && !autoLoadingHistory) {
+    if (curTop < 140 && hiddenTurnCount() > 0 && !autoLoadingHistory) {
       loadEarlierTurns(20);
     }
 
-    // Track active turn for the left-edge tick rail
-    const stRect = streamRef.getBoundingClientRect();
-    const midY = stRect.top + stRect.height * 0.35;
-    const nodes = streamRef.querySelectorAll("[data-turn-id]");
-    let bestId = "";
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i] as HTMLElement;
-      const r = node.getBoundingClientRect();
-      if (r.top <= midY) bestId = node.dataset.turnId || "";
-      else break;
-    }
-    if (bestId && bestId !== activeTurnId()) {
-      setActiveTurnId(bestId);
+    // Defer active-turn tick-rail measurement to next animation frame (0 forced layout on wheel/scroll)
+    if (!pinnedNow) {
+      scheduleActiveTurnScan();
     }
   };
 

@@ -456,27 +456,66 @@ export function MentionComposer(props: MentionComposerProps) {
   let taRef: HTMLTextAreaElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
 
-  // Smooth auto-growing textarea (up to 184px ~8 lines)
+  // Smooth auto-growing textarea (up to 184px ~8 lines) without 2x forced reflows per keystroke
+  let lastTaHeight = 0;
+  let lastTaLen = 0;
+  let lastTaLines = 1;
+  let syncHeightRaf: number | null = null;
+
   const syncHeight = () => {
+    syncHeightRaf = null;
     if (!taRef) return;
+    const val = props.value || "";
     const minH = (props.rows ?? 2) <= 1 ? 30 : 48;
-    if (!props.value) {
-      taRef.style.height = `${minH}px`;
+    if (!val) {
+      if (lastTaHeight !== minH) {
+        taRef.style.height = `${minH}px`;
+        lastTaHeight = minH;
+      }
+      lastTaLen = 0;
+      lastTaLines = 1;
       return;
     }
-    taRef.style.height = "auto";
-    const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
-    taRef.style.height = `${nextH}px`;
+    const lineCount = val.split("\n").length;
+    const mayShrink = lastTaHeight > minH && (val.length < lastTaLen || lineCount < lastTaLines);
+    lastTaLen = val.length;
+    lastTaLines = lineCount;
+
+    if (mayShrink) {
+      taRef.style.height = "auto";
+      const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
+      taRef.style.height = `${nextH}px`;
+      lastTaHeight = nextH;
+      return;
+    }
+    const curH = lastTaHeight || minH;
+    // Only grow if content actually overflows current height (0 style writes on normal line-1 typing)
+    if (curH < 184 && taRef.scrollHeight > curH + 2) {
+      const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
+      taRef.style.height = `${nextH}px`;
+      lastTaHeight = nextH;
+    } else if (lastTaHeight === 0) {
+      taRef.style.height = `${minH}px`;
+      lastTaHeight = minH;
+    }
   };
 
   createEffect(
     () => props.value,
     (val) => {
       if (!val && taRef) {
-        taRef.style.height = `${(props.rows ?? 2) <= 1 ? 30 : 48}px`;
+        const minH = (props.rows ?? 2) <= 1 ? 30 : 48;
+        if (lastTaHeight !== minH) {
+          taRef.style.height = `${minH}px`;
+          lastTaHeight = minH;
+        }
+        lastTaLen = 0;
+        lastTaLines = 1;
         return;
       }
-      requestAnimationFrame(syncHeight);
+      if (syncHeightRaf === null) {
+        syncHeightRaf = requestAnimationFrame(syncHeight);
+      }
     },
   );
 

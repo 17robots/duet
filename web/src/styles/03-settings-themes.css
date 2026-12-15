@@ -2172,11 +2172,12 @@ button.conn-badge.clickable:hover {
 }
 
 @keyframes thinkShimmer {
-  0% {
-    background-position: 100% 0;
-  }
+  0%,
   100% {
-    background-position: 0% 0;
+    opacity: 0.56;
+  }
+  50% {
+    opacity: 1;
   }
 }
 
@@ -2243,53 +2244,19 @@ button.conn-badge.clickable:hover {
   transform: scale(0.975);
 }
 
+/* Pure GPU-composited opacity pulse (avoids 60fps background-position + text-clip CPU repaints) */
 .shimmer-text {
-  background: linear-gradient(
-    105deg,
-    var(--text-muted) 0%,
-    var(--text-muted) 36%,
-    #ffffff 50%,
-    var(--accent) 55%,
-    var(--text-muted) 68%,
-    var(--text-muted) 100%
-  );
-  background-size: 280% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: thinkShimmer 1.45s ease-in-out infinite;
+  color: var(--accent);
+  animation: thinkShimmer 1.8s ease-in-out infinite;
 }
 
 .shimmer-text-soft {
-  background: linear-gradient(
-    105deg,
-    var(--text-dim) 0%,
-    var(--text-muted) 38%,
-    var(--text) 50%,
-    var(--text-muted) 62%,
-    var(--text-dim) 100%
-  );
-  background-size: 280% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: thinkShimmer 1.6s ease-in-out infinite;
+  color: var(--text-soft);
+  animation: thinkShimmer 2.0s ease-in-out infinite;
 }
 
 [data-theme="paper"] .shimmer-text {
-  background: linear-gradient(
-    105deg,
-    var(--text-muted) 0%,
-    var(--text-muted) 36%,
-    #0f172a 50%,
-    var(--accent) 56%,
-    var(--text-muted) 68%,
-    var(--text-muted) 100%
-  );
-  background-size: 280% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: #0f172a;
 }
 
 .wave-dots {

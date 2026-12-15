@@ -12,8 +12,7 @@
   border-radius: 14px;
   overflow: hidden;
   contain: layout style paint;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
-  transition: border-color var(--dur-ui) var(--ease), box-shadow var(--dur-ui) var(--ease);
+  transition: border-color var(--dur-ui) var(--ease);
 }
 
 .jump-bottom-btn {
@@ -41,7 +40,6 @@
 
 .thread-pane.focused {
   border-color: var(--focus-ring);
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
 }
 
 .thread-pane.status-border-waiting_approval {

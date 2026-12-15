@@ -179,14 +179,16 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   window_set_default_size(window, init_w, init_h)
 
   // Configure WebKitGTK MemoryPressureHandler BEFORE spawning WebKitWebProcess so
-  // WKFastMalloc arenas, decoded images, and JS heap compact proactively instead of ballooning.
+  // runaway memory is still reclaimed without tripping constant GC/JIT-discard stalls
+  // during normal ~120-250 MB operation (a 128 MB cap with 0.65 strict = 83 MB forced
+  // stop-the-world GC + JIT purge every 3 seconds!).
   mps := mem_pressure_new()
   if mps != nil {
-    mem_pressure_set_limit(mps, 128)
-    mem_pressure_set_conservative(mps, 0.40)
-    mem_pressure_set_strict(mps, 0.65)
+    mem_pressure_set_limit(mps, 512)
+    mem_pressure_set_conservative(mps, 0.75)
+    mem_pressure_set_strict(mps, 0.90)
     mem_pressure_set_kill(mps, 0.0)
-    mem_pressure_set_poll(mps, 3.0)
+    mem_pressure_set_poll(mps, 15.0)
     data_manager_set_mem_pressure(mps)
     mem_pressure_free(mps)
   }
@@ -199,9 +201,10 @@ fn platform_run_window(arena: *mem.Arena, url: []const u8, problem: []const u8, 
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)
-  // WEBKIT_HARDWARE_ACCELERATION_POLICY_ON_DEMAND (0): avoids eager GPU tile backing pools
-  // on plain text threads while still accelerating animations/canvas on demand.
-  settings_hw_accel(settings, 0)
+  // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS (1): keeps the Niri strip GPU-composited
+  // consistently instead of falling back to CPU Cairo software rasterization (ON_DEMAND is
+  // deprecated in WebKitGTK 2.54 and causes compositing mode thrash on scroll/hover).
+  settings_hw_accel(settings, 1)
   if process.environment_or(arena, "DUET_DEVTOOLS", "").len > 0 {
     settings_developer_extras(settings, 1)
   }
