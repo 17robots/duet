@@ -49,6 +49,9 @@ export interface PromptInputCardProps {
   responseJson?: string;
   isSecret?: boolean;
   inlineMode?: boolean;
+  sourceBadge?: string;
+  submitLabel?: string;
+  helperNote?: string;
   onSubmit: (answers: Record<string, unknown>, formattedText: string) => void | Promise<void>;
   onDismiss?: () => void | Promise<void>;
 }
@@ -68,7 +71,12 @@ function normalizeOption(raw: unknown): PromptOption | null {
     const rec = Boolean(o.recommended) || /^\(recommended\)\s*/i.test(rawLabel);
     const label = rec ? rawLabel.replace(/^\(recommended\)\s*/i, "").trim() : rawLabel;
     const value = String(o.value ?? label).trim() || label;
-    const description = o.description ? String(o.description).trim() : undefined;
+    const rawDesc = o.description ? String(o.description).trim() : "";
+    const cleanDesc = rawDesc.replace(/^\(recommended\)\s*/i, "").trim();
+    const description =
+      rawDesc && rawDesc !== rawLabel && rawDesc !== label && cleanDesc !== label
+        ? rawDesc
+        : undefined;
     return { value, label, description, recommended: rec };
   }
   return null;
@@ -154,19 +162,29 @@ export function parsePromptSpec(rawJson: string, fallbackTitle?: string): Prompt
   }
 }
 
+function resolveAnswerDisplay(q: PromptQuestion, val: unknown): string {
+  if (val === undefined || val === null || val === "") return "—";
+  const lookup = (v: string): string => {
+    if (!q.options || q.options.length === 0) return v;
+    const hit = q.options.find((o) => o.value === v || o.label === v);
+    return hit ? hit.label : v;
+  };
+  if (Array.isArray(val)) {
+    return val.map((item) => lookup(String(item))).join(", ") || "—";
+  }
+  if (typeof val === "boolean") {
+    return val ? q.yesLabel || "Yes" : q.noLabel || "No";
+  }
+  return lookup(String(val));
+}
+
 function formatAnswersMarkdown(questions: PromptQuestion[], answers: Record<string, unknown>, isSecret: boolean): string {
   if (isSecret) return "[Secret submitted securely]";
   const lines: string[] = [];
   for (const q of questions) {
     const val = answers[q.id];
     if (val === undefined || val === "" || (Array.isArray(val) && val.length === 0)) continue;
-    const disp = Array.isArray(val)
-      ? val.join(", ")
-      : typeof val === "boolean"
-        ? val
-          ? q.yesLabel || "Yes"
-          : q.noLabel || "No"
-        : String(val);
+    const disp = resolveAnswerDisplay(q, val);
     lines.push(`- **${q.header || q.question}**: ${disp}`);
   }
   return lines.join("\n") || "Confirmed.";
@@ -380,6 +398,9 @@ export function PromptInputCard(props: PromptInputCardProps) {
               <span class="prompt-card-title">
                 {props.title || s().title || "Input Needed"}
               </span>
+              <Show when={props.sourceBadge}>
+                <span class="tp-tag">{props.sourceBadge}</span>
+              </Show>
             </div>
             <Show when={effectiveStatus() === "pending" && currentQ()}>
               <span class="prompt-type-tag">{typeBadgeLabel(currentQ()!.type)}</span>
@@ -409,16 +430,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
                   >
                     <For each={questions()} keyed={(q) => q.id}>
                       {(q) => {
-                        const val = () => resolvedAnswers()[q().id];
-                        const formatted = () => {
-                          const v = val();
-                          if (v === undefined || v === null || v === "") return "—";
-                          if (Array.isArray(v)) return v.join(", ") || "—";
-                          if (typeof v === "boolean") {
-                            return v ? q().yesLabel || "Yes" : q().noLabel || "No";
-                          }
-                          return String(v);
-                        };
+                        const formatted = () => resolveAnswerDisplay(q(), resolvedAnswers()[q().id]);
                         return (
                           <div class="prompt-summary-row">
                             <span class="prompt-summary-q">{q().header || q().question}</span>
@@ -717,6 +729,11 @@ export function PromptInputCard(props: PromptInputCardProps) {
             </Show>
 
             {/* Footer Controls */}
+            <Show when={props.helperNote}>
+              <div class="prompt-card-desc" style="margin-top: 8px; opacity: 0.8;">
+                {props.helperNote}
+              </div>
+            </Show>
             <div class="prompt-card-foot">
               <Show when={props.onDismiss}>
                 <button
@@ -749,9 +766,11 @@ export function PromptInputCard(props: PromptInputCardProps) {
                   >
                     {submitting()
                       ? "Sending…"
-                      : props.inlineMode
-                        ? "Send Answers ↵"
-                        : "Submit ↵"}
+                      : props.submitLabel
+                        ? props.submitLabel
+                        : props.inlineMode
+                          ? "Send Answers ↵"
+                          : "Submit ↵"}
                   </button>
                 }
               >

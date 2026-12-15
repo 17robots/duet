@@ -656,4 +656,31 @@ fn test_incremental_sync_and_compact_subagents() {
   testing.expect(detail.children[0].steps.len == 1, "completed child summary should compact to 1 latest step")
   testing.expect(detail.children[0].steps[0].output.len < 400, "completed child output preview should be clipped")
   testing.expect(detail.children[0].events.len == 0, "completed child with output should omit full historical events")
+
+  // Verify T3 synced prompts upsert idempotently and transition pending -> answered without touching native prompts
+  t3_prms := mem.push_array<RunPromptRecord>(arena, 1)
+  t3_prms[0] = RunPromptRecord{
+    id: "t3prm_deadbeef",
+    run_id: parent_id,
+    step_id: "step-2",
+    title: "Input requested",
+    description: "",
+    spec_json: `{"questions":[{"id":"q1","question":"Ship now?","options":[{"label":"Yes","value":"1"}]}]}`,
+    status: "pending",
+    response_json: "",
+    is_secret: false,
+    created_at: 1250,
+    answered_at: 0,
+  }
+  testing.expect(sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "initial T3 prompt sync should report changed")
+  testing.expect(!sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "identical T3 prompt sync should be a no-op")
+  testing.expect(has_pending_run_prompts_db(eng, parent_id), "pending T3 prompt should be detected")
+
+  t3_prms[0].status = "answered"
+  t3_prms[0].response_json = `{"answers":{"q1":"1"}}`
+  t3_prms[0].answered_at = 1260
+  testing.expect(sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "pending -> answered transition should update prompt")
+  testing.expect(!has_pending_run_prompts_db(eng, parent_id), "answered T3 prompt should clear pending state")
+  listed := list_run_prompts_db(eng, arena, parent_id)
+  testing.expect(listed.len == 1 && bytes.equal(listed[0].status, "answered") && bytes.equal(listed[0].response_json, `{"answers":{"q1":"1"}}`), "answered T3 prompt should persist answers")
 }

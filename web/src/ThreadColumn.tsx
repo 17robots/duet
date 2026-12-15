@@ -3355,37 +3355,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask) */}
-                  <Show when={(promptsByStep().byStep.get(step().step_id) ?? []).length > 0}>
-                    <div class="turn-prompts-stack">
-                      <For
-                        each={promptsByStep().byStep.get(step().step_id) ?? []}
-                        keyed={(p) => p.id}
-                      >
-                        {(prm) => (
-                          <PromptInputCard
-                            title={prm().title}
-                            description={prm().description}
-                            specJson={prm().spec_json}
-                            status={prm().status}
-                            responseJson={prm().response_json}
-                            isSecret={prm().is_secret}
-                            onSubmit={async (ans) => {
-                              await api.runPromptAnswer(
-                                run().id,
-                                prm().id,
-                                JSON.stringify({ answers: ans }),
-                              );
-                            }}
-                            onDismiss={async () => {
-                              await api.runPromptDismiss(run().id, prm().id);
-                            }}
-                          />
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-
                   <Show when={step().output}>
                     <div class="turn-output-wrap">
                       <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
@@ -3485,6 +3454,60 @@ export function ThreadPane(props: ThreadPaneProps) {
                     />
                   </Show>
 
+                  {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask + T3 Code user_input_request) */}
+                  <Show when={(promptsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <div class="turn-prompts-stack">
+                      <For
+                        each={promptsByStep().byStep.get(step().step_id) ?? []}
+                        keyed={(p) => p.id}
+                      >
+                        {(prm) => {
+                          const isT3Synced = () => prm().id.startsWith("t3prm_");
+                          return (
+                            <PromptInputCard
+                              title={prm().title}
+                              description={prm().description}
+                              specJson={prm().spec_json}
+                              status={prm().status}
+                              responseJson={prm().response_json}
+                              isSecret={prm().is_secret}
+                              sourceBadge={isT3Synced() ? "T3 Code" : undefined}
+                              submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
+                              helperNote={
+                                isT3Synced()
+                                  ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                                  : undefined
+                              }
+                              onSubmit={async (ans, formattedText) => {
+                                await api.runPromptAnswer(
+                                  run().id,
+                                  prm().id,
+                                  JSON.stringify({ answers: ans }),
+                                );
+                                if (isT3Synced() && formattedText) {
+                                  props.onSteer(
+                                    formattedText,
+                                    composerProvider(),
+                                    composerModel(),
+                                    composerEffort(),
+                                    composerMode(),
+                                  );
+                                }
+                              }}
+                              onDismiss={
+                                isT3Synced()
+                                  ? undefined
+                                  : async () => {
+                                      await api.runPromptDismiss(run().id, prm().id);
+                                    }
+                              }
+                            />
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
+
                   <Show when={step().diff_snapshot}>
                     <TurnDiffDisclosure
                       diff={step().diff_snapshot!}
@@ -3518,26 +3541,49 @@ export function ThreadPane(props: ThreadPaneProps) {
           <Show when={promptsByStep().orphans.length > 0}>
             <div class="turn-prompts-stack">
               <For each={promptsByStep().orphans} keyed={(p) => p.id}>
-                {(prm) => (
-                  <PromptInputCard
-                    title={prm().title}
-                    description={prm().description}
-                    specJson={prm().spec_json}
-                    status={prm().status}
-                    responseJson={prm().response_json}
-                    isSecret={prm().is_secret}
-                    onSubmit={async (ans) => {
-                      await api.runPromptAnswer(
-                        run().id,
-                        prm().id,
-                        JSON.stringify({ answers: ans }),
-                      );
-                    }}
-                    onDismiss={async () => {
-                      await api.runPromptDismiss(run().id, prm().id);
-                    }}
-                  />
-                )}
+                {(prm) => {
+                  const isT3Synced = () => prm().id.startsWith("t3prm_");
+                  return (
+                    <PromptInputCard
+                      title={prm().title}
+                      description={prm().description}
+                      specJson={prm().spec_json}
+                      status={prm().status}
+                      responseJson={prm().response_json}
+                      isSecret={prm().is_secret}
+                      sourceBadge={isT3Synced() ? "T3 Code" : undefined}
+                      submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
+                      helperNote={
+                        isT3Synced()
+                          ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                          : undefined
+                      }
+                      onSubmit={async (ans, formattedText) => {
+                        await api.runPromptAnswer(
+                          run().id,
+                          prm().id,
+                          JSON.stringify({ answers: ans }),
+                        );
+                        if (isT3Synced() && formattedText) {
+                          props.onSteer(
+                            formattedText,
+                            composerProvider(),
+                            composerModel(),
+                            composerEffort(),
+                            composerMode(),
+                          );
+                        }
+                      }}
+                      onDismiss={
+                        isT3Synced()
+                          ? undefined
+                          : async () => {
+                              await api.runPromptDismiss(run().id, prm().id);
+                            }
+                      }
+                    />
+                  );
+                }}
               </For>
             </div>
           </Show>

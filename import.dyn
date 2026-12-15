@@ -1345,6 +1345,162 @@ fn load_t3_activities_with_db(
   return out[..cnt]
 }
 
+fn load_t3_prompts_with_db(
+  arena: *mem.Arena,
+  db: sqlite.Database,
+  thread_id: []const u8,
+  duet_run_id: []const u8,
+  turns: []ImportedTurn,
+  out_has_pending: *bool,
+) []RunPromptRecord {
+  out_has_pending.* = false
+  empty: []RunPromptRecord
+  if turns.len == 0 { return empty }
+  prep_ok := true
+  prep := sqlite.prepare(
+    db,
+    `SELECT ti.turn_item_id,
+            COALESCE(ti.run_id, ''),
+            ti.type,
+            COALESCE(ti.status, ''),
+            COALESCE(json_extract(ti.payload_json, '$.startedAt'), ti.updated_at, ''),
+            COALESCE(json_extract(ti.payload_json, '$.completedAt'), ''),
+            COALESCE(json_extract(ti.payload_json, '$.questions'), ''),
+            COALESCE(json_extract(ti.payload_json, '$.answers'), ''),
+            COALESCE(rr.status, ''),
+            COALESCE(json_extract(rr.payload_json, '$.answers'), ''),
+            COALESCE(json_extract(ti.payload_json, '$.title'), ''),
+            COALESCE(json_extract(ti.payload_json, '$.label'), ''),
+            COALESCE(json_extract(ti.payload_json, '$.reason'), '')
+     FROM orchestration_v2_projection_turn_items ti
+     LEFT JOIN orchestration_v2_projection_runtime_requests rr
+       ON rr.runtime_request_id = json_extract(ti.payload_json, '$.requestId')
+     WHERE ti.thread_id = ?1
+       AND ti.type IN ('user_input_request', 'secret_request')
+     ORDER BY ti.ordinal ASC
+     LIMIT 32`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return empty }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  q_ok := true
+  sqlite.query(&stmt, thread_id) catch { q_ok = false }
+  if !q_ok { return empty }
+  defer sqlite.done(&stmt)
+
+  out := mem.push_array<RunPromptRecord>(arena, 32)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < out.len {
+    item_id := sqlite.text(arena, &stmt, 0)
+    item_rid := sqlite.text(arena, &stmt, 1)
+    item_type := sqlite.text(arena, &stmt, 2)
+    ti_st := sqlite.text(arena, &stmt, 3)
+    created_ms := parse_iso_ms(sqlite.text(arena, &stmt, 4))
+    completed_ms := parse_iso_ms(sqlite.text(arena, &stmt, 5))
+    q_json := bytes.trim(sqlite.text(arena, &stmt, 6))
+    ti_ans := bytes.trim(sqlite.text(arena, &stmt, 7))
+    rr_st := sqlite.text(arena, &stmt, 8)
+    rr_ans := bytes.trim(sqlite.text(arena, &stmt, 9))
+    raw_title := bytes.trim(sqlite.text(arena, &stmt, 10))
+    raw_label := bytes.trim(sqlite.text(arena, &stmt, 11))
+    raw_reason := bytes.trim(sqlite.text(arena, &stmt, 12))
+
+    // Map to exact turn step_id (fallback to last turn so prompt is always visible).
+    matched_idx: usize = turns.len - 1
+    if item_rid.len > 0 {
+      j := turns.len
+      for j > 0 {
+        j -= 1
+        if bytes.equal(turns[j].t3_run_id, item_rid) {
+          matched_idx = j
+          break
+        }
+      }
+    }
+    step_id := imported_turn_step_id(arena, turns, matched_idx)
+    pid := strings.format(arena, "t3prm_{}", fnv1a64_hex(arena, item_id))
+
+    is_pending := bytes.equal(rr_st, "pending") || bytes.equal(ti_st, "waiting") || bytes.equal(ti_st, "pending")
+    is_dismissed := bytes.equal(rr_st, "cancelled") || bytes.equal(rr_st, "rejected") || bytes.equal(ti_st, "cancelled") || bytes.equal(ti_st, "failed")
+    status: []const u8 = "answered"
+    if is_pending {
+      status = "pending"
+      out_has_pending.* = true
+    } else if is_dismissed {
+      status = "dismissed"
+    }
+
+    is_secret := bytes.equal(item_type, "secret_request")
+    spec_json: []const u8 = ""
+    resp_json: []const u8 = ""
+    title := raw_title
+    desc: []const u8 = ""
+
+    if is_secret {
+      if title.len == 0 { title = raw_label }
+      if title.len == 0 { title = "Secret Input" }
+      desc = raw_reason
+      q_esc := marshal_json_str(arena, title, `"Secret Input"`)
+      spec_json = strings.format(arena, `{{"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{}}}]}}`, q_esc)
+      if bytes.equal(status, "answered") {
+        resp_json = `{"redacted":true}`
+      }
+    } else {
+      if q_json.len == 0 || q_json[0] != '[' { continue }
+      if title.len == 0 { title = "Input requested" }
+      spec_json = strings.format(arena, `{{"questions":{}}}`, q_json)
+      ans := rr_ans
+      if ans.len == 0 { ans = ti_ans }
+      if ans.len > 0 {
+        resp_json = strings.format(arena, `{{"answers":{}}}`, ans)
+      }
+    }
+
+    if created_ms == 0 { created_ms = turns[matched_idx].started_at }
+    ans_ts := completed_ms
+    if bytes.equal(status, "pending") { ans_ts = 0 }
+
+    out[cnt] = RunPromptRecord{
+      id: pid,
+      run_id: duet_run_id,
+      step_id: step_id,
+      title: title,
+      description: desc,
+      spec_json: spec_json,
+      status: status,
+      response_json: resp_json,
+      is_secret: is_secret,
+      created_at: created_ms,
+      answered_at: ans_ts,
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn t3_thread_prompt_count_with_db(db: sqlite.Database, thread_id: []const u8) i64 {
+  prep := sqlite.prepare(
+    db,
+    `SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+     WHERE thread_id = ?1
+       AND (
+         (type = 'user_input_request' AND COALESCE(json_type(payload_json, '$.questions'), '') = 'array')
+         OR type = 'secret_request'
+       )`,
+  ) catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, thread_id) catch { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.integer(&stmt, 0)
+  }
+  return 0
+}
+
 // ============================================================
 // 2. CLAUDE CODE SCANNER & IMPORTER (~/.claude, ~/.claude.json)
 // ============================================================
@@ -2777,6 +2933,12 @@ fn apply_external_imports(eng: *Engine, arena: *mem.Arena, req: *const ImportApp
       settled: info.settled,
     }
     if bytes.equal(sel.source, "t3code") && t3_db_open {
+      has_p := false
+      prms := load_t3_prompts_with_db(scratch, t3_db, sel.external_id, info.run_id, turns, &has_p)
+      if prms.len > 0 {
+        _ = sync_imported_prompts_db(eng, scratch, info.run_id, prms)
+        if has_p { update_run_status(eng, info.run_id, "waiting_input", "", false) }
+      }
       _ = sync_t3_subagents_for_parent(eng, scratch, t3_db, sel.external_id, info.run_id, ws, cwd, true)
     }
     run_cnt += 1
@@ -3267,7 +3429,9 @@ fn t3_thread_latest_ms_with_db(
             (SELECT COUNT(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id),
             COALESCE((SELECT LENGTH(m.payload_json) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1), 0),
             COALESCE((SELECT ti.ordinal FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
-            COALESCE((SELECT LENGTH(ti.payload_json) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0)
+            COALESCE((SELECT LENGTH(ti.payload_json) FROM orchestration_v2_projection_turn_items ti WHERE ti.thread_id = t.thread_id ORDER BY ti.ordinal DESC LIMIT 1), 0),
+            (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id AND rr.status = 'pending'),
+            (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id)
      FROM orchestration_v2_projection_threads t
      WHERE t.thread_id = ?1 LIMIT 1`,
   ) catch {
@@ -3291,7 +3455,9 @@ fn t3_thread_latest_ms_with_db(
         last_msg_len := sqlite.integer(&stmt, 6)
         last_ord := sqlite.integer(&stmt, 7)
         last_item_len := sqlite.integer(&stmt, 8)
-        if bytes.equal(st, "running") || bytes.equal(st, "queued") {
+        rr_pend := sqlite.integer(&stmt, 9)
+        rr_tot := sqlite.integer(&stmt, 10)
+        if bytes.equal(st, "running") || bytes.equal(st, "queued") || rr_pend > 0 {
           out_running.* = true
         }
         best = t0
@@ -3304,6 +3470,8 @@ fn t3_thread_latest_ms_with_db(
         h = fnv_mix_u64(h, #cast(u64, last_msg_len))
         h = fnv_mix_u64(h, #cast(u64, last_ord))
         h = fnv_mix_u64(h, #cast(u64, last_item_len))
+        h = fnv_mix_u64(h, #cast(u64, rr_pend))
+        h = fnv_mix_u64(h, #cast(u64, rr_tot))
         if out_running.* { h = fnv_mix_u64(h, 1) } else { h = fnv_mix_u64(h, 2) }
         out_sig.* = h
       }
@@ -3733,6 +3901,8 @@ fn sync_imported_run_internal(
   activities := empty_acts
   load_ok := false
   subagents_changed := false
+  prompts_changed := false
+  has_pending_prompt := false
 
   if bytes.equal(source, "t3code") {
     source_label = "T3 Code"
@@ -3771,10 +3941,14 @@ fn sync_imported_run_internal(
     expected_subs := sub_cnt
     if expected_subs > 64 { expected_subs = 64 }
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
-    if !force && !missing_subagents && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
+    t3_prm_cnt := t3_thread_prompt_count_with_db(use_db, external_id)
+    expected_prms := t3_prm_cnt
+    if expected_prms > 32 { expected_prms = 32 }
+    missing_prompts := expected_prms > 0 && count_imported_prompts_db(eng, run_id) < expected_prms
+    if !force && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
-    if !force && !missing_subagents && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
+    if !force && !missing_subagents && !missing_prompts && !src_running && src_latest_ms > 0 && src_latest_ms <= existing_updated {
       if src_sig != 0 { t3_sig_store(run_id, src_sig) }
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -3785,13 +3959,15 @@ fn sync_imported_run_internal(
     }
     if load_ok && turns.len > 0 {
       activities = load_t3_activities_with_db(arena, use_db, external_id, run_id, turns)
+      t3_prms := load_t3_prompts_with_db(arena, use_db, external_id, run_id, turns, &has_pending_prompt)
+      prompts_changed = sync_imported_prompts_db(eng, arena, run_id, t3_prms)
     }
     if sub_cnt > 0 {
       eff_cwd := cwd
       if eff_cwd.len == 0 || bytes.equal(eff_cwd, ".") { eff_cwd = parent_cwd }
       subagents_changed = sync_t3_subagents_for_parent(eng, arena, use_db, external_id, run_id, parent_workspace, eff_cwd, force)
     }
-    if (load_ok || subagents_changed) && src_sig != 0 {
+    if (load_ok || subagents_changed || prompts_changed) && src_sig != 0 {
       t3_sig_store(run_id, src_sig)
     }
   } else if bytes.equal(source, "claude") {
@@ -3875,11 +4051,26 @@ fn sync_imported_run_internal(
   }
   if latest_step_ts == 0 { latest_step_ts = now }
   run_status: []const u8 = "completed"
-  if any_running { run_status = "running" }
+  if has_pending_prompt {
+    run_status = "waiting_input"
+  } else if any_running {
+    run_status = "running"
+  }
 
   // Compare against currently stored imported steps & activities so identical polls do zero writes.
   changed := imported_run_content_changed(eng, arena, run_id, run_status, steps, activities)
   if !changed {
+    if prompts_changed {
+      emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced input prompt from {}", source_label))
+      return SyncRunResponse{
+        ok: true,
+        changed: true,
+        run_id: run_id,
+        source: source_label,
+        step_count: steps.len,
+        detail: strings.format(arena, "Synced input prompt from {}", source_label),
+      }
+    }
     if subagents_changed {
       emit_event(eng, run_id, "", "run_synced", strings.format(arena, "Synced subagents from {}", source_label))
       return SyncRunResponse{

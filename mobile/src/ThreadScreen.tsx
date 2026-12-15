@@ -146,6 +146,20 @@ function MobilePromptCard({
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
 
+  const isT3Synced = prompt.id.startsWith("t3prm_");
+  const resolvedAnswers = useMemo<Record<string, unknown>>(() => {
+    if (!prompt.response_json) return {};
+    try {
+      const obj = JSON.parse(prompt.response_json) as Record<string, unknown>;
+      if (obj && typeof obj === "object" && obj.answers && typeof obj.answers === "object") {
+        return obj.answers as Record<string, unknown>;
+      }
+      return obj && typeof obj === "object" ? obj : {};
+    } catch {
+      return {};
+    }
+  }, [prompt.response_json]);
+
   if (prompt.status !== "pending") {
     return (
       <View
@@ -157,7 +171,25 @@ function MobilePromptCard({
         <Text style={[styles.promptTitle, { color: theme.textMuted }]}>
           {prompt.status === "answered" ? "✓ Answered · " : "Dismissed · "}
           {prompt.title}
+          {isT3Synced ? " · T3 Code" : ""}
         </Text>
+        {prompt.status === "answered" && !prompt.is_secret && parsed.map((q, idx) => {
+          const qid = q.id || `q${idx + 1}`;
+          const raw = resolvedAnswers[qid];
+          if (raw === undefined || raw === null || raw === "") return null;
+          const opts = (q.options ?? []).map((o) =>
+            typeof o === "string"
+              ? { value: o.replace(/^\(recommended\)\s*/i, ""), label: o.replace(/^\(recommended\)\s*/i, "") }
+              : { value: o.value || o.label || "", label: (o.label || o.value || "").replace(/^\(recommended\)\s*/i, "") },
+          );
+          const lookup = (v: string) => opts.find((o) => o.value === v || o.label === v)?.label || v;
+          const disp = Array.isArray(raw) ? raw.map((x) => lookup(String(x))).join(", ") : lookup(String(raw));
+          return (
+            <Text key={qid} style={{ fontSize: 12, color: theme.textMuted, marginTop: 2 }}>
+              {q.question}: <Text style={{ color: theme.text }}>{disp}</Text>
+            </Text>
+          );
+        })}
       </View>
     );
   }
@@ -275,16 +307,18 @@ function MobilePromptCard({
         );
       })}
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-        <Pressable
-          style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
-          disabled={busy}
-          onPress={() => {
-            setBusy(true);
-            void onDismiss().finally(() => setBusy(false));
-          }}
-        >
-          <Text style={[styles.retryTxt, { color: theme.textMuted }]}>Dismiss</Text>
-        </Pressable>
+        {!isT3Synced && (
+          <Pressable
+            style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
+            disabled={busy}
+            onPress={() => {
+              setBusy(true);
+              void onDismiss().finally(() => setBusy(false));
+            }}
+          >
+            <Text style={[styles.retryTxt, { color: theme.textMuted }]}>Dismiss</Text>
+          </Pressable>
+        )}
         <Pressable
           style={[styles.approveBtn, { backgroundColor: theme.accent }]}
           disabled={busy}
@@ -294,7 +328,7 @@ function MobilePromptCard({
           }}
         >
           <Text style={[styles.approveTxt, { color: theme.accentText }]}>
-            {busy ? "Sending…" : "Submit"}
+            {busy ? "Sending…" : isT3Synced ? "Reply in Duet" : "Submit"}
           </Text>
         </Pressable>
       </View>
@@ -1528,6 +1562,14 @@ export function ThreadScreen({
             prompt={prm}
             onSubmit={async (ans) => {
               await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
+              if (prm.id.startsWith("t3prm_")) {
+                const lines = Object.entries(ans)
+                  .filter(([, v]) => v !== undefined && v !== "")
+                  .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
+                if (lines.length > 0) {
+                  await duetApi.steerRun(host, run.id, { note: lines.join("\n") });
+                }
+              }
               onRefresh();
             }}
             onDismiss={async () => {

@@ -373,7 +373,7 @@ fn init_engine_with_db_path(
   ) catch {}
   sqlite.execute(
     db,
-    "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending';",
+    "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending' AND id NOT LIKE 't3prm_%';",
     schema_buf[..],
   ) catch {}
   sqlite.execute(
@@ -3979,6 +3979,164 @@ fn has_pending_run_prompts_db(eng: *Engine, run_id: []const u8) bool {
   sqlite.query(&stmt, run_id) catch { return false }
   defer sqlite.done(&stmt)
   return sqlite.next(&stmt) catch false
+}
+
+fn count_imported_prompts_db(eng: *Engine, run_id: []const u8) i64 {
+  if run_id.len == 0 { return 0 }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sqlite.prepare(
+    eng.db,
+    "SELECT COUNT(*) FROM run_prompts WHERE run_id = ?1 AND id LIKE 't3prm_%'",
+  ) catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false {
+    return sqlite.integer(&stmt, 0)
+  }
+  return 0
+}
+
+fn sync_imported_prompts_db(
+  eng: *Engine,
+  arena: *mem.Arena,
+  run_id: []const u8,
+  prompts: []RunPromptRecord,
+) bool {
+  if run_id.len == 0 { return false }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+
+  // Load existing t3prm_% prompts to avoid redundant writes & SSE churn.
+  existing := mem.push_array<RunPromptRecord>(arena, 64)
+  ex_cnt: usize = 0
+  prep_ex := sqlite.prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
+     FROM run_prompts
+     WHERE run_id = ?1 AND id LIKE 't3prm_%'
+     ORDER BY created_at ASC, id ASC
+     LIMIT 64`,
+  ) catch { return false }
+  stmt_ex := prep_ex.statement
+  q_ok := true
+  sqlite.query(&stmt_ex, run_id) catch { q_ok = false }
+  if q_ok {
+    for (sqlite.next(&stmt_ex) catch false) && ex_cnt < existing.len {
+      existing[ex_cnt] = RunPromptRecord{
+        id: sqlite.text(arena, &stmt_ex, 0),
+        run_id: sqlite.text(arena, &stmt_ex, 1),
+        step_id: sqlite.text(arena, &stmt_ex, 2),
+        title: sqlite.text(arena, &stmt_ex, 3),
+        description: sqlite.text(arena, &stmt_ex, 4),
+        spec_json: sqlite.text(arena, &stmt_ex, 5),
+        status: sqlite.text(arena, &stmt_ex, 6),
+        response_json: sqlite.text(arena, &stmt_ex, 7),
+        is_secret: sqlite.integer(&stmt_ex, 8) != 0,
+        created_at: sqlite.integer(&stmt_ex, 9),
+        answered_at: sqlite.integer(&stmt_ex, 10),
+      }
+      ex_cnt += 1
+    }
+    sqlite.done(&stmt_ex)
+  }
+  sqlite.finalize(&stmt_ex)
+  existing = existing[..ex_cnt]
+
+  if existing.len == 0 && prompts.len == 0 { return false }
+
+  same := existing.len == prompts.len
+  if same {
+    for p in prompts {
+      matched := false
+      for ex in existing {
+        if bytes.equal(ex.id, p.id) {
+          if bytes.equal(ex.step_id, p.step_id) &&
+             bytes.equal(ex.title, p.title) &&
+             bytes.equal(ex.description, p.description) &&
+             bytes.equal(ex.spec_json, p.spec_json) &&
+             bytes.equal(ex.status, p.status) &&
+             bytes.equal(ex.response_json, p.response_json) &&
+             ex.is_secret == p.is_secret {
+            matched = true
+          }
+          break
+        }
+      }
+      if !matched {
+        same = false
+        break
+      }
+    }
+  }
+  if same { return false }
+
+  tx_buf: [64]u8
+  sqlite.execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
+
+  for ex in existing {
+    keep := false
+    for p in prompts {
+      if bytes.equal(ex.id, p.id) {
+        keep = true
+        break
+      }
+    }
+    if !keep {
+      prep_del := sqlite.prepare(eng.db, "DELETE FROM run_prompts WHERE id = ?1 AND run_id = ?2") catch {
+        sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        return false
+      }
+      stmt_del := prep_del.statement
+      sqlite.run(&stmt_del, ex.id, run_id) catch {}
+      sqlite.finalize(&stmt_del)
+    }
+  }
+
+  if prompts.len > 0 {
+    prep_up := sqlite.prepare(
+      eng.db,
+      `INSERT INTO run_prompts (id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+       ON CONFLICT(id) DO UPDATE SET
+         step_id = excluded.step_id,
+         title = excluded.title,
+         description = excluded.description,
+         spec_json = excluded.spec_json,
+         status = excluded.status,
+         response_json = excluded.response_json,
+         is_secret = excluded.is_secret,
+         answered_at = excluded.answered_at`,
+    ) catch {
+      sqlite.execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return false
+    }
+    stmt_up := prep_up.statement
+    for p in prompts {
+      sec_i: i64 = 0
+      if p.is_secret { sec_i = 1 }
+      sqlite.run(
+        &stmt_up,
+        p.id,
+        run_id,
+        p.step_id,
+        p.title,
+        p.description,
+        p.spec_json,
+        p.status,
+        p.response_json,
+        sec_i,
+        p.created_at,
+        p.answered_at,
+      ) catch {}
+    }
+    sqlite.finalize(&stmt_up)
+  }
+
+  sqlite.execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
+  return true
 }
 
 // ============================================================
