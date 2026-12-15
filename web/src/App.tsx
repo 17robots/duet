@@ -4494,11 +4494,17 @@ export function App() {
           return;
         }
 
-        // Ctrl+1..9 (or Cmd+1..9 on macOS) fast jump to thread/column #1..9
-        const isPrimaryMod = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
-        const digitMatch = /^Digit([1-9])$/.exec(e.code) || /^([1-9])$/.exec(e.key);
+        // Ctrl+1..9 (or Cmd+1..9 on macOS, or Alt+Shift+1..9 in browsers where Ctrl+1-9 switches browser tabs)
+        // Horizontal fast jump across columns in the current workspace row (Alt+0..9 = vertical workspaces).
+        const isHorizMod =
+          ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) ||
+          (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey);
+        const digitMatch =
+          /^(?:Digit|Numpad)([1-9])$/.exec(e.code) ||
+          /^([1-9])$/.exec(e.key) ||
+          (e.keyCode >= 49 && e.keyCode <= 57 ? [String(e.keyCode - 48), String(e.keyCode - 48)] : null);
         if (
-          isPrimaryMod &&
+          isHorizMod &&
           digitMatch &&
           !modalOpen() &&
           !openThreadOpen() &&
@@ -4518,14 +4524,17 @@ export function App() {
               const target = n === 9 && ovCols.length > 9 ? ovCols[ovCols.length - 1] : ovCols[n - 1];
               if (target) {
                 e.preventDefault();
+                e.stopPropagation();
                 selectOverviewColumn(activeWorkspace(), target.id);
               }
             }
             return;
           }
-          if (settledDrawerOpen() && sidebarJumpFn) {
+          // Only route Ctrl+1..9 to the vertical Threads drawer when it's popped open as a transient overlay
+          if (settledDrawerOpen() && !vtabsPinned() && sidebarJumpFn) {
             if (sidebarJumpFn(n)) {
               e.preventDefault();
+              e.stopPropagation();
               return;
             }
           }
@@ -4535,19 +4544,20 @@ export function App() {
               n === 9 && stripCols.length > 9 ? stripCols[stripCols.length - 1] : stripCols[n - 1];
             if (target) {
               e.preventDefault();
-              focusColumn(target.id, activeWorkspace());
+              e.stopPropagation();
+              focusColumn(target.id, activeWorkspace(), true);
             }
           }
           return;
         }
 
-        // Hold Ctrl (alone) briefly to peek 1..9 shortcut badges across tabs/columns/overview
+        // Hold Ctrl (alone) briefly to peek the horizontal 1..9 row switcher HUD & badges
         if (e.key === "Control" && !e.repeat && !e.altKey && !e.shiftKey && !e.metaKey) {
           if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
           ctrlPeekTimer = window.setTimeout(() => {
             setCtrlPeek(true);
             ctrlPeekTimer = null;
-          }, 95);
+          }, 85);
           return;
         } else if (e.key !== "Control") {
           if (ctrlPeekTimer) {
@@ -4557,13 +4567,18 @@ export function App() {
           if (ctrlPeek()) setCtrlPeek(false);
         }
 
-        // Alt+1..9 quick jump to project workspace by index (Alt+0 = Home)
-        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+        // Alt+1..9 quick jump to project workspace vertically by index (Alt+0 = Home)
+        const altDigitMatch =
+          /^(?:Digit|Numpad)([1-9])$/.exec(e.code) ||
+          /^([1-9])$/.exec(e.key) ||
+          (e.keyCode >= 49 && e.keyCode <= 57 ? [String(e.keyCode - 48), String(e.keyCode - 48)] : null);
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && altDigitMatch) {
           const list = visibleWorkspaces();
           const hasHomeFirst = list[0] === HOME_WS;
-          const targetIdx = hasHomeFirst ? Number(e.key) : Number(e.key) - 1;
+          const targetIdx = hasHomeFirst ? Number(altDigitMatch[1]) : Number(altDigitMatch[1]) - 1;
           if (targetIdx < list.length) {
             e.preventDefault();
+            e.stopPropagation();
             goToWorkspace(list[targetIdx]);
           }
           return;
@@ -4746,8 +4761,8 @@ export function App() {
         if (e.key === "Control" || !e.ctrlKey) clearCtrlPeek();
       };
 
-      window.addEventListener("keydown", onKeyDown);
-      window.addEventListener("keyup", onKeyUp);
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("keyup", onKeyUp, true);
       window.addEventListener("blur", clearCtrlPeek);
       window.addEventListener("focus", onWindowFocus);
       return () => {
@@ -4756,8 +4771,8 @@ export function App() {
         window.clearTimeout(autoParkBoot);
         window.clearInterval(autoParkTimer);
         clearCtrlPeek();
-        window.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("keyup", onKeyUp);
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("keyup", onKeyUp, true);
         window.removeEventListener("blur", clearCtrlPeek);
         window.removeEventListener("focus", onWindowFocus);
       };
@@ -9523,7 +9538,7 @@ export function App() {
                         if (fromId) reorderColumnByDrop(fromId, col().id, stripWs());
                       }}
                     >
-                      <Show when={isWsActive() && !settledDrawerOpen() && (idx() < 8 || idx() === wsCols().length - 1)}>
+                      <Show when={isWsActive() && !(settledDrawerOpen() && !vtabsPinned()) && (idx() < 8 || idx() === wsCols().length - 1)}>
                         <span class="ctrl-idx-badge col-idx-badge" aria-hidden="true">
                           {idx() < 8 ? idx() + 1 : 9}
                         </span>
@@ -9622,22 +9637,63 @@ export function App() {
             </For>
             </div>
 
-            {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
+            {/* Hold-Ctrl Horizontal Row Switcher HUD (shows every column 1..9 in current row even at 100% width) */}
+            <Show when={!overviewMode() && ctrlPeek() && !(settledDrawerOpen() && !vtabsPinned()) && activeColumns().length > 1}>
+              <div class="ctrl-row-hud" role="navigation" aria-label="Row columns">
+                <For each={activeColumns().slice(0, 9)} keyed={(c) => c.id}>
+                  {(col, i) => {
+                    const displayCol = () =>
+                      i() === 8 && activeColumns().length > 9
+                        ? activeColumns()[activeColumns().length - 1]
+                        : col();
+                    const keyNum = () => i() + 1;
+                    const firstId = () => displayCol().runIds[displayCol().activePane] ?? displayCol().runIds[0];
+                    const run = () => detailsMap()[firstId()]?.run ?? runsById().get(firstId());
+                    const status = () => columnPrimaryStatus(displayCol());
+                    const label = () => {
+                      const id = firstId();
+                      if (id?.startsWith("files-")) return "Files";
+                      if (id?.startsWith("diff-")) return "PR & Diff";
+                      if (id?.startsWith("preview-")) return "Preview";
+                      if (id?.startsWith("term-")) return "Terminal";
+                      return (
+                        (run()?.title || "").trim() ||
+                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                      );
+                    };
+                    return (
+                      <button
+                        type="button"
+                        class={`ctrl-row-chip ${focusedColId() === displayCol().id ? "focused" : ""}`}
+                        onClick={() => {
+                          setCtrlPeek(false);
+                          focusColumn(displayCol().id, activeWorkspace(), true);
+                        }}
+                      >
+                        <span class="ctrl-row-num">{keyNum()}</span>
+                        <span class={`t-dot ${status() === "running" ? "running" : status() === "waiting_approval" || status() === "waiting_input" ? "warn" : status() === "failed" ? "err" : "ok"}`} />
+                        <span class="ctrl-row-title">{label()}</span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+
+            {/* Whisper-quiet Floating Pill Minimap with always-visible column position counter (e.g. 2 / 4) */}
             <Show when={!overviewMode() && activeColumns().length > 1}>
-              <div class={`floating-minimap ${activeColumns().length <= 2 ? "quiet-few" : ""}`}>
-                <Show when={minimapSlice().windowed}>
-                  <button
-                    type="button"
-                    class="mini-counter-pill"
-                    title="Browse & filter all threads in this workspace"
-                    onClick={() => {
-                      setSettledTab("working");
-                      setSettledDrawerOpen((v) => !v);
-                    }}
-                  >
-                    {minimapSlice().focusedPos + 1} / {minimapSlice().total}
-                  </button>
-                </Show>
+              <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
+                <button
+                  type="button"
+                  class="mini-counter-pill"
+                  title="Column position in this row (Ctrl+1..9 to jump · hold Ctrl to preview titles)"
+                  onClick={() => {
+                    setSettledTab("working");
+                    setSettledDrawerOpen((v) => !v);
+                  }}
+                >
+                  {minimapSlice().focusedPos + 1}/{minimapSlice().total}
+                </button>
                 <For each={minimapSlice().cols} keyed={(c) => c.id}>
                   {(col) => {
                     const firstId = () => col().runIds[0];

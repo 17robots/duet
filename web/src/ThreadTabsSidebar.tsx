@@ -453,7 +453,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                         : "t-dot"
             }
           />
-          <Show when={quickIdxByRunId().get(r().id)}>
+          <Show when={!props.pinned && quickIdxByRunId().get(r().id)}>
             {(num) => (
               <span
                 class={`vtab-idx-kbd ${props.ctrlPeek ? "peek" : ""}`}
