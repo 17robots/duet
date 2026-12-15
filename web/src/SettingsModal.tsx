@@ -1674,6 +1674,33 @@ export function SettingsModal(props: SettingsModalProps) {
                         ))}
                       </div>
                     </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-park Finished Threads</strong>
+                        <div class="settings-prov-detail">
+                          Automatically tuck idle, unpinned completed threads off strips into Parked so workspace rows stay tidy.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: 0, label: "Off" },
+                            { id: 6, label: "6h" },
+                            { id: 24, label: "24h" },
+                            { id: 72, label: "3d" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${props.appearance.autoParkHours === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ autoParkHours: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
 
                   <div class="menu-section-label">Color Theme</div>

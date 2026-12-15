@@ -5,6 +5,7 @@ import { HOME_WS } from "./stripState";
 import { importSourceLabel, type RunRecord } from "./types";
 
 export type VerticalTabsFilter = "all" | "working" | "parked" | "settled";
+type StatusSubFilter = "all" | "running" | "waiting" | "unread";
 
 export interface ThreadTabsSidebarProps {
   open: boolean;
@@ -22,6 +23,7 @@ export interface ThreadTabsSidebarProps {
   parkedRunIds?: Set<string>;
   unreadRunIds?: Set<string>;
   liveStatusById?: Record<string, string>;
+  liveActivityById?: Record<string, string>;
   focusedRunId?: string;
   workingCount: number;
   parkedCount?: number;
@@ -59,11 +61,12 @@ function relativeTimeShort(ts: number): string {
 
 export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const [wsOnly, setWsOnly] = createSignal(false);
+  const [statusFilter, setStatusFilter] = createSignal<StatusSubFilter>("all");
   const [grouped, setGrouped] = createSignal(
     localStorage.getItem("duet.ui.vtabsGrouped") !== "0",
   );
   const [collapsedGroups, setCollapsedGroups] = createSignal<Record<string, boolean>>({});
-  const [activeIdx, setActiveIdx] = createSignal(0);
+  const [activeRunId, setActiveRunId] = createSignal("");
   const [showAll, setShowAll] = createSignal(false);
   const [dragRunId, setDragRunId] = createSignal("");
   const [dragOverRunId, setDragOverRunId] = createSignal("");
@@ -95,34 +98,63 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     () => props.open,
     (isOpen) => {
       if (isOpen) {
-        setActiveIdx(0);
         setShowAll(false);
+        setStatusFilter("all");
         requestAnimationFrame(() => searchRef?.focus());
       }
     },
   );
 
-  const filteredRuns = createMemo(() => {
+  // Base runs before status sub-filter (used for sub-filter chip counts)
+  const tabScopedRuns = createMemo(() => {
     const q = props.search.trim().toLowerCase();
     const tab = props.tab;
     const onlyWs = wsOnly();
     const curWs = props.activeWorkspace;
-    const list = props.runs
+    return props.runs.filter((r) => {
+      if (r.thread_kind === "subagent") return false;
+      if (tab === "working" && r.archived) return false;
+      if (tab === "parked" && (r.archived || !isParked(r.id))) return false;
+      if (tab === "settled" && !r.archived) return false;
+      if (onlyWs && (r.workspace || "main") !== curWs) return false;
+      if (!q) return true;
+      const src = importSourceLabel(r.external_ref, r.workflow_name).toLowerCase();
+      return (
+        (r.title || "").toLowerCase().includes(q) ||
+        (r.prompt || "").toLowerCase().includes(q) ||
+        (r.settle_note || "").toLowerCase().includes(q) ||
+        (r.workspace || "").toLowerCase().includes(q) ||
+        src.includes(q)
+      );
+    });
+  });
+
+  const subFilterCounts = createMemo(() => {
+    let running = 0;
+    let waiting = 0;
+    let unread = 0;
+    for (const r of tabScopedRuns()) {
+      if (r.archived) continue;
+      const st = liveStatusOf(r);
+      if (st === "running") running += 1;
+      if (st === "waiting_input" || st === "waiting_approval" || st === "rate_limited") waiting += 1;
+      if (isUnread(r.id)) unread += 1;
+    }
+    return { running, waiting, unread };
+  });
+
+  const filteredRuns = createMemo(() => {
+    const sf = props.tab === "settled" ? "all" : statusFilter();
+    const list = tabScopedRuns()
       .filter((r) => {
-        if (r.thread_kind === "subagent") return false;
-        if (tab === "working" && r.archived) return false;
-        if (tab === "parked" && (r.archived || !isParked(r.id))) return false;
-        if (tab === "settled" && !r.archived) return false;
-        if (onlyWs && (r.workspace || "main") !== curWs) return false;
-        if (!q) return true;
-        const src = importSourceLabel(r.external_ref, r.workflow_name).toLowerCase();
-        return (
-          (r.title || "").toLowerCase().includes(q) ||
-          (r.prompt || "").toLowerCase().includes(q) ||
-          (r.settle_note || "").toLowerCase().includes(q) ||
-          (r.workspace || "").toLowerCase().includes(q) ||
-          src.includes(q)
-        );
+        if (sf === "all") return true;
+        const st = liveStatusOf(r);
+        if (sf === "running") return !r.archived && st === "running";
+        if (sf === "waiting") {
+          return !r.archived && (st === "waiting_input" || st === "waiting_approval" || st === "rate_limited");
+        }
+        if (sf === "unread") return !r.archived && isUnread(r.id);
+        return true;
       })
       .sort((a, b) => {
         if (!a.archived !== !b.archived) return a.archived ? 1 : -1;
@@ -184,7 +216,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     }
     const groups = Array.from(map.values());
     groups.sort((a, b) => {
-      // Active workspace or urgent/running projects bubble to the top; Home first when tied
       if (a.attn !== b.attn) return b.attn - a.attn;
       if (a.running !== b.running) return b.running - a.running;
       if (a.ws === props.activeWorkspace && b.ws !== props.activeWorkspace) return -1;
@@ -198,34 +229,108 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     return groups;
   });
 
+  // Flat keyboard navigation order matching exact visual order (both grouped and flat)
+  const navOrderedRuns = createMemo<RunRecord[]>(() => {
+    if (!showGroupedMode()) return visibleRuns();
+    const collapsed = collapsedGroups();
+    const out: RunRecord[] = [];
+    for (const g of groupedByWorkspace()) {
+      if (collapsed[g.ws]) continue;
+      for (const r of g.runs) out.push(r);
+    }
+    return out;
+  });
+
   createEffect(
-    () => [props.search, props.tab, wsOnly()] as const,
-    () => {
-      setActiveIdx(0);
+    () => navOrderedRuns(),
+    (list) => {
+      if (list.length === 0) {
+        setActiveRunId("");
+        return;
+      }
+      const cur = activeRunId();
+      if (!cur || !list.some((r) => r.id === cur)) {
+        setActiveRunId(list[0].id);
+      }
     },
   );
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    const list = visibleRuns();
-    if (e.key === "ArrowDown") {
+    const list = navOrderedRuns();
+    const curIdx = Math.max(0, list.findIndex((r) => r.id === activeRunId()));
+    const typingInSearch = document.activeElement === searchRef;
+
+    if (e.key === "ArrowDown" || (!typingInSearch && e.key === "j")) {
       e.preventDefault();
-      if (list.length > 0) setActiveIdx((i) => Math.min(list.length - 1, i + 1));
-    } else if (e.key === "ArrowUp") {
+      if (list.length > 0) {
+        const next = list[Math.min(list.length - 1, curIdx + 1)];
+        if (next) setActiveRunId(next.id);
+      }
+      return;
+    }
+    if (e.key === "ArrowUp" || (!typingInSearch && e.key === "k")) {
       e.preventDefault();
-      if (list.length > 0) setActiveIdx((i) => Math.max(0, i - 1));
-    } else if (e.key === "Enter") {
-      const target = list[activeIdx()];
+      if (list.length > 0) {
+        const prev = list[Math.max(0, curIdx - 1)];
+        if (prev) setActiveRunId(prev.id);
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      const target = list[curIdx];
       if (target) {
         e.preventDefault();
         props.onOpenRun(target);
       }
-    } else if (e.key === "Escape") {
+      return;
+    }
+    if (e.key === "Escape") {
       e.preventDefault();
-      props.onClose();
+      if (typingInSearch && props.search.length > 0) {
+        props.onSearchChange("");
+      } else if (typingInSearch) {
+        searchRef?.blur();
+      } else {
+        props.onClose();
+      }
+      return;
+    }
+
+    // Single-key quick triage when not actively typing a search query
+    const allowTriageKey = !typingInSearch || props.search.length === 0;
+    if (!allowTriageKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    const key = e.key.toLowerCase();
+    const target = list[curIdx];
+
+    if (!typingInSearch && key === "p" && target && !target.archived) {
+      e.preventDefault();
+      if (isParked(target.id)) {
+        props.onRestoreParkedRun?.(target.id);
+      } else {
+        props.onParkRun?.(target);
+      }
+    } else if (!typingInSearch && key === "s" && target && !target.archived) {
+      e.preventDefault();
+      props.onSettleRun(target.id);
+    } else if (!typingInSearch && key === "r") {
+      e.preventDefault();
+      setStatusFilter((f) => (f === "running" ? "all" : "running"));
+    } else if (!typingInSearch && key === "w") {
+      e.preventDefault();
+      setStatusFilter((f) => (f === "waiting" ? "all" : "waiting"));
+    } else if (!typingInSearch && key === "u") {
+      e.preventDefault();
+      setStatusFilter((f) => (f === "unread" ? "all" : "unread"));
+    } else if (!typingInSearch && key === "a") {
+      e.preventDefault();
+      setStatusFilter("all");
+    } else if (!typingInSearch && key === "/") {
+      e.preventDefault();
+      searchRef?.focus();
     }
   };
 
-  const renderRunRow = (r: () => RunRecord, idx: () => number, hideWsTag = false) => {
+  const renderRunRow = (r: () => RunRecord, hideWsTag = false) => {
     const title = () =>
       (r().title || "").trim() ||
       cleanPromptText(r().prompt, r().workflow_name || "Thread");
@@ -235,11 +340,19 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     const isOpenInActiveStrip = () => props.openRunIds.has(r().id);
     const isOnStrip = () => !r().archived && !parked() && isOnAnyStrip(r().id);
     const isFocused = () => props.focusedRunId === r().id;
-    const isHighlighted = () => !showGroupedMode() && idx() === activeIdx();
+    const isHighlighted = () => activeRunId() === r().id;
     const srcTag = () => importSourceLabel(r().external_ref, r().workflow_name);
     const relTime = () => relativeTimeShort(r().updated_at || r().created_at);
     const isWaitingInput = () => st() === "waiting_input";
     const isWaitingApproval = () => st() === "waiting_approval";
+    const livePreview = () => {
+      if (r().archived) return "";
+      const s = st();
+      if (s !== "running" && s !== "waiting_input" && s !== "waiting_approval" && s !== "rate_limited") {
+        return "";
+      }
+      return props.liveActivityById?.[r().id] ?? "";
+    };
 
     return (
       <div
@@ -274,9 +387,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           setDragRunId("");
           setDragOverRunId("");
         }}
-        onMouseEnter={() => {
-          if (!showGroupedMode()) setActiveIdx(idx());
-        }}
+        onMouseEnter={() => setActiveRunId(r().id)}
       >
         <button
           type="button"
@@ -313,6 +424,11 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                 <span class="vtab-time">{relTime()}</span>
               </Show>
             </span>
+            <Show when={livePreview()}>
+              <span class={`vtab-live-preview ${isWaitingInput() || isWaitingApproval() ? "warn" : ""}`}>
+                {livePreview()}
+              </span>
+            </Show>
             <span class="vtab-meta">
               <Show when={!hideWsTag}>
                 <span class="vtab-ws">
@@ -346,7 +462,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             <button
               type="button"
               class="vtab-act-btn"
-              title="Unpark back onto horizontal strip"
+              title="Unpark back onto horizontal strip (p)"
               onClick={(e) => {
                 e.stopPropagation();
                 props.onRestoreParkedRun?.(r().id);
@@ -359,7 +475,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             <button
               type="button"
               class="vtab-act-btn"
-              title="Park thread in rail (hide from strip without settling)"
+              title="Park thread in rail without settling (p)"
               onClick={(e) => {
                 e.stopPropagation();
                 props.onParkRun?.(r());
@@ -385,7 +501,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               <button
                 type="button"
                 class="vtab-act-btn"
-                title="Settle thread"
+                title="Settle thread (s)"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onSettleRun(r().id);
@@ -428,6 +544,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       <aside
         class={`vtabs-sidebar ${props.pinned ? "is-pinned" : ""}`}
         aria-label="Threads Mission Rail"
+        tabindex={-1}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -487,7 +604,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           <button
             type="button"
             class={`vtabs-live-banner ${props.liveMode ? "active" : ""}`}
-            title="Jump to ⌂ Home — live running, waiting-for-input, and unread threads across all repos side-by-side (Alt+0)"
+            title="Jump to ⌂ Home — live running, waiting-for-input, and unread threads across all repos side-by-side (Alt+0 · Ctrl+Shift+L)"
             onClick={() => {
               if (!props.pinned) props.onClose();
               props.onToggleLiveMode?.();
@@ -515,7 +632,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             ref={searchRef}
             class="vtabs-search-input"
             type="text"
-            placeholder="Search active, parked & settled…"
+            placeholder="Search active, parked & settled… (Esc for keys)"
             value={props.search}
             onInput={(e) => props.onSearchChange(e.currentTarget.value)}
           />
@@ -570,6 +687,55 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </div>
 
+        {/* Quick Status Filter Pills */}
+        <Show when={props.tab !== "settled"}>
+          <div class="vtabs-status-filters">
+            <button
+              type="button"
+              class={`vtabs-filter-chip ${statusFilter() === "all" ? "active" : ""}`}
+              title="Show all statuses (a)"
+              onClick={() => setStatusFilter("all")}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              class={`vtabs-filter-chip ${statusFilter() === "running" ? "active" : ""}`}
+              title="Filter running threads (r)"
+              onClick={() => setStatusFilter((f) => (f === "running" ? "all" : "running"))}
+            >
+              <span class="t-dot running" />
+              <span>Running</span>
+              <Show when={subFilterCounts().running > 0}>
+                <strong>{subFilterCounts().running}</strong>
+              </Show>
+            </button>
+            <button
+              type="button"
+              class={`vtabs-filter-chip ${statusFilter() === "waiting" ? "active" : ""}`}
+              title="Filter threads waiting for input or approval (w)"
+              onClick={() => setStatusFilter((f) => (f === "waiting" ? "all" : "waiting"))}
+            >
+              <span class="t-dot warn" />
+              <span>Needs you</span>
+              <Show when={subFilterCounts().waiting > 0}>
+                <strong>{subFilterCounts().waiting}</strong>
+              </Show>
+            </button>
+            <button
+              type="button"
+              class={`vtabs-filter-chip ${statusFilter() === "unread" ? "active" : ""}`}
+              title="Filter unread threads (u)"
+              onClick={() => setStatusFilter((f) => (f === "unread" ? "all" : "unread"))}
+            >
+              <span>Unread</span>
+              <Show when={subFilterCounts().unread > 0}>
+                <strong>{subFilterCounts().unread}</strong>
+              </Show>
+            </button>
+          </div>
+        </Show>
+
         <div class="vtabs-subcontrols">
           <button
             type="button"
@@ -602,15 +768,17 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                     <div class="vtabs-empty">
                       {props.search.trim()
                         ? `No threads match "${props.search.trim()}"`
-                        : props.tab === "parked"
-                          ? "No parked threads — click ⊟ on any active column to tuck it off your strip without settling."
-                          : props.tab === "settled"
-                            ? "No settled threads yet."
-                            : "No active threads."}
+                        : statusFilter() !== "all"
+                          ? `No ${statusFilter()} threads.`
+                          : props.tab === "parked"
+                            ? "No parked threads — click ⊟ on any active column to tuck it off your strip without settling."
+                            : props.tab === "settled"
+                              ? "No settled threads yet."
+                              : "No active threads."}
                     </div>
                   }
                 >
-                  {(r, idx) => renderRunRow(r, idx, false)}
+                  {(r) => renderRunRow(r, false)}
                 </For>
 
                 <Show when={!showAll() && filteredRuns().length > visibleRuns().length}>
@@ -630,9 +798,11 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               keyed={(g) => g.ws}
               fallback={
                 <div class="vtabs-empty">
-                  {props.tab === "parked"
-                    ? "No parked threads — click ⊟ on any active column to tuck it off your strip without settling."
-                    : "No active threads."}
+                  {statusFilter() !== "all"
+                    ? `No ${statusFilter()} threads.`
+                    : props.tab === "parked"
+                      ? "No parked threads — click ⊟ on any active column to tuck it off your strip without settling."
+                      : "No active threads."}
                 </div>
               }
             >
@@ -684,7 +854,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                     <Show when={!isCollapsed()}>
                       <div class="vtabs-group-rows">
                         <For each={grp().runs} keyed={(r) => r.id}>
-                          {(r, idx) => renderRunRow(r, idx, true)}
+                          {(r) => renderRunRow(r, true)}
                         </For>
                       </div>
                     </Show>
@@ -693,6 +863,14 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               }}
             </For>
           </Show>
+        </div>
+
+        <div class="vtabs-kb-foot">
+          <span>↑↓ nav</span>
+          <span>↵ open</span>
+          <span>p park</span>
+          <span>s settle</span>
+          <span>r/w/u filter</span>
         </div>
       </aside>
     </Show>

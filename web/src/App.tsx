@@ -735,6 +735,8 @@ export function App() {
   };
   const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
   const [liveColWidths, setLiveColWidths] = createSignal<Record<string, ColumnWidthPreset>>({});
+  const [homeRepoFilter, setHomeRepoFilter] = createSignal<string>("");
+  const [liveActivityHints, setLiveActivityHints] = createSignal<Record<string, string>>({});
   const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
@@ -884,6 +886,64 @@ export function App() {
     return out;
   });
 
+  // Compact 1-line live activity preview per active thread (used in Mission Rail & Overview cards)
+  const liveActivityById = createMemo<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    const det = detailsMap();
+    const hints = liveActivityHints();
+    const stMap = liveStatusById();
+    for (const r of runs()) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      const st = stMap[r.id] ?? r.status;
+      if (st !== "running" && st !== "waiting_input" && st !== "waiting_approval" && st !== "rate_limited") {
+        continue;
+      }
+      const d = det[r.id];
+      if (st === "waiting_input") {
+        const pendingPrm = (d?.prompts ?? []).find((p) => p.status === "pending");
+        let qText = pendingPrm?.title || "Input requested";
+        if (pendingPrm?.spec_json) {
+          try {
+            const parsed = JSON.parse(pendingPrm.spec_json) as { questions?: Array<{ question?: string }> };
+            const firstQ = parsed?.questions?.[0]?.question?.trim();
+            if (firstQ) qText = firstQ;
+          } catch {}
+        }
+        out[r.id] = `⚡ ${qText.slice(0, 76)}`;
+        continue;
+      }
+      if (st === "waiting_approval") {
+        out[r.id] = "⚡ Waiting for command approval";
+        continue;
+      }
+      if (st === "rate_limited") {
+        out[r.id] = `⏳ ${(d?.run.rate_limit_msg || r.rate_limit_msg || "Rate limited").slice(0, 72)}`;
+        continue;
+      }
+      if (d && d.events.length > 0) {
+        let line = "";
+        for (let i = d.events.length - 1; i >= 0; i--) {
+          const ev = d.events[i];
+          if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
+            const txt = (ev.text || "").replace(/\s+/g, " ").trim();
+            if (!txt) continue;
+            const prefix = ev.kind === "command" ? "$ " : ev.kind === "tool" ? "⚙ " : "💭 ";
+            line = `${prefix}${txt.slice(0, 72)}`;
+            break;
+          }
+        }
+        if (line) {
+          out[r.id] = line;
+          continue;
+        }
+      }
+      if (hints[r.id]) {
+        out[r.id] = hints[r.id];
+      }
+    }
+    return out;
+  });
+
   const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
@@ -952,7 +1012,47 @@ export function App() {
   const columnsForWorkspace = (ws: string): NiriColumn[] =>
     ws === HOME_WS ? homeCombinedColumns() : (columnsByWs()[ws] ?? []);
 
-  const activeColumns = createMemo(() => columnsForWorkspace(activeWorkspace()));
+  // Repo filter chips for ⌂ Home when live threads span multiple projects
+  const homeRepoChips = createMemo(() => {
+    const counts = new Map<string, number>();
+    const allHome = homeCombinedColumns();
+    for (const c of allHome) {
+      const firstId = c.runIds[0];
+      const rec = firstId ? runsById().get(firstId) : undefined;
+      const rWs = rec?.workspace || HOME_WS;
+      counts.set(rWs, (counts.get(rWs) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([ws, count]) => ({ ws, count }))
+      .sort((a, b) => {
+        if (a.ws === HOME_WS) return -1;
+        if (b.ws === HOME_WS) return 1;
+        return b.count - a.count || a.ws.localeCompare(b.ws);
+      });
+  });
+
+  // Reset Home repo filter automatically if that repo no longer has any columns on Home
+  createEffect(
+    () => [homeRepoFilter(), homeRepoChips()] as const,
+    ([flt, chips]) => {
+      if (flt && !chips.some((c) => c.ws === flt)) {
+        setHomeRepoFilter("");
+      }
+    },
+  );
+
+  const activeColumns = createMemo(() => {
+    const ws = activeWorkspace();
+    if (ws !== HOME_WS) return columnsByWs()[ws] ?? [];
+    const all = homeCombinedColumns();
+    const flt = homeRepoFilter();
+    if (!flt) return all;
+    return all.filter((c) => {
+      const firstId = c.runIds[0];
+      const rec = firstId ? runsById().get(firstId) : undefined;
+      return (rec?.workspace || HOME_WS) === flt;
+    });
+  });
   const runsById = createMemo(() => {
     const map = new Map<string, RunRecord>();
     for (const r of runs()) map.set(r.id, r);
@@ -3344,6 +3444,25 @@ export function App() {
         if (pendingStreamByRun.size === 0) return;
         const batch = Array.from(pendingStreamByRun.entries());
         pendingStreamByRun.clear();
+        // Capture compact 1-line live activity hints for unhydrated threads too
+        let hintPatch: Record<string, string> | null = null;
+        for (const [runId, evs] of batch) {
+          for (let i = evs.length - 1; i >= 0; i--) {
+            const ev = evs[i];
+            if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
+              const txt = (ev.text || "").replace(/\s+/g, " ").trim();
+              if (!txt) continue;
+              const prefix = ev.kind === "command" ? "$ " : ev.kind === "tool" ? "⚙ " : "💭 ";
+              if (!hintPatch) hintPatch = {};
+              hintPatch[runId] = `${prefix}${txt.slice(0, 72)}`;
+              break;
+            }
+          }
+        }
+        if (hintPatch) {
+          const patch = hintPatch;
+          setLiveActivityHints((prev) => ({ ...prev, ...patch }));
+        }
         const mergeIntoEventsAndSteps = (
           events: EventRecord[],
           steps: RunDetailResponse["steps"],
@@ -4011,6 +4130,41 @@ export function App() {
         if (active) setNowMs(Date.now());
       }, 1000);
 
+      // Optional auto-park for idle, unpinned completed threads (Settings -> Layout & Theme)
+      const sweepIdleToParked = () => {
+        const hrs = appearance().autoParkHours;
+        if (!hrs || hrs <= 0) return;
+        const cutoff = Date.now() - hrs * 3600_000;
+        const unread = new Set(unreadRunIds());
+        const alreadyParked = new Set(minimizedThreadIds());
+        const focusedId = focusedCol()?.runIds[focusedCol()?.activePane ?? 0] ?? "";
+        const map = columnsByWs();
+        const toPark: Array<{ id: string; ws: string }> = [];
+        for (const ws of Object.keys(map)) {
+          if (ws === HOME_WS) continue;
+          for (const col of map[ws] ?? []) {
+            for (const rid of col.runIds) {
+              if (isVirtualPaneId(rid) || rid === focusedId || alreadyParked.has(rid) || unread.has(rid)) {
+                continue;
+              }
+              const r = runsById().get(rid);
+              if (!r || r.archived || r.pinned || r.thread_kind === "subagent") continue;
+              const st = liveStatusById()[r.id] ?? r.status;
+              if (st !== "completed") continue;
+              const ts = r.finished_at || r.updated_at || r.created_at || 0;
+              if (ts > 0 && ts < cutoff) {
+                toPark.push({ id: rid, ws });
+              }
+            }
+          }
+        }
+        for (const item of toPark) {
+          minimizeThreadToDock(item.id, item.ws);
+        }
+      };
+      const autoParkBoot = window.setTimeout(sweepIdleToParked, 4000);
+      const autoParkTimer = window.setInterval(sweepIdleToParked, 5 * 60_000);
+
       const onKeyDown = (e: KeyboardEvent) => {
         const kb = keybinds();
         if (matchChord(e, kb.openPalette)) {
@@ -4185,6 +4339,12 @@ export function App() {
         if (matchChord(e, kb.goHome)) {
           e.preventDefault();
           goHome();
+          return;
+        }
+
+        if (matchChord(e, kb.toggleLiveHome)) {
+          e.preventDefault();
+          toggleLiveHome();
           return;
         }
 
@@ -4369,6 +4529,8 @@ export function App() {
       window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
+        window.clearTimeout(autoParkBoot);
+        window.clearInterval(autoParkTimer);
         window.removeEventListener("keydown", onKeyDown);
         window.removeEventListener("focus", onWindowFocus);
       };
@@ -6302,6 +6464,17 @@ export function App() {
                         </div>
                       </header>
                       <div class="virtual-shell-body">
+                        <Show when={liveActivityById()[rid()]}>
+                          {(act) => (
+                            <div
+                              class={`virtual-shell-live ${
+                                st === "waiting_input" || st === "waiting_approval" ? "warn" : ""
+                              }`}
+                            >
+                              {act()}
+                            </div>
+                          )}
+                        </Show>
                         <Show when={snippet}>
                           <div class="virtual-shell-prompt">{snippet}</div>
                         </Show>
@@ -7951,6 +8124,7 @@ export function App() {
           parkedRunIds={parkedRunIdSet()}
           unreadRunIds={unreadRunIdSet()}
           liveStatusById={liveStatusById()}
+          liveActivityById={liveActivityById()}
           focusedRunId={focusedCol()?.runIds[focusedCol()?.activePane ?? 0]}
           workingCount={globalStatusCounts().working}
           parkedCount={minimizedThreads().length}
@@ -8395,6 +8569,38 @@ export function App() {
                   </div>
                 );
               }}
+            </Show>
+            <Show
+              when={
+                !zenFocusMode() &&
+                isHomeWorkspace(activeWorkspace()) &&
+                (homeRepoChips().length >= 2 || homeRepoFilter().length > 0)
+              }
+            >
+              <div class="home-repo-filter-bar" onMouseDown={(e) => e.stopPropagation()}>
+                <span class="home-repo-filter-lbl">⚡ Live</span>
+                <button
+                  type="button"
+                  class={`home-repo-chip ${homeRepoFilter() === "" ? "active" : ""}`}
+                  onClick={() => setHomeRepoFilter("")}
+                >
+                  All <strong>{homeCombinedColumns().length}</strong>
+                </button>
+                <For each={homeRepoChips()} keyed={(c) => c.ws}>
+                  {(chip) => (
+                    <button
+                      type="button"
+                      class={`home-repo-chip ${homeRepoFilter() === chip().ws ? "active" : ""}`}
+                      onClick={() =>
+                        setHomeRepoFilter((cur) => (cur === chip().ws ? "" : chip().ws))
+                      }
+                    >
+                      <span>{chip().ws === HOME_WS ? "⌂ Home" : `/${chip().ws}`}</span>
+                      <strong>{chip().count}</strong>
+                    </button>
+                  )}
+                </For>
+              </div>
             </Show>
             <div
               class="niri-strip"

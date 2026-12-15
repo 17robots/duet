@@ -1,5 +1,6 @@
 export type KeybindActionId =
   | "goHome"
+  | "toggleLiveHome"
   | "wsDown"
   | "wsUp"
   | "moveWsDown"
@@ -65,7 +66,8 @@ export interface KeybindMeta {
 
 export const KEYBIND_DEFS: KeybindMeta[] = [
   // Workspaces
-  { id: "goHome", group: "Workspaces", label: "Jump to Home row (no project)", defaultChord: "Alt+0" },
+  { id: "goHome", group: "Workspaces", label: "Jump to Home · Live row", defaultChord: "Alt+0" },
+  { id: "toggleLiveHome", group: "Workspaces", label: "Toggle Home Live strip ↔ previous repo", defaultChord: "Mod+Shift+L" },
   { id: "wsDown", group: "Workspaces", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
   { id: "wsUp", group: "Workspaces", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
   { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
@@ -84,7 +86,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "consumeOrExpelRight", group: "Columns", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
   { id: "toggleTabbed", group: "Columns", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
   { id: "toggleCollapse", group: "Columns", label: "Collapse / expand column to spine", defaultChord: "Alt+M" },
-  { id: "minimizeToDock", group: "Columns", label: "Minimize thread to bottom dock", defaultChord: "Alt+Shift+M" },
+  { id: "minimizeToDock", group: "Columns", label: "Park thread in Mission Rail", defaultChord: "Alt+Shift+M" },
   { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
   { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
   { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
@@ -104,7 +106,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
   { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+Shift+E" },
   { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
-  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Vertical Tabs sidebar", defaultChord: "Mod+B" },
+  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Threads Mission Rail", defaultChord: "Mod+B" },
   { id: "toggleRail", group: "Open & Views", label: "Toggle Left Workspace Rail", defaultChord: "Alt+B" },
   { id: "toggleTopbar", group: "Open & Views", label: "Toggle Top Chrome Bar", defaultChord: "Alt+Shift+B" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
