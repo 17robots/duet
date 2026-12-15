@@ -737,6 +737,9 @@ struct AppSettings {
   discord_channel_id: str,
   webhook_trigger_secret: str,
   webhook_trigger_label: str,
+  permission_policy: str,
+  dangerous_cmd_guard: bool,
+  provider_permissions_json: str,
 }
 
 struct DiscoveredTool {

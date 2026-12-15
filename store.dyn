@@ -2193,6 +2193,9 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     discord_channel_id: get_setting_raw(eng, arena, "discord_channel_id", ""),
     webhook_trigger_secret: get_setting_raw(eng, arena, "webhook_trigger_secret", ""),
     webhook_trigger_label: get_setting_raw(eng, arena, "webhook_trigger_label", "duet"),
+    permission_policy: get_setting_raw(eng, arena, "permission_policy", "accept_edits"),
+    dangerous_cmd_guard: get_setting_raw(eng, arena, "dangerous_cmd_guard", "true") == "true",
+    provider_permissions_json: get_setting_raw(eng, arena, "provider_permissions_json", "{}"),
   }
 }
 
@@ -2231,6 +2234,19 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
     set_setting_raw(eng, "webhook_trigger_label", strings.trim(s.webhook_trigger_label))
   } else {
     set_setting_raw(eng, "webhook_trigger_label", "duet")
+  }
+  if strings.trim(s.permission_policy).len > 0 {
+    set_setting_raw(eng, "permission_policy", strings.trim(s.permission_policy))
+  }
+  if s.dangerous_cmd_guard {
+    set_setting_raw(eng, "dangerous_cmd_guard", "true")
+  } else {
+    set_setting_raw(eng, "dangerous_cmd_guard", "false")
+  }
+  if strings.trim(s.provider_permissions_json).len > 0 {
+    set_setting_raw(eng, "provider_permissions_json", s.provider_permissions_json)
+  } else {
+    set_setting_raw(eng, "provider_permissions_json", "{}")
   }
 }
 

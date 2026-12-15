@@ -620,14 +620,47 @@ fn run_streaming_process(
   cwd: str,
   parser: StreamParser,
 ) StepOutputResult {
+  app_set := load_app_settings(eng, arena)
+  return run_streaming_process_with_perm(
+    arena,
+    eng,
+    run_id,
+    step_id,
+    exe,
+    argv,
+    cwd,
+    parser,
+    app_set.permission_policy,
+    app_set.dangerous_cmd_guard,
+  )
+}
+
+fn run_streaming_process_with_perm(
+  arena: *mem.Arena,
+  eng: *Engine,
+  run_id: str,
+  step_id: str,
+  exe: str,
+  argv: []str,
+  cwd: str,
+  parser: StreamParser,
+  perm_policy: str,
+  dangerous_guard: bool,
+) StepOutputResult {
   pipe := process.open_pipe(process.PipeOptions{}) catch err {
     return StepOutputResult{ ok: false, error: strings.format(arena, "open_pipe failed: {}", err) }
   }
   env_base := inherit_environment(arena)
-  env := mem.push_array<str>(arena, env_base.len + 2)
+  env := mem.push_array<str>(arena, env_base.len + 4)
   for e, i in env_base { env[i] = e }
+  eff_pol := perm_policy
+  if eff_pol.len == 0 { eff_pol = "accept_edits" }
+  guard_val := "1"
+  if !dangerous_guard { guard_val = "0" }
   env[env_base.len] = strings.format(arena, "DUET_RUN_ID={}", run_id)
   env[env_base.len + 1] = strings.format(arena, "DUET_URL=http://127.0.0.1:{}", eng.config.port)
+  env[env_base.len + 2] = strings.format(arena, "DUET_PERM_POLICY={}", eff_pol)
+  env[env_base.len + 3] = strings.format(arena, "DUET_DANGEROUS_GUARD={}", guard_val)
   // Redirect child stdin to /dev/null so non-interactive CLIs (like `codex exec`)
   // never block waiting for additional input from an inherited pipe.
   dev_null_open := false
@@ -745,6 +778,78 @@ fn push_arg(args: []str, count: *usize, value: str) {
   }
 }
 
+struct ResolvedProviderPerm {
+  policy: str,
+  sandbox: str,
+  allowed_tools: str,
+  disallowed_tools: str,
+  extra_args: str,
+  dangerous_guard: bool,
+}
+
+fn push_split_args(args: []str, count: *usize, raw: str) {
+  s := strings.trim(raw)
+  pos: usize = 0
+  for pos < s.len {
+    for pos < s.len && (s[pos] == ' ' || s[pos] == '\t') { pos += 1 }
+    if pos >= s.len { break }
+    start := pos
+    for pos < s.len && s[pos] != ' ' && s[pos] != '\t' { pos += 1 }
+    if count.* + 2 < args.len {
+      push_arg(args, count, s[start..pos])
+    }
+  }
+}
+
+fn resolve_provider_perm(arena: *mem.Arena, eng: *Engine, prov_id: str, thread_mode: str) ResolvedProviderPerm {
+  app_set := load_app_settings(eng, arena)
+  out := ResolvedProviderPerm{
+    policy: app_set.permission_policy,
+    sandbox: "",
+    allowed_tools: "",
+    disallowed_tools: "",
+    extra_args: "",
+    dangerous_guard: app_set.dangerous_cmd_guard,
+  }
+  if out.policy.len == 0 { out.policy = "accept_edits" }
+  if app_set.provider_permissions_json.len > 2 {
+    root := json.parse(arena, app_set.provider_permissions_json) catch nil
+    if root != nil && json.is_object(root) {
+      ov := json.object_get(root, prov_id)
+      if ov != nil && json.is_object(ov) {
+        p := strings.trim(json_str(ov, "policy"))
+        if p.len > 0 { out.policy = p }
+        out.sandbox = strings.trim(json_str(ov, "sandbox"))
+        out.allowed_tools = strings.trim(json_str(ov, "allowed_tools"))
+        out.disallowed_tools = strings.trim(json_str(ov, "disallowed_tools"))
+        out.extra_args = strings.trim(json_str(ov, "extra_args"))
+      }
+    }
+  }
+  // Explicit per-thread composer mode overrides global/provider policy cleanly
+  if thread_mode == "plan" {
+    out.policy = "read_only"
+  } else if thread_mode == "auto" {
+    out.policy = "full_auto"
+  }
+  return out
+}
+
+fn write_claude_hook_settings(arena: *mem.Arena) str {
+  duet_bin := resolve_duet_binary_path(arena)
+  if duet_bin.len == 0 { return "" }
+  _ = fs.make_directory_all(".duet") catch {}
+  path := ".duet/claude-hook-settings.json"
+  cmd_str := strings.format(arena, "{} hook-approve", duet_bin)
+  body := strings.format(
+    arena,
+    `{{"hooks":{{"PreToolUse":[{{"matcher":"","hooks":[{{"type":"command","command":{}}}]}}]}}}}`,
+    marshal_json_str(arena, cmd_str, `""`),
+  )
+  _ = fs.write_text(path, body) catch { return "" }
+  return path
+}
+
 fn run_claude_adapter(
   arena: *mem.Arena,
   eng: *Engine,
@@ -785,11 +890,34 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  if mode == "plan" {
+  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  if perm.policy == "read_only" {
     push_arg(args_storage[..], &argc, "--permission-mode")
     push_arg(args_storage[..], &argc, "plan")
-  } else if mode == "auto" {
+  } else if perm.policy == "accept_edits" {
+    push_arg(args_storage[..], &argc, "--permission-mode")
+    push_arg(args_storage[..], &argc, "acceptEdits")
+  } else if perm.policy == "full_auto" {
     push_arg(args_storage[..], &argc, "--dangerously-skip-permissions")
+  } else {
+    // "ask": live PreToolUse hook handles interactive Duet approval cards
+    push_arg(args_storage[..], &argc, "--permission-mode")
+    push_arg(args_storage[..], &argc, "default")
+  }
+  if perm.policy == "ask" || perm.policy == "accept_edits" || perm.dangerous_guard {
+    hook_path := write_claude_hook_settings(arena)
+    if hook_path.len > 0 {
+      push_arg(args_storage[..], &argc, "--settings")
+      push_arg(args_storage[..], &argc, hook_path)
+    }
+  }
+  if perm.allowed_tools.len > 0 {
+    push_arg(args_storage[..], &argc, "--allowedTools")
+    push_arg(args_storage[..], &argc, perm.allowed_tools)
+  }
+  if perm.disallowed_tools.len > 0 {
+    push_arg(args_storage[..], &argc, "--disallowedTools")
+    push_arg(args_storage[..], &argc, perm.disallowed_tools)
   }
   if step.system.len > 0 {
     push_arg(args_storage[..], &argc, "--append-system-prompt")
@@ -805,8 +933,22 @@ fn run_claude_adapter(
       push_arg(args_storage[..], &argc, extra)
     }
   }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
+  }
   push_arg(args_storage[..], &argc, prompt)
-  return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Claude)
+  return run_streaming_process_with_perm(
+    arena,
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .Claude,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn sanitize_mcp_key(arena: *mem.Arena, raw: str) str {
@@ -883,11 +1025,28 @@ fn run_codex_adapter(
     push_arg(args_storage[..], &argc, "-c")
     push_arg(args_storage[..], &argc, strings.format(arena, "model_reasoning_effort={}", effort))
   }
-  if !resuming && mode == "plan" {
-    push_arg(args_storage[..], &argc, "--sandbox")
-    push_arg(args_storage[..], &argc, "read-only")
-  } else if !resuming && mode == "auto" {
-    push_arg(args_storage[..], &argc, "--full-auto")
+  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  if !resuming {
+    if perm.sandbox == "danger-full-access" && perm.policy == "full_auto" {
+      push_arg(args_storage[..], &argc, "--dangerously-bypass-approvals-and-sandbox")
+    } else if perm.sandbox.len > 0 {
+      push_arg(args_storage[..], &argc, "--sandbox")
+      push_arg(args_storage[..], &argc, perm.sandbox)
+      if perm.policy == "full_auto" || perm.policy == "accept_edits" {
+        push_arg(args_storage[..], &argc, "--full-auto")
+      }
+    } else if perm.policy == "read_only" {
+      push_arg(args_storage[..], &argc, "--sandbox")
+      push_arg(args_storage[..], &argc, "read-only")
+    } else if perm.policy == "full_auto" || perm.policy == "accept_edits" {
+      push_arg(args_storage[..], &argc, "--full-auto")
+    } else {
+      push_arg(args_storage[..], &argc, "--sandbox")
+      push_arg(args_storage[..], &argc, "workspace-write")
+    }
+  }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
   }
   if !resuming && cwd.len > 0 && cwd != "." {
     push_arg(args_storage[..], &argc, "-C")
@@ -965,10 +1124,19 @@ fn run_gemini_adapter(
     push_arg(args_storage[..], &argc, "-m")
     push_arg(args_storage[..], &argc, model)
   }
+  perm := resolve_provider_perm(arena, eng, prov.id, "")
+  if perm.policy == "full_auto" {
+    push_arg(args_storage[..], &argc, "--yolo")
+  } else if perm.policy == "read_only" {
+    push_arg(args_storage[..], &argc, "--sandbox")
+  }
   for extra in prov.extra_args {
     if argc + 1 < args_storage.len {
       push_arg(args_storage[..], &argc, extra)
     }
+  }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
   }
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Gemini)
 }
@@ -1014,10 +1182,11 @@ fn run_antigravity_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  if mode == "plan" {
+  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  if perm.policy == "read_only" {
     push_arg(args_storage[..], &argc, "--mode")
     push_arg(args_storage[..], &argc, "plan")
-  } else if mode == "auto" {
+  } else if perm.policy == "full_auto" {
     push_arg(args_storage[..], &argc, "--mode")
     push_arg(args_storage[..], &argc, "auto")
   }
@@ -1025,6 +1194,9 @@ fn run_antigravity_adapter(
     if argc + 2 < args_storage.len {
       push_arg(args_storage[..], &argc, extra)
     }
+  }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
   }
   // Attach prompt directly to `--print=...` so Antigravity never misparses adjacent flags or leading dashes.
   push_arg(args_storage[..], &argc, strings.format(arena, "--print={}", full_prompt))

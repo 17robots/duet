@@ -3284,23 +3284,44 @@ export function App() {
       }
     }
     const gateStep = detail?.steps.find((s) => s.status === "waiting_approval");
-    if (!gateStep) {
-      if (jumpNext) {
-        jumpToNextAttention(runId);
-      } else {
-        showToast("No waiting approval in this thread.");
+    if (gateStep) {
+      try {
+        await api.approveStep(runId, gateStep.step_id, "");
+        showToast(`✓ Approved "${gateStep.title || "step"}"`);
+        void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
+        if (jumpNext) {
+          jumpToNextAttention(runId);
+        }
+      } catch (err) {
+        showError(err instanceof Error ? err.message : "Approve failed");
       }
       return;
     }
-    try {
-      await api.approveStep(runId, gateStep.step_id, "");
-      showToast(`✓ Approved "${gateStep.title || "step"}"`);
-      void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
-      if (jumpNext) {
-        jumpToNextAttention(runId);
+    // Also support live mid-turn tool approval prompt cards (duet hook-approve) via Alt+Y!
+    const pendingToolPrompt = detail?.prompts?.find(
+      (p) => p.status === "pending" && p.spec_json.includes('"Allow once"'),
+    );
+    if (pendingToolPrompt) {
+      try {
+        await api.runPromptAnswer(
+          runId,
+          pendingToolPrompt.id,
+          JSON.stringify({ answers: { decision: "Allow once" } }),
+        );
+        showToast(`✓ Allowed "${pendingToolPrompt.title || "tool"}"`);
+        void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
+        if (jumpNext) {
+          jumpToNextAttention(runId);
+        }
+      } catch (err) {
+        showError(err instanceof Error ? err.message : "Approve tool failed");
       }
-    } catch (err) {
-      showError(err instanceof Error ? err.message : "Approve failed");
+      return;
+    }
+    if (jumpNext) {
+      jumpToNextAttention(runId);
+    } else {
+      showToast("No waiting approval in this thread.");
     }
   };
 

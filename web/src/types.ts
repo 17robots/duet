@@ -573,6 +573,19 @@ export interface AppSettings {
   discord_channel_id?: string;
   webhook_trigger_secret?: string;
   webhook_trigger_label?: string;
+  permission_policy?: PermissionPolicy;
+  dangerous_cmd_guard?: boolean;
+  provider_permissions_json?: string;
+}
+
+export type PermissionPolicy = "read_only" | "ask" | "accept_edits" | "full_auto";
+
+export interface ProviderPermissionOverride {
+  policy?: "" | PermissionPolicy;
+  sandbox?: "" | "read-only" | "workspace-write" | "danger-full-access";
+  allowed_tools?: string;
+  disallowed_tools?: string;
+  extra_args?: string;
 }
 
 export interface VoiceTranscribeResponse {

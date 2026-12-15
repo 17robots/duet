@@ -114,6 +114,7 @@ fn print_usage() {
   console.println("  duet html-preview --file <f> [--width 728]   Headless PNG preview + height check")
   console.println("  duet html-render --title <t> --file <path.html> [--height 520]")
   console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"] [--secret --delivery file]")
+  console.println("  duet hook-approve                            Claude PreToolUse hook -> live Duet approval card")
   console.println("  duet open [dir]                              Open/focus a folder workspace in running Duet")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
@@ -597,6 +598,246 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
   return 4
 }
 
+fn hook_to_lower(arena: *mem.Arena, s: str) str {
+  out := mem.push_array<u8>(arena, s.len)
+  for b, i in s {
+    if b >= 'A' && b <= 'Z' { out[i] = b + 32 } else { out[i] = b }
+  }
+  return #cast(str, out)
+}
+
+fn is_dangerous_shell_cmd(arena: *mem.Arena, raw_cmd: str) bool {
+  low := hook_to_lower(arena, raw_cmd)
+  if strings.contains(low, "rm -rf") || strings.contains(low, "rm -fr") ||
+    strings.contains(low, "git push --force") || strings.contains(low, "git push -f") ||
+    strings.contains(low, "git reset --hard") || strings.contains(low, "git clean -f") ||
+    strings.contains(low, "git checkout -- .") || strings.contains(low, "sudo ") ||
+    strings.contains(low, "drop table") || strings.contains(low, "drop database") ||
+    strings.contains(low, "truncate ") || strings.contains(low, "mkfs") ||
+    strings.contains(low, "dd if=") || strings.contains(low, "chmod -r 777") ||
+    strings.contains(low, "| sh") || strings.contains(low, "| bash") ||
+    strings.contains(low, ":(){") {
+    return true
+  }
+  return false
+}
+
+fn is_readonly_tool_name(name: str) bool {
+  if name == "Read" || name == "Glob" || name == "Grep" || name == "LS" ||
+    name == "WebFetch" || name == "WebSearch" || name == "TodoRead" ||
+    name == "TodoWrite" || name == "TaskList" || name == "TaskGet" ||
+    name == "NotebookRead" || name == "Agent" || strings.starts_with(name, "mcp__duet__") {
+    return true
+  }
+  return false
+}
+
+fn is_edit_tool_name(name: str) bool {
+  return name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit"
+}
+
+fn hook_allow_file(arena: *mem.Arena, run_id: str) str {
+  return strings.format(arena, "/tmp/duet-allow-{}.txt", run_id)
+}
+
+fn hook_is_tool_allowed_in_thread(arena: *mem.Arena, run_id: str, tool_name: str) bool {
+  if run_id.len == 0 || tool_name.len == 0 { return false }
+  raw := fs.read_text(arena, hook_allow_file(arena, run_id)) catch { return false }
+  needle := strings.format(arena, "\n{}\n", tool_name)
+  wrapped := strings.format(arena, "\n{}\n", raw)
+  return strings.contains(wrapped, needle)
+}
+
+fn hook_remember_tool_allowed(arena: *mem.Arena, run_id: str, tool_name: str) {
+  if run_id.len == 0 || tool_name.len == 0 { return }
+  path := hook_allow_file(arena, run_id)
+  prev := fs.read_text(arena, path) catch ""
+  next := strings.format(arena, "{}{}\n", prev, tool_name)
+  _ = fs.write_text(path, next) catch {}
+}
+
+fn print_hook_decision(arena: *mem.Arena, decision: str, reason: str) {
+  console.println(
+    `{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":{},"permissionDecisionReason":{}}}}}`,
+    marshal_json_str(arena, decision, `"allow"`),
+    marshal_json_str(arena, reason, `""`),
+  )
+}
+
+fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
+  // Read full PreToolUse JSON payload from stdin
+  b := strings.make_builder(arena, 512)
+  for {
+    line := console.read_line(arena) catch { break }
+    if line.len == 0 { break }
+    strings.push(&b, line)
+    if line[line.len - 1] != '\n' {
+      strings.push_byte(&b, '\n')
+    }
+  }
+  raw_in := strings.trim(strings.text(&b))
+  if raw_in.len == 0 {
+    print_hook_decision(arena, "allow", "")
+    return 0
+  }
+
+  parsed := json.parse(arena, raw_in) catch nil
+  if parsed == nil || !json.is_object(parsed) {
+    print_hook_decision(arena, "allow", "")
+    return 0
+  }
+  tool_name := json_str(parsed, "tool_name")
+  if tool_name.len == 0 { tool_name = "Tool" }
+  tool_input := json.object_get(parsed, "tool_input")
+
+  if is_readonly_tool_name(tool_name) {
+    print_hook_decision(arena, "allow", "Read-only tool")
+    return 0
+  }
+
+  run_id := process.environment_or(arena, "DUET_RUN_ID", "")
+  base_url := process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  policy := process.environment_or(arena, "DUET_PERM_POLICY", "accept_edits")
+  guard := process.environment_or(arena, "DUET_DANGEROUS_GUARD", "1") != "0"
+
+  cmd_txt := json_str(tool_input, "command")
+  file_txt := json_str(tool_input, "file_path")
+  if file_txt.len == 0 { file_txt = json_str(tool_input, "path") }
+  dangerous := cmd_txt.len > 0 && is_dangerous_shell_cmd(arena, cmd_txt)
+
+  if policy == "read_only" {
+    print_hook_decision(arena, "deny", "Blocked by Duet Read-only permission policy")
+    return 0
+  }
+
+  if is_edit_tool_name(tool_name) {
+    if policy == "accept_edits" || policy == "full_auto" {
+      print_hook_decision(arena, "allow", "Auto-approved by Duet policy")
+      return 0
+    }
+    if hook_is_tool_allowed_in_thread(arena, run_id, tool_name) {
+      print_hook_decision(arena, "allow", "Allowed for this thread")
+      return 0
+    }
+  } else {
+    if !(dangerous && guard) {
+      if policy == "full_auto" {
+        print_hook_decision(arena, "allow", "Full-auto policy")
+        return 0
+      }
+      if hook_is_tool_allowed_in_thread(arena, run_id, tool_name) {
+        print_hook_decision(arena, "allow", "Allowed for this thread")
+        return 0
+      }
+    }
+  }
+
+  // If no Duet run context is attached, fail open cleanly so standalone CLI usage never hangs
+  if run_id.len == 0 {
+    print_hook_decision(arena, "allow", "")
+    return 0
+  }
+
+  title := strings.format(arena, "Approve {}", tool_name)
+  if dangerous {
+    title = strings.format(arena, "⚠ Dangerous {}", tool_name)
+  }
+  desc := ""
+  if cmd_txt.len > 0 {
+    clipped := cmd_txt
+    if clipped.len > 260 { clipped = clipped[..260] }
+    desc = strings.format(arena, "$ {}", clipped)
+  } else if file_txt.len > 0 {
+    desc = file_txt
+  } else {
+    desc = strings.format(arena, "Allow {} tool call?", tool_name)
+  }
+
+  allow_thread_opt := strings.format(arena, "Allow {} for thread", tool_name)
+  spec_json := ""
+  if dangerous {
+    spec_json = strings.format(
+      arena,
+      `{{"questions":[{{"id":"decision","type":"single","prompt":"Approve destructive command?","options":["Allow once","Deny"],"allowOther":false}}]}}`,
+    )
+  } else {
+    spec_json = strings.format(
+      arena,
+      `{{"questions":[{{"id":"decision","type":"single","prompt":"Allow this action?","options":["Allow once",{},"Deny"],"allowOther":false}}]}}`,
+      marshal_json_str(arena, allow_thread_opt, `"Allow for thread"`),
+    )
+  }
+
+  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+    title: title,
+    description: desc,
+    spec_json: spec_json,
+    is_secret: false,
+  }) catch {
+    print_hook_decision(arena, "deny", "Failed to encode approval request")
+    return 0
+  }
+
+  create_url := strings.format(arena, "{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
+  pool := http.ClientPool{ timeout_ns: 10 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], req_body, 0) catch {
+    print_hook_decision(arena, "deny", "Could not reach Duet server for approval")
+    return 0
+  }
+  if c_resp.status >= 300 {
+    print_hook_decision(arena, "deny", "Duet server rejected approval prompt")
+    return 0
+  }
+  created := json.unmarshal_bytes<RunPromptRecord>(arena, c_resp.body) catch {
+    print_hook_decision(arena, "deny", "Invalid approval response")
+    return 0
+  }
+
+  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
+  deadline := unix_ms() + 600 * 1000
+  poll_arena := mem.arena_alloc(0)
+  defer mem.arena_release(poll_arena)
+  no_hdrs: []http.Header
+  for unix_ms() < deadline {
+    mem.arena_reset(poll_arena)
+    p_resp := http.client_fetch(poll_arena, &pool, poll_url, "GET", no_hdrs, "", 0) catch {
+      time.sleep(220 * time.Millisecond)
+      continue
+    }
+    if p_resp.status == 200 {
+      cur := json.unmarshal_bytes<RunPromptRecord>(poll_arena, p_resp.body) catch {
+        time.sleep(200 * time.Millisecond)
+        continue
+      }
+      if cur.status == "answered" {
+        ans_root := json.parse(poll_arena, cur.response_json) catch nil
+        ans_obj := json.object_get(ans_root, "answers")
+        choice := json_str(ans_obj, "decision")
+        if choice == allow_thread_opt {
+          hook_remember_tool_allowed(poll_arena, run_id, tool_name)
+          print_hook_decision(poll_arena, "allow", "Allowed for thread in Duet")
+          return 0
+        }
+        if choice == "Allow once" {
+          print_hook_decision(poll_arena, "allow", "Approved once in Duet")
+          return 0
+        }
+        print_hook_decision(poll_arena, "deny", "Denied by user in Duet")
+        return 0
+      }
+      if cur.status == "dismissed" {
+        print_hook_decision(poll_arena, "deny", "Dismissed by user in Duet")
+        return 0
+      }
+    }
+    time.sleep(200 * time.Millisecond)
+  }
+  print_hook_decision(arena, "deny", "Approval timed out")
+  return 0
+}
+
 fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {
   base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
   file_path: str = ""
@@ -745,6 +986,7 @@ fn main() i32 {
   if sub == "html-preview" { return cmd_html_preview(arena, program.args[2..]) }
   if sub == "html-render" { return cmd_html_render(arena, program.args[2..]) }
   if sub == "ask" { return cmd_ask(arena, program.args[2..]) }
+  if sub == "hook-approve" { return cmd_hook_approve(arena, program.args[2..]) }
   if sub == "open" { return cmd_open(arena, program.args[2..], port_override) }
 
   eng := init_engine(
