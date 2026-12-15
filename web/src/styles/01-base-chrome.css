@@ -222,8 +222,41 @@ select {
   top: 0;
   left: 0;
   right: 0;
-  height: 8px;
+  height: 10px;
   z-index: 44;
+  cursor: pointer;
+}
+
+.topbar-hover-edge::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  width: 44px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  transform: translate3d(-50%, 0, 0);
+  opacity: 0.72;
+  transition: width 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+
+.topbar-hover-edge.st-running::after {
+  background: rgba(125, 211, 252, 0.55);
+}
+
+.topbar-hover-edge.st-warn::after {
+  background: rgba(251, 191, 36, 0.78);
+}
+
+.topbar-hover-edge:hover::after {
+  width: 68px;
+  background: var(--accent);
+  opacity: 1;
+}
+
+.topbar-hover-edge.is-open::after {
+  opacity: 0;
 }
 
 /* Whisper-Quiet 34px Top Chrome */

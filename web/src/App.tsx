@@ -7455,12 +7455,14 @@ export function App() {
     <div
       class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
     >
-      {/* Top-edge 8px hover trigger when Top Chrome Bar is hidden */}
+      {/* Top-edge hover trigger + subtle edge handle when Top Chrome Bar is hidden */}
       <Show when={topbarHidden()}>
         <div
-          class="topbar-hover-edge"
+          class={`topbar-hover-edge ${topbarPeekOpen() || topbarAnyPopoverOpen() ? "is-open" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
+          title="Hover top edge to peek top bar (Alt+Shift+B)"
           onMouseEnter={openTopbarPeek}
           onMouseLeave={scheduleCloseTopbarPeek}
+          onClick={openTopbarPeek}
         />
       </Show>
 
@@ -8512,8 +8514,9 @@ export function App() {
       >
         {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
         <nav
-          class={`ws-dots-rail ${railPeekOpen() || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""}`}
+          class={`ws-dots-rail ${railPeekOpen() || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
           aria-label="Workspaces"
+          title={railHidden() ? "Hover left edge to peek workspaces (Alt+B · hold Alt)" : undefined}
           onMouseEnter={openRailPeek}
           onMouseLeave={scheduleCloseRailPeek}
         >

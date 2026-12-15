@@ -1464,12 +1464,46 @@
   left: 0;
   top: 0;
   bottom: 0;
-  width: 8px;
+  width: 10px;
   z-index: 35;
+  opacity: 1;
+  cursor: pointer;
+}
+
+.ws-dots-rail.is-hidden::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  width: 3px;
+  height: 44px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  transform: translate3d(0, -50%, 0);
+  opacity: 0.72;
+  transition: height 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+
+.ws-dots-rail.is-hidden.st-running::after {
+  background: rgba(125, 211, 252, 0.55);
+}
+
+.ws-dots-rail.is-hidden.st-warn::after {
+  background: rgba(251, 191, 36, 0.78);
+}
+
+.ws-dots-rail.is-hidden:hover::after {
+  height: 68px;
+  background: var(--accent);
+  opacity: 1;
+}
+
+.ws-dots-rail.is-hidden.peek-open::after {
+  opacity: 0;
 }
 
 .ws-dots-rail.is-hidden .ws-rail-peek {
-  left: 8px;
+  left: 10px;
 }
 
 .ws-dot-hide {
