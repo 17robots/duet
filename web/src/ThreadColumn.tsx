@@ -784,7 +784,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const steps = () => props.detail.steps;
   const events = () => props.detail.events;
 
-  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(8);
+  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(5);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);

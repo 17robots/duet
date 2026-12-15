@@ -141,6 +141,15 @@ export function App() {
   const [activeWorkspace, _setActiveWorkspace] = createSignal<string>(
     savedLayout?.activeWorkspace || "main",
   );
+  // Keep up to 2 most-recently visited workspaces mounted in DOM (hidden via display:none)
+  // so toggling between active workspaces (e.g. Home <-> /dyn or /dyn <-> /duet) is instant (<10ms).
+  const [warmWorkspaces, setWarmWorkspaces] = createSignal<string[]>([
+    savedLayout?.activeWorkspace || "main",
+  ]);
+  // Progressive 2-phase hydration on cold workspace switch: Frame 0 mounts only the focused
+  // column (~3x faster first paint), then Frame 1 hydrates immediate left/right neighbors.
+  const [wsHydrateReady, setWsHydrateReady] = createSignal(true);
+  let wsHydrateRaf: number | null = null;
   const [lastProjectWs, setLastProjectWs] = createSignal<string>(
     savedLayout?.activeWorkspace && savedLayout.activeWorkspace !== HOME_WS
       ? savedLayout.activeWorkspace
@@ -154,6 +163,21 @@ export function App() {
       setLastProjectWs(prev);
     } else if (target && target !== HOME_WS) {
       setLastProjectWs(target);
+    }
+    if (target !== prev) {
+      const wasWarm = warmWorkspaces().includes(target);
+      setWarmWorkspaces((cur) => {
+        if (cur.includes(target)) return cur;
+        return prev && cur.includes(prev) ? [prev, target] : [target];
+      });
+      if (!wasWarm) {
+        setWsHydrateReady(false);
+        if (wsHydrateRaf !== null) cancelAnimationFrame(wsHydrateRaf);
+        wsHydrateRaf = requestAnimationFrame(() => {
+          wsHydrateRaf = null;
+          setWsHydrateReady(true);
+        });
+      }
     }
     _setActiveWorkspace(target);
   };
@@ -374,6 +398,11 @@ export function App() {
         if (!nextWsSet.has(activeWorkspace())) {
           setActiveWorkspace(nextWs.find((w) => w !== HOME_WS) ?? HOME_WS);
         }
+        setWarmWorkspaces((prev) => {
+          const filtered = prev.filter((w) => nextWsSet.has(w));
+          const curAct = activeWorkspace();
+          return filtered.includes(curAct) ? filtered : [...filtered.slice(-1), curAct];
+        });
       }
     } catch {
       // ignore malformed sync frames
@@ -775,7 +804,8 @@ export function App() {
   const ovStripRefs = new Map<string, HTMLDivElement>();
   const ovSlotRefs = new Map<string, HTMLDivElement>();
   let ovContainerRef: HTMLDivElement | undefined;
-  let stripRef: HTMLDivElement | undefined;
+  const stripRefs = new Map<string, HTMLDivElement>();
+  const getActiveStrip = () => stripRefs.get(activeWorkspace());
   let glideRafId: number | null = null;
   let glideSeq = 0;
   let stripScrollRaf: number | null = null;
@@ -1083,8 +1113,9 @@ export function App() {
     const curId = focusedColByWs()[ws];
     const curIdx = curId ? list.findIndex((c) => c.id === curId) : -1;
 
-    if (ws === activeWorkspace() && stripRef) {
-      const stripRect = stripRef.getBoundingClientRect();
+    const activeStrip = getActiveStrip();
+    if (ws === activeWorkspace() && activeStrip) {
+      const stripRect = activeStrip.getBoundingClientRect();
       if (stripRect.width > 0) {
         if (curIdx >= 0) {
           const curEl = colElementRefs.get(list[curIdx].id);
@@ -1127,46 +1158,71 @@ export function App() {
 
   // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
   // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
+  // Also preserves hydrated columns for the 1 hidden keep-alive workspace so switching back is instant.
   const hydratedColIds = createMemo<Set<string>>(
     () => {
       void stripScrollTick();
       const cols = activeColumns();
       const out = new Set<string>();
-      if (cols.length <= 4) {
-        for (const c of cols) out.add(c.id);
-        return out;
-      }
-      const fId = focusedColId();
-      const fIdx = Math.max(
-        0,
-        cols.findIndex((c) => c.id === fId),
-      );
-      // Keep DOM lean (focused + immediate neighbors, max 4 mounted panes) while MAX_CACHED_RUN_DETAILS=32
-      // + hover prefetch keep thread details warm in JS heap for instant 0ms switches.
-      for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
-        out.add(cols[i].id);
-      }
-      const container = stripRef;
-      if (container && container.clientWidth > 0) {
-        const viewW = container.clientWidth;
-        const scrollLeft = container.scrollLeft;
-        const margin = Math.max(320, viewW * 0.4);
-        const minX = scrollLeft - margin;
-        const maxX = scrollLeft + viewW + margin;
-        const center = scrollLeft + viewW / 2;
-        const near: Array<{ id: string; dist: number }> = [];
-        for (const c of cols) {
-          const el = colElementRefs.get(c.id);
-          if (!el) continue;
-          const left = el.offsetLeft;
-          const right = left + el.offsetWidth;
-          if (right >= minX && left <= maxX) {
-            near.push({ id: c.id, dist: Math.abs((left + right) / 2 - center) });
+      const ready = wsHydrateReady();
+
+      // 1. Active workspace columns
+      if (cols.length > 0) {
+        const fId = focusedColId();
+        const fIdx = Math.max(
+          0,
+          cols.findIndex((c) => c.id === fId),
+        );
+        if (!ready) {
+          // Frame 0 of cold workspace jump: mount ONLY focused column first for ~3x faster paint
+          if (cols[fIdx]) out.add(cols[fIdx].id);
+        } else if (cols.length <= 4) {
+          for (const c of cols) out.add(c.id);
+        } else {
+          for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
+            out.add(cols[i].id);
+          }
+          const container = getActiveStrip();
+          if (container && container.clientWidth > 0) {
+            const viewW = container.clientWidth;
+            const scrollLeft = container.scrollLeft;
+            const margin = Math.max(320, viewW * 0.4);
+            const minX = scrollLeft - margin;
+            const maxX = scrollLeft + viewW + margin;
+            const center = scrollLeft + viewW / 2;
+            const near: Array<{ id: string; dist: number }> = [];
+            for (const c of cols) {
+              const el = colElementRefs.get(c.id);
+              if (!el) continue;
+              const left = el.offsetLeft;
+              const right = left + el.offsetWidth;
+              if (right >= minX && left <= maxX) {
+                near.push({ id: c.id, dist: Math.abs((left + right) / 2 - center) });
+              }
+            }
+            near.sort((a, b) => a.dist - b.dist);
+            for (const item of near.slice(0, 4)) {
+              out.add(item.id);
+            }
           }
         }
-        near.sort((a, b) => a.dist - b.dist);
-        for (const item of near.slice(0, 4)) {
-          out.add(item.id);
+      }
+
+      // 2. Hidden keep-alive workspace (at most 1): preserve its focused + neighbor columns so
+      // toggling back doesn't destroy and recreate thousands of DOM nodes.
+      const curWs = activeWorkspace();
+      const fMap = focusedColByWs();
+      for (const w of warmWorkspaces()) {
+        if (w === curWs) continue;
+        const wCols = columnsForWorkspace(w);
+        if (wCols.length === 0) continue;
+        const wfId = fMap[w] ?? wCols[wCols.length - 1]?.id ?? "";
+        const wfIdx = Math.max(
+          0,
+          wCols.findIndex((c) => c.id === wfId),
+        );
+        for (let i = Math.max(0, wfIdx - 1); i <= Math.min(wCols.length - 1, wfIdx + 1); i++) {
+          out.add(wCols[i].id);
         }
       }
       return out;
@@ -1280,7 +1336,7 @@ export function App() {
     const runGlide = (attempt = 0) => {
       if (token !== glideSeq) return;
       const el = colElementRefs.get(colId);
-      const container = stripRef;
+      const container = getActiveStrip();
       if (
         !container ||
         !container.isConnected ||
@@ -1605,6 +1661,7 @@ export function App() {
       : [...removedWorkspaces(), ws];
     setRemovedWorkspaces(nextRemoved);
     setWorkspaces(nextList);
+    setWarmWorkspaces((prev) => prev.filter((w) => w !== ws));
     setColumnsByWs((prev) => {
       const next = { ...prev };
       delete next[ws];
@@ -4640,18 +4697,56 @@ export function App() {
     },
   );
 
+  // Quietly prefetch the focused thread of adjacent workspaces (above & below) 160ms after
+  // landing on a workspace so Alt+J / Alt+K always hits a warm in-memory detailsMap.
+  createEffect(
+    () => [activeWorkspace(), visibleWorkspaces()] as const,
+    ([curWs, list]) => {
+      const idx = list.indexOf(curWs);
+      if (idx < 0) return;
+      const timer = window.setTimeout(() => {
+        if (document.hidden) return;
+        const neighbors = [list[idx - 1], list[idx + 1]].filter((w): w is string => Boolean(w));
+        const curDetails = detailsMap();
+        for (const nWs of neighbors) {
+          const cols = columnsForWorkspace(nWs);
+          if (cols.length === 0) continue;
+          const fid = focusedColByWs()[nWs] ?? cols[cols.length - 1]?.id;
+          const fcol = cols.find((c) => c.id === fid) ?? cols[cols.length - 1];
+          if (!fcol || fcol.collapsed) continue;
+          const rid = fcol.runIds[fcol.activePane] ?? fcol.runIds[0];
+          if (rid && !isVirtualPaneId(rid) && !curDetails[rid]) {
+            void ensureRunDetail(rid, false);
+          }
+        }
+      }, 160);
+      return () => window.clearTimeout(timer);
+    },
+  );
+
   const switchWorkspaceByDelta = (delta: number) => {
     const list = visibleWorkspaces();
     const cur = list.indexOf(activeWorkspace());
     const nextIdx = Math.max(0, Math.min(list.length - 1, cur + delta));
     const targetWs = list[nextIdx];
+    if (targetWs === activeWorkspace()) return;
     ensureWorkspaceRegistered(targetWs);
-    setActiveWorkspace(targetWs);
-    const cols = columnsByWs()[targetWs] ?? [];
+    const cols = columnsForWorkspace(targetWs);
     const targetColId = focusedColByWs()[targetWs] ?? cols[cols.length - 1]?.id ?? "";
+    if (targetColId) {
+      const tCol = cols.find((c) => c.id === targetColId);
+      if (tCol && !tCol.collapsed) {
+        const rid = tCol.runIds[tCol.activePane] ?? tCol.runIds[0];
+        if (rid && !isVirtualPaneId(rid) && !detailsMap()[rid]) {
+          void ensureRunDetail(rid, false);
+        }
+      }
+    }
+    const wasWarm = warmWorkspaces().includes(targetWs);
+    setActiveWorkspace(targetWs);
     if (overviewMode()) {
       scrollOvToTarget(targetWs, targetColId);
-    } else if (cols.length > 0 && !zenFocusMode() && targetColId) {
+    } else if (cols.length > 0 && !zenFocusMode() && targetColId && !wasWarm) {
       glideToColumn(targetColId, true);
     }
   };
@@ -5869,6 +5964,7 @@ export function App() {
     colIndex: () => number,
     totalCols: () => number,
     isZen = false,
+    isVisibleWs: () => boolean = () => true,
   ) => {
     const isFocusedCol = () => isZen || (activeWorkspace() === ws() && focusedColId() === col().id);
     const activeIdx = () =>
@@ -6814,9 +6910,9 @@ export function App() {
                     detail={detail()}
                     providers={pickerProviders()}
                     workflows={workflows()}
-                    focused={isFocusedPane()}
+                    focused={isFocusedPane() && isVisibleWs()}
                     zenFocused={isZen}
-                    overviewMode={overviewMode()}
+                    overviewMode={overviewMode() || !isVisibleWs()}
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
                     isLiveMirror={col().id.startsWith("live-")}
@@ -6830,7 +6926,8 @@ export function App() {
                     }
                     canConsumeRight={colIndex() < totalCols() - 1}
                     nowMs={
-                      detail().run.status === "running" || detail().run.status === "rate_limited"
+                      isVisibleWs() &&
+                      (detail().run.status === "running" || detail().run.status === "rate_limited")
                         ? nowMs()
                         : 0
                     }
@@ -8909,30 +9006,45 @@ export function App() {
                 );
               }}
             </Show>
+            <For each={warmWorkspaces()} keyed={(w) => w}>
+              {(stripWs) => {
+                const isWsActive = () => activeWorkspace() === stripWs();
+                const wsCols = () => columnsForWorkspace(stripWs());
+                const wsFocusedId = () => {
+                  const cols = wsCols();
+                  const saved = focusedColByWs()[stripWs()];
+                  if (saved && cols.some((c) => c.id === saved)) return saved;
+                  return cols[cols.length - 1]?.id ?? "";
+                };
+                return (
             <div
-              class="niri-strip"
+              class={isWsActive() ? "niri-strip" : "niri-strip-warm"}
               data-ws-dir={wsEnterDir() || undefined}
-              ref={(el) => (stripRef = el)}
+              ref={(el) => stripRefs.set(stripWs(), el)}
               onScroll={() => {
-                if (glideRafId === null) scheduleStripHydrate();
+                if (isWsActive() && glideRafId === null) scheduleStripHydrate();
               }}
-              onWheel={() => cancelStripGlide()}
-              onTouchStart={() => cancelStripGlide()}
+              onWheel={() => {
+                if (isWsActive()) cancelStripGlide();
+              }}
+              onTouchStart={() => {
+                if (isWsActive()) cancelStripGlide();
+              }}
             >
               <For
-                each={activeColumns()}
+                each={wsCols()}
                 keyed={(c) => c.id}
                 fallback={
-                  <Show when={initialBootDone()}>
+                  <Show when={initialBootDone() && isWsActive()}>
                   <Show
-                    when={isHomeWorkspace(activeWorkspace())}
+                    when={isHomeWorkspace(stripWs())}
                     fallback={
                       <div class="strip-empty">
                         <button
                           type="button"
                           class="send-btn primary"
                           style="height: 36px; padding: 0 18px;"
-                          onClick={() => spawnDraftColumn("quick")}
+                          onClick={() => spawnDraftColumn("quick", stripWs())}
                         >
                           + Start a Thread
                         </button>
@@ -9217,7 +9329,7 @@ export function App() {
                 }
               >
                 {(col, idx) => {
-                  const isFocused = () => focusedColId() === col().id;
+                  const isFocused = () => wsFocusedId() === col().id;
                   const isCollapsed = () => Boolean(col().collapsed);
                   const spineInfo = () => {
                     const activeId = col().runIds[col().activePane] ?? col().runIds[0];
@@ -9231,8 +9343,8 @@ export function App() {
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
-                      class={`niri-col ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""}`}
-                      onMouseDown={() => focusColumn(col().id, activeWorkspace())}
+                      class={`${isWsActive() ? "niri-col" : "niri-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""}`}
+                      onMouseDown={() => focusColumn(col().id, stripWs())}
                       onDragOver={(e) => {
                         if (!stripDragColId() || stripDragColId() === col().id) return;
                         e.preventDefault();
@@ -9247,7 +9359,7 @@ export function App() {
                         const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
                         setStripDragColId(null);
                         setStripDropTargetId(null);
-                        if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
+                        if (fromId) reorderColumnByDrop(fromId, col().id, stripWs());
                       }}
                     >
                       <Show
@@ -9272,7 +9384,7 @@ export function App() {
                               title={`Expand "${spineInfo().label}" (${formatChord(keybinds().toggleCollapse)})`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                toggleCollapseColumn(col().id, activeWorkspace());
+                                toggleCollapseColumn(col().id, stripWs());
                               }}
                             >
                               <span
@@ -9298,7 +9410,7 @@ export function App() {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const activeId = col().runIds[col().activePane] ?? col().runIds[0];
-                                if (activeId) minimizeThreadToDock(activeId, activeWorkspace());
+                                if (activeId) minimizeThreadToDock(activeId, stripWs());
                               }}
                             >
                               ↓
@@ -9308,9 +9420,11 @@ export function App() {
                       >
                         {renderColumnInner(
                           col,
-                          activeWorkspace,
+                          stripWs,
                           idx,
-                          () => activeColumns().length,
+                          () => wsCols().length,
+                          false,
+                          isWsActive,
                         )}
                       </Show>
                     </div>
@@ -9323,7 +9437,7 @@ export function App() {
                   type="button"
                   class="niri-tail-add"
                   title="New chat (Alt+N)"
-                  onClick={() => spawnDraftColumn("quick")}
+                  onClick={() => spawnDraftColumn("quick", stripWs())}
                 >
                   +
                 </button>
@@ -9331,12 +9445,15 @@ export function App() {
                   type="button"
                   class="niri-tail-add term"
                   title="New terminal (Alt+T)"
-                  onClick={() => void spawnTerminalColumn()}
+                  onClick={() => void spawnTerminalColumn(stripWs())}
                 >
                   &gt;_
                 </button>
               </div>
             </div>
+                );
+              }}
+            </For>
             </div>
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}
