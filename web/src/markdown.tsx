@@ -3,6 +3,7 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api } from "./api";
 import { HtmlRenderCard } from "./HtmlRenderCard";
+import { type PrReference, openInExternalBrowser, parsePrUrl } from "./PrCard";
 import { PromptInputCard, parsePromptSpec } from "./PromptInputCard";
 import type { LabRunResponse } from "./types";
 
@@ -630,6 +631,7 @@ export function RichText(props: {
   mono?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenThreadRef?: (threadRef: string) => void;
+  onOpenPr?: (pr: PrReference) => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void;
@@ -667,6 +669,23 @@ export function RichText(props: {
       e.preventDefault();
       e.stopPropagation();
       props.onPreviewImage(img.getAttribute("data-full-src") || img.src, img.alt || "Image");
+      return;
+    }
+    const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
+    if (anchor) {
+      const href = (anchor.getAttribute("href") || "").trim();
+      if (href.startsWith("http://") || href.startsWith("https://")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && props.onOpenPr) {
+          const pr = parsePrUrl(href);
+          if (pr) {
+            props.onOpenPr(pr);
+            return;
+          }
+        }
+        openInExternalBrowser(href);
+      }
     }
   };
   return (

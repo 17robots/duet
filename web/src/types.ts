@@ -681,6 +681,47 @@ export interface VcsPrCreateResponse {
   error: string;
 }
 
+export interface PrInspectResponse {
+  ok: boolean;
+  number: string;
+  repo: string;
+  title: string;
+  body: string;
+  state: string;
+  is_draft: boolean;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  url: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  review_decision: string;
+  mergeable: string;
+  updated_at: string;
+  checks: PrCheckItem[];
+  checks_pass: number;
+  checks_fail: number;
+  checks_pending: number;
+  failed_logs: string;
+  diff: string;
+  error: string;
+}
+
+export interface PrActionResponse {
+  ok: boolean;
+  message: string;
+  url: string;
+  error: string;
+}
+
+export interface OpenUrlResponse {
+  ok: boolean;
+  opener: string;
+  url: string;
+  error: string;
+}
+
 export interface HandoffRunResponse {
   ok: boolean;
   mode: string;

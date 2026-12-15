@@ -684,3 +684,14 @@ fn test_incremental_sync_and_compact_subagents() {
   listed := list_run_prompts_db(eng, arena, parent_id)
   testing.expect(listed.len == 1 && bytes.equal(listed[0].status, "answered") && bytes.equal(listed[0].response_json, `{"answers":{"q1":"1"}}`), "answered T3 prompt should persist answers")
 }
+
+fn test_pr_inspect_helpers() {
+  testing.expect(bytes.equal(extract_github_pr_repo("https://github.com/17robots/duet/pull/42"), "17robots/duet"), "should parse owner/repo from PR URL")
+  testing.expect(bytes.equal(extract_github_pr_repo("https://github.com/17robots/dyn/pull/108/files"), "17robots/dyn"), "should parse owner/repo with trailing subpath")
+  testing.expect(bytes.equal(extract_github_pr_repo("not-a-url"), ""), "non-github url should return empty repo")
+  testing.expect(bytes.equal(extract_actions_run_id("https://github.com/17robots/duet/actions/runs/987654321/job/111"), "987654321"), "should extract workflow run id from check link")
+  testing.expect(bytes.equal(classify_check_bucket("COMPLETED", "SUCCESS", ""), "pass"), "SUCCESS conclusion -> pass")
+  testing.expect(bytes.equal(classify_check_bucket("COMPLETED", "FAILURE", ""), "fail"), "FAILURE conclusion -> fail")
+  testing.expect(bytes.equal(classify_check_bucket("IN_PROGRESS", "", ""), "pending"), "IN_PROGRESS -> pending")
+  testing.expect(bytes.equal(classify_check_bucket("COMPLETED", "SKIPPED", ""), "skipping"), "SKIPPED -> skipping")
+}

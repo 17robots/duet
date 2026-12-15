@@ -42,9 +42,12 @@ import type {
   LabRunResponse,
   LinkedRemoteHost,
   MergeWorktreeResponse,
+  OpenUrlResponse,
   PairRemoteHostResponse,
+  PrActionResponse,
   PrChecksResponse,
   PrDetailResponse,
+  PrInspectResponse,
   PrListResponse,
   PrRerunResponse,
   PrViewedFilesResponse,
@@ -410,7 +413,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ cwd, message }),
     }),
-  vcsPrCreate: (payload: { cwd: string; title: string; body?: string; draft?: boolean; base?: string }) =>
+  vcsPrCreate: (payload: {
+    cwd: string;
+    title: string;
+    body?: string;
+    draft?: boolean;
+    base?: string;
+    run_id?: string;
+    step_id?: string;
+  }) =>
     jsonFetch<VcsPrCreateResponse>("/api/vcs/pr-create", {
       method: "POST",
       body: JSON.stringify({
@@ -419,6 +430,8 @@ export const api = {
         body: payload.body ?? "",
         draft: payload.draft ?? false,
         base: payload.base ?? "",
+        run_id: payload.run_id ?? "",
+        step_id: payload.step_id ?? "",
       }),
     }),
   handoffRun: (id: string, connectionId: string) =>
@@ -534,6 +547,53 @@ export const api = {
       `/api/prs/${encodeURIComponent(number)}/rerun?dir=${encodeURIComponent(dir)}`,
       { method: "POST", body: "{}" },
     ),
+  prInspect: (opts: { url?: string; number?: string; dir?: string; diff?: boolean; logs?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts.url) qs.set("url", opts.url);
+    if (opts.number) qs.set("number", opts.number);
+    if (opts.dir) qs.set("dir", opts.dir);
+    if (opts.diff) qs.set("diff", "1");
+    if (opts.logs) qs.set("logs", "1");
+    return jsonFetch<PrInspectResponse>(`/api/prs/inspect?${qs.toString()}`);
+  },
+  prMerge: (payload: { url?: string; number?: string; dir?: string; method?: "squash" | "merge" | "rebase"; delete_branch?: boolean }) =>
+    jsonFetch<PrActionResponse>("/api/prs/merge", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: payload.method ?? "squash",
+        delete_branch: payload.delete_branch ?? false,
+      }),
+    }),
+  prReady: (payload: { url?: string; number?: string; dir?: string }) =>
+    jsonFetch<PrActionResponse>("/api/prs/ready", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: "",
+        delete_branch: false,
+      }),
+    }),
+  prRerunByTarget: (payload: { url?: string; number?: string; dir?: string }) =>
+    jsonFetch<PrActionResponse>("/api/prs/rerun", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: "",
+        delete_branch: false,
+      }),
+    }),
+  openExternalUrl: (url: string) =>
+    jsonFetch<OpenUrlResponse>("/api/open-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
   htmlPreview: (payload: { path?: string; html?: string; width?: number; appearance?: "dark" | "light" }) =>
     jsonFetch<HtmlPreviewResponse>("/api/html/preview", {
       method: "POST",

@@ -851,6 +851,84 @@ fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *S
   try send_json_value<PrRerunResponse>(response, st, res)
 }
 
+fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  url_buf: [512]u8
+  num_buf: [64]u8
+  diff_buf: [16]u8
+  logs_buf: [16]u8
+  dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+  pr_url := bytes.trim(http.query_or(request, "url", url_buf[..], "") catch "")
+  pr_num := bytes.trim(http.query_or(request, "number", num_buf[..], "") catch "")
+  diff_q := bytes.trim(http.query_or(request, "diff", diff_buf[..], "") catch "")
+  logs_q := bytes.trim(http.query_or(request, "logs", logs_buf[..], "") catch "")
+  target := pr_url
+  if target.len == 0 { target = pr_num }
+  include_diff := bytes.equal(diff_q, "1") || bytes.equal(diff_q, "true")
+  include_logs := bytes.equal(logs_q, "1") || bytes.equal(logs_q, "true")
+  res := inspect_github_pr(arena, dir, target, include_diff, include_logs)
+  try send_json_value<PrInspectResponse>(response, 200, res)
+}
+
+fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := merge_github_pr(arena, &req)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<PrActionResponse>(response, st, res)
+}
+
+fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := ready_github_pr(arena, &req)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<PrActionResponse>(response, st, res)
+}
+
+fn api_prs_rerun_target(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<PrActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := rerun_github_pr_checks_by_target(arena, &req)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<PrActionResponse>(response, st, res)
+}
+
+fn api_open_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  _ = app
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal<OpenUrlRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid JSON payload")
+    return
+  }
+  res := open_url_external(arena, req.url)
+  st: u16 = 200
+  if !res.ok { st = 400 }
+  try send_json_value<OpenUrlResponse>(response, st, res)
+}
+
 fn api_issues_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -2932,6 +3010,18 @@ fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app
     return
   }
   res := run_vcs_pr_create(arena, &req)
+  if res.ok && bytes.trim(req.run_id).len > 0 && res.url.len > 0 {
+    ev_obj := PrOpenedEventPayload{
+      url: res.url,
+      title: bytes.trim(req.title),
+      draft: req.draft,
+    }
+    empty_b: []u8
+    raw_payload := json.marshal<PrOpenedEventPayload>(arena, ev_obj) catch { break empty_b }
+    payload: []const u8 = raw_payload
+    if payload.len == 0 { payload = res.url }
+    emit_event(app.eng, bytes.trim(req.run_id), bytes.trim(req.step_id), "pr_opened", payload)
+  }
   status: u16 = 200
   if !res.ok { status = 400 }
   try send_json_value<VcsPrCreateResponse>(response, status, res)
@@ -3433,7 +3523,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [150]http.Route<ServerApp> = [
+  routes: [155]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3533,12 +3623,17 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
     http.post<ServerApp>("/api/notify", api_desktop_notify),
     http.post<ServerApp>("/api/open-dir", api_open_dir),
+    http.post<ServerApp>("/api/open-url", api_open_url),
     http.get<ServerApp>("/api/memory", api_memory_get),
     http.put<ServerApp>("/api/memory", api_memory_upsert),
     http.get<ServerApp>("/api/workspaces", api_workspaces_list),
     http.post<ServerApp>("/api/ui/open-pane", api_ui_open_pane),
     http.post<ServerApp>("/api/ui/theme-bg", api_ui_theme_bg),
     http.get<ServerApp>("/api/prs", api_prs_list),
+    http.get<ServerApp>("/api/prs/inspect", api_prs_inspect),
+    http.post<ServerApp>("/api/prs/merge", api_prs_merge),
+    http.post<ServerApp>("/api/prs/ready", api_prs_ready),
+    http.post<ServerApp>("/api/prs/rerun", api_prs_rerun_target),
     http.get<ServerApp>("/api/prs/:number", api_prs_detail),
     http.post<ServerApp>("/api/uploads", api_upload_create),
     http.get<ServerApp>("/api/uploads/:name", api_upload_serve),

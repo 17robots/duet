@@ -5,6 +5,18 @@ import { HtmlRenderCard } from "./HtmlRenderCard";
 import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
+import {
+  InlinePrCard,
+  type PrReference,
+  extractPrReferences,
+  getCachedPr,
+  openInExternalBrowser,
+  parsePrUrl,
+  prCacheKey,
+  prChecksSummary,
+  prStateKind,
+} from "./PrCard";
+import { PrPeekDrawer } from "./PrPeekDrawer";
 import { PromptInputCard } from "./PromptInputCard";
 import {
   type BuiltinSlashCommand,
@@ -888,10 +900,107 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
   const [shipCommitMsg, setShipCommitMsg] = createSignal("");
   const [shipPrTitle, setShipPrTitle] = createSignal("");
+  const [shipPrBody, setShipPrBody] = createSignal("");
+  const [shipPrBase, setShipPrBase] = createSignal("");
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+  const [peekingPr, setPeekingPr] = createSignal<PrReference | null>(null);
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
+
+  const togglePeekPr = (pr: PrReference) => {
+    setPeekingPr((cur) => (cur && prCacheKey(cur) === prCacheKey(pr) ? null : pr));
+  };
+
+  // Detect GitHub Pull Requests opened or linked in chat turns / events
+  const prsByStep = createMemo(() => {
+    const byStep = new Map<string, PrReference[]>();
+    const orphans: PrReference[] = [];
+    const all: PrReference[] = [];
+    const seenAll = new Set<string>();
+    const list = steps();
+    const stepIds = new Set(list.map((s) => s.step_id));
+    const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
+
+    const addPr = (stepId: string, ref: PrReference) => {
+      const k = prCacheKey(ref);
+      const targetStep = stepId && stepIds.has(stepId) ? stepId : lastStepId;
+      if (targetStep) {
+        const arr = byStep.get(targetStep) ?? [];
+        if (!arr.some((x) => prCacheKey(x) === k)) {
+          arr.push(ref);
+          byStep.set(targetStep, arr);
+        }
+      } else if (!orphans.some((x) => prCacheKey(x) === k)) {
+        orphans.push(ref);
+      }
+      if (!seenAll.has(k)) {
+        seenAll.add(k);
+        all.push(ref);
+      }
+    };
+
+    // 1. Explicit pr_opened events persisted by Duet Ship
+    for (const ev of events()) {
+      if (ev.kind === "pr_opened" && ev.text) {
+        try {
+          const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
+          if (parsed?.url) {
+            const ref = parsePrUrl(parsed.url);
+            if (ref) {
+              addPr(ev.step_id, {
+                ...ref,
+                titleHint: parsed.title || undefined,
+                draftHint: Boolean(parsed.draft),
+              });
+              continue;
+            }
+          }
+        } catch {
+          /* fall back to raw URL parse */
+        }
+        const ref = parsePrUrl(ev.text);
+        if (ref) addPr(ev.step_id, ref);
+      } else if (
+        (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") &&
+        ev.text &&
+        ev.text.includes("github.com/") &&
+        ev.text.includes("/pull/")
+      ) {
+        for (const ref of extractPrReferences(ev.text)) {
+          addPr(ev.step_id, ref);
+        }
+      }
+    }
+
+    // 2. GitHub PR URLs mentioned in assistant turn outputs
+    for (const st of list) {
+      if (st.output && st.output.includes("github.com/") && st.output.includes("/pull/")) {
+        for (const ref of extractPrReferences(st.output)) {
+          addPr(st.step_id, ref);
+        }
+      }
+    }
+
+    return { byStep, orphans, all };
+  });
+
+  const primaryThreadPr = createMemo<PrReference | null>(() => {
+    const st = shipStatus();
+    if (st?.pr_url) {
+      const parsed = parsePrUrl(st.pr_url);
+      if (parsed) {
+        return { ...parsed, titleHint: st.pr_title || undefined };
+      }
+    }
+    const all = prsByStep().all;
+    return all.length > 0 ? all[all.length - 1] : null;
+  });
+
+  const primaryPrInfo = createMemo(() => {
+    const pr = primaryThreadPr();
+    return pr ? getCachedPr(prCacheKey(pr)) : null;
+  });
 
   let streamRef: HTMLDivElement | undefined;
   let streamInnerRef: HTMLDivElement | undefined;
@@ -1638,6 +1747,16 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
   };
 
+  const fillPrDescriptionFromThread = () => {
+    const lastOut = latestOutputText().trim();
+    if (!lastOut) {
+      setShipPrBody(`## Summary\n\n- ${displayTitle()}\n`);
+      return;
+    }
+    const clipped = lastOut.length > 1600 ? `${lastOut.slice(0, 1600).trimEnd()}\n…` : lastOut;
+    setShipPrBody(`## Summary\n\n${clipped}`);
+  };
+
   const submitShipCommit = async () => {
     const msg = shipCommitMsg().trim();
     if (!msg) return;
@@ -1667,14 +1786,26 @@ export function ThreadPane(props: ThreadPaneProps) {
     setShipMsg(null);
     try {
       const dir = run().worktree_path || run().cwd || ".";
+      const list = steps();
+      const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
       const res = await api.vcsPrCreate({
         cwd: dir,
         title,
-        body: "",
+        body: shipPrBody().trim(),
         draft: shipPrDraft(),
+        base: shipPrBase().trim(),
+        run_id: run().id,
+        step_id: lastStepId,
       });
       if (res.ok) {
         setShipMsg({ ok: true, text: "Pull Request created", url: res.url });
+        setShipPrBody("");
+        props.onNotify?.("Pull Request created");
+        const parsed = res.url ? parsePrUrl(res.url) : null;
+        if (parsed) {
+          setShipOpen(false);
+          setPeekingPr({ ...parsed, titleHint: title, draftHint: shipPrDraft() });
+        }
         setShipStatus(await api.vcsShipStatus(dir));
       } else {
         setShipMsg({ ok: false, text: res.error || "Failed creating PR" });
@@ -2279,6 +2410,52 @@ export function ThreadPane(props: ThreadPaneProps) {
               >
                 ■ Stop
               </button>
+            </Show>
+
+            {/* T3-style Header PR Pill (peeks PR + checks in side drawer, or opens Create PR panel) */}
+            <Show
+              when={primaryThreadPr()}
+              fallback={
+                <Show when={!props.projectFree && !props.sideOf}>
+                  <button
+                    type="button"
+                    class={`icon-btn pr-header-btn ${shipOpen() ? "active" : ""}`}
+                    title="Commit or open a GitHub Pull Request (/ship)"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (shipOpen()) setShipOpen(false);
+                      else void openShipDrawer();
+                    }}
+                  >
+                    <IconGitPr size={12} />
+                    <span>PR</span>
+                  </button>
+                </Show>
+              }
+            >
+              {(pr) => {
+                const stKind = () => prStateKind(primaryPrInfo(), pr().draftHint);
+                const chk = () => prChecksSummary(primaryPrInfo());
+                const isPeeking = () =>
+                  Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()));
+                return (
+                  <button
+                    type="button"
+                    class={`icon-btn pr-header-pill st-${stKind()} ${isPeeking() ? "active" : ""}`}
+                    title={`Peek PR #${pr().number} & CI checks`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      togglePeekPr(pr());
+                    }}
+                  >
+                    <IconGitPr size={12} />
+                    <span>#{pr().number}</span>
+                    <Show when={chk().tone !== "none"}>
+                      <span class={`pr-chk-dot tone-${chk().tone}`} />
+                    </Show>
+                  </button>
+                );
+              }}
             </Show>
 
             {/* One-click Settle Popover */}
@@ -2898,66 +3075,53 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Inline Ship Drawer (Commit / Describe / Pull Request + Live CI Checks) */}
+      {/* Polished T3-style Open Pull Request / Ship Panel */}
       <Show when={shipOpen() && !props.overviewMode}>
-        <div class="ship-drawer">
+        <div class="ship-drawer pr-create-panel" onMouseDown={(e) => e.stopPropagation()}>
           <div class="ship-drawer-head">
             <div class="ship-head-left">
-              <IconGitPr size={13} />
-              <strong>Ship</strong>
+              <span class="pr-inline-icon compact st-open" aria-hidden="true">
+                <IconGitPr size={13} />
+              </span>
+              <strong>{shipStatus()?.pr_number ? "Pull Request" : "Open Pull Request"}</strong>
               <Show when={shipStatus()?.branch}>
-                <span class="tp-tag">{shipStatus()!.branch}</span>
+                <span class="pr-branch-pill">
+                  <span class="pr-branch-head">{shipStatus()!.branch}</span>
+                  <span class="pr-branch-arrow">→</span>
+                  <span class="pr-branch-base">{shipPrBase().trim() || "default"}</span>
+                </span>
               </Show>
               <Show when={shipStatus()?.has_changes}>
                 <span class="conn-badge warn">
-                  {shipStatus()!.changed_count} changed
+                  {shipStatus()!.changed_count} uncommitted
                 </span>
               </Show>
-              <Show when={shipStatus()?.pr_number}>
-                <a
-                  class="conn-badge ok ship-pr-link"
-                  href={shipStatus()!.pr_url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  PR #{shipStatus()!.pr_number} ↗
-                </a>
-              </Show>
             </div>
-            <button type="button" class="icon-btn" onClick={() => setShipOpen(false)}>
-              ×
-            </button>
+            <div class="pr-create-head-actions">
+              <button
+                type="button"
+                class="icon-btn"
+                title="Refresh git & PR status"
+                disabled={shipBusy()}
+                onClick={() => void openShipDrawer()}
+              >
+                ↻
+              </button>
+              <button type="button" class="icon-btn" onClick={() => setShipOpen(false)}>
+                ×
+              </button>
+            </div>
           </div>
 
-          <Show when={(shipStatus()?.checks?.length ?? 0) > 0}>
-            <div class="ship-checks-row">
-              <For each={shipStatus()!.checks.slice(0, 6)}>
-                {(chk) => {
-                  const ok = () =>
-                    chk.conclusion === "SUCCESS" || chk.status === "SUCCESS";
-                  const bad = () =>
-                    chk.conclusion === "FAILURE" ||
-                    chk.conclusion === "ERROR" ||
-                    chk.status === "FAILURE";
-                  return (
-                    <span class={`conn-badge ${ok() ? "ok" : bad() ? "err" : "warn"}`}>
-                      {ok() ? "✓" : bad() ? "✕" : "⋯"} {chk.name || "check"}
-                    </span>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
-
           <Show when={shipStatus()?.has_changes}>
-            <div class="ship-row">
+            <div class="ship-row pr-commit-strip">
               <input
                 class="settings-path-input slim"
                 type="text"
                 placeholder={
                   shipStatus()?.vcs_kind === "jj"
                     ? "Describe jj change & start new…"
-                    : "Commit message (stages all changes)…"
+                    : "Commit message (stages all changes before opening PR)…"
                 }
                 value={shipCommitMsg()}
                 onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
@@ -2978,7 +3142,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
               <button
                 type="button"
-                class="primary-btn"
+                class="mini-btn accent"
                 disabled={shipBusy() || !shipCommitMsg().trim()}
                 onClick={() => void submitShipCommit()}
               >
@@ -2987,32 +3151,89 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
-          <Show when={!shipStatus()?.pr_number}>
-            <div class="ship-row">
-              <input
-                class="settings-path-input slim"
-                type="text"
-                placeholder="Pull Request title…"
-                value={shipPrTitle()}
-                onInput={(e) => setShipPrTitle(e.currentTarget.value)}
-              />
-              <label class="settle-check-row compact">
-                <input
-                  type="checkbox"
-                  checked={shipPrDraft()}
-                  onChange={(e) => setShipPrDraft(e.currentTarget.checked)}
+          <Show
+            when={shipStatus()?.pr_url ? parsePrUrl(shipStatus()!.pr_url) : null}
+            fallback={
+              <div class="pr-create-form">
+                <div class="pr-create-title-row">
+                  <input
+                    class="settings-path-input pr-title-input"
+                    type="text"
+                    placeholder="Pull Request title…"
+                    value={shipPrTitle()}
+                    onInput={(e) => setShipPrTitle(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        e.preventDefault();
+                        void submitShipPr();
+                      }
+                    }}
+                  />
+                  <input
+                    class="settings-path-input pr-base-input"
+                    type="text"
+                    placeholder="Base (default)"
+                    title="Optional target base branch (defaults to repository default branch)"
+                    value={shipPrBase()}
+                    onInput={(e) => setShipPrBase(e.currentTarget.value)}
+                  />
+                </div>
+                <textarea
+                  class="pr-body-textarea"
+                  rows={3}
+                  placeholder="Optional description (Markdown supported)…"
+                  value={shipPrBody()}
+                  onInput={(e) => setShipPrBody(e.currentTarget.value)}
                 />
-                <span>Draft</span>
-              </label>
-              <button
-                type="button"
-                class="mini-btn"
-                disabled={shipBusy() || !shipPrTitle().trim()}
-                onClick={() => void submitShipPr()}
-              >
-                Open PR ↗
-              </button>
-            </div>
+                <div class="pr-create-footer">
+                  <div class="pr-create-footer-left">
+                    <button
+                      type="button"
+                      class={`pr-draft-toggle ${shipPrDraft() ? "active" : ""}`}
+                      onClick={() => setShipPrDraft((v) => !v)}
+                    >
+                      <span class="pr-draft-dot" />
+                      <span>Draft PR</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      title="Pre-fill description from this thread's latest response"
+                      onClick={fillPrDescriptionFromThread}
+                    >
+                      ✦ Fill from thread
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    disabled={shipBusy() || !shipPrTitle().trim()}
+                    onClick={() => void submitShipPr()}
+                  >
+                    <IconGitPr size={12} />
+                    <span>
+                      {shipBusy()
+                        ? "Creating PR…"
+                        : shipPrDraft()
+                          ? "Create Draft PR"
+                          : "Create Pull Request"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            }
+          >
+            {(existingPr) => (
+              <InlinePrCard
+                pr={{ ...existingPr(), titleHint: shipStatus()?.pr_title || undefined }}
+                dir={run().worktree_path || run().cwd || "."}
+                active={Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(existingPr()))}
+                onPeek={(pr) => {
+                  setShipOpen(false);
+                  togglePeekPr(pr);
+                }}
+              />
+            )}
           </Show>
 
           <Show when={shipMsg()}>
@@ -3020,9 +3241,13 @@ export function ThreadPane(props: ThreadPaneProps) {
               <div class={`ship-feedback ${m().ok ? "ok" : "err"}`}>
                 <span>{m().text}</span>
                 <Show when={m().url}>
-                  <a href={m().url} target="_blank" rel="noreferrer">
-                    {m().url} ↗
-                  </a>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => openInExternalBrowser(m().url!)}
+                  >
+                    Open in Browser ↗
+                  </button>
                 </Show>
               </div>
             )}
@@ -3438,6 +3663,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             }
                             props.onOpenThreadRef?.(refId);
                           }}
+                          onOpenPr={togglePeekPr}
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
                           onSubmitInlinePrompt={(formatted) => {
@@ -3570,6 +3796,27 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
+                  {/* Inline Pull Request cards opened or linked in this turn */}
+                  <Show when={(prsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <div class="turn-pr-cards">
+                      <For
+                        each={prsByStep().byStep.get(step().step_id) ?? []}
+                        keyed={(pr) => prCacheKey(pr)}
+                      >
+                        {(pr) => (
+                          <InlinePrCard
+                            pr={pr()}
+                            dir={run().worktree_path || run().cwd || "."}
+                            active={Boolean(
+                              peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
+                            )}
+                            onPeek={togglePeekPr}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
                   <Show when={step().diff_snapshot}>
                     <TurnDiffDisclosure
                       diff={step().diff_snapshot!}
@@ -3584,6 +3831,22 @@ export function ThreadPane(props: ThreadPaneProps) {
               );
             }}
           </For>
+
+          {/* Orphan / top-level Pull Request cards */}
+          <Show when={prsByStep().orphans.length > 0}>
+            <div class="turn-pr-cards">
+              <For each={prsByStep().orphans} keyed={(pr) => prCacheKey(pr)}>
+                {(pr) => (
+                  <InlinePrCard
+                    pr={pr()}
+                    dir={run().worktree_path || run().cwd || "."}
+                    active={Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()))}
+                    onPeek={togglePeekPr}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
 
           {/* Orphan / top-level HTML renders & active prompts not bound to a specific step */}
           <Show when={htmlRendersByStep().orphans.length > 0}>
@@ -3797,6 +4060,23 @@ export function ThreadPane(props: ThreadPaneProps) {
           >
             {hasUnreadBelow() ? "↓ New reply" : "↓ Latest"}
           </button>
+        </Show>
+
+        {/* T3-style Side Pull Request Peek Drawer (Checks, Overview, Merge, Diff, Open in Browser) */}
+        <Show when={!props.overviewMode ? peekingPr() : null}>
+          {(pr) => (
+            <PrPeekDrawer
+              pr={pr()}
+              dir={run().worktree_path || run().cwd || "."}
+              onClose={() => setPeekingPr(null)}
+              onOpenDiffColumn={props.onOpenDiff}
+              onNotify={props.onNotify}
+              onFixCi={(prompt) => {
+                setComposerText(prompt);
+                props.onNotify?.("Prepared CI fix prompt in composer");
+              }}
+            />
+          )}
         </Show>
       </div>
 

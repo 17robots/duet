@@ -1544,6 +1544,458 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: []const u8, pr_number: []c
   }
 }
 
+fn open_url_external(arena: *mem.Arena, raw_url: []const u8) OpenUrlResponse {
+  target := bytes.trim(raw_url)
+  if !bytes.starts_with(target, "https://") && !bytes.starts_with(target, "http://") {
+    return OpenUrlResponse{
+      ok: false,
+      url: target,
+      error: "Only http:// and https:// URLs can be opened externally",
+    }
+  }
+  candidates: [2][]const u8 = ["xdg-open", "open"]
+  chosen_exe: []const u8 = ""
+  chosen_name: []const u8 = ""
+  for cand in candidates {
+    empty_b: []u8
+    found := process.find_executable(arena, cand) catch { break empty_b }
+    if found.len > 0 {
+      chosen_exe = found
+      chosen_name = cand
+      break
+    }
+  }
+  if chosen_exe.len == 0 {
+    return OpenUrlResponse{
+      ok: false,
+      url: target,
+      error: "no desktop opener (xdg-open/open) found on PATH",
+    }
+  }
+  argv: [2][]const u8 = [chosen_exe, target]
+  spawn_arena := mem.arena_alloc(0)
+  env := inherit_environment(spawn_arena)
+  dev_null := fs.open("/dev/null") catch {
+    break fs.File{}
+  }
+  redir := process.Redirect{}
+  if fs.is_open(&dev_null) {
+    redir = process.redirect(dev_null.descriptor)
+  }
+  defer {
+    if fs.is_open(&dev_null) { fs.close(&dev_null) }
+  }
+  _ = process.spawn(
+    spawn_arena,
+    chosen_exe,
+    argv[..],
+    process.Options{
+      input: redir,
+      output: redir,
+      error: redir,
+      environment: env,
+      group: true,
+    },
+  ) catch err {
+    mem.arena_release(spawn_arena)
+    return OpenUrlResponse{
+      ok: false,
+      opener: chosen_name,
+      url: target,
+      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+    }
+  }
+  return OpenUrlResponse{
+    ok: true,
+    opener: chosen_name,
+    url: target,
+  }
+}
+
+fn extract_github_pr_repo(url: []const u8) []const u8 {
+  // Parse "owner/repo" from "https://github.com/owner/repo/pull/123..."
+  needle := "github.com/"
+  idx := bytes.find(url, needle) catch { return "" }
+  rest := url[idx + needle.len..]
+  s1 := bytes.find_byte(rest, '/') catch { return "" }
+  if s1 == 0 || s1 + 1 >= rest.len { return "" }
+  after_owner := rest[s1 + 1..]
+  s2 := bytes.find_byte(after_owner, '/') catch after_owner.len
+  if s2 == 0 { return "" }
+  return rest[..s1 + 1 + s2]
+}
+
+fn extract_actions_run_id(link: []const u8) []const u8 {
+  needle := "/actions/runs/"
+  idx := bytes.find(link, needle) catch { return "" }
+  rest := link[idx + needle.len..]
+  end: usize = 0
+  for end < rest.len && rest[end] >= '0' && rest[end] <= '9' {
+    end += 1
+  }
+  return rest[..end]
+}
+
+fn classify_check_bucket(status: []const u8, conclusion: []const u8, state: []const u8) []const u8 {
+  if bytes.equal(conclusion, "SUCCESS") || bytes.equal(state, "SUCCESS") {
+    return "pass"
+  }
+  if bytes.equal(conclusion, "NEUTRAL") || bytes.equal(conclusion, "SKIPPED") || bytes.equal(conclusion, "STALE") {
+    return "skipping"
+  }
+  if bytes.equal(conclusion, "FAILURE") ||
+    bytes.equal(conclusion, "ERROR") ||
+    bytes.equal(conclusion, "TIMED_OUT") ||
+    bytes.equal(conclusion, "ACTION_REQUIRED") ||
+    bytes.equal(conclusion, "STARTUP_FAILURE") ||
+    bytes.equal(conclusion, "CANCELLED") ||
+    bytes.equal(state, "FAILURE") ||
+    bytes.equal(state, "ERROR") {
+    return "fail"
+  }
+  if bytes.equal(status, "IN_PROGRESS") ||
+    bytes.equal(status, "QUEUED") ||
+    bytes.equal(status, "WAITING") ||
+    bytes.equal(status, "PENDING") ||
+    bytes.equal(status, "REQUESTED") ||
+    bytes.equal(state, "PENDING") ||
+    bytes.equal(state, "EXPECTED") {
+    return "pending"
+  }
+  if conclusion.len == 0 && state.len == 0 {
+    return "pending"
+  }
+  return "pending"
+}
+
+fn inspect_github_pr(
+  arena: *mem.Arena,
+  raw_dir: []const u8,
+  raw_target: []const u8,
+  include_diff: bool,
+  include_logs: bool,
+) PrInspectResponse {
+  empty_checks: []PrCheckItem
+  cwd := trim_trailing_slash(bytes.trim(raw_dir))
+  if cwd.len == 0 { cwd = "." }
+  target := bytes.trim(raw_target)
+  if target.len == 0 {
+    return PrInspectResponse{ ok: false, checks: empty_checks, error: "PR number or URL is required" }
+  }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrInspectResponse{ ok: false, checks: empty_checks, error: "`gh` CLI not found on PATH" }
+  }
+  fields := "number,title,body,state,isDraft,author,headRefName,baseRefName,url,additions,deletions,changedFiles,reviewDecision,mergeable,updatedAt,statusCheckRollup"
+  argv: [6][]const u8 = [gh, "pr", "view", target, "--json", fields]
+  vcap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
+    return PrInspectResponse{
+      ok: false,
+      checks: empty_checks,
+      error: strings.format(arena, "gh pr view failed: {}", err),
+    }
+  }
+  if vcap.exit.code != 0 {
+    msg := bytes.trim(vcap.errors)
+    if msg.len == 0 { msg = bytes.trim(vcap.output) }
+    if msg.len == 0 { msg = "Could not load pull request via gh CLI" }
+    return PrInspectResponse{ ok: false, checks: empty_checks, error: msg }
+  }
+  root := json.parse(arena, bytes.trim(vcap.output)) catch {
+    return PrInspectResponse{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
+  }
+  author_obj := json.object_get(root, "author")
+  draft_v := json.object_get(root, "isDraft")
+  add_v := json.object_get(root, "additions")
+  del_v := json.object_get(root, "deletions")
+  cf_v := json.object_get(root, "changedFiles")
+  num_v := json.object_get(root, "number")
+  pr_url := json_str(root, "url")
+  repo := extract_github_pr_repo(pr_url)
+  if repo.len == 0 && bytes.starts_with(target, "https://github.com/") {
+    repo = extract_github_pr_repo(target)
+  }
+
+  rollup := json.object_get(root, "statusCheckRollup")
+  checks_buf := mem.push_array<PrCheckItem>(arena, 96)
+  cnt: usize = 0
+  pass_cnt: i64 = 0
+  fail_cnt: i64 = 0
+  pend_cnt: i64 = 0
+  first_failed_run_id: []const u8 = ""
+
+  if json.is_array(rollup) {
+    rn := json.count(rollup)
+    for i in 0..rn {
+      if cnt >= checks_buf.len { break }
+      it := json.at(rollup, i)
+      cname := json_str(it, "name")
+      if cname.len == 0 { cname = json_str(it, "context") }
+      if cname.len == 0 { cname = "check" }
+      cst := json_str(it, "status")
+      cconc := json_str(it, "conclusion")
+      cstate := json_str(it, "state")
+      wf := json_str(it, "workflowName")
+      link := json_str(it, "detailsUrl")
+      if link.len == 0 { link = json_str(it, "targetUrl") }
+      bucket := classify_check_bucket(cst, cconc, cstate)
+      display_state := cconc
+      if display_state.len == 0 { display_state = cstate }
+      if display_state.len == 0 { display_state = cst }
+      if bytes.equal(bucket, "pass") {
+        pass_cnt += 1
+      } else if bytes.equal(bucket, "fail") {
+        fail_cnt += 1
+        if first_failed_run_id.len == 0 {
+          rid := extract_actions_run_id(link)
+          if rid.len > 0 { first_failed_run_id = rid }
+        }
+      } else if bytes.equal(bucket, "pending") {
+        pend_cnt += 1
+      }
+      checks_buf[cnt] = PrCheckItem{
+        name: cname,
+        state: display_state,
+        bucket: bucket,
+        workflow: wf,
+        link: link,
+      }
+      cnt += 1
+    }
+  }
+
+  failed_logs: []const u8 = ""
+  if include_logs && fail_cnt > 0 {
+    run_id := first_failed_run_id
+    if run_id.len == 0 {
+      if repo.len > 0 {
+        id_argv: [9][]const u8 = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
+        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
+        id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+        if json.is_array(id_arr) && json.count(id_arr) > 0 {
+          db_id := json.object_get(json.at(id_arr, 0), "databaseId")
+          if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+        }
+      } else {
+        id_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break process.Captured{} }
+        id_arr := json.parse(arena, bytes.trim(id_cap.output)) catch nil
+        if json.is_array(id_arr) && json.count(id_arr) > 0 {
+          db_id := json.object_get(json.at(id_arr, 0), "databaseId")
+          if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+        }
+      }
+    }
+    if run_id.len > 0 {
+      lf_cap := process.Captured{}
+      if repo.len > 0 {
+        lf_argv: [7][]const u8 = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
+        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
+      } else {
+        lf_argv: [5][]const u8 = [gh, "run", "view", run_id, "--log-failed"]
+        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break process.Captured{} }
+      }
+      txt := bytes.trim(lf_cap.output)
+      if txt.len > 10240 { txt = txt[txt.len - 10240..] }
+      failed_logs = txt
+    }
+  }
+
+  diff_out: []const u8 = ""
+  if include_diff {
+    diff_argv: [4][]const u8 = [gh, "pr", "diff", target]
+    dcap := run_lab_cmd(arena, gh, diff_argv[..], cwd) catch process.Captured{}
+    if dcap.exit.code == 0 {
+      raw_diff := dcap.output
+      if raw_diff.len > 204800 { raw_diff = raw_diff[..204800] }
+      diff_out = raw_diff
+    }
+  }
+
+  adds: i64 = 0
+  if add_v != nil && add_v.text.len > 0 { adds = parse.value<i64>(add_v.text) catch 0 }
+  dels: i64 = 0
+  if del_v != nil && del_v.text.len > 0 { dels = parse.value<i64>(del_v.text) catch 0 }
+  cfiles: i64 = 0
+  if cf_v != nil && cf_v.text.len > 0 { cfiles = parse.value<i64>(cf_v.text) catch 0 }
+
+  num_str: []const u8 = ""
+  if num_v != nil { num_str = num_v.text }
+  author_login: []const u8 = ""
+  if author_obj != nil { author_login = json_str(author_obj, "login") }
+
+  return PrInspectResponse{
+    ok: true,
+    number: num_str,
+    repo: repo,
+    title: json_str(root, "title"),
+    body: json_str(root, "body"),
+    state: json_str(root, "state"),
+    is_draft: json.is_bool(draft_v) && draft_v.boolean,
+    author: author_login,
+    head_ref: json_str(root, "headRefName"),
+    base_ref: json_str(root, "baseRefName"),
+    url: pr_url,
+    additions: adds,
+    deletions: dels,
+    changed_files: cfiles,
+    review_decision: json_str(root, "reviewDecision"),
+    mergeable: json_str(root, "mergeable"),
+    updated_at: json_str(root, "updatedAt"),
+    checks: checks_buf[..cnt],
+    checks_pass: pass_cnt,
+    checks_fail: fail_cnt,
+    checks_pending: pend_cnt,
+    failed_logs: failed_logs,
+    diff: diff_out,
+    error: "",
+  }
+}
+
+fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  if cwd.len == 0 { cwd = "." }
+  target := bytes.trim(req.url)
+  if target.len == 0 { target = bytes.trim(req.number) }
+  if target.len == 0 {
+    return PrActionResponse{ ok: false, error: "PR URL or number is required" }
+  }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
+  }
+  flag := "--squash"
+  if bytes.equal(req.method, "merge") {
+    flag = "--merge"
+  } else if bytes.equal(req.method, "rebase") {
+    flag = "--rebase"
+  }
+  argv: [7][]const u8
+  n: usize = 0
+  argv[n] = gh
+  n += 1
+  argv[n] = "pr"
+  n += 1
+  argv[n] = "merge"
+  n += 1
+  argv[n] = target
+  n += 1
+  argv[n] = flag
+  n += 1
+  if req.delete_branch {
+    argv[n] = "--delete-branch"
+    n += 1
+  }
+  cap := run_lab_cmd(arena, gh, argv[..n], cwd) catch err {
+    return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr merge failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    err_s := bytes.trim(cap.errors)
+    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    return PrActionResponse{ ok: false, error: err_s }
+  }
+  msg := first_line_trimmed(cap.output)
+  if msg.len == 0 { msg = "Pull request merged" }
+  return PrActionResponse{ ok: true, message: msg, url: target }
+}
+
+fn ready_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  if cwd.len == 0 { cwd = "." }
+  target := bytes.trim(req.url)
+  if target.len == 0 { target = bytes.trim(req.number) }
+  if target.len == 0 {
+    return PrActionResponse{ ok: false, error: "PR URL or number is required" }
+  }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
+  }
+  argv: [4][]const u8 = [gh, "pr", "ready", target]
+  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
+    return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr ready failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    err_s := bytes.trim(cap.errors)
+    if err_s.len == 0 { err_s = bytes.trim(cap.output) }
+    return PrActionResponse{ ok: false, error: err_s }
+  }
+  return PrActionResponse{ ok: true, message: "Marked PR ready for review", url: target }
+}
+
+fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+  cwd := trim_trailing_slash(bytes.trim(req.dir))
+  if cwd.len == 0 { cwd = "." }
+  target := bytes.trim(req.url)
+  if target.len == 0 { target = bytes.trim(req.number) }
+  if target.len == 0 {
+    return PrActionResponse{ ok: false, error: "PR URL or number is required" }
+  }
+  empty_b: []u8
+  gh := process.find_executable(arena, "gh") catch { break empty_b }
+  if gh.len == 0 {
+    return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" }
+  }
+  info := inspect_github_pr(arena, cwd, target, false, false)
+  run_id: []const u8 = ""
+  for chk in info.checks {
+    if bytes.equal(chk.bucket, "fail") {
+      rid := extract_actions_run_id(chk.link)
+      if rid.len > 0 {
+        run_id = rid
+        break
+      }
+    }
+  }
+  if run_id.len == 0 {
+    if info.repo.len > 0 {
+      j_argv: [9][]const u8 = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
+      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break process.Captured{} }
+      arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+      if json.is_array(arr) && json.count(arr) > 0 {
+        db_id := json.object_get(json.at(arr, 0), "databaseId")
+        if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+      }
+    } else {
+      j_argv: [7][]const u8 = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break process.Captured{} }
+      arr := json.parse(arena, bytes.trim(j_cap.output)) catch nil
+      if json.is_array(arr) && json.count(arr) > 0 {
+        db_id := json.object_get(json.at(arr, 0), "databaseId")
+        if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+      }
+    }
+  }
+  if run_id.len == 0 {
+    return PrActionResponse{ ok: false, error: "No failed GitHub Actions run found to rerun" }
+  }
+  rr_cap := process.Captured{}
+  if info.repo.len > 0 {
+    rr_argv: [7][]const u8 = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
+    rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+      return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
+    }
+  } else {
+    rr_argv: [5][]const u8 = [gh, "run", "rerun", run_id, "--failed"]
+    rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+      return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
+    }
+  }
+  if rr_cap.exit.code != 0 {
+    err_s := bytes.trim(rr_cap.errors)
+    if err_s.len == 0 { err_s = bytes.trim(rr_cap.output) }
+    return PrActionResponse{ ok: false, error: err_s }
+  }
+  return PrActionResponse{
+    ok: true,
+    message: strings.format(arena, "Re-triggered failed jobs on workflow run #{}", run_id),
+    url: target,
+  }
+}
+
 fn parse_github_issues_json(
   arena: *mem.Arena,
   raw_json: []const u8,
