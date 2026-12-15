@@ -1,7 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
+import { IconBranch, IconCheck, IconChevronDown, IconCopy, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
@@ -487,6 +487,33 @@ function toThumbUploadUrl(url: string, width = 640): string {
   return `${url}?w=${width}`;
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for non-secure contexts or WebKitGTK clipboard quirks
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function UserMessageBubble(props: {
   raw?: string;
   text?: string;
@@ -503,6 +530,7 @@ function UserMessageBubble(props: {
   const [editingTurn, setEditingTurn] = createSignal(false);
   const [editDraft, setEditDraft] = createSignal("");
   const [rewindCodeChk, setRewindCodeChk] = createSignal(Boolean(props.hasCodeCheckpoint));
+  const [copiedUserMsg, setCopiedUserMsg] = createSignal(false);
   const parsed = createMemo(
     () => {
       if (props.raw !== undefined) {
@@ -689,6 +717,26 @@ function UserMessageBubble(props: {
                 }}
               >
                 / Save
+              </button>
+            </Show>
+            <Show when={!editingTurn()}>
+              <button
+                type="button"
+                class={`msg-copy-btn ${copiedUserMsg() ? "copied" : ""}`}
+                title={copiedUserMsg() ? "Copied" : "Copy message text"}
+                aria-label="Copy message text"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copyTextToClipboard(parsed().text).then((ok) => {
+                    if (!ok) return;
+                    setCopiedUserMsg(true);
+                    window.setTimeout(() => setCopiedUserMsg(false), 1300);
+                  });
+                }}
+              >
+                <Show when={copiedUserMsg()} fallback={<IconCopy size={12} />}>
+                  <IconCheck size={12} />
+                </Show>
               </button>
             </Show>
             <div class="msg-user-bubble">{parsed().text}</div>
@@ -3777,101 +3825,111 @@ export function ThreadPane(props: ThreadPaneProps) {
                           }}
                         />
                       </div>
-                      <Show when={!props.overviewMode && step().status !== "running"}>
+                      <Show when={!props.overviewMode}>
                         <div class="turn-hover-actions">
                           <button
                             type="button"
-                            class="turn-act-btn"
-                            title="Copy response markdown"
+                            class={`turn-act-btn turn-copy-btn ${copiedTurnId() === step().step_id ? "copied" : ""}`}
+                            title={copiedTurnId() === step().step_id ? "Copied" : "Copy response text"}
+                            aria-label="Copy response text"
                             onClick={() => {
-                              void navigator.clipboard?.writeText(step().output);
-                              setCopiedTurnId(step().step_id);
-                              window.setTimeout(() => {
-                                if (copiedTurnId() === step().step_id) setCopiedTurnId("");
-                              }, 1200);
+                              void copyTextToClipboard(step().output).then((ok) => {
+                                if (!ok) return;
+                                setCopiedTurnId(step().step_id);
+                                window.setTimeout(() => {
+                                  if (copiedTurnId() === step().step_id) setCopiedTurnId("");
+                                }, 1300);
+                              });
                             }}
                           >
-                            {copiedTurnId() === step().step_id ? "Copied ✓" : "Copy"}
+                            <Show when={copiedTurnId() === step().step_id} fallback={<IconCopy size={12} />}>
+                              <IconCheck size={12} />
+                            </Show>
+                            <Show when={copiedTurnId() === step().step_id}>
+                              <span>Copied</span>
+                            </Show>
                           </button>
-                          <button
-                            type="button"
-                            class="turn-act-btn"
-                            title="Branch a Side Chat from this turn"
-                            onClick={() => props.onSpawnSideChat("", step().output.slice(0, 3200))}
-                          >
-                            <IconBranch size={11} />
-                            <span>Side from here</span>
-                          </button>
-                          <button
-                            type="button"
-                            class="turn-act-btn"
-                            title="Fork an independent thread column up to this turn"
-                            onClick={() => props.onForkRun(step().step_id)}
-                          >
-                            <span>⑂ Fork here</span>
-                          </button>
-                          <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
-                            <div class="menu-anchor">
-                              <button
-                                type="button"
-                                class={`turn-act-btn ${quoteMenuStepId() === step().step_id ? "active" : ""}`}
-                                title="Quote this response into another open column's composer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const targets = props.quoteTargets ?? [];
-                                  if (targets.length === 1) {
-                                    props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
-                                    setQuoteMenuStepId("");
-                                  } else {
-                                    setQuoteMenuStepId((cur) => (cur === step().step_id ? "" : step().step_id));
-                                  }
-                                }}
-                              >
-                                <span>↪ Quote</span>
-                              </button>
-                              <Show when={quoteMenuStepId() === step().step_id}>
-                                <div
-                                  class="glass-menu quote-target-pop"
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                >
-                                  <div class="menu-section-label">Send quote to column</div>
-                                  <div class="menu-list">
-                                    <For each={props.quoteTargets ?? []} keyed={(t) => t.paneId}>
-                                      {(tgt) => (
-                                        <button
-                                          type="button"
-                                          class="menu-row"
-                                          onClick={() => {
-                                            setQuoteMenuStepId("");
-                                            props.onQuoteToPane?.(tgt().paneId, tgt().ws, step().output);
-                                          }}
-                                        >
-                                          <span class="menu-row-label">{tgt().title}</span>
-                                          <span class="spacer" />
-                                          <span class="menu-row-path">/{tgt().ws}</span>
-                                        </button>
-                                      )}
-                                    </For>
-                                  </div>
-                                </div>
-                              </Show>
-                            </div>
-                          </Show>
-                          <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
+                          <Show when={step().status !== "running"}>
                             <button
                               type="button"
-                              class="turn-act-btn"
-                              title={`Ask ${otherAvailableProviders()[0]?.label || "another model"} to critique this turn in a side chat`}
-                              onClick={() =>
-                                props.onSecondOpinion?.(
-                                  step().output,
-                                  step().prompt,
-                                  step().provider || composerProvider(),
-                                )
-                              }
+                              class="turn-act-btn turn-act-secondary"
+                              title="Branch a Side Chat from this turn"
+                              onClick={() => props.onSpawnSideChat("", step().output.slice(0, 3200))}
                             >
-                              <span>⚖ Second opinion</span>
+                              <IconBranch size={11} />
+                              <span>Side from here</span>
                             </button>
+                            <button
+                              type="button"
+                              class="turn-act-btn turn-act-secondary"
+                              title="Fork an independent thread column up to this turn"
+                              onClick={() => props.onForkRun(step().step_id)}
+                            >
+                              <span>⑂ Fork here</span>
+                            </button>
+                            <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
+                              <div class="menu-anchor turn-act-secondary">
+                                <button
+                                  type="button"
+                                  class={`turn-act-btn ${quoteMenuStepId() === step().step_id ? "active" : ""}`}
+                                  title="Quote this response into another open column's composer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const targets = props.quoteTargets ?? [];
+                                    if (targets.length === 1) {
+                                      props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
+                                      setQuoteMenuStepId("");
+                                    } else {
+                                      setQuoteMenuStepId((cur) => (cur === step().step_id ? "" : step().step_id));
+                                    }
+                                  }}
+                                >
+                                  <span>↪ Quote</span>
+                                </button>
+                                <Show when={quoteMenuStepId() === step().step_id}>
+                                  <div
+                                    class="glass-menu quote-target-pop"
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                  >
+                                    <div class="menu-section-label">Send quote to column</div>
+                                    <div class="menu-list">
+                                      <For each={props.quoteTargets ?? []} keyed={(t) => t.paneId}>
+                                        {(tgt) => (
+                                          <button
+                                            type="button"
+                                            class="menu-row"
+                                            onClick={() => {
+                                              setQuoteMenuStepId("");
+                                              props.onQuoteToPane?.(tgt().paneId, tgt().ws, step().output);
+                                            }}
+                                          >
+                                            <span class="menu-row-label">{tgt().title}</span>
+                                            <span class="spacer" />
+                                            <span class="menu-row-path">/{tgt().ws}</span>
+                                          </button>
+                                        )}
+                                      </For>
+                                    </div>
+                                  </div>
+                                </Show>
+                              </div>
+                            </Show>
+                            <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
+                              <button
+                                type="button"
+                                class="turn-act-btn turn-act-secondary"
+                                title={`Ask ${otherAvailableProviders()[0]?.label || "another model"} to critique this turn in a side chat`}
+                                onClick={() =>
+                                  props.onSecondOpinion?.(
+                                    step().output,
+                                    step().prompt,
+                                    step().provider || composerProvider(),
+                                  )
+                                }
+                              >
+                                <span>⚖ Second opinion</span>
+                              </button>
+                            </Show>
                           </Show>
                         </div>
                       </Show>

@@ -222,6 +222,15 @@ export function IconSmartphone(p: IconProps) {
   );
 }
 
+export function IconCopy(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M3.5 10.5H3a1.25 1.25 0 01-1.25-1.25V3A1.25 1.25 0 013 1.75h6.25A1.25 1.25 0 0110.5 3v.5" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

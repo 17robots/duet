@@ -2709,14 +2709,37 @@ button.conn-badge.clickable:hover {
 .turn-hover-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.turn-act-secondary {
   opacity: 0;
   transition: opacity var(--dur-ui) var(--ease);
 }
 
-.turn-output-wrap:hover .turn-hover-actions,
-.turn-hover-actions:focus-within {
+.turn-output-wrap:hover .turn-act-secondary,
+.turn-hover-actions:focus-within .turn-act-secondary {
   opacity: 1;
+}
+
+.turn-copy-btn {
+  min-width: 24px;
+  height: 22px;
+  padding: 0 5px;
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.turn-output-wrap:hover .turn-copy-btn,
+.turn-copy-btn:hover,
+.turn-copy-btn:focus-visible,
+.turn-copy-btn.copied {
+  opacity: 1;
+}
+
+.turn-copy-btn.copied {
+  color: var(--ok);
 }
 
 .turn-act-btn {
