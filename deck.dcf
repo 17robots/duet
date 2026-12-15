@@ -35,7 +35,10 @@ recipes {
         """
       }
       web {
-        sh = "cd web && {{bun}} run typecheck"
+        sh = """
+          cd web && {{bun}} run typecheck
+          node ../scripts/check-web-tdz.mjs
+        """
       }
       mobile {
         sh = "cd mobile && {{bun}} run typecheck"

@@ -767,6 +767,10 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
+  const run = () => props.detail.run;
+  const steps = () => props.detail.steps;
+  const events = () => props.detail.events;
+
   const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(8);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
@@ -907,10 +911,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [hoveredTickId, setHoveredTickId] = createSignal("");
   const [speakReplies, setSpeakReplies] = createSignal(false);
   let lastSpokenStepId = "";
-
-  const run = () => props.detail.run;
-  const steps = () => props.detail.steps;
-  const events = () => props.detail.events;
 
   createEffect(
     () => run().id,

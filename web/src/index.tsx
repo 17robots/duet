@@ -1,5 +1,168 @@
+import { Errored } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
+import { DRAFTS_STORAGE_KEY, LAYOUT_STORAGE_KEY } from "./stripState";
 import "./styles.css";
 
-render(() => <App />, document.getElementById("app")!);
+function formatError(err: unknown): { name: string; message: string; stack: string } {
+  if (err instanceof Error) {
+    return {
+      name: err.name || "Error",
+      message: err.message || String(err),
+      stack: err.stack || "",
+    };
+  }
+  return {
+    name: "Error",
+    message: typeof err === "string" ? err : String(err ?? "Unknown UI error"),
+    stack: "",
+  };
+}
+
+function resetSavedLayoutAndReload() {
+  try {
+    localStorage.removeItem(LAYOUT_STORAGE_KEY);
+    localStorage.removeItem(DRAFTS_STORAGE_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+  window.location.reload();
+}
+
+function CrashFallback(props: { err: unknown; reset?: () => void }) {
+  const info = () => formatError(props.err);
+  const copyDetails = () => {
+    const d = info();
+    const text = `${d.name}: ${d.message}\n\n${d.stack}`.trim();
+    navigator.clipboard?.writeText(text).catch(() => {});
+  };
+
+  return (
+    <div class="duet-crash-fallback" data-crash-fallback="1" role="alert">
+      <div class="duet-crash-card">
+        <div class="duet-crash-badge">UI Recovery</div>
+        <h1 class="duet-crash-title">Duet hit an unexpected UI error</h1>
+        <p class="duet-crash-desc">
+          Your server, threads, and workspace files are safe. You can retry rendering, reload the
+          window, or reset only the saved strip layout if cached layout state triggered this error.
+        </p>
+        <div class="duet-crash-error">
+          <strong>{info().name}:</strong> {info().message}
+        </div>
+        {info().stack ? (
+          <details class="duet-crash-stack">
+            <summary>Stack trace</summary>
+            <pre>{info().stack}</pre>
+          </details>
+        ) : null}
+        <div class="duet-crash-actions">
+          {props.reset ? (
+            <button type="button" class="duet-crash-btn primary" onClick={() => props.reset?.()}>
+              Retry
+            </button>
+          ) : null}
+          <button
+            type="button"
+            class="duet-crash-btn"
+            onClick={() => window.location.reload()}
+          >
+            Reload App
+          </button>
+          <button
+            type="button"
+            class="duet-crash-btn danger"
+            onClick={resetSavedLayoutAndReload}
+          >
+            Reset Saved Layout &amp; Reload
+          </button>
+          <button type="button" class="duet-crash-btn ghost" onClick={copyDetails}>
+            Copy Error
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function mountBootCrashFallback(root: HTMLElement, err: unknown) {
+  const info = formatError(err);
+  console.error("[duet] Fatal boot error:", err);
+  root.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "duet-crash-fallback";
+  wrap.dataset.crashFallback = "1";
+  wrap.setAttribute("role", "alert");
+
+  const card = document.createElement("div");
+  card.className = "duet-crash-card";
+
+  const badge = document.createElement("div");
+  badge.className = "duet-crash-badge";
+  badge.textContent = "Boot Recovery";
+
+  const title = document.createElement("h1");
+  title.className = "duet-crash-title";
+  title.textContent = "Duet failed to start";
+
+  const desc = document.createElement("p");
+  desc.className = "duet-crash-desc";
+  desc.textContent =
+    "Your server, threads, and workspace files are untouched. Try reloading, or reset only the saved strip layout.";
+
+  const errBox = document.createElement("div");
+  errBox.className = "duet-crash-error";
+  errBox.textContent = `${info.name}: ${info.message}`;
+
+  const actions = document.createElement("div");
+  actions.className = "duet-crash-actions";
+
+  const reloadBtn = document.createElement("button");
+  reloadBtn.type = "button";
+  reloadBtn.className = "duet-crash-btn primary";
+  reloadBtn.textContent = "Reload App";
+  reloadBtn.addEventListener("click", () => window.location.reload());
+
+  const resetBtn = document.createElement("button");
+  resetBtn.type = "button";
+  resetBtn.className = "duet-crash-btn danger";
+  resetBtn.textContent = "Reset Saved Layout & Reload";
+  resetBtn.addEventListener("click", resetSavedLayoutAndReload);
+
+  actions.append(reloadBtn, resetBtn);
+  card.append(badge, title, desc, errBox);
+
+  if (info.stack) {
+    const details = document.createElement("details");
+    details.className = "duet-crash-stack";
+    const summary = document.createElement("summary");
+    summary.textContent = "Stack trace";
+    const pre = document.createElement("pre");
+    pre.textContent = info.stack;
+    details.append(summary, pre);
+    card.append(details);
+  }
+
+  card.append(actions);
+  wrap.append(card);
+  root.append(wrap);
+}
+
+const appRoot = document.getElementById("app")!;
+
+try {
+  render(
+    () => (
+      <Errored
+        fallback={(err, reset) => {
+          console.error("[duet] UI ErrorBoundary caught:", err());
+          return <CrashFallback err={err()} reset={reset} />;
+        }}
+      >
+        <App />
+      </Errored>
+    ),
+    appRoot,
+  );
+} catch (err) {
+  mountBootCrashFallback(appRoot, err);
+}

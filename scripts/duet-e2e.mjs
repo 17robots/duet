@@ -354,6 +354,96 @@ async function run() {
       ovSwitch.inView && ovSwitch.miniFocused === ovSwitch.lastIdx && ovSwitch.stripScrollLeft > 0,
       JSON.stringify(ovSwitch),
     );
+
+    // 10. Returning-user boot with populated localStorage (saved Home draft, project columns,
+    //     parked thread, pinned Mission Rail) — catches TDZ init-order bugs & grid-height regressions
+    const savedBootPageErrBefore = pageErrors.length;
+    const savedBootConsoleErrBefore = consoleErrors.length;
+    let sampleRuns = [];
+    try {
+      const r = await fetch(`${DUET_URL}/api/runs`);
+      const j = await r.json();
+      if (Array.isArray(j.runs)) sampleRuns = j.runs.slice(0, 3);
+    } catch {}
+    const seededLayout = {
+      workspaces: ["home", "dyn", "main"],
+      activeWorkspace: "home",
+      columnsByWs: {
+        home: [{ id: "col-home-draft", runIds: ["draft-e2e-home"], activePane: 0, width: "wide" }],
+        dyn: sampleRuns[0]
+          ? [{ id: "col-dyn-1", runIds: [sampleRuns[0].id], activePane: 0, width: "half" }]
+          : [],
+      },
+      focusedColByWs: {
+        home: "col-home-draft",
+        ...(sampleRuns[0] ? { dyn: "col-dyn-1" } : {}),
+      },
+      minimizedThreadIds: sampleRuns[1] ? [sampleRuns[1].id] : [],
+    };
+    const seededDrafts = {
+      "draft-e2e-home": {
+        workflow: "quick",
+        provider: "",
+        model: "",
+        effort: "",
+        mode: "default",
+        useWorktree: false,
+        prompt: "",
+        tags: [],
+        cwd: "",
+        launching: false,
+      },
+    };
+    await cdp.eval(`
+      localStorage.setItem("duet.niri.layout.v1", ${JSON.stringify(JSON.stringify(seededLayout))});
+      localStorage.setItem("duet.niri.drafts.v1", ${JSON.stringify(JSON.stringify(seededDrafts))});
+      localStorage.setItem("duet.ui.vtabsPinned", "1");
+    `);
+    await cdp.send("Page.reload", { ignoreCache: true });
+    await sleep(1800);
+
+    const savedBoot = await cdp.eval(`
+      const crashFallback = !!document.querySelector('[data-crash-fallback="1"]');
+      const strip = document.querySelector(".niri-strip");
+      const stripRect = strip?.getBoundingClientRect();
+      const filterBar = document.querySelector(".home-repo-filter-bar");
+      const filterBarHeight = filterBar ? Math.round(filterBar.getBoundingClientRect().height) : 0;
+      const cols = document.querySelectorAll(".niri-col").length;
+      const activeRailTab = document.querySelector(".vtabs-sidebar .seg-btn.active")?.textContent?.trim() || "";
+      // Also step down one workspace row (Alt+J) to verify project-row hydration after saved-layout boot
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 700));
+      const stripAfterSwitch = Math.round(document.querySelector(".niri-strip")?.getBoundingClientRect()?.height ?? 0);
+      return {
+        crashFallback,
+        stripHeight: Math.round(stripRect?.height ?? 0),
+        stripAfterSwitch,
+        filterBarHeight,
+        cols,
+        activeRailTab,
+      };
+    `);
+    const savedBootPageErrs = pageErrors.slice(savedBootPageErrBefore);
+    const savedBootConsoleErrs = consoleErrors.slice(savedBootConsoleErrBefore);
+    const savedBootOk =
+      savedBootPageErrs.length === 0 &&
+      savedBootConsoleErrs.length === 0 &&
+      !savedBoot.crashFallback &&
+      savedBoot.stripHeight >= 400 &&
+      savedBoot.stripAfterSwitch >= 400 &&
+      savedBoot.filterBarHeight <= 48 &&
+      savedBoot.cols >= 1 &&
+      savedBoot.activeRailTab.startsWith("Working");
+    record(
+      "saved_layout_boot",
+      savedBootOk,
+      JSON.stringify({
+        ...savedBoot,
+        newPageErrors: savedBootPageErrs.length,
+        newConsoleErrors: savedBootConsoleErrs.length,
+        ...(savedBootPageErrs.length > 0 ? { firstErr: savedBootPageErrs[0] } : {}),
+      }),
+    );
   } finally {
     cdp?.close();
     try {
