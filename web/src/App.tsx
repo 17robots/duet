@@ -1173,7 +1173,7 @@ export function App() {
       void stripScrollTick();
       const cols = activeColumns();
       const out = new Set<string>();
-      if (cols.length <= 6) {
+      if (cols.length <= 4) {
         for (const c of cols) out.add(c.id);
         return out;
       }
@@ -1182,15 +1182,16 @@ export function App() {
         0,
         cols.findIndex((c) => c.id === fId),
       );
-      // Pre-hydrate focused column + 2 neighbors on each side so horizontal hops never flash virtual shells
-      for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
+      // Keep DOM lean (focused + immediate neighbors, max 4 mounted panes) while MAX_CACHED_RUN_DETAILS=32
+      // + hover prefetch keep thread details warm in JS heap for instant 0ms switches.
+      for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
         out.add(cols[i].id);
       }
       const container = stripRef;
       if (container && container.clientWidth > 0) {
         const viewW = container.clientWidth;
         const scrollLeft = container.scrollLeft;
-        const margin = Math.max(420, viewW * 0.5);
+        const margin = Math.max(320, viewW * 0.4);
         const minX = scrollLeft - margin;
         const maxX = scrollLeft + viewW + margin;
         const center = scrollLeft + viewW / 2;
@@ -1205,7 +1206,7 @@ export function App() {
           }
         }
         near.sort((a, b) => a.dist - b.dist);
-        for (const item of near.slice(0, 6)) {
+        for (const item of near.slice(0, 4)) {
           out.add(item.id);
         }
       }
@@ -4260,8 +4261,14 @@ export function App() {
     () => {
       void loadBootstrap();
       refreshLinkedRemotes();
-      // Only tick the live duration clock when at least one run is actively running or counting down (1s cadence matches displayed precision)
+      // Only tick the live duration clock when visible and at least one run is active (1s cadence)
+      const onVisibility = () => {
+        document.documentElement.classList.toggle("doc-hidden", document.hidden);
+      };
+      onVisibility();
+      document.addEventListener("visibilitychange", onVisibility);
       const clock = setInterval(() => {
+        if (document.hidden) return;
         const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
         if (active) setNowMs(Date.now());
       }, 1000);
@@ -4665,6 +4672,7 @@ export function App() {
       window.addEventListener("focus", onWindowFocus);
       return () => {
         clearInterval(clock);
+        document.removeEventListener("visibilitychange", onVisibility);
         window.clearTimeout(autoParkBoot);
         window.clearInterval(autoParkTimer);
         window.removeEventListener("keydown", onKeyDown);
@@ -6862,7 +6870,11 @@ export function App() {
                         : undefined
                     }
                     canConsumeRight={colIndex() < totalCols() - 1}
-                    nowMs={nowMs()}
+                    nowMs={
+                      detail().run.status === "running" || detail().run.status === "rate_limited"
+                        ? nowMs()
+                        : 0
+                    }
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
                     sideChats={sideChatsForParent(rid())}

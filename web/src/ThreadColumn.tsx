@@ -46,6 +46,7 @@ import {
   ProjectVerifyResponse,
   ProviderStatus,
   RunDetailResponse,
+  type StepRecord,
   type RunPromptRecord,
   SettleInfoResponse,
   UsageSummaryResponse,
@@ -912,6 +913,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     setPeekingPr((cur) => (cur && prCacheKey(cur) === prCacheKey(pr) ? null : pr));
   };
 
+  // Cache extracted PR links per StepRecord identity (structural sharing preserves
+  // unchanged steps across 400ms live sync ticks, avoiding repeated regex scans over 100+ turns).
+  const stepPrCache = new WeakMap<StepRecord, PrReference[]>();
+
   // Detect GitHub Pull Requests opened or linked in chat turns / events and pin each
   // unique PR ONCE to the exact turn where it was first generated (never jumping down on later turns).
   const prsByStep = createMemo(() => {
@@ -1002,10 +1007,16 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (evRefs) {
         for (const r of evRefs) claimPrForStep(st.step_id, r);
       }
-      if (st.output && st.output.includes("github.com/") && st.output.includes("/pull/")) {
-        for (const r of extractPrReferences(st.output)) {
-          claimPrForStep(st.step_id, r);
-        }
+      let outRefs = stepPrCache.get(st);
+      if (outRefs === undefined) {
+        outRefs =
+          st.output && st.output.includes("github.com/") && st.output.includes("/pull/")
+            ? extractPrReferences(st.output)
+            : [];
+        stepPrCache.set(st, outRefs);
+      }
+      for (const r of outRefs) {
+        claimPrForStep(st.step_id, r);
       }
     }
 
