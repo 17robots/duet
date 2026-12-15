@@ -4523,10 +4523,7 @@ export function App() {
             }
             return;
           }
-          const activeInSidebar = Boolean(
-            (document.activeElement as HTMLElement | null)?.closest?.(".vtabs-sidebar"),
-          );
-          if (settledDrawerOpen() && (!vtabsPinned() || activeInSidebar) && sidebarJumpFn) {
+          if (settledDrawerOpen() && sidebarJumpFn) {
             if (sidebarJumpFn(n)) {
               e.preventDefault();
               return;
@@ -8575,6 +8572,9 @@ export function App() {
                       <Show when={count() > 0}>
                         <span class="ws-peek-count">{count()}</span>
                       </Show>
+                      <Show when={isHome() || idx() <= 9}>
+                        <span class="ws-peek-kbd">Alt+{isHome() ? 0 : idx()}</span>
+                      </Show>
                     </button>
                     <Show when={isHome() && idx() === 0}>
                       <div class="ws-peek-divider" />
@@ -8679,6 +8679,8 @@ export function App() {
               return { ...prev, [ws]: list };
             });
           }}
+          workspaceOrder={workspaces()}
+          onReorderWorkspace={(srcWs, tgtWs, pos) => moveWorkspaceTo(srcWs, tgtWs, pos)}
           ctrlPeek={ctrlPeek()}
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
@@ -9521,7 +9523,7 @@ export function App() {
                         if (fromId) reorderColumnByDrop(fromId, col().id, stripWs());
                       }}
                     >
-                      <Show when={isWsActive() && (idx() < 8 || idx() === wsCols().length - 1)}>
+                      <Show when={isWsActive() && !settledDrawerOpen() && (idx() < 8 || idx() === wsCols().length - 1)}>
                         <span class="ctrl-idx-badge col-idx-badge" aria-hidden="true">
                           {idx() < 8 ? idx() + 1 : 9}
                         </span>

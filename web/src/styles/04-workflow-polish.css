@@ -1777,10 +1777,75 @@
 }
 
 .vtabs-group {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
   margin-bottom: 6px;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.vtabs-group.is-dragging-ws {
+  opacity: 0.42;
+}
+
+.vtabs-group.drop-ws-before::before,
+.vtabs-group.drop-ws-after::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 12;
+}
+
+.vtabs-group.drop-ws-before::before {
+  top: -3px;
+}
+
+.vtabs-group.drop-ws-after::after {
+  bottom: -3px;
+}
+
+.vtabs-group-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 16px;
+  border-radius: 3px;
+  color: var(--text-dim);
+  font-size: 10px;
+  letter-spacing: -1px;
+  cursor: grab;
+  opacity: 0;
+  flex-shrink: 0;
+  user-select: none;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.vtabs-group-head:hover .vtabs-group-grip {
+  opacity: 0.75;
+}
+
+.vtabs-group-grip:hover {
+  opacity: 1;
+  color: var(--text);
+}
+
+.vtabs-group-grip:active {
+  cursor: grabbing;
+}
+
+.ws-peek-kbd {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  margin-left: 2px;
+  flex-shrink: 0;
 }
 
 .vtabs-group-head {

@@ -45,6 +45,8 @@ export interface ThreadTabsSidebarProps {
   onSweepAll: () => void;
   onDeleteRun: (runId: string) => void;
   onReorderRunColumns?: (dragRunId: string, targetRunId: string) => void;
+  workspaceOrder?: string[];
+  onReorderWorkspace?: (sourceWs: string, targetWs: string, pos: "before" | "after") => void;
   ctrlPeek?: boolean;
   onRegisterJumpIndex?: (fn: ((idx1Based: number) => boolean) | null) => void;
 }
@@ -73,6 +75,11 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const [showAll, setShowAll] = createSignal(false);
   const [dragRunId, setDragRunId] = createSignal("");
   const [dragOverRunId, setDragOverRunId] = createSignal("");
+  const [dragWsGroup, setDragWsGroup] = createSignal("");
+  const [dropWsGroup, setDropWsGroup] = createSignal<{
+    ws: string;
+    pos: "before" | "after";
+  } | null>(null);
   let searchRef: HTMLInputElement | undefined;
 
   const toggleGrouped = () => {
@@ -218,13 +225,15 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       }
     }
     const groups = Array.from(map.values());
+    const order = props.workspaceOrder ?? [];
     groups.sort((a, b) => {
-      if (a.attn !== b.attn) return b.attn - a.attn;
-      if (a.running !== b.running) return b.running - a.running;
-      if (a.ws === props.activeWorkspace && b.ws !== props.activeWorkspace) return -1;
-      if (b.ws === props.activeWorkspace && a.ws !== props.activeWorkspace) return 1;
       if (a.ws === HOME_WS && b.ws !== HOME_WS) return -1;
       if (b.ws === HOME_WS && a.ws !== HOME_WS) return 1;
+      const ai = order.indexOf(a.ws);
+      const bi = order.indexOf(b.ws);
+      if (ai >= 0 && bi >= 0 && ai !== bi) return ai - bi;
+      if (ai >= 0 && bi < 0) return -1;
+      if (bi >= 0 && ai < 0) return 1;
       const aTs = a.runs[0]?.updated_at || a.runs[0]?.created_at || 0;
       const bTs = b.runs[0]?.updated_at || b.runs[0]?.created_at || 0;
       return bTs - aTs;
@@ -867,9 +876,65 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               {(grp) => {
                 const isCollapsed = () => Boolean(collapsedGroups()[grp().ws]);
                 const isCurWs = () => !props.liveMode && props.activeWorkspace === grp().ws;
+                const canDragWs = () =>
+                  Boolean(props.onReorderWorkspace) &&
+                  grp().ws !== HOME_WS &&
+                  (props.workspaceOrder ?? []).includes(grp().ws);
+                const dropPos = () => {
+                  const d = dropWsGroup();
+                  return d && d.ws === grp().ws ? d.pos : null;
+                };
                 return (
-                  <div class={`vtabs-group ${isCurWs() ? "is-active-ws" : ""}`}>
+                  <div
+                    class={`vtabs-group ${isCurWs() ? "is-active-ws" : ""} ${dragWsGroup() === grp().ws ? "is-dragging-ws" : ""} ${dropPos() === "before" ? "drop-ws-before" : ""} ${dropPos() === "after" ? "drop-ws-after" : ""}`}
+                    onDragOver={(e) => {
+                      const src = dragWsGroup();
+                      if (!src || src === grp().ws) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos: "before" | "after" =
+                        grp().ws === HOME_WS
+                          ? "after"
+                          : e.clientY < rect.top + rect.height / 2
+                            ? "before"
+                            : "after";
+                      setDropWsGroup({ ws: grp().ws, pos });
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      if (dropWsGroup()?.ws === grp().ws) setDropWsGroup(null);
+                    }}
+                    onDrop={(e) => {
+                      const src = dragWsGroup();
+                      if (!src) return;
+                      e.preventDefault();
+                      const curDrop = dropWsGroup();
+                      const pos = curDrop?.ws === grp().ws ? curDrop.pos : grp().ws === HOME_WS ? "after" : "before";
+                      setDragWsGroup("");
+                      setDropWsGroup(null);
+                      if (src !== grp().ws) props.onReorderWorkspace?.(src, grp().ws, pos);
+                    }}
+                  >
                     <div class="vtabs-group-head">
+                      <Show when={canDragWs()}>
+                        <span
+                          class="vtabs-group-grip"
+                          draggable="true"
+                          title="Drag project group up or down to reorder workspaces"
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            setDragWsGroup(grp().ws);
+                            e.dataTransfer?.setData("text/x-duet-ws", grp().ws);
+                            if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                          }}
+                          onDragEnd={() => {
+                            setDragWsGroup("");
+                            setDropWsGroup(null);
+                          }}
+                        >
+                          ⋮⋮
+                        </span>
+                      </Show>
                       <button
                         type="button"
                         class="vtabs-group-toggle"
