@@ -1568,8 +1568,8 @@
 
 @keyframes vtabsSlideIn {
   from {
-    opacity: 0;
-    transform: translate3d(-12px, 0, 0);
+    opacity: 0.2;
+    transform: translate3d(-10px, 0, 0);
   }
   to {
     opacity: 1;
@@ -1592,7 +1592,7 @@
   background: var(--canvas);
   border-right: 1px solid var(--border);
   box-shadow: 10px 0 30px rgba(0, 0, 0, 0.45);
-  animation: vtabsSlideIn 140ms var(--ease-snap);
+  animation: vtabsSlideIn 105ms var(--ease-neovide);
 }
 
 .vtabs-sidebar.is-pinned {

@@ -31,6 +31,7 @@ import {
 } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { savePromptSnippet } from "./snippets";
+import { cancelSpringScroll, springScrollTo } from "./spring";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
 import { VoiceInputButton, speakAssistantReply } from "./VoiceInput";
@@ -858,20 +859,27 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const scrollToTurn = (stepId: string) => {
     if (!streamRef || !stepId) return;
+    const scrollElIntoStream = (el: HTMLElement | null) => {
+      if (!el || !streamRef) return;
+      const cRect = streamRef.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      const targetTop = Math.max(0, eRect.top - cRect.top + streamRef.scrollTop - 12);
+      springScrollTo(streamRef, "top", targetTop, { omega: 36 });
+    };
     const all = steps();
     const idx = all.findIndex((s) => s.step_id === stepId);
     if (idx >= 0 && all.length - idx > visibleTurnLimit()) {
       setVisibleTurnLimit(all.length);
       requestAnimationFrame(() => {
-        const el = streamRef?.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null;
-        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+        scrollElIntoStream(
+          streamRef?.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null,
+        );
       });
       return;
     }
-    const el = streamRef.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null;
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    scrollElIntoStream(
+      streamRef.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null,
+    );
   };
 
   const stepFindMatch = (delta: 1 | -1) => {
@@ -1516,28 +1524,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
     const el = streamRef;
     if (!el) return;
-    const target = el.scrollHeight - el.clientHeight;
-    const start = el.scrollTop;
-    const delta = target - start;
-    if (Math.abs(delta) < 2) {
-      el.scrollTop = target;
-      return;
-    }
-    const reduced =
-      document.documentElement.dataset.motion === "reduced" ||
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    if (reduced) {
-      el.scrollTop = target;
-      return;
-    }
-    const t0 = performance.now();
-    const dur = Math.min(240, Math.max(150, Math.round(125 + Math.sqrt(Math.abs(delta)) * 2.6)));
-    const step = (now: number) => {
-      const p = Math.min(1, (now - t0) / dur);
-      el.scrollTop = start + delta * (1 - Math.pow(1 - p, 5));
-      if (p < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
+    springScrollTo(el, "top", el.scrollHeight - el.clientHeight, { omega: 38 });
   };
 
   const isActiveRun = createMemo(
@@ -3392,9 +3379,11 @@ export function ThreadPane(props: ThreadPaneProps) {
           class="tp-stream"
           onScroll={handleStreamScroll}
           onWheel={(e) => {
+            cancelSpringScroll(streamRef, "top");
             if (e.deltaY < 0) userScrollIntentUntil = performance.now() + 450;
           }}
           onTouchMove={() => {
+            cancelSpringScroll(streamRef, "top");
             userScrollIntentUntil = performance.now() + 450;
           }}
           onPointerDown={(e) => {

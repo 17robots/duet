@@ -61,6 +61,7 @@ import type { ImportCategory, ImportInitialSource } from "./ImportModal";
 import type { SharedBrowserUpdate } from "./PreviewPane";
 import type { SettingsTabId } from "./SettingsModal";
 import { playAttentionChime, playDoneChime } from "./sound";
+import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring";
 import {
   ALL_WIDTH_PRESETS,
   type AppearancePrefs,
@@ -690,6 +691,8 @@ export function App() {
 
   // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
+  const [stripFromOverview, setStripFromOverview] = createSignal(false);
+  let stripFromOverviewTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
 
   // Named Workspace Switcher / Creator Popover
@@ -803,7 +806,6 @@ export function App() {
   let ovContainerRef: HTMLDivElement | undefined;
   const stripRefs = new Map<string, HTMLDivElement>();
   const getActiveStrip = () => stripRefs.get(activeWorkspace());
-  let glideRafId: number | null = null;
   let glideSeq = 0;
   let stripScrollRaf: number | null = null;
 
@@ -811,11 +813,10 @@ export function App() {
     const el = ovStripRefs.get(ws);
     if (!el) return;
     const step = Math.max(360, Math.round(el.clientWidth * 0.72));
-    el.scrollBy({ left: direction * step, behavior: "smooth" });
+    springScrollTo(el, "left", el.scrollLeft + direction * step, { omega: 34 });
   };
 
   const scrollOvToTarget = (ws: string, colId?: string, instant = false) => {
-    const behavior: ScrollBehavior = instant ? "auto" : "smooth";
     const runScroll = (attempt = 0) => {
       const ovEl = ovContainerRef;
       const ribbonEl = ovRibbonRefs.get(ws);
@@ -852,10 +853,15 @@ export function App() {
         }
       }
 
-      if (nextTop !== null) ovEl.scrollTo({ top: nextTop, behavior });
-      if (nextLeft !== null && stripEl) stripEl.scrollTo({ left: nextLeft, behavior });
+      if (nextTop !== null) {
+        springScrollTo(ovEl, "top", nextTop, { instant, omega: 36 });
+      }
+      if (nextLeft !== null && stripEl) {
+        springScrollTo(stripEl, "left", nextLeft, { instant, omega: 36 });
+      }
     };
-    requestAnimationFrame(() => runScroll(0));
+    if (instant) queueMicrotask(() => runScroll(0));
+    else runScroll(0);
   };
 
   const scheduleStripHydrate = () => {
@@ -867,47 +873,16 @@ export function App() {
   };
 
   const cancelStripGlide = () => {
-    if (glideRafId !== null) {
-      cancelAnimationFrame(glideRafId);
-      glideRafId = null;
-    }
+    cancelSpringScroll(getActiveStrip(), "left");
   };
 
-  const animateStripScroll = (container: HTMLElement, targetLeft: number, durationMs?: number) => {
-    cancelStripGlide();
-    const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
-    const dest = Math.max(0, Math.min(maxScroll, targetLeft));
-    const start = container.scrollLeft;
-    const delta = dest - start;
-    if (Math.abs(delta) < 1.5) {
-      container.scrollLeft = dest;
-      return;
-    }
-    const reduced =
-      appearance().motion === "reduced" ||
-      (typeof window !== "undefined" &&
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    const dur =
-      durationMs ?? Math.min(280, Math.max(175, Math.round(145 + Math.sqrt(Math.abs(delta)) * 3.8)));
-    if (reduced || dur <= 0) {
-      container.scrollLeft = dest;
-      return;
-    }
-    const t0 = performance.now();
-    const step = (now: number) => {
-      const p = Math.min(1, (now - t0) / dur);
-      // Silky quintic ease-out: immediate response with velvety Niri deceleration
-      const eased = 1 - Math.pow(1 - p, 5);
-      container.scrollLeft = start + delta * eased;
-      if (p < 1) {
-        glideRafId = requestAnimationFrame(step);
-      } else {
-        container.scrollLeft = dest;
-        glideRafId = null;
-        scheduleStripHydrate();
-      }
-    };
-    glideRafId = requestAnimationFrame(step);
+  const animateStripScroll = (container: HTMLElement, targetLeft: number, instant = false) => {
+    const reduced = appearance().motion === "reduced";
+    springScrollTo(container, "left", targetLeft, {
+      instant: instant || reduced,
+      omega: 34,
+      onComplete: () => scheduleStripHydrate(),
+    });
   };
 
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1329,7 +1304,6 @@ export function App() {
 
   const glideToColumn = (colId: string, instant = false) => {
     const token = ++glideSeq;
-    cancelStripGlide();
     const runGlide = (attempt = 0) => {
       if (token !== glideSeq) return;
       const el = colElementRefs.get(colId);
@@ -1383,30 +1357,38 @@ export function App() {
         }
       }
       if (targetLeft !== null) {
-        animateStripScroll(container, targetLeft, instant ? 0 : undefined);
+        animateStripScroll(container, targetLeft, instant);
       }
       setStripScrollTick((t) => t + 1);
       scheduleStripHydrate();
     };
-    // For instant snaps (workspace switches / Overview exit), run in a microtask before the
-    // browser paints Frame 0 so Column 0 never flashes before jumping to the focused column.
+    // Instant snaps run in a microtask before Frame 0 paint; interactive glides kick synchronously
+    // when the column is already mounted so there is zero 1-frame input lag (Neovide feel).
     if (instant) {
+      cancelStripGlide();
       queueMicrotask(() => runGlide(0));
     } else {
-      requestAnimationFrame(() => runGlide(0));
+      runGlide(0);
     }
   };
 
   // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
-  // and immediately snap the kept-mounted Niri strip back to the chosen column when leaving Overview.
+  // and immediately snap + zoom-dive the kept-mounted Niri strip back to the chosen column on exit.
   createEffect(
     () => overviewMode(),
     (isOv, prevOv) => {
       if (isOv) {
+        setStripFromOverview(false);
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
       } else if (prevOv && !zenFocusMode()) {
         const cur = focusedColId();
         if (cur) glideToColumn(cur, true);
+        if (stripFromOverviewTimer) clearTimeout(stripFromOverviewTimer);
+        setStripFromOverview(true);
+        stripFromOverviewTimer = setTimeout(() => {
+          setStripFromOverview(false);
+          stripFromOverviewTimer = null;
+        }, 160);
       }
     },
   );
@@ -8845,7 +8827,10 @@ export function App() {
             </div>
         </Show>
 
-        <div class="niri-main-view" style={overviewMode() ? "display:none" : undefined}>
+        <div
+          class={`niri-main-view ${stripFromOverview() ? "from-overview" : ""}`}
+          style={overviewMode() ? "display:none" : undefined}
+        >
           {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Niri Strip */}
           <Show
             when={!zenFocusMode() || !focusedCol()}
@@ -8977,8 +8962,10 @@ export function App() {
               class={`${isWsActive() ? "niri-strip" : "niri-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""}`}
               data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => stripRefs.set(stripWs(), el)}
-              onScroll={() => {
-                if (isWsActive() && glideRafId === null) scheduleStripHydrate();
+              onScroll={(e) => {
+                if (isWsActive() && !isSpringScrolling(e.currentTarget, "left")) {
+                  scheduleStripHydrate();
+                }
               }}
               onWheel={() => {
                 if (isWsActive()) cancelStripGlide();
