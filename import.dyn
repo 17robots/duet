@@ -1359,26 +1359,32 @@ fn load_t3_prompts_with_db(
   prep_ok := true
   prep := sqlite.prepare(
     db,
-    `SELECT ti.turn_item_id,
-            COALESCE(ti.run_id, ''),
-            ti.type,
-            COALESCE(ti.status, ''),
-            COALESCE(json_extract(ti.payload_json, '$.startedAt'), ti.updated_at, ''),
-            COALESCE(json_extract(ti.payload_json, '$.completedAt'), ''),
-            COALESCE(json_extract(ti.payload_json, '$.questions'), ''),
-            COALESCE(json_extract(ti.payload_json, '$.answers'), ''),
-            COALESCE(rr.status, ''),
-            COALESCE(json_extract(rr.payload_json, '$.answers'), ''),
-            COALESCE(json_extract(ti.payload_json, '$.title'), ''),
-            COALESCE(json_extract(ti.payload_json, '$.label'), ''),
-            COALESCE(json_extract(ti.payload_json, '$.reason'), '')
-     FROM orchestration_v2_projection_turn_items ti
-     LEFT JOIN orchestration_v2_projection_runtime_requests rr
-       ON rr.runtime_request_id = json_extract(ti.payload_json, '$.requestId')
-     WHERE ti.thread_id = ?1
-       AND ti.type IN ('user_input_request', 'secret_request')
-     ORDER BY ti.ordinal ASC
-     LIMIT 32`,
+    `SELECT turn_item_id, run_id, type, status, started_at, completed_at,
+            questions_json, ti_ans, rr_st, rr_ans, raw_title, raw_label, raw_reason
+     FROM (
+       SELECT ti.turn_item_id,
+              COALESCE(ti.run_id, '') AS run_id,
+              ti.type,
+              COALESCE(ti.status, '') AS status,
+              COALESCE(json_extract(ti.payload_json, '$.startedAt'), ti.updated_at, '') AS started_at,
+              COALESCE(json_extract(ti.payload_json, '$.completedAt'), '') AS completed_at,
+              COALESCE(json_extract(ti.payload_json, '$.questions'), '') AS questions_json,
+              COALESCE(json_extract(ti.payload_json, '$.answers'), '') AS ti_ans,
+              COALESCE(rr.status, '') AS rr_st,
+              COALESCE(json_extract(rr.payload_json, '$.answers'), '') AS rr_ans,
+              COALESCE(json_extract(ti.payload_json, '$.title'), '') AS raw_title,
+              COALESCE(json_extract(ti.payload_json, '$.label'), '') AS raw_label,
+              COALESCE(json_extract(ti.payload_json, '$.reason'), '') AS raw_reason,
+              ti.ordinal
+       FROM orchestration_v2_projection_turn_items ti
+       LEFT JOIN orchestration_v2_projection_runtime_requests rr
+         ON rr.runtime_request_id = json_extract(ti.payload_json, '$.requestId')
+       WHERE ti.thread_id = ?1
+         AND ti.type IN ('user_input_request', 'secret_request')
+       ORDER BY ti.ordinal DESC
+       LIMIT 32
+     )
+     ORDER BY ordinal ASC`,
   ) catch {
     prep_ok = false
     break sqlite.Prepared{}
@@ -1408,23 +1414,47 @@ fn load_t3_prompts_with_db(
     raw_label := bytes.trim(sqlite.text(arena, &stmt, 11))
     raw_reason := bytes.trim(sqlite.text(arena, &stmt, 12))
 
-    // Map to exact turn step_id (fallback to last turn so prompt is always visible).
-    matched_idx: usize = turns.len - 1
+    is_pending := bytes.equal(rr_st, "pending") || bytes.equal(ti_st, "waiting") || bytes.equal(ti_st, "pending")
+    is_dismissed := bytes.equal(rr_st, "cancelled") || bytes.equal(rr_st, "rejected") || bytes.equal(ti_st, "cancelled") || bytes.equal(ti_st, "failed")
+
+    // Map strictly to the turn that issued this prompt.
+    // Only fall back to the latest turn for actively pending prompts so older historical
+    // answered prompts from pruned turns never pile up at the bottom of the thread.
+    matched_idx: i64 = -1
     if item_rid.len > 0 {
       j := turns.len
       for j > 0 {
         j -= 1
         if bytes.equal(turns[j].t3_run_id, item_rid) {
-          matched_idx = j
+          matched_idx = #cast(i64, j)
           break
         }
       }
     }
-    step_id := imported_turn_step_id(arena, turns, matched_idx)
+    if matched_idx < 0 && created_ms > 0 {
+      // Fallback timestamp match only if within the loaded turns' time range
+      first_ts := turns[0].started_at
+      if first_ts == 0 || created_ms >= first_ts {
+        j := turns.len
+        for j > 0 {
+          j -= 1
+          if turns[j].started_at > 0 && turns[j].started_at <= created_ms {
+            matched_idx = #cast(i64, j)
+            break
+          }
+        }
+      }
+    }
+    if matched_idx < 0 {
+      if is_pending {
+        matched_idx = #cast(i64, turns.len - 1)
+      } else {
+        continue
+      }
+    }
+    step_id := imported_turn_step_id(arena, turns, #cast(usize, matched_idx))
     pid := strings.format(arena, "t3prm_{}", fnv1a64_hex(arena, item_id))
 
-    is_pending := bytes.equal(rr_st, "pending") || bytes.equal(ti_st, "waiting") || bytes.equal(ti_st, "pending")
-    is_dismissed := bytes.equal(rr_st, "cancelled") || bytes.equal(rr_st, "rejected") || bytes.equal(ti_st, "cancelled") || bytes.equal(ti_st, "failed")
     status: []const u8 = "answered"
     if is_pending {
       status = "pending"
@@ -1459,7 +1489,7 @@ fn load_t3_prompts_with_db(
       }
     }
 
-    if created_ms == 0 { created_ms = turns[matched_idx].started_at }
+    if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
     ans_ts := completed_ms
     if bytes.equal(status, "pending") { ans_ts = 0 }
 
@@ -3942,9 +3972,7 @@ fn sync_imported_run_internal(
     if expected_subs > 64 { expected_subs = 64 }
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     t3_prm_cnt := t3_thread_prompt_count_with_db(use_db, external_id)
-    expected_prms := t3_prm_cnt
-    if expected_prms > 32 { expected_prms = 32 }
-    missing_prompts := expected_prms > 0 && count_imported_prompts_db(eng, run_id) < expected_prms
+    missing_prompts := t3_prm_cnt > 0 && count_imported_prompts_db(eng, run_id) == 0
     if !force && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
