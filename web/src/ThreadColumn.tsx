@@ -1,7 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconCopy, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
+import { IconBookmark, IconBranch, IconCheck, IconChevronDown, IconCopy, IconEdit, IconFolder, IconGitPr, IconLink, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
@@ -514,10 +514,19 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function buildTurnLink(runId: string, stepId?: string): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const qs = stepId
+    ? `run=${encodeURIComponent(runId)}&turn=${encodeURIComponent(stepId)}`
+    : `run=${encodeURIComponent(runId)}`;
+  return `${origin}/?${qs}`;
+}
+
 function UserMessageBubble(props: {
   raw?: string;
   text?: string;
   attachments?: ParsedAttachment[];
+  copyLink?: string;
   onOpenFile?: (path: string, line: number) => void;
   onOpenImage?: (src: string, alt?: string) => void;
   onSaveSnippet?: (name: string, body: string) => void;
@@ -531,6 +540,7 @@ function UserMessageBubble(props: {
   const [editDraft, setEditDraft] = createSignal("");
   const [rewindCodeChk, setRewindCodeChk] = createSignal(Boolean(props.hasCodeCheckpoint));
   const [copiedUserMsg, setCopiedUserMsg] = createSignal(false);
+  const [copiedUserLink, setCopiedUserLink] = createSignal(false);
   const parsed = createMemo(
     () => {
       if (props.raw !== undefined) {
@@ -682,62 +692,87 @@ function UserMessageBubble(props: {
 
         <Show when={parsed().text.length > 0}>
           <div class="msg-user-row">
-            <Show when={props.onEditRewind && !editingTurn()}>
-              <button
-                type="button"
-                class="msg-snippet-btn"
-                title="Edit this prompt & optionally rewind code back to this turn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEditDraft(parsed().text);
-                  setRewindCodeChk(Boolean(props.hasCodeCheckpoint));
-                  setSavingSnippet(false);
-                  setEditingTurn(true);
-                }}
-              >
-                ✎ Edit
-              </button>
-            </Show>
-            <Show when={props.onSaveSnippet && !savingSnippet() && !editingTurn()}>
-              <button
-                type="button"
-                class="msg-snippet-btn"
-                title="Save this prompt as a reusable /snippet"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const sug = parsed()
-                    .text.toLowerCase()
-                    .replace(/[^a-z0-9\s]+/g, "")
-                    .trim()
-                    .split(/\s+/)
-                    .slice(0, 2)
-                    .join("-");
-                  setSnippetName(sug || "prompt");
-                  setSavingSnippet(true);
-                }}
-              >
-                / Save
-              </button>
-            </Show>
             <Show when={!editingTurn()}>
-              <button
-                type="button"
-                class={`msg-copy-btn ${copiedUserMsg() ? "copied" : ""}`}
-                title={copiedUserMsg() ? "Copied" : "Copy message text"}
-                aria-label="Copy message text"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void copyTextToClipboard(parsed().text).then((ok) => {
-                    if (!ok) return;
-                    setCopiedUserMsg(true);
-                    window.setTimeout(() => setCopiedUserMsg(false), 1300);
-                  });
-                }}
-              >
-                <Show when={copiedUserMsg()} fallback={<IconCopy size={12} />}>
-                  <IconCheck size={12} />
+              <div class="msg-user-actions">
+                <Show when={props.onEditRewind}>
+                  <button
+                    type="button"
+                    class="msg-icon-btn msg-icon-hover"
+                    title="Edit this prompt & optionally rewind code back to this turn"
+                    aria-label="Edit prompt"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditDraft(parsed().text);
+                      setRewindCodeChk(Boolean(props.hasCodeCheckpoint));
+                      setSavingSnippet(false);
+                      setEditingTurn(true);
+                    }}
+                  >
+                    <IconEdit size={12} />
+                  </button>
                 </Show>
-              </button>
+                <Show when={props.onSaveSnippet && !savingSnippet()}>
+                  <button
+                    type="button"
+                    class="msg-icon-btn msg-icon-hover"
+                    title="Save this prompt as a reusable /snippet"
+                    aria-label="Save as snippet"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const sug = parsed()
+                        .text.toLowerCase()
+                        .replace(/[^a-z0-9\s]+/g, "")
+                        .trim()
+                        .split(/\s+/)
+                        .slice(0, 2)
+                        .join("-");
+                      setSnippetName(sug || "prompt");
+                      setSavingSnippet(true);
+                    }}
+                  >
+                    <IconBookmark size={12} />
+                  </button>
+                </Show>
+                <Show when={props.copyLink}>
+                  <button
+                    type="button"
+                    class={`msg-icon-btn msg-icon-hover msg-link-btn ${copiedUserLink() ? "copied" : ""}`}
+                    title={copiedUserLink() ? "Link copied" : "Copy link to this message"}
+                    aria-label="Copy link to message"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!props.copyLink) return;
+                      void copyTextToClipboard(props.copyLink).then((ok) => {
+                        if (!ok) return;
+                        setCopiedUserLink(true);
+                        window.setTimeout(() => setCopiedUserLink(false), 1300);
+                      });
+                    }}
+                  >
+                    <Show when={copiedUserLink()} fallback={<IconLink size={12} />}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class={`msg-icon-btn msg-copy-btn ${copiedUserMsg() ? "copied" : ""}`}
+                  title={copiedUserMsg() ? "Copied" : "Copy message text"}
+                  aria-label="Copy message text"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void copyTextToClipboard(parsed().text).then((ok) => {
+                      if (!ok) return;
+                      setCopiedUserMsg(true);
+                      window.setTimeout(() => setCopiedUserMsg(false), 1300);
+                    });
+                  }}
+                >
+                  <Show when={copiedUserMsg()} fallback={<IconCopy size={12} />}>
+                    <IconCheck size={12} />
+                  </Show>
+                </button>
+              </div>
             </Show>
             <div class="msg-user-bubble">{parsed().text}</div>
           </div>
@@ -1724,6 +1759,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [syncingNow, setSyncingNow] = createSignal(false);
 
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
+  const [copiedLinkTurnId, setCopiedLinkTurnId] = createSignal("");
   const [quoteMenuStepId, setQuoteMenuStepId] = createSignal("");
   let lastAppliedQuoteSeq = 0;
 
@@ -3549,6 +3585,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           <Show when={run().prompt && hiddenTurnCount() === 0}>
             <UserMessageBubble
               raw={run().prompt}
+              copyLink={buildTurnLink(run().id, steps()[0]?.step_id)}
               onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
               onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
               onSaveSnippet={handleSaveSnippet}
@@ -3620,6 +3657,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={showTurnUserBubble()}>
                     <UserMessageBubble
                       raw={step().prompt}
+                      copyLink={buildTurnLink(run().id, step().step_id)}
                       onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
                       onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
                       onSaveSnippet={handleSaveSnippet}
@@ -3847,6 +3885,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                             </Show>
                             <Show when={copiedTurnId() === step().step_id}>
                               <span>Copied</span>
+                            </Show>
+                          </button>
+                          <button
+                            type="button"
+                            class={`turn-act-btn turn-link-btn turn-act-secondary ${copiedLinkTurnId() === step().step_id ? "copied" : ""}`}
+                            title={copiedLinkTurnId() === step().step_id ? "Link copied" : "Copy link to this response"}
+                            aria-label="Copy link to response"
+                            onClick={() => {
+                              void copyTextToClipboard(buildTurnLink(run().id, step().step_id)).then((ok) => {
+                                if (!ok) return;
+                                setCopiedLinkTurnId(step().step_id);
+                                window.setTimeout(() => {
+                                  if (copiedLinkTurnId() === step().step_id) setCopiedLinkTurnId("");
+                                }, 1300);
+                              });
+                            }}
+                          >
+                            <Show when={copiedLinkTurnId() === step().step_id} fallback={<IconLink size={12} />}>
+                              <IconCheck size={12} />
                             </Show>
                           </button>
                           <Show when={step().status !== "running"}>

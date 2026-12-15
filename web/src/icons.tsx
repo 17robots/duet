@@ -231,6 +231,32 @@ export function IconCopy(p: IconProps) {
   );
 }
 
+export function IconEdit(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M11.35 2.65a1.5 1.5 0 012.12 2.12L6.1 12.15 2.75 13.25l1.1-3.35 7.5-7.25z" />
+      <path d="M9.9 4.1l2 2" />
+    </svg>
+  );
+}
+
+export function IconBookmark(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M4 2.5h8a1 1 0 011 1v10.25L8 10.75l-5 3V3.5a1 1 0 011-1z" />
+    </svg>
+  );
+}
+
+export function IconLink(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M6.75 9.25a3 3 0 004.24 0l2-2a3 3 0 00-4.24-4.24l-1.1 1.1" />
+      <path d="M9.25 6.75a3 3 0 00-4.24 0l-2 2a3 3 0 004.24 4.24l1.1-1.1" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

@@ -3704,6 +3704,36 @@ export function App() {
       } else {
         spawnDraftColumn("quick", activeWorkspace());
       }
+
+      // Honor deep-link query params (?run=<id>&turn=<stepId>) copied via Copy Link buttons
+      try {
+        const qs = new URLSearchParams(window.location.search);
+        const linkRunId = (qs.get("run") || "").trim();
+        const linkTurnId = (qs.get("turn") || "").trim();
+        if (linkRunId) {
+          const targetRun = runs().find((r) => r.id === linkRunId);
+          if (targetRun) {
+            jumpToRun(targetRun);
+            if (linkTurnId) {
+              const scrollTurn = (tries = 0) => {
+                const el = document.querySelector(`[data-turn-id="${CSS.escape(linkTurnId)}"]`);
+                if (el) {
+                  el.scrollIntoView({ behavior: "smooth", block: "center" });
+                } else if (tries < 20) {
+                  window.setTimeout(() => scrollTurn(tries + 1), 100);
+                }
+              };
+              window.setTimeout(() => scrollTurn(0), 120);
+            }
+          }
+          qs.delete("run");
+          qs.delete("turn");
+          const clean = qs.toString();
+          window.history.replaceState(null, "", `${window.location.pathname}${clean ? `?${clean}` : ""}${window.location.hash}`);
+        }
+      } catch {
+        // ignore URL parse errors
+      }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to connect to duet server");
     } finally {

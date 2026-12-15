@@ -3846,7 +3846,14 @@
   border-color: rgba(125, 211, 252, 0.4);
 }
 
-.msg-copy-btn {
+.msg-user-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.msg-icon-btn {
   width: 24px;
   height: 24px;
   padding: 0;
@@ -3863,23 +3870,27 @@
   transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 
-.msg-user:hover .msg-copy-btn,
-.msg-copy-btn:hover,
-.msg-copy-btn:focus-visible,
-.msg-copy-btn.copied {
+.msg-icon-btn.msg-icon-hover {
+  opacity: 0;
+}
+
+.msg-user:hover .msg-icon-btn,
+.msg-icon-btn:hover,
+.msg-icon-btn:focus-visible,
+.msg-icon-btn.copied {
   opacity: 1;
 }
 
-.msg-copy-btn:hover {
+.msg-icon-btn:hover {
   color: var(--text);
   background: rgba(255, 255, 255, 0.06);
 }
 
-.msg-copy-btn.copied {
+.msg-icon-btn.copied {
   color: var(--ok);
 }
 
-[data-theme="paper"] .msg-copy-btn:hover {
+[data-theme="paper"] .msg-icon-btn:hover {
   background: rgba(15, 23, 42, 0.06);
 }
 
