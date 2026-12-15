@@ -7451,6 +7451,12 @@ export function App() {
       attentionInboxOpen(),
   );
 
+  // Compact keycap label while holding Alt (strips leading "Alt+" since Alt is already held)
+  const altHintLabel = (chord: string): string =>
+    formatChord(chord)
+      .replace(/^Alt\+/i, "")
+      .replace(/^Shift\+/i, "⇧");
+
   return (
     <div
       class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
@@ -7458,17 +7464,17 @@ export function App() {
       {/* Top-edge hover trigger + subtle edge handle when Top Chrome Bar is hidden */}
       <Show when={topbarHidden()}>
         <div
-          class={`topbar-hover-edge ${topbarPeekOpen() || topbarAnyPopoverOpen() ? "is-open" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
-          title="Hover top edge to peek top bar (Alt+Shift+B)"
+          class={`topbar-hover-edge ${topbarPeekOpen() || topbarAnyPopoverOpen() || altPeek() ? "is-open" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
+          title="Hover top edge or hold Alt to peek top bar (Alt+Shift+B)"
           onMouseEnter={openTopbarPeek}
           onMouseLeave={scheduleCloseTopbarPeek}
           onClick={openTopbarPeek}
         />
       </Show>
 
-      {/* Whisper-quiet 38px Top Chrome (auto-peeks smoothly when hidden) */}
+      {/* Whisper-quiet 38px Top Chrome (auto-peeks smoothly when hidden or holding Alt) */}
       <header
-        class={`chrome-bar ${topbarHidden() ? "is-hidden" : ""} ${topbarPeekOpen() || topbarAnyPopoverOpen() ? "peek-open" : ""}`}
+        class={`chrome-bar ${topbarHidden() ? "is-hidden" : ""} ${topbarPeekOpen() || topbarAnyPopoverOpen() || altPeek() ? "peek-open" : ""}`}
         onMouseEnter={() => {
           if (topbarHidden()) openTopbarPeek();
         }}
@@ -7506,7 +7512,7 @@ export function App() {
           <div class="ws-menu-anchor">
             <button
               type="button"
-              class={`ws-crumb-btn ${isHomeWorkspace(activeWorkspace()) ? "is-home" : ""} ${wsMenuOpen() ? "open" : ""}`}
+              class={`ws-crumb-btn has-alt-hint ${isHomeWorkspace(activeWorkspace()) ? "is-home" : ""} ${wsMenuOpen() ? "open" : ""}`}
               onClick={() => {
                 setNewMenuOpen(false);
                 setMachineMenuOpen(false);
@@ -7524,6 +7530,9 @@ export function App() {
                 </span>
               </Show>
               <IconChevronDown size={11} class="pill-caret" />
+              <span class="alt-kbd-hint" aria-hidden="true">
+                {`${altHintLabel(keybinds().wsDown)}/${altHintLabel(keybinds().wsUp)}`}
+              </span>
             </button>
 
             <Show when={wsMenuOpen()}>
@@ -7723,7 +7732,7 @@ export function App() {
           {/* One-click Jump to ⌂ Home (Live across all repos) / return to previous project */}
           <button
             type="button"
-            class={`live-strip-pill ${isHomeWorkspace(activeWorkspace()) ? "active" : ""}`}
+            class={`live-strip-pill has-alt-hint ${isHomeWorkspace(activeWorkspace()) ? "active" : ""}`}
             title={
               isHomeWorkspace(activeWorkspace())
                 ? `Return to /${lastProjectWs()} (or Alt+J)`
@@ -7751,6 +7760,9 @@ export function App() {
             <Show when={liveActiveCount() > 0}>
               <strong>{liveActiveCount()}</strong>
             </Show>
+            <span class="alt-kbd-hint" aria-hidden="true">
+              {altHintLabel(keybinds().goHome)}
+            </span>
           </button>
 
           {/* Unified Vertical Tabs Trigger Pill: single click opens/closes Mission Rail */}
@@ -7805,7 +7817,7 @@ export function App() {
               <div class="menu-anchor">
                 <button
                   type="button"
-                  class={`status-pill ${urgentAttentionCount() > 0 ? "st-warn" : "st-muted"} clickable`}
+                  class={`status-pill has-alt-hint ${urgentAttentionCount() > 0 ? "st-warn" : "st-muted"} clickable`}
                   title={`Attention Inbox (Alt+A) · Next (${formatChord(keybinds().jumpAttention)})`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -7816,6 +7828,9 @@ export function App() {
                   }}
                 >
                   <span>⚡ {urgentAttentionCount()} needs you</span>
+                  <span class="alt-kbd-hint" aria-hidden="true">
+                    {altHintLabel(keybinds().jumpAttention)}
+                  </span>
                 </button>
                 <Show when={attentionInboxOpen()}>
                   <div
@@ -7911,11 +7926,14 @@ export function App() {
           <Show when={zenFocusMode()}>
             <button
               type="button"
-              class="chrome-btn active"
+              class="chrome-btn has-alt-hint active"
               onClick={() => setZenFocusMode(false)}
               title="Back to horizontal Niri strip (Alt+F / Esc)"
             >
               ← Strip
+              <span class="alt-kbd-hint" aria-hidden="true">
+                {altHintLabel(keybinds().toggleFocus)}
+              </span>
             </button>
           </Show>
 
@@ -7949,6 +7967,9 @@ export function App() {
                 <IconChevronDown size={11} />
               </button>
             </div>
+            <span class="alt-kbd-hint" aria-hidden="true">
+              {altHintLabel(keybinds().newChat)}
+            </span>
 
             <Show when={newMenuOpen()}>
               <div class="glass-menu spawn-menu">
@@ -8119,7 +8140,7 @@ export function App() {
                 <div class="menu-anchor">
                   <button
                     type="button"
-                    class={`chrome-btn layout-pill-btn ${layoutMenuOpen() ? "active" : ""}`}
+                    class={`chrome-btn layout-pill-btn has-alt-hint ${layoutMenuOpen() ? "active" : ""}`}
                     title={`Column layout: ${curMeta().label} (${curMeta().pct}) · click to switch or Alt+R to cycle`}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -8135,6 +8156,9 @@ export function App() {
                         {col().tabbed ? `⧉${col().runIds.length}` : `⊟${col().runIds.length}`}
                       </span>
                     </Show>
+                    <span class="alt-kbd-hint" aria-hidden="true">
+                      {altHintLabel(keybinds().cycleWidth)}
+                    </span>
                   </button>
                   <Show when={layoutMenuOpen()}>
                     <div
@@ -8443,7 +8467,7 @@ export function App() {
 
           <button
             type="button"
-            class={`chrome-btn icon-only ${overviewMode() ? "active" : ""}`}
+            class={`chrome-btn icon-only has-alt-hint ${overviewMode() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
               setZenFocusMode(false);
@@ -8452,6 +8476,9 @@ export function App() {
             title="Expanded-out Niri Overview (Alt+O)"
           >
             <IconGrid size={14} />
+            <span class="alt-kbd-hint" aria-hidden="true">
+              {altHintLabel(keybinds().toggleOverview)}
+            </span>
           </button>
           <button
             type="button"
@@ -8467,7 +8494,7 @@ export function App() {
           </button>
           <button
             type="button"
-            class={`chrome-btn icon-only ${settingsOpen() ? "active" : ""}`}
+            class={`chrome-btn icon-only has-alt-hint ${settingsOpen() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
               setSettingsOpen((v) => !v);
@@ -8475,10 +8502,13 @@ export function App() {
             title="Settings & Projects (Alt+,)"
           >
             <IconSettings size={14} />
+            <span class="alt-kbd-hint" aria-hidden="true">
+              {altHintLabel(keybinds().openSettings)}
+            </span>
           </button>
           <button
             type="button"
-            class={`chrome-btn icon-only topbar-hide-btn ${topbarHidden() ? "active" : ""}`}
+            class={`chrome-btn icon-only topbar-hide-btn has-alt-hint ${topbarHidden() ? "active" : ""}`}
             onClick={() => toggleTopbarHidden()}
             title={
               topbarHidden()
@@ -8488,6 +8518,9 @@ export function App() {
             aria-label={topbarHidden() ? "Pin top bar" : "Hide top bar"}
           >
             {topbarHidden() ? "⌄" : "⌃"}
+            <span class="alt-kbd-hint align-right" aria-hidden="true">
+              {altHintLabel(keybinds().toggleTopbar)}
+            </span>
           </button>
         </div>
       </header>
@@ -8659,7 +8692,9 @@ export function App() {
             >
               <span class="ws-peek-name">{railHidden() ? "⇥ Pin workspace rail" : "⇤ Hide rail"}</span>
               <span class="spacer" />
-              <span class="ws-peek-count">Alt+B</span>
+              <span class={`ws-peek-num ${altPeek() ? "lit" : ""}`}>
+                {altPeek() ? altHintLabel(keybinds().toggleRail) : formatChord(keybinds().toggleRail)}
+              </span>
             </button>
           </div>
         </nav>

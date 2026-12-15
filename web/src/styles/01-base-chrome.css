@@ -299,9 +299,66 @@ select {
 }
 
 .chrome-bar:hover .topbar-hide-btn,
+.compositor-shell.alt-peek .topbar-hide-btn,
 .topbar-hide-btn.active,
 .topbar-hide-btn:focus-visible {
   opacity: 1;
+}
+
+/* Hold-Alt keycap hints anchored cleanly below topbar controls (zero layout shift) */
+.has-alt-hint {
+  position: relative;
+}
+
+.alt-kbd-hint {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 50%;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--glass-bg, #111216);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 65;
+  opacity: 0;
+  transform: translate3d(-50%, -4px, 0) scale3d(0.92, 0.92, 1);
+  transition: opacity 95ms var(--ease-neovide), transform 110ms var(--ease-neovide);
+  will-change: transform, opacity;
+}
+
+.alt-kbd-hint.align-right {
+  left: auto;
+  right: 0;
+  transform: translate3d(0, -4px, 0) scale3d(0.92, 0.92, 1);
+}
+
+.compositor-shell.alt-peek .alt-kbd-hint {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale3d(1, 1, 1);
+}
+
+.compositor-shell.alt-peek .alt-kbd-hint.align-right {
+  transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+}
+
+[data-theme="paper"] .alt-kbd-hint {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.16);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+  color: #0f172a;
 }
 
 .chrome-left,
