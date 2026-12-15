@@ -1767,7 +1767,17 @@ export function ThreadPane(props: ThreadPaneProps) {
               <span>{stMeta().label}</span>
               <Show when={run().status === "running" && run().created_at > 0}>
                 <span class="status-dur">
-                  {formatDuration(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
+                  {(() => {
+                    const list = steps();
+                    let activeStart = run().created_at;
+                    for (let i = list.length - 1; i >= 0; i--) {
+                      if (list[i].status === "running" && list[i].started_at > 0) {
+                        activeStart = list[i].started_at;
+                        break;
+                      }
+                    }
+                    return formatDuration(activeStart, 0, props.nowMs);
+                  })()}
                 </span>
               </Show>
             </span>

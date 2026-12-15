@@ -6597,7 +6597,7 @@ export function App() {
                     onSecondOpinion={(out, prm, prov) =>
                       void launchSecondOpinion(rid(), ws(), out, prm, prov)
                     }
-                    projectFree={isHomeWorkspace(ws())}
+                    projectFree={isHomeWorkspace(detail().run.workspace || ws())}
                     unread={isRunUnread(rid())}
                     workspaces={workspaces()}
                     onMoveToWorkspace={(targetWs) =>
@@ -8470,6 +8470,7 @@ export function App() {
               </div>
             }
           >
+            <div class="niri-strip-shell">
             <Show when={activeRaceGroup()}>
               {(race) => {
                 const entries = () => raceScorecards()[race().gid] ?? [];
@@ -9029,6 +9030,7 @@ export function App() {
                   &gt;_
                 </button>
               </div>
+            </div>
             </div>
 
             {/* Whisper-quiet Floating Pill Minimap with live Running / Approval / Done colors */}

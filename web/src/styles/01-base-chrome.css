@@ -571,9 +571,19 @@ select {
 }
 
 /* Normal Mode: Full-Bleed Horizontal Scrollable Strip (hidden native scrollbar) */
+.niri-strip-shell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
 .niri-strip {
   --strip-gap: 12px;
-  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
   min-width: 0;
   display: flex;
   align-items: stretch;
