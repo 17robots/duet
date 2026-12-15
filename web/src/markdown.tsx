@@ -1,11 +1,22 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api } from "./api";
-import { HtmlRenderCard } from "./HtmlRenderCard";
 import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
-import { PromptInputCard, parsePromptSpec } from "./PromptInputCard";
 import type { LabRunResponse } from "./types";
+
+const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
+const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
+
+function looksLikePromptSpec(raw: string): boolean {
+  try {
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    if (!p || typeof p !== "object") return false;
+    return (Array.isArray(p.questions) && p.questions.length > 0) || typeof p.question === "string";
+  } catch {
+    return false;
+  }
+}
 
 let hlLoader: Promise<typeof import("./highlighter")> | null = null;
 let cachedHl: (typeof import("./highlighter")) | null = null;
@@ -581,7 +592,11 @@ function CodeBlock(props: {
       </div>
       <Show
         when={!htmlPreviewOpen()}
-        fallback={<HtmlRenderCard title="HTML Preview" html={props.text} />}
+        fallback={
+          <Loading fallback={null}>
+            <HtmlRenderCard title="HTML Preview" html={props.text} />
+          </Loading>
+        }
       >
         <Show
           when={highlightedHtml()}
@@ -756,7 +771,7 @@ export function RichText(props: {
                                   cs().lang === "question" ||
                                   cs().lang === "ask-question") &&
                                 cs().closed &&
-                                Boolean(parsePromptSpec(cs().text))
+                                looksLikePromptSpec(cs().text)
                               }
                               fallback={
                                 <CodeBlock
@@ -767,17 +782,21 @@ export function RichText(props: {
                                 />
                               }
                             >
-                              <PromptInputCard
-                                specJson={cs().text}
-                                inlineMode
-                                onSubmit={(_, formatted) => {
-                                  props.onSubmitInlinePrompt?.(formatted);
-                                }}
-                              />
+                              <Loading fallback={null}>
+                                <PromptInputCard
+                                  specJson={cs().text}
+                                  inlineMode
+                                  onSubmit={(_, formatted) => {
+                                    props.onSubmitInlinePrompt?.(formatted);
+                                  }}
+                                />
+                              </Loading>
                             </Show>
                           }
                         >
-                          <HtmlRenderCard title="Interactive HTML" html={cs().text} />
+                          <Loading fallback={null}>
+                            <HtmlRenderCard title="Interactive HTML" html={cs().text} />
+                          </Loading>
                         </Show>
                       }
                     >

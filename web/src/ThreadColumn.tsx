@@ -1,7 +1,6 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { HtmlRenderCard } from "./HtmlRenderCard";
 import { IconBranch, IconCheck, IconChevronDown, IconFolder, IconGitPr, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
@@ -16,8 +15,9 @@ import {
   prChecksSummary,
   prStateKind,
 } from "./PrCard";
-import { PrPeekDrawer } from "./PrPeekDrawer";
-import { PromptInputCard } from "./PromptInputCard";
+const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
+const PrPeekDrawer = lazy(() => import("./PrPeekDrawer"), { export: "PrPeekDrawer" });
+const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
 import {
   type BuiltinSlashCommand,
   type ContextTag,
@@ -201,6 +201,7 @@ function TurnDiffDisclosure(props: {
   onRewind: (opId?: string) => void;
   onCommit?: () => void;
   onOpenFile?: (path: string) => void;
+  onOpenDiff?: () => void;
 }) {
   const [open, setOpen] = createSignal(false);
   const [expandedFile, setExpandedFile] = createSignal<string | null>(null);
@@ -215,6 +216,12 @@ function TurnDiffDisclosure(props: {
     return { adds, dels, count: parsedFiles().length };
   });
 
+  const basenameOf = (p: string) => {
+    const clean = p.replace(/^\/+/, "");
+    const seg = clean.split("/").filter(Boolean).pop();
+    return seg || p;
+  };
+
   return (
     <Show when={props.diff.trim().length > 0}>
       <div class="turn-diff-wrap">
@@ -226,16 +233,51 @@ function TurnDiffDisclosure(props: {
           >
             <span class={`caret ${open() ? "open" : ""}`}>▸</span>
             <span>
-              {stats().count === 1 ? "1 file changed" : `${stats().count} files changed`}
+              {stats().count === 1 ? "1 file" : `${stats().count} files`}
             </span>
             <span class="diff-plus">+{stats().adds}</span>
             <span class="diff-minus">−{stats().dels}</span>
           </button>
+          <Show when={!open() && parsedFiles().length > 0 && parsedFiles()[0].path !== "changes"}>
+            <div class="turn-diff-chips">
+              <For each={parsedFiles().slice(0, 4)}>
+                {(f) => (
+                  <button
+                    type="button"
+                    class="turn-diff-chip"
+                    title={`${f.path} (+${f.adds} −${f.dels}) — click to open`}
+                    onClick={() => {
+                      if (props.onOpenFile) props.onOpenFile(f.path);
+                      else {
+                        setExpandedFile(f.path);
+                        setOpen(true);
+                      }
+                    }}
+                  >
+                    {basenameOf(f.path)}
+                  </button>
+                )}
+              </For>
+              <Show when={parsedFiles().length > 4}>
+                <span class="turn-diff-more">+{parsedFiles().length - 4}</span>
+              </Show>
+            </div>
+          </Show>
           <div class="turn-diff-acts">
+            <Show when={!props.projectFree && props.onOpenDiff}>
+              <button
+                type="button"
+                class="turn-diff-ghost-btn"
+                title="Open Git Diff pane beside this thread"
+                onClick={() => props.onOpenDiff?.()}
+              >
+                Diff ↗
+              </button>
+            </Show>
             <Show when={!props.projectFree && props.onCommit}>
               <button
                 type="button"
-                class="mini-btn"
+                class="turn-diff-ghost-btn"
                 title="Review & commit these changes"
                 onClick={() => props.onCommit?.()}
               >
@@ -244,7 +286,7 @@ function TurnDiffDisclosure(props: {
             </Show>
             <button
               type="button"
-              class="mini-btn"
+              class="turn-diff-ghost-btn"
               title={
                 props.opId
                   ? `Restore jj operation ${props.opId}`
@@ -252,7 +294,7 @@ function TurnDiffDisclosure(props: {
               }
               onClick={() => props.onRewind(props.opId)}
             >
-              {props.opId ? `↺ jj ${props.opId.slice(0, 6)}` : "↺ Rewind"}
+              {props.opId ? `↺ ${props.opId.slice(0, 6)}` : "↺ Rewind"}
             </button>
           </div>
         </div>
@@ -3596,21 +3638,23 @@ export function ThreadPane(props: ThreadPaneProps) {
 
                   {/* Interactive HTML Renders attached to this turn (skip mounting live iframes in zoomed-out Overview) */}
                   <Show when={!props.overviewMode && (htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
-                    <div class="turn-html-renders">
-                      <For
-                        each={htmlRendersByStep().byStep.get(step().step_id) ?? []}
-                        keyed={(hr) => hr.id || hr.url}
-                      >
-                        {(hr) => (
-                          <HtmlRenderCard
-                            id={hr().id}
-                            title={hr().title}
-                            url={hr().url}
-                            initialHeight={hr().height}
-                          />
-                        )}
-                      </For>
-                    </div>
+                    <Loading fallback={null}>
+                      <div class="turn-html-renders">
+                        <For
+                          each={htmlRendersByStep().byStep.get(step().step_id) ?? []}
+                          keyed={(hr) => hr.id || hr.url}
+                        >
+                          {(hr) => (
+                            <HtmlRenderCard
+                              id={hr().id}
+                              title={hr().title}
+                              url={hr().url}
+                              initialHeight={hr().height}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </Loading>
                   </Show>
 
                   <Show when={step().output}>
@@ -3718,56 +3762,58 @@ export function ThreadPane(props: ThreadPaneProps) {
 
                   {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask + T3 Code user_input_request) */}
                   <Show when={(promptsByStep().byStep.get(step().step_id) ?? []).length > 0}>
-                    <div class="turn-prompts-stack">
-                      <For
-                        each={promptsByStep().byStep.get(step().step_id) ?? []}
-                        keyed={(p) => p.id}
-                      >
-                        {(prm) => {
-                          const isT3Synced = () => prm().id.startsWith("t3prm_");
-                          return (
-                            <PromptInputCard
-                              title={prm().title}
-                              description={prm().description}
-                              specJson={prm().spec_json}
-                              status={prm().status}
-                              responseJson={prm().response_json}
-                              isSecret={prm().is_secret}
-                              sourceBadge={isT3Synced() ? "T3 Code" : undefined}
-                              submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
-                              helperNote={
-                                isT3Synced()
-                                  ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
-                                  : undefined
-                              }
-                              onSubmit={async (ans, formattedText) => {
-                                await api.runPromptAnswer(
-                                  run().id,
-                                  prm().id,
-                                  JSON.stringify({ answers: ans }),
-                                );
-                                if (isT3Synced() && formattedText) {
-                                  props.onSteer(
-                                    formattedText,
-                                    composerProvider(),
-                                    composerModel(),
-                                    composerEffort(),
-                                    composerMode(),
-                                  );
+                    <Loading fallback={null}>
+                      <div class="turn-prompts-stack">
+                        <For
+                          each={promptsByStep().byStep.get(step().step_id) ?? []}
+                          keyed={(p) => p.id}
+                        >
+                          {(prm) => {
+                            const isT3Synced = () => prm().id.startsWith("t3prm_");
+                            return (
+                              <PromptInputCard
+                                title={prm().title}
+                                description={prm().description}
+                                specJson={prm().spec_json}
+                                status={prm().status}
+                                responseJson={prm().response_json}
+                                isSecret={prm().is_secret}
+                                sourceBadge={isT3Synced() ? "T3 Code" : undefined}
+                                submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
+                                helperNote={
+                                  isT3Synced()
+                                    ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                                    : undefined
                                 }
-                              }}
-                              onDismiss={
-                                isT3Synced()
-                                  ? undefined
-                                  : async () => {
-                                      await api.runPromptDismiss(run().id, prm().id);
-                                    }
-                              }
-                            />
-                          );
-                        }}
-                      </For>
-                    </div>
+                                onSubmit={async (ans, formattedText) => {
+                                  await api.runPromptAnswer(
+                                    run().id,
+                                    prm().id,
+                                    JSON.stringify({ answers: ans }),
+                                  );
+                                  if (isT3Synced() && formattedText) {
+                                    props.onSteer(
+                                      formattedText,
+                                      composerProvider(),
+                                      composerModel(),
+                                      composerEffort(),
+                                      composerMode(),
+                                    );
+                                  }
+                                }}
+                                onDismiss={
+                                  isT3Synced()
+                                    ? undefined
+                                    : async () => {
+                                        await api.runPromptDismiss(run().id, prm().id);
+                                      }
+                                }
+                              />
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Loading>
                   </Show>
 
                   {/* Fallback inline Pull Request cards for PRs opened on this turn whose URL was not pasted in prose */}
@@ -3809,6 +3855,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                       onRewind={(opId) => props.onRewind(opId)}
                       onCommit={() => void openShipDrawer()}
                       onOpenFile={(path) => props.onOpenFileRef?.(path, 0)}
+                      onOpenDiff={
+                        props.onOpenDiff
+                          ? () => props.onOpenDiff?.(run().worktree_path || run().cwd || ".")
+                          : undefined
+                      }
                     />
                   </Show>
                 </div>
@@ -3834,67 +3885,71 @@ export function ThreadPane(props: ThreadPaneProps) {
 
           {/* Orphan / top-level HTML renders & active prompts not bound to a specific step */}
           <Show when={htmlRendersByStep().orphans.length > 0}>
-            <div class="turn-html-renders">
-              <For each={htmlRendersByStep().orphans} keyed={(hr) => hr.id || hr.url}>
-                {(hr) => (
-                  <HtmlRenderCard
-                    id={hr().id}
-                    title={hr().title}
-                    url={hr().url}
-                    initialHeight={hr().height}
-                  />
-                )}
-              </For>
-            </div>
+            <Loading fallback={null}>
+              <div class="turn-html-renders">
+                <For each={htmlRendersByStep().orphans} keyed={(hr) => hr.id || hr.url}>
+                  {(hr) => (
+                    <HtmlRenderCard
+                      id={hr().id}
+                      title={hr().title}
+                      url={hr().url}
+                      initialHeight={hr().height}
+                    />
+                  )}
+                </For>
+              </div>
+            </Loading>
           </Show>
           <Show when={promptsByStep().orphans.length > 0}>
-            <div class="turn-prompts-stack">
-              <For each={promptsByStep().orphans} keyed={(p) => p.id}>
-                {(prm) => {
-                  const isT3Synced = () => prm().id.startsWith("t3prm_");
-                  return (
-                    <PromptInputCard
-                      title={prm().title}
-                      description={prm().description}
-                      specJson={prm().spec_json}
-                      status={prm().status}
-                      responseJson={prm().response_json}
-                      isSecret={prm().is_secret}
-                      sourceBadge={isT3Synced() ? "T3 Code" : undefined}
-                      submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
-                      helperNote={
-                        isT3Synced()
-                          ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
-                          : undefined
-                      }
-                      onSubmit={async (ans, formattedText) => {
-                        await api.runPromptAnswer(
-                          run().id,
-                          prm().id,
-                          JSON.stringify({ answers: ans }),
-                        );
-                        if (isT3Synced() && formattedText) {
-                          props.onSteer(
-                            formattedText,
-                            composerProvider(),
-                            composerModel(),
-                            composerEffort(),
-                            composerMode(),
-                          );
+            <Loading fallback={null}>
+              <div class="turn-prompts-stack">
+                <For each={promptsByStep().orphans} keyed={(p) => p.id}>
+                  {(prm) => {
+                    const isT3Synced = () => prm().id.startsWith("t3prm_");
+                    return (
+                      <PromptInputCard
+                        title={prm().title}
+                        description={prm().description}
+                        specJson={prm().spec_json}
+                        status={prm().status}
+                        responseJson={prm().response_json}
+                        isSecret={prm().is_secret}
+                        sourceBadge={isT3Synced() ? "T3 Code" : undefined}
+                        submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
+                        helperNote={
+                          isT3Synced()
+                            ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                            : undefined
                         }
-                      }}
-                      onDismiss={
-                        isT3Synced()
-                          ? undefined
-                          : async () => {
-                              await api.runPromptDismiss(run().id, prm().id);
-                            }
-                      }
-                    />
-                  );
-                }}
-              </For>
-            </div>
+                        onSubmit={async (ans, formattedText) => {
+                          await api.runPromptAnswer(
+                            run().id,
+                            prm().id,
+                            JSON.stringify({ answers: ans }),
+                          );
+                          if (isT3Synced() && formattedText) {
+                            props.onSteer(
+                              formattedText,
+                              composerProvider(),
+                              composerModel(),
+                              composerEffort(),
+                              composerMode(),
+                            );
+                          }
+                        }}
+                        onDismiss={
+                          isT3Synced()
+                            ? undefined
+                            : async () => {
+                                await api.runPromptDismiss(run().id, prm().id);
+                              }
+                        }
+                      />
+                    );
+                  }}
+                </For>
+              </div>
+            </Loading>
           </Show>
 
           {/* Instant Optimistic User Message + Thinking Shimmer (zero perceived send lag) */}
@@ -4049,17 +4104,19 @@ export function ThreadPane(props: ThreadPaneProps) {
         {/* T3-style Side Pull Request Peek Drawer (Checks, Overview, Merge, Diff, Open in Browser) */}
         <Show when={!props.overviewMode ? peekingPr() : null}>
           {(pr) => (
-            <PrPeekDrawer
-              pr={pr()}
-              dir={run().worktree_path || run().cwd || "."}
-              onClose={() => setPeekingPr(null)}
-              onOpenDiffColumn={props.onOpenDiff}
-              onNotify={props.onNotify}
-              onFixCi={(prompt) => {
-                setComposerText(prompt);
-                props.onNotify?.("Prepared CI fix prompt in composer");
-              }}
-            />
+            <Loading fallback={null}>
+              <PrPeekDrawer
+                pr={pr()}
+                dir={run().worktree_path || run().cwd || "."}
+                onClose={() => setPeekingPr(null)}
+                onOpenDiffColumn={props.onOpenDiff}
+                onNotify={props.onNotify}
+                onFixCi={(prompt) => {
+                  setComposerText(prompt);
+                  props.onNotify?.("Prepared CI fix prompt in composer");
+                }}
+              />
+            </Loading>
           )}
         </Show>
       </div>

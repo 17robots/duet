@@ -430,19 +430,20 @@ button.msg-att-chip:hover,
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border-radius: 6px;
+  gap: 5px;
+  padding: 2px 5px 2px 2px;
+  border-radius: 5px;
   border: none;
-  background: rgba(255, 255, 255, 0.03);
+  background: transparent;
   color: var(--text-muted);
   font-size: 11.5px;
   font-family: var(--mono);
   cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .activity-toggle:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-2);
   color: var(--text-soft);
 }
 
@@ -721,7 +722,7 @@ button.msg-att-chip:hover,
   justify-content: center;
   align-items: center;
   overflow-x: auto;
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
 }
 
 .md-diagram-svg svg {
@@ -747,9 +748,9 @@ button.msg-att-chip:hover,
 }
 
 .md-shell-pre {
-  border-radius: 10px;
+  border-radius: 9px;
   border: 1px solid var(--border);
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
 }
 
 /* Highlight.js dark token theme (calm Tokyo-Night / GitHub-Dark palette) */
@@ -1068,9 +1069,9 @@ button.msg-att-chip:hover,
 .lab-output-pane {
   min-height: 0;
   overflow-y: auto;
-  border-radius: 10px;
+  border-radius: 9px;
   border: 1px solid var(--border);
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -1415,7 +1416,7 @@ button.msg-att-chip:hover,
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
 }
 
 .code-lines-scroll {
@@ -1511,7 +1512,7 @@ button.msg-att-chip:hover,
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
 }
 
 .diff-chip-strip {
@@ -1609,9 +1610,9 @@ button.msg-att-chip:hover,
 }
 
 .commits-strip {
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(15, 17, 23, 0.9);
-  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: 7px 12px 9px;
   display: flex;
   flex-direction: column;
   gap: 4px;

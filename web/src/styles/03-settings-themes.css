@@ -2,11 +2,9 @@
    SETTINGS MODAL (Alt+,)
    ============================================================ */
 .glass-dialog {
-  background: #101219;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 14px 32px rgba(0, 0, 0, 0.6);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.56);
   contain: layout style;
   animation: menuIn 75ms var(--ease-snap);
 }
@@ -554,21 +552,20 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: none;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-dim);
   font-size: 11px;
   cursor: pointer;
-  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  transition: color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 
 .subagents-earlier-toggle:hover {
-  color: var(--text);
-  border-color: var(--border-strong);
-  background: var(--surface);
+  color: var(--text-soft);
+  background: var(--surface-2);
 }
 
 .subagents-earlier-chev {
@@ -577,38 +574,29 @@
 }
 
 .subagent-card {
-  border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-left: 2.5px solid rgba(125, 211, 252, 0.45);
-  background: rgba(16, 19, 27, 0.72);
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   overflow: hidden;
-  transition: border-color var(--dur-ui) var(--ease), background var(--dur-ui) var(--ease);
-}
-
-.subagent-card.st-ok {
-  border-left-color: rgba(52, 211, 153, 0.65);
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 
 .subagent-card.st-running {
-  border-left-color: var(--accent);
-}
-
-.subagent-card.st-err {
-  border-left-color: var(--err);
+  background: var(--surface-2);
 }
 
 .subagent-card:hover {
-  border-color: rgba(255, 255, 255, 0.14);
+  background: var(--surface-2);
 }
 
 .subagent-card.expanded {
-  background: rgba(14, 17, 24, 0.92);
-  border-color: rgba(125, 211, 252, 0.25);
+  background: var(--surface-elevated);
+  border-color: var(--border);
 }
 
 .subagent-link-bar {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   min-width: 0;
 }
 
@@ -617,50 +605,73 @@
   min-width: 0;
   border: none;
   background: transparent;
-  padding: 9px 10px 9px 11px;
+  padding: 5px 8px;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
   text-align: left;
   cursor: pointer;
 }
 
 .subagent-link-row:hover .subagent-link-title {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  color: var(--text);
 }
 
 .subagent-open-arrow {
-  font-size: 12px;
-  color: var(--text-muted);
+  font-size: 11px;
+  color: var(--text-dim);
   flex-shrink: 0;
-  transition: color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.subagent-card:hover .subagent-open-arrow,
+.subagent-card.expanded .subagent-open-arrow {
+  opacity: 1;
 }
 
 .subagent-link-row:hover .subagent-open-arrow {
   color: var(--accent);
-  transform: translate(1px, -1px);
 }
 
 .subagent-peek-btn {
   border: none;
-  border-left: 1px solid rgba(255, 255, 255, 0.06);
   background: transparent;
-  width: 30px;
+  width: 24px;
+  height: 24px;
+  margin-right: 3px;
+  border-radius: 5px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--text-dim);
+  opacity: 0.45;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+
+.subagent-card:hover .subagent-peek-btn,
+.subagent-peek-btn.open {
+  opacity: 1;
 }
 
 .subagent-peek-btn:hover,
 .subagent-peek-btn.open {
-  background: rgba(255, 255, 255, 0.045);
+  background: var(--surface-3);
   color: var(--text);
+}
+
+.subagent-inline-preview {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tp-parent-pill {
@@ -1084,8 +1095,8 @@
   margin-top: 6px;
   padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(125, 211, 252, 0.28);
-  background: rgba(15, 19, 28, 0.92);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -1344,19 +1355,19 @@
 }
 
 .side-dock-pill {
-  height: 28px;
-  padding: 0 11px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid rgba(192, 132, 252, 0.36);
-  background: rgba(16, 18, 26, 0.96);
-  color: #e9d5ff;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text-soft);
   font-size: 11.5px;
-  font-weight: 540;
+  font-weight: 520;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
   transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
@@ -1451,7 +1462,75 @@
 .turn-diff-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.turn-diff-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.turn-diff-chip {
+  border: none;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.turn-diff-chip:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.turn-diff-more {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.turn-diff-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+.turn-diff-wrap:hover .turn-diff-acts,
+.turn-diff-acts:focus-within {
+  opacity: 1;
+}
+
+.turn-diff-ghost-btn {
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--mono);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.turn-diff-ghost-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .diff-plus {
@@ -1465,9 +1544,9 @@
 .turn-diff-box {
   max-height: 220px;
   overflow: auto;
-  border-radius: 9px;
+  border-radius: 8px;
   border: 1px solid var(--border);
-  background: #0b0d12;
+  background: var(--code-bg, #111215);
   padding: 6px 0;
   font-family: var(--mono);
   font-size: 11.5px;
@@ -1598,10 +1677,10 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 13px 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(125, 211, 252, 0.28);
-  background: rgba(14, 18, 28, 0.85);
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
 }
 
 .conn-add-head {
@@ -2689,18 +2768,16 @@ button.conn-badge.clickable:hover {
 }
 
 .glass-dialog {
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  background: #101219;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 12px 28px rgba(0, 0, 0, 0.56);
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.54);
 }
 
 .modal-card.settings-card {
-  width: min(880px, 94vw);
-  height: min(600px, 84vh);
-  border-radius: 16px;
+  width: min(860px, 94vw);
+  height: min(580px, 84vh);
+  border-radius: 12px;
 }
 
 .settings-layout {
@@ -2813,35 +2890,34 @@ button.conn-badge.clickable:hover {
 
 .settings-section-card {
   flex-shrink: 0;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(255, 255, 255, 0.018);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
 }
 
 .settings-opt-row {
-  padding: 13px 15px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
 }
 
 .settings-opt-row strong {
-  font-size: 12.8px;
+  font-size: 12.6px;
   font-weight: 540;
   letter-spacing: -0.01em;
 }
 
 .settings-prov-card,
 .discovery-card {
-  border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.058);
-  background: rgba(255, 255, 255, 0.018);
-  transition: border-color var(--dur-ui) var(--ease), background var(--dur-ui) var(--ease), transform var(--dur-ui) var(--ease);
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  transition: border-color var(--dur-ui) var(--ease), background-color var(--dur-ui) var(--ease);
 }
 
 .settings-prov-card:hover,
 .discovery-card:hover {
-  border-color: rgba(255, 255, 255, 0.11);
-  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 /* Monochrome-crisp elevated primary button (Linear / Vercel style) */
@@ -2945,13 +3021,11 @@ button.conn-badge.clickable:hover {
 
 .glass-menu {
   padding: 5px;
-  border-radius: 13px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #11131a;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 10px 22px rgba(0, 0, 0, 0.52);
-  gap: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--glass-bg, #111216);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.52);
+  gap: 1px;
 }
 
 .menu-row {

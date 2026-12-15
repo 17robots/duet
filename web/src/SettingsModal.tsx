@@ -1,6 +1,6 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { api } from "./api";
-import { WorkflowEditor } from "./WorkflowEditor";
+const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
 import { playDoneChime } from "./sound";
 import {
   type PromptSnippet,
@@ -4715,15 +4715,17 @@ export function SettingsModal(props: SettingsModalProps) {
               </Show>
 
               <Show when={tab() === "workflows"}>
-                <WorkflowEditor
-                  providers={props.providers}
-                  defaultProvider={props.defaultProvider}
-                  onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
-                  onRunWorkflow={(wfName) => {
-                    props.onClose();
-                    props.onRunWorkflow?.(wfName);
-                  }}
-                />
+                <Loading fallback={null}>
+                  <WorkflowEditor
+                    providers={props.providers}
+                    defaultProvider={props.defaultProvider}
+                    onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
+                    onRunWorkflow={(wfName) => {
+                      props.onClose();
+                      props.onRunWorkflow?.(wfName);
+                    }}
+                  />
+                </Loading>
               </Show>
 
             </section>

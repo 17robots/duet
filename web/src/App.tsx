@@ -25,10 +25,7 @@ import {
   matchChord,
   saveKeybinds,
 } from "./keybinds";
-import { CheatsheetModal } from "./CheatsheetModal";
-import { ImageLightboxModal } from "./ImageLightboxModal";
 import { MachineSwitcher } from "./MachineSwitcher";
-import { QuickLaunchModal } from "./QuickLaunchModal";
 import { ThreadTabsSidebar, type VerticalTabsFilter } from "./ThreadTabsSidebar";
 import {
   BASE_WORKSPACES,
@@ -88,6 +85,9 @@ const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export: "ProjectCreatorModal" });
 const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
 const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
+const CheatsheetModal = lazy(() => import("./CheatsheetModal"), { export: "CheatsheetModal" });
+const ImageLightboxModal = lazy(() => import("./ImageLightboxModal"), { export: "ImageLightboxModal" });
+const QuickLaunchModal = lazy(() => import("./QuickLaunchModal"), { export: "QuickLaunchModal" });
 import {
   importSourceLabel,
   type ColumnWidthPreset,
@@ -720,11 +720,8 @@ export function App() {
   };
   const autoTiledRunIds = new Set<string>();
 
-  // Per-draft inline folder editor toggle & @ / tag trigger
+  // Per-draft inline folder editor toggle
   const [editingCwdDraft, setEditingCwdDraft] = createSignal("");
-  const [draftTagPulse, setDraftTagPulse] = createSignal<
-    Record<string, { mode: "all" | "slash"; seq: number }>
-  >({});
 
   // Settings Modal + Customizable Keybinds
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -6448,7 +6445,7 @@ export function App() {
                               <div class="menu-anchor">
                                 <button
                                   type="button"
-                                  class={`tp-tag proj-tag ${isHome() ? "home" : ""} ${draftProjMenuId() === rid() ? "active" : ""}`}
+                                  class={`tp-tag proj-tag ${isHome() ? "home" : "tp-quiet-meta"} ${draftProjMenuId() === rid() ? "active" : ""}`}
                                   title={isHome() ? "Home · click to move draft to a project" : `Project: ${rawDir() || `/${ws()}`} — click for Files or Move`}
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -6513,7 +6510,7 @@ export function App() {
                             <Show when={draft().sideOf}>
                               <button
                                 type="button"
-                                class="icon-btn"
+                                class="icon-btn tp-hover-only"
                                 title="Minimize side chat to dock"
                                 onClick={() => minimizeSideChat(rid(), ws())}
                               >
@@ -6523,7 +6520,7 @@ export function App() {
                             <Show when={!draft().sideOf && !isZen}>
                               <button
                                 type="button"
-                                class="icon-btn"
+                                class="icon-btn tp-hover-only"
                                 title="Collapse to spine (Alt+M) · Shift+click to minimize to dock"
                                 onClick={(e) => {
                                   if (e.shiftKey) minimizeThreadToDock(rid(), ws());
@@ -6535,7 +6532,7 @@ export function App() {
                             </Show>
                             <button
                               type="button"
-                              class={`icon-btn ${isZen ? "active" : ""}`}
+                              class={`icon-btn tp-hover-only ${isZen ? "active" : ""}`}
                               title="Toggle focus mode (Alt+F)"
                               onClick={() => setZenFocusMode((v) => !v)}
                             >
@@ -6544,7 +6541,7 @@ export function App() {
                             <Show when={!isZen}>
                               <button
                                 type="button"
-                                class="icon-btn"
+                                class="icon-btn tp-hover-only"
                                 title="Cycle width (Alt+R)"
                                 onClick={() => cycleColumnWidth(col().id, ws())}
                               >
@@ -6558,7 +6555,7 @@ export function App() {
                               </button>
                               <button
                                 type="button"
-                                class="icon-btn"
+                                class="icon-btn tp-hover-only"
                                 title="Close column"
                                 onClick={() => closePane(col().id, rid(), ws())}
                               >
@@ -6618,7 +6615,6 @@ export function App() {
                               }
                               value={draft().prompt}
                               tags={draft().tags}
-                              forceOpenSignal={draftTagPulse()[rid()]}
                               attachPulse={draftAttachPulse()[rid()] ?? 0}
                               voiceInterim={draftVoiceInterim()[rid()] ?? ""}
                               onPreviewImage={(url, name) => setLightboxImage({ url, name })}
@@ -6691,33 +6687,6 @@ export function App() {
                                   ⎇ {draft().useWorktree ? "Worktree" : "wt"}
                                 </button>
                               </Show>
-
-                              <button
-                                type="button"
-                                class="composer-pill quiet mono"
-                                title="Tag a file (@)"
-                                onClick={() =>
-                                  setDraftTagPulse((prev) => ({
-                                    ...prev,
-                                    [rid()]: { mode: "all", seq: (prev[rid()]?.seq ?? 0) + 1 },
-                                  }))
-                                }
-                              >
-                                @
-                              </button>
-                              <button
-                                type="button"
-                                class="composer-pill quiet mono"
-                                title="Commands & skills (/)"
-                                onClick={() =>
-                                  setDraftTagPulse((prev) => ({
-                                    ...prev,
-                                    [rid()]: { mode: "slash", seq: (prev[rid()]?.seq ?? 0) + 1 },
-                                  }))
-                                }
-                              >
-                                /
-                              </button>
                               <button
                                 type="button"
                                 class="composer-pill quiet"
@@ -9716,6 +9685,7 @@ export function App() {
 
       {/* Quick Spin-Up Bar (Alt+X) — pick any row and fire off a chat without leaving your spot */}
       <Show when={quickLaunchOpen()}>
+        <Loading fallback={null}>
         <QuickLaunchModal
           workspaces={workspaces()}
           activeWorkspace={activeWorkspace()}
@@ -9760,6 +9730,7 @@ export function App() {
           onToggleBackground={() => setQuickLaunchBackground((v) => !v)}
           onSubmit={(keepOpen) => void submitQuickLaunch(keepOpen)}
         />
+        </Loading>
       </Show>
 
       <Show when={modalOpen()}>
@@ -9833,15 +9804,17 @@ export function App() {
 
       {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}
       <Show when={shortcutsOpen()}>
-        <CheatsheetModal
-          keybinds={keybinds()}
-          onClose={() => setShortcutsOpen(false)}
-          onCustomize={() => {
-            setShortcutsOpen(false);
-            setSettingsTab("keys");
-            setSettingsOpen(true);
-          }}
-        />
+        <Loading fallback={null}>
+          <CheatsheetModal
+            keybinds={keybinds()}
+            onClose={() => setShortcutsOpen(false)}
+            onCustomize={() => {
+              setShortcutsOpen(false);
+              setSettingsTab("keys");
+              setSettingsOpen(true);
+            }}
+          />
+        </Loading>
       </Show>
 
       <Show when={projectCreatorOpen()}>
@@ -9996,13 +9969,15 @@ export function App() {
       {/* Image Lightbox Modal */}
       <Show when={lightboxImage()}>
         {(img) => (
-          <ImageLightboxModal
-            url={img().url}
-            name={img().name}
-            onClose={() => setLightboxImage(null)}
-            onOpenInPane={(url, name) => spawnImageColumn(url, name)}
-            onError={(msg) => showError(msg)}
-          />
+          <Loading fallback={null}>
+            <ImageLightboxModal
+              url={img().url}
+              name={img().name}
+              onClose={() => setLightboxImage(null)}
+              onOpenInPane={(url, name) => spawnImageColumn(url, name)}
+              onError={(msg) => showError(msg)}
+            />
+          </Loading>
         )}
       </Show>
 

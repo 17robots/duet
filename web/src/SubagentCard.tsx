@@ -174,44 +174,25 @@ export function SubagentCard(props: SubagentCardProps) {
           title={`Open ${displayLabel()} in the next chat column`}
           onClick={() => props.onOpenColumn(run().id)}
         >
-          <div class="subagent-head-top">
-            <span class="subagent-ico">
-              <Show
-                when={run().status === "running"}
-                fallback={
-                  <ProviderIcon
-                    provider={steps()[0]?.provider}
-                    model={steps()[0]?.model}
-                    preferModel={Boolean(steps()[0]?.model)}
-                    size={13}
-                  />
-                }
-              >
-                <span class="mini-spinner" />
-              </Show>
-            </span>
-            <span class="subagent-role subagent-link-title">{displayLabel()}</span>
-            <span class="tp-tag">{modelBadge()}</span>
-            <Show when={run().workspace && run().workspace !== "home"}>
-              <span class="tp-tag">/{run().workspace}</span>
-            </Show>
-            <Show when={run().worktree_branch}>
-              <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
-            </Show>
-            <span class="spacer" />
-            <span class={`subagent-state st-${statusCls()}`}>
-              {statusLabel()}
-              <Show when={run().created_at > 0}>
-                {" · "}
-                {formatDur(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)}
-              </Show>
-            </span>
-            <span class="subagent-open-arrow" aria-hidden="true">↗</span>
-          </div>
-
-          <Show when={!expanded()}>
-            <div class="subagent-preview">{summaryLine()}</div>
+          <Show
+            when={run().status === "running"}
+            fallback={<span class={`t-dot ${statusCls()}`} />}
+          >
+            <span class="mini-spinner" />
           </Show>
+          <span class="subagent-role subagent-link-title">{displayLabel()}</span>
+          <Show when={!expanded() && summaryLine()}>
+            <span class="subagent-inline-preview">{summaryLine()}</span>
+          </Show>
+          <Show when={run().worktree_branch}>
+            <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
+          </Show>
+          <span class={`subagent-state st-${statusCls()}`}>
+            {run().created_at > 0
+              ? formatDur(run().created_at, run().finished_at, run().finished_at > 0 ? 0 : props.nowMs)
+              : statusLabel()}
+          </span>
+          <span class="subagent-open-arrow" aria-hidden="true">↗</span>
         </button>
 
         <button
@@ -233,7 +214,18 @@ export function SubagentCard(props: SubagentCardProps) {
       <Show when={expanded()}>
         <div class="subagent-body">
           <div class="subagent-brief">
-            <span class="subagent-brief-label">Task</span>
+            <span class="subagent-brief-label" style="display:inline-flex;align-items:center;gap:5px;">
+              <ProviderIcon
+                provider={steps()[0]?.provider}
+                model={steps()[0]?.model}
+                preferModel={Boolean(steps()[0]?.model)}
+                size={11}
+              />
+              <span>{modelBadge()}</span>
+              <Show when={run().workspace && run().workspace !== "home"}>
+                <span>· /{run().workspace}</span>
+              </Show>
+            </span>
             <span>{run().prompt}</span>
           </div>
 

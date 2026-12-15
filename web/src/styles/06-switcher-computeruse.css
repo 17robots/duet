@@ -478,7 +478,7 @@
 
 .turn-tick-rail {
   position: absolute;
-  left: 10px;
+  left: 8px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 12;
@@ -486,21 +486,22 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  padding: 6px 4px;
+  padding: 8px 6px 8px 2px;
   max-height: calc(100% - 48px);
-  opacity: 0.48;
-  transition: opacity var(--dur-fast) var(--ease);
+  opacity: 0.08;
+  transition: opacity var(--dur-ui) var(--ease);
 }
 
-.turn-tick-rail:hover {
-  opacity: 1;
+.turn-tick-rail:hover,
+.turn-tick-rail:focus-within {
+  opacity: 0.96;
 }
 
 .turn-tick {
   position: relative;
   display: flex;
   align-items: center;
-  height: 9px;
+  height: 8px;
   padding: 0 4px 0 0;
   border: none;
   background: transparent;
@@ -509,7 +510,7 @@
 
 .turn-tick-bar {
   display: block;
-  width: 9px;
+  width: 6px;
   height: 2px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.28);
@@ -517,18 +518,18 @@
 }
 
 .turn-tick:hover .turn-tick-bar {
-  width: 16px;
+  width: 14px;
   background: rgba(255, 255, 255, 0.72);
 }
 
 .turn-tick.active .turn-tick-bar {
-  width: 18px;
+  width: 14px;
   background: var(--accent);
 }
 
 .turn-tick.running .turn-tick-bar {
-  width: 16px;
-  background: #34d399;
+  width: 14px;
+  background: var(--ok);
 }
 
 .turn-tick-tip {
@@ -733,11 +734,11 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 44px;
-  padding: 8px 14px;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border);
-  background: var(--surface, #121214);
+  background: var(--surface);
   flex-shrink: 0;
 }
 
