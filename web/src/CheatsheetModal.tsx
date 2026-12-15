@@ -23,8 +23,8 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
       >
         <div class="proj-modal-head">
           <div style="display:flex;align-items:center;gap:8px;">
-            <strong style="font-size:13.5px;color:var(--text);">Keyboard Shortcuts</strong>
-            <span class="ql-tab-hint">Alt+0 Home · Alt+1–9 Projects · Alt+. Stop</span>
+            <strong style="font-size:13.5px;color:var(--text);">Keyboard Shortcuts &amp; Gestures</strong>
+            <span class="ql-tab-hint">Alt+0–9 Rows · Ctrl+1–9 Columns · Hold Alt/Ctrl to Peek</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <button type="button" class="mini-btn" onClick={() => props.onCustomize()}>
@@ -59,6 +59,52 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
               </div>
             </div>
           ))}
+        </div>
+
+        <div class="shortcuts-gestures-sec">
+          <div class="shortcuts-col-title">Spatial HUDs, Mouse &amp; Desktop</div>
+          <div class="shortcuts-gestures-grid">
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Switch vertical workspace rows</span>
+              <kbd class="kbd">Alt+0–9</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Switch horizontal columns in row</span>
+              <kbd class="kbd">Ctrl+1–9</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Peek topbar &amp; workspace keycaps</span>
+              <kbd class="kbd">Hold Alt</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Peek horizontal row column HUD</span>
+              <kbd class="kbd">Hold Ctrl</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Horizontal pan on Niri strip</span>
+              <kbd class="kbd">Shift+Wheel</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Custom column width (dbl-click reset)</span>
+              <kbd class="kbd">Drag edge</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Toggle 50% ↔ 100% column width</span>
+              <kbd class="kbd">Header Dbl-click</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Park column / tab to Mission Rail</span>
+              <kbd class="kbd">Middle-click</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Workspace &amp; column actions menu</span>
+              <kbd class="kbd">Right-click</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Desktop UI zoom &amp; fullscreen</span>
+              <kbd class="kbd">Ctrl+=/-/0 · F11</kbd>
+            </div>
+          </div>
         </div>
       </div>
     </div>

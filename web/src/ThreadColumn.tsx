@@ -1761,6 +1761,40 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [copiedLinkTurnId, setCopiedLinkTurnId] = createSignal("");
   const [quoteMenuStepId, setQuoteMenuStepId] = createSignal("");
+  const [outlineBookmarkedOnly, setOutlineBookmarkedOnly] = createSignal(false);
+  const loadBookmarkedTurns = (rid: string): string[] => {
+    try {
+      const raw = localStorage.getItem("duet.bookmarkedTurns.v1");
+      const all = raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+      return Array.isArray(all[rid]) ? all[rid] : [];
+    } catch {
+      return [];
+    }
+  };
+  const [bookmarkedTurns, setBookmarkedTurns] = createSignal<string[]>(
+    loadBookmarkedTurns(props.detail.run.id),
+  );
+  createEffect(
+    () => props.detail.run.id,
+    (rid) => {
+      setBookmarkedTurns(loadBookmarkedTurns(rid));
+    },
+  );
+  const isTurnBookmarked = (stepId: string) => bookmarkedTurns().includes(stepId);
+  const toggleBookmarkTurn = (stepId: string) => {
+    const rid = run().id;
+    setBookmarkedTurns((prev) => {
+      const next = prev.includes(stepId) ? prev.filter((x) => x !== stepId) : [...prev, stepId];
+      try {
+        const raw = localStorage.getItem("duet.bookmarkedTurns.v1");
+        const all = raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+        if (next.length === 0) delete all[rid];
+        else all[rid] = next;
+        localStorage.setItem("duet.bookmarkedTurns.v1", JSON.stringify(all));
+      } catch {}
+      return next;
+    });
+  };
   let lastAppliedQuoteSeq = 0;
 
   createEffect(
@@ -2514,20 +2548,39 @@ export function ThreadPane(props: ThreadPaneProps) {
                   >
                     <div class="ws-menu-head">
                       <span class="menu-section-label">Jump to Turn</span>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => {
-                          setOutlineOpen(false);
-                          setFindOpen(true);
-                          requestAnimationFrame(() => findInputRef?.focus());
-                        }}
-                      >
-                        ⌕ Find
-                      </button>
+                      <div style="display:flex;align-items:center;gap:4px;">
+                        <Show when={bookmarkedTurns().length > 0}>
+                          <button
+                            type="button"
+                            class={`mini-btn ${outlineBookmarkedOnly() ? "active" : ""}`}
+                            title="Filter to bookmarked turns only"
+                            onClick={() => setOutlineBookmarkedOnly((v) => !v)}
+                          >
+                            ★ {bookmarkedTurns().length}
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => {
+                            setOutlineOpen(false);
+                            setFindOpen(true);
+                            requestAnimationFrame(() => findInputRef?.focus());
+                          }}
+                        >
+                          ⌕ Find
+                        </button>
+                      </div>
                     </div>
                     <div class="menu-list">
-                      <For each={steps()} keyed={(s) => s.step_id}>
+                      <For
+                        each={
+                          outlineBookmarkedOnly()
+                            ? steps().filter((s) => isTurnBookmarked(s.step_id))
+                            : steps()
+                        }
+                        keyed={(s) => s.step_id}
+                      >
                         {(st, idx) => {
                           const label = () => {
                             const raw = idx() === 0 ? run().prompt : st().prompt;
@@ -2543,6 +2596,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                                 scrollToTurn(st().step_id);
                               }}
                             >
+                              <Show when={isTurnBookmarked(st().step_id)}>
+                                <span class="outline-star" title="Bookmarked">★</span>
+                              </Show>
                               <span class={statusDotClass(st().status)} />
                               <span class="turn-outline-idx">#{idx() + 1}</span>
                               <span class="menu-row-label">{label()}</span>
@@ -3511,10 +3567,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                     ? activeTurnId() === tick().step_id
                     : tick().num === steps().length;
                 const isHovered = () => hoveredTickId() === tick().step_id;
+                const isStarred = () => isTurnBookmarked(tick().step_id);
                 return (
                   <button
                     type="button"
-                    class={`turn-tick ${isActive() ? "active" : ""} ${tick().status === "running" ? "running" : ""}`}
+                    class={`turn-tick ${isActive() ? "active" : ""} ${tick().status === "running" ? "running" : ""} ${isStarred() ? "bookmarked" : ""}`}
                     onMouseEnter={() => setHoveredTickId(tick().step_id)}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -3525,6 +3582,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="turn-tick-bar" />
                     <Show when={isHovered()}>
                       <span class="turn-tick-tip">
+                        <Show when={isStarred()}>
+                          <span class="outline-star">★</span>
+                        </Show>
                         <span class="turn-tick-num">#{tick().num}</span>
                         <span class="turn-tick-text">{tick().label}</span>
                       </span>
@@ -3905,6 +3965,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                             <Show when={copiedLinkTurnId() === step().step_id} fallback={<IconLink size={12} />}>
                               <IconCheck size={12} />
                             </Show>
+                          </button>
+                          <button
+                            type="button"
+                            class={`turn-act-btn turn-star-btn ${isTurnBookmarked(step().step_id) ? "starred" : "turn-act-secondary"}`}
+                            title={isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark this turn on the tick-rail & outline"}
+                            aria-label={isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark turn"}
+                            onClick={() => toggleBookmarkTurn(step().step_id)}
+                          >
+                            {isTurnBookmarked(step().step_id) ? "★" : "☆"}
                           </button>
                           <Show when={step().status !== "running"}>
                             <button

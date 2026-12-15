@@ -4244,6 +4244,30 @@ export function SettingsModal(props: SettingsModalProps) {
                             <button
                               type="button"
                               class="mini-btn"
+                              title="Trigger this scheduled prompt immediately"
+                              onClick={() => {
+                                const s = sch();
+                                const dir = props.workspaceDirs[s.workspace] || ".";
+                                void api
+                                  .createRun({
+                                    workflow: s.workflow || "quick",
+                                    prompt: s.prompt,
+                                    provider: s.provider || props.defaultProvider,
+                                    model: s.model || "",
+                                    workspace: s.workspace || "main",
+                                    cwd: dir,
+                                  })
+                                  .then(() => {
+                                    void loadSchedules();
+                                  })
+                                  .catch(() => {});
+                              }}
+                            >
+                              ▶ Run now
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn"
                               onClick={() =>
                                 void api.scheduleToggle(sch().id).then(() => loadSchedules())
                               }

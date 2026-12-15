@@ -1,4 +1,5 @@
 import { Audio } from "expo-av";
+import * as Clipboard from "expo-clipboard";
 import * as FileSystem from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
@@ -787,13 +788,38 @@ export function ThreadScreen({
     }
   };
 
-  const handleApprove = async (stepId: string, approve: boolean) => {
+  const [copiedKey, setCopiedKey] = useState("");
+  const copySnippet = (key: string, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    void Clipboard.setStringAsync(clean);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setCopiedKey(key);
+    setTimeout(() => {
+      setCopiedKey((cur) => (cur === key ? "" : cur));
+    }, 1300);
+  };
+
+  const nextWaitingCol = useMemo(
+    () =>
+      wsColumns.find(
+        (c) =>
+          c.id !== run?.id &&
+          (c.status === "waiting_approval" || c.status === "waiting_input" || c.status === "rate_limited"),
+      ) ?? null,
+    [wsColumns, run?.id],
+  );
+
+  const handleApprove = async (stepId: string, approve: boolean, jumpNext = false) => {
     if (!run) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
       if (approve) await duetApi.approveStep(host, run.id, stepId);
       else await duetApi.rejectStep(host, run.id, stepId);
       onRefresh();
+      if (jumpNext && nextWaitingCol) {
+        onSelectColumn(nextWaitingCol);
+      }
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : "Action failed");
     }
@@ -1203,10 +1229,26 @@ export function ThreadScreen({
                     </View>
                   )}
                   {parsedUser.text ? (
-                    <View style={[styles.userBubble, { backgroundColor: theme.bgBubble, borderColor: theme.border }]}>
-                      <Text selectable style={[styles.userText, { color: theme.text }]}>
-                        {parsedUser.text}
-                      </Text>
+                    <View style={styles.userBubbleRow}>
+                      <Pressable
+                        hitSlop={8}
+                        style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                        onPress={() => copySnippet(`u:${step.step_id}`, parsedUser.text)}
+                      >
+                        <Text
+                          style={[
+                            styles.copyChipTxt,
+                            { color: copiedKey === `u:${step.step_id}` ? theme.ok : theme.textMuted },
+                          ]}
+                        >
+                          {copiedKey === `u:${step.step_id}` ? "✓" : "⧉"}
+                        </Text>
+                      </Pressable>
+                      <View style={[styles.userBubble, { backgroundColor: theme.bgBubble, borderColor: theme.border }]}>
+                        <Text selectable style={[styles.userText, { color: theme.text }]}>
+                          {parsedUser.text}
+                        </Text>
+                      </View>
                     </View>
                   ) : null}
                 </View>
@@ -1261,6 +1303,14 @@ export function ThreadScreen({
                     >
                       <Text style={styles.approveTxt}>Approve</Text>
                     </Pressable>
+                    {nextWaitingCol && (
+                      <Pressable
+                        style={[styles.approveBtn, { backgroundColor: theme.accent }]}
+                        onPress={() => void handleApprove(step.step_id, true, true)}
+                      >
+                        <Text style={styles.approveTxt}>Approve &amp; Next</Text>
+                      </Pressable>
+                    )}
                     <Pressable
                       style={[styles.rejectBtn, { borderColor: theme.err }]}
                       onPress={() => void handleApprove(step.step_id, false)}
@@ -1280,6 +1330,22 @@ export function ThreadScreen({
                     onOpenFile={onOpenFile}
                     onPreviewImage={(uri, alt) => setLightbox({ uri, name: alt })}
                   />
+                  <View style={styles.msgCopyRow}>
+                    <Pressable
+                      hitSlop={8}
+                      style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                      onPress={() => copySnippet(`a:${step.step_id}`, step.output)}
+                    >
+                      <Text
+                        style={[
+                          styles.copyChipTxt,
+                          { color: copiedKey === `a:${step.step_id}` ? theme.ok : theme.textMuted },
+                        ]}
+                      >
+                        {copiedKey === `a:${step.step_id}` ? "✓ Copied" : "⧉ Copy"}
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               ) : null}
 
@@ -2159,6 +2225,27 @@ const styles = StyleSheet.create({
   },
   activityLine: { fontSize: 12, fontFamily: "monospace", lineHeight: 17 },
   assistantWrap: { paddingVertical: 2 },
+  userBubbleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
+  },
+  msgCopyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  copyChipBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  copyChipTxt: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
   approvalBox: {
     borderRadius: 12,
     borderWidth: 1,

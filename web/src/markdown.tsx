@@ -156,19 +156,40 @@ function splitSegments(source: string): Segment[] {
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
 
-/** Parses a markdown link href pointing to a subagent/thread (t3://thread/..., duet://thread/..., conversation://..., thread:...). */
+/** Parses a markdown link href pointing to a subagent/thread (t3://thread/..., duet://thread/..., conversation://..., thread:..., or Duet /?run=<id>&turn=<stepId>). */
 function parseThreadRefHref(rawHref: string): string | null {
   const href = rawHref.trim();
   if (!href) return null;
   const m = href.match(
     /^(?:t3(?:code)?:\/\/thread\/|duet:\/\/(?:thread|run)\/|conversation:\/\/|thread:|subagent:)([^\s?#]+)/i,
   );
-  if (!m || !m[1]) return null;
-  try {
-    return decodeURIComponent(m[1]).trim() || null;
-  } catch {
-    return m[1].trim() || null;
+  if (m && m[1]) {
+    try {
+      return decodeURIComponent(m[1]).trim() || null;
+    } catch {
+      return m[1].trim() || null;
+    }
   }
+  // Recognize copied Duet deep-links like http://127.0.0.1:4321/?run=run-...&turn=steer_... or /?run=...
+  if (href.includes("run=")) {
+    try {
+      const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
+      const u = new URL(href, origin);
+      const isLocalOrigin =
+        u.origin === origin ||
+        u.hostname === "127.0.0.1" ||
+        u.hostname === "localhost" ||
+        u.hostname === "[::1]";
+      const runId = (u.searchParams.get("run") || "").trim();
+      const turnId = (u.searchParams.get("turn") || "").trim();
+      if (isLocalOrigin && runId) {
+        return turnId ? `${runId}#${turnId}` : runId;
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
+  return null;
 }
 
 /** Parses a markdown link href pointing to a local file (file://, /abs/path, or rel/file.ext) into { path, line }. */
@@ -498,6 +519,12 @@ function CodeBlock(props: {
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
   const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
   const [htmlPreviewOpen, setHtmlPreviewOpen] = createSignal(false);
+  const [wrapped, setWrapped] = createSignal(false);
+  const [expanded, setExpanded] = createSignal(false);
+
+  const lineCount = createMemo(() => (props.text ? props.text.split("\n").length : 0));
+  const isLongCode = () => props.closed !== false && lineCount() > 40;
+  const isFolded = () => isLongCode() && !expanded();
 
   createEffect(
     () => hlReady(),
@@ -552,8 +579,31 @@ function CodeBlock(props: {
   return (
     <div class="md-code-wrap">
       <div class="md-code-bar">
-        <span class="md-lang-tag">{props.lang || "code"}</span>
+        <span class="md-lang-tag">
+          {props.lang || "code"}
+          <Show when={lineCount() > 1}>
+            <span class="md-lang-lines"> · {lineCount()}L</span>
+          </Show>
+        </span>
         <div class="md-bar-actions">
+          <Show when={isLongCode()}>
+            <button
+              type="button"
+              class={`md-tab-btn ${expanded() ? "active" : ""}`}
+              onClick={() => setExpanded((v) => !v)}
+              title={expanded() ? "Collapse long code block" : `Expand all ${lineCount()} lines`}
+            >
+              {expanded() ? "Collapse" : `Expand (${lineCount()}L)`}
+            </button>
+          </Show>
+          <button
+            type="button"
+            class={`md-tab-btn ${wrapped() ? "active" : ""}`}
+            onClick={() => setWrapped((v) => !v)}
+            title="Toggle line wrapping"
+          >
+            Wrap
+          </button>
           <Show when={isHtmlLang()}>
             <button
               type="button"
@@ -598,18 +648,29 @@ function CodeBlock(props: {
           </Loading>
         }
       >
-        <Show
-          when={highlightedHtml()}
-          fallback={
-            <pre class="md-code-pre">
-              <code>{props.text}</code>
+        <div class={`md-code-body ${isFolded() ? "is-folded" : ""}`}>
+          <Show
+            when={highlightedHtml()}
+            fallback={
+              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+                <code>{props.text}</code>
+              </pre>
+            }
+          >
+            <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+              <code class="hljs" innerHTML={highlightedHtml()} />
             </pre>
-          }
-        >
-          <pre class="md-code-pre">
-            <code class="hljs" innerHTML={highlightedHtml()} />
-          </pre>
-        </Show>
+          </Show>
+          <Show when={isFolded()}>
+            <button
+              type="button"
+              class="md-code-fold-bar"
+              onClick={() => setExpanded(true)}
+            >
+              Show all {lineCount()} lines ▾
+            </button>
+          </Show>
+        </div>
       </Show>
       <Show when={runResult()}>
         {(res) => (

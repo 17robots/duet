@@ -149,6 +149,16 @@ export interface CommandPaletteProps {
   onReopenClosed?: () => void;
   onShowShortcuts?: () => void;
   onJumpAttention?: () => void;
+  onApproveFocused?: () => void;
+  onApproveAndNext?: () => void;
+  onNavBack?: () => void;
+  onNavForward?: () => void;
+  onToggleMuteFocused?: () => void;
+  onCopyFocusedLink?: () => void;
+  onResetColumnWidth?: () => void;
+  onTuckOtherColumns?: () => void;
+  onOpenBroadcast?: () => void;
+  onOpenSchedules?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -535,6 +545,150 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onReopenClosed?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenBroadcast
+        ? [
+            {
+              id: "act-broadcast",
+              group: "Actions",
+              title: "Broadcast Prompt to Multiple Columns…",
+              sub: "Fan out one prompt simultaneously to 2+ open agent columns",
+              run: () => {
+                props.onClose();
+                props.onOpenBroadcast?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenSchedules
+        ? [
+            {
+              id: "act-schedules",
+              group: "Actions",
+              title: "Scheduled & Recurring Agent Jobs…",
+              sub: "Manage automated background cron/interval agent runs",
+              run: () => {
+                props.onClose();
+                props.onOpenSchedules?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onApproveFocused
+        ? [
+            {
+              id: "act-approve-focused",
+              group: "Actions",
+              title: "Approve Waiting Gate in Focused Thread",
+              sub: "Approve the active approval prompt without touching the mouse",
+              shortcut: "Alt+Y",
+              run: () => {
+                props.onClose();
+                props.onApproveFocused?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onApproveAndNext
+        ? [
+            {
+              id: "act-approve-next",
+              group: "Actions",
+              title: "Approve Gate & Jump to Next Attention",
+              sub: "Approve focused thread and immediately jump to the next waiting agent",
+              shortcut: "Alt+Shift+Y",
+              run: () => {
+                props.onClose();
+                props.onApproveAndNext?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onNavBack
+        ? [
+            {
+              id: "act-nav-back",
+              group: "Actions",
+              title: "Navigate Back to Previous Thread / Row",
+              sub: "Step backward through your recent workspace & column visits",
+              shortcut: "Alt+-",
+              run: () => {
+                props.onClose();
+                props.onNavBack?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onNavForward
+        ? [
+            {
+              id: "act-nav-forward",
+              group: "Actions",
+              title: "Navigate Forward in Visit History",
+              sub: "Step forward through your recent workspace & column visits",
+              shortcut: "Alt+=",
+              run: () => {
+                props.onClose();
+                props.onNavForward?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleMuteFocused
+        ? [
+            {
+              id: "act-mute-focused",
+              group: "Actions",
+              title: "Mute / Unmute Focused Thread Notifications",
+              sub: "Silence desktop alerts and completion chimes for the current thread",
+              run: () => {
+                props.onClose();
+                props.onToggleMuteFocused?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onCopyFocusedLink
+        ? [
+            {
+              id: "act-copy-link",
+              group: "Actions",
+              title: "Copy Deep-Link to Focused Thread",
+              sub: "Copy a /?run=... URL that jumps directly to this thread",
+              run: () => {
+                props.onClose();
+                props.onCopyFocusedLink?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onResetColumnWidth
+        ? [
+            {
+              id: "act-reset-width",
+              group: "Actions",
+              title: "Reset Focused Column Custom Width",
+              sub: "Snap focused column back to its preset Niri width",
+              run: () => {
+                props.onClose();
+                props.onResetColumnWidth?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onTuckOtherColumns
+        ? [
+            {
+              id: "act-tuck-others",
+              group: "Actions",
+              title: "Tuck Other Columns in Current Row",
+              sub: "Park every other column in this row to the Mission Rail",
+              run: () => {
+                props.onClose();
+                props.onTuckOtherColumns?.();
               },
             },
           ]

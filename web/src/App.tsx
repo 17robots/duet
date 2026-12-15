@@ -89,6 +89,8 @@ const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPan
 const CheatsheetModal = lazy(() => import("./CheatsheetModal"), { export: "CheatsheetModal" });
 const ImageLightboxModal = lazy(() => import("./ImageLightboxModal"), { export: "ImageLightboxModal" });
 const QuickLaunchModal = lazy(() => import("./QuickLaunchModal"), { export: "QuickLaunchModal" });
+const BroadcastModal = lazy(() => import("./BroadcastModal"), { export: "BroadcastModal" });
+import type { BroadcastTarget } from "./BroadcastModal";
 import {
   importSourceLabel,
   type ColumnWidthPreset,
@@ -338,6 +340,7 @@ export function App() {
   const [streamEpoch, setStreamEpoch] = createSignal(0);
   const [sharedBrowser, setSharedBrowser] = createSignal<SharedBrowserUpdate | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
+  const [broadcastOpen, setBroadcastOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [unreadStartIdxByRun, setUnreadStartIdxByRun] = createSignal<Record<string, number>>({});
   const [mutedRunIds, setMutedRunIds] = createSignal<string[]>(
@@ -3301,6 +3304,61 @@ export function App() {
     }
   };
 
+  const getBroadcastTargets = (): BroadcastTarget[] => {
+    const out: BroadcastTarget[] = [];
+    const seen = new Set<string>();
+    const curWs = activeWorkspace();
+    const orderedWs = [curWs, ...workspaces().filter((w) => w !== curWs)];
+    for (const w of orderedWs) {
+      for (const c of columnsForWorkspace(w)) {
+        for (const pid of c.runIds) {
+          if (seen.has(pid) || isToolPaneId(pid)) continue;
+          seen.add(pid);
+          const summary = paneSummary(pid);
+          out.push({
+            paneId: pid,
+            colId: c.id,
+            ws: w,
+            title: summary.label,
+            isDraft: pid.startsWith("draft-"),
+            status: summary.status,
+          });
+        }
+      }
+    }
+    return out;
+  };
+
+  const dispatchBroadcast = async (targets: BroadcastTarget[], body: string) => {
+    let sent = 0;
+    await Promise.all(
+      targets.map(async (t) => {
+        try {
+          if (t.isDraft) {
+            setDrafts((prev) => {
+              const cur = prev[t.paneId];
+              if (!cur) return prev;
+              return { ...prev, [t.paneId]: { ...cur, prompt: body } };
+            });
+            await launchDraftInPlace(t.colId, t.paneId, t.ws);
+            sent += 1;
+          } else {
+            const detail = detailsMap()[t.paneId];
+            const pref = wsDefaultModelPref(t.ws);
+            const prov = detail?.steps[0]?.provider || pref.provider || defaultProvider();
+            const mod = detail?.steps[0]?.model || pref.model || "";
+            await api.steerRun(t.paneId, body, prov, mod, detail?.run.effort || "", detail?.run.interaction_mode || "");
+            void ensureRunDetail(t.paneId);
+            sent += 1;
+          }
+        } catch {
+          // continue dispatching to other targets
+        }
+      }),
+    );
+    showToast(`⚡ Broadcast sent to ${sent} column${sent === 1 ? "" : "s"}`);
+  };
+
   // Cross-agent Quote: list other open chat/draft columns to quote a reply into
   const quoteTargetsFor = (sourceRunId: string) => {
     const out: Array<{ paneId: string; title: string; ws: string; isDraft: boolean }> = [];
@@ -4649,6 +4707,10 @@ export function App() {
         if (e.key === "Escape") {
           if (ctxMenu()) {
             setCtxMenu(null);
+            return;
+          }
+          if (broadcastOpen()) {
+            setBroadcastOpen(false);
             return;
           }
           if (openThreadOpen()) {
@@ -7772,8 +7834,24 @@ export function App() {
                       focusColumn(newColId, ws());
                     }}
                     onOpenThreadRef={(refId) => {
-                      const clean = refId.trim();
+                      const raw = refId.trim();
+                      if (!raw) return;
+                      const hashPos = raw.indexOf("#");
+                      const clean = hashPos >= 0 ? raw.slice(0, hashPos).trim() : raw;
+                      const turnId = hashPos >= 0 ? raw.slice(hashPos + 1).trim() : "";
                       if (!clean) return;
+                      const scrollToTurnIfAny = () => {
+                        if (!turnId) return;
+                        const tryScroll = (n = 0) => {
+                          const el = document.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`);
+                          if (el) {
+                            el.scrollIntoView({ behavior: "smooth", block: "center" });
+                          } else if (n < 20) {
+                            window.setTimeout(() => tryScroll(n + 1), 90);
+                          }
+                        };
+                        window.setTimeout(() => tryScroll(0), 100);
+                      };
                       const match = runs().find(
                         (r) =>
                           r.id === clean ||
@@ -7793,6 +7871,7 @@ export function App() {
                       );
                       if (existing) {
                         focusColumn(existing.id, ws());
+                        scrollToTurnIfAny();
                         return;
                       }
                       const newColId = makeColId();
@@ -7810,6 +7889,7 @@ export function App() {
                       });
                       setZenFocusMode(false);
                       focusColumn(newColId, ws());
+                      scrollToTurnIfAny();
                     }}
                     onCancelSubagent={(subRunId) =>
                       void api.cancelRun(subRunId).then(() => ensureRunDetail(rid()))
@@ -10689,6 +10769,43 @@ export function App() {
             onReopenClosed={() => reopenLastClosed()}
             onShowShortcuts={() => setShortcutsOpen(true)}
             onJumpAttention={() => jumpToNextAttention()}
+            onApproveFocused={() => void approveFocusedGate(false)}
+            onApproveAndNext={() => void approveFocusedGate(true)}
+            onNavBack={() => navigateHistory(-1)}
+            onNavForward={() => navigateHistory(1)}
+            onToggleMuteFocused={() => {
+              const c = focusedCol();
+              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              if (pid && !isVirtualPaneId(pid)) toggleMuteRun(pid);
+              else showToast("Focus a thread to mute/unmute notifications.");
+            }}
+            onCopyFocusedLink={() => {
+              const c = focusedCol();
+              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              if (!pid || isVirtualPaneId(pid)) {
+                showToast("Focus a thread to copy its link.");
+                return;
+              }
+              const url = `${window.location.origin}/?run=${encodeURIComponent(pid)}`;
+              void navigator.clipboard?.writeText(url).catch(() => {});
+              showToast("Copied thread deep-link");
+            }}
+            onResetColumnWidth={() => {
+              const c = focusedCol();
+              if (c) {
+                setColumnCustomWidth(c.id, undefined, activeWorkspace());
+                showToast("Reset column to preset width");
+              }
+            }}
+            onTuckOtherColumns={() => {
+              const c = focusedCol();
+              if (c) closeOtherColumnsInWorkspace(c.id, activeWorkspace());
+            }}
+            onOpenBroadcast={() => setBroadcastOpen(true)}
+            onOpenSchedules={() => {
+              setSettingsTab("schedules");
+              setSettingsOpen(true);
+            }}
             onSpawnDraft={(wf, prefill) => {
               setZenFocusMode(false);
               spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
@@ -10888,6 +11005,18 @@ export function App() {
                 )
                 .catch(() => {});
             }}
+          />
+        </Loading>
+      </Show>
+
+      <Show when={broadcastOpen()}>
+        <Loading fallback={null}>
+          <BroadcastModal
+            open={broadcastOpen()}
+            activeWorkspace={activeWorkspace()}
+            targets={getBroadcastTargets()}
+            onClose={() => setBroadcastOpen(false)}
+            onDispatch={(targets, body) => dispatchBroadcast(targets, body)}
           />
         </Loading>
       </Show>
