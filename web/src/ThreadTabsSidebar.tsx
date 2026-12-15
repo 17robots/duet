@@ -482,12 +482,12 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </div>
 
-        {/* Cross-Project Virtual ⚡ Live Strip Shortcut */}
+        {/* ⌂ Home · ⚡ Live Strip Shortcut */}
         <Show when={props.onToggleLiveMode}>
           <button
             type="button"
             class={`vtabs-live-banner ${props.liveMode ? "active" : ""}`}
-            title="Show all running, waiting-for-input, and unread threads across every project side-by-side"
+            title="Jump to ⌂ Home — live running, waiting-for-input, and unread threads across all repos side-by-side (Alt+0)"
             onClick={() => {
               if (!props.pinned) props.onClose();
               props.onToggleLiveMode?.();
@@ -495,7 +495,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           >
             <span class="vtabs-live-left">
               <span class={(props.runningCount ?? 0) > 0 ? "t-dot running" : (props.attentionCount ?? 0) > 0 ? "t-dot warn" : "t-dot ok"} />
-              <strong>⚡ Live Strip</strong>
+              <strong>⌂ Home · ⚡ Live</strong>
               <span class="vtabs-live-sub">All repos</span>
             </span>
             <span class="vtabs-live-counts">
