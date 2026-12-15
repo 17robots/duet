@@ -35,6 +35,7 @@ export interface ThreadTabsSidebarProps {
   onTogglePin?: () => void;
   onClose: () => void;
   onOpenRun: (run: RunRecord) => void;
+  onPrefetchRun?: (runId: string) => void;
   onOpenWorkspace?: (ws: string) => void;
   onParkRun?: (run: RunRecord) => void;
   onRestoreParkedRun?: (runId: string) => void;
@@ -387,7 +388,10 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           setDragRunId("");
           setDragOverRunId("");
         }}
-        onMouseEnter={() => setActiveRunId(r().id)}
+        onMouseEnter={() => {
+          setActiveRunId(r().id);
+          props.onPrefetchRun?.(r().id);
+        }}
       >
         <button
           type="button"

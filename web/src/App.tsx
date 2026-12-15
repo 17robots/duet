@@ -146,8 +146,7 @@ export function App() {
       ? savedLayout.activeWorkspace
       : "main",
   );
-  const [wsEnterDir, setWsEnterDir] = createSignal<"" | "up" | "down">("");
-  let wsEnterTimer: number | null = null;
+  const [wsEnterDir] = createSignal<"" | "up" | "down">("");
   const setActiveWorkspace = (next: string | ((prev: string) => string)) => {
     const prev = activeWorkspace();
     const target = typeof next === "function" ? next(prev) : next;
@@ -155,19 +154,6 @@ export function App() {
       setLastProjectWs(prev);
     } else if (target && target !== HOME_WS) {
       setLastProjectWs(target);
-    }
-    if (target !== prev) {
-      const list = workspaces();
-      const pi = list.indexOf(prev);
-      const ni = list.indexOf(target);
-      if (pi >= 0 && ni >= 0 && pi !== ni) {
-        setWsEnterDir(ni > pi ? "down" : "up");
-        if (wsEnterTimer !== null) window.clearTimeout(wsEnterTimer);
-        wsEnterTimer = window.setTimeout(() => {
-          wsEnterTimer = null;
-          setWsEnterDir("");
-        }, 175);
-      }
     }
     _setActiveWorkspace(target);
   };
@@ -188,6 +174,9 @@ export function App() {
   );
   const [minimizedThreadIds, setMinimizedThreadIds] = createSignal<string[]>(
     savedLayout?.minimizedThreadIds ?? [],
+  );
+  const [removedWorkspaces, setRemovedWorkspaces] = createSignal<string[]>(
+    savedLayout?.removedWorkspaces ?? [],
   );
   const [sideDockOpen, setSideDockOpen] = createSignal(false);
   const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
@@ -338,7 +327,7 @@ export function App() {
   let syncSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let syncBootstrapped = false;
 
-  const applyRemoteSyncState = (rawJson: string) => {
+  const applyRemoteSyncState = (rawJson: string, isInitialBoot = false) => {
     try {
       const payload = JSON.parse(rawJson) as {
         workspaces_json?: string;
@@ -349,11 +338,42 @@ export function App() {
         ? (JSON.parse(payload.workspace_dirs_json) as Record<string, string>)
         : {};
       if (Array.isArray(remoteWs) && remoteWs.length > 0) {
-        const mergedWs = ensureHomeAtTop([...workspaces(), ...remoteWs]);
-        const mergedDirs = { ...remoteDirs, ...workspaceDirs() };
-        lastSyncedSig = JSON.stringify({ ws: mergedWs, dirs: mergedDirs });
-        setWorkspaces(mergedWs);
-        setWorkspaceDirs(mergedDirs);
+        const localRemoved = isInitialBoot ? new Set(removedWorkspaces()) : new Set<string>();
+        const filteredRemote = remoteWs.filter((w) => w === HOME_WS || !localRemoved.has(w));
+        const nextWs = ensureHomeAtTop(filteredRemote);
+        const nextWsSet = new Set(nextWs);
+        const nextDirs: Record<string, string> = { [HOME_WS]: "" };
+        for (const w of nextWs) {
+          if (w === HOME_WS) continue;
+          const d = remoteDirs[w] ?? workspaceDirs()[w];
+          if (d !== undefined) nextDirs[w] = d;
+        }
+        // If remote explicitly added back a workspace after boot, unmark it from removedWorkspaces
+        if (!isInitialBoot) {
+          setRemovedWorkspaces((prev) => prev.filter((w) => !nextWsSet.has(w)));
+        }
+        lastSyncedSig = JSON.stringify({ ws: nextWs, dirs: nextDirs });
+        setWorkspaces(nextWs);
+        setWorkspaceDirs(nextDirs);
+        setColumnsByWs((prev) => {
+          let changed = false;
+          const next: Record<string, NiriColumn[]> = {};
+          for (const w of nextWs) {
+            if (prev[w]) {
+              next[w] = prev[w];
+            } else {
+              next[w] = [];
+              changed = true;
+            }
+          }
+          for (const k of Object.keys(prev)) {
+            if (!nextWsSet.has(k)) changed = true;
+          }
+          return changed ? next : prev;
+        });
+        if (!nextWsSet.has(activeWorkspace())) {
+          setActiveWorkspace(nextWs.find((w) => w !== HOME_WS) ?? HOME_WS);
+        }
       }
     } catch {
       // ignore malformed sync frames
@@ -391,22 +411,28 @@ export function App() {
         .syncStateGet()
         .then((remote) => {
           if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
-            applyRemoteSyncState(JSON.stringify(remote));
+            applyRemoteSyncState(JSON.stringify(remote), true);
           }
           syncBootstrapped = true;
           const ws = workspaces();
           const dirs = workspaceDirs();
           const sig = JSON.stringify({ ws, dirs });
+          const remoteSig = JSON.stringify({
+            ws: remote.workspaces_json ? JSON.parse(remote.workspaces_json) : [],
+            dirs: remote.workspace_dirs_json ? JSON.parse(remote.workspace_dirs_json) : {},
+          });
           lastSyncedSig = sig;
-          void api
-            .syncStateSave({
-              version: remote.version,
-              workspaces_json: JSON.stringify(ws),
-              workspace_dirs_json: JSON.stringify(dirs),
-              active_workspace: activeWorkspace(),
-              read_cursors_json: "{}",
-            })
-            .catch(() => {});
+          if (remote.version === 0 || sig !== remoteSig) {
+            void api
+              .syncStateSave({
+                version: remote.version,
+                workspaces_json: JSON.stringify(ws),
+                workspace_dirs_json: JSON.stringify(dirs),
+                active_workspace: activeWorkspace(),
+                read_cursors_json: "{}",
+              })
+              .catch(() => {});
+          }
         })
         .catch(() => {
           syncBootstrapped = true;
@@ -461,6 +487,8 @@ export function App() {
       added += 1;
     }
     if (added > 0) {
+      const addedSet = new Set(nextWs);
+      setRemovedWorkspaces((prev) => prev.filter((w) => !addedSet.has(w)));
       setWorkspaces(ensureHomeAtTop(nextWs));
       setWorkspaceDirs(nextDirs);
       setColumnsByWs(nextCols);
@@ -988,7 +1016,14 @@ export function App() {
         urgent.push({ run: r, prio: 3 });
       }
     }
-    urgent.sort((a, b) => a.prio - b.prio || (b.run.updated_at || 0) - (a.run.updated_at || 0));
+    // Stable tie-breaker (created_at, then id) so two running threads don't swap columns
+    // on every 400ms updated_at tick and cause WebKitGTK scroll/repaint flicker.
+    urgent.sort(
+      (a, b) =>
+        a.prio - b.prio ||
+        (b.run.created_at || 0) - (a.run.created_at || 0) ||
+        a.run.id.localeCompare(b.run.id),
+    );
     return { runs: urgent.map((u) => u.run), activeCount: urgent.length };
   });
 
@@ -1138,7 +1173,7 @@ export function App() {
       void stripScrollTick();
       const cols = activeColumns();
       const out = new Set<string>();
-      if (cols.length <= 4) {
+      if (cols.length <= 6) {
         for (const c of cols) out.add(c.id);
         return out;
       }
@@ -1147,15 +1182,15 @@ export function App() {
         0,
         cols.findIndex((c) => c.id === fId),
       );
-      // Pre-hydrate focused column + immediate left/right neighbors (0 flicker on glide, ~3x less DOM/GPU tile RAM)
-      for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
+      // Pre-hydrate focused column + 2 neighbors on each side so horizontal hops never flash virtual shells
+      for (let i = Math.max(0, fIdx - 2); i <= Math.min(cols.length - 1, fIdx + 2); i++) {
         out.add(cols[i].id);
       }
       const container = stripRef;
       if (container && container.clientWidth > 0) {
         const viewW = container.clientWidth;
         const scrollLeft = container.scrollLeft;
-        const margin = Math.max(320, viewW * 0.4);
+        const margin = Math.max(420, viewW * 0.5);
         const minX = scrollLeft - margin;
         const maxX = scrollLeft + viewW + margin;
         const center = scrollLeft + viewW / 2;
@@ -1170,7 +1205,7 @@ export function App() {
           }
         }
         near.sort((a, b) => a.dist - b.dist);
-        for (const item of near.slice(0, 4)) {
+        for (const item of near.slice(0, 6)) {
           out.add(item.id);
         }
       }
@@ -1375,15 +1410,18 @@ export function App() {
   );
 
   const selectOverviewColumn = (targetWs: string, targetColId: string) => {
+    const targetCol = columnsForWorkspace(targetWs).find((c) => c.id === targetColId);
+    if (targetCol && !targetCol.collapsed) {
+      for (const id of targetCol.runIds) {
+        if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
+      }
+      const activeId = targetCol.runIds[targetCol.activePane] ?? targetCol.runIds[0];
+      if (activeId) markRunRead(activeId);
+    }
     setActiveWorkspace(targetWs);
     setFocusedColByWs((prev) => ({ ...prev, [targetWs]: targetColId }));
     setZenFocusMode(false);
     setOverviewMode(false);
-    const targetCol = columnsForWorkspace(targetWs).find((c) => c.id === targetColId);
-    if (targetCol && !targetCol.collapsed) {
-      const activeId = targetCol.runIds[targetCol.activePane] ?? targetCol.runIds[0];
-      if (activeId) markRunRead(activeId);
-    }
     glideToColumn(targetColId, true);
   };
 
@@ -1415,6 +1453,9 @@ export function App() {
     }
     const col = columnsForWorkspace(ws).find((c) => c.id === colId);
     if (col && !col.collapsed) {
+      for (const id of col.runIds) {
+        if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
+      }
       const activeId = col.runIds[col.activePane] ?? col.runIds[0];
       if (activeId) markRunRead(activeId);
     }
@@ -1457,6 +1498,7 @@ export function App() {
   };
 
   const ensureWorkspaceRegistered = (ws: string) => {
+    setRemovedWorkspaces((prev) => (prev.includes(ws) ? prev.filter((w) => w !== ws) : prev));
     setWorkspaces((prev) => (prev.includes(ws) ? prev : [...prev, ws]));
     setColumnsByWs((prev) => (prev[ws] ? prev : { ...prev, [ws]: [] }));
   };
@@ -1470,14 +1512,23 @@ export function App() {
 
   const goToWorkspace = (ws: string) => {
     ensureWorkspaceRegistered(ws);
+    const cols = columnsForWorkspace(ws);
+    const targetColId = cols.length > 0 ? (focusedColByWs()[ws] ?? cols[cols.length - 1].id) : "";
+    if (targetColId) {
+      const tCol = cols.find((c) => c.id === targetColId);
+      if (tCol) {
+        for (const id of tCol.runIds) {
+          if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
+        }
+      }
+    }
     setActiveWorkspace(ws);
     setWsMenuOpen(false);
     setWsCreateOpen(false);
     setOverviewMode(false);
     setZenFocusMode(false);
-    const cols = columnsForWorkspace(ws);
-    if (cols.length > 0) {
-      glideToColumn(focusedColByWs()[ws] ?? cols[cols.length - 1].id, true);
+    if (targetColId) {
+      glideToColumn(targetColId, true);
     }
   };
 
@@ -1587,22 +1638,68 @@ export function App() {
     }
 
     const nextList = curList.filter((w) => w !== ws);
+    const nextDirs = { ...workspaceDirs() };
+    delete nextDirs[ws];
+    const nextRemoved = removedWorkspaces().includes(ws)
+      ? removedWorkspaces()
+      : [...removedWorkspaces(), ws];
+    setRemovedWorkspaces(nextRemoved);
     setWorkspaces(nextList);
     setColumnsByWs((prev) => {
       const next = { ...prev };
       delete next[ws];
       return next;
     });
-    setWorkspaceDirs((prev) => {
-      const next = { ...prev };
-      delete next[ws];
-      return next;
-    });
+    setWorkspaceDirs(nextDirs);
     setFocusedColByWs((prev) => {
       const next = { ...prev };
       delete next[ws];
       return next;
     });
+    // Flush deletion to /api/sync/state AND localStorage immediately so reloading/reopening
+    // right after removal never resurrects the workspace from stale sync state.
+    const nextSig = JSON.stringify({ ws: nextList, dirs: nextDirs });
+    lastSyncedSig = nextSig;
+    if (syncSaveTimer) {
+      clearTimeout(syncSaveTimer);
+      syncSaveTimer = null;
+    }
+    const nextActiveAfterRemove =
+      prevActive === ws
+        ? (nextList[Math.min(idx, nextList.length - 1)] ?? nextList[0] ?? HOME_WS)
+        : prevActive;
+    void api
+      .syncStateSave({
+        version: 0,
+        workspaces_json: JSON.stringify(nextList),
+        workspace_dirs_json: JSON.stringify(nextDirs),
+        active_workspace: nextActiveAfterRemove,
+        read_cursors_json: "{}",
+      })
+      .catch(() => {});
+    if (!activeRemote()) {
+      try {
+        const curSaved = loadSavedLayout();
+        if (curSaved) {
+          const nextColsSaved = { ...(curSaved.columnsByWs ?? {}) };
+          delete nextColsSaved[ws];
+          const nextFocSaved = { ...(curSaved.focusedColByWs ?? {}) };
+          delete nextFocSaved[ws];
+          localStorage.setItem(
+            LAYOUT_STORAGE_KEY,
+            JSON.stringify({
+              ...curSaved,
+              workspaces: nextList,
+              activeWorkspace: nextActiveAfterRemove,
+              columnsByWs: nextColsSaved,
+              focusedColByWs: nextFocSaved,
+              workspaceDirs: nextDirs,
+              removedWorkspaces: nextRemoved,
+            }),
+          );
+        }
+      } catch {}
+    }
     if (prevPreset) {
       const nextPresets = { ...workspacePresets() };
       delete nextPresets[ws];
@@ -1629,6 +1726,7 @@ export function App() {
     showToast(note, {
       undoLabel: "Undo",
       onUndo: () => {
+        setRemovedWorkspaces((prev) => prev.filter((w) => w !== ws));
         setWorkspaces((prev) => {
           if (prev.includes(ws)) return prev;
           const restored = [...prev];
@@ -1661,7 +1759,7 @@ export function App() {
   const inFlightDetails = new Set<string>();
   const pendingRefetchDetails = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
-  const MAX_CACHED_RUN_DETAILS = 8;
+  const MAX_CACHED_RUN_DETAILS = 32;
 
   const ensureRunDetail = async (runId: string, force = true) => {
     if (!runId || isVirtualPaneId(runId)) return;
@@ -2437,8 +2535,12 @@ export function App() {
     });
 
     const curWs = workspaces();
+    const removedSet = new Set(removedWorkspaces());
     const wsSet = new Set(curWs);
-    for (const r of activeRuns) wsSet.add(r.workspace || "main");
+    for (const r of activeRuns) {
+      const rWs = r.workspace || "main";
+      if (!removedSet.has(rWs)) wsSet.add(rWs);
+    }
     const wsList = ensureHomeAtTop(Array.from(wsSet));
     if (wsList.length !== curWs.length || wsList.some((w, i) => w !== curWs[i])) {
       setWorkspaces(wsList);
@@ -2497,6 +2599,7 @@ export function App() {
       for (const r of ordered) {
         if (placed.has(r.id) || minSet.has(r.id)) continue;
         const ws = r.workspace || "main";
+        if (removedSet.has(ws)) continue;
         const bucket = addedByWs.get(ws) ?? [];
         bucket.push({
           id: makeColId(),
@@ -3224,6 +3327,7 @@ export function App() {
       sideMeta: sideMeta(),
       minimizedSideIds: minimizedSideIds(),
       minimizedThreadIds: minimizedThreadIds(),
+      removedWorkspaces: removedWorkspaces(),
       drafts: drafts(),
     }),
     (state) => {
@@ -3260,6 +3364,7 @@ export function App() {
               sideMeta: state.sideMeta,
               minimizedSideIds: state.minimizedSideIds,
               minimizedThreadIds: state.minimizedThreadIds,
+              removedWorkspaces: state.removedWorkspaces,
             }),
           );
         } catch {
@@ -5410,8 +5515,10 @@ export function App() {
   };
 
   const jumpToRun = (run: RunRecord) => {
+    const prevWs = activeWorkspace();
     const ws = run.workspace || "main";
     ensureWorkspaceRegistered(ws);
+    void ensureRunDetail(run.id, false);
     if (minimizedThreadIds().includes(run.id)) {
       setMinimizedThreadIds((prev) => prev.filter((id) => id !== run.id));
     }
@@ -5426,7 +5533,6 @@ export function App() {
     setOverviewMode(false);
     setZenFocusMode(false);
     setWsMenuOpen(false);
-    void ensureRunDetail(run.id, false);
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
     let targetColId = "";
@@ -5449,7 +5555,7 @@ export function App() {
     }
     setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
     markRunRead(run.id);
-    glideToColumn(targetColId);
+    glideToColumn(targetColId, ws !== prevWs);
   };
 
   const openRunStackedBelow = (run: RunRecord) => {
@@ -7239,6 +7345,18 @@ export function App() {
                           <button
                             type="button"
                             class="ws-row-hit"
+                            onMouseEnter={() => {
+                              const cols = columnsForWorkspace(ws());
+                              const fid = focusedColByWs()[ws()] ?? cols[cols.length - 1]?.id;
+                              const fcol = cols.find((c) => c.id === fid);
+                              if (fcol) {
+                                for (const id of fcol.runIds) {
+                                  if (!isVirtualPaneId(id) && !detailsMap()[id]) {
+                                    void ensureRunDetail(id, false);
+                                  }
+                                }
+                              }
+                            }}
                             onClick={() => goToWorkspace(ws())}
                           >
                             <span
@@ -8390,6 +8508,9 @@ export function App() {
             if (!vtabsPinned()) setSettledDrawerOpen(false);
             jumpToRun(r);
           }}
+          onPrefetchRun={(rid) => {
+            if (!detailsMap()[rid]) void ensureRunDetail(rid, false);
+          }}
           onOpenWorkspace={(ws) => {
             if (!vtabsPinned()) setSettledDrawerOpen(false);
             goToWorkspace(ws);
@@ -8586,6 +8707,10 @@ export function App() {
                                     e.preventDefault();
                                     e.stopPropagation();
                                     dropColumnInto(ws(), col().id);
+                                  }}
+                                  onMouseEnter={() => {
+                                    const rid = primaryRunId();
+                                    if (rid && !detailsMap()[rid]) void ensureRunDetail(rid, false);
                                   }}
                                   onClick={() => {
                                     selectOverviewColumn(ws(), col().id);

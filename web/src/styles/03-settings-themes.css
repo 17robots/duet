@@ -2204,24 +2204,13 @@ button.conn-badge.clickable:hover {
   animation: dialogPop 175ms var(--ease) both;
 }
 
-/* Vertical Niri workspace transitions run on the stage itself (never re-triggering a fallback
-   column animation when data-ws-dir clears). */
-[data-motion="smooth"] .niri-strip[data-ws-dir="down"],
-[data-motion="smooth"] .zen-stage[data-ws-dir="down"] {
-  animation: wsSlideFromBelow 150ms var(--ease) both;
-}
-
-[data-motion="smooth"] .niri-strip[data-ws-dir="up"],
-[data-motion="smooth"] .zen-stage[data-ws-dir="up"] {
-  animation: wsSlideFromAbove 150ms var(--ease) both;
-}
+/* Workspace switches snap cleanly with zero GPU layer promotion/teardown flash in WebKitGTK. */
 
 [data-motion="smooth"] .glass-menu {
   animation: glassPop 130ms var(--ease) both;
 }
 
 [data-motion="smooth"] .optimistic-turn,
-[data-motion="smooth"] .subagent-card,
 [data-motion="smooth"] .jump-bottom-btn,
 [data-motion="smooth"] .codex-voice-bar {
   animation: turnFadeIn 155ms var(--ease) both;

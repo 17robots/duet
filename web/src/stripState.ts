@@ -34,6 +34,7 @@ export interface SavedLayout {
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
   minimizedSideIds?: string[];
   minimizedThreadIds?: string[];
+  removedWorkspaces?: string[];
 }
 
 export interface DraftState {
