@@ -3,7 +3,7 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api } from "./api";
 import { HtmlRenderCard } from "./HtmlRenderCard";
-import { type PrReference, openInExternalBrowser, parsePrUrl } from "./PrCard";
+import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
 import { PromptInputCard, parsePromptSpec } from "./PromptInputCard";
 import type { LabRunResponse } from "./types";
 
@@ -632,6 +632,9 @@ export function RichText(props: {
   onOpenFile?: (path: string, line?: number) => void;
   onOpenThreadRef?: (threadRef: string) => void;
   onOpenPr?: (pr: PrReference) => void;
+  embedPrs?: PrReference[];
+  embedPrDir?: string;
+  activePrKey?: string;
   onPreviewImage?: (url: string, alt: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void;
@@ -644,6 +647,25 @@ export function RichText(props: {
     );
   }
   const segments = createMemo(() => splitSegments(props.text));
+  // Anchor each PR owned by this turn right below the exact markdown paragraph where it first appears
+  const prPlacementBySegIdx = createMemo(() => {
+    const map = new Map<number, PrReference[]>();
+    const prs = props.embedPrs;
+    if (!prs || prs.length === 0 || !props.onOpenPr) return map;
+    const segs = segments();
+    for (const pr of prs) {
+      const needle = `${pr.repo.toLowerCase()}/pull/${pr.number}`;
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i].text.toLowerCase().includes(needle)) {
+          const list = map.get(i) ?? [];
+          list.push(pr);
+          map.set(i, list);
+          break;
+        }
+      }
+    }
+    return map;
+  });
   const handleProseClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -691,26 +713,28 @@ export function RichText(props: {
   return (
     <div class="md-prose">
       <For each={segments()} keyed={false}>
-        {(seg) => {
+        {(seg, idx) => {
           const codeSeg = () => {
             const s = seg();
             return s.kind === "code" ? s : null;
           };
+          const segPrs = () => prPlacementBySegIdx().get(idx) ?? [];
           return (
-            <Show
-              when={codeSeg()}
-              fallback={
-                <div
-                  class="md-html"
-                  onClick={handleProseClick}
-                  innerHTML={renderProseHtml(
-                    seg().text,
-                    Boolean(props.onOpenFile),
-                    Boolean(props.onOpenThreadRef),
-                  )}
-                />
-              }
-            >
+            <>
+              <Show
+                when={codeSeg()}
+                fallback={
+                  <div
+                    class="md-html"
+                    onClick={handleProseClick}
+                    innerHTML={renderProseHtml(
+                      seg().text,
+                      Boolean(props.onOpenFile),
+                      Boolean(props.onOpenThreadRef),
+                    )}
+                  />
+                }
+              >
               {(cs) => (
                 <Show
                   when={cs().lang === "mermaid"}
@@ -764,7 +788,22 @@ export function RichText(props: {
                   <MermaidDiagram code={cs().text} closed={cs().closed} />
                 </Show>
               )}
-            </Show>
+              </Show>
+              <Show when={segPrs().length > 0 && props.onOpenPr}>
+                <div class="md-inline-pr-wrap">
+                  <For each={segPrs()} keyed={(p) => prCacheKey(p)}>
+                    {(pr) => (
+                      <InlinePrCard
+                        pr={pr()}
+                        dir={props.embedPrDir || "."}
+                        active={Boolean(props.activePrKey && props.activePrKey === prCacheKey(pr()))}
+                        onPeek={(p) => props.onOpenPr?.(p)}
+                      />
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </>
           );
         }}
       </For>

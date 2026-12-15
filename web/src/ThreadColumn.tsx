@@ -912,76 +912,109 @@ export function ThreadPane(props: ThreadPaneProps) {
     setPeekingPr((cur) => (cur && prCacheKey(cur) === prCacheKey(pr) ? null : pr));
   };
 
-  // Detect GitHub Pull Requests opened or linked in chat turns / events
+  // Detect GitHub Pull Requests opened or linked in chat turns / events and pin each
+  // unique PR ONCE to the exact turn where it was first generated (never jumping down on later turns).
   const prsByStep = createMemo(() => {
     const byStep = new Map<string, PrReference[]>();
     const orphans: PrReference[] = [];
     const all: PrReference[] = [];
-    const seenAll = new Set<string>();
+    const ownerStepByKey = new Map<string, string>();
     const list = steps();
     const stepIds = new Set(list.map((s) => s.step_id));
-    const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
+    const stepIdxById = new Map<string, number>();
+    for (let i = 0; i < list.length; i++) stepIdxById.set(list[i].step_id, i);
 
-    const addPr = (stepId: string, ref: PrReference) => {
-      const k = prCacheKey(ref);
-      const targetStep = stepId && stepIds.has(stepId) ? stepId : lastStepId;
-      if (targetStep) {
-        const arr = byStep.get(targetStep) ?? [];
-        if (!arr.some((x) => prCacheKey(x) === k)) {
-          arr.push(ref);
-          byStep.set(targetStep, arr);
-        }
-      } else if (!orphans.some((x) => prCacheKey(x) === k)) {
-        orphans.push(ref);
-      }
-      if (!seenAll.has(k)) {
-        seenAll.add(k);
-        all.push(ref);
-      }
-    };
-
-    // 1. Explicit pr_opened events persisted by Duet Ship
+    // Collect PR references from events grouped by step_id (preserving exact generation turn)
+    const evPrsByStep = new Map<string, PrReference[]>();
+    const unpinnedEvPrs: PrReference[] = [];
     for (const ev of events()) {
-      if (ev.kind === "pr_opened" && ev.text) {
+      if ((ev.kind === "pr_opened" || ev.kind === "pr_linked") && ev.text) {
+        let ref: PrReference | null = null;
         try {
           const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
           if (parsed?.url) {
-            const ref = parsePrUrl(parsed.url);
-            if (ref) {
-              addPr(ev.step_id, {
-                ...ref,
+            const p = parsePrUrl(parsed.url);
+            if (p) {
+              ref = {
+                ...p,
                 titleHint: parsed.title || undefined,
                 draftHint: Boolean(parsed.draft),
-              });
-              continue;
+              };
             }
           }
         } catch {
-          /* fall back to raw URL parse */
+          /* raw URL string */
         }
-        const ref = parsePrUrl(ev.text);
-        if (ref) addPr(ev.step_id, ref);
+        if (!ref) ref = parsePrUrl(ev.text);
+        if (ref) {
+          if (ev.step_id && stepIds.has(ev.step_id)) {
+            const arr = evPrsByStep.get(ev.step_id) ?? [];
+            arr.push(ref);
+            evPrsByStep.set(ev.step_id, arr);
+          } else {
+            unpinnedEvPrs.push(ref);
+          }
+        }
       } else if (
         (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") &&
         ev.text &&
         ev.text.includes("github.com/") &&
-        ev.text.includes("/pull/")
+        ev.text.includes("/pull/") &&
+        ev.step_id &&
+        stepIds.has(ev.step_id)
       ) {
-        for (const ref of extractPrReferences(ev.text)) {
-          addPr(ev.step_id, ref);
-        }
+        const arr = evPrsByStep.get(ev.step_id) ?? [];
+        for (const r of extractPrReferences(ev.text)) arr.push(r);
+        evPrsByStep.set(ev.step_id, arr);
       }
     }
 
-    // 2. GitHub PR URLs mentioned in assistant turn outputs
-    for (const st of list) {
+    const claimPrForStep = (stepId: string, ref: PrReference) => {
+      const k = prCacheKey(ref);
+      const existingOwner = ownerStepByKey.get(k);
+      if (existingOwner !== undefined) {
+        // Enrich titleHint/draftHint if earlier entry lacked it, without moving its turn!
+        if (ref.titleHint || ref.draftHint) {
+          const arr = existingOwner ? byStep.get(existingOwner) : orphans;
+          const hit = arr?.find((x) => prCacheKey(x) === k);
+          if (hit) {
+            if (!hit.titleHint && ref.titleHint) hit.titleHint = ref.titleHint;
+            if (!hit.draftHint && ref.draftHint) hit.draftHint = ref.draftHint;
+          }
+        }
+        return;
+      }
+      ownerStepByKey.set(k, stepId);
+      if (stepId) {
+        const arr = byStep.get(stepId) ?? [];
+        arr.push(ref);
+        byStep.set(stepId, arr);
+      } else {
+        orphans.push(ref);
+      }
+      all.push(ref);
+    };
+
+    // Walk turns strictly in chronological order so each PR is pinned to its FIRST turn
+    for (let i = 0; i < list.length; i++) {
+      const st = list[i];
+      const evRefs = evPrsByStep.get(st.step_id);
+      if (evRefs) {
+        for (const r of evRefs) claimPrForStep(st.step_id, r);
+      }
       if (st.output && st.output.includes("github.com/") && st.output.includes("/pull/")) {
-        for (const ref of extractPrReferences(st.output)) {
-          addPr(st.step_id, ref);
+        for (const r of extractPrReferences(st.output)) {
+          claimPrForStep(st.step_id, r);
         }
       }
     }
 
+    // Any unpinned pr_opened event (e.g. thread with 0 steps or legacy empty step_id)
+    for (const r of unpinnedEvPrs) {
+      claimPrForStep("", r);
+    }
+
+    void stepIdxById;
     return { byStep, orphans, all };
   });
 
@@ -2453,6 +2486,21 @@ export function ThreadPane(props: ThreadPaneProps) {
               }}
             </Show>
 
+            {/* Compact Conductor Board toggle in header (replaces bulky top subagent chips bar) */}
+            <Show when={isConductorThread() || boardNotes().length > 0}>
+              <button
+                type="button"
+                class={`icon-btn ${boardOpen() ? "active" : ""}`}
+                title="Open shared Conductor Blackboard & Project Memory"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setBoardOpen((v) => !v);
+                }}
+              >
+                <span>✦ Board{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
+              </button>
+            </Show>
+
             {/* One-click Settle Popover */}
             <div class="menu-anchor">
               <button
@@ -2638,6 +2686,32 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-row-label">Rename title</span>
                   </button>
                   <div class="menu-sep" />
+                  <Show when={props.onToggleAutoTileWorkers}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onToggleAutoTileWorkers?.();
+                      }}
+                    >
+                      <span class="menu-glyph">{props.autoTileWorkers ? "✓" : "⊟"}</span>
+                      <span class="menu-row-label">Auto-tile worker columns</span>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setBoardOpen((v) => !v);
+                    }}
+                  >
+                    <span class="menu-glyph">✦</span>
+                    <span class="menu-row-label">
+                      Blackboard &amp; Memory{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     class="menu-row"
@@ -2836,72 +2910,11 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
-      {/* Conductor Mission Bar (visible in Conductor mode or when active/current workers or handoffs exist) */}
-      <Show when={(isConductorThread() || currentSubagents().length > 0 || launchedChildren().length > 0) && !props.overviewMode}>
-        <div class="conductor-bar">
-          <Show when={isConductorThread()}>
-            <span class="conductor-badge" title="Lead Orchestrator Mode — keeps workers tucked here; use launch_thread or promote_worker to hand off to a project row">
-              ✦ Conductor
-            </span>
-          </Show>
+      {/* Compact Handoff Strip — only shown when this thread handed off to other project rows (inline subagents live directly in chat) */}
+      <Show when={launchedChildren().length > 0 && !props.overviewMode}>
+        <div class="conductor-bar compact-handoffs">
+          <span class="conductor-badge">↗ Handed off</span>
           <div class="conductor-workers">
-            <For each={currentSubagents()} keyed={(s) => s.run.id}>
-              {(sub) => {
-                const st = () => sub().run.status;
-                const role = () => sub().run.role || "Worker";
-                const prov = () => sub().steps[0]?.provider || "";
-                const targetWs = () => sub().run.workspace || "";
-                const showWs = () => targetWs() && targetWs() !== (run().workspace || "");
-                const promoteWs = () => (targetWs() && targetWs() !== "home" ? targetWs() : "main");
-                const lastEv = () => {
-                  const evs = sub().events;
-                  for (let i = evs.length - 1; i >= 0; i--) {
-                    const k = evs[i].kind;
-                    if (k === "command" || k === "tool" || k === "thought" || k === "info") {
-                      return (evs[i].text || "").replace(/\s+/g, " ").trim().slice(0, 72);
-                    }
-                  }
-                  return "";
-                };
-                return (
-                  <span class={`conductor-worker-chip st-${st()}`}>
-                    <button
-                      type="button"
-                      class="conductor-worker-pill"
-                      title={`${role()}${prov() ? ` · ${prov()}` : ""}${showWs() ? ` · /${targetWs()}` : ""} (${st()})${lastEv() ? ` — ${lastEv()}` : ""} — click to inspect live beside this column`}
-                      onClick={() => props.onOpenSubagentColumn?.(sub().run.id)}
-                    >
-                      <span class={statusDotClass(st())} />
-                      <span class="cw-role">{role()}</span>
-                      <Show when={showWs()}>
-                        <span class="cw-meta">/{targetWs()}</span>
-                      </Show>
-                      <Show when={prov()}>
-                        <span class="cw-meta">{prov()}</span>
-                      </Show>
-                      <Show when={st() === "running" && sub().run.created_at > 0}>
-                        <span class="cw-meta">
-                          {formatDuration(sub().run.created_at, 0, props.nowMs)}
-                        </span>
-                      </Show>
-                    </button>
-                    <Show when={props.onPromoteWorker && !(sub().run.external_ref || "").startsWith("t3code:")}>
-                      <button
-                        type="button"
-                        class="cw-promote-btn"
-                        title={`Hand off & move into /${promoteWs()} project row`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          props.onPromoteWorker?.(sub().run.id, promoteWs());
-                        }}
-                      >
-                        ↗
-                      </button>
-                    </Show>
-                  </span>
-                );
-              }}
-            </For>
             <For each={launchedChildren()} keyed={(c) => c.run.id}>
               {(child) => {
                 const st = () => child().run.status;
@@ -2924,31 +2937,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                 );
               }}
             </For>
-            <Show when={subagents().length === 0 && launchedChildren().length === 0 && isConductorThread()}>
-              <span class="conductor-idle-hint">
-                Lead ready · workers stay tucked here until you hand off to a project row
-              </span>
-            </Show>
-          </div>
-          <div class="conductor-controls">
-            <Show when={props.onToggleAutoTileWorkers}>
-              <button
-                type="button"
-                class={`mini-btn ${props.autoTileWorkers ? "active" : ""}`}
-                title="Automatically glide spawned worker columns open beside this Conductor"
-                onClick={() => props.onToggleAutoTileWorkers?.()}
-              >
-                {props.autoTileWorkers ? "⊟ Auto-tile ✓" : "⊟ Auto-tile"}
-              </button>
-            </Show>
-            <button
-              type="button"
-              class={`mini-btn ${boardOpen() ? "active" : ""}`}
-              title="Open shared Conductor Blackboard & Project Memory"
-              onClick={() => setBoardOpen((v) => !v)}
-            >
-              Board{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
-            </button>
           </div>
         </div>
       </Show>
@@ -3659,6 +3647,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                             props.onOpenThreadRef?.(refId);
                           }}
                           onOpenPr={togglePeekPr}
+                          embedPrs={prsByStep().byStep.get(step().step_id) ?? []}
+                          embedPrDir={run().worktree_path || run().cwd || "."}
+                          activePrKey={peekingPr() ? prCacheKey(peekingPr()!) : ""}
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
                           onSubmitInlinePrompt={(formatted) => {
@@ -3791,26 +3782,36 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  {/* Inline Pull Request cards opened or linked in this turn */}
-                  <Show when={(prsByStep().byStep.get(step().step_id) ?? []).length > 0}>
-                    <div class="turn-pr-cards">
-                      <For
-                        each={prsByStep().byStep.get(step().step_id) ?? []}
-                        keyed={(pr) => prCacheKey(pr)}
-                      >
-                        {(pr) => (
-                          <InlinePrCard
-                            pr={pr()}
-                            dir={run().worktree_path || run().cwd || "."}
-                            active={Boolean(
-                              peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
+                  {/* Fallback inline Pull Request cards for PRs opened on this turn whose URL was not pasted in prose */}
+                  {(() => {
+                    const fallbackTurnPrs = () => {
+                      const list = prsByStep().byStep.get(step().step_id) ?? [];
+                      if (list.length === 0) return list;
+                      const outLower = (step().output || "").toLowerCase();
+                      if (!outLower || step().kind === "shell") return list;
+                      return list.filter(
+                        (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
+                      );
+                    };
+                    return (
+                      <Show when={fallbackTurnPrs().length > 0}>
+                        <div class="turn-pr-cards">
+                          <For each={fallbackTurnPrs()} keyed={(pr) => prCacheKey(pr)}>
+                            {(pr) => (
+                              <InlinePrCard
+                                pr={pr()}
+                                dir={run().worktree_path || run().cwd || "."}
+                                active={Boolean(
+                                  peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
+                                )}
+                                onPeek={togglePeekPr}
+                              />
                             )}
-                            onPeek={togglePeekPr}
-                          />
-                        )}
-                      </For>
-                    </div>
-                  </Show>
+                          </For>
+                        </div>
+                      </Show>
+                    );
+                  })()}
 
                   <Show when={step().diff_snapshot}>
                     <TurnDiffDisclosure
