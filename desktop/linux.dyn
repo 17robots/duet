@@ -48,6 +48,10 @@ extern fn window_set_default_size "gtk_window_set_default_size"(window: rawptr, 
 extern fn window_get_size "gtk_window_get_size"(window: rawptr, width: *c.int, height: *c.int)
 extern fn window_fullscreen "gtk_window_fullscreen"(window: rawptr)
 extern fn window_unfullscreen "gtk_window_unfullscreen"(window: rawptr)
+extern fn window_maximize "gtk_window_maximize"(window: rawptr)
+extern fn window_is_maximized "gtk_window_is_maximized"(window: rawptr) c.int
+extern fn window_present "gtk_window_present"(window: rawptr)
+extern fn timeout_add "g_timeout_add"(interval_ms: u32, fn_ptr: rawptr, data: rawptr) u32
 extern fn show_uri_on_window "gtk_show_uri_on_window"(parent: rawptr, uri: cstr, timestamp: u32, err: rawptr) c.int
 extern fn signal_connect_data "g_signal_connect_data"(instance: rawptr, detailed_signal: cstr, handler: rawptr, data: rawptr, destroy_data: rawptr, connect_flags: c.int) u64
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
@@ -73,6 +77,8 @@ extern fn nav_policy_action "webkit_navigation_policy_decision_get_navigation_ac
 extern fn nav_action_request "webkit_navigation_action_get_request"(action: rawptr) rawptr
 extern fn uri_request_uri "webkit_uri_request_get_uri"(request: rawptr) cstr
 extern fn policy_decision_ignore "webkit_policy_decision_ignore"(decision: rawptr)
+extern fn download_set_destination "webkit_download_set_destination"(download: rawptr, uri: cstr)
+extern fn download_set_overwrite "webkit_download_set_allow_overwrite"(download: rawptr, allow: c.int)
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
@@ -166,6 +172,113 @@ fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
   if path.len == 0 { return }
   txt := strings.format(arena, "{}x{}\n", w, h)
   _ = fs.write_text(path, txt) catch {}
+}
+
+fn state_file_path(arena: *mem.Arena, name: str) str {
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.local/share/duet", home)
+  _ = fs.make_directory_all(dir) catch {}
+  return strings.format(arena, "{}/{}", dir, name)
+}
+
+fn load_window_maximized(arena: *mem.Arena) bool {
+  path := state_file_path(arena, "window-max.txt")
+  if path.len == 0 { return false }
+  raw := fs.read_text(arena, path) catch ""
+  return strings.trim(raw) == "1"
+}
+
+fn save_window_maximized(arena: *mem.Arena, maximized: bool) {
+  path := state_file_path(arena, "window-max.txt")
+  if path.len == 0 { return }
+  if maximized {
+    _ = fs.write_text(path, "1\n") catch {}
+  } else {
+    _ = fs.write_text(path, "0\n") catch {}
+  }
+}
+
+fn try_raise_existing_instance(arena: *mem.Arena) bool {
+  pid_path := state_file_path(arena, "desktop.pid")
+  raise_path := state_file_path(arena, "desktop.raise")
+  if pid_path.len == 0 || raise_path.len == 0 { return false }
+  if !fs.exists(pid_path) { return false }
+  raw := strings.trim(fs.read_text(arena, pid_path) catch "")
+  if raw.len == 0 { return false }
+  pid := parse.value<u64>(raw) catch 0
+  if pid == 0 { return false }
+  proc_cmd := strings.format(arena, "/proc/{}/cmdline", pid)
+  if !fs.exists(proc_cmd) { return false }
+  cmdline := fs.read_text(arena, proc_cmd) catch ""
+  if !strings.contains(cmdline, "duet-desktop") { return false }
+  _ = fs.write_text(raise_path, "raise\n") catch {}
+  return true
+}
+
+fn on_raise_poll(user_data: rawptr) c.int {
+  if user_data == nil { return 0 }
+  st := #cast(*DesktopWindowState, user_data)
+  if widget_visible(st.window) == 0 { return 0 }
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  raise_path := state_file_path(tmp, "desktop.raise")
+  if raise_path.len > 0 && fs.exists(raise_path) {
+    _ = fs.remove(raise_path) catch {}
+    window_present(st.window)
+  }
+  return 1
+}
+
+fn sanitize_download_name(arena: *mem.Arena, raw: str) str {
+  s := strings.trim(raw)
+  if s.len == 0 { return "duet-export.md" }
+  b := strings.make_builder(arena, s.len)
+  for i in 0..s.len {
+    ch := s[i]
+    if ch == '/' || ch == '\\' || ch == 0 {
+      strings.push_byte(&b, '_')
+    } else {
+      strings.push_byte(&b, ch)
+    }
+  }
+  out := strings.trim(strings.text(&b))
+  if out.len == 0 || out == "." || out == ".." { return "duet-export.md" }
+  return out
+}
+
+fn on_download_decide_dest(download: rawptr, suggested: cstr, _user_data: rawptr) c.int {
+  if download == nil { return 0 }
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  home := process.environment_or(tmp, "HOME", "")
+  if home.len == 0 { return 0 }
+  dl_dir := strings.format(tmp, "{}/Downloads", home)
+  _ = fs.make_directory_all(dl_dir) catch {}
+  raw_name := ""
+  if suggested != nil {
+    raw_name = c.str_from_cstr(suggested, 512) catch ""
+  }
+  fname := sanitize_download_name(tmp, raw_name)
+  dest_path := strings.format(tmp, "{}/{}", dl_dir, fname)
+  dest_uri := strings.format(tmp, "file://{}", dest_path)
+  download_set_overwrite(download, 1)
+  download_set_destination(download, c.cstr_from_str(tmp, dest_uri) catch nil)
+  return 1
+}
+
+fn on_context_download_started(_ctx: rawptr, download: rawptr, _user_data: rawptr) {
+  if download == nil { return }
+  tmp := mem.arena_alloc(0)
+  defer mem.arena_release(tmp)
+  _ = signal_connect_data(
+    download,
+    c.cstr_from_str(tmp, "decide-destination") catch nil,
+    #cast(rawptr, on_download_decide_dest),
+    nil,
+    nil,
+    0,
+  )
 }
 
 fn zoom_state_path(arena: *mem.Arena) str {
@@ -317,6 +430,9 @@ fn platform_self_exe(arena: *mem.Arena, argv0: str) str {
 }
 
 fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *LocalServer) i32 {
+  if try_raise_existing_instance(arena) {
+    return 0
+  }
   set_program_name(c.cstr_from_str(arena, "duet") catch nil)
   if gtk_start(nil, nil) == 0 {
     console.eprintln("duet-desktop: no display to open a window on")
@@ -343,6 +459,9 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   init_h: c.int = 900
   load_window_size(arena, &init_w, &init_h)
   window_set_default_size(window, init_w, init_h)
+  if load_window_maximized(arena) {
+    window_maximize(window)
+  }
 
   // Configure WebKitGTK MemoryPressureHandler BEFORE spawning WebKitWebProcess so
   // runaway memory is still reclaimed without tripping constant GC/JIT-discard stalls
@@ -365,7 +484,9 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   // Use WEBKIT_CACHE_MODEL_WEB_BROWSER (1) so Vite content-hashed /assets/* bundles
   // (served with Cache-Control: immutable) and JSC compiled bytecode stay cached on disk
   // across window launches, while index.html (Cache-Control: no-store) always picks up updates.
-  web_context_set_cache_model(web_view_context(view), 1)
+  web_ctx := web_view_context(view)
+  web_context_set_cache_model(web_ctx, 1)
+  _ = signal_connect_data(web_ctx, c.cstr_from_str(arena, "download-started") catch nil, #cast(rawptr, on_context_download_started), nil, nil, 0)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)
@@ -396,6 +517,18 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   } else {
     web_view_load(view, c.cstr_from_str(arena, url) catch nil)
   }
+  pid_path := state_file_path(arena, "desktop.pid")
+  self_pid := strings.trim(fs.read_link(arena, "/proc/self") catch "")
+  if pid_path.len > 0 && self_pid.len > 0 {
+    _ = fs.write_text(pid_path, strings.format(arena, "{}\n", self_pid)) catch {}
+  }
+  defer {
+    if pid_path.len > 0 {
+      _ = fs.remove(pid_path) catch {}
+    }
+  }
+  _ = timeout_add(250, #cast(rawptr, on_raise_poll), &state)
+
   widget_show_all(window)
 
   // Keep a GObject ref so widget_visible stays valid after the user closes the window.
@@ -404,17 +537,22 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
 
   last_w := init_w
   last_h := init_h
+  was_max := false
   for widget_visible(window) != 0 {
     _ = main_iteration(1)
-    cur_w: c.int = 0
-    cur_h: c.int = 0
-    window_get_size(window, &cur_w, &cur_h)
-    if cur_w >= 800 && cur_h >= 500 && (cur_w != last_w || cur_h != last_h) {
-      last_w = cur_w
-      last_h = cur_h
+    was_max = window_is_maximized(window) != 0
+    if !was_max {
+      cur_w: c.int = 0
+      cur_h: c.int = 0
+      window_get_size(window, &cur_w, &cur_h)
+      if cur_w >= 800 && cur_h >= 500 && (cur_w != last_w || cur_h != last_h) {
+        last_w = cur_w
+        last_h = cur_h
+      }
     }
     if server_has_exited(server) { return 1 }
   }
+  save_window_maximized(arena, was_max)
   save_window_size(arena, last_w, last_h)
   return 0
 }

@@ -541,6 +541,74 @@ async function run() {
         newConsoleErrors: powerConsoleErrs.length,
       }),
     );
+
+    // 12. Git branches/stash API, spend budget, .duet.dcf config & DiffPane Branch drawer
+    const v2ErrBefore = pageErrors.length;
+    const v2ConsoleBefore = consoleErrors.length;
+    let branchesApiOk = false;
+    let budgetApiOk = false;
+    let repoCfgApiOk = false;
+    try {
+      const bRes = await fetch(`${DUET_URL}/api/git/branches?dir=.`);
+      const bJson = await bRes.json();
+      branchesApiOk = bRes.ok && typeof bJson.current === "string" && Array.isArray(bJson.branches);
+      const budRes = await fetch(`${DUET_URL}/api/budget/status`);
+      const budJson = await budRes.json();
+      budgetApiOk = budRes.ok && typeof budJson.today_usd === "string" && typeof budJson.over_daily === "boolean";
+      const cfgRes = await fetch(`${DUET_URL}/api/projects/config?dir=.`);
+      const cfgJson = await cfgRes.json();
+      repoCfgApiOk = cfgRes.ok && typeof cfgJson.found === "boolean";
+    } catch {}
+
+    const v2Ui = await cdp.eval(`
+      // Verify Spend Guardrails box renders inside Settings -> General
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 400));
+      const genTab = Array.from(document.querySelectorAll(".settings-nav-item, .settings-nav button, .settings-tabs button"))
+        .find((el) => (el.textContent || "").trim().startsWith("General"));
+      if (genTab) {
+        genTab.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const hasBudgetBox = !!document.querySelector(".perm-budget-box");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 200));
+
+      // Open Diff pane (Alt+D) and toggle Branches & Stash drawer
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "d", code: "KeyD", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 500));
+      const branchBtn = Array.from(document.querySelectorAll(".tp-actions button"))
+        .find((el) => (el.textContent || "").includes("Branch"));
+      let branchDrawerOpened = false;
+      if (branchBtn) {
+        branchBtn.click();
+        await new Promise((r) => setTimeout(r, 300));
+        branchDrawerOpened = !!document.querySelector(".branch-drawer");
+      }
+      return { hasBudgetBox, branchDrawerOpened };
+    `);
+    const v2PageErrs = pageErrors.slice(v2ErrBefore);
+    const v2ConsoleErrs = consoleErrors.slice(v2ConsoleBefore);
+    const v2Ok =
+      branchesApiOk &&
+      budgetApiOk &&
+      repoCfgApiOk &&
+      v2Ui.hasBudgetBox &&
+      v2Ui.branchDrawerOpened &&
+      v2PageErrs.length === 0 &&
+      v2ConsoleErrs.length === 0;
+    record(
+      "git_branches_budget_and_repo_config",
+      v2Ok,
+      JSON.stringify({
+        branchesApiOk,
+        budgetApiOk,
+        repoCfgApiOk,
+        ...v2Ui,
+        newPageErrors: v2PageErrs.length,
+        newConsoleErrors: v2ConsoleErrs.length,
+      }),
+    );
   } finally {
     cdp?.close();
     try {

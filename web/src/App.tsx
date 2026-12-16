@@ -91,6 +91,8 @@ const ImageLightboxModal = lazy(() => import("./ImageLightboxModal"), { export: 
 const QuickLaunchModal = lazy(() => import("./QuickLaunchModal"), { export: "QuickLaunchModal" });
 const BroadcastModal = lazy(() => import("./BroadcastModal"), { export: "BroadcastModal" });
 import type { BroadcastTarget } from "./BroadcastModal";
+import { ContextMenu } from "./ContextMenu";
+import { ReconnectBanner } from "./ReconnectBanner";
 import {
   importSourceLabel,
   type ColumnWidthPreset,
@@ -114,6 +116,9 @@ export function App() {
   const [connected, setConnected] = createSignal(false);
   const [initialBootDone, setInitialBootDone] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
+  const [offlineSteerQueue, setOfflineSteerQueue] = createSignal<
+    Array<{ runId: string; note: string; prov: string; model: string; effort: string; mode: string }>
+  >([]);
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
   const [hiddenProviders, setHiddenProviders] = createSignal<Set<string>>(new Set());
   const parseHiddenProviders = (raw?: string) =>
@@ -6334,6 +6339,32 @@ export function App() {
     }
   };
 
+  // Auto-flush any steer messages queued while duet.service was restarting/offline
+  createEffect(
+    () => connected(),
+    (isConn) => {
+      if (!isConn) return;
+      const pending = offlineSteerQueue();
+      if (pending.length === 0) return;
+      setOfflineSteerQueue([]);
+      void (async () => {
+        let sent = 0;
+        for (const item of pending) {
+          try {
+            await api.steerRun(item.runId, item.note, item.prov, item.model, item.effort, item.mode);
+            await ensureRunDetail(item.runId, true);
+            sent += 1;
+          } catch {
+            setOfflineSteerQueue((prev) => [...prev, item]);
+          }
+        }
+        if (sent > 0) {
+          showToast(`Reconnected — sent ${sent} queued message${sent === 1 ? "" : "s"}`);
+        }
+      })();
+    },
+  );
+
   const jumpToRun = (run: RunRecord) => {
     const prevWs = activeWorkspace();
     const ws = run.workspace || "main";
@@ -8074,10 +8105,28 @@ export function App() {
                         effort: eff ?? "",
                         mode: mode ?? "",
                       });
+                      const enqueueOffline = () => {
+                        setOfflineSteerQueue((q) => [
+                          ...q,
+                          { runId: rid(), note, prov, model, effort: eff ?? "", mode: mode ?? "" },
+                        ]);
+                        showToast("Server offline — message queued and will auto-send on reconnect");
+                      };
+                      if (!connected()) {
+                        enqueueOffline();
+                        return;
+                      }
                       void api
                         .steerRun(rid(), note, prov, model, eff ?? "", mode ?? "")
                         .then(() => ensureRunDetail(rid()))
-                        .catch((err) => showError(err.message));
+                        .catch((err) => {
+                          const msg = err instanceof Error ? err.message : String(err);
+                          if (/failed to fetch|networkerror|load failed|fetch/i.test(msg)) {
+                            enqueueOffline();
+                          } else {
+                            showError(msg);
+                          }
+                        });
                     }}
                   />
                 )}
@@ -11067,45 +11116,15 @@ export function App() {
         )}
       </Show>
 
+      {/* Graceful Reconnect Banner + Queued Prompt Auto-Retry */}
+      <ReconnectBanner
+        visible={initialBootDone() && !connected()}
+        queuedCount={offlineSteerQueue().length}
+        onRetryNow={() => setStreamEpoch((n) => n + 1)}
+      />
+
       {/* Floating Right-Click Context Menu */}
-      <Show when={ctxMenu()}>
-        {(m) => (
-          <div
-            class="glass-menu duet-ctx-menu"
-            style={`left:${m().x}px; top:${m().y}px;`}
-            onMouseDown={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.preventDefault()}
-          >
-            <div class="ctx-menu-head">{m().title}</div>
-            <div class="menu-list">
-              <For each={m().items}>
-                {(item) => (
-                  <>
-                    <Show when={item.sep}>
-                      <div class="menu-divider" />
-                    </Show>
-                    <button
-                      type="button"
-                      class={`menu-row ${item.danger ? "danger" : ""}`}
-                      onClick={() => {
-                        const fn = item.onSelect;
-                        setCtxMenu(null);
-                        fn();
-                      }}
-                    >
-                      <span class="menu-row-label">{item.label}</span>
-                      <Show when={item.hint}>
-                        <span class="spacer" />
-                        <span class="kbd">{item.hint}</span>
-                      </Show>
-                    </button>
-                  </>
-                )}
-              </For>
-            </div>
-          </div>
-        )}
-      </Show>
+      <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
 
       {/* Glass Toast with Optional Undo Action */}
       <Show when={toastState()}>

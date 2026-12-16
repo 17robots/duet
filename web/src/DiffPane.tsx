@@ -6,6 +6,7 @@ import type {
   ConflictRadarResponse,
   DiffAuditFinding,
   DiffAuditResponse,
+  GitBranchesResponse,
   GitOverviewResponse,
   JjStatusResponse,
   MergeWorktreeResponse,
@@ -119,18 +120,46 @@ function buildSplitRows(diff: string): SplitDiffRow[] {
   return rows;
 }
 
+function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
+  if (hunkIdx < 0 || hunkIdx >= rawLines.length) return "";
+  let minusLine = "";
+  let plusLine = "";
+  for (let i = hunkIdx - 1; i >= 0; i--) {
+    const l = rawLines[i];
+    if (l.startsWith("+++ ") && !plusLine) plusLine = l;
+    else if (l.startsWith("--- ") && !minusLine) {
+      minusLine = l;
+      break;
+    } else if (l.startsWith("diff --git ")) {
+      break;
+    }
+  }
+  if (!minusLine || !plusLine) return "";
+  const out: string[] = [minusLine, plusLine, rawLines[hunkIdx]];
+  for (let i = hunkIdx + 1; i < rawLines.length; i++) {
+    const l = rawLines[i];
+    if (l.startsWith("@@") || l.startsWith("diff --git ") || l.startsWith("--- ") || l.startsWith("+++ ")) {
+      break;
+    }
+    out.push(l);
+  }
+  return `${out.join("\n")}\n`;
+}
+
 function UnifiedDiffView(props: {
   diff: string;
   mode?: "unified" | "split";
   auditFindings?: DiffAuditFinding[];
   onCommentLine?: (file: string, lineText: string, note: string) => void;
   onQueueComment?: (file: string, lineText: string, note: string) => void;
+  onHunkAction?: (patch: string, action: "stage" | "discard") => void;
 }) {
   const [activeKey, setActiveKey] = createSignal<string | null>(null);
   const [commentText, setCommentText] = createSignal("");
 
+  const rawLines = createMemo(() => (props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : []));
   const parsedLines = createMemo(() => {
-    const raw = props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : [];
+    const raw = rawLines();
     let currentFile = "";
     let newLn = 0;
     return raw.map((text, idx) => {
@@ -211,6 +240,34 @@ function UnifiedDiffView(props: {
                         </button>
                       </Show>
                       <span class="diff-line-text">{row.text || " "}</span>
+                      <Show when={row.cls === "dl-hunk" && props.onHunkAction}>
+                        <span class="diff-hunk-acts">
+                          <button
+                            type="button"
+                            class="diff-hunk-btn"
+                            title="Stage just this hunk (git apply --cached)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const p = extractSingleHunkPatch(rawLines(), row.idx);
+                              if (p) props.onHunkAction?.(p, "stage");
+                            }}
+                          >
+                            + Stage hunk
+                          </button>
+                          <button
+                            type="button"
+                            class="diff-hunk-btn danger"
+                            title="Discard just this hunk (git apply -R)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const p = extractSingleHunkPatch(rawLines(), row.idx);
+                              if (p) props.onHunkAction?.(p, "discard");
+                            }}
+                          >
+                            ↺ Discard
+                          </button>
+                        </span>
+                      </Show>
                     </div>
                     <Show
                       when={
@@ -465,6 +522,104 @@ export function DiffPane(props: DiffPaneProps) {
   const [fileActBusy, setFileActBusy] = createSignal(false);
   const [confirmDiscardFile, setConfirmDiscardFile] = createSignal("");
   const [fileActMsg, setFileActMsg] = createSignal("");
+  const [branchesOpen, setBranchesOpen] = createSignal(false);
+  const [branchesData, setBranchesData] = createSignal<GitBranchesResponse | null>(null);
+  const [branchBusy, setBranchBusy] = createSignal(false);
+  const [branchMsg, setBranchMsg] = createSignal("");
+  const [newBranchName, setNewBranchName] = createSignal("");
+  const [stashMsg, setStashMsg] = createSignal("");
+  const [suggestingMsg, setSuggestingMsg] = createSignal(false);
+
+  const loadBranches = async () => {
+    try {
+      const res = await api.gitBranches(props.dir);
+      setBranchesData(res);
+    } catch {
+      setBranchesData(null);
+    }
+  };
+
+  const runBranchAction = async (action: "switch" | "create", branch: string) => {
+    const b = branch.trim();
+    if (!b || branchBusy()) return;
+    setBranchBusy(true);
+    setBranchMsg("");
+    try {
+      const res = await api.gitBranchAction(props.dir, action, b);
+      if (!res.ok) {
+        setBranchMsg(res.error || "Branch action failed");
+      } else {
+        setBranchMsg(action === "create" ? `Created & switched to ${b}` : `Switched to ${b}`);
+        if (action === "create") setNewBranchName("");
+        await Promise.all([loadBranches(), loadGit(), loadShip()]);
+      }
+    } catch (e) {
+      setBranchMsg(e instanceof Error ? e.message : "Branch action failed");
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const runStashAction = async (action: "push" | "pop", refName = "") => {
+    if (branchBusy()) return;
+    setBranchBusy(true);
+    setBranchMsg("");
+    try {
+      const res = await api.gitStashAction(props.dir, action, stashMsg().trim(), refName);
+      if (!res.ok) {
+        setBranchMsg(res.error || "Stash action failed");
+      } else {
+        setBranchMsg(action === "push" ? "Stashed working tree" : `Popped ${refName || "latest stash"}`);
+        if (action === "push") setStashMsg("");
+        await Promise.all([loadBranches(), loadGit(), loadShip()]);
+      }
+    } catch (e) {
+      setBranchMsg(e instanceof Error ? e.message : "Stash action failed");
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const runHunkAction = async (patch: string, action: "stage" | "discard") => {
+    if (fileActBusy()) return;
+    setFileActBusy(true);
+    setFileActMsg("");
+    try {
+      const res = await api.gitHunkAction(props.dir, patch, action);
+      if (!res.ok) {
+        setFileActMsg(res.error || `Hunk ${action} failed`);
+      } else {
+        setFileActMsg(action === "stage" ? "Hunk staged" : "Hunk discarded");
+        await loadGit();
+        const sf = selectedFile();
+        if (sf) {
+          const fresh = await api.gitFileDiff(sf, props.dir).catch(() => ({ diff: "" }));
+          setFileDiff(fresh.diff);
+        }
+      }
+    } catch (e) {
+      setFileActMsg(e instanceof Error ? e.message : `Hunk ${action} failed`);
+    } finally {
+      setFileActBusy(false);
+    }
+  };
+
+  const suggestCommitMsg = async () => {
+    if (suggestingMsg()) return;
+    setSuggestingMsg(true);
+    try {
+      const res = await api.gitCommitMessage(props.dir);
+      if (res.ok && res.message) {
+        setShipCommitMsg(res.message);
+      } else if (res.error) {
+        setShipFeedback({ ok: false, text: res.error });
+      }
+    } catch (e) {
+      setShipFeedback({ ok: false, text: e instanceof Error ? e.message : "Failed to suggest message" });
+    } finally {
+      setSuggestingMsg(false);
+    }
+  };
 
   const runGitFileAction = async (fpath: string, action: "stage" | "unstage" | "discard") => {
     if (!fpath || fileActBusy()) return;
@@ -889,6 +1044,19 @@ export function DiffPane(props: DiffPaneProps) {
           <div class="tp-actions">
             <button
               type="button"
+              class={`icon-btn ${branchesOpen() ? "active" : ""}`}
+              title="Switch/create Git branch or stash changes"
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = !branchesOpen();
+                setBranchesOpen(next);
+                if (next) void loadBranches();
+              }}
+            >
+              ⎇ Branch
+            </button>
+            <button
+              type="button"
               class={`icon-btn ${shipOpen() ? "active" : ""}`}
               title="Commit changes or open a Pull Request"
               onClick={(e) => {
@@ -1097,6 +1265,93 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </div>
 
+      {/* Inline Branch Switcher & Stash Drawer */}
+      <Show when={branchesOpen() && !props.overviewMode}>
+        <div class="ship-drawer branch-drawer">
+          <div class="ship-drawer-head">
+            <div class="ship-head-left">
+              <strong>Branches &amp; Stash</strong>
+              <Show when={branchesData()?.current}>
+                <span class="tp-tag">{branchesData()!.current}</span>
+              </Show>
+              <Show when={branchMsg()}>
+                <span class="tp-tag">{branchMsg()}</span>
+              </Show>
+            </div>
+            <button type="button" class="icon-btn" onClick={() => setBranchesOpen(false)}>
+              ×
+            </button>
+          </div>
+          <div class="ship-row">
+            <input
+              class="settings-path-input slim"
+              type="text"
+              placeholder="New branch name (git switch -c)…"
+              value={newBranchName()}
+              onInput={(e) => setNewBranchName(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newBranchName().trim()) {
+                  void runBranchAction("create", newBranchName());
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="mini-btn"
+              disabled={branchBusy() || !newBranchName().trim()}
+              onClick={() => void runBranchAction("create", newBranchName())}
+            >
+              + Create
+            </button>
+          </div>
+          <Show when={(branchesData()?.branches.length ?? 0) > 0}>
+            <div class="branch-chips-row">
+              <For each={branchesData()!.branches.slice(0, 14)} keyed={(b) => b.name}>
+                {(b) => (
+                  <button
+                    type="button"
+                    class={`mini-btn branch-chip ${b().current ? "active" : ""}`}
+                    disabled={branchBusy() || b().current}
+                    title={b().subject || b().name}
+                    onClick={() => void runBranchAction("switch", b().name)}
+                  >
+                    {b().current ? "● " : ""}
+                    {b().name}
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+          <div class="ship-row">
+            <input
+              class="settings-path-input slim"
+              type="text"
+              placeholder="Optional stash message…"
+              value={stashMsg()}
+              onInput={(e) => setStashMsg(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class="mini-btn"
+              disabled={branchBusy()}
+              onClick={() => void runStashAction("push")}
+            >
+              Stash Push
+            </button>
+            <Show when={(branchesData()?.stashes.length ?? 0) > 0}>
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={branchBusy()}
+                onClick={() => void runStashAction("pop", branchesData()!.stashes[0].ref_name)}
+              >
+                Pop ({branchesData()!.stashes.length})
+              </button>
+            </Show>
+          </div>
+        </div>
+      </Show>
+
       {/* Inline Ship Bar (Commit / Describe / Open PR + Live CI Checks) */}
       <Show when={shipOpen() && !props.overviewMode}>
         <div class="ship-drawer">
@@ -1155,6 +1410,15 @@ export function DiffPane(props: DiffPaneProps) {
                 value={shipCommitMsg()}
                 onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
               />
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={suggestingMsg() || shipBusy()}
+                title="Generate commit message from current diff"
+                onClick={() => void suggestCommitMsg()}
+              >
+                {suggestingMsg() ? "…" : "✨ Suggest"}
+              </button>
               <button
                 type="button"
                 class="primary-btn"
@@ -1585,6 +1849,7 @@ export function DiffPane(props: DiffPaneProps) {
               auditFindings={auditRes()?.findings}
               onCommentLine={handleLineComment}
               onQueueComment={handleQueueComment}
+              onHunkAction={(patch, action) => void runHunkAction(patch, action)}
             />
 
             <Show when={(git()?.commits.length ?? 0) > 0}>

@@ -4556,3 +4556,101 @@
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
+
+/* Diff Pane per-hunk stage/discard & branch drawer */
+.diff-line.dl-hunk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diff-hunk-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.diff-hunk-btn {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-soft);
+  font-family: var(--font-sans, inherit);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.diff-hunk-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.diff-hunk-btn.danger:hover {
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.branch-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.branch-chip.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Spend Guardrails box inside PermissionsPanel */
+.perm-budget-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perm-budget-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Graceful server reconnect banner */
+.reconnect-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--warn);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
+.reconnect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+
+.reconnect-text {
+  white-space: nowrap;
+}

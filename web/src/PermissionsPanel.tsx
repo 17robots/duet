@@ -3,6 +3,7 @@ import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import type {
   AppSettings,
+  BudgetStatusResponse,
   PermissionAuditResponse,
   PermissionPolicy,
   ProviderPermissionOverride,
@@ -23,6 +24,17 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
     entries: [],
     allowlists: [],
   });
+  const [budgetStatus, setBudgetStatus] = createSignal<BudgetStatusResponse | null>(null);
+
+  createEffect(
+    () => props.settings.daily_budget_usd,
+    () => {
+      void api
+        .budgetStatus()
+        .then((b) => setBudgetStatus(b))
+        .catch(() => {});
+    },
+  );
 
   const parsedProviderPerms = createMemo<Record<string, ProviderPermissionOverride>>(() => {
     try {
@@ -358,6 +370,49 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
               </Show>
             </div>
           </Show>
+        </div>
+
+        {/* Spend Guardrails & Repo .duet.dcf hint */}
+        <div class="perm-budget-box">
+          <div class="perm-audit-toolbar">
+            <strong>Spend Guardrails</strong>
+            <Show when={budgetStatus()}>
+              {(b) => (
+                <span class={`tp-tag ${b().over_daily ? "st-err" : ""}`}>
+                  24h spend: ${b().today_usd}
+                  {b().daily_limit_usd ? ` / $${b().daily_limit_usd}` : ""}
+                </span>
+              )}
+            </Show>
+            <span class="spacer" />
+            <span class="perm-prov-summary">Repo overrides: .duet.dcf</span>
+          </div>
+          <div class="perm-budget-grid">
+            <label class="perm-field-row">
+              <span>Daily cap (USD)</span>
+              <input
+                type="text"
+                class="settings-input"
+                placeholder="e.g. 25.00 (blank = unlimited)"
+                value={props.settings.daily_budget_usd || ""}
+                onChange={(e) =>
+                  props.onUpdate({ daily_budget_usd: e.currentTarget.value.trim() })
+                }
+              />
+            </label>
+            <label class="perm-field-row">
+              <span>Per-thread cap (USD)</span>
+              <input
+                type="text"
+                class="settings-input"
+                placeholder="e.g. 5.00 (blank = unlimited)"
+                value={props.settings.thread_budget_usd || ""}
+                onChange={(e) =>
+                  props.onUpdate({ thread_budget_usd: e.currentTarget.value.trim() })
+                }
+              />
+            </label>
+          </div>
         </div>
       </div>
     </>

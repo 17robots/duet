@@ -44,7 +44,11 @@ import type {
   MergeWorktreeResponse,
   OpenUrlResponse,
   PairRemoteHostResponse,
+  BudgetStatusResponse,
+  GitBranchesResponse,
+  GitCommitMsgResponse,
   PermissionAuditResponse,
+  RepoDuetConfig,
   PrActionResponse,
   PrChecksResponse,
   PrDetailResponse,
@@ -735,6 +739,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ dir, path, action }),
     }),
+  gitBranches: (dir = ".") =>
+    jsonFetch<GitBranchesResponse>(`/api/git/branches?dir=${encodeURIComponent(dir)}`),
+  gitBranchAction: (dir: string, action: "switch" | "create", branch: string) =>
+    jsonFetch<{ ok: boolean; error: string }>("/api/git/branch", {
+      method: "POST",
+      body: JSON.stringify({ dir, action, branch }),
+    }),
+  gitStashAction: (dir: string, action: "push" | "pop", message = "", ref_name = "") =>
+    jsonFetch<{ ok: boolean; error: string }>("/api/git/stash", {
+      method: "POST",
+      body: JSON.stringify({ dir, action, message, ref_name }),
+    }),
+  gitHunkAction: (dir: string, patch: string, action: "stage" | "discard") =>
+    jsonFetch<{ ok: boolean; error: string }>("/api/git/hunk-action", {
+      method: "POST",
+      body: JSON.stringify({ dir, patch, action }),
+    }),
+  gitCommitMessage: (dir: string, provider = "") =>
+    jsonFetch<GitCommitMsgResponse>("/api/git/commit-message", {
+      method: "POST",
+      body: JSON.stringify({ dir, provider }),
+    }),
+  projectConfig: (dir = ".") =>
+    jsonFetch<RepoDuetConfig>(`/api/projects/config?dir=${encodeURIComponent(dir)}`),
+  budgetStatus: () => jsonFetch<BudgetStatusResponse>("/api/budget/status"),
   scheduleDelete: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {
       method: "DELETE",

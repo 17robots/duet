@@ -743,6 +743,29 @@ fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
   audit_detail := cmd_txt
   if audit_detail.len == 0 { audit_detail = file_txt }
 
+  // Honor repo-level .duet.dcf permission_policy & allow/deny command patterns if present
+  repo_cfg := load_repo_duet_config(arena, ".")
+  if repo_cfg.found {
+    if repo_cfg.deny_patterns.len > 0 && audit_detail.len > 0 {
+      pats := strings.split(arena, repo_cfg.deny_patterns, ",")
+      for pat in pats {
+        p := strings.trim(pat)
+        if p.len > 0 && strings.contains(audit_detail, p) {
+          return finish_hook_decision(arena, base_url, run_id, tool_name, audit_detail, "deny", strings.format(arena, "Blocked by .duet.dcf deny pattern: {}", p))
+        }
+      }
+    }
+    if repo_cfg.allow_patterns.len > 0 && audit_detail.len > 0 && !(dangerous && guard) {
+      pats := strings.split(arena, repo_cfg.allow_patterns, ",")
+      for pat in pats {
+        p := strings.trim(pat)
+        if p.len > 0 && strings.contains(audit_detail, p) {
+          return finish_hook_decision(arena, base_url, run_id, tool_name, audit_detail, "allow", strings.format(arena, "Auto-allowed by .duet.dcf pattern: {}", p))
+        }
+      }
+    }
+  }
+
   if policy == "read_only" {
     return finish_hook_decision(arena, base_url, run_id, tool_name, audit_detail, "deny", "Blocked by Duet Read-only permission policy")
   }
@@ -788,6 +811,11 @@ fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
     desc = file_txt
   } else {
     desc = strings.format(arena, "Allow {} tool call?", tool_name)
+  }
+  if dangerous {
+    _ = send_desktop_notification(arena, title, desc, "critical")
+  } else {
+    _ = send_desktop_notification(arena, title, desc, "normal")
   }
 
   allow_thread_opt := strings.format(arena, "Allow {} for thread", tool_name)

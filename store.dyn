@@ -2196,6 +2196,8 @@ fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
     permission_policy: get_setting_raw(eng, arena, "permission_policy", "accept_edits"),
     dangerous_cmd_guard: get_setting_raw(eng, arena, "dangerous_cmd_guard", "true") == "true",
     provider_permissions_json: get_setting_raw(eng, arena, "provider_permissions_json", "{}"),
+    daily_budget_usd: get_setting_raw(eng, arena, "daily_budget_usd", ""),
+    thread_budget_usd: get_setting_raw(eng, arena, "thread_budget_usd", ""),
   }
 }
 
@@ -2248,6 +2250,8 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   } else {
     set_setting_raw(eng, "provider_permissions_json", "{}")
   }
+  set_setting_raw(eng, "daily_budget_usd", strings.trim(s.daily_budget_usd))
+  set_setting_raw(eng, "thread_budget_usd", strings.trim(s.thread_budget_usd))
 }
 
 // ============================================================

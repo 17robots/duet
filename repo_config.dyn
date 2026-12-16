@@ -1,0 +1,161 @@
+use "std/fs"
+use "heap/mem"
+use "std/process"
+use "std/sync"
+use "vendor/sqlite"
+use "heap/strings"
+
+fn strip_dcf_quotes(raw: str) str {
+  s := strings.trim(raw)
+  if s.len >= 2 {
+    first := s[0]
+    last := s[s.len - 1]
+    if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+      return s[1..s.len - 1]
+    }
+  }
+  return s
+}
+
+fn load_repo_duet_config(arena: *mem.Arena, dir: str) RepoDuetConfig {
+  out := RepoDuetConfig{}
+  base := strings.trim(dir)
+  if base.len == 0 { base = "." }
+  cand1 := strings.format(arena, "{}/.duet.dcf", base)
+  cand2 := strings.format(arena, "{}/.duet/config.dcf", base)
+  chosen := ""
+  if fs.exists(cand1) {
+    chosen = cand1
+  } else if fs.exists(cand2) {
+    chosen = cand2
+  }
+  if chosen.len == 0 { return out }
+  raw := fs.read_text(arena, chosen) catch ""
+  if raw.len == 0 { return out }
+
+  out.found = true
+  out.path = chosen
+  lines := strings.split(arena, raw, "\n")
+  for raw_line in lines {
+    line := strings.trim(raw_line)
+    if line.len == 0 || strings.starts_with(line, "//") || strings.starts_with(line, "#") { continue }
+    eq_idx := strings.find_byte(line, '=') catch { continue }
+    if eq_idx == 0 { continue }
+    key := strings.trim(line[..eq_idx])
+    val := strip_dcf_quotes(line[eq_idx + 1..])
+    if key == "provider" || key == "default_provider" {
+      out.provider = val
+    } else if key == "model" || key == "default_model" {
+      out.model = val
+    } else if key == "effort" || key == "default_effort" {
+      out.effort = val
+    } else if key == "permission_policy" || key == "policy" {
+      out.permission_policy = val
+    } else if key == "verify_cmd" || key == "verify" {
+      out.verify_cmd = val
+    } else if key == "system_prompt" {
+      out.system_prompt = val
+    } else if key == "allow_patterns" {
+      out.allow_patterns = val
+    } else if key == "deny_patterns" {
+      out.deny_patterns = val
+    }
+  }
+  return out
+}
+
+fn parse_usd_to_micros(raw: str) i64 {
+  s := strings.trim(raw)
+  if s.len == 0 { return 0 }
+  if strings.starts_with(s, "$") { s = strings.trim(s[1..]) }
+  if s.len == 0 { return 0 }
+  dollars: i64 = 0
+  frac: i64 = 0
+  frac_digits: i64 = 0
+  in_frac := false
+  for i in 0..s.len {
+    ch := s[i]
+    if ch == '.' {
+      if in_frac { break }
+      in_frac = true
+      continue
+    }
+    if ch < '0' || ch > '9' { return 0 }
+    d := #cast(i64, ch - '0')
+    if !in_frac {
+      dollars = dollars * 10 + d
+    } else if frac_digits < 6 {
+      frac = frac * 10 + d
+      frac_digits += 1
+    }
+  }
+  for frac_digits < 6 {
+    frac = frac * 10
+    frac_digits += 1
+  }
+  return dollars * 1_000_000 + frac
+}
+
+fn format_micros_usd(arena: *mem.Arena, micros: i64) str {
+  v := micros
+  if v < 0 { v = 0 }
+  cents_total := (v + 5_000) / 10_000
+  whole := cents_total / 100
+  cents := cents_total % 100
+  if cents < 10 {
+    return strings.format(arena, "{}.0{}", whole, cents)
+  }
+  return strings.format(arena, "{}.{}", whole, cents)
+}
+
+fn compute_budget_status(eng: *Engine, arena: *mem.Arena) BudgetStatusResponse {
+  s := load_app_settings(eng, arena)
+  since_ms := unix_ms() - 86_400_000
+  today_micros: i64 = 0
+  sync.lock(&eng.lock)
+  p_ok := true
+  prep := sq_prepare(
+    eng.db,
+    "SELECT COALESCE(SUM(cost_micros), 0) FROM runs WHERE updated_at >= ?1",
+  ) catch {
+    p_ok = false
+    break sqlite.Prepared{}
+  }
+  if p_ok {
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    if sqlite.first(&stmt, since_ms) catch false {
+      today_micros = sqlite.integer(&stmt, 0)
+    }
+  }
+  sync.unlock(&eng.lock)
+
+  daily_limit_micros := parse_usd_to_micros(s.daily_budget_usd)
+  over_daily := daily_limit_micros > 0 && today_micros >= daily_limit_micros
+  return BudgetStatusResponse{
+    today_micros: today_micros,
+    today_usd: format_micros_usd(arena, today_micros),
+    daily_limit_usd: strings.trim(s.daily_budget_usd),
+    thread_limit_usd: strings.trim(s.thread_budget_usd),
+    over_daily: over_daily,
+  }
+}
+
+fn send_desktop_notification(arena: *mem.Arena, title: str, body: str, urgency: str) bool {
+  exe := process.find_executable(arena, "notify-send") catch ""
+  if exe.len == 0 { return false }
+  urg := strings.trim(urgency)
+  if urg != "low" && urg != "critical" { urg = "normal" }
+  t := strings.trim(title)
+  if t.len == 0 { t = "duet" }
+  b := strings.trim(body)
+  if b.len > 240 { b = b[..240] }
+  argv: [8]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t]
+  if b.len > 0 {
+    argv2: [9]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t, b]
+    _ = run_lab_cmd(arena, exe, argv2[..], ".") catch { return false }
+    return true
+  }
+  _ = run_lab_cmd(arena, exe, argv[..], ".") catch { return false }
+  return true
+}

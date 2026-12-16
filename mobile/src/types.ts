@@ -387,3 +387,22 @@ export interface ScheduleRecord {
   last_run_id: string;
   created_at: number;
 }
+
+export interface ApprovalAuditEntry {
+  ts: number;
+  run_id: string;
+  tool: string;
+  detail: string;
+  decision: "allow" | "deny" | string;
+  reason: string;
+}
+
+export interface ActiveThreadAllowlist {
+  run_id: string;
+  tools: string[];
+}
+
+export interface PermissionAuditResponse {
+  entries: ApprovalAuditEntry[];
+  allowlists: ActiveThreadAllowlist[];
+}

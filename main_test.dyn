@@ -824,3 +824,61 @@ fn test_permissions_and_hook_guards() {
   auto_perm := resolve_provider_perm(arena, eng, "codex", "auto")
   testing.expect(auto_perm.policy == "full_auto", "auto thread mode should force full_auto")
 }
+
+fn test_repo_config_and_budget_helpers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Exact integer microdollar parsing & formatting
+  testing.expect(parse_usd_to_micros("25.00") == 25_000_000, "25.00 -> 25_000_000 micros")
+  testing.expect(parse_usd_to_micros("$5.50") == 5_500_000, "$5.50 -> 5_500_000 micros")
+  testing.expect(parse_usd_to_micros("0.05") == 50_000, "0.05 -> 50_000 micros")
+  testing.expect(parse_usd_to_micros("") == 0, "empty budget -> 0")
+  testing.expect(format_micros_usd(arena, 5_500_000) == "5.50", "5_500_000 -> 5.50")
+  testing.expect(format_micros_usd(arena, 50_000) == "0.05", "50_000 -> 0.05")
+
+  // Repo-level .duet.dcf loader
+  tmp_dir := strings.format(arena, "/tmp/duet-repo-cfg-test-{}", unix_ms())
+  _ = fs.make_directory_all(tmp_dir) catch {}
+  cfg_path := strings.format(arena, "{}/.duet.dcf", tmp_dir)
+  _ = fs.write_text(
+    cfg_path,
+    "// repo overrides\nprovider = \"claude\"\nmodel = \"sonnet\"\npermission_policy = \"read_only\"\nverify_cmd = \"just test\"\nallow_patterns = \"git status,just test\"\ndeny_patterns = \"drop table\"\n",
+  ) catch {
+    testing.expect(false, "write temp .duet.dcf should succeed")
+    return
+  }
+  defer {
+    _ = fs.remove(cfg_path) catch {}
+    _ = fs.remove(tmp_dir) catch {}
+  }
+
+  rc := load_repo_duet_config(arena, tmp_dir)
+  testing.expect(rc.found, ".duet.dcf should be detected")
+  testing.expect(rc.provider == "claude", "provider parsed")
+  testing.expect(rc.model == "sonnet", "model parsed")
+  testing.expect(rc.permission_policy == "read_only", "permission_policy parsed")
+  testing.expect(rc.verify_cmd == "just test", "verify_cmd parsed")
+  testing.expect(rc.allow_patterns == "git status,just test", "allow_patterns parsed")
+  testing.expect(rc.deny_patterns == "drop table", "deny_patterns parsed")
+
+  base_perm := ResolvedProviderPerm{ policy: "accept_edits", dangerous_guard: true }
+  ov_default := apply_repo_perm_override(arena, base_perm, tmp_dir, "default")
+  testing.expect(ov_default.policy == "read_only", ".duet.dcf should override default mode policy")
+  ov_auto := apply_repo_perm_override(arena, base_perm, tmp_dir, "auto")
+  testing.expect(ov_auto.policy == "accept_edits", "explicit composer mode should not be overridden by .duet.dcf")
+
+  // Spend budget persistence & status calculation
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+  s := load_app_settings(eng, arena)
+  s.daily_budget_usd = "10.00"
+  s.thread_budget_usd = "2.50"
+  save_app_settings(eng, &s)
+  st := compute_budget_status(eng, arena)
+  testing.expect(st.daily_limit_usd == "10.00" && st.thread_limit_usd == "2.50", "budget limits should persist")
+  testing.expect(!st.over_daily, "fresh DB should not be over daily budget")
+}

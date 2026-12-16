@@ -15,6 +15,7 @@ import { useTheme } from "./theme";
 import type {
   MobileAppSettings,
   PairedHost,
+  PermissionAuditResponse,
   PermissionPolicy,
   RunRecord,
   ScheduleRecord,
@@ -53,16 +54,22 @@ export function ControlsModal({
   const [broadcastPrompt, setBroadcastPrompt] = useState("");
   const [broadcasting, setBroadcasting] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+  const [auditData, setAuditData] = useState<PermissionAuditResponse>({
+    entries: [],
+    allowlists: [],
+  });
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, sch] = await Promise.all([
+      const [s, sch, aud] = await Promise.all([
         duetApi.getSettings(host).catch(() => null),
         duetApi.listSchedules(host).catch(() => []),
+        duetApi.permissionsAudit(host).catch(() => ({ entries: [], allowlists: [] })),
       ]);
       if (s) setSettings(s);
       setSchedules(Array.isArray(sch) ? sch : []);
+      if (aud) setAuditData(aud);
     } finally {
       setLoading(false);
     }
@@ -333,6 +340,67 @@ export function ControlsModal({
                 </View>
               ))
             )}
+          </View>
+
+          {/* Section 4: Approval Audit Log & Active Thread Allowlists */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+            APPROVAL AUDIT &amp; ALLOWLISTS ({auditData.allowlists.length} ACTIVE)
+          </Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+            {auditData.allowlists.length > 0 ? (
+              auditData.allowlists.map((al, idx) => (
+                <View
+                  key={al.run_id}
+                  style={[
+                    styles.schedRow,
+                    idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                  ]}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                      {al.run_id}
+                    </Text>
+                    <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                      Allowed: {al.tools.join(", ")}
+                    </Text>
+                  </View>
+                  <Pressable
+                    style={[styles.smallBtn, { backgroundColor: theme.errBg, borderColor: theme.err }]}
+                    onPress={() => {
+                      void duetApi.permissionsRevoke(host, al.run_id).then(() => {
+                        void Haptics.selectionAsync();
+                        setStatusMsg(`Revoked allowlist for ${al.run_id}`);
+                        void loadAll();
+                      });
+                    }}
+                  >
+                    <Text style={[styles.smallBtnTxt, { color: theme.err }]}>Revoke</Text>
+                  </Pressable>
+                </View>
+              ))
+            ) : (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                No active per-thread tool allowlists.
+              </Text>
+            )}
+            {auditData.entries.slice(0, 8).map((ent, idx) => (
+              <View
+                key={`${ent.ts}-${idx}`}
+                style={[
+                  styles.schedRow,
+                  { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                ]}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                    {ent.decision === "allow" ? "✓" : "✕"} {ent.tool}
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                    {ent.detail || ent.reason}
+                  </Text>
+                </View>
+              </View>
+            ))}
           </View>
         </ScrollView>
       )}

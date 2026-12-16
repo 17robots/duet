@@ -1647,6 +1647,89 @@ export function ThreadScreen({
       </ScrollView>
       )}
 
+      {/* Sticky 1-Tap Live Tool Approval Banner (from duet hook-approve) */}
+      {(() => {
+        const toolPrm = (detail?.prompts ?? []).find((p) => {
+          if (p.status !== "pending") return false;
+          try {
+            const spec = JSON.parse(p.spec_json || "{}");
+            return spec?.questions?.[0]?.id === "decision";
+          } catch {
+            return false;
+          }
+        });
+        if (!toolPrm || !run) return null;
+        let opts: string[] = ["Allow once", "Deny"];
+        try {
+          const spec = JSON.parse(toolPrm.spec_json || "{}");
+          if (Array.isArray(spec?.questions?.[0]?.options)) {
+            opts = spec.questions[0].options.map(String);
+          }
+        } catch {}
+        const allowThreadOpt = opts.find((o) => o.toLowerCase().includes("for thread"));
+        const isDangerous = toolPrm.title.includes("Dangerous") || toolPrm.title.includes("⚠");
+        const answerTool = async (choice: string) => {
+          void Haptics.notificationAsync(
+            choice === "Deny"
+              ? Haptics.NotificationFeedbackType.Warning
+              : Haptics.NotificationFeedbackType.Success,
+          );
+          await duetApi.answerPrompt(
+            host,
+            run.id,
+            toolPrm.id,
+            JSON.stringify({ answers: { decision: choice } }),
+          );
+          onRefresh();
+        };
+        return (
+          <View
+            style={[
+              styles.toolApproveBar,
+              {
+                backgroundColor: isDangerous ? theme.errBg : theme.warnBg,
+                borderTopColor: isDangerous ? theme.err : theme.warn,
+              },
+            ]}
+          >
+            <View style={{ gap: 2 }}>
+              <Text style={[styles.toolApproveTitle, { color: theme.text }]} numberOfLines={1}>
+                {toolPrm.title}
+              </Text>
+              {toolPrm.description ? (
+                <Text style={[styles.toolApproveDesc, { color: theme.textSoft }]} numberOfLines={2}>
+                  {toolPrm.description}
+                </Text>
+              ) : null}
+            </View>
+            <View style={styles.toolApproveBtns}>
+              <Pressable
+                style={[styles.toolApproveBtn, { backgroundColor: theme.ok }]}
+                onPress={() => void answerTool("Allow once")}
+              >
+                <Text style={[styles.toolApproveBtnTxt, { color: "#09090b" }]}>Allow once</Text>
+              </Pressable>
+              {allowThreadOpt ? (
+                <Pressable
+                  style={[styles.toolApproveBtn, { backgroundColor: theme.accent }]}
+                  onPress={() => void answerTool(allowThreadOpt)}
+                >
+                  <Text style={[styles.toolApproveBtnTxt, { color: theme.accentText }]}>
+                    Allow thread
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                style={[styles.toolApproveBtn, { backgroundColor: theme.err }]}
+                onPress={() => void answerTool("Deny")}
+              >
+                <Text style={[styles.toolApproveBtnTxt, { color: "#fff" }]}>Deny</Text>
+              </Pressable>
+            </View>
+          </View>
+        );
+      })()}
+
       {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
       {/* Subtle Right-Edge Vertical Niri Workspace Rail (swipe up/down to change workspace, tap for Overview) */}
       {workspaces.length > 1 && (
@@ -2614,4 +2697,25 @@ const styles = StyleSheet.create({
     width: 4,
     borderRadius: 99,
   },
+  toolApproveBar: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderTopWidth: 1,
+    gap: 8,
+  },
+  toolApproveTitle: { fontSize: 13, fontWeight: "700" },
+  toolApproveDesc: { fontSize: 11.5, fontFamily: "monospace" },
+  toolApproveBtns: {
+    flexDirection: "row",
+    gap: 7,
+  },
+  toolApproveBtn: {
+    flex: 1,
+    height: 32,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 8,
+  },
+  toolApproveBtnTxt: { fontSize: 12, fontWeight: "700" },
 });

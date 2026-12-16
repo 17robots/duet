@@ -12,6 +12,7 @@ import type {
   MergeWorktreeResponse,
   MobileAppSettings,
   PairedHost,
+  PermissionAuditResponse,
   PrListResponse,
   RaceAdoptResponse,
   RaceScorecardResponse,
@@ -311,6 +312,13 @@ export const duetApi = {
     hostFetch<{ ok: boolean }>(host, `/api/schedules/${encodeURIComponent(id)}/toggle`, {
       method: "POST",
       body: JSON.stringify({ enabled }),
+    }),
+  permissionsAudit: (host: PairedHost) =>
+    hostFetch<PermissionAuditResponse>(host, "/api/permissions/audit"),
+  permissionsRevoke: (host: PairedHost, run_id: string) =>
+    hostFetch<{ ok: boolean }>(host, "/api/permissions/revoke", {
+      method: "POST",
+      body: JSON.stringify({ run_id }),
     }),
 };
 

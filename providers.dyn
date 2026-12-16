@@ -835,6 +835,16 @@ fn resolve_provider_perm(arena: *mem.Arena, eng: *Engine, prov_id: str, thread_m
   return out
 }
 
+fn apply_repo_perm_override(arena: *mem.Arena, perm: ResolvedProviderPerm, cwd: str, thread_mode: str) ResolvedProviderPerm {
+  out := perm
+  if thread_mode != "default" && thread_mode.len > 0 { return out }
+  rc := load_repo_duet_config(arena, cwd)
+  if rc.found && rc.permission_policy.len > 0 {
+    out.policy = rc.permission_policy
+  }
+  return out
+}
+
 fn write_claude_hook_settings(arena: *mem.Arena) str {
   duet_bin := resolve_duet_binary_path(arena)
   if duet_bin.len == 0 { return "" }
@@ -890,7 +900,7 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, mode), cwd, mode)
   if perm.policy == "read_only" {
     push_arg(args_storage[..], &argc, "--permission-mode")
     push_arg(args_storage[..], &argc, "plan")
@@ -1025,7 +1035,7 @@ fn run_codex_adapter(
     push_arg(args_storage[..], &argc, "-c")
     push_arg(args_storage[..], &argc, strings.format(arena, "model_reasoning_effort={}", effort))
   }
-  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, mode), cwd, mode)
   if !resuming {
     if perm.sandbox == "danger-full-access" && perm.policy == "full_auto" {
       push_arg(args_storage[..], &argc, "--dangerously-bypass-approvals-and-sandbox")
@@ -1124,7 +1134,7 @@ fn run_gemini_adapter(
     push_arg(args_storage[..], &argc, "-m")
     push_arg(args_storage[..], &argc, model)
   }
-  perm := resolve_provider_perm(arena, eng, prov.id, "")
+  perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, ""), cwd, "")
   if perm.policy == "full_auto" {
     push_arg(args_storage[..], &argc, "--yolo")
   } else if perm.policy == "read_only" {
@@ -1182,7 +1192,7 @@ fn run_antigravity_adapter(
     push_arg(args_storage[..], &argc, "--effort")
     push_arg(args_storage[..], &argc, effort)
   }
-  perm := resolve_provider_perm(arena, eng, prov.id, mode)
+  perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, mode), cwd, mode)
   if perm.policy == "read_only" {
     push_arg(args_storage[..], &argc, "--mode")
     push_arg(args_storage[..], &argc, "plan")

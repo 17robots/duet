@@ -576,6 +576,8 @@ export interface AppSettings {
   permission_policy?: PermissionPolicy;
   dangerous_cmd_guard?: boolean;
   provider_permissions_json?: string;
+  daily_budget_usd?: string;
+  thread_budget_usd?: string;
 }
 
 export type PermissionPolicy = "read_only" | "ask" | "accept_edits" | "full_auto";
@@ -1226,4 +1228,51 @@ export interface SaveWorkflowResponse {
   file: string;
   workflow: WorkflowFileInfo;
   error: string;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  current: boolean;
+  upstream: string;
+  subject: string;
+}
+
+export interface GitStashItem {
+  ref_name: string;
+  message: string;
+}
+
+export interface GitBranchesResponse {
+  current: string;
+  branches: GitBranchInfo[];
+  stashes: GitStashItem[];
+  error: string;
+}
+
+export interface GitCommitMsgResponse {
+  ok: boolean;
+  message: string;
+  provider: string;
+  error: string;
+}
+
+export interface RepoDuetConfig {
+  found: boolean;
+  path: string;
+  provider: string;
+  model: string;
+  effort: string;
+  permission_policy: string;
+  verify_cmd: string;
+  system_prompt: string;
+  allow_patterns: string;
+  deny_patterns: string;
+}
+
+export interface BudgetStatusResponse {
+  today_micros: number;
+  today_usd: string;
+  daily_limit_usd: string;
+  thread_limit_usd: string;
+  over_daily: boolean;
 }

@@ -2677,6 +2677,317 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, _
   try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
 }
 
+fn api_git_branches(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  if dir.len == 0 { dir = "." }
+  git_exe := process.find_executable(arena, "git") catch ""
+  empty_b: []GitBranchInfo
+  empty_s: []GitStashItem
+  if git_exe.len == 0 {
+    try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+      current: "",
+      branches: empty_b,
+      stashes: empty_s,
+      error: "git not found",
+    })
+    return
+  }
+  argv_b: [4]str = [git_exe, "branch", "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(contents:subject)", "--sort=-committerdate"]
+  res_b := run_lab_cmd(arena, git_exe, argv_b[..], dir) catch {
+    break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
+  }
+  b_list := mem.push_array<GitBranchInfo>(arena, 64)
+  b_count: usize = 0
+  cur_branch := ""
+  if res_b.exit.code == 0 {
+    lines := strings.split(arena, res_b.output, "\n")
+    for raw in lines {
+      if b_count >= 64 { break }
+      line := strings.trim(raw)
+      if line.len == 0 { continue }
+      cols := strings.split(arena, raw, "\t")
+      if cols.len < 2 { continue }
+      is_cur := strings.trim(cols[0]) == "*"
+      bname := strings.trim(cols[1])
+      if bname.len == 0 { continue }
+      up := ""
+      if cols.len >= 3 { up = strings.trim(cols[2]) }
+      subj := ""
+      if cols.len >= 4 { subj = strings.trim(cols[3]) }
+      if is_cur { cur_branch = bname }
+      b_list[b_count] = GitBranchInfo{
+        name: bname,
+        current: is_cur,
+        upstream: up,
+        subject: subj,
+      }
+      b_count += 1
+    }
+  }
+  argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
+  res_s := run_lab_cmd(arena, git_exe, argv_s[..], dir) catch {
+    break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
+  }
+  s_list := mem.push_array<GitStashItem>(arena, 24)
+  s_count: usize = 0
+  if res_s.exit.code == 0 {
+    slines := strings.split(arena, res_s.output, "\n")
+    for raw in slines {
+      if s_count >= 24 { break }
+      if strings.trim(raw).len == 0 { continue }
+      cols := strings.split(arena, raw, "\t")
+      if cols.len < 2 { continue }
+      s_list[s_count] = GitStashItem{
+        ref_name: strings.trim(cols[0]),
+        message: strings.trim(cols[1]),
+      }
+      s_count += 1
+    }
+  }
+  try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+    current: cur_branch,
+    branches: b_list[..b_count],
+    stashes: s_list[..s_count],
+    error: "",
+  })
+}
+
+fn api_git_branch_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<GitBranchActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid branch action payload")
+    return
+  }
+  dir := strings.trim(req.dir)
+  if dir.len == 0 { dir = "." }
+  branch := strings.trim(req.branch)
+  action := strings.trim(req.action)
+  if branch.len == 0 || strings.starts_with(branch, "-") || strings.contains(branch, "..") || strings.contains(branch, " ") {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid branch name" })
+    return
+  }
+  git_exe := process.find_executable(arena, "git") catch ""
+  if git_exe.len == 0 {
+    try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+    return
+  }
+  res := CmdCaptured{}
+  if action == "create" {
+    argv: [4]str = [git_exe, "switch", "-c", branch]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch -c failed" } }
+  } else {
+    argv: [3]str = [git_exe, "switch", branch]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch failed" } }
+  }
+  if res.exit.code != 0 {
+    err_txt := strings.trim(res.output)
+    if err_txt.len == 0 { err_txt = "git switch failed" }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+    return
+  }
+  try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+}
+
+fn api_git_stash_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<GitStashActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid stash action payload")
+    return
+  }
+  dir := strings.trim(req.dir)
+  if dir.len == 0 { dir = "." }
+  action := strings.trim(req.action)
+  git_exe := process.find_executable(arena, "git") catch ""
+  if git_exe.len == 0 {
+    try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+    return
+  }
+  res := CmdCaptured{}
+  if action == "push" {
+    msg := strings.trim(req.message)
+    if msg.len == 0 { msg = "duet stash" }
+    argv: [6]str = [git_exe, "stash", "push", "-u", "-m", msg]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash push failed" } }
+  } else if action == "pop" {
+    ref_n := strings.trim(req.ref_name)
+    if ref_n.len > 0 && !strings.starts_with(ref_n, "-") {
+      argv: [4]str = [git_exe, "stash", "pop", ref_n]
+      res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+    } else {
+      argv: [3]str = [git_exe, "stash", "pop"]
+      res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+    }
+  } else {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown stash action (use push or pop)" })
+    return
+  }
+  if res.exit.code != 0 {
+    err_txt := strings.trim(res.output)
+    if err_txt.len == 0 { err_txt = "git stash failed" }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+    return
+  }
+  try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+}
+
+fn api_git_hunk_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<GitHunkActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid hunk action payload")
+    return
+  }
+  dir := strings.trim(req.dir)
+  if dir.len == 0 { dir = "." }
+  action := strings.trim(req.action)
+  patch := req.patch
+  if patch.len == 0 {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "empty patch" })
+    return
+  }
+  if !strings.ends_with(patch, "\n") {
+    patch = strings.format(arena, "{}\n", patch)
+  }
+  git_exe := process.find_executable(arena, "git") catch ""
+  if git_exe.len == 0 {
+    try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+    return
+  }
+  tmp_path := strings.format(arena, "/tmp/duet-hunk-{}.patch", unix_ms())
+  fs.write_text(tmp_path, patch) catch {
+    try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "failed writing patch file" })
+    return
+  }
+  defer { _ = fs.remove(tmp_path) catch {} }
+
+  res := CmdCaptured{}
+  if action == "stage" {
+    argv: [5]str = [git_exe, "apply", "--cached", "--unidiff-zero", tmp_path]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply --cached failed" } }
+  } else if action == "discard" {
+    argv: [5]str = [git_exe, "apply", "-R", "--unidiff-zero", tmp_path]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply -R failed" } }
+  } else {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown hunk action (use stage or discard)" })
+    return
+  }
+  if res.exit.code != 0 {
+    err_txt := strings.trim(res.output)
+    if err_txt.len == 0 { err_txt = "git apply failed" }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+    return
+  }
+  try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+}
+
+fn api_git_commit_message(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<GitCommitMsgRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid commit message request")
+    return
+  }
+  dir := strings.trim(req.dir)
+  if dir.len == 0 { dir = "." }
+  git_exe := process.find_executable(arena, "git") catch ""
+  if git_exe.len == 0 {
+    try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "git not found" })
+    return
+  }
+  // Prefer staged diff; fallback to unstaged diff
+  argv_st: [4]str = [git_exe, "diff", "--cached", "--stat"]
+  stat_res := run_lab_cmd(arena, git_exe, argv_st[..], dir) catch { break CmdCaptured{} }
+  diff_txt := ""
+  if strings.trim(stat_res.output).len > 0 {
+    argv_d: [3]str = [git_exe, "diff", "--cached"]
+    d_res := run_lab_cmd(arena, git_exe, argv_d[..], dir) catch { break CmdCaptured{} }
+    diff_txt = d_res.output
+  } else {
+    argv_d2: [2]str = [git_exe, "diff"]
+    d_res := run_lab_cmd(arena, git_exe, argv_d2[..], dir) catch { break CmdCaptured{} }
+    diff_txt = d_res.output
+  }
+  if strings.trim(diff_txt).len == 0 {
+    ov := get_git_overview(arena, dir)
+    if ov.changed.len == 0 {
+      try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "no changes to summarize" })
+      return
+    }
+    first_f := ov.changed[0].path
+    msg := strings.format(arena, "Update {} ({} files)", first_f, ov.changed.len)
+    if ov.changed.len == 1 { msg = strings.format(arena, "Update {}", first_f) }
+    try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: true, message: msg, provider: "fallback" })
+    return
+  }
+  if diff_txt.len > 12000 { diff_txt = diff_txt[..12000] }
+  prov := pick_audit_provider(app.eng, arena, "", strings.trim(req.provider))
+  prompt := strings.format(
+    arena,
+    "Write a single concise imperative git commit subject line (<= 68 chars, no quotes, no backticks, no prefix bullets, no trailing period) summarizing this diff:\n\n```diff\n{}\n```",
+    diff_txt,
+  )
+  step := StepRecord{
+    step_id: "commit_msg",
+    title: "Suggest Commit Message",
+    kind: "agent",
+    provider: prov.id,
+    model: prov.model,
+    prompt: prompt,
+    system: "Output ONLY a single-line git commit subject (max 68 chars). No explanation, no markdown.",
+  }
+  out := execute_step_adapter(arena, app.eng, "", "", "low", "plan", &step, prompt, "", dir)
+  cleaned := strings.trim(out.output)
+  if cleaned.len > 0 {
+    lines := strings.split(arena, cleaned, "\n")
+    for l in lines {
+      t := strip_dcf_quotes(strings.trim(l))
+      if t.len > 0 && !strings.starts_with(t, "```") {
+        cleaned = t
+        break
+      }
+    }
+  }
+  if !out.ok || cleaned.len == 0 || strings.starts_with(cleaned, "[mock]") {
+    ov := get_git_overview(arena, dir)
+    if ov.changed.len == 1 {
+      cleaned = strings.format(arena, "Update {}", ov.changed[0].path)
+    } else if ov.changed.len > 1 {
+      cleaned = strings.format(arena, "Update {} and {} other files", ov.changed[0].path, ov.changed.len - 1)
+    } else {
+      cleaned = "Update repository files"
+    }
+  }
+  if cleaned.len > 90 { cleaned = cleaned[..90] }
+  try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{
+    ok: true,
+    message: cleaned,
+    provider: prov.id,
+    error: "",
+  })
+}
+
+fn api_projects_config(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir_buf: [512]u8
+  dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+  if dir.len == 0 { dir = "." }
+  cfg := load_repo_duet_config(arena, dir)
+  try send_json_value<RepoDuetConfig>(response, 200, cfg)
+}
+
+fn api_budget_status(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := compute_budget_status(app.eng, arena)
+  try send_json_value<BudgetStatusResponse>(response, 200, st)
+}
+
 fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -3682,7 +3993,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [159]http.Route<ServerApp> = [
+  routes: [166]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3784,6 +4095,13 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/git/diff", api_git_file_diff),
     http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
     http.post<ServerApp>("/api/git/file-action", api_git_file_action),
+    http.get<ServerApp>("/api/git/branches", api_git_branches),
+    http.post<ServerApp>("/api/git/branch", api_git_branch_action),
+    http.post<ServerApp>("/api/git/stash", api_git_stash_action),
+    http.post<ServerApp>("/api/git/hunk-action", api_git_hunk_action),
+    http.post<ServerApp>("/api/git/commit-message", api_git_commit_message),
+    http.get<ServerApp>("/api/projects/config", api_projects_config),
+    http.get<ServerApp>("/api/budget/status", api_budget_status),
     http.post<ServerApp>("/api/notify", api_desktop_notify),
     http.post<ServerApp>("/api/open-dir", api_open_dir),
     http.post<ServerApp>("/api/open-url", api_open_url),
