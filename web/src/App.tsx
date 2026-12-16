@@ -4754,16 +4754,16 @@ export function App() {
             setQuickLaunchOpen(false);
             return;
           }
+          if (settingsOpen()) {
+            setSettingsOpen(false);
+            return;
+          }
           if (minimizedDockOpen()) {
             setMinimizedDockOpen(false);
             return;
           }
-          if (settledDrawerOpen()) {
+          if (settledDrawerOpen() && !vtabsPinned()) {
             setSettledDrawerOpen(false);
-            return;
-          }
-          if (settingsOpen()) {
-            setSettingsOpen(false);
             return;
           }
           if (attentionInboxOpen()) {
@@ -7126,6 +7126,16 @@ export function App() {
                                 onSpawnChatRight={() => {
                                   setZenFocusMode(false);
                                   spawnDraftColumn("quick", ws());
+                                }}
+                                onSendToAgent={(snippet) => {
+                                  const block = `Terminal output from \`${tinfo().cwd}\`:\n\`\`\`\n${snippet.slice(0, 4500)}\n\`\`\`\n\n`;
+                                  setZenFocusMode(false);
+                                  spawnDraftColumn("quick", ws(), block);
+                                }}
+                                onRestart={() => {
+                                  const dir = tinfo().cwd || workspaceDirOf(ws());
+                                  closePane(col().id, rid(), ws());
+                                  void spawnTerminalColumn(ws(), dir);
                                 }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);

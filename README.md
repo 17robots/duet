@@ -2,25 +2,31 @@
 
 A fluid, local-first multi-agent orchestrator built with **Dyn**, **DCF**, and **Solid 2.0** — styled after **niri**'s scrollable-tiling workspaces and **T3 Code**'s calm conversational threads.
 
-`duet` wraps your subscription-backed CLI agents (`claude`, `codex`, `gemini`), local/API HTTP models (`ollama` / OpenAI-compatible), and native interactive PTY terminals behind a single compiled Dyn binary.
+`duet` wraps your subscription-backed CLI agents (`claude`, `codex`, `gemini`, `opencode`, `antigravity`), local/API HTTP models (`ollama` / OpenAI-compatible), native interactive PTY terminals, and an Expo iOS/Android companion app behind a single compiled Dyn binary.
 
 ## Quick Start
 
 ```sh
-# Validate DCF schemas, Dyn backend, Solid 2.0 frontend, and Expo mobile app
+# Validate DCF schemas, Dyn backend & desktop shell, Solid 2.0 web UI, and Expo mobile app
 deck run check
 
-# Build the Solid 2.0 UI and native Dyn binary
+# Run Dyn unit tests
+deck run test
+
+# Build Solid 2.0 UI and native duet binary
 deck run build
 
 # Start the live server + UI at http://127.0.0.1:4321
 deck run serve
 
-# Or launch the native desktop app / Expo phone app
+# Or launch the native GTK/WebKitGTK desktop shell / Expo mobile app
 deck run desktop
 deck run mobile
 
-# Or drive runs directly from the CLI
+# Run headless Chrome E2E verification suite against the running server
+deck run e2e
+
+# CLI usage
 ./build/duet providers
 ./build/duet workflows
 ./build/duet run demo-flow --input "Design a tiny HTTP cache"
@@ -29,37 +35,51 @@ deck run mobile
 
 ## Features
 
-- **Niri Scrollable-Tiling Thread Compositor (`web/src/App.tsx`)**
-  - Infinite horizontal strip of full-height columns — threads never squish.
-  - Vertical workspaces (`main`, `review`, or create any named workspace from `/ main`).
-  - **Expanded-Out Overview (`Alt+O`)** — frameless zoomed-out workspace strips with true proportional widths, drag-and-drop reordering across columns & workspaces, and live status badges (`Running`, `Approval`, `Done`, `Failed`).
-  - **Single-Thread Focus Mode (`Alt+F` / `⤢`)** — distraction-free centered reading & chatting view.
-  - Vertical stacking inside columns (`Alt+C` consume / `Alt+E` expel), width cycling (`Alt+R`: `⅓ / ½ / ⅔ / 1`), persistent layout (`localStorage`), and clean thread archiving/reopening via `⌘K`.
-- **Native Dyn PTY Terminal Columns (`terminals.dyn`, `web/src/TerminalPane.tsx`)**
-  - Press `Alt+T` or `>_ Terminal` to open a real interactive shell (`std/process/pty` + `xterm.js`) right beside or stacked under any agent chat.
-- **Rich Markdown, Live Diagrams & Inline Code Run (`web/src/markdown.tsx`, `lab.dyn`)**
-  - Full GFM (headings, tables, task lists, blockquotes, links), syntax-highlighted code blocks (`highlight.js`), live dark-themed **Mermaid diagrams** (`Diagram / Source / Copy`), sanitized **SVG previews**, and inline **`▶ Run`** buttons on runnable code blocks (Dyn, DCF, TypeScript/Bun, Python, Rust, Go, C, Zig, Lua, Bash) powered by the polyglot **Code Lab** (`Alt+B`).
-- **Files Viewer & PR / Git Diff Columns (`files.dyn`, `web/src/FilesPane.tsx`, `web/src/DiffPane.tsx`)**
-  - Press `Alt+P` (`Files`) to browse the project tree, view syntax-highlighted files with line numbers, run runnable files inline, or click `Ask` to send a file to a chat.
-  - Press `Alt+D` (`PR / Diff`) to inspect live working-tree / commit unified diffs, recent commits, and GitHub Pull Requests (`gh`), with a one-click `Review` button to hand diffs to an agent.
-  - Press `Alt+V` (`Preview`) to open a live `localhost` dev preview column with `Full / 768 / 390` viewport presets and quick port chips.
-- **Settings, Custom Keybinds, Per-Workspace Project Roots & Model Switcher (`web/src/SettingsModal.tsx`, `web/src/ModelPicker.tsx`, `web/src/keybinds.ts`)**
-  - Bind each workspace to a project directory and reorder workspaces via `Alt+Shift+J/K` or Settings (`Alt+,` / `⚙`) — new Chats, Terminals, Files, and PR/Diff columns automatically open in that project.
-  - Rebind any shortcut interactively in Settings → **Keybinds** (saved to `localStorage`), including workspace jump (`Alt+J/K`, `Alt+1–9`), workspace reorder (`Alt+Shift+J/K`), and moving a column across workspaces (`Ctrl+Alt+J/K`).
-  - Unified provider-grouped model picker (`ModelPicker`) + **`EffortModePicker`** (`Default` / `Plan` / `Auto` mode and `Auto` / `Low` / `Medium` / `High` reasoning effort mapped to `--effort`, `--permission-mode plan`, `--dangerously-skip-permissions`, and Codex reasoning/sandbox flags).
-  - **Agent-to-Agent Subagent Delegation (`/delegate`, `POST /api/runs/:id/delegate`, `duet delegate`)**: Agents receive `DUET_RUN_ID` + `DUET_URL` so they can spawn child subagents directly (or spawn them manually from `/delegate`). Subagents render as **collapsible/expandable inline cards** (`SubagentCard.tsx`) inside the parent chat with live status, task brief, activity log, full rich markdown, and one-click **`Open in column ↗`**.
-  - **Side Chats (`Alt+S` / `/side`) with Minimize & Floating Dock**: Branch side chats right beside a parent thread with automatic parent context handoff, **`↵ Fold`** conclusions back into the parent, click **`—`** to minimize any side chat out of the strip, and browse/restore them anytime from the parent thread's **`⑂ N ▾`** header popover or the bottom-right **Floating Side Chats Dock**.
-  - **Jujutsu (`jj`) & Git Integration (`jj.dyn`, `web/src/DiffPane.tsx`)**: Auto-detects `.jj/` colocated or native repositories (configurable under Settings → **VCS** with dedicated **Jujutsu (jj)** and **Git** subsections). Creates isolated per-thread workspaces via `jj workspace add` (falling back to `git worktree`), records pre-turn `jj` operation IDs for safe, reversible **`↺ jj op` rewind** (`jj op restore`), and renders a live **jj Change Graph** (`@` working copy, Change IDs, bookmarks, workspaces, unified diffs, and `+ jj new` / `Describe` / `Squash` / `Undo` / `Push` actions) inside `Alt+D`.
-  - **Expandable Thinking & Commands Timeline (`web/src/ActivityWindow.tsx`, `providers.dyn`)**: Streams live thinking & commands in a subtle compact peek while running, auto-collapses into a quiet T3 Code-style **`Worked for X.Xs`** disclosure once done, and expands into a clean scrollable timeline of reasoning prose, shell commands (`$ ...` with hover `Copy`), and tool calls (`Read`/`Edit`/`Grep`).
-  - **Curated Themes, Accent Overrides & Smooth Animations (`web/src/themes.ts`, Settings → Appearance)**: Instant switching across 6 themes (**Obsidian**, **Tokyo Night**, **Catppuccin Mocha**, **Rosé Pine**, **Nordic Frost**, **Daylight Paper** light mode) via Settings or `/theme <name>`, custom accent colors, font scale, and smooth Niri animations with `Smooth` / `Reduced` motion toggle.
-  - **Auto-Discovery, Login Detection & Update Checker (`discovery.dyn`, Settings → Connections)**: Automatically locates installed agent & VCS binaries (`claude`, `codex`, `gemini`, `opencode`, `pi`, `ollama`, `jj`, `git`, `gh`, `dyn`, `dcf`) across `PATH` and user install dirs (`mise`, `~/.local/bin`, cargo, bun), detects active login/session state (without reading secrets), and checks npm / GitHub Releases with one-click **`Update`**.
-  - **Usage / Rate-Limit Detection & Auto-Resume (`discovery.dyn`, `runner.dyn`, `ThreadColumn.tsx`)**: Automatically catches provider usage limits / HTTP 429s, parses reset durations, pauses the thread cleanly with a live **`Auto-resumes in …`** countdown + **`Resume Now`** / **`Switch & Resume`** controls, and resumes automatically in the background once the window resets.
-  - **Live Token/Cost Accounting, External `duet.dcf` Hot-Reload, Webhooks, Crash Recovery & Direct SSE Streaming**: Tracks per-thread token usage & USD cost, watches `duet.dcf` for external editor saves, fires Webhooks on completion/failure/approval/rate-limit, cleans up isolated `jj`/`git` workspaces on archive when enabled, recovers orphaned running steps on restart, and streams HTTP provider responses (`stream: true`) + direct SSE UI delta updates.
-  - **7-Section Settings & Connections Hub (`web/src/SettingsModal.tsx`, `server.dyn`)**: Organized into **General**, **Appearance**, **Workspaces**, **VCS**, **Connections**, **Schedules**, and **Keybinds**, plus an **Open Config ↗** footer action (`POST /api/config/open`) that opens `duet.dcf` directly in your system text editor. Add, toggle, and live-**`Test`** custom **AI Providers** (OpenRouter/Ollama/vLLM/custom CLIs), **MCP Servers** (`stdio` / `HTTP`, auto-injected via `--mcp-config`), **Remote Machines** (one-click **`SSH ↗`** native PTY terminal columns or remote `duet` peers), and **Webhooks**.
-  - **Image Paste/Drop, Per-Turn Diff & Rewind, and Schedules**: Paste or drag-and-drop screenshots directly into the composer (`POST /api/uploads`), inspect per-turn working-tree diff snapshots with one-click **`↺ Rewind`**, and configure recurring scheduled runs + desktop notifications.
-  - **`@file`**, **`/command`**, and **`/skill`** chat tagging (`MentionMenu.tsx`, `GET /api/skills`, `GET /api/commands`) supporting built-in slash commands, custom `.md` commands (`.claude/commands`, `.agents/commands`), and `SKILL.md` skills.
-- **Typed DCF Workflows & Native Session Resume (`config.dyn`, `providers.dyn`, `runner.dyn`)**
-  - Parallel DAG execution with `{{input}}` and `{{steps.<id>.output}}` templates, inline approval gates, retries, cancellation (`process.terminate_tree`), per-turn model overrides, and native `--resume` / `codex exec resume` session continuity persisted in SQLite.
+### Niri Scrollable-Tiling Compositor & Power-User Ergonomics
+- **Infinite Horizontal Thread Strip & Vertical Workspaces (`web/src/App.tsx`)**: Full-height columns that never squish, organized into a pinned **Home** row (with live cross-repo filter chips) plus per-project workspaces (`Alt+J/K` or `Alt+1`–`9`).
+- **Hold-`Alt` Spatial HUD & Topbar Auto-Peek**: Hold `Alt` to peek the auto-hidden top bar and reveal floating shortcut keycap badges across columns, sidebar rails, and topbar actions.
+- **MRU Back / Forward (`Alt+-` / `Alt+=`) & One-Key Approval (`Alt+Y` / `Alt+Shift+Y`)**: Jump across recently focused threads like an IDE, approve the next pending step or live tool-approval card in a single keystroke, and track new replies via the unread `New` hairline divider.
+- **Mouse & Trackpad Gestures**: Drag column right edges to resize continuously, double-click a column header to toggle Focus Mode (`Alt+F`), middle-click a header to close/archive, right-click any column header or sidebar thread for a native context menu, `Shift+Wheel` to pan horizontally, and drag files directly from the Files pane into any composer.
+- **Turn Bookmarks, Cross-Agent Quotes & Deep Links**: Star (`★`) important turns in the scroll tick-rail and jump outline, quote any assistant turn into another column (`↪ Quote`), copy clickable `/?run=&turn=` deep links (rendered as inline Duet link chips inside markdown), and auto-fold long code blocks (40+ lines) with an inline `Wrap` toggle.
+- **Multi-Column Broadcast (`Cmd/Ctrl+K → Broadcast`)**: Fan out one prompt simultaneously to selected open columns or the entire current workspace.
+- **Expanded-Out Overview (`Alt+O`)**: Frameless zoomed-out workspace strips with proportional column widths, drag-and-drop reordering across columns & workspaces, and live status badges.
+
+### Granular Permissions, Live Tool Approval & Audit Trail
+- **4-Tier Policy (`Read-only` / `Ask` / `Accept Edits` / `Full Auto`) + Dangerous Command Guard (`web/src/PermissionsPanel.tsx`, `providers.dyn`)**: Configure global defaults and per-provider overrides (`allowed_tools`, `disallowed_tools`, Codex `sandbox`, extra CLI flags) in **Settings → General**.
+- **Live Claude `PreToolUse` Hook (`duet hook-approve`)**: Intercepts Claude CLI tool calls before execution, applies the active policy and dangerous-command guard (`rm -rf`, `git push --force`, `git reset --hard`, `sudo`, etc.), pauses on an interactive card in the web/mobile UI (`Allow once`, `Allow for thread`, `Deny`), and supports 1-key `Alt+Y` approval.
+- **Approval Audit Log & Instant Revocation (`GET /api/permissions/audit`, `POST /api/permissions/revoke`)**: Every hook decision is logged to `.duet/approval-audit.jsonl` and inspectable right inside Settings with one-click revocation of any active per-thread allowlist.
+
+### Native Terminals, Files, Diff/VCS & Live Preview
+- **Native PTY Terminal Columns (`terminals.dyn`, `web/src/TerminalPane.tsx`)**: Press `Alt+T` for a real shell (`std/process/pty` + `xterm.js`) with in-buffer search (`Ctrl+Shift+F` / `⌕`), one-click **`↗ Agent`** (sends selection or last 40 lines to the focused thread), and **`↻`** restart.
+- **Files Viewer & Git / Jujutsu (`jj`) Diff Columns (`files.dyn`, `jj.dyn`, `web/src/DiffPane.tsx`)**: Press `Alt+P` to browse & run files inline; press `Alt+D` for unified diffs, per-file **`+ Stage` / `− Unstage` / `↺ Discard`**, GitHub PR & CI check inspection (`gh`), and full **Jujutsu (`jj`)** change graph, isolated workspaces, and reversible `jj op` rewinds.
+- **Live Dev Preview (`Alt+V`) & Polyglot Code Lab (`Alt+B`)**: Preview local dev servers with `Full / 768 / 390` viewports, and execute runnable markdown code blocks inline (Dyn, DCF, TypeScript/Bun, Python, Rust, Go, C, Zig, Lua, Bash).
+
+### Native Desktop Shell & Mobile Companion App
+- **Native Linux Desktop (`desktop/linux.dyn`)**: Zero-Electron GTK 3 + WebKitGTK shell with persisted zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), `F11` fullscreen, `Ctrl+R`/`F5` reload, and automatic external-browser link interception.
+- **Expo Mobile Companion (`mobile/`)**: QR-paired iOS/Android client with live SSE streaming, Niri workspace switching & overview, quick copy chips, `Approve & Next`, and a dedicated **Controls & Schedules** sheet for changing permission policies, running/pausing scheduled jobs, and broadcasting prompts across active threads.
+
+## Installation & Packaging
+
+### Local User Install (`~/.local` + `systemd --user`)
+```sh
+# Install binaries, desktop launcher, and icon to ~/.local
+deck run install-desktop
+
+# Install and start the always-on duet.service on port 4321
+deck run install-service
+```
+
+### Self-Contained Release Tarball
+```sh
+deck run package-tarball
+# Produces dist/duet-linux-<arch>.tar.gz containing binaries, web/dist, schemas, workflows, and deploy/install.sh
+```
+
+### Arch Linux (`PKGBUILD`)
+A ready-to-build Arch Linux package recipe is provided at [deploy/PKGBUILD](deploy/PKGBUILD):
+```sh
+cd deploy && makepkg -si
+```
 
 ## Keybindings
 
@@ -70,17 +90,14 @@ deck run mobile
 | Switch vertical workspace up / down (or jump #1–9) | `Alt+K` / `Alt+J` (`Alt+1`–`9`) |
 | Reorder active workspace up / down | `Alt+Shift+K` / `Alt+Shift+J` |
 | Move focused column to workspace above / below | `Ctrl+Alt+K` / `Ctrl+Alt+J` |
-| Open new chat column right | `Alt+N` |
-| Open Side Chat branched from focused thread | `Alt+S` (or `/side`) |
-| Open native PTY terminal column right | `Alt+T` |
-| Open Files Viewer column right | `Alt+P` |
-| Open PR & Git Diff column right | `Alt+D` |
-| Open Live Dev Preview column right | `Alt+V` |
-| Open Polyglot Code Lab | `Alt+B` |
-| Open Settings & Projects | `Alt+,` |
-| Toggle single-thread Focus Mode | `Alt+F` (`Esc` to exit) |
-| Toggle expanded-out Niri Overview | `Alt+O` (`Esc` to exit) |
+| Jump Back / Forward in thread history (MRU) | `Alt+-` / `Alt+=` |
+| Approve next pending step or live tool-approval card | `Alt+Y` (`Alt+Shift+Y` to reject) |
+| Hold for spatial shortcut hints & topbar auto-peek | Hold `Alt` |
+| Open new chat / side chat column right | `Alt+N` / `Alt+S` |
+| Open Terminal / Files / PR & Diff / Preview / Code Lab | `Alt+T` / `Alt+P` / `Alt+D` / `Alt+V` / `Alt+B` |
+| Terminal in-buffer search | `Ctrl+Shift+F` |
+| Toggle single-thread Focus Mode / Niri Overview | `Alt+F` / `Alt+O` (`Esc` to exit) |
 | Cycle column width (`⅓` · `½` · `⅔` · `1`) | `Alt+R` |
 | Stack right column into current / expel pane | `Alt+C` / `Alt+E` |
 | Archive / close focused pane | `Alt+W` |
-| Command Palette | `Cmd/Ctrl+K` |
+| Command Palette / Settings / Shortcut Cheatsheet | `Cmd/Ctrl+K` / `Ctrl+,` (`Alt+,`) / `Alt+/` (`?`) |

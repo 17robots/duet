@@ -444,6 +444,103 @@ async function run() {
         ...(savedBootPageErrs.length > 0 ? { firstErr: savedBootPageErrs[0] } : {}),
       }),
     );
+
+    // 11. Power-user UI + Permissions & Audit API coverage
+    const powerPageErrBefore = pageErrors.length;
+    const powerConsoleErrBefore = consoleErrors.length;
+    let settingsHasPerms = false;
+    let auditApiOk = false;
+    try {
+      const sRes = await fetch(`${DUET_URL}/api/settings`);
+      const sJson = await sRes.json();
+      settingsHasPerms =
+        sRes.ok &&
+        typeof sJson.permission_policy === "string" &&
+        typeof sJson.dangerous_cmd_guard === "boolean";
+      const aRes = await fetch(`${DUET_URL}/api/permissions/audit`);
+      const aJson = await aRes.json();
+      auditApiOk = aRes.ok && Array.isArray(aJson.entries) && Array.isArray(aJson.allowlists);
+    } catch {}
+
+    const powerUi = await cdp.eval(`
+      // Open Settings (Alt+,), switch to General tab, and check PermissionsPanel & Audit Log drawer
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 450));
+      const generalTab = Array.from(document.querySelectorAll(".settings-nav-item, .settings-nav button, .settings-tabs button"))
+        .find((el) => (el.textContent || "").trim().startsWith("General"));
+      if (generalTab) {
+        generalTab.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const permProvCount = document.querySelectorAll(".perm-prov-row").length;
+      const auditWrap = document.querySelector(".perm-audit-wrap .perm-prov-toggle");
+      let auditDrawerOpened = false;
+      if (auditWrap) {
+        auditWrap.click();
+        await new Promise((r) => setTimeout(r, 250));
+        auditDrawerOpened = !!document.querySelector(".perm-audit-body");
+      }
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 200));
+
+      // Open Cheatsheet (Alt+/) and verify Mouse & Gestures section is present
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "/", code: "Slash", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 350));
+      const cheatsheetText = document.querySelector(".shortcuts-modal")?.textContent || "";
+      const hasGesturesDoc = cheatsheetText.includes("Mouse") && cheatsheetText.includes("Right-click");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 200));
+
+      // Right-click a workspace or column header to verify context menu opens & Escape closes it
+      const ctxTarget = document.querySelector(".niri-col .tp-head, .ws-dot-btn, .ws-rail-item, .vtabs-ws-row");
+      let ctxOpened = false;
+      let ctxClosed = false;
+      if (ctxTarget) {
+        const rect = ctxTarget.getBoundingClientRect();
+        ctxTarget.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.top + 8 }));
+        await new Promise((r) => setTimeout(r, 150));
+        ctxOpened = !!document.querySelector(".duet-ctx-menu");
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 150));
+        ctxClosed = !document.querySelector(".duet-ctx-menu");
+      }
+
+      // Check drag-resize handle presence on columns
+      const hasResizeHandle = !!document.querySelector(".col-resize-handle");
+
+      return {
+        permProvCount,
+        auditDrawerOpened,
+        hasGesturesDoc,
+        ctxOpened,
+        ctxClosed,
+        hasResizeHandle,
+      };
+    `);
+    const powerPageErrs = pageErrors.slice(powerPageErrBefore);
+    const powerConsoleErrs = consoleErrors.slice(powerConsoleErrBefore);
+    const powerOk =
+      settingsHasPerms &&
+      auditApiOk &&
+      powerUi.permProvCount >= 1 &&
+      powerUi.auditDrawerOpened &&
+      powerUi.hasGesturesDoc &&
+      powerUi.ctxOpened &&
+      powerUi.ctxClosed &&
+      powerUi.hasResizeHandle &&
+      powerPageErrs.length === 0 &&
+      powerConsoleErrs.length === 0;
+    record(
+      "power_user_permissions_and_modals",
+      powerOk,
+      JSON.stringify({
+        settingsHasPerms,
+        auditApiOk,
+        ...powerUi,
+        newPageErrors: powerPageErrs.length,
+        newConsoleErrors: powerConsoleErrs.length,
+      }),
+    );
   } finally {
     cdp?.close();
     try {

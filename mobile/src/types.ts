@@ -355,3 +355,35 @@ export interface MergeWorktreeResponse {
   detail: string;
   error: string;
 }
+
+export type PermissionPolicy = "read_only" | "ask" | "accept_edits" | "full_auto";
+
+export interface MobileAppSettings {
+  default_provider: string;
+  default_model: string;
+  auto_settle_done: boolean;
+  sound_enabled: boolean;
+  notify_enabled: boolean;
+  default_worktree: boolean;
+  default_cwd: string;
+  custom_providers_json: string;
+  permission_policy?: PermissionPolicy;
+  dangerous_cmd_guard?: boolean;
+  provider_permissions_json?: string;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  workspace: string;
+  cwd: string;
+  prompt: string;
+  provider: string;
+  model: string;
+  interval_mins: number;
+  enabled: boolean;
+  last_run_at: number;
+  next_run_at: number;
+  last_run_id: string;
+  created_at: number;
+}

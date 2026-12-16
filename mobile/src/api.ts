@@ -10,6 +10,7 @@ import type {
   GitOverviewResponse,
   IssuesListResponse,
   MergeWorktreeResponse,
+  MobileAppSettings,
   PairedHost,
   PrListResponse,
   RaceAdoptResponse,
@@ -17,6 +18,7 @@ import type {
   RunDetailResponse,
   RunPromptRecord,
   RunRecord,
+  ScheduleRecord,
   SyncStatePayload,
   TerminalInfo,
   UploadResponse,
@@ -297,6 +299,18 @@ export const duetApi = {
         run_verify: payload.run_verify ?? true,
         cleanup: payload.cleanup ?? true,
       }),
+    }),
+  getSettings: (host: PairedHost) => hostFetch<MobileAppSettings>(host, "/api/settings"),
+  saveSettings: (host: PairedHost, settings: MobileAppSettings) =>
+    hostFetch<MobileAppSettings>(host, "/api/settings", {
+      method: "POST",
+      body: JSON.stringify(settings),
+    }),
+  listSchedules: (host: PairedHost) => hostFetch<ScheduleRecord[]>(host, "/api/schedules"),
+  toggleSchedule: (host: PairedHost, id: string, enabled: boolean) =>
+    hostFetch<{ ok: boolean }>(host, `/api/schedules/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
     }),
 };
 

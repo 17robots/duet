@@ -656,12 +656,47 @@ fn hook_remember_tool_allowed(arena: *mem.Arena, run_id: str, tool_name: str) {
   _ = fs.write_text(path, next) catch {}
 }
 
+fn post_hook_audit(arena: *mem.Arena, base_url: str, run_id: str, tool: str, detail: str, decision: str, reason: str) {
+  if base_url.len == 0 { return }
+  clipped := detail
+  if clipped.len > 180 { clipped = clipped[..180] }
+  body := json.marshal<ApprovalAuditEntry>(arena, ApprovalAuditEntry{
+    ts: unix_ms(),
+    run_id: run_id,
+    tool: tool,
+    detail: clipped,
+    decision: decision,
+    reason: reason,
+  }) catch { return }
+  url := strings.format(arena, "{}/api/permissions/audit", trim_trailing_slash(base_url))
+  pool := http.ClientPool{ timeout_ns: 2 * time.Second }
+  defer http.pool_close(&pool)
+  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  _ = http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch { return }
+}
+
 fn print_hook_decision(arena: *mem.Arena, decision: str, reason: str) {
   console.println(
     `{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":{},"permissionDecisionReason":{}}}}}`,
     marshal_json_str(arena, decision, `"allow"`),
     marshal_json_str(arena, reason, `""`),
   )
+}
+
+fn finish_hook_decision(
+  arena: *mem.Arena,
+  base_url: str,
+  run_id: str,
+  tool: str,
+  detail: str,
+  decision: str,
+  reason: str,
+) i32 {
+  if run_id.len > 0 {
+    post_hook_audit(arena, base_url, run_id, tool, detail, decision, reason)
+  }
+  print_hook_decision(arena, decision, reason)
+  return 0
 }
 
 fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
@@ -705,9 +740,11 @@ fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
   if file_txt.len == 0 { file_txt = json_str(tool_input, "path") }
   dangerous := cmd_txt.len > 0 && is_dangerous_shell_cmd(arena, cmd_txt)
 
+  audit_detail := cmd_txt
+  if audit_detail.len == 0 { audit_detail = file_txt }
+
   if policy == "read_only" {
-    print_hook_decision(arena, "deny", "Blocked by Duet Read-only permission policy")
-    return 0
+    return finish_hook_decision(arena, base_url, run_id, tool_name, audit_detail, "deny", "Blocked by Duet Read-only permission policy")
   }
 
   if is_edit_tool_name(tool_name) {
@@ -817,25 +854,20 @@ fn cmd_hook_approve(arena: *mem.Arena, _args: []str) i32 {
         choice := json_str(ans_obj, "decision")
         if choice == allow_thread_opt {
           hook_remember_tool_allowed(poll_arena, run_id, tool_name)
-          print_hook_decision(poll_arena, "allow", "Allowed for thread in Duet")
-          return 0
+          return finish_hook_decision(poll_arena, base_url, run_id, tool_name, audit_detail, "allow", "Allowed for thread in Duet")
         }
         if choice == "Allow once" {
-          print_hook_decision(poll_arena, "allow", "Approved once in Duet")
-          return 0
+          return finish_hook_decision(poll_arena, base_url, run_id, tool_name, audit_detail, "allow", "Approved once in Duet")
         }
-        print_hook_decision(poll_arena, "deny", "Denied by user in Duet")
-        return 0
+        return finish_hook_decision(poll_arena, base_url, run_id, tool_name, audit_detail, "deny", "Denied by user in Duet")
       }
       if cur.status == "dismissed" {
-        print_hook_decision(poll_arena, "deny", "Dismissed by user in Duet")
-        return 0
+        return finish_hook_decision(poll_arena, base_url, run_id, tool_name, audit_detail, "deny", "Dismissed by user in Duet")
       }
     }
     time.sleep(200 * time.Millisecond)
   }
-  print_hook_decision(arena, "deny", "Approval timed out")
-  return 0
+  return finish_hook_decision(arena, base_url, run_id, tool_name, audit_detail, "deny", "Approval timed out")
 }
 
 fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {

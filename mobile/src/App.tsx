@@ -21,6 +21,7 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, subscribeDuetStream } from "./api";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
+import { ControlsModal } from "./ControlsModal";
 import { DiffScreen } from "./DiffScreen";
 import { FilesScreen } from "./FilesScreen";
 import { loadPairedHosts, pickReachableUrl, savePairedHosts } from "./hosts";
@@ -78,6 +79,7 @@ function DuetMobileInner() {
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const drawerAnim = useRef(new Animated.Value(0)).current;
   const stageSlideX = useRef(new Animated.Value(0)).current;
   const stageSlideY = useRef(new Animated.Value(0)).current;
@@ -1176,6 +1178,16 @@ function DuetMobileInner() {
                   <Text style={[styles.hostCaret, { color: theme.textMuted }]}>▾</Text>
                 </Pressable>
                 <Pressable
+                  style={[styles.newBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border, borderWidth: 1 }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    closeDrawer();
+                    setControlsOpen(true);
+                  }}
+                >
+                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>⚙</Text>
+                </Pressable>
+                <Pressable
                   style={[styles.newBtn, { backgroundColor: theme.accent }]}
                   onPress={() => startBlankChat()}
                 >
@@ -1485,6 +1497,20 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
+                setControlsOpen(true);
+              }}
+            >
+              <Text style={{ fontSize: 15, color: theme.accent }}>⚙</Text>
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Permissions, Schedules &amp; Broadcast
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
                 setConnectOpen(true);
               }}
             >
@@ -1496,6 +1522,35 @@ function DuetMobileInner() {
             </Pressable>
           </Pressable>
         </Pressable>
+      </Modal>
+
+      {/* Permissions, Schedules & Quick Broadcast Modal */}
+      <Modal
+        visible={controlsOpen}
+        animationType="slide"
+        presentationStyle={Platform.OS === "ios" ? "pageSheet" : "fullScreen"}
+        onRequestClose={() => setControlsOpen(false)}
+      >
+        <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+          <ControlsModal
+            host={activeHost}
+            workspace={activeWsForTools || "home"}
+            activeRuns={runs}
+            onClose={() => setControlsOpen(false)}
+            onBroadcastDone={(count) => {
+              setWsHud(`Broadcast sent to ${count} thread${count === 1 ? "" : "s"}`);
+              if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
+              wsHudTimerRef.current = setTimeout(() => setWsHud(""), 2200);
+              void fetchHostData(activeHost);
+            }}
+            onRunTriggered={(runId) => {
+              setOpenRunId(runId);
+              setActiveTool(null);
+              void fetchHostData(activeHost);
+              void loadRunDetail(runId);
+            }}
+          />
+        </SafeAreaView>
       </Modal>
 
       {/* Host Switcher & Theme Modal */}

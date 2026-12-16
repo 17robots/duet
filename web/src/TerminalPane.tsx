@@ -188,14 +188,77 @@ export interface TerminalPaneProps {
   onConsumeRight: () => void;
   onExpel: () => void;
   onSpawnChatRight: () => void;
+  onSendToAgent?: (snippet: string) => void;
+  onRestart?: () => void;
   onClosePane: () => void;
   onExited: () => void;
 }
 
 export function TerminalPane(props: TerminalPaneProps) {
   const [exited, setExited] = createSignal(props.info.exited);
+  const [findOpen, setFindOpen] = createSignal(false);
+  const [findQuery, setFindQuery] = createSignal("");
+  const [findMatches, setFindMatches] = createSignal<number[]>([]);
+  const [findIdx, setFindIdx] = createSignal(0);
   let hostRef: HTMLDivElement | undefined;
+  let findInputRef: HTMLInputElement | undefined;
   let termInstance: Terminal | null = null;
+
+  const extractBufferLines = (): string[] => {
+    const term = termInstance;
+    if (!term) return [];
+    const buf = term.buffer.active;
+    const out: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const ln = buf.getLine(i);
+      out.push(ln ? ln.translateToString(true) : "");
+    }
+    return out;
+  };
+
+  const runTerminalSearch = (raw: string) => {
+    setFindQuery(raw);
+    const q = raw.trim().toLowerCase();
+    if (!q || !termInstance) {
+      setFindMatches([]);
+      setFindIdx(0);
+      return;
+    }
+    const lines = extractBufferLines();
+    const hits: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(q)) hits.push(i);
+    }
+    setFindMatches(hits);
+    if (hits.length > 0) {
+      const last = hits.length - 1;
+      setFindIdx(last);
+      termInstance.scrollToLine(Math.max(0, hits[last] - 3));
+    } else {
+      setFindIdx(0);
+    }
+  };
+
+  const stepTerminalSearch = (delta: -1 | 1) => {
+    const hits = findMatches();
+    if (hits.length === 0 || !termInstance) return;
+    const next = (findIdx() + delta + hits.length) % hits.length;
+    setFindIdx(next);
+    termInstance.scrollToLine(Math.max(0, hits[next] - 3));
+  };
+
+  const captureForAgent = () => {
+    const term = termInstance;
+    if (!term || !props.onSendToAgent) return;
+    const sel = term.getSelection().trim();
+    if (sel) {
+      props.onSendToAgent(sel);
+      return;
+    }
+    const nonEmpty = extractBufferLines().filter((l) => l.trim().length > 0);
+    const tail = nonEmpty.slice(-40).join("\n").trim();
+    if (tail) props.onSendToAgent(tail);
+  };
 
   const shellShort = () => {
     const parts = props.info.shell.split("/");
@@ -310,8 +373,23 @@ export function TerminalPane(props: TerminalPaneProps) {
       class={`thread-pane terminal-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
       onMouseDown={() => {
         props.onFocus();
-        if (!props.overviewMode) {
+        if (!props.overviewMode && !findOpen()) {
           setTimeout(() => termInstance?.focus(), 0);
+        }
+      }}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          e.stopPropagation();
+          setFindOpen(true);
+          requestAnimationFrame(() => {
+            findInputRef?.focus();
+            findInputRef?.select();
+          });
+        } else if (e.key === "Escape" && findOpen()) {
+          e.preventDefault();
+          setFindOpen(false);
+          termInstance?.focus();
         }
       }}
     >
@@ -327,6 +405,34 @@ export function TerminalPane(props: TerminalPaneProps) {
 
         <Show when={!props.overviewMode}>
           <div class="tp-actions">
+            <Show when={props.onSendToAgent}>
+              <button
+                type="button"
+                class="icon-btn term-agent-btn"
+                title="Send terminal selection (or last 40 lines) to an agent chat"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  captureForAgent();
+                }}
+              >
+                ↗ Agent
+              </button>
+            </Show>
+            <button
+              type="button"
+              class={`icon-btn ${findOpen() ? "active" : ""}`}
+              title="Search terminal output (Ctrl+Shift+F)"
+              onClick={(e) => {
+                e.stopPropagation();
+                setFindOpen((v) => {
+                  const next = !v;
+                  if (next) requestAnimationFrame(() => findInputRef?.focus());
+                  return next;
+                });
+              }}
+            >
+              ⌕
+            </button>
             <button
               type="button"
               class="icon-btn"
@@ -339,6 +445,19 @@ export function TerminalPane(props: TerminalPaneProps) {
             >
               ⌫
             </button>
+            <Show when={props.onRestart}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Restart fresh shell in this folder"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onRestart?.();
+                }}
+              >
+                ↻
+              </button>
+            </Show>
             <button
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
@@ -414,6 +533,48 @@ export function TerminalPane(props: TerminalPaneProps) {
           </div>
         </Show>
       </header>
+
+      <Show when={findOpen() && !props.overviewMode}>
+        <div class="tp-find-bar term-find-bar" onMouseDown={(e) => e.stopPropagation()}>
+          <input
+            ref={findInputRef}
+            type="text"
+            class="tp-find-input"
+            placeholder="Find in terminal buffer…"
+            value={findQuery()}
+            onInput={(e) => runTerminalSearch(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepTerminalSearch(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                setFindOpen(false);
+                termInstance?.focus();
+              }
+            }}
+          />
+          <span class="tp-find-count">
+            {findMatches().length > 0 ? `${findIdx() + 1}/${findMatches().length}` : findQuery().trim() ? "0" : ""}
+          </span>
+          <button type="button" class="icon-btn" title="Previous match" onClick={() => stepTerminalSearch(-1)}>
+            ↑
+          </button>
+          <button type="button" class="icon-btn" title="Next match" onClick={() => stepTerminalSearch(1)}>
+            ↓
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            title="Close search"
+            onClick={() => {
+              setFindOpen(false);
+              termInstance?.focus();
+            }}
+          >
+            ×
+          </button>
+        </div>
+      </Show>
 
       <div class="term-host-wrap">
         <div ref={hostRef} class="term-host" />

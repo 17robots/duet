@@ -1,0 +1,365 @@
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { api } from "./api";
+import { IconChevronDown, ProviderIcon } from "./icons";
+import type {
+  AppSettings,
+  PermissionAuditResponse,
+  PermissionPolicy,
+  ProviderPermissionOverride,
+  ProviderStatus,
+} from "./types";
+
+export interface PermissionsPanelProps {
+  settings: AppSettings;
+  providers: ProviderStatus[];
+  onUpdate: (patch: Partial<AppSettings>) => void;
+}
+
+export function PermissionsPanel(props: PermissionsPanelProps) {
+  const [expandedProv, setExpandedProv] = createSignal("");
+  const [auditOpen, setAuditOpen] = createSignal(false);
+  const [auditLoading, setAuditLoading] = createSignal(false);
+  const [auditData, setAuditData] = createSignal<PermissionAuditResponse>({
+    entries: [],
+    allowlists: [],
+  });
+
+  const parsedProviderPerms = createMemo<Record<string, ProviderPermissionOverride>>(() => {
+    try {
+      const parsed = JSON.parse(props.settings.provider_permissions_json || "{}");
+      if (parsed && typeof parsed === "object") {
+        return parsed as Record<string, ProviderPermissionOverride>;
+      }
+    } catch {}
+    return {};
+  });
+
+  const updateProviderPerm = (provId: string, patch: Partial<ProviderPermissionOverride>) => {
+    const cur = parsedProviderPerms();
+    const prev = cur[provId] ?? {};
+    const next = { ...cur, [provId]: { ...prev, ...patch } };
+    props.onUpdate({ provider_permissions_json: JSON.stringify(next) });
+  };
+
+  const refreshAudit = async () => {
+    setAuditLoading(true);
+    try {
+      setAuditData(await api.permissionsAudit());
+    } catch {
+      // ignore
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  createEffect(
+    () => auditOpen(),
+    (isOpen) => {
+      if (isOpen) void refreshAudit();
+    },
+  );
+
+  const fmtTime = (ts: number) => {
+    if (!ts) return "";
+    try {
+      return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch {
+      return "";
+    }
+  };
+
+  return (
+    <>
+      <div class="menu-section-label">Permissions &amp; Tool Approvals</div>
+      <div class="settings-section-card">
+        <div class="settings-opt-row">
+          <div>
+            <strong>Global Permission Policy</strong>
+            <div class="settings-prov-detail">
+              {props.settings.permission_policy === "read_only"
+                ? "Safe read-only — agents can inspect & plan, never edit files or run shell commands."
+                : props.settings.permission_policy === "ask"
+                  ? "Live approval cards in Duet before edits & shell commands (press Alt+Y to approve)."
+                  : props.settings.permission_policy === "full_auto"
+                    ? "Skip tool confirmation prompts across providers (auto-approve edits & commands)."
+                    : "Auto-approve file edits; pop a live Duet approval card before shell commands."}
+            </div>
+          </div>
+          <div class="segmented-group">
+            {(
+              [
+                { id: "read_only", label: "Read-only" },
+                { id: "ask", label: "Ask" },
+                { id: "accept_edits", label: "Accept Edits" },
+                { id: "full_auto", label: "Full Auto" },
+              ] as Array<{ id: PermissionPolicy; label: string }>
+            ).map((opt) => (
+              <button
+                type="button"
+                class={`seg-btn ${(props.settings.permission_policy || "accept_edits") === opt.id ? "active" : ""}`}
+                onClick={() => props.onUpdate({ permission_policy: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div class="settings-opt-row">
+          <div>
+            <strong>Dangerous Command Guard</strong>
+            <div class="settings-prov-detail">
+              Always pause for a live Duet approval card on destructive commands (<code>rm -rf</code>,{" "}
+              <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) — even in Full Auto.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={props.settings.dangerous_cmd_guard !== false ? "true" : "false"}
+            aria-label="Dangerous Command Guard"
+            class={`toggle-switch ${props.settings.dangerous_cmd_guard !== false ? "on" : ""}`}
+            onClick={() =>
+              props.onUpdate({
+                dangerous_cmd_guard: props.settings.dangerous_cmd_guard === false,
+              })
+            }
+          >
+            <span class="toggle-thumb" />
+          </button>
+        </div>
+
+        <div class="perm-prov-list">
+          <For each={props.providers.filter((p) => p.kind !== "mock")} keyed={(p) => p.id}>
+            {(prov) => {
+              const ov = () => parsedProviderPerms()[prov().id] ?? {};
+              const isOpen = () => expandedProv() === prov().id;
+              const hasCustom = () =>
+                Boolean(
+                  ov().policy ||
+                    ov().sandbox ||
+                    ov().allowed_tools ||
+                    ov().disallowed_tools ||
+                    ov().extra_args,
+                );
+              return (
+                <div class={`perm-prov-row ${isOpen() ? "open" : ""}`}>
+                  <div class="perm-prov-head">
+                    <button
+                      type="button"
+                      class="perm-prov-toggle"
+                      onClick={() =>
+                        setExpandedProv((cur) => (cur === prov().id ? "" : prov().id))
+                      }
+                    >
+                      <ProviderIcon provider={prov().id} size={13} />
+                      <strong>{prov().label}</strong>
+                      <Show when={hasCustom()}>
+                        <span class="tp-tag">custom</span>
+                      </Show>
+                      <span class="spacer" />
+                      <span class="perm-prov-summary">
+                        {ov().policy
+                          ? ov().policy === "read_only"
+                            ? "Read-only"
+                            : ov().policy === "ask"
+                              ? "Ask"
+                              : ov().policy === "full_auto"
+                                ? "Full Auto"
+                                : "Accept Edits"
+                          : "Inherit global"}
+                      </span>
+                      <IconChevronDown size={11} />
+                    </button>
+                  </div>
+                  <Show when={isOpen()}>
+                    <div class="perm-prov-body">
+                      <div class="perm-field-row">
+                        <label>Policy override</label>
+                        <select
+                          class="settings-select"
+                          value={ov().policy || ""}
+                          onChange={(e) =>
+                            updateProviderPerm(prov().id, {
+                              policy: e.currentTarget.value as "" | PermissionPolicy,
+                            })
+                          }
+                        >
+                          <option value="">Inherit global</option>
+                          <option value="read_only">Read-only (safe)</option>
+                          <option value="ask">Ask before edits &amp; shell</option>
+                          <option value="accept_edits">Accept edits, ask on shell</option>
+                          <option value="full_auto">Full Auto (skip checks)</option>
+                        </select>
+                      </div>
+                      <Show when={prov().kind === "codex-cli"}>
+                        <div class="perm-field-row">
+                          <label>Codex sandbox</label>
+                          <select
+                            class="settings-select"
+                            value={ov().sandbox || ""}
+                            onChange={(e) =>
+                              updateProviderPerm(prov().id, {
+                                sandbox: e.currentTarget.value as ProviderPermissionOverride["sandbox"],
+                              })
+                            }
+                          >
+                            <option value="">Auto from policy</option>
+                            <option value="read-only">read-only</option>
+                            <option value="workspace-write">workspace-write</option>
+                            <option value="danger-full-access">danger-full-access</option>
+                          </select>
+                        </div>
+                      </Show>
+                      <Show when={prov().kind === "claude-cli"}>
+                        <div class="perm-field-row">
+                          <label>Allowed tools</label>
+                          <input
+                            type="text"
+                            class="settings-input"
+                            placeholder="e.g. Bash(git status:*), Read, Edit"
+                            value={ov().allowed_tools || ""}
+                            onChange={(e) =>
+                              updateProviderPerm(prov().id, {
+                                allowed_tools: e.currentTarget.value.trim(),
+                              })
+                            }
+                          />
+                        </div>
+                        <div class="perm-field-row">
+                          <label>Disallowed tools</label>
+                          <input
+                            type="text"
+                            class="settings-input"
+                            placeholder="e.g. Bash(rm:*), WebFetch"
+                            value={ov().disallowed_tools || ""}
+                            onChange={(e) =>
+                              updateProviderPerm(prov().id, {
+                                disallowed_tools: e.currentTarget.value.trim(),
+                              })
+                            }
+                          />
+                        </div>
+                      </Show>
+                      <div class="perm-field-row">
+                        <label>Extra CLI flags</label>
+                        <input
+                          type="text"
+                          class="settings-input"
+                          placeholder="e.g. --max-turns 20"
+                          value={ov().extra_args || ""}
+                          onChange={(e) =>
+                            updateProviderPerm(prov().id, {
+                              extra_args: e.currentTarget.value.trim(),
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+
+        {/* Collapsible Tool Approval Audit Log & Active Thread Allowlist Revocation */}
+        <div class="perm-audit-wrap">
+          <button
+            type="button"
+            class="perm-prov-toggle"
+            onClick={() => setAuditOpen((v) => !v)}
+          >
+            <strong>Tool Approval Audit Log &amp; Thread Allowlists</strong>
+            <span class="spacer" />
+            <span class="perm-prov-summary">
+              {auditOpen() ? "Hide" : "Inspect / Revoke"}
+            </span>
+            <IconChevronDown size={11} />
+          </button>
+          <Show when={auditOpen()}>
+            <div class="perm-audit-body">
+              <div class="perm-audit-toolbar">
+                <span class="tp-tag">
+                  {auditData().entries.length} decision{auditData().entries.length === 1 ? "" : "s"} ·{" "}
+                  {auditData().allowlists.length} active allowlist{auditData().allowlists.length === 1 ? "" : "s"}
+                </span>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={auditLoading()}
+                  onClick={() => void refreshAudit()}
+                >
+                  ↻ Refresh
+                </button>
+                <Show when={auditData().entries.length > 0}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() =>
+                      void api.permissionsRevoke("__clear_audit__").then(() => refreshAudit())
+                    }
+                  >
+                    Clear log
+                  </button>
+                </Show>
+              </div>
+
+              <Show when={auditData().allowlists.length > 0}>
+                <div class="perm-allowlist-sec">
+                  <div class="menu-section-label">Active &ldquo;Allow for thread&rdquo; overrides</div>
+                  <For each={auditData().allowlists} keyed={(a) => a.run_id}>
+                    {(al) => (
+                      <div class="perm-allow-row">
+                        <span class="tp-tag mono">{al().run_id}</span>
+                        <span class="perm-allow-tools">{al().tools.join(", ")}</span>
+                        <span class="spacer" />
+                        <button
+                          type="button"
+                          class="mini-btn danger"
+                          onClick={() =>
+                            void api.permissionsRevoke(al().run_id).then(() => refreshAudit())
+                          }
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+
+              <Show
+                when={auditData().entries.length > 0}
+                fallback={
+                  <div class="files-empty" style="padding:12px;">
+                    No tool approval decisions recorded yet.
+                  </div>
+                }
+              >
+                <div class="perm-audit-list">
+                  <For each={auditData().entries}>
+                    {(ent) => (
+                      <div class="perm-audit-row">
+                        <span class={`status-pill ${ent.decision === "allow" ? "st-ok" : "st-err"}`}>
+                          {ent.decision}
+                        </span>
+                        <strong>{ent.tool}</strong>
+                        <span class="perm-audit-detail" title={ent.detail || ent.reason}>
+                          {ent.detail || ent.reason}
+                        </span>
+                        <span class="spacer" />
+                        <span class="perm-prov-summary">{fmtTime(ent.ts)}</span>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
+        </div>
+      </div>
+    </>
+  );
+}

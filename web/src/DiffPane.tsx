@@ -462,6 +462,43 @@ export function DiffPane(props: DiffPaneProps) {
   const [rerunningCi, setRerunningCi] = createSignal(false);
   const [ciMsg, setCiMsg] = createSignal("");
   const [loading, setLoading] = createSignal(false);
+  const [fileActBusy, setFileActBusy] = createSignal(false);
+  const [confirmDiscardFile, setConfirmDiscardFile] = createSignal("");
+  const [fileActMsg, setFileActMsg] = createSignal("");
+
+  const runGitFileAction = async (fpath: string, action: "stage" | "unstage" | "discard") => {
+    if (!fpath || fileActBusy()) return;
+    if (action === "discard" && confirmDiscardFile() !== fpath) {
+      setConfirmDiscardFile(fpath);
+      window.setTimeout(() => {
+        if (confirmDiscardFile() === fpath) setConfirmDiscardFile("");
+      }, 3500);
+      return;
+    }
+    setConfirmDiscardFile("");
+    setFileActBusy(true);
+    setFileActMsg("");
+    try {
+      const res = await api.gitFileAction(props.dir, fpath, action);
+      if (!res.ok) {
+        setFileActMsg(res.error || "Git action failed");
+      } else {
+        setFileActMsg(
+          action === "stage"
+            ? `Staged ${fpath}`
+            : action === "unstage"
+              ? `Unstaged ${fpath}`
+              : `Discarded ${fpath}`,
+        );
+        window.setTimeout(() => setFileActMsg(""), 2000);
+        await loadGit();
+      }
+    } catch (err) {
+      setFileActMsg(err instanceof Error ? err.message : "Git action failed");
+    } finally {
+      setFileActBusy(false);
+    }
+  };
   const [shipOpen, setShipOpen] = createSignal(false);
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
   const [shipCommitMsg, setShipCommitMsg] = createSignal("");
@@ -1502,6 +1539,44 @@ export function DiffPane(props: DiffPaneProps) {
                   }}
                 </For>
               </div>
+              <Show when={selectedFile()}>
+                {(sf) => (
+                  <div class="diff-file-act-bar">
+                    <span class="diff-file-act-name">{sf()}</span>
+                    <span class="spacer" />
+                    <Show when={fileActMsg()}>
+                      <span class="tp-tag">{fileActMsg()}</span>
+                    </Show>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      disabled={fileActBusy()}
+                      title={`git add -- ${sf()}`}
+                      onClick={() => void runGitFileAction(sf(), "stage")}
+                    >
+                      + Stage
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      disabled={fileActBusy()}
+                      title={`git restore --staged -- ${sf()}`}
+                      onClick={() => void runGitFileAction(sf(), "unstage")}
+                    >
+                      − Unstage
+                    </button>
+                    <button
+                      type="button"
+                      class={`mini-btn ${confirmDiscardFile() === sf() ? "danger" : ""}`}
+                      disabled={fileActBusy()}
+                      title={`git checkout -- ${sf()} (reverts unstaged changes)`}
+                      onClick={() => void runGitFileAction(sf(), "discard")}
+                    >
+                      {confirmDiscardFile() === sf() ? "Confirm discard?" : "↺ Discard"}
+                    </button>
+                  </div>
+                )}
+              </Show>
             </Show>
 
             <UnifiedDiffView

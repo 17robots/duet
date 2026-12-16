@@ -588,6 +588,25 @@ export interface ProviderPermissionOverride {
   extra_args?: string;
 }
 
+export interface ApprovalAuditEntry {
+  ts: number;
+  run_id: string;
+  tool: string;
+  detail: string;
+  decision: string;
+  reason: string;
+}
+
+export interface ActiveThreadAllowlist {
+  run_id: string;
+  tools: string[];
+}
+
+export interface PermissionAuditResponse {
+  entries: ApprovalAuditEntry[];
+  allowlists: ActiveThreadAllowlist[];
+}
+
 export interface VoiceTranscribeResponse {
   ok: boolean;
   text: string;

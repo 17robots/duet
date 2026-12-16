@@ -44,6 +44,7 @@ import type {
   MergeWorktreeResponse,
   OpenUrlResponse,
   PairRemoteHostResponse,
+  PermissionAuditResponse,
   PrActionResponse,
   PrChecksResponse,
   PrDetailResponse,
@@ -722,6 +723,17 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}/toggle`, {
       method: "POST",
       body: "{}",
+    }),
+  permissionsAudit: () => jsonFetch<PermissionAuditResponse>("/api/permissions/audit"),
+  permissionsRevoke: (run_id: string) =>
+    jsonFetch<{ ok: boolean }>("/api/permissions/revoke", {
+      method: "POST",
+      body: JSON.stringify({ run_id }),
+    }),
+  gitFileAction: (dir: string, path: string, action: "stage" | "unstage" | "discard") =>
+    jsonFetch<{ ok: boolean; error: string }>("/api/git/file-action", {
+      method: "POST",
+      body: JSON.stringify({ dir, path, action }),
     }),
   scheduleDelete: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {

@@ -1,0 +1,67 @@
+# Maintainer: 17robots <https://github.com/17robots/duet>
+pkgname=duet-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first Niri-style multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
+arch=('x86_64' 'aarch64')
+url="https://github.com/17robots/duet"
+license=('MIT')
+depends=('gtk3' 'webkit2gtk-4.1' 'sqlite')
+makedepends=('git' 'bun')
+optdepends=(
+  'jujutsu: native jj workspace & operation-log rewind support'
+  'github-cli: inline GitHub PR & CI check inspection'
+  'claude-code: Claude CLI agent provider'
+)
+provides=('duet' 'duet-desktop')
+conflicts=('duet')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/duet"
+  printf "0.1.0.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "${srcdir}/duet"
+  bun install --cwd web --frozen-lockfile
+  bun run --cwd web build
+  mkdir -p build
+  dyn build . --release --output build/duet
+  dyn build desktop --release --output build/duet-desktop
+}
+
+package() {
+  cd "${srcdir}/duet"
+  install -Dm755 build/duet "${pkgdir}/usr/bin/duet"
+  install -Dm755 build/duet-desktop "${pkgdir}/usr/bin/duet-desktop"
+
+  # Runtime assets (web bundle, default config, schemas, workflows)
+  install -dm755 "${pkgdir}/usr/share/duet"
+  cp -a web/dist "${pkgdir}/usr/share/duet/web-dist"
+  install -Dm644 duet.dcf "${pkgdir}/usr/share/duet/duet.dcf"
+  cp -a schemas workflows "${pkgdir}/usr/share/duet/"
+  printf '/usr/share/duet\n' > "${pkgdir}/usr/share/duet/root"
+
+  # Desktop entry & icon
+  install -Dm644 desktop/duet.desktop "${pkgdir}/usr/share/applications/duet.desktop"
+  install -Dm644 web/public/icon.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/duet.svg"
+
+  # Systemd user unit
+  install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/user/duet.service" <<'EOF'
+[Unit]
+Description=duet Local Multi-Agent Orchestrator
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/share/duet
+ExecStart=/usr/bin/duet serve --port 4321
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+}

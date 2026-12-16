@@ -1774,3 +1774,37 @@ struct PrOpenedEventPayload {
   title: str,
   draft: bool,
 }
+
+struct ApprovalAuditEntry {
+  ts: i64,
+  run_id: str,
+  tool: str,
+  detail: str,
+  decision: str,
+  reason: str,
+}
+
+struct ActiveThreadAllowlist {
+  run_id: str,
+  tools: []str,
+}
+
+struct PermissionAuditResponse {
+  entries: []ApprovalAuditEntry,
+  allowlists: []ActiveThreadAllowlist,
+}
+
+struct PermissionRevokeRequest {
+  run_id: str,
+}
+
+struct GitFileActionRequest {
+  dir: str,
+  path: str,
+  action: str,
+}
+
+struct GitFileActionResponse {
+  ok: bool,
+  error: str,
+}

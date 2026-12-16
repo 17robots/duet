@@ -171,6 +171,26 @@ recipes {
     sh = "cd mobile && {{bun}} run start"
   }
 
+  "package-tarball" {
+    doc = "Create a self-contained Linux release tarball in dist/duet-linux-<arch>.tar.gz"
+    deps = ["build-all"]
+    sh = """
+      ARCH="$(uname -m)"
+      STAGE="dist/duet-linux-${ARCH}"
+      rm -rf "$STAGE" "dist/duet-linux-${ARCH}.tar.gz"
+      mkdir -p "$STAGE/bin" "$STAGE/share/duet/web" "$STAGE/share/icons" "$STAGE/desktop" "$STAGE/deploy"
+      install -m 755 build/duet build/duet-desktop "$STAGE/bin/"
+      cp -a web/dist "$STAGE/share/duet/web/dist"
+      cp -a schemas workflows duet.dcf "$STAGE/share/duet/"
+      cp -a desktop/duet.desktop "$STAGE/desktop/"
+      cp -a web/public/icon.svg "$STAGE/share/icons/duet.svg"
+      install -m 755 deploy/install.sh "$STAGE/deploy/install.sh"
+      tar -C dist -czf "dist/duet-linux-${ARCH}.tar.gz" "duet-linux-${ARCH}"
+      rm -rf "$STAGE"
+      ls -lh "dist/duet-linux-${ARCH}.tar.gz"
+    """
+  }
+
   verify {
     doc = "Run all checks, tests, and full build"
     deps = [check, test, "build-all"]

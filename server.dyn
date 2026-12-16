@@ -2493,6 +2493,190 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
   try send_json_value<AppSettings>(response, 200, saved)
 }
 
+fn api_permissions_audit_get(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw := fs.read_text(arena, ".duet/approval-audit.jsonl") catch ""
+  // Count lines and parse newest-first (up to 60 entries)
+  parsed_buf: [64]ApprovalAuditEntry
+  n: usize = 0
+  lines_buf: [220]str
+  line_cnt: usize = 0
+  pos: usize = 0
+  for pos < raw.len && line_cnt < lines_buf.len {
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    ln := strings.trim(raw[pos..pos + nl])
+    if ln.len > 0 {
+      lines_buf[line_cnt] = ln
+      line_cnt += 1
+    }
+    if pos + nl >= raw.len { break }
+    pos += nl + 1
+  }
+  idx := line_cnt
+  for idx > 0 && n < 60 {
+    idx -= 1
+    ent := json.unmarshal<ApprovalAuditEntry>(arena, lines_buf[idx]) catch { continue }
+    parsed_buf[n] = ent
+    n += 1
+  }
+  entries := mem.push_array<ApprovalAuditEntry>(arena, n)
+  for i in 0..n { entries[i] = parsed_buf[i] }
+
+  // Scan /tmp for active per-thread allowlists (duet-allow-<run_id>.txt)
+  allow_buf: [32]ActiveThreadAllowlist
+  al_cnt: usize = 0
+  tmp_entries := fs.list(arena, "/tmp") catch {
+    empty_al: []ActiveThreadAllowlist
+    try send_json_value<PermissionAuditResponse>(response, 200, PermissionAuditResponse{
+      entries: entries,
+      allowlists: empty_al,
+    })
+    return
+  }
+  for de in tmp_entries {
+    if al_cnt >= allow_buf.len { break }
+    if !strings.starts_with(de.name, "duet-allow-") || !strings.ends_with(de.name, ".txt") { continue }
+    rid := de.name[11..de.name.len - 4]
+    if rid.len == 0 { continue }
+    fpath := strings.format(arena, "/tmp/{}", de.name)
+    fraw := fs.read_text(arena, fpath) catch ""
+    t_buf: [24]str
+    t_cnt: usize = 0
+    tp: usize = 0
+    for tp < fraw.len && t_cnt < t_buf.len {
+      tnl := strings.find_byte(fraw[tp..], '\n') catch (fraw.len - tp)
+      tok := strings.trim(fraw[tp..tp + tnl])
+      if tok.len > 0 {
+        dup := false
+        for j in 0..t_cnt {
+          if t_buf[j] == tok { dup = true }
+        }
+        if !dup {
+          t_buf[t_cnt] = tok
+          t_cnt += 1
+        }
+      }
+      if tp + tnl >= fraw.len { break }
+      tp += tnl + 1
+    }
+    if t_cnt > 0 {
+      tools := mem.push_array<str>(arena, t_cnt)
+      for j in 0..t_cnt { tools[j] = t_buf[j] }
+      allow_buf[al_cnt] = ActiveThreadAllowlist{ run_id: rid, tools: tools }
+      al_cnt += 1
+    }
+  }
+  allowlists := mem.push_array<ActiveThreadAllowlist>(arena, al_cnt)
+  for i in 0..al_cnt { allowlists[i] = allow_buf[i] }
+
+  try send_json_value<PermissionAuditResponse>(response, 200, PermissionAuditResponse{
+    entries: entries,
+    allowlists: allowlists,
+  })
+}
+
+fn api_permissions_audit_post(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ent := json.unmarshal_bytes<ApprovalAuditEntry>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid audit entry")
+    return
+  }
+  eff := ent
+  if eff.ts == 0 { eff.ts = unix_ms() }
+  encoded := json.marshal<ApprovalAuditEntry>(arena, eff) catch {
+    try send_api_error(response, 500, "failed encoding audit entry")
+    return
+  }
+  _ = fs.make_directory_all(".duet") catch {}
+  prev := fs.read_text(arena, ".duet/approval-audit.jsonl") catch ""
+  // Keep last 180 lines so the file stays tiny
+  lines_buf: [240]str
+  line_cnt: usize = 0
+  pos: usize = 0
+  for pos < prev.len && line_cnt < lines_buf.len {
+    nl := strings.find_byte(prev[pos..], '\n') catch (prev.len - pos)
+    ln := strings.trim(prev[pos..pos + nl])
+    if ln.len > 0 {
+      lines_buf[line_cnt] = ln
+      line_cnt += 1
+    }
+    if pos + nl >= prev.len { break }
+    pos += nl + 1
+  }
+  b := strings.make_builder(arena, prev.len + encoded.len + 16)
+  start: usize = 0
+  if line_cnt > 180 { start = line_cnt - 180 }
+  for i in start..line_cnt {
+    strings.push(&b, lines_buf[i])
+    strings.push_byte(&b, '\n')
+  }
+  strings.push(&b, encoded)
+  strings.push_byte(&b, '\n')
+  _ = fs.write_text(".duet/approval-audit.jsonl", strings.text(&b)) catch {}
+  try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+}
+
+fn api_permissions_revoke(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<PermissionRevokeRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid revoke request")
+    return
+  }
+  rid := strings.trim(req.run_id)
+  if rid == "__clear_audit__" {
+    _ = fs.write_text(".duet/approval-audit.jsonl", "") catch {}
+  } else if rid.len > 0 && !strings.contains(rid, "/") && !strings.contains(rid, "..") {
+    _ = fs.remove(strings.format(arena, "/tmp/duet-allow-{}.txt", rid)) catch {}
+  }
+  try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+}
+
+fn api_git_file_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  req := json.unmarshal_bytes<GitFileActionRequest>(arena, request.body) catch {
+    try send_api_error(response, 400, "invalid git file action payload")
+    return
+  }
+  dir := strings.trim(req.dir)
+  if dir.len == 0 { dir = "." }
+  fpath := strings.trim(req.path)
+  action := strings.trim(req.action)
+  if fpath.len == 0 || strings.starts_with(fpath, "/") || strings.contains(fpath, "..") {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid file path" })
+    return
+  }
+  git_exe := process.find_executable(arena, "git") catch ""
+  if git_exe.len == 0 {
+    try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+    return
+  }
+  res := CmdCaptured{}
+  if action == "stage" {
+    argv: [4]str = [git_exe, "add", "--", fpath]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git add failed" } }
+  } else if action == "unstage" {
+    argv: [5]str = [git_exe, "restore", "--staged", "--", fpath]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git restore failed" } }
+  } else if action == "discard" {
+    argv: [4]str = [git_exe, "checkout", "--", fpath]
+    res = run_lab_cmd(arena, git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git checkout failed" } }
+  } else {
+    try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown action (use stage, unstage, or discard)" })
+    return
+  }
+  if res.exit.code != 0 {
+    err_txt := strings.trim(res.output)
+    if err_txt.len == 0 { err_txt = "git command failed" }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+    return
+  }
+  try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+}
+
 fn api_upload_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -3498,7 +3682,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [155]http.Route<ServerApp> = [
+  routes: [159]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3565,6 +3749,9 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/config/open", api_config_open),
     http.get<ServerApp>("/api/settings", api_settings_get),
     http.put<ServerApp>("/api/settings", api_settings_save),
+    http.get<ServerApp>("/api/permissions/audit", api_permissions_audit_get),
+    http.post<ServerApp>("/api/permissions/audit", api_permissions_audit_post),
+    http.post<ServerApp>("/api/permissions/revoke", api_permissions_revoke),
     http.get<ServerApp>("/api/connections", api_connections_list),
     http.post<ServerApp>("/api/connections", api_connections_upsert),
     http.post<ServerApp>("/api/connections/:id/toggle", api_connections_toggle),
@@ -3596,6 +3783,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.get<ServerApp>("/api/git/overview", api_git_overview),
     http.get<ServerApp>("/api/git/diff", api_git_file_diff),
     http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
+    http.post<ServerApp>("/api/git/file-action", api_git_file_action),
     http.post<ServerApp>("/api/notify", api_desktop_notify),
     http.post<ServerApp>("/api/open-dir", api_open_dir),
     http.post<ServerApp>("/api/open-url", api_open_url),

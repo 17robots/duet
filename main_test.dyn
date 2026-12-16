@@ -774,3 +774,53 @@ fn test_steer_resumes_and_tracks_coordinator() {
   }
   testing.expect(completed, "follow-up steer step must be picked up and completed by coordinator")
 }
+
+fn test_permissions_and_hook_guards() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Dangerous shell command detection
+  testing.expect(is_dangerous_shell_cmd(arena, "rm -rf /tmp/foo"), "rm -rf should be flagged dangerous")
+  testing.expect(is_dangerous_shell_cmd(arena, "git push --force origin main"), "git push --force should be flagged dangerous")
+  testing.expect(is_dangerous_shell_cmd(arena, "git reset --hard HEAD~1"), "git reset --hard should be flagged dangerous")
+  testing.expect(is_dangerous_shell_cmd(arena, "sudo pacman -Syu"), "sudo should be flagged dangerous")
+  testing.expect(!is_dangerous_shell_cmd(arena, "git status && ls -la"), "benign read commands should not be flagged dangerous")
+
+  // Tool classification helpers
+  testing.expect(is_readonly_tool_name("Read"), "Read should be classified read-only")
+  testing.expect(is_readonly_tool_name("Grep"), "Grep should be classified read-only")
+  testing.expect(is_edit_tool_name("Edit"), "Edit should be classified as edit tool")
+  testing.expect(is_edit_tool_name("Write"), "Write should be classified as edit tool")
+  testing.expect(!is_readonly_tool_name("Bash") && !is_edit_tool_name("Bash"), "Bash should be neither read-only nor edit")
+
+  // AppSettings permission persistence & per-provider resolution
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  s := load_app_settings(eng, arena)
+  s.permission_policy = "ask"
+  s.dangerous_cmd_guard = true
+  s.provider_permissions_json = `{"claude":{"policy":"accept_edits","allowed_tools":"Read,Edit"},"codex":{"policy":"read_only","sandbox":"read-only"}}`
+  save_app_settings(eng, &s)
+
+  loaded := load_app_settings(eng, arena)
+  testing.expect(loaded.permission_policy == "ask", "saved global permission_policy should persist")
+  testing.expect(loaded.dangerous_cmd_guard, "saved dangerous_cmd_guard should persist")
+
+  claude_perm := resolve_provider_perm(arena, eng, "claude", "default")
+  testing.expect(claude_perm.policy == "accept_edits", "per-provider policy override should apply for claude")
+  testing.expect(claude_perm.allowed_tools == "Read,Edit", "per-provider allowed_tools should apply for claude")
+
+  codex_perm := resolve_provider_perm(arena, eng, "codex", "default")
+  testing.expect(codex_perm.policy == "read_only", "per-provider policy override should apply for codex")
+  testing.expect(codex_perm.sandbox == "read-only", "per-provider sandbox override should apply for codex")
+
+  // Thread-level interaction mode overrides provider/global policy
+  plan_perm := resolve_provider_perm(arena, eng, "claude", "plan")
+  testing.expect(plan_perm.policy == "read_only", "plan thread mode should force read_only")
+  auto_perm := resolve_provider_perm(arena, eng, "codex", "auto")
+  testing.expect(auto_perm.policy == "full_auto", "auto thread mode should force full_auto")
+}

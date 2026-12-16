@@ -1,5 +1,6 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { api } from "./api";
+import { PermissionsPanel } from "./PermissionsPanel";
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
 import { playDoneChime } from "./sound";
 import {
@@ -46,8 +47,6 @@ import type {
   ConnectionRecord,
   DiscoveredTool,
   KnowledgeListResponse,
-  PermissionPolicy,
-  ProviderPermissionOverride,
   ProviderStatus,
   ScheduleRecord,
   UsageSummaryResponse,
@@ -273,25 +272,6 @@ export function SettingsModal(props: SettingsModalProps) {
     dangerous_cmd_guard: true,
     provider_permissions_json: "{}",
   });
-  const [permExpandedProv, setPermExpandedProv] = createSignal("");
-  const parsedProviderPerms = createMemo<Record<string, ProviderPermissionOverride>>(() => {
-    try {
-      const parsed = JSON.parse(appSettings().provider_permissions_json || "{}");
-      if (parsed && typeof parsed === "object") {
-        return parsed as Record<string, ProviderPermissionOverride>;
-      }
-    } catch {}
-    return {};
-  });
-  const updateProviderPerm = (provId: string, patch: Partial<ProviderPermissionOverride>) => {
-    const cur = parsedProviderPerms();
-    const prev = cur[provId] ?? {};
-    const merged: ProviderPermissionOverride = { ...prev, ...patch };
-    const next = { ...cur, [provId]: merged };
-    const json = JSON.stringify(next);
-    setAppSettings((s) => ({ ...s, provider_permissions_json: json }));
-    void persistAppSettings({ provider_permissions_json: json });
-  };
   const [globalPromptDraft, setGlobalPromptDraft] = createSignal("");
   const [savingPrompt, setSavingPrompt] = createSignal(false);
   const [promptSavedMsg, setPromptSavedMsg] = createSignal("");
@@ -1381,194 +1361,11 @@ export function SettingsModal(props: SettingsModalProps) {
                     </div>
                   </div>
 
-                  <div class="menu-section-label">Permissions &amp; Tool Approvals</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Global Permission Policy</strong>
-                        <div class="settings-prov-detail">
-                          {appSettings().permission_policy === "read_only"
-                            ? "Safe read-only — agents can inspect & plan, never edit files or run shell commands."
-                            : appSettings().permission_policy === "ask"
-                              ? "Live approval cards in Duet before edits & shell commands (press Alt+Y to approve)."
-                              : appSettings().permission_policy === "full_auto"
-                                ? "Skip tool confirmation prompts across providers (auto-approve edits & commands)."
-                                : "Auto-approve file edits; pop a live Duet approval card before shell commands."}
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "read_only", label: "Read-only" },
-                            { id: "ask", label: "Ask" },
-                            { id: "accept_edits", label: "Accept Edits" },
-                            { id: "full_auto", label: "Full Auto" },
-                          ] as Array<{ id: PermissionPolicy; label: string }>
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(appSettings().permission_policy || "accept_edits") === opt.id ? "active" : ""}`}
-                            onClick={() => void persistAppSettings({ permission_policy: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Dangerous Command Guard</strong>
-                        <div class="settings-prov-detail">
-                          Always pause for a live Duet approval card on destructive commands (<code>rm -rf</code>,{" "}
-                          <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) — even in Full Auto.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={appSettings().dangerous_cmd_guard !== false}
-                        label="Dangerous Command Guard"
-                        onChange={() =>
-                          void persistAppSettings({
-                            dangerous_cmd_guard: appSettings().dangerous_cmd_guard === false,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="perm-prov-list">
-                      <For each={props.providers.filter((p) => p.kind !== "mock")} keyed={(p) => p.id}>
-                        {(prov) => {
-                          const ov = () => parsedProviderPerms()[prov().id] ?? {};
-                          const isOpen = () => permExpandedProv() === prov().id;
-                          const hasCustom = () =>
-                            Boolean(
-                              ov().policy ||
-                                ov().sandbox ||
-                                ov().allowed_tools ||
-                                ov().disallowed_tools ||
-                                ov().extra_args,
-                            );
-                          return (
-                            <div class={`perm-prov-row ${isOpen() ? "open" : ""}`}>
-                              <div class="perm-prov-head">
-                                <button
-                                  type="button"
-                                  class="perm-prov-toggle"
-                                  onClick={() =>
-                                    setPermExpandedProv((cur) => (cur === prov().id ? "" : prov().id))
-                                  }
-                                >
-                                  <ProviderIcon provider={prov().id} size={13} />
-                                  <strong>{prov().label}</strong>
-                                  <Show when={hasCustom()}>
-                                    <span class="tp-tag">custom</span>
-                                  </Show>
-                                  <span class="spacer" />
-                                  <span class="perm-prov-summary">
-                                    {ov().policy
-                                      ? ov().policy === "read_only"
-                                        ? "Read-only"
-                                        : ov().policy === "ask"
-                                          ? "Ask"
-                                          : ov().policy === "full_auto"
-                                            ? "Full Auto"
-                                            : "Accept Edits"
-                                      : "Inherit global"}
-                                  </span>
-                                  <IconChevronDown size={11} />
-                                </button>
-                              </div>
-                              <Show when={isOpen()}>
-                                <div class="perm-prov-body">
-                                  <div class="perm-field-row">
-                                    <label>Policy override</label>
-                                    <select
-                                      class="settings-select"
-                                      value={ov().policy || ""}
-                                      onChange={(e) =>
-                                        updateProviderPerm(prov().id, {
-                                          policy: e.currentTarget.value as "" | PermissionPolicy,
-                                        })
-                                      }
-                                    >
-                                      <option value="">Inherit global</option>
-                                      <option value="read_only">Read-only (safe)</option>
-                                      <option value="ask">Ask before edits &amp; shell</option>
-                                      <option value="accept_edits">Accept edits, ask on shell</option>
-                                      <option value="full_auto">Full Auto (skip checks)</option>
-                                    </select>
-                                  </div>
-                                  <Show when={prov().kind === "codex-cli"}>
-                                    <div class="perm-field-row">
-                                      <label>Codex sandbox</label>
-                                      <select
-                                        class="settings-select"
-                                        value={ov().sandbox || ""}
-                                        onChange={(e) =>
-                                          updateProviderPerm(prov().id, {
-                                            sandbox: e.currentTarget.value as ProviderPermissionOverride["sandbox"],
-                                          })
-                                        }
-                                      >
-                                        <option value="">Auto from policy</option>
-                                        <option value="read-only">read-only</option>
-                                        <option value="workspace-write">workspace-write</option>
-                                        <option value="danger-full-access">danger-full-access</option>
-                                      </select>
-                                    </div>
-                                  </Show>
-                                  <Show when={prov().kind === "claude-cli"}>
-                                    <div class="perm-field-row">
-                                      <label>Allowed tools</label>
-                                      <input
-                                        type="text"
-                                        class="settings-input"
-                                        placeholder="e.g. Bash(git status:*), Read, Edit"
-                                        value={ov().allowed_tools || ""}
-                                        onChange={(e) =>
-                                          updateProviderPerm(prov().id, {
-                                            allowed_tools: e.currentTarget.value.trim(),
-                                          })
-                                        }
-                                      />
-                                    </div>
-                                    <div class="perm-field-row">
-                                      <label>Disallowed tools</label>
-                                      <input
-                                        type="text"
-                                        class="settings-input"
-                                        placeholder="e.g. Bash(rm:*), WebFetch"
-                                        value={ov().disallowed_tools || ""}
-                                        onChange={(e) =>
-                                          updateProviderPerm(prov().id, {
-                                            disallowed_tools: e.currentTarget.value.trim(),
-                                          })
-                                        }
-                                      />
-                                    </div>
-                                  </Show>
-                                  <div class="perm-field-row">
-                                    <label>Extra CLI flags</label>
-                                    <input
-                                      type="text"
-                                      class="settings-input"
-                                      placeholder="e.g. --max-turns 20"
-                                      value={ov().extra_args || ""}
-                                      onChange={(e) =>
-                                        updateProviderPerm(prov().id, {
-                                          extra_args: e.currentTarget.value.trim(),
-                                        })
-                                      }
-                                    />
-                                  </div>
-                                </div>
-                              </Show>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </div>
+                  <PermissionsPanel
+                    settings={appSettings()}
+                    providers={props.providers}
+                    onUpdate={(patch) => void persistAppSettings(patch)}
+                  />
 
                   <div class="menu-section-label">Global System Instructions</div>
                   <div class="settings-section-card sys-prompt-card">

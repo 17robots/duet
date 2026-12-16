@@ -15,5 +15,21 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "vendor-solid",
+              test: /[\\/]node_modules[\\/](solid-js|@solidjs)[\\/]/,
+            },
+            {
+              name: "vendor-markdown",
+              test: /[\\/]node_modules[\\/](marked|dompurify)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
   },
 });
