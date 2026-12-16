@@ -95,6 +95,7 @@ import { ContextMenu } from "./ContextMenu";
 import { ReconnectBanner } from "./ReconnectBanner";
 import {
   importSourceLabel,
+  type BudgetStatusResponse,
   type ColumnWidthPreset,
   ConnectionRecord,
   EventRecord,
@@ -103,6 +104,7 @@ import {
   NiriColumn,
   ProviderStatus,
   type RaceEntryResult,
+  type RepoDuetConfig,
   RunDetailResponse,
   RunRecord,
   type StepRecord,
@@ -119,6 +121,35 @@ export function App() {
   const [offlineSteerQueue, setOfflineSteerQueue] = createSignal<
     Array<{ runId: string; note: string; prov: string; model: string; effort: string; mode: string }>
   >([]);
+  const [budgetStatus, setBudgetStatus] = createSignal<BudgetStatusResponse | null>(null);
+  const [repoConfigByDir, setRepoConfigByDir] = createSignal<Record<string, RepoDuetConfig>>({});
+
+  const refreshBudgetStatus = () => {
+    void api
+      .budgetStatus()
+      .then((b) => setBudgetStatus(b))
+      .catch(() => {});
+  };
+
+  const threadBudgetMicros = () => {
+    const raw = (budgetStatus()?.thread_limit_usd || "").replace(/^\$/, "").trim();
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? Math.round(num * 1_000_000) : 0;
+  };
+
+  const loadRepoConfig = async (dir: string): Promise<RepoDuetConfig | null> => {
+    const clean = (dir || "").trim();
+    if (!clean || clean === ".") return null;
+    const cached = repoConfigByDir()[clean];
+    if (cached) return cached;
+    try {
+      const cfg = await api.projectConfig(clean);
+      setRepoConfigByDir((prev) => ({ ...prev, [clean]: cfg }));
+      return cfg;
+    } catch {
+      return null;
+    }
+  };
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
   const [hiddenProviders, setHiddenProviders] = createSignal<Set<string>>(new Set());
   const parseHiddenProviders = (raw?: string) =>
@@ -2379,6 +2410,7 @@ export function App() {
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     const pref = wsDefaultModelPref(ws);
+    const draftCwd = overrideCwd || workspaceDirOf(ws);
     setDrafts((prev) => ({
       ...prev,
       [draftId]: {
@@ -2390,11 +2422,31 @@ export function App() {
         useWorktree: false,
         prompt: prefillPrompt,
         tags: [],
-        cwd: overrideCwd || workspaceDirOf(ws),
+        cwd: draftCwd,
         launching: false,
         sideOf,
       },
     }));
+    // Apply repo-level .duet.dcf defaults (provider/model/effort) when present
+    if (draftCwd && draftCwd !== ".") {
+      void loadRepoConfig(draftCwd).then((rc) => {
+        if (!rc?.found) return;
+        setDrafts((prev) => {
+          const cur = prev[draftId];
+          if (!cur) return prev;
+          const nextProv = rc.provider || cur.provider;
+          const nextModel = rc.model || cur.model;
+          const nextEffort = rc.effort || cur.effort;
+          if (nextProv === cur.provider && nextModel === cur.model && nextEffort === cur.effort) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [draftId]: { ...cur, provider: nextProv, model: nextModel, effort: nextEffort },
+          };
+        });
+      });
+    }
     if (sideOf?.parentRunId) {
       setColumnsByWs((prev) => {
         const list = [...(prev[ws] ?? [])];
@@ -3909,6 +3961,7 @@ export function App() {
       let seenBootId = 0;
       es.addEventListener("ready", () => {
         setConnected(true);
+        refreshBudgetStatus();
         void api
           .health()
           .then((h) => {
@@ -8062,6 +8115,7 @@ export function App() {
                         .catch((err) => showError(err instanceof Error ? err.message : "Auto-handoff failed"));
                     }}
                     onExportRun={() => void exportRunAction(rid())}
+                    threadBudgetMicros={threadBudgetMicros()}
                     onHandoffRun={(connId) => void handoffRunAction(rid(), connId, ws())}
                     onQueueMessage={(txt) => enqueueMessage(rid(), txt)}
                     onRemoveQueued={(idx) => removeQueuedMessage(rid(), idx)}
@@ -9188,6 +9242,20 @@ export function App() {
               {altHintLabel(keybinds().toggleOverview)}
             </span>
           </button>
+          <Show when={budgetStatus()?.over_daily}>
+            <button
+              type="button"
+              class="chrome-btn budget-warn-pill"
+              title={`24h spend ($${budgetStatus()!.today_usd}) reached daily cap ($${budgetStatus()!.daily_limit_usd}) · Click to review Spend Guardrails`}
+              onClick={() => {
+                setSettingsTab("general");
+                setSettingsOpen(true);
+              }}
+            >
+              ⚠ ${budgetStatus()!.today_usd}
+              {budgetStatus()!.daily_limit_usd ? ` / $${budgetStatus()!.daily_limit_usd}` : ""}
+            </button>
+          </Show>
           <button
             type="button"
             class="chrome-btn"
@@ -11031,7 +11099,10 @@ export function App() {
                 void Notification.requestPermission();
               }
             }}
-            onClose={() => setSettingsOpen(false)}
+            onClose={() => {
+              setSettingsOpen(false);
+              refreshBudgetStatus();
+            }}
             onSetWorkspaceDir={(ws, dir) =>
               setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))
             }

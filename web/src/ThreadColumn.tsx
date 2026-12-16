@@ -479,6 +479,7 @@ export interface ThreadPaneProps {
   onRetry: (stepId: string, note: string) => void;
   onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
   onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
+  threadBudgetMicros?: number;
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
@@ -1995,6 +1996,19 @@ export function ThreadPane(props: ThreadPaneProps) {
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
               ⎇ {run().worktree_branch}
+            </span>
+          </Show>
+          <Show
+            when={
+              (props.threadBudgetMicros ?? 0) > 0 &&
+              threadUsage().costMicros >= (props.threadBudgetMicros ?? 0)
+            }
+          >
+            <span
+              class="tp-tag budget-warn-tag"
+              title={`Thread spend (${fmtUsd(threadUsage().costMicros)}) reached your ${fmtUsd(props.threadBudgetMicros!)} cap`}
+            >
+              ⚠ {fmtUsd(threadUsage().costMicros)} cap
             </span>
           </Show>
           <Show when={run().thread_kind === "subagent" && run().parent_run_id && props.onJumpToParent}>
