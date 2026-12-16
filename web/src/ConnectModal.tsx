@@ -397,7 +397,7 @@ export function ConnectModal(props: ConnectModalProps) {
                     </button>
                   </div>
                   <span class="connect-code-hint">
-                    Scan with Duet Mobile (Expo) — valid 10 min, single-use
+                    Scan with the in-app scanner inside Duet Mobile (not iPhone Camera) — valid 10 min, single-use
                   </span>
                 </div>
               </div>

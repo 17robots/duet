@@ -940,6 +940,7 @@ button.msg-att-chip:hover,
 
 .term-host .xterm {
   height: 100%;
+  line-height: 1;
 }
 
 .term-host .xterm-viewport {

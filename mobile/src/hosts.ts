@@ -62,10 +62,14 @@ export function parseQrOrDeepLink(raw: string): QrPairPayload | null {
       if (qIdx < 0) return null;
       const params = new URLSearchParams(trimmed.slice(qIdx + 1));
       const code = (params.get("code") || "").trim();
-      const url = normalizeBaseUrl(params.get("url") || "");
+      const rawUrls = (params.get("urls") || params.get("url") || "").trim();
+      const urls = rawUrls
+        .split(",")
+        .map(normalizeBaseUrl)
+        .filter(Boolean);
       const name = (params.get("name") || "duet host").trim();
-      if (!code || !url) return null;
-      return { v: 1, app: "duet", name, code, urls: [url] };
+      if (!code || urls.length === 0) return null;
+      return { v: 1, app: "duet", name, code, urls };
     } catch {
       return null;
     }
