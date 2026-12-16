@@ -37,7 +37,7 @@ export function TerminalScreen({ host, workspaces, workspaceDirs }: TerminalScre
   const [starting, setStarting] = useState(false);
   const [exited, setExited] = useState(false);
   const unsubRef = useRef<(() => void) | null>(null);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   useEffect(() => {
     return () => {

@@ -133,7 +133,7 @@ export function ConnectScreen({
     return (
       <View style={styles.scannerWrap}>
         <CameraView
-          style={StyleSheet.absoluteFillObject}
+          style={StyleSheet.absoluteFill}
           barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
           onBarcodeScanned={(ev) => void handleBarcodeScanned(ev)}
         />

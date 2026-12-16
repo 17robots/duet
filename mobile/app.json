@@ -54,7 +54,9 @@
           "color": "#6ea8fe"
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "expo-status-bar",
+      "expo-audio"
     ]
   }
 }

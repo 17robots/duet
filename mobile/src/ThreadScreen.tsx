@@ -1,6 +1,11 @@
-import { Audio } from "expo-av";
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from "expo-audio";
 import * as Clipboard from "expo-clipboard";
-import * as FileSystem from "expo-file-system";
+import { File } from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -373,7 +378,8 @@ export function ThreadScreen({
   const [sending, setSending] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [recording, setRecording] = useState<Audio.Recording | null>(null);
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [recording, setRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [transcribing, setTranscribing] = useState(false);
   const [attachments, setAttachments] = useState<ParsedAttachment[]>([]);
@@ -407,7 +413,7 @@ export function ThreadScreen({
   const [childSteerBusy, setChildSteerBusy] = useState<string>("");
   const [loopBusy, setLoopBusy] = useState(false);
   const [loopMax, setLoopMax] = useState<number>(detail?.run.verify_loop_max ?? 0);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const isNearBottomRef = useRef(true);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const prevPendingPromptsRef = useRef(0);
@@ -743,14 +749,12 @@ export function ThreadScreen({
       }
       setTranscribing(true);
       try {
-        await recording.stopAndUnloadAsync();
-        const uri = recording.getURI();
-        setRecording(null);
+        await audioRecorder.stop();
+        const uri = audioRecorder.uri;
+        setRecording(false);
         setRecordingSec(0);
         if (!uri) return;
-        const b64 = await FileSystem.readAsStringAsync(uri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
+        const b64 = await new File(uri).base64();
         const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
         if (res.ok && res.text.trim()) {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -767,20 +771,19 @@ export function ThreadScreen({
     }
 
     try {
-      const perm = await Audio.requestPermissionsAsync();
+      const perm = await requestRecordingPermissionsAsync();
       if (!perm.granted) {
         setActionErr("Microphone permission required for voice input.");
         return;
       }
-      await Audio.setAudioModeAsync({
-        allowsRecordingIOS: true,
-        playsInSilentModeIOS: true,
+      await setAudioModeAsync({
+        allowsRecording: true,
+        playsInSilentMode: true,
       });
-      const rec = new Audio.Recording();
-      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
-      await rec.startAsync();
+      await audioRecorder.prepareToRecordAsync();
+      audioRecorder.record();
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      setRecording(rec);
+      setRecording(true);
       setRecordingSec(0);
       recTimerRef.current = setInterval(() => setRecordingSec((s) => s + 1), 1000);
     } catch (err) {
