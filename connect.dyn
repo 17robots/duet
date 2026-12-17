@@ -5,51 +5,47 @@ use "core/io"
 use "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
+use "std/net/socket"
 use "std/process"
 use "std/thread"
 use "std/thread/posix"
 use "std/time"
-
-extern fn connect_getpeername "getpeername"(fd: i32, addr: *u8, addrlen: *u32) i32
 
 struct PeerInfo {
   is_loopback: bool,
   ip: str,
 }
 
-// Inspects the kernel TCP peer address of an accepted socket descriptor.
-// On Linux x86_64/arm64, sockaddr_in is:
-//   [0..2] sin_family (AF_INET = 2)
-//   [2..4] sin_port
-//   [4..8] sin_addr (4 IPv4 octets in network byte order)
+// Inspects the kernel TCP peer address of an accepted socket descriptor
+// using std/net/socket (portable across Linux and macOS/BSD sockaddr layouts).
 fn inspect_peer_socket(fd: isize) PeerInfo in region {
-  buf: [128]u8
-  alen: u32 = 128
-  rc := connect_getpeername(#cast(i32, fd), &buf[0], &alen)
-  if rc != 0 { return PeerInfo{ is_loopback: false, ip: "unknown" } }
-  fam: u16 = #cast(u16, buf[0]) | (#cast(u16, buf[1]) << 8)
-  if fam == 2 && alen >= 8 {
-    a := buf[4]
-    b := buf[5]
-    c_oct := buf[6]
-    d := buf[7]
-    ip := strings.format("{}.{}.{}.{}", a, b, c_oct, d)
+  addr := socket.Address{}
+  socket.peer_address(fd, &addr) catch {
+    return PeerInfo{ is_loopback: false, ip: "unknown" }
+  }
+  ip := socket.address_ip(&addr)
+  if ip.length == 4 {
+    ip_str := strings.format("{}.{}.{}.{}", ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3])
     return PeerInfo{
-      is_loopback: a == 127,
-      ip: ip,
+      is_loopback: ip.bytes[0] == 127,
+      ip: ip_str,
     }
   }
-  // AF_INET6 (10 on Linux): ::1 loopback is 15 zero bytes + 1 at offset 8..24
-  if fam == 10 && alen >= 24 {
+  if ip.length == 16 {
     is_v6_lo := true
     for i in 0..15 {
-      if buf[8 + i] != 0 { is_v6_lo = false }
+      if ip.bytes[i] != 0 { is_v6_lo = false }
     }
-    if is_v6_lo && buf[23] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
+    if is_v6_lo && ip.bytes[15] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
     // IPv4-mapped IPv6 ::ffff:127.x.x.x
-    if buf[18] == 0xff && buf[19] == 0xff && buf[20] == 127 {
-      ip := strings.format("{}.{}.{}.{}", buf[20], buf[21], buf[22], buf[23])
-      return PeerInfo{ is_loopback: true, ip: ip }
+    if ip.bytes[10] == 0xff && ip.bytes[11] == 0xff && ip.bytes[12] == 127 {
+      ip_str := strings.format("{}.{}.{}.{}", ip.bytes[12], ip.bytes[13], ip.bytes[14], ip.bytes[15])
+      return PeerInfo{ is_loopback: true, ip: ip_str }
+    }
+    txt_buf: [64]u8
+    txt := socket.ip_text(txt_buf[..], ip)
+    if txt.len > 0 {
+      return PeerInfo{ is_loopback: false, ip: #clone(txt) }
     }
     return PeerInfo{ is_loopback: false, ip: "ipv6" }
   }

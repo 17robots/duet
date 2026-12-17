@@ -79,9 +79,9 @@ jobs:
         run: |
           sudo apt-get update
           if [ "$BUILD_DESKTOP" = "true" ]; then
-            sudo apt-get install -y libsqlite3-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+            sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
           else
-            sudo apt-get install -y libsqlite3-dev libssl-dev
+            sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev
           fi
 
       - name: Install system dependencies (macOS)
