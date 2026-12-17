@@ -47,6 +47,7 @@ import {
   ProjectVerifyResponse,
   ProviderStatus,
   RunDetailResponse,
+  type RunRecord,
   type StepRecord,
   type RunPromptRecord,
   SettleInfoResponse,
@@ -390,6 +391,7 @@ export interface ThreadPaneProps {
   nowMs: number;
   defaultProvider: string;
   sideOf?: { parentRunId: string; parentTitle: string } | null;
+  extraSubagentRuns?: RunRecord[];
   sideChats?: SideChatSummaryItem[];
   sideChatPrs?: ThreadInfoPrItem[];
   infoDrawerOpen?: boolean;
@@ -885,9 +887,24 @@ export function ThreadPane(props: ThreadPaneProps) {
       }
     },
   );
-  const subagents = createMemo(() =>
-    (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
-  );
+  const subagents = createMemo<SubagentSummary[]>(() => {
+    const out: SubagentSummary[] = [];
+    const seen = new Set<string>();
+    for (const c of props.detail.children ?? []) {
+      if (c.run.thread_kind === "subagent") {
+        seen.add(c.run.id);
+        out.push(c);
+      }
+    }
+    // Merge any newly discovered subagent rows from runs() before parent detail.children refreshes (parity with mobile)
+    for (const r of props.extraSubagentRuns ?? []) {
+      if (r.thread_kind === "subagent" && !seen.has(r.id)) {
+        seen.add(r.id);
+        out.push({ run: r, steps: [], events: [] });
+      }
+    }
+    return out;
+  });
 
   // Pin each subagent right next to the turn that spawned it (works on both main & side chats)
   const subagentsByStep = createMemo(() => {
@@ -946,6 +963,16 @@ export function ThreadPane(props: ThreadPaneProps) {
             matchedStepId = list[list.length - 1].step_id;
           }
         }
+      }
+
+      // Guarantee live/running subagents always pin to the active turn even under clock skew
+      const isLiveSub =
+        sub.run.status === "running" ||
+        sub.run.status === "pending" ||
+        sub.run.status === "waiting_approval" ||
+        sub.run.status === "waiting_input";
+      if (!matchedStepId && isLiveSub && list.length > 0) {
+        matchedStepId = list[list.length - 1].step_id;
       }
 
       if (matchedStepId) {

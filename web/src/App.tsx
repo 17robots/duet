@@ -5018,22 +5018,31 @@ export function App() {
             return;
           }
           if (ev.kind === "run_synced") {
-            // Coalesce bursty T3 live sync notifications and only refetch hydrated columns,
+            // Coalesce bursty T3 / Antigravity live sync notifications and only refetch hydrated columns,
             // while immediately bumping updated_at in runs() so Working & Live stay fresh.
             const known = runsById().has(ev.run_id);
-            if (known && ev.run_id && ev.ts) {
-              const cur = runsById().get(ev.run_id);
-              if (cur && ev.ts > (cur.updated_at || 0)) {
-                setRuns((prev) => {
-                  const idx = prev.findIndex((r) => r.id === ev.run_id);
-                  if (idx < 0 || ev.ts <= (prev[idx].updated_at || 0)) return prev;
-                  const copy = prev.slice();
-                  copy[idx] = { ...prev[idx], updated_at: ev.ts };
-                  return copy;
-                });
-              }
+            const cur = known ? runsById().get(ev.run_id) : undefined;
+            if (cur && ev.run_id && ev.ts && ev.ts > (cur.updated_at || 0)) {
+              setRuns((prev) => {
+                const idx = prev.findIndex((r) => r.id === ev.run_id);
+                if (idx < 0 || ev.ts <= (prev[idx].updated_at || 0)) return prev;
+                const copy = prev.slice();
+                copy[idx] = { ...prev[idx], updated_at: ev.ts };
+                return copy;
+              });
             }
             scheduleSyncedRefresh(ev.run_id, !known);
+            // If a subagent synced, also refresh its hydrated parent thread so inline subagent cards stay live
+            if (cur?.parent_run_id) {
+              scheduleSyncedRefresh(cur.parent_run_id, false);
+            } else {
+              const loaded = detailsMap();
+              for (const pid of Object.keys(loaded)) {
+                if (loaded[pid]?.children?.some((c) => c.run.id === ev.run_id)) {
+                  scheduleSyncedRefresh(pid, false);
+                }
+              }
+            }
             return;
           }
           if (ev.kind === "sync_state") {
@@ -5138,6 +5147,17 @@ export function App() {
             ev.kind === "log";
           if (isStreamingDelta) {
             enqueueStreamEvent(ev);
+            // When Antigravity spawns a native subagent, conversation_summaries.db flushes 1-5s after
+            // invoke_subagent returns; schedule follow-up detail reconciles so cards appear immediately.
+            if (ev.kind === "tool" && ev.run_id && (ev.text || "").includes("invoke_subagent")) {
+              const rid = ev.run_id;
+              setTimeout(() => {
+                if (hydratedRunIds().has(rid)) void ensureRunDetail(rid, true);
+              }, 2200);
+              setTimeout(() => {
+                if (hydratedRunIds().has(rid)) void ensureRunDetail(rid, true);
+              }, 6500);
+            }
             return;
           }
           // Flush any pending streaming tokens before lifecycle events so order stays exact
@@ -5521,10 +5541,29 @@ export function App() {
       onVisibility();
       document.addEventListener("visibilitychange", onVisibility);
       window.addEventListener("online", onNetworkOnline);
+      let agyPollTick = 0;
       const clock = setInterval(() => {
         if (document.hidden) return;
         const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
         if (active) setNowMs(Date.now());
+        // Every 5s, quietly reconcile hydrated running threads that have invoke_subagent / live subagents
+        // so Antigravity native subagent spawns and progress stay 100% live on desktop.
+        agyPollTick = (agyPollTick + 1) % 5;
+        if (agyPollTick === 0 && active) {
+          const det = detailsMap();
+          for (const id of hydratedRunIds()) {
+            const d = det[id];
+            if (!d || d.run.status !== "running") continue;
+            const hasSubActivity =
+              (d.children ?? []).some(
+                (c) => c.run.thread_kind === "subagent" && (c.run.status === "running" || c.run.status === "pending"),
+              ) ||
+              (d.events ?? []).slice(-40).some((e) => e.kind === "tool" && (e.text || "").includes("invoke_subagent"));
+            if (hasSubActivity) {
+              void ensureRunDetail(id, true);
+            }
+          }
+        }
       }, 1000);
 
       // Optional auto-park for idle, unpinned completed threads (Settings -> Layout & Theme)
@@ -9191,6 +9230,9 @@ export function App() {
                     }
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
+                    extraSubagentRuns={runs().filter(
+                      (r) => r.thread_kind === "subagent" && r.parent_run_id === rid(),
+                    )}
                     sideChats={sideChatsForParent(rid())}
                     sideChatPrs={sideChatPrsForParent(rid())}
                     infoDrawerOpen={Boolean(threadInfoOpenByRun()[rid()])}

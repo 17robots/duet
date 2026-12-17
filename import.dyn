@@ -4357,6 +4357,9 @@ fn upsert_antigravity_subagent_meta(
   }
   if c_sig != 0 { t3_sig_store(existing_id, c_sig) }
   emit_event(eng, existing_id, "", "run_synced", strings.format("Synced Antigravity subagent {}", role_title))
+  if parent_duet_id.len > 0 {
+    emit_event(eng, parent_duet_id, "", "run_synced", strings.format("Subagent updated: {}", role_title))
+  }
   return true
 }
 
@@ -5019,6 +5022,21 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
     g_t3_db_stat_sig = t3_stat_sig
     g_t3_db_stat_count = t3_cand_count
     sync.unlock(&g_t3_sig_lock)
+  }
+
+  // Also keep native Antigravity subagents synced in real time for actively running parent runs
+  agy_db_path := antigravity_summaries_db_path()
+  if agy_db_path.len > 0 {
+    recent_runs := list_runs(eng, 48)
+    for r in recent_runs {
+      if r.archived || r.thread_kind == "subagent" || r.session_id.len == 0 { continue }
+      if r.status != "running" && r.status != "waiting_input" && r.status != "waiting_approval" { continue }
+      region {
+        if sync_antigravity_subagents_for_parent(eng, r.session_id, r.id, r.workspace, r.cwd, force) {
+          synced += 1
+        }
+      }
+    }
   }
 
   return SyncAllResponse{
