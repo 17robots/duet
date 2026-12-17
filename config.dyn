@@ -2,7 +2,6 @@
 
 use "core/io"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
@@ -17,70 +16,75 @@ struct DcfResolveResult {
 
 // Runs `dcf json <file> --schema <schema> --resolve` and returns either the
 // resolved JSON document or exact `dcf` schema diagnostics.
-fn resolve_dcf_file(arena: *mem.Arena, file_path: str, schema_path: str) DcfResolveResult {
-  // Run `dcf` capture in a temporary arena so the 2 MiB capture buffer never bloats long-lived arenas.
-  tmp := mem.arena_alloc(0)
-  defer mem.arena_release(tmp)
-  dcf_bin := process.find_executable(tmp, "dcf") catch {
-    return DcfResolveResult{ ok: false, error: "dcf executable not found on PATH" }
-  }
-  argv: [6]str = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
-  env := inherit_environment(tmp)
-  cap := process.capture_text(
-    tmp,
-    dcf_bin,
-    argv[..],
-    process.Options{ environment: env, group: true },
-    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 256 * mem.KiB, error_limit: 64 * mem.KiB },
-  ) catch err {
-    return DcfResolveResult{ ok: false, error: strings.format(arena, "failed to invoke dcf: {}", err) }
-  }
-  if cap.exit.code != 0 || cap.exit.signal != 0 {
-    msg := strings.trim(cap.errors)
-    if msg.len == 0 {
-      msg = strings.trim(cap.output)
+fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region out {
+  // Run `dcf` capture in a temporary region so the capture buffer never bloats long-lived regions.
+  region tmp {
+    dcf_bin := process.find_executable("dcf") catch {
+      return DcfResolveResult{ ok: false, error: "dcf executable not found on PATH" }
     }
-    if msg.len == 0 {
-      msg = "dcf validation failed"
+    argv: [6]str = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
+    env := inherit_environment()
+    cap := process.capture_text(
+      dcf_bin,
+      argv[..],
+      process.Options{ environment: env, group: true },
+      process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 256 * KiB, error_limit: 64 * KiB },
+    ) catch err {
+      in out {
+        return DcfResolveResult{ ok: false, error: strings.format("failed to invoke dcf: {}", err) }
+      }
     }
-    return DcfResolveResult{ ok: false, error: strings.clone(arena, msg) }
+    if cap.exit.code != 0 || cap.exit.signal != 0 {
+      msg := strings.trim(cap.errors)
+      if msg.len == 0 {
+        msg = strings.trim(cap.output)
+      }
+      if msg.len == 0 {
+        msg = "dcf validation failed"
+      }
+      in out {
+        return DcfResolveResult{ ok: false, error: #clone(msg) }
+      }
+    }
+    in out {
+      return DcfResolveResult{ ok: true, json_text: #clone(cap.output) }
+    }
   }
-  return DcfResolveResult{ ok: true, json_text: strings.clone(arena, cap.output) }
 }
 
-fn load_config(arena: *mem.Arena, config_path: str, schema_path: str) DuetConfig!io.IoErr {
-  resolved := resolve_dcf_file(arena, config_path, schema_path)
+fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region {
+  resolved := resolve_dcf_file(config_path, schema_path)
   if !resolved.ok { fail .InvalidInput }
-  cfg := json.unmarshal<DuetConfig>(arena, resolved.json_text) catch {
+  cfg := json.unmarshal<DuetConfig>(resolved.json_text) catch {
     fail .InvalidInput
   }
   return cfg
 }
 
-fn load_workflow_file(arena: *mem.Arena, file_path: str, schema_path: str) WorkflowFileInfo {
-  resolved := resolve_dcf_file(arena, file_path, schema_path)
+fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in region {
+  resolved := resolve_dcf_file(file_path, schema_path)
   if !resolved.ok {
-    return WorkflowFileInfo{ file: strings.clone(arena, file_path), valid: false, error: resolved.error }
+    return WorkflowFileInfo{ file: #clone(file_path), valid: false, error: resolved.error }
   }
-  wf := json.unmarshal<WorkflowDef>(arena, resolved.json_text) catch {
+  wf := json.unmarshal<WorkflowDef>(resolved.json_text) catch {
     return WorkflowFileInfo{
-      file: strings.clone(arena, file_path),
+      file: #clone(file_path),
       valid: false,
       error: "failed to decode resolved DCF JSON into WorkflowDef",
     }
   }
-  return WorkflowFileInfo{ file: strings.clone(arena, file_path), valid: true, workflow: wf }
+  return WorkflowFileInfo{ file: #clone(file_path), valid: true, workflow: wf }
 }
 
-fn validate_workflow_source(arena: *mem.Arena, source: str, schema_path: str) ValidateWorkflowResponse {
+fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowResponse in region {
   fs.make_directory_all(".duet") catch {}
   now := time.monotonic_ns()
-  tmp_path := strings.format(arena, ".duet/validate-{}.dcf", now)
+  tmp_path := strings.format(".duet/validate-{}.dcf", now)
   fs.write_text(tmp_path, source) catch err {
-    return ValidateWorkflowResponse{ valid: false, error: strings.format(arena, "failed writing temp file: {}", err) }
+    return ValidateWorkflowResponse{ valid: false, error: strings.format("failed writing temp file: {}", err) }
   }
   defer fs.remove(tmp_path) catch {}
-  info := load_workflow_file(arena, tmp_path, schema_path)
+  info := load_workflow_file(tmp_path, schema_path)
   return ValidateWorkflowResponse{
     valid: info.valid,
     error: info.error,
@@ -88,10 +92,10 @@ fn validate_workflow_source(arena: *mem.Arena, source: str, schema_path: str) Va
   }
 }
 
-fn sanitize_workflow_slug(arena: *mem.Arena, raw: str) str {
+fn sanitize_workflow_slug(raw: str) str in region {
   trimmed := strings.trim(raw)
   if trimmed.len == 0 { return "" }
-  buf := mem.push_array<u8>(arena, trimmed.len)
+  buf := #alloc([]u8, trimmed.len)
   n: usize = 0
   for i in 0..trimmed.len {
     ch := trimmed[i]
@@ -112,8 +116,8 @@ fn sanitize_workflow_slug(arena: *mem.Arena, raw: str) str {
   return strings.from_bytes(buf[..n])
 }
 
-fn save_workflow_file(arena: *mem.Arena, dir_path: str, schema_path: str, req: SaveWorkflowRequest) SaveWorkflowResponse {
-  val := validate_workflow_source(arena, req.source, schema_path)
+fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest) SaveWorkflowResponse in region {
+  val := validate_workflow_source(req.source, schema_path)
   if !val.valid {
     return SaveWorkflowResponse{
       ok: false,
@@ -122,16 +126,16 @@ fn save_workflow_file(arena: *mem.Arena, dir_path: str, schema_path: str, req: S
   }
   raw_name := strings.trim(req.name)
   if raw_name.len == 0 { raw_name = strings.trim(val.workflow.name) }
-  slug := sanitize_workflow_slug(arena, raw_name)
+  slug := sanitize_workflow_slug(raw_name)
   if slug.len == 0 {
     return SaveWorkflowResponse{ ok: false, error: "Workflow name must contain letters or numbers" }
   }
   fs.make_directory_all(dir_path) catch {}
-  out_path := strings.format(arena, "{}/{}.dcf", dir_path, slug)
+  out_path := strings.format("{}/{}.dcf", dir_path, slug)
   fs.write_text(out_path, req.source) catch err {
     return SaveWorkflowResponse{
       ok: false,
-      error: strings.format(arena, "Failed writing workflow file: {}", err),
+      error: strings.format("Failed writing workflow file: {}", err),
     }
   }
   // If renamed from an existing file inside dir_path, remove the old file safely
@@ -139,7 +143,7 @@ fn save_workflow_file(arena: *mem.Arena, dir_path: str, schema_path: str, req: S
   if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_path) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
     fs.remove(orig) catch {}
   }
-  loaded := load_workflow_file(arena, out_path, schema_path)
+  loaded := load_workflow_file(out_path, schema_path)
   return SaveWorkflowResponse{
     ok: loaded.valid,
     file: out_path,
@@ -148,17 +152,17 @@ fn save_workflow_file(arena: *mem.Arena, dir_path: str, schema_path: str, req: S
   }
 }
 
-fn delete_workflow_file(arena: *mem.Arena, dir_path: str, name: str) bool {
-  slug := sanitize_workflow_slug(arena, name)
+fn delete_workflow_file(dir_path: str, name: str) bool in region {
+  slug := sanitize_workflow_slug(name)
   if slug.len == 0 { return false }
-  target := strings.format(arena, "{}/{}.dcf", dir_path, slug)
+  target := strings.format("{}/{}.dcf", dir_path, slug)
   if !fs.exists(target) { return false }
   fs.remove(target) catch { return false }
   return true
 }
 
-fn list_workflows(arena: *mem.Arena, dir_path: str, schema_path: str) []WorkflowFileInfo {
-  entries := fs.list(arena, dir_path) catch {
+fn list_workflows(dir_path: str, schema_path: str) []WorkflowFileInfo in region {
+  entries := fs.list(dir_path) catch {
     empty: []WorkflowFileInfo
     return empty
   }
@@ -172,38 +176,39 @@ fn list_workflows(arena: *mem.Arena, dir_path: str, schema_path: str) []Workflow
     empty: []WorkflowFileInfo
     return empty
   }
-  result := mem.push_array<WorkflowFileInfo>(arena, count)
+  result := #alloc([]WorkflowFileInfo, count)
   idx: usize = 0
   for entry in entries {
     if strings.ends_with(entry.name, ".dcf") && !strings.ends_with(entry.name, ".schema.dcf") {
-      full_path := strings.format(arena, "{}/{}", dir_path, entry.name)
-      result[idx] = load_workflow_file(arena, full_path, schema_path)
+      full_path := strings.format("{}/{}", dir_path, entry.name)
+      result[idx] = load_workflow_file(full_path, schema_path)
       idx += 1
     }
   }
   return result
 }
 
-fn list_workflows_cached(eng: *Engine, arena: *mem.Arena) []WorkflowFileInfo {
+fn list_workflows_cached(eng: *Engine) []WorkflowFileInfo in region {
   now := unix_ms()
+  wf_dir := eng_workflows_dir(eng)
   sync.lock(&eng.workflows_lock)
-  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache_json.len > 0 {
-    cached := strings.clone(arena, eng.workflows_cache_json)
+  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache.json.len > 0 {
+    cached := #clone(eng.workflows_cache.json)
     sync.unlock(&eng.workflows_lock)
-    parsed := json.unmarshal<[]WorkflowFileInfo>(arena, cached) catch {
-      return list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+    parsed := json.unmarshal<[]WorkflowFileInfo>(cached) catch {
+      return list_workflows(wf_dir, eng.workflow_schema)
     }
     return parsed
   }
   sync.unlock(&eng.workflows_lock)
 
-  fresh := list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+  fresh := list_workflows(wf_dir, eng.workflow_schema)
   sync.lock(&eng.workflows_lock)
-  if eng.workflows_cache_arena != nil {
-    mem.arena_reset(eng.workflows_cache_arena)
-    encoded: str = json.marshal<[]WorkflowFileInfo>(eng.workflows_cache_arena, fresh) catch ""
+  #clear(&eng.workflows_cache.mem)
+  in eng.workflows_cache.mem {
+    encoded: str = json.marshal<[]WorkflowFileInfo>(fresh) catch ""
     if encoded.len > 0 {
-      eng.workflows_cache_json = encoded
+      eng.workflows_cache.json = encoded
       eng.workflows_cache_at = unix_ms()
     }
   }
@@ -211,42 +216,42 @@ fn list_workflows_cached(eng: *Engine, arena: *mem.Arena) []WorkflowFileInfo {
   return fresh
 }
 
-fn get_workflows_cached_json(eng: *Engine, arena: *mem.Arena) str {
+fn get_workflows_cached_json(eng: *Engine) str in region {
   now := unix_ms()
   sync.lock(&eng.workflows_lock)
-  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache_json.len > 0 {
-    cached := strings.clone(arena, eng.workflows_cache_json)
+  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache.json.len > 0 {
+    cached := #clone(eng.workflows_cache.json)
     sync.unlock(&eng.workflows_lock)
     return cached
   }
   sync.unlock(&eng.workflows_lock)
-  _ = list_workflows_cached(eng, arena)
+  _ = list_workflows_cached(eng)
   sync.lock(&eng.workflows_lock)
-  out := strings.clone(arena, eng.workflows_cache_json)
+  out := #clone(eng.workflows_cache.json)
   sync.unlock(&eng.workflows_lock)
   return out
 }
 
-fn find_workflow_by_name_cached(eng: *Engine, arena: *mem.Arena, name: str) WorkflowDef!io.IoErr {
+fn find_workflow_by_name_cached(eng: *Engine, name: str) WorkflowDef!io.IoErr in region {
   if fs.exists(name) {
-    direct := load_workflow_file(arena, name, eng.workflow_schema)
+    direct := load_workflow_file(name, eng.workflow_schema)
     if direct.valid { return direct.workflow }
     fail .InvalidInput
   }
-  all := list_workflows_cached(eng, arena)
+  all := list_workflows_cached(eng)
   for item in all {
     if item.valid && item.workflow.name == name { return item.workflow }
   }
   fail .NotFound
 }
 
-fn find_workflow_by_name(arena: *mem.Arena, dir_path: str, schema_path: str, name: str) WorkflowDef!io.IoErr {
+fn find_workflow_by_name(dir_path: str, schema_path: str, name: str) WorkflowDef!io.IoErr in region {
   if fs.exists(name) {
-    direct := load_workflow_file(arena, name, schema_path)
+    direct := load_workflow_file(name, schema_path)
     if direct.valid { return direct.workflow }
     fail .InvalidInput
   }
-  all := list_workflows(arena, dir_path, schema_path)
+  all := list_workflows(dir_path, schema_path)
   for item in all {
     if item.valid && item.workflow.name == name { return item.workflow }
   }
@@ -264,7 +269,7 @@ fn find_provider(cfg: *const DuetConfig, id: str) ProviderConfig!io.IoErr {
   fail .NotFound
 }
 
-fn probe_http_endpoint(arena: *mem.Arena, endpoint: str) bool {
+fn probe_http_endpoint(endpoint: str) bool in region {
   if endpoint.len == 0 { return false }
   pool := http.ClientPool{ timeout_ns: 600 * time.Millisecond }
   defer http.pool_close(&pool)
@@ -273,16 +278,16 @@ fn probe_http_endpoint(arena: *mem.Arena, endpoint: str) bool {
   probe_url := endpoint
   if strings.ends_with(endpoint, "/v1/chat/completions") {
     prefix := strings.strip_suffix(endpoint, "/v1/chat/completions")
-    probe_url = strings.format(arena, "{}/v1/models", prefix)
+    probe_url = strings.format("{}/v1/models", prefix)
   }
-  resp := http.client_fetch(arena, &pool, probe_url, "GET", no_headers, "", 0) catch {
+  resp := http.client_fetch(&pool, probe_url, "GET", no_headers, "", 0) catch {
     return false
   }
   return resp.status > 0 && resp.status < 500
 }
 
-fn dcf_quote(arena: *mem.Arena, s: str) str {
-  b := strings.make_builder(arena, s.len + 4)
+fn dcf_quote(s: str) str in region {
+  b := strings.make_builder(s.len + 4)
   strings.push_byte(&b, '"')
   for i in 0..s.len {
     c := s[i]
@@ -304,36 +309,36 @@ fn dcf_quote(arena: *mem.Arena, s: str) str {
   return strings.text(&b)
 }
 
-fn serialize_duet_config(arena: *mem.Arena, cfg: *const DuetConfig) str {
-  b := strings.make_builder(arena, 2048)
+fn serialize_duet_config(cfg: *const DuetConfig) str in region {
+  b := strings.make_builder(2048)
   strings.push(&b, "// duet provider registry & server settings.\n")
-  strings.push_format(&b, "default_provider = {}\n", dcf_quote(arena, cfg.default_provider))
+  strings.push_format(&b, "default_provider = {}\n", dcf_quote(cfg.default_provider))
   strings.push_format(&b, "port = {}\n", cfg.port)
-  strings.push_format(&b, "database = {}\n", dcf_quote(arena, cfg.database))
-  strings.push_format(&b, "workflows_dir = {}\n\n", dcf_quote(arena, cfg.workflows_dir))
+  strings.push_format(&b, "database = {}\n", dcf_quote(cfg.database))
+  strings.push_format(&b, "workflows_dir = {}\n\n", dcf_quote(cfg.workflows_dir))
   strings.push(&b, "providers = [\n")
   for p in cfg.providers {
     strings.push(&b, "  {\n")
-    strings.push_format(&b, "    id = {}\n", dcf_quote(arena, p.id))
-    strings.push_format(&b, "    label = {}\n", dcf_quote(arena, p.label))
+    strings.push_format(&b, "    id = {}\n", dcf_quote(p.id))
+    strings.push_format(&b, "    label = {}\n", dcf_quote(p.label))
     strings.push_format(&b, "    kind = {}\n", p.kind)
     if p.command.len > 0 {
-      strings.push_format(&b, "    command = {}\n", dcf_quote(arena, p.command))
+      strings.push_format(&b, "    command = {}\n", dcf_quote(p.command))
     }
     if p.endpoint.len > 0 {
-      strings.push_format(&b, "    endpoint = {}\n", dcf_quote(arena, p.endpoint))
+      strings.push_format(&b, "    endpoint = {}\n", dcf_quote(p.endpoint))
     }
     if p.model.len > 0 {
-      strings.push_format(&b, "    model = {}\n", dcf_quote(arena, p.model))
+      strings.push_format(&b, "    model = {}\n", dcf_quote(p.model))
     }
     if p.api_key_env.len > 0 {
-      strings.push_format(&b, "    api_key_env = {}\n", dcf_quote(arena, p.api_key_env))
+      strings.push_format(&b, "    api_key_env = {}\n", dcf_quote(p.api_key_env))
     }
     if p.extra_args.len > 0 {
       strings.push(&b, "    extra_args = [")
       for arg, j in p.extra_args {
         if j > 0 { strings.push(&b, ", ") }
-        strings.push(&b, dcf_quote(arena, arg))
+        strings.push(&b, dcf_quote(arg))
       }
       strings.push(&b, "]\n")
     }
@@ -343,26 +348,26 @@ fn serialize_duet_config(arena: *mem.Arena, cfg: *const DuetConfig) str {
   return strings.text(&b)
 }
 
-fn resolve_cli_provider_bin(arena: *mem.Arena, kind: str, cmd_in: str, fallback_id: str) str {
+fn resolve_cli_provider_bin(kind: str, cmd_in: str, fallback_id: str) str in region {
   cmd := cmd_in
   if cmd.len == 0 { cmd = fallback_id }
   if strings.contains(cmd, "/") && fs.exists(cmd) { return cmd }
   if kind == "antigravity-cli" && (cmd == "agy" || cmd == "antigravity") {
-    return discover_antigravity_binary(arena)
+    return discover_antigravity_binary()
   }
-  return discover_binary(arena, cmd)
+  return discover_binary(cmd)
 }
 
-fn provider_login_cmd(arena: *mem.Arena, kind: str, bin_path: str, cmd_in: str) str {
+fn provider_login_cmd(kind: str, bin_path: str, cmd_in: str) str in region {
   exe := bin_path
   if exe.len == 0 { exe = cmd_in }
   if kind == "claude-cli" {
     if exe.len == 0 { exe = "claude" }
-    return strings.format(arena, "{} auth login", exe)
+    return strings.format("{} auth login", exe)
   }
   if kind == "codex-cli" {
     if exe.len == 0 { exe = "codex" }
-    return strings.format(arena, "{} login", exe)
+    return strings.format("{} login", exe)
   }
   if kind == "gemini-cli" {
     if exe.len == 0 { exe = "gemini" }
@@ -370,21 +375,21 @@ fn provider_login_cmd(arena: *mem.Arena, kind: str, bin_path: str, cmd_in: str) 
   }
   if kind == "antigravity-cli" {
     if exe.len == 0 { exe = "agy" }
-    return strings.format(arena, "{} login", exe)
+    return strings.format("{} login", exe)
   }
   if kind == "opencode-cli" {
     if exe.len == 0 { exe = "opencode" }
-    return strings.format(arena, "{} auth login", exe)
+    return strings.format("{} auth login", exe)
   }
   if kind == "pi-cli" {
     if exe.len == 0 { exe = "pi" }
-    return strings.format(arena, "{} auth", exe)
+    return strings.format("{} auth", exe)
   }
   return ""
 }
 
-fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus {
-  out := mem.push_array<ProviderStatus>(arena, cfg.providers.len)
+fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region {
+  out := #alloc([]ProviderStatus, cfg.providers.len)
   for item, i in cfg.providers {
     available := false
     detail: str = ""
@@ -397,8 +402,8 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
         detail = "Built-in zero-cost simulator"
       }
       "claude-cli", "codex-cli", "gemini-cli", "antigravity-cli", "opencode-cli", "pi-cli" => {
-        found := resolve_cli_provider_bin(arena, item.kind, item.command, item.id)
-        login_cmd = provider_login_cmd(arena, item.kind, found, item.command)
+        found := resolve_cli_provider_bin(item.kind, item.command, item.id)
+        login_cmd = provider_login_cmd(item.kind, found, item.command)
         probe_id := case item.kind {
           "claude-cli" => "claude"
           "codex-cli" => "codex"
@@ -408,7 +413,7 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
           "pi-cli" => "pi"
           _ => item.id
         }
-        probe := check_tool_auth(arena, probe_id, found.len > 0, found)
+        probe := check_tool_auth(probe_id, found.len > 0, found)
         auth_status = probe.status
         if found.len > 0 {
           available = true
@@ -416,29 +421,29 @@ fn detect_providers(arena: *mem.Arena, cfg: *const DuetConfig) []ProviderStatus 
         } else {
           available = false
           cmd_disp := if item.command.len == 0 { item.id } else { item.command }
-          detail = strings.format(arena, "`{}` not found on PATH", cmd_disp)
+          detail = strings.format("`{}` not found on PATH", cmd_disp)
         }
       }
       "openai-http" => {
         if item.api_key_env.len > 0 {
-          key := process.environment_or(arena, item.api_key_env, "")
+          key := process.environment_or(item.api_key_env, "")
           if key.len > 0 {
             available = true
             auth_status = "api_key"
-            detail = strings.format(arena, "API key via ${}", item.api_key_env)
+            detail = strings.format("API key via ${}", item.api_key_env)
           } else {
             available = false
             auth_status = "not_logged_in"
-            detail = strings.format(arena, "Set ${} to enable", item.api_key_env)
+            detail = strings.format("Set ${} to enable", item.api_key_env)
           }
-        } else if probe_http_endpoint(arena, item.endpoint) {
+        } else if probe_http_endpoint(item.endpoint) {
           available = true
           auth_status = "local"
           detail = item.endpoint
         } else {
           available = false
           auth_status = "not_logged_in"
-          detail = strings.format(arena, "Not listening at {}", item.endpoint)
+          detail = strings.format("Not listening at {}", item.endpoint)
           if strings.contains(item.endpoint, "11434") {
             login_cmd = "ollama serve"
           }

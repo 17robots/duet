@@ -1,6 +1,9 @@
 // Core data models for duet — shared by DCF config loading, SQLite storage,
 // the DAG runner, and the JSON/SSE HTTP API.
 
+const KiB: usize = 1024
+const MiB: usize = 1024 * 1024
+
 struct ProviderConfig {
   id: str,
   label: str,
@@ -294,6 +297,8 @@ struct RunDetailResponse {
   events: []EventRecord,
   children: []SubagentSummary,
   prompts: []RunPromptRecord,
+  total_steps: i64,
+  has_earlier_steps: bool,
 }
 
 struct BootstrapResponse {

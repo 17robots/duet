@@ -4,7 +4,6 @@
 
 use "core/io"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
@@ -12,23 +11,23 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-fn run_jj_raw(arena: *mem.Arena, cwd: str, args: []str) CmdCaptured!io.IoErr {
+fn run_jj_raw(cwd: str, args: []str) CmdCaptured!io.IoErr in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  jj_bin := process.find_executable(arena, "jj") catch ""
+  jj_bin := process.find_executable("jj") catch ""
   if jj_bin.len == 0 { fail .NotFound }
-  argv := mem.push_array<str>(arena, args.len + 3)
+  argv := #alloc([]str, args.len + 3)
   argv[0] = jj_bin
   argv[1] = "--no-pager"
   argv[2] = "--color=never"
   for a, i in args {
     argv[i + 3] = a
   }
-  return try run_lab_cmd(arena, jj_bin, argv[..], dir)
+  return try run_lab_cmd(jj_bin, argv[..], dir)
 }
 
-fn run_jj_capture(arena: *mem.Arena, cwd: str, args: []str) str {
-  cap := run_jj_raw(arena, cwd, args) catch { return "" }
+fn run_jj_capture(cwd: str, args: []str) str in region {
+  cap := run_jj_raw(cwd, args) catch { return "" }
   if cap.exit.code != 0 { return "" }
   return cap.output
 }
@@ -39,22 +38,22 @@ fn first_line_trimmed(s: str) str {
   return strings.trim(trimmed[..nl])
 }
 
-fn detect_tool_version(arena: *mem.Arena, bin_name: str) str {
-  bin := process.find_executable(arena, bin_name) catch ""
+fn detect_tool_version(bin_name: str) str in region {
+  bin := process.find_executable(bin_name) catch ""
   if bin.len == 0 { return "" }
   argv: [2]str = [bin, "--version"]
-  cap := run_lab_cmd(arena, bin, argv[..], ".") catch { return "installed" }
+  cap := run_lab_cmd(bin, argv[..], ".") catch { return "installed" }
   line := first_line_trimmed(cap.output)
   if line.len == 0 { return "installed" }
   return line
 }
 
-fn detect_vcs_tools(arena: *mem.Arena) VcsToolsStatus {
-  jj_v := detect_tool_version(arena, "jj")
-  git_v := detect_tool_version(arena, "git")
-  gh_v := detect_tool_version(arena, "gh")
-  ssh_bin := process.find_executable(arena, "ssh") catch ""
-  ts_bin := process.find_executable(arena, "tailscale") catch ""
+fn detect_vcs_tools() VcsToolsStatus in region {
+  jj_v := detect_tool_version("jj")
+  git_v := detect_tool_version("git")
+  gh_v := detect_tool_version("gh")
+  ssh_bin := process.find_executable("ssh") catch ""
+  ts_bin := process.find_executable("tailscale") catch ""
   return VcsToolsStatus{
     jj_available: jj_v.len > 0,
     jj_version: jj_v,
@@ -67,33 +66,33 @@ fn detect_vcs_tools(arena: *mem.Arena) VcsToolsStatus {
   }
 }
 
-fn detect_jj_root(arena: *mem.Arena, cwd: str) str {
+fn detect_jj_root(cwd: str) str in region {
   args: [1]str = ["root"]
-  return strings.trim(run_jj_capture(arena, cwd, args[..]))
+  return strings.trim(run_jj_capture(cwd, args[..]))
 }
 
-fn capture_jj_op_id(arena: *mem.Arena, cwd: str) str {
+fn capture_jj_op_id(cwd: str) str in region {
   args: [7]str = ["op", "log", "--no-graph", "--limit", "1", "-T", `id.short(12) ++ "\n"`]
-  return first_line_trimmed(run_jj_capture(arena, cwd, args[..]))
+  return first_line_trimmed(run_jj_capture(cwd, args[..]))
 }
 
-fn create_jj_workspace(arena: *mem.Arena, repo_dir: str, run_id: str, base_ref: str) WorktreeInfo {
-  root := detect_jj_root(arena, repo_dir)
+fn create_jj_workspace(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo in region {
+  root := detect_jj_root(repo_dir)
   if root.len == 0 {
     return WorktreeInfo{ ok: false, vcs: "jj", error: "not inside a jj repository" }
   }
-  ws_base := strings.format(arena, "{}/.duet/workspaces", root)
+  ws_base := strings.format("{}/.duet/workspaces", root)
   fs.make_directory_all(ws_base) catch {}
 
   short := run_id
   if short.len > 14 { short = short[short.len - 10..] }
-  ws_name := strings.format(arena, "duet-{}", short)
-  ws_path := strings.format(arena, "{}/{}", ws_base, run_id)
+  ws_name := strings.format("duet-{}", short)
+  ws_path := strings.format("{}/{}", ws_base, run_id)
 
   if base_ref.len > 0 {
     args: [7]str = ["workspace", "add", ws_path, "--name", ws_name, "-r", base_ref]
-    cap := run_jj_raw(arena, root, args[..]) catch err {
-      return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
+    cap := run_jj_raw(root, args[..]) catch err {
+      return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
     }
     if cap.exit.code != 0 {
       msg := strings.trim(cap.errors)
@@ -104,8 +103,8 @@ fn create_jj_workspace(arena: *mem.Arena, repo_dir: str, run_id: str, base_ref: 
   }
 
   args: [5]str = ["workspace", "add", ws_path, "--name", ws_name]
-  cap := run_jj_raw(arena, root, args[..]) catch err {
-    return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format(arena, "jj workspace add failed: {}", err) }
+  cap := run_jj_raw(root, args[..]) catch err {
+    return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
@@ -118,20 +117,19 @@ fn create_jj_workspace(arena: *mem.Arena, repo_dir: str, run_id: str, base_ref: 
 // Unified isolation creator: prefers jj workspace when .jj is present (unless vcs_preferred == "git"),
 // otherwise falls back to git worktree.
 fn create_isolated_workspace(
-  arena: *mem.Arena,
   repo_dir: str,
   run_id: str,
   vcs_preferred: str,
   base_ref: str,
-) WorktreeInfo {
+) WorktreeInfo in region {
   if vcs_preferred != "git" {
-    root := detect_jj_root(arena, repo_dir)
-    if root.len > 0 { return create_jj_workspace(arena, root, run_id, base_ref) }
+    root := detect_jj_root(repo_dir)
+    if root.len > 0 { return create_jj_workspace(root, run_id, base_ref) }
     if vcs_preferred == "jj" {
       return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
     }
   }
-  wt := create_git_worktree(arena, repo_dir, run_id)
+  wt := create_git_worktree(repo_dir, run_id)
   return WorktreeInfo{
     ok: wt.ok,
     vcs: "git",
@@ -141,30 +139,30 @@ fn create_isolated_workspace(
   }
 }
 
-fn capture_vcs_diff_snapshot(arena: *mem.Arena, cwd: str) str {
-  root := detect_jj_root(arena, cwd)
+fn capture_vcs_diff_snapshot(cwd: str) str in region {
+  root := detect_jj_root(cwd)
   if root.len > 0 {
     args: [2]str = ["diff", "--git"]
-    d := run_jj_capture(arena, cwd, args[..])
-    if d.len > 32768 { return strings.format(arena, "{}\n... (diff truncated)", d[..32768]) }
+    d := run_jj_capture(cwd, args[..])
+    if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
     return d
   }
-  return capture_git_diff_snapshot(arena, cwd)
+  return capture_git_diff_snapshot(cwd)
 }
 
-fn rewind_vcs_workspace(arena: *mem.Arena, cwd: str, op_id: str) bool {
-  root := detect_jj_root(arena, cwd)
+fn rewind_vcs_workspace(cwd: str, op_id: str) bool in region {
+  root := detect_jj_root(cwd)
   if root.len > 0 {
     if op_id.len > 0 {
       args: [3]str = ["op", "restore", op_id]
-      cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
+      cap := run_jj_raw(cwd, args[..]) catch { return false }
       return cap.exit.code == 0
     }
     args: [1]str = ["restore"]
-    cap := run_jj_raw(arena, cwd, args[..]) catch { return false }
+    cap := run_jj_raw(cwd, args[..]) catch { return false }
     return cap.exit.code == 0
   }
-  return rewind_git_worktree(arena, cwd)
+  return rewind_git_worktree(cwd)
 }
 
 fn next_tab_field(line: str, pos: *usize) str {
@@ -180,15 +178,15 @@ fn next_tab_field(line: str, pos: *usize) str {
   return out
 }
 
-fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
+fn get_jj_status(cwd: str, rev: str) JjStatusResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  jj_v := detect_tool_version(arena, "jj")
-  git_v := detect_tool_version(arena, "git")
+  jj_v := detect_tool_version("jj")
+  git_v := detect_tool_version("git")
   git_args: [2]str = ["rev-parse", "--is-inside-work-tree"]
-  is_git := strings.trim(run_git_capture(arena, dir, git_args[..])) == "true"
+  is_git := strings.trim(run_git_capture(dir, git_args[..])) == "true"
 
-  root := detect_jj_root(arena, dir)
+  root := detect_jj_root(dir)
   if root.len == 0 {
     empty_c: []JjChangeInfo
     empty_w: []JjWorkspaceInfo
@@ -202,14 +200,14 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
     }
   }
 
-  op_id := capture_jj_op_id(arena, dir)
+  op_id := capture_jj_op_id(dir)
 
   // Parse change list via tab-delimited jj template
   log_tmpl := `change_id.short(8) ++ "\t" ++ commit_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ empty ++ "\t" ++ conflict ++ "\t" ++ current_working_copy ++ "\t" ++ author.name() ++ "\t" ++ committer.timestamp().ago() ++ "\t" ++ description.first_line() ++ "\n"`
   log_args: [6]str = ["log", "--no-graph", "--limit", "25", "-T", log_tmpl]
-  log_out := run_jj_capture(arena, dir, log_args[..])
+  log_out := run_jj_capture(dir, log_args[..])
 
-  changes_buf := mem.push_array<JjChangeInfo>(arena, 32)
+  changes_buf := #alloc([]JjChangeInfo, 32)
   change_cnt: usize = 0
   cur_change_id: str = ""
 
@@ -252,8 +250,8 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
   // Parse jj workspaces
   ws_tmpl := `name ++ "\t" ++ target.change_id().short(8) ++ "\t" ++ target.description().first_line() ++ "\n"`
   ws_args: [4]str = ["workspace", "list", "-T", ws_tmpl]
-  ws_out := run_jj_capture(arena, dir, ws_args[..])
-  ws_buf := mem.push_array<JjWorkspaceInfo>(arena, 32)
+  ws_out := run_jj_capture(dir, ws_args[..])
+  ws_buf := #alloc([]JjWorkspaceInfo, 32)
   ws_cnt: usize = 0
   wp: usize = 0
   for wp < ws_out.len && ws_cnt < 32 {
@@ -274,9 +272,9 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
   target_rev := rev
   if target_rev.len == 0 { target_rev = "@" }
   diff_args: [4]str = ["diff", "--git", "-r", target_rev]
-  diff := run_jj_capture(arena, dir, diff_args[..])
+  diff := run_jj_capture(dir, diff_args[..])
   if diff.len > 65536 {
-    diff = strings.format(arena, "{}\n... (diff truncated)", diff[..65536])
+    diff = strings.format("{}\n... (diff truncated)", diff[..65536])
   }
 
   return JjStatusResponse{
@@ -294,20 +292,20 @@ fn get_jj_status(arena: *mem.Arena, cwd: str, rev: str) JjStatusResponse {
   }
 }
 
-fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionResponse {
+fn run_jj_action(req: *const JjActionRequest) JjActionResponse in region {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   if req.action == "new" {
     if req.rev.len > 0 {
       args: [2]str = ["new", req.rev]
-      cap := run_jj_raw(arena, dir, args[..]) catch err {
-        return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
+      cap := run_jj_raw(dir, args[..]) catch err {
+        return JjActionResponse{ ok: false, error: strings.format("jj new failed: {}", err) }
       }
       return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
     }
     args: [1]str = ["new"]
-    cap := run_jj_raw(arena, dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format(arena, "jj new failed: {}", err) }
+    cap := run_jj_raw(dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format("jj new failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
@@ -315,29 +313,29 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
     rev := req.rev
     if rev.len == 0 { rev = "@" }
     args: [5]str = ["describe", "-r", rev, "-m", req.message]
-    cap := run_jj_raw(arena, dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format(arena, "jj describe failed: {}", err) }
+    cap := run_jj_raw(dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format("jj describe failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "squash" {
     args: [1]str = ["squash"]
-    cap := run_jj_raw(arena, dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format(arena, "jj squash failed: {}", err) }
+    cap := run_jj_raw(dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format("jj squash failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "undo" {
     args: [1]str = ["undo"]
-    cap := run_jj_raw(arena, dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format(arena, "jj undo failed: {}", err) }
+    cap := run_jj_raw(dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format("jj undo failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "git_push" {
     args: [2]str = ["git", "push"]
-    cap := run_jj_raw(arena, dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format(arena, "jj git push failed: {}", err) }
+    cap := run_jj_raw(dir, args[..]) catch err {
+      return JjActionResponse{ ok: false, error: strings.format("jj git push failed: {}", err) }
     }
     return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
@@ -347,12 +345,12 @@ fn run_jj_action(arena: *mem.Arena, req: *const JjActionRequest) JjActionRespons
 // ============================================================
 // LIVE CONNECTION HEALTH TESTER & MCP CONFIG WRITER
 // ============================================================
-fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) ConnectionTestResponse {
+fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse in region {
   t0 := unix_ms()
 
   if conn.kind == "provider" {
     if conn.command.len > 0 {
-      ver := detect_tool_version(arena, conn.command)
+      ver := detect_tool_version(conn.command)
       dt := unix_ms() - t0
       if ver.len > 0 {
         return ConnectionTestResponse{ ok: true, status: "connected", detail: ver, latency_ms: dt }
@@ -360,7 +358,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
       return ConnectionTestResponse{
         ok: false,
         status: "error",
-        detail: strings.format(arena, "command '{}' not found on PATH", conn.command),
+        detail: strings.format("command '{}' not found on PATH", conn.command),
         latency_ms: dt,
       }
     }
@@ -368,25 +366,25 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
       // Probe base or /models URL
       probe_url := conn.endpoint
       if strings.ends_with(probe_url, "/chat/completions") {
-        probe_url = strings.format(arena, "{}/models", probe_url[..probe_url.len - "/chat/completions".len])
+        probe_url = strings.format("{}/models", probe_url[..probe_url.len - "/chat/completions".len])
       }
       hdrs: [1]http.Header
       hdr_cnt: usize = 0
       if conn.api_key_env.len > 0 {
-        key := process.environment_or(arena, conn.api_key_env, "")
+        key := process.environment_or(conn.api_key_env, "")
         if key.len > 0 {
-          hdrs[0] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", key) }
+          hdrs[0] = http.Header{ name: "Authorization", value: strings.format("Bearer {}", key) }
           hdr_cnt = 1
         }
       }
       pool := http.ClientPool{ timeout_ns: 5 * time.Second }
       defer http.pool_close(&pool)
-      resp := http.client_fetch(arena, &pool, probe_url, "GET", hdrs[..hdr_cnt], "", 2) catch err {
+      resp := http.client_fetch(&pool, probe_url, "GET", hdrs[..hdr_cnt], "", 2) catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{
           ok: false,
           status: "error",
-          detail: strings.format(arena, "unreachable: {}", err),
+          detail: strings.format("unreachable: {}", err),
           latency_ms: dt,
         }
       }
@@ -395,14 +393,14 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
         return ConnectionTestResponse{
           ok: true,
           status: "connected",
-          detail: strings.format(arena, "HTTP {} ({}ms)", resp.status, dt),
+          detail: strings.format("HTTP {} ({}ms)", resp.status, dt),
           latency_ms: dt,
         }
       }
       return ConnectionTestResponse{
         ok: false,
         status: "error",
-        detail: strings.format(arena, "HTTP {} from {}", resp.status, probe_url),
+        detail: strings.format("HTTP {} from {}", resp.status, probe_url),
         latency_ms: dt,
       }
     }
@@ -411,15 +409,15 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
 
   if conn.kind == "mcp" {
     if conn.command.len > 0 {
-      found := process.find_executable(arena, conn.command) catch ""
+      found := process.find_executable(conn.command) catch ""
       dt := unix_ms() - t0
       if found.len > 0 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "stdio binary: {}", found), latency_ms: dt }
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("stdio binary: {}", found), latency_ms: dt }
       }
       return ConnectionTestResponse{
         ok: false,
         status: "error",
-        detail: strings.format(arena, "MCP command '{}' not on PATH", conn.command),
+        detail: strings.format("MCP command '{}' not on PATH", conn.command),
         latency_ms: dt,
       }
     }
@@ -427,9 +425,9 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
       pool := http.ClientPool{ timeout_ns: 5 * time.Second }
       defer http.pool_close(&pool)
       empty_h: []http.Header
-      resp := http.client_fetch(arena, &pool, conn.endpoint, "GET", empty_h, "", 2) catch err {
+      resp := http.client_fetch(&pool, conn.endpoint, "GET", empty_h, "", 2) catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "HTTP MCP unreachable: {}", err), latency_ms: dt }
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("HTTP MCP unreachable: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       st: str = "error"
@@ -437,7 +435,7 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
       return ConnectionTestResponse{
         ok: resp.status < 500,
         status: st,
-        detail: strings.format(arena, "HTTP {} ({}ms)", resp.status, dt),
+        detail: strings.format("HTTP {} ({}ms)", resp.status, dt),
         latency_ms: dt,
       }
     }
@@ -446,18 +444,18 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
 
   if conn.kind == "remote" {
     if conn.target.len > 0 {
-      ssh_bin := process.find_executable(arena, "ssh") catch ""
+      ssh_bin := process.find_executable("ssh") catch ""
       if ssh_bin.len == 0 {
         return ConnectionTestResponse{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
       }
       argv: [7]str = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", conn.target, "true"]
-      cap := run_lab_cmd(arena, ssh_bin, argv[..], ".") catch err {
+      cap := run_lab_cmd(ssh_bin, argv[..], ".") catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "ssh error: {}", err), latency_ms: dt }
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("ssh error: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       if cap.exit.code == 0 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "SSH OK ({}ms)", dt), latency_ms: dt }
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("SSH OK ({}ms)", dt), latency_ms: dt }
       }
       msg := first_line_trimmed(cap.errors)
       if msg.len == 0 { msg = "SSH auth/connect failed" }
@@ -467,23 +465,23 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
       health_url := conn.endpoint
       if !strings.ends_with(health_url, "/api/health") {
         if strings.ends_with(health_url, "/") {
-          health_url = strings.format(arena, "{}api/health", health_url)
+          health_url = strings.format("{}api/health", health_url)
         } else {
-          health_url = strings.format(arena, "{}/api/health", health_url)
+          health_url = strings.format("{}/api/health", health_url)
         }
       }
       pool := http.ClientPool{ timeout_ns: 4 * time.Second }
       defer http.pool_close(&pool)
       empty_h: []http.Header
-      resp := http.client_fetch(arena, &pool, health_url, "GET", empty_h, "", 2) catch err {
+      resp := http.client_fetch(&pool, health_url, "GET", empty_h, "", 2) catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "peer unreachable: {}", err), latency_ms: dt }
+        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("peer unreachable: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       if resp.status >= 200 && resp.status < 300 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format(arena, "duet peer online ({}ms)", dt), latency_ms: dt }
+        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("duet peer online ({}ms)", dt), latency_ms: dt }
       }
-      return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format(arena, "HTTP {}", resp.status), latency_ms: dt }
+      return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("HTTP {}", resp.status), latency_ms: dt }
     }
     return ConnectionTestResponse{ ok: false, status: "error", detail: "no SSH target or peer URL", latency_ms: 0 }
   }
@@ -495,30 +493,30 @@ fn probe_connection_live(arena: *mem.Arena, conn: *const ConnectionRecord) Conne
   return ConnectionTestResponse{ ok: false, status: "error", detail: "webhook URL must start with http:// or https://", latency_ms: 0 }
 }
 
-fn marshal_json_str(arena: *mem.Arena, s: str, fallback: str) str {
-  res := json.marshal<str>(arena, s) catch ""
+fn marshal_json_str(s: str, fallback: str) str in region {
+  res := json.marshal<str>(s) catch ""
   if res.len == 0 { return fallback }
   return res
 }
 
-fn resolve_duet_binary_path(arena: *mem.Arena) str {
+fn resolve_duet_binary_path() str in region {
   // Prefer the built duet binary inside the repo or on PATH
-  cwd := cu_resolve_abs_cwd(arena)
+  cwd := cu_resolve_abs_cwd()
   if cwd.len > 0 {
-    cand := strings.format(arena, "{}/build/duet", trim_trailing_slash(cwd))
+    cand := strings.format("{}/build/duet", trim_trailing_slash(cwd))
     if fs.exists(cand) { return cand }
   }
   if fs.exists("build/duet") { return "build/duet" }
-  found := process.find_executable(arena, "duet") catch ""
+  found := process.find_executable("duet") catch ""
   if found.len > 0 { return found }
   return ""
 }
 
 // Writes built-in Duet Host MCP server + enabled user MCP connections to `.duet/mcp-runtime.json`
 // so CLI agents (e.g. Claude `--mcp-config`) automatically get native `duet` tools.
-fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
-  conns := list_connections(eng, arena)
-  duet_bin := resolve_duet_binary_path(arena)
+fn write_runtime_mcp_config(eng: *Engine) str in region {
+  conns := list_connections(eng)
+  duet_bin := resolve_duet_binary_path()
   mcp_count: usize = 0
   if duet_bin.len > 0 { mcp_count += 1 }
   for c in conns {
@@ -527,24 +525,24 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
   if mcp_count == 0 { return "" }
 
   fs.make_directory_all(".duet") catch {}
-  b := strings.make_builder(arena, 1024)
+  b := strings.make_builder(1024)
   strings.push(&b, `{"mcpServers":{`)
   first := true
   if duet_bin.len > 0 {
     first = false
     strings.push(&b, `"duet":{"command":`)
-    strings.push(&b, marshal_json_str(arena, duet_bin, `"duet"`))
+    strings.push(&b, marshal_json_str(duet_bin, `"duet"`))
     strings.push(&b, `,"args":["mcp"]}`)
   }
   for c in conns {
     if !c.enabled || c.kind != "mcp" { continue }
     if !first { strings.push(&b, ",") }
     first = false
-    name_json := marshal_json_str(arena, c.name, `"mcp"`)
+    name_json := marshal_json_str(c.name, `"mcp"`)
     strings.push(&b, name_json)
     strings.push(&b, ":")
     if c.command.len > 0 {
-      cmd_json := marshal_json_str(arena, c.command, `""`)
+      cmd_json := marshal_json_str(c.command, `""`)
       strings.push(&b, `{"command":`)
       strings.push(&b, cmd_json)
       strings.push(&b, `,"args":[`)
@@ -560,13 +558,13 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
           tok := c.args[start..ap]
           if !afirst { strings.push(&b, ",") }
           afirst = false
-          tok_json := marshal_json_str(arena, tok, `""`)
+          tok_json := marshal_json_str(tok, `""`)
           strings.push(&b, tok_json)
         }
       }
       strings.push(&b, `]}`)
     } else {
-      url_json := marshal_json_str(arena, c.endpoint, `""`)
+      url_json := marshal_json_str(c.endpoint, `""`)
       strings.push(&b, `{"type":"http","url":`)
       strings.push(&b, url_json)
       strings.push(&b, `}`)
@@ -578,14 +576,14 @@ fn write_runtime_mcp_config(eng: *Engine, arena: *mem.Arena) str {
   return path
 }
 
-fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: str) ProviderConfig!io.IoErr {
+fn find_provider_any(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
   has_cfg := true
-  found := find_provider(&eng.config, id) catch {
+  found := eng_find_provider(eng, id) catch {
     has_cfg = false
     break ProviderConfig{}
   }
   if has_cfg { return found }
-  conns := list_connections(eng, arena)
+  conns := list_connections(eng)
   for c in conns {
     if !c.enabled || c.kind != "provider" { continue }
     if c.id == id || c.name == id {
@@ -609,15 +607,16 @@ fn find_provider_any(eng: *Engine, arena: *mem.Arena, id: str) ProviderConfig!io
   fail .NotFound
 }
 
-fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
-  base := detect_providers(arena, &eng.config)
-  conns := list_connections(eng, arena)
+fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
+  cfg := eng_config_clone(eng)
+  base := detect_providers(&cfg)
+  conns := list_connections(eng)
   extra_cnt: usize = 0
   for c in conns {
     if c.enabled && c.kind == "provider" { extra_cnt += 1 }
   }
   if extra_cnt == 0 { return base }
-  out := mem.push_array<ProviderStatus>(arena, base.len + extra_cnt)
+  out := #alloc([]ProviderStatus, base.len + extra_cnt)
   idx: usize = 0
   for b in base {
     out[idx] = b
@@ -646,7 +645,7 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
       available: avail,
       detail: det,
       auth_status: auth_st,
-      login_cmd: provider_login_cmd(arena, pkind, "", c.command),
+      login_cmd: provider_login_cmd(pkind, "", c.command),
     }
     idx += 1
   }
@@ -654,14 +653,14 @@ fn detect_all_providers_uncached(eng: *Engine, arena: *mem.Arena) []ProviderStat
 }
 
 // Refresh provider detection cache (called on boot and periodically by the background scheduler).
-fn refresh_providers_cache(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
-  fresh := detect_all_providers_uncached(eng, arena)
+fn refresh_providers_cache(eng: *Engine) []ProviderStatus in region {
+  fresh := detect_all_providers_uncached(eng)
   sync.lock(&eng.providers_lock)
-  if eng.providers_cache_arena != nil {
-    mem.arena_reset(eng.providers_cache_arena)
-    encoded: str = json.marshal<[]ProviderStatus>(eng.providers_cache_arena, fresh) catch ""
+  #clear(&eng.providers_cache.mem)
+  in eng.providers_cache.mem {
+    encoded: str = json.marshal<[]ProviderStatus>(fresh) catch ""
     if encoded.len > 0 {
-      eng.providers_cache_json = encoded
+      eng.providers_cache.json = encoded
       eng.providers_cache_at = unix_ms()
     }
   }
@@ -671,31 +670,31 @@ fn refresh_providers_cache(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
 }
 
 // Stale-while-revalidate provider cache: HTTP requests return in <0.1ms and never block 300ms on subprocess probes.
-fn detect_all_providers(eng: *Engine, arena: *mem.Arena) []ProviderStatus {
+fn detect_all_providers(eng: *Engine) []ProviderStatus in region {
   sync.lock(&eng.providers_lock)
-  if eng.providers_cache_json.len > 0 {
-    cached := strings.clone(arena, eng.providers_cache_json)
+  if eng.providers_cache.json.len > 0 {
+    cached := #clone(eng.providers_cache.json)
     sync.unlock(&eng.providers_lock)
-    parsed := json.unmarshal<[]ProviderStatus>(arena, cached) catch {
-      return refresh_providers_cache(eng, arena)
+    parsed := json.unmarshal<[]ProviderStatus>(cached) catch {
+      return refresh_providers_cache(eng)
     }
     return parsed
   }
   sync.unlock(&eng.providers_lock)
-  return refresh_providers_cache(eng, arena)
+  return refresh_providers_cache(eng)
 }
 
-fn get_providers_cached_json(eng: *Engine, arena: *mem.Arena) str {
+fn get_providers_cached_json(eng: *Engine) str in region {
   sync.lock(&eng.providers_lock)
-  if eng.providers_cache_json.len > 0 {
-    cached := strings.clone(arena, eng.providers_cache_json)
+  if eng.providers_cache.json.len > 0 {
+    cached := #clone(eng.providers_cache.json)
     sync.unlock(&eng.providers_lock)
     return cached
   }
   sync.unlock(&eng.providers_lock)
-  _ = refresh_providers_cache(eng, arena)
+  _ = refresh_providers_cache(eng)
   sync.lock(&eng.providers_lock)
-  out := strings.clone(arena, eng.providers_cache_json)
+  out := #clone(eng.providers_cache.json)
   sync.unlock(&eng.providers_lock)
   return out
 }
@@ -734,57 +733,57 @@ fn count_non_empty_lines(raw: str) usize {
   return cnt
 }
 
-fn get_vcs_ship_status(arena: *mem.Arena, cwd: str) VcsShipStatusResponse {
+fn get_vcs_ship_status(cwd: str) VcsShipStatusResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   empty_checks: []VcsShipCheck
   res := VcsShipStatusResponse{ checks: empty_checks }
 
-  jj_root := detect_jj_root(arena, dir)
+  jj_root := detect_jj_root(dir)
   if jj_root.len > 0 {
     res.is_repo = true
     res.vcs_kind = "jj"
     ch_args: [6]str = ["log", "--no-graph", "-r", "@", "-T", `change_id.short(8) ++ " " ++ bookmarks`]
-    res.branch = first_line_trimmed(run_jj_capture(arena, dir, ch_args[..]))
+    res.branch = first_line_trimmed(run_jj_capture(dir, ch_args[..]))
     if res.branch.len == 0 { res.branch = "@" }
     st_args: [2]str = ["diff", "--summary"]
-    st_out := run_jj_capture(arena, dir, st_args[..])
+    st_out := run_jj_capture(dir, st_args[..])
     res.changed_count = count_non_empty_lines(st_out)
     res.has_changes = res.changed_count > 0
     stat_args: [2]str = ["diff", "--stat"]
-    res.diff_stat = strings.trim(run_jj_capture(arena, dir, stat_args[..]))
+    res.diff_stat = strings.trim(run_jj_capture(dir, stat_args[..]))
   } else {
     g_chk: [2]str = ["rev-parse", "--is-inside-work-tree"]
-    if strings.trim(run_git_capture(arena, dir, g_chk[..])) == "true" {
+    if strings.trim(run_git_capture(dir, g_chk[..])) == "true" {
       res.is_repo = true
       res.vcs_kind = "git"
       br_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
-      res.branch = first_line_trimmed(run_git_capture(arena, dir, br_args[..]))
+      res.branch = first_line_trimmed(run_git_capture(dir, br_args[..]))
       st_args: [2]str = ["status", "--porcelain"]
-      st_out := run_git_capture(arena, dir, st_args[..])
+      st_out := run_git_capture(dir, st_args[..])
       res.changed_count = count_non_empty_lines(st_out)
       res.has_changes = res.changed_count > 0
       stat_args: [2]str = ["diff", "--stat"]
-      res.diff_stat = strings.trim(run_git_capture(arena, dir, stat_args[..]))
+      res.diff_stat = strings.trim(run_git_capture(dir, stat_args[..]))
     }
   }
 
   if !res.is_repo { return res }
 
   // Best-effort live PR + CI check status via `gh pr view`
-  gh_bin := process.find_executable(arena, "gh") catch ""
+  gh_bin := process.find_executable("gh") catch ""
   if gh_bin.len > 0 {
     argv: [5]str = [gh_bin, "pr", "view", "--json", "number,title,url,state,statusCheckRollup"]
-    cap := run_lab_cmd(arena, gh_bin, argv[..], dir) catch { return res }
+    cap := run_lab_cmd(gh_bin, argv[..], dir) catch { return res }
     if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-      parsed := json.unmarshal<GhPrViewJson>(arena, cap.output) catch { return res }
+      parsed := json.unmarshal<GhPrViewJson>(cap.output) catch { return res }
       if parsed.number > 0 {
-        res.pr_number = strings.format_i64(arena, parsed.number)
+        res.pr_number = strings.format_i64(parsed.number)
         res.pr_title = parsed.title
         res.pr_url = parsed.url
         res.pr_state = parsed.state
         if parsed.statusCheckRollup.len > 0 {
-          chk_out := mem.push_array<VcsShipCheck>(arena, parsed.statusCheckRollup.len)
+          chk_out := #alloc([]VcsShipCheck, parsed.statusCheckRollup.len)
           for item, i in parsed.statusCheckRollup {
             cname := item.name
             if cname.len == 0 { cname = item.context }
@@ -804,17 +803,17 @@ fn get_vcs_ship_status(arena: *mem.Arena, cwd: str) VcsShipStatusResponse {
   return res
 }
 
-fn run_vcs_commit(arena: *mem.Arena, cwd: str, message: str) VcsCommitResponse {
+fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   msg := strings.trim(message)
   if msg.len == 0 { return VcsCommitResponse{ ok: false, error: "Commit message is required" } }
 
-  jj_root := detect_jj_root(arena, dir)
+  jj_root := detect_jj_root(dir)
   if jj_root.len > 0 {
     d_args: [3]str = ["describe", "-m", msg]
-    cap := run_jj_raw(arena, dir, d_args[..]) catch err {
-      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: strings.format(arena, "jj describe failed: {}", err) }
+    cap := run_jj_raw(dir, d_args[..]) catch err {
+      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: strings.format("jj describe failed: {}", err) }
     }
     if cap.exit.code != 0 {
       err_s := strings.trim(cap.errors)
@@ -822,22 +821,22 @@ fn run_vcs_commit(arena: *mem.Arena, cwd: str, message: str) VcsCommitResponse {
       return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: err_s }
     }
     n_args: [1]str = ["new"]
-    _ = run_jj_raw(arena, dir, n_args[..]) catch { break CmdCaptured{} }
+    _ = run_jj_raw(dir, n_args[..]) catch { break CmdCaptured{} }
     out := strings.trim(cap.errors)
     if out.len == 0 { out = "Described change and started new working copy." }
     return VcsCommitResponse{ ok: true, vcs_kind: "jj", output: out }
   }
 
-  git_bin := process.find_executable(arena, "git") catch ""
+  git_bin := process.find_executable("git") catch ""
   if git_bin.len == 0 {
     return VcsCommitResponse{ ok: false, vcs_kind: "git", error: "git not found on PATH" }
   }
   add_argv: [3]str = [git_bin, "add", "-A"]
-  _ = run_lab_cmd(arena, git_bin, add_argv[..], dir) catch { break CmdCaptured{} }
+  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch { break CmdCaptured{} }
 
   cm_argv: [4]str = [git_bin, "commit", "-m", msg]
-  cap := run_lab_cmd(arena, git_bin, cm_argv[..], dir) catch err {
-    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: strings.format(arena, "git commit failed: {}", err) }
+  cap := run_lab_cmd(git_bin, cm_argv[..], dir) catch err {
+    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: strings.format("git commit failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
@@ -849,12 +848,12 @@ fn run_vcs_commit(arena: *mem.Arena, cwd: str, message: str) VcsCommitResponse {
   return VcsCommitResponse{ ok: true, vcs_kind: "git", output: out }
 }
 
-fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCreateResponse {
+fn run_vcs_pr_create(req: *const VcsPrCreateRequest) VcsPrCreateResponse in region {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   title := strings.trim(req.title)
   if title.len == 0 { return VcsPrCreateResponse{ ok: false, error: "PR title is required" } }
-  gh_bin := process.find_executable(arena, "gh") catch ""
+  gh_bin := process.find_executable("gh") catch ""
   if gh_bin.len == 0 {
     return VcsPrCreateResponse{ ok: false, error: "GitHub CLI (gh) not found on PATH" }
   }
@@ -886,8 +885,8 @@ fn run_vcs_pr_create(arena: *mem.Arena, req: *const VcsPrCreateRequest) VcsPrCre
     n += 1
   }
 
-  cap := run_lab_cmd(arena, gh_bin, argv[..n], dir) catch err {
-    return VcsPrCreateResponse{ ok: false, error: strings.format(arena, "gh pr create failed: {}", err) }
+  cap := run_lab_cmd(gh_bin, argv[..n], dir) catch err {
+    return VcsPrCreateResponse{ ok: false, error: strings.format("gh pr create failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
@@ -919,9 +918,9 @@ struct RemoteRunCreatedResp {
   run_id: str,
 }
 
-fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, conn: *const ConnectionRecord) HandoffRunResponse {
-  steps := get_run_steps(eng, arena, run.id)
-  b := strings.make_builder(arena, 2048)
+fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const ConnectionRecord) HandoffRunResponse in region {
+  steps := get_run_steps(eng, run.id)
+  b := strings.make_builder(2048)
   strings.push(&b, "Continue this handed-off thread from local duet:\n\n")
   if run.title.len > 0 {
     strings.push(&b, "Title: ")
@@ -948,63 +947,63 @@ fn handoff_run_to_remote(eng: *Engine, arena: *mem.Arena, run: *const RunRecord,
   if conn.endpoint.len > 0 {
     base := strings.trim(conn.endpoint)
     if strings.ends_with(base, "/") { base = base[..base.len - 1] }
-    post_url := strings.format(arena, "{}/api/runs", base)
+    post_url := strings.format("{}/api/runs", base)
     cwd_val := conn.scope
     if cwd_val.len == 0 || cwd_val == "global" { cwd_val = "." }
     payload := CreateRunRequest{
       workspace: run.workspace,
       workflow: "quick",
       prompt: handoff_prompt,
-      provider: eng.config.default_provider,
+      provider: eng_default_provider(eng),
       model: "",
       cwd: cwd_val,
       effort: run.effort,
       mode: run.interaction_mode,
     }
-    body := json.marshal<CreateRunRequest>(arena, payload) catch ""
+    body := json.marshal<CreateRunRequest>(payload) catch ""
     hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 10 * time.Second }
     defer http.pool_close(&pool)
-    resp := http.client_fetch(arena, &pool, post_url, "POST", hdrs[..], body, 2) catch err {
+    resp := http.client_fetch(&pool, post_url, "POST", hdrs[..], body, 2) catch err {
       return HandoffRunResponse{
         ok: false,
         mode: "peer",
-        error: strings.format(arena, "Remote peer request failed: {}", err),
+        error: strings.format("Remote peer request failed: {}", err),
       }
     }
     if resp.status < 200 || resp.status >= 300 {
       return HandoffRunResponse{
         ok: false,
         mode: "peer",
-        error: strings.format(arena, "Remote peer returned HTTP {}", resp.status),
+        error: strings.format("Remote peer returned HTTP {}", resp.status),
       }
     }
-    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(arena, resp.body) catch {
+    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(resp.body) catch {
       break RemoteRunCreatedResp{}
     }
     rem_id := parsed.run.id
     if rem_id.len == 0 { rem_id = parsed.run_id }
-    emit_event(eng, run.id, "", "info", strings.format(arena, "Handed off thread to remote peer {} ({})", conn.name, base))
+    emit_event(eng, run.id, "", "info", strings.format("Handed off thread to remote peer {} ({})", conn.name, base))
     return HandoffRunResponse{
       ok: true,
       mode: "peer",
       remote_run_id: rem_id,
       remote_url: base,
-      detail: strings.format(arena, "Dispatched to {} ({})", conn.name, base),
+      detail: strings.format("Dispatched to {} ({})", conn.name, base),
     }
   }
 
   if conn.target.len > 0 {
     rem_cwd := conn.scope
     if rem_cwd.len == 0 || rem_cwd == "global" { rem_cwd = "~" }
-    emit_event(eng, run.id, "", "info", strings.format(arena, "Opened SSH handoff to {} ({})", conn.name, conn.target))
+    emit_event(eng, run.id, "", "info", strings.format("Opened SSH handoff to {} ({})", conn.name, conn.target))
     return HandoffRunResponse{
       ok: true,
       mode: "ssh",
       ssh_target: conn.target,
       ssh_cwd: rem_cwd,
-      ssh_cmd: strings.format(arena, "cd {} && pwd", rem_cwd),
-      detail: strings.format(arena, "Opening interactive SSH handoff on {} ({})", conn.name, conn.target),
+      ssh_cmd: strings.format("cd {} && pwd", rem_cwd),
+      detail: strings.format("Opening interactive SSH handoff on {} ({})", conn.name, conn.target),
     }
   }
 

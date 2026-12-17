@@ -1,105 +1,102 @@
 use "heap/strings"
 use "heap/encoding/json"
-use "heap/mem"
 use "std/sync"
 use "std/testing"
 use "std/time"
 
 fn test_render_template() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  steps: [1]StepRecord = [
-    StepRecord{ step_id: "plan", output: "Step A then Step B" },
-  ]
-  rendered := render_template(
-    arena,
-    "Goal: {{input}} | Plan: {{steps.plan.output}}",
-    "ship duet",
-    steps[..],
-  )
-  testing.expect(rendered == "Goal: ship duet | Plan: Step A then Step B", "rendered template mismatch")
+    steps: [1]StepRecord = [
+      StepRecord{ step_id: "plan", output: "Step A then Step B" },
+    ]
+    rendered := render_template(
+      "Goal: {{input}} | Plan: {{steps.plan.output}}",
+      "ship duet",
+      steps[..],
+    )
+    testing.expect(rendered == "Goal: ship duet | Plan: Step A then Step B", "rendered template mismatch")
+  }
 }
 
 fn test_load_config_and_workflows() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  cfg := load_config(arena, "duet.dcf", "schemas/providers.schema.dcf") catch {
-    testing.expect(false, "failed to load duet.dcf")
-    return
-  }
-  testing.expect(cfg.default_provider.len > 0, "default provider should be set")
-  testing.expect(cfg.providers.len >= 4, "expected at least 4 providers")
+    cfg := load_config("duet.dcf", "schemas/providers.schema.dcf") catch {
+      testing.expect(false, "failed to load duet.dcf")
+      return
+    }
+    testing.expect(cfg.default_provider.len > 0, "default provider should be set")
+    testing.expect(cfg.providers.len >= 4, "expected at least 4 providers")
 
-  wfs := list_workflows(arena, cfg.workflows_dir, "schemas/workflow.schema.dcf")
-  testing.expect(wfs.len >= 3, "expected at least 3 workflows")
-  for item in wfs {
-    testing.expect(item.valid, "workflow should validate against schema")
+    wfs := list_workflows(cfg.workflows_dir, "schemas/workflow.schema.dcf")
+    testing.expect(wfs.len >= 3, "expected at least 3 workflows")
+    for item in wfs {
+      testing.expect(item.valid, "workflow should validate against schema")
+    }
   }
 }
 
 fn test_semver_extraction_and_compare() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  v1 := extract_semver(arena, "2.1.341 (Claude Code)")
-  v2 := extract_semver(arena, "codex-cli 0.175.0")
-  v3 := extract_semver(arena, "jj 0.48.0-7c41378fabc3")
-  testing.expect(v1 == "2.1.341", "claude semver mismatch")
-  testing.expect(v2 == "0.175.0", "codex semver mismatch")
-  testing.expect(v3 == "0.48.0", "jj semver mismatch")
+    v1 := extract_semver("2.1.341 (Claude Code)")
+    v2 := extract_semver("codex-cli 0.175.0")
+    v3 := extract_semver("jj 0.48.0-7c41378fabc3")
+    testing.expect(v1 == "2.1.341", "claude semver mismatch")
+    testing.expect(v2 == "0.175.0", "codex semver mismatch")
+    testing.expect(v3 == "0.48.0", "jj semver mismatch")
 
-  testing.expect(is_semver_older("0.47.9", "0.48.0"), "0.47.9 should be older than 0.48.0")
-  testing.expect(!is_semver_older("2.1.341", "2.1.341"), "equal versions should not be older")
-  testing.expect(!is_semver_older("2.2.0", "2.1.9"), "2.2.0 should not be older than 2.1.9")
+    testing.expect(is_semver_older("0.47.9", "0.48.0"), "0.47.9 should be older than 0.48.0")
+    testing.expect(!is_semver_older("2.1.341", "2.1.341"), "equal versions should not be older")
+    testing.expect(!is_semver_older("2.2.0", "2.1.9"), "2.2.0 should not be older than 2.1.9")
+  }
 }
 
 fn test_rate_limit_detection_and_reset_parsing() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  now: i64 = 1000000
-  hit1 := detect_rate_limit(arena, "Error: You have hit your usage limit. Try again in 12 minutes.", now)
-  testing.expect(hit1.limited, "should detect usage limit")
-  testing.expect(hit1.resume_at == now + 12 * 60 * 1000, "should parse 12 minutes reset")
+    now: i64 = 1000000
+    hit1 := detect_rate_limit("Error: You have hit your usage limit. Try again in 12 minutes.", now)
+    testing.expect(hit1.limited, "should detect usage limit")
+    testing.expect(hit1.resume_at == now + 12 * 60 * 1000, "should parse 12 minutes reset")
 
-  hit2 := detect_rate_limit(arena, "HTTP 429 Too Many Requests — resets in 45 seconds", now)
-  testing.expect(hit2.limited, "should detect HTTP 429")
-  testing.expect(hit2.resume_at == now + 45 * 1000, "should parse 45 seconds reset")
+    hit2 := detect_rate_limit("HTTP 429 Too Many Requests — resets in 45 seconds", now)
+    testing.expect(hit2.limited, "should detect HTTP 429")
+    testing.expect(hit2.resume_at == now + 45 * 1000, "should parse 45 seconds reset")
 
-  hit3 := detect_rate_limit(arena, "Syntax error: unexpected token on line 4", now)
-  testing.expect(!hit3.limited, "normal syntax error must not trigger rate limit")
+    hit3 := detect_rate_limit("Syntax error: unexpected token on line 4", now)
+    testing.expect(!hit3.limited, "normal syntax error must not trigger rate limit")
+  }
 }
 
 fn test_auto_title_and_search_snippet() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  t1 := derive_auto_title(arena, "<side_chat>ctx</side_chat>\nRefactor auth middleware\nmore details", "quick")
-  testing.expect(t1 == "Refactor auth middleware", "should strip side_chat wrapper and take first line")
+    t1 := derive_auto_title("<side_chat>ctx</side_chat>\nRefactor auth middleware\nmore details", "quick")
+    testing.expect(t1 == "Refactor auth middleware", "should strip side_chat wrapper and take first line")
 
-  t2 := derive_auto_title(
-    arena,
-    `[Attached image "ui.png" saved at: /tmp/u.png]
+    t2 := derive_auto_title(
+      `[Attached image "ui.png" saved at: /tmp/u.png]
 
-<file path="a.ts">
-const x = 1
-</file>
+  <file path="a.ts">
+  const x = 1
+  </file>
 
-Fix button alignment`,
-    "quick",
-  )
-  testing.expect(t2 == "Fix button alignment", "should strip attachments and file blocks from auto-title")
+  Fix button alignment`,
+      "quick",
+    )
+    testing.expect(t2 == "Fix button alignment", "should strip attachments and file blocks from auto-title")
 
-  snip := make_snippet(arena, "Added settle flow and SQLite search across transcripts cleanly.", "sqlite")
-  testing.expect(strings.contains(snip, "SQLite"), "snippet should contain matched term")
+    snip := make_snippet("Added settle flow and SQLite search across transcripts cleanly.", "sqlite")
+    testing.expect(strings.contains(snip, "SQLite"), "snippet should contain matched term")
 
-  lines := count_non_empty_lines("M a.ts\n\nA b.ts\n")
-  testing.expect(lines == 2, "should count exactly 2 non-empty lines")
+    lines := count_non_empty_lines("M a.ts\n\nA b.ts\n")
+    testing.expect(lines == 2, "should count exactly 2 non-empty lines")
 
-  decoded := decode_base64(arena, "data:application/json;base64,eyJzZXJ2aWNlIjoiZHVldCIsIm9rIjp0cnVlfQ==")
-  testing.expect(strings.from_bytes(decoded) == `{"service":"duet","ok":true}`, "base64 decode mismatch")
+    decoded := decode_base64("data:application/json;base64,eyJzZXJ2aWNlIjoiZHVldCIsIm9rIjp0cnVlfQ==")
+    testing.expect(strings.from_bytes(decoded) == `{"service":"duet","ok":true}`, "base64 decode mismatch")
+  }
 }
 
 fn test_run_failed_recovery_on_steer() {
@@ -123,568 +120,567 @@ fn test_run_failed_recovery_on_steer() {
 }
 
 fn test_import_parsers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  ts := parse_iso_ms("2026-12-13T17:27:00.123Z")
-  testing.expect(ts > 1700000000000, "ISO timestamp should parse to valid Unix ms")
+    ts := parse_iso_ms("2026-12-13T17:27:00.123Z")
+    testing.expect(ts > 1700000000000, "ISO timestamp should parse to valid Unix ms")
 
-  md := "## User\nHow do I run tests?\n## Assistant\nRun `just test`.\n## User\nThanks!\n## Assistant\nYou're welcome."
-  turns := parse_markdown_transcript_turns(arena, md, "claude")
-  testing.expect(turns.len == 2, "markdown parser should extract 2 turns")
-  testing.expect(turns[0].user_text == "How do I run tests?", "turn 0 user mismatch")
-  testing.expect(turns[0].assistant_text == "Run `just test`.", "turn 0 assistant mismatch")
-  testing.expect(turns[1].user_text == "Thanks!", "turn 1 user mismatch")
+    md := "## User\nHow do I run tests?\n## Assistant\nRun `just test`.\n## User\nThanks!\n## Assistant\nYou're welcome."
+    turns := parse_markdown_transcript_turns(md, "claude")
+    testing.expect(turns.len == 2, "markdown parser should extract 2 turns")
+    testing.expect(turns[0].user_text == "How do I run tests?", "turn 0 user mismatch")
+    testing.expect(turns[0].assistant_text == "Run `just test`.", "turn 0 assistant mismatch")
+    testing.expect(turns[1].user_text == "Thanks!", "turn 1 user mismatch")
 
-  cleaned := strip_jsonc_line_comments(arena, "{\n  // comment\n  \"mcp\": {}\n}")
-  testing.expect(!strings.contains(cleaned, "// comment"), "JSONC line comments should be stripped")
+    cleaned := strip_jsonc_line_comments("{\n  // comment\n  \"mcp\": {}\n}")
+    testing.expect(!strings.contains(cleaned, "// comment"), "JSONC line comments should be stripped")
 
-  res_sid := parse_t3_resume_session_id(
-    arena,
-    `{"threadId":"t1","resume":"sess-abc-123"}`,
-    "fallback",
-  )
-  testing.expect(res_sid == "sess-abc-123", "T3 resume cursor should prefer resume field")
+    res_sid := parse_t3_resume_session_id(
+      `{"threadId":"t1","resume":"sess-abc-123"}`,
+      "fallback",
+    )
+    testing.expect(res_sid == "sess-abc-123", "T3 resume cursor should prefer resume field")
+  }
 }
 
 fn test_connect_pairing_helpers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  code := generate_pairing_code(arena)
-  testing.expect(code.len == 9 && code[4] == '-', "pairing code should have XXXX-XXXX format")
+    code := generate_pairing_code()
+    testing.expect(code.len == 9 && code[4] == '-', "pairing code should have XXXX-XXXX format")
 
-  tok := generate_random_hex(arena, 32)
-  testing.expect(tok.len == 64, "32 random bytes should encode to 64 hex chars")
+    tok := generate_random_hex(32)
+    testing.expect(tok.len == 64, "32 random bytes should encode to 64 hex chars")
 
-  net_info := ConnectNetworkInfo{
-    host_name: "arch-desktop",
-    tailscale_online: true,
-    tailscale_ip: "100.117.224.103",
-    tailscale_dns: "arch-desktop.tail.ts.net",
-    lan_ip: "172.16.1.113",
+    net_info := ConnectNetworkInfo{
+      host_name: "arch-desktop",
+      tailscale_online: true,
+      tailscale_ip: "100.117.224.103",
+      tailscale_dns: "arch-desktop.tail.ts.net",
+      lan_ip: "172.16.1.113",
+    }
+    urls := build_connect_urls(&net_info, 4321, "")
+    testing.expect(urls.len == 3, "should build tailscale IP, MagicDNS, and LAN URLs")
+    testing.expect(urls[0] == "http://100.117.224.103:4321", "Tailscale IP should be prioritized first")
+
+    pairing := build_active_pairing("arch-desktop", urls, code, 1800000000000)
+    testing.expect(strings.contains(pairing.qr_payload, code), "QR payload should include pairing code")
+    testing.expect(strings.contains(pairing.qr_payload, "100.117.224.103:4321"), "QR payload should include Tailscale URL")
   }
-  urls := build_connect_urls(arena, &net_info, 4321, "")
-  testing.expect(urls.len == 3, "should build tailscale IP, MagicDNS, and LAN URLs")
-  testing.expect(urls[0] == "http://100.117.224.103:4321", "Tailscale IP should be prioritized first")
-
-  pairing := build_active_pairing(arena, "arch-desktop", urls, code, 1800000000000)
-  testing.expect(strings.contains(pairing.qr_payload, code), "QR payload should include pairing code")
-  testing.expect(strings.contains(pairing.qr_payload, "100.117.224.103:4321"), "QR payload should include Tailscale URL")
 }
 
 fn test_duet_host_system_prompt() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  def_p := build_duet_host_prompt(arena, "default", "/home/mdray/17robots/duet", "git", "deck run check && deck run test", false)
-  testing.expect(strings.contains(def_p, "Interaction Mode: Default"), "default prompt should state default mode")
-  testing.expect(strings.contains(def_p, "deck run check && deck run test"), "default prompt should include verify command")
-  testing.expect(strings.contains(def_p, "duet delegate"), "top-level prompt should include delegation hint")
+    def_p := build_duet_host_prompt("default", "/home/mdray/17robots/duet", "git", "deck run check && deck run test", false)
+    testing.expect(strings.contains(def_p, "Interaction Mode: Default"), "default prompt should state default mode")
+    testing.expect(strings.contains(def_p, "deck run check && deck run test"), "default prompt should include verify command")
+    testing.expect(strings.contains(def_p, "duet delegate"), "top-level prompt should include delegation hint")
 
-  sub_p := build_duet_host_prompt(arena, "plan", "/repo", "jj", "", true)
-  testing.expect(strings.contains(sub_p, "Interaction Mode: Plan"), "plan prompt should state plan mode")
-  testing.expect(!strings.contains(sub_p, "duet delegate"), "subagent prompt should not tell subagent to spawn subagents")
+    sub_p := build_duet_host_prompt("plan", "/repo", "jj", "", true)
+    testing.expect(strings.contains(sub_p, "Interaction Mode: Plan"), "plan prompt should state plan mode")
+    testing.expect(!strings.contains(sub_p, "duet delegate"), "subagent prompt should not tell subagent to spawn subagents")
+  }
 }
 
 fn test_mcp_manifest_and_json_helpers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  manifest := mcp_tools_manifest(arena)
-  testing.expect(strings.contains(manifest, `"ask_question"`), "manifest should expose ask_question")
-  testing.expect(strings.contains(manifest, `"request_secret"`), "manifest should expose request_secret")
-  testing.expect(strings.contains(manifest, `"html_preview"`), "manifest should expose html_preview")
-  testing.expect(strings.contains(manifest, `"html_render"`), "manifest should expose html_render")
-  testing.expect(strings.contains(manifest, `"update_tasks"`), "manifest should expose update_tasks")
-  testing.expect(strings.contains(manifest, `"preview_snapshot"`), "manifest should expose preview_snapshot")
+    manifest := mcp_tools_manifest()
+    testing.expect(strings.contains(manifest, `"ask_question"`), "manifest should expose ask_question")
+    testing.expect(strings.contains(manifest, `"request_secret"`), "manifest should expose request_secret")
+    testing.expect(strings.contains(manifest, `"html_preview"`), "manifest should expose html_preview")
+    testing.expect(strings.contains(manifest, `"html_render"`), "manifest should expose html_render")
+    testing.expect(strings.contains(manifest, `"update_tasks"`), "manifest should expose update_tasks")
+    testing.expect(strings.contains(manifest, `"preview_snapshot"`), "manifest should expose preview_snapshot")
 
-  root := json.parse(arena, `{"flag":true,"off":false,"num":42,"str":"hi"}`) catch nil
-  testing.expect(root != nil, "sample JSON should parse")
-  testing.expect(json_value_to_string(arena, json.object_get(root, "flag")) == "true", "bool true should serialize to 'true'")
-  testing.expect(json_value_to_string(arena, json.object_get(root, "off")) == "false", "bool false should serialize to 'false'")
-  testing.expect(json_value_to_string(arena, json.object_get(root, "num")) == "42", "number should serialize cleanly")
-  testing.expect(json_value_to_string(arena, json.object_get(root, "str")) == `"hi"`, "string should JSON-serialize cleanly")
+    root := json.parse(`{"flag":true,"off":false,"num":42,"str":"hi"}`) catch nil
+    testing.expect(root != nil, "sample JSON should parse")
+    testing.expect(json_value_to_string(json.object_get(root, "flag")) == "true", "bool true should serialize to 'true'")
+    testing.expect(json_value_to_string(json.object_get(root, "off")) == "false", "bool false should serialize to 'false'")
+    testing.expect(json_value_to_string(json.object_get(root, "num")) == "42", "number should serialize cleanly")
+    testing.expect(json_value_to_string(json.object_get(root, "str")) == `"hi"`, "string should JSON-serialize cleanly")
+  }
 }
 
 fn test_relay_base64_roundtrip() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  sample := `{"service":"duet","relay":true,"msg":"hello world!"}`
-  b64 := encode_base64(arena, sample)
-  testing.expect(b64.len > 0, "base64 encode should produce output")
-  back := decode_base64(arena, b64)
-  testing.expect(strings.from_bytes(back) == sample, "base64 roundtrip mismatch")
+    sample := `{"service":"duet","relay":true,"msg":"hello world!"}`
+    b64 := encode_base64(sample)
+    testing.expect(b64.len > 0, "base64 encode should produce output")
+    back := decode_base64(b64)
+    testing.expect(strings.from_bytes(back) == sample, "base64 roundtrip mismatch")
+  }
 }
 
 fn test_store_prompts_pr_viewed_and_event_windowing() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // 1. Prompt lifecycle & secret redaction
+    req := CreatePromptRequest{
+      step_id: "step-1",
+      title: "API Token",
+      description: "Paste key",
+      spec_json: `{"fields":[{"id":"tok","type":"secret","label":"Token"}]}`,
+      is_secret: true,
+    }
+    created := create_run_prompt_db(eng, "run-test-1", &req)
+    testing.expect(created.id.len > 0 && created.status == "pending", "prompt should be created as pending")
+    testing.expect(has_pending_run_prompts_db(eng, "run-test-1"), "should report pending prompt")
+
+    answered := answer_run_prompt_db(eng, "run-test-1", created.id, "answered", `{"answers":{"tok":"super-secret-value"}}`)
+    testing.expect(answered.status == "answered", "prompt should be marked answered")
+    testing.expect(!strings.contains(answered.response_json, "super-secret-value"), "secret response must be redacted in returned record")
+    testing.expect(!has_pending_run_prompts_db(eng, "run-test-1"), "should have no pending prompts after answer")
+
+    listed := list_run_prompts_db(eng, "run-test-1")
+    testing.expect(listed.len == 1, "should list 1 prompt")
+    testing.expect(!strings.contains(listed[0].response_json, "super-secret-value"), "list_run_prompts_db must redact secret values")
+
+    // 2. PR per-file viewed state
+    set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", true)
+    set_pr_file_viewed_db(eng, "/repo", "42", "src/b.ts", true)
+    v1 := list_pr_viewed_files_db(eng, "/repo", "42")
+    testing.expect(v1.len == 2, "should track 2 viewed PR files")
+    set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", false)
+    v2 := list_pr_viewed_files_db(eng, "/repo", "42")
+    testing.expect(v2.len == 1 && v2[0] == "src/b.ts", "should remove unviewed PR file")
+
+    // 3. get_run_events(after_id=0) returns newest non-chunk events in chronological order
+    emit_event(eng, "run-ev-1", "step-1", "chunk", "tok1")
+    emit_event(eng, "run-ev-1", "step-1", "thought", "t1")
+    emit_event(eng, "run-ev-1", "step-1", "chunk", "tok2")
+    emit_event(eng, "run-ev-1", "step-1", "tool", "read")
+    emit_event(eng, "run-ev-1", "step-1", "html_render", `{"id":"h1"}`)
+    emit_event(eng, "run-ev-1", "step-1", "tasks", `[{"step":"a","status":"completed"}]`)
+    evs := get_run_events(eng, "run-ev-1", 0, 3)
+    testing.expect(evs.len == 3, "should return newest 3 non-chunk events")
+    testing.expect(evs[0].kind == "tool", "oldest of newest-3 window should be tool")
+    testing.expect(evs[1].kind == "html_render", "second should be html_render")
+    testing.expect(evs[2].kind == "tasks", "newest should be tasks")
+
+    // 4. Completing a step prunes its transient 'chunk' rows while preserving structured events
+    update_step_state(eng, "run-ev-1", "step-1", "completed", 1, "final output", "", false, true)
+    after_chunks := get_run_events(eng, "run-ev-1", 1, 20)
+    for e in after_chunks {
+      testing.expect(e.kind != "chunk", "completed step should have all chunk events pruned")
+    }
+    testing.expect(after_chunks.len >= 3, "non-chunk events should remain intact after chunk pruning")
+
+    // 5. Conductor shared blackboard & persistent project memory
+    _ = add_board_note_db(eng, "lead-1", "backend", "file_claim", "Owns auth routes", "server.dyn,store.dyn")
+    _ = add_board_note_db(eng, "lead-1", "conductor", "contract", "JWT header is X-Duet-Token", "")
+    bnotes := list_board_notes_db(eng, "lead-1")
+    testing.expect(bnotes.len == 2, "should list 2 board notes")
+    testing.expect(bnotes[0].topic == "file_claim" && bnotes[0].files == "server.dyn,store.dyn", "should preserve file_claim files")
+
+    _ = upsert_project_memory_db(eng, "duet", "/home/mdray/17robots/duet", "Always run deck run check and avoid backdrop-filter.")
+    mem_r := get_project_memory_db(eng, "duet")
+    testing.expect(strings.contains(mem_r.content, "deck run check"), "project memory should persist and load")
   }
-  defer close_engine(eng)
-
-  // 1. Prompt lifecycle & secret redaction
-  req := CreatePromptRequest{
-    step_id: "step-1",
-    title: "API Token",
-    description: "Paste key",
-    spec_json: `{"fields":[{"id":"tok","type":"secret","label":"Token"}]}`,
-    is_secret: true,
-  }
-  created := create_run_prompt_db(eng, arena, "run-test-1", &req)
-  testing.expect(created.id.len > 0 && created.status == "pending", "prompt should be created as pending")
-  testing.expect(has_pending_run_prompts_db(eng, "run-test-1"), "should report pending prompt")
-
-  answered := answer_run_prompt_db(eng, arena, "run-test-1", created.id, "answered", `{"answers":{"tok":"super-secret-value"}}`)
-  testing.expect(answered.status == "answered", "prompt should be marked answered")
-  testing.expect(!strings.contains(answered.response_json, "super-secret-value"), "secret response must be redacted in returned record")
-  testing.expect(!has_pending_run_prompts_db(eng, "run-test-1"), "should have no pending prompts after answer")
-
-  listed := list_run_prompts_db(eng, arena, "run-test-1")
-  testing.expect(listed.len == 1, "should list 1 prompt")
-  testing.expect(!strings.contains(listed[0].response_json, "super-secret-value"), "list_run_prompts_db must redact secret values")
-
-  // 2. PR per-file viewed state
-  set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", true)
-  set_pr_file_viewed_db(eng, "/repo", "42", "src/b.ts", true)
-  v1 := list_pr_viewed_files_db(eng, arena, "/repo", "42")
-  testing.expect(v1.len == 2, "should track 2 viewed PR files")
-  set_pr_file_viewed_db(eng, "/repo", "42", "src/a.ts", false)
-  v2 := list_pr_viewed_files_db(eng, arena, "/repo", "42")
-  testing.expect(v2.len == 1 && v2[0] == "src/b.ts", "should remove unviewed PR file")
-
-  // 3. get_run_events(after_id=0) returns newest non-chunk events in chronological order
-  emit_event(eng, "run-ev-1", "step-1", "chunk", "tok1")
-  emit_event(eng, "run-ev-1", "step-1", "thought", "t1")
-  emit_event(eng, "run-ev-1", "step-1", "chunk", "tok2")
-  emit_event(eng, "run-ev-1", "step-1", "tool", "read")
-  emit_event(eng, "run-ev-1", "step-1", "html_render", `{"id":"h1"}`)
-  emit_event(eng, "run-ev-1", "step-1", "tasks", `[{"step":"a","status":"completed"}]`)
-  evs := get_run_events(eng, arena, "run-ev-1", 0, 3)
-  testing.expect(evs.len == 3, "should return newest 3 non-chunk events")
-  testing.expect(evs[0].kind == "tool", "oldest of newest-3 window should be tool")
-  testing.expect(evs[1].kind == "html_render", "second should be html_render")
-  testing.expect(evs[2].kind == "tasks", "newest should be tasks")
-
-  // 4. Completing a step prunes its transient 'chunk' rows while preserving structured events
-  update_step_state(eng, "run-ev-1", "step-1", "completed", 1, "final output", "", false, true)
-  after_chunks := get_run_events(eng, arena, "run-ev-1", 1, 20)
-  for e in after_chunks {
-    testing.expect(e.kind != "chunk", "completed step should have all chunk events pruned")
-  }
-  testing.expect(after_chunks.len >= 3, "non-chunk events should remain intact after chunk pruning")
-
-  // 5. Conductor shared blackboard & persistent project memory
-  _ = add_board_note_db(eng, arena, "lead-1", "backend", "file_claim", "Owns auth routes", "server.dyn,store.dyn")
-  _ = add_board_note_db(eng, arena, "lead-1", "conductor", "contract", "JWT header is X-Duet-Token", "")
-  bnotes := list_board_notes_db(eng, arena, "lead-1")
-  testing.expect(bnotes.len == 2, "should list 2 board notes")
-  testing.expect(bnotes[0].topic == "file_claim" && bnotes[0].files == "server.dyn,store.dyn", "should preserve file_claim files")
-
-  _ = upsert_project_memory_db(eng, "duet", "/home/mdray/17robots/duet", "Always run deck run check and avoid backdrop-filter.")
-  mem_r := get_project_memory_db(eng, arena, "duet")
-  testing.expect(strings.contains(mem_r.content, "deck run check"), "project memory should persist and load")
 }
 
 fn test_conductor_prompt_and_mcp_tools() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  cp := build_duet_host_prompt(arena, "conductor", "/repo", "git", "deck run test", false)
-  testing.expect(strings.contains(cp, "Interaction Mode: Conductor"), "conductor prompt should activate conductor instructions")
-  testing.expect(strings.contains(cp, "list_providers"), "conductor prompt should mention list_providers")
-  testing.expect(strings.contains(cp, "open_pane"), "conductor prompt should mention open_pane")
+    cp := build_duet_host_prompt("conductor", "/repo", "git", "deck run test", false)
+    testing.expect(strings.contains(cp, "Interaction Mode: Conductor"), "conductor prompt should activate conductor instructions")
+    testing.expect(strings.contains(cp, "list_providers"), "conductor prompt should mention list_providers")
+    testing.expect(strings.contains(cp, "open_pane"), "conductor prompt should mention open_pane")
 
-  manifest := mcp_tools_manifest(arena)
-  testing.expect(strings.contains(manifest, `"list_providers"`), "manifest should expose list_providers")
-  testing.expect(strings.contains(manifest, `"list_workspaces"`), "manifest should expose list_workspaces")
-  testing.expect(strings.contains(manifest, `"steer_worker"`), "manifest should expose steer_worker")
-  testing.expect(strings.contains(manifest, `"cancel_worker"`), "manifest should expose cancel_worker")
-  testing.expect(strings.contains(manifest, `"launch_thread"`), "manifest should expose launch_thread")
-  testing.expect(strings.contains(manifest, `"promote_worker"`), "manifest should expose promote_worker")
-  testing.expect(strings.contains(manifest, `"board_post"`), "manifest should expose board_post")
-  testing.expect(strings.contains(manifest, `"board_read"`), "manifest should expose board_read")
-  testing.expect(strings.contains(manifest, `"verify_project"`), "manifest should expose verify_project")
-  testing.expect(strings.contains(manifest, `"open_pane"`), "manifest should expose open_pane")
-  testing.expect(strings.contains(manifest, `"memory_read"`), "manifest should expose memory_read")
-  testing.expect(strings.contains(manifest, `"memory_write"`), "manifest should expose memory_write")
+    manifest := mcp_tools_manifest()
+    testing.expect(strings.contains(manifest, `"list_providers"`), "manifest should expose list_providers")
+    testing.expect(strings.contains(manifest, `"list_workspaces"`), "manifest should expose list_workspaces")
+    testing.expect(strings.contains(manifest, `"steer_worker"`), "manifest should expose steer_worker")
+    testing.expect(strings.contains(manifest, `"cancel_worker"`), "manifest should expose cancel_worker")
+    testing.expect(strings.contains(manifest, `"launch_thread"`), "manifest should expose launch_thread")
+    testing.expect(strings.contains(manifest, `"promote_worker"`), "manifest should expose promote_worker")
+    testing.expect(strings.contains(manifest, `"board_post"`), "manifest should expose board_post")
+    testing.expect(strings.contains(manifest, `"board_read"`), "manifest should expose board_read")
+    testing.expect(strings.contains(manifest, `"verify_project"`), "manifest should expose verify_project")
+    testing.expect(strings.contains(manifest, `"open_pane"`), "manifest should expose open_pane")
+    testing.expect(strings.contains(manifest, `"memory_read"`), "manifest should expose memory_read")
+    testing.expect(strings.contains(manifest, `"memory_write"`), "manifest should expose memory_write")
+  }
 }
 
 fn test_best_in_class_features() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // 1. Cross-model AI diff audit parser (markdown fenced JSON + fallback)
-  fenced := "```json\n{\"summary\":\"1 race condition found\",\"findings\":[{\"file\":\"server.dyn\",\"line\":42,\"severity\":\"bug\",\"title\":\"Missing lock\",\"comment\":\"Guard map access with mutex\"}]}\n```"
-  parsed := parse_diff_audit_output(arena, fenced)
-  testing.expect(parsed.summary == "1 race condition found", "should parse fenced audit summary")
-  testing.expect(parsed.findings.len == 1, "should parse 1 audit finding")
-  testing.expect(parsed.findings[0].severity == "bug" && parsed.findings[0].line == 42, "should preserve severity and line")
+    // 1. Cross-model AI diff audit parser (markdown fenced JSON + fallback)
+    fenced := "```json\n{\"summary\":\"1 race condition found\",\"findings\":[{\"file\":\"server.dyn\",\"line\":42,\"severity\":\"bug\",\"title\":\"Missing lock\",\"comment\":\"Guard map access with mutex\"}]}\n```"
+    parsed := parse_diff_audit_output(fenced)
+    testing.expect(parsed.summary == "1 race condition found", "should parse fenced audit summary")
+    testing.expect(parsed.findings.len == 1, "should parse 1 audit finding")
+    testing.expect(parsed.findings[0].severity == "bug" && parsed.findings[0].line == 42, "should preserve severity and line")
 
-  plain := parse_diff_audit_output(arena, "Looks clean overall!")
-  testing.expect(plain.summary == "Looks clean overall!" && plain.findings.len == 0, "should fallback cleanly on non-JSON prose")
+    plain := parse_diff_audit_output("Looks clean overall!")
+    testing.expect(plain.summary == "Looks clean overall!" && plain.findings.len == 0, "should fallback cleanly on non-JSON prose")
 
-  // 2. GitHub issues JSON parser
-  gh_json := `[{"number":17,"title":"Fix streaming subagents","state":"OPEN","author":{"login":"mdray"},"labels":[{"name":"bug"},{"name":"ux"}],"url":"https://github.com/org/repo/issues/17","updatedAt":"2026-12-14T10:00:00Z"}]`
-  issues := parse_github_issues_json(arena, gh_json, "duet", "/home/mdray/17robots/duet")
-  testing.expect(issues.len == 1, "should parse 1 GitHub issue")
-  testing.expect(issues[0].number == 17 && issues[0].author == "mdray", "should parse issue number and author")
-  testing.expect(issues[0].labels.len == 2 && issues[0].labels[0] == "bug", "should parse issue labels")
-  testing.expect(issues[0].workspace == "duet", "should tag workspace")
+    // 2. GitHub issues JSON parser
+    gh_json := `[{"number":17,"title":"Fix streaming subagents","state":"OPEN","author":{"login":"mdray"},"labels":[{"name":"bug"},{"name":"ux"}],"url":"https://github.com/org/repo/issues/17","updatedAt":"2026-12-14T10:00:00Z"}]`
+    issues := parse_github_issues_json(gh_json, "duet", "/home/mdray/17robots/duet")
+    testing.expect(issues.len == 1, "should parse 1 GitHub issue")
+    testing.expect(issues[0].number == 17 && issues[0].author == "mdray", "should parse issue number and author")
+    testing.expect(issues[0].labels.len == 2 && issues[0].labels[0] == "bug", "should parse issue labels")
+    testing.expect(issues[0].workspace == "duet", "should tag workspace")
 
-  // 3. Verify-loop & AppSettings hooks/bridge persistence
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "init_engine_with_db_path should succeed")
-    return
+    // 3. Verify-loop & AppSettings hooks/bridge persistence
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+
+    rid := start_run(eng, CreateRunRequest{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "test verify loop",
+      provider: "mock",
+      cwd: ".",
+      verify_loop_max: 3,
+      verify_loop_cmd: "echo ok",
+    }, false) catch ""
+    testing.expect(rid.len > 0, "start_run with verify_loop should succeed")
+    rec := get_run(eng, rid) catch { break RunRecord{} }
+    testing.expect(rec.verify_loop_max == 3 && rec.verify_loop_cmd == "echo ok", "should persist verify_loop columns")
+
+    testing.expect(set_run_verify_loop_db(eng, rid, 5, "deck run test"), "set_run_verify_loop_db should update run")
+    rec2 := get_run(eng, rid) catch { break RunRecord{} }
+    testing.expect(rec2.verify_loop_max == 5 && rec2.verify_loop_cmd == "deck run test", "updated verify_loop should persist")
+
+    s := load_app_settings(eng)
+    s.post_edit_hook = "deck run check"
+    s.auto_audit_conductor = true
+    s.telegram_bot_token = "123:abc"
+    s.telegram_chat_id = "999"
+    s.discord_webhook_url = "https://discord.com/api/webhooks/test"
+    save_app_settings(eng, &s)
+    s2 := load_app_settings(eng)
+    testing.expect(s2.post_edit_hook == "deck run check" && s2.auto_audit_conductor, "hooks should persist in app_settings")
+    testing.expect(s2.telegram_bot_token == "123:abc" && s2.telegram_chat_id == "999", "telegram settings should persist")
+    testing.expect(s2.discord_webhook_url == "https://discord.com/api/webhooks/test", "discord webhook should persist")
+
+    // 4. Multi-provider issue tracker parsers (Linear, GitLab, Jira, GitHub REST)
+    lin_json := `{"data":{"issues":{"nodes":[{"identifier":"ENG-42","number":42,"title":"Add vsync streaming","url":"https://linear.app/eng/issue/ENG-42","updatedAt":"2026-12-14","state":{"name":"In Progress"},"team":{"key":"ENG"},"assignee":{"name":"Mike"},"labels":{"nodes":[{"name":"perf"}]}}]}}}`
+    lin := parse_linear_issues_json(lin_json)
+    testing.expect(lin.len == 1 && lin[0].source == "linear" && lin[0].key == "ENG-42", "should parse Linear issue")
+
+    gl_json := `[{"iid":9,"title":"Fix CI cache","state":"opened","web_url":"https://gitlab.com/org/repo/-/issues/9","updated_at":"2026-12-14","author":{"username":"mdray"},"labels":["ci"],"references":{"short":"#9"}}]`
+    gl := parse_gitlab_issues_json(gl_json)
+    testing.expect(gl.len == 1 && gl[0].source == "gitlab" && gl[0].number == 9, "should parse GitLab issue")
+
+    jira_json := `{"issues":[{"key":"DUET-7","fields":{"summary":"Support Jira inbox","status":{"name":"Open"},"assignee":{"displayName":"Mike"},"project":{"key":"DUET"},"labels":["inbox"],"updated":"2026-12-14"}}]}`
+    jr := parse_jira_issues_json(jira_json, "https://org.atlassian.net")
+    testing.expect(jr.len == 1 && jr[0].source == "jira" && jr[0].key == "DUET-7", "should parse Jira issue")
+
+    gh_rest := `[{"number":5,"title":"Real issue","state":"open","html_url":"https://github.com/o/r/issues/5","user":{"login":"mdray"},"labels":[{"name":"bug"}]},{"number":6,"title":"Is a PR","pull_request":{"url":"x"}}]`
+    ghr := parse_github_rest_issues_json(gh_rest, "o/r")
+    testing.expect(ghr.len == 1 && ghr[0].number == 5, "should parse GitHub REST issue and skip PRs")
+
+    s2.linear_api_key = "lin_api_test"
+    s2.linear_team_key = "ENG"
+    s2.jira_url = "https://org.atlassian.net"
+    save_app_settings(eng, &s2)
+    s3 := load_app_settings(eng)
+    testing.expect(s3.linear_api_key == "lin_api_test" && s3.linear_team_key == "ENG", "Linear settings should persist")
+    testing.expect(s3.jira_url == "https://org.atlassian.net", "Jira settings should persist")
   }
-  defer close_engine(eng)
-
-  rid := start_run(eng, arena, CreateRunRequest{
-    workspace: "duet",
-    workflow: "quick",
-    prompt: "test verify loop",
-    provider: "mock",
-    cwd: ".",
-    verify_loop_max: 3,
-    verify_loop_cmd: "echo ok",
-  }, false) catch ""
-  testing.expect(rid.len > 0, "start_run with verify_loop should succeed")
-  rec := get_run(eng, arena, rid) catch { break RunRecord{} }
-  testing.expect(rec.verify_loop_max == 3 && rec.verify_loop_cmd == "echo ok", "should persist verify_loop columns")
-
-  testing.expect(set_run_verify_loop_db(eng, rid, 5, "deck run test"), "set_run_verify_loop_db should update run")
-  rec2 := get_run(eng, arena, rid) catch { break RunRecord{} }
-  testing.expect(rec2.verify_loop_max == 5 && rec2.verify_loop_cmd == "deck run test", "updated verify_loop should persist")
-
-  s := load_app_settings(eng, arena)
-  s.post_edit_hook = "deck run check"
-  s.auto_audit_conductor = true
-  s.telegram_bot_token = "123:abc"
-  s.telegram_chat_id = "999"
-  s.discord_webhook_url = "https://discord.com/api/webhooks/test"
-  save_app_settings(eng, &s)
-  s2 := load_app_settings(eng, arena)
-  testing.expect(s2.post_edit_hook == "deck run check" && s2.auto_audit_conductor, "hooks should persist in app_settings")
-  testing.expect(s2.telegram_bot_token == "123:abc" && s2.telegram_chat_id == "999", "telegram settings should persist")
-  testing.expect(s2.discord_webhook_url == "https://discord.com/api/webhooks/test", "discord webhook should persist")
-
-  // 4. Multi-provider issue tracker parsers (Linear, GitLab, Jira, GitHub REST)
-  lin_json := `{"data":{"issues":{"nodes":[{"identifier":"ENG-42","number":42,"title":"Add vsync streaming","url":"https://linear.app/eng/issue/ENG-42","updatedAt":"2026-12-14","state":{"name":"In Progress"},"team":{"key":"ENG"},"assignee":{"name":"Mike"},"labels":{"nodes":[{"name":"perf"}]}}]}}}`
-  lin := parse_linear_issues_json(arena, lin_json)
-  testing.expect(lin.len == 1 && lin[0].source == "linear" && lin[0].key == "ENG-42", "should parse Linear issue")
-
-  gl_json := `[{"iid":9,"title":"Fix CI cache","state":"opened","web_url":"https://gitlab.com/org/repo/-/issues/9","updated_at":"2026-12-14","author":{"username":"mdray"},"labels":["ci"],"references":{"short":"#9"}}]`
-  gl := parse_gitlab_issues_json(arena, gl_json)
-  testing.expect(gl.len == 1 && gl[0].source == "gitlab" && gl[0].number == 9, "should parse GitLab issue")
-
-  jira_json := `{"issues":[{"key":"DUET-7","fields":{"summary":"Support Jira inbox","status":{"name":"Open"},"assignee":{"displayName":"Mike"},"project":{"key":"DUET"},"labels":["inbox"],"updated":"2026-12-14"}}]}`
-  jr := parse_jira_issues_json(arena, jira_json, "https://org.atlassian.net")
-  testing.expect(jr.len == 1 && jr[0].source == "jira" && jr[0].key == "DUET-7", "should parse Jira issue")
-
-  gh_rest := `[{"number":5,"title":"Real issue","state":"open","html_url":"https://github.com/o/r/issues/5","user":{"login":"mdray"},"labels":[{"name":"bug"}]},{"number":6,"title":"Is a PR","pull_request":{"url":"x"}}]`
-  ghr := parse_github_rest_issues_json(arena, gh_rest, "o/r")
-  testing.expect(ghr.len == 1 && ghr[0].number == 5, "should parse GitHub REST issue and skip PRs")
-
-  s2.linear_api_key = "lin_api_test"
-  s2.linear_team_key = "ENG"
-  s2.jira_url = "https://org.atlassian.net"
-  save_app_settings(eng, &s2)
-  s3 := load_app_settings(eng, arena)
-  testing.expect(s3.linear_api_key == "lin_api_test" && s3.linear_team_key == "ENG", "Linear settings should persist")
-  testing.expect(s3.jira_url == "https://org.atlassian.net", "Jira settings should persist")
 }
 
 fn test_race_webhooks_knowledge_analytics() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // 1. Webhook trigger payload parsing (generic, GitHub labeled match/ignore, Linear)
-  direct := parse_webhook_trigger_payload(arena, `{"prompt":"Run full regression check"}`, "duet")
-  testing.expect(direct.should_dispatch && strings.contains(direct.prompt, "regression check"), "direct webhook prompt should dispatch")
+    // 1. Webhook trigger payload parsing (generic, GitHub labeled match/ignore, Linear)
+    direct := parse_webhook_trigger_payload(`{"prompt":"Run full regression check"}`, "duet")
+    testing.expect(direct.should_dispatch && strings.contains(direct.prompt, "regression check"), "direct webhook prompt should dispatch")
 
-  gh_match := parse_webhook_trigger_payload(arena, `{"action":"labeled","label":{"name":"duet"},"issue":{"number":42,"title":"Fix race adopt","body":"Details","html_url":"https://github.com/o/r/issues/42"},"repository":{"full_name":"o/r"}}`, "duet")
-  testing.expect(gh_match.should_dispatch && strings.contains(gh_match.prompt, "#42") && strings.contains(gh_match.prompt, "Fix race adopt"), "GitHub matching label should dispatch")
+    gh_match := parse_webhook_trigger_payload(`{"action":"labeled","label":{"name":"duet"},"issue":{"number":42,"title":"Fix race adopt","body":"Details","html_url":"https://github.com/o/r/issues/42"},"repository":{"full_name":"o/r"}}`, "duet")
+    testing.expect(gh_match.should_dispatch && strings.contains(gh_match.prompt, "#42") && strings.contains(gh_match.prompt, "Fix race adopt"), "GitHub matching label should dispatch")
 
-  gh_ignore := parse_webhook_trigger_payload(arena, `{"action":"labeled","label":{"name":"docs"},"issue":{"number":43,"title":"Update README"}}`, "duet")
-  testing.expect(!gh_ignore.should_dispatch, "GitHub non-matching label should be ignored")
+    gh_ignore := parse_webhook_trigger_payload(`{"action":"labeled","label":{"name":"docs"},"issue":{"number":43,"title":"Update README"}}`, "duet")
+    testing.expect(!gh_ignore.should_dispatch, "GitHub non-matching label should be ignored")
 
-  lin_hook := parse_webhook_trigger_payload(arena, `{"type":"Issue","action":"create","data":{"identifier":"ENG-99","title":"Fix conflict radar","description":"Body","url":"https://linear.app/eng/ENG-99"}}`, "duet")
-  testing.expect(lin_hook.should_dispatch && strings.contains(lin_hook.prompt, "ENG-99"), "Linear issue create webhook should dispatch")
+    lin_hook := parse_webhook_trigger_payload(`{"type":"Issue","action":"create","data":{"identifier":"ENG-99","title":"Fix conflict radar","description":"Body","url":"https://linear.app/eng/ENG-99"}}`, "duet")
+    testing.expect(lin_hook.should_dispatch && strings.contains(lin_hook.prompt, "ENG-99"), "Linear issue create webhook should dispatch")
 
-  // 2. Knowledge docs read + Analytics + new AppSettings fields
-  docs := read_knowledge_docs(arena, ".")
-  testing.expect(docs.len == 3 && docs[0].label == "AGENTS.md" && docs[2].label == ".duet/instructions.md", "read_knowledge_docs should return 3 canonical rule slots")
+    // 2. Knowledge docs read + Analytics + new AppSettings fields
+    docs := read_knowledge_docs(".")
+    testing.expect(docs.len == 3 && docs[0].label == "AGENTS.md" && docs[2].label == ".duet/instructions.md", "read_knowledge_docs should return 3 canonical rule slots")
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "init_engine_with_db_path should succeed")
-    return
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+
+    s := load_app_settings(eng)
+    s.discord_bot_token = "bot_tok_test"
+    s.discord_channel_id = "123456789"
+    s.webhook_trigger_secret = "shh"
+    s.webhook_trigger_label = "auto-duet"
+    save_app_settings(eng, &s)
+    s2 := load_app_settings(eng)
+    testing.expect(s2.discord_bot_token == "bot_tok_test" && s2.discord_channel_id == "123456789", "discord bot settings should persist")
+    testing.expect(s2.webhook_trigger_secret == "shh" && s2.webhook_trigger_label == "auto-duet", "webhook trigger settings should persist")
+
+    _ = start_run(eng, CreateRunRequest{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "analytics test",
+      provider: "mock",
+      cwd: ".",
+    }, false) catch ""
+    an := get_analytics_db(eng)
+    testing.expect(an.total_runs >= 1, "analytics should report created runs")
+    testing.expect(an.by_provider.len >= 1, "analytics should report per-provider metrics")
+
+    // 3. Workflow slug sanitization & save/delete roundtrip in temp dir
+    testing.expect(sanitize_workflow_slug("My Cool Flow!") == "my-cool-flow", "should sanitize workflow slug")
+    tmp_wf_dir := ".duet/test-wf-editor"
+    saved := save_workflow_file(tmp_wf_dir, "schemas/workflow.schema.dcf", SaveWorkflowRequest{
+      name: "Smoke Flow",
+      source: "name = smoke-flow\ndescription = \"Test\"\nsteps = [\n  {\n    id = s1\n    title = \"Step 1\"\n    provider = claude\n    prompt = \"Hello {{input}}\"\n  }\n]\n",
+      original_file: "",
+    })
+    testing.expect(saved.ok && saved.workflow.workflow.name == "smoke-flow", "save_workflow_file should validate and persist")
+    testing.expect(delete_workflow_file(tmp_wf_dir, "smoke-flow"), "delete_workflow_file should delete saved workflow")
+    fs.remove(tmp_wf_dir) catch {}
   }
-  defer close_engine(eng)
-
-  s := load_app_settings(eng, arena)
-  s.discord_bot_token = "bot_tok_test"
-  s.discord_channel_id = "123456789"
-  s.webhook_trigger_secret = "shh"
-  s.webhook_trigger_label = "auto-duet"
-  save_app_settings(eng, &s)
-  s2 := load_app_settings(eng, arena)
-  testing.expect(s2.discord_bot_token == "bot_tok_test" && s2.discord_channel_id == "123456789", "discord bot settings should persist")
-  testing.expect(s2.webhook_trigger_secret == "shh" && s2.webhook_trigger_label == "auto-duet", "webhook trigger settings should persist")
-
-  _ = start_run(eng, arena, CreateRunRequest{
-    workspace: "duet",
-    workflow: "quick",
-    prompt: "analytics test",
-    provider: "mock",
-    cwd: ".",
-  }, false) catch ""
-  an := get_analytics_db(eng, arena)
-  testing.expect(an.total_runs >= 1, "analytics should report created runs")
-  testing.expect(an.by_provider.len >= 1, "analytics should report per-provider metrics")
-
-  // 3. Workflow slug sanitization & save/delete roundtrip in temp dir
-  testing.expect(sanitize_workflow_slug(arena, "My Cool Flow!") == "my-cool-flow", "should sanitize workflow slug")
-  tmp_wf_dir := ".duet/test-wf-editor"
-  saved := save_workflow_file(arena, tmp_wf_dir, "schemas/workflow.schema.dcf", SaveWorkflowRequest{
-    name: "Smoke Flow",
-    source: "name = smoke-flow\ndescription = \"Test\"\nsteps = [\n  {\n    id = s1\n    title = \"Step 1\"\n    provider = claude\n    prompt = \"Hello {{input}}\"\n  }\n]\n",
-    original_file: "",
-  })
-  testing.expect(saved.ok && saved.workflow.workflow.name == "smoke-flow", "save_workflow_file should validate and persist")
-  testing.expect(delete_workflow_file(arena, tmp_wf_dir, "smoke-flow"), "delete_workflow_file should delete saved workflow")
-  fs.remove(tmp_wf_dir) catch {}
 }
 
 fn test_instant_sse_sync_payloads() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "init_engine_with_db_path should succeed")
-    return
-  }
-  defer close_engine(eng)
-
-  rid := start_run(eng, arena, CreateRunRequest{
-    workspace: "duet",
-    workflow: "quick",
-    prompt: "Instant cross-device sync check",
-    provider: "mock",
-    cwd: ".",
-  }, false) catch ""
-  testing.expect(rid.len > 0, "start_run should return run_id")
-
-  evs := get_events_after(eng, arena, 0, 50)
-  found_created := false
-  for ev in evs {
-    if ev.kind == "run_created" && ev.run_id == rid {
-      parsed := json.unmarshal<RunRecord>(arena, ev.text) catch {
-        testing.expect(false, "run_created event text must be valid RunRecord JSON")
-        return
-      }
-      testing.expect(parsed.id == rid, "run_created JSON id should match")
-      testing.expect(parsed.workspace == "duet", "run_created JSON workspace should match")
-      testing.expect(parsed.prompt == "Instant cross-device sync check", "run_created JSON prompt should match")
-      testing.expect(parsed.title.len > 0, "run_created JSON should include derived title")
-      found_created = true
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
     }
-  }
-  testing.expect(found_created, "run_created event should be emitted with RunRecord JSON")
+    defer close_engine(eng)
 
-  // Settle the run, then steer it — append_steer_step must immediately flip status to running and unarchive
-  _ = settle_run_db(eng, rid, "done")
-  settled_rec := get_run(eng, arena, rid) catch {
-    testing.expect(false, "get_run should succeed")
-    return
-  }
-  testing.expect(settled_rec.archived, "run should be archived after settle")
+    rid := start_run(eng, CreateRunRequest{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "Instant cross-device sync check",
+      provider: "mock",
+      cwd: ".",
+    }, false) catch ""
+    testing.expect(rid.len > 0, "start_run should return run_id")
 
-  sid := append_steer_step(eng, rid, "Follow-up from phone", "mock", "")
-  testing.expect(sid.len > 0, "append_steer_step should return step_id")
-  after_steer := get_run(eng, arena, rid) catch {
-    testing.expect(false, "get_run after steer should succeed")
-    return
-  }
-  testing.expect(after_steer.status == "running", "append_steer_step must immediately flip run status to running")
-  testing.expect(!after_steer.archived, "append_steer_step must immediately unarchive settled run")
+    evs := get_events_after(eng, 0, 50)
+    found_created := false
+    for ev in evs {
+      if ev.kind == "run_created" && ev.run_id == rid {
+        parsed := json.unmarshal<RunRecord>(ev.text) catch {
+          testing.expect(false, "run_created event text must be valid RunRecord JSON")
+          return
+        }
+        testing.expect(parsed.id == rid, "run_created JSON id should match")
+        testing.expect(parsed.workspace == "duet", "run_created JSON workspace should match")
+        testing.expect(parsed.prompt == "Instant cross-device sync check", "run_created JSON prompt should match")
+        testing.expect(parsed.title.len > 0, "run_created JSON should include derived title")
+        found_created = true
+      }
+    }
+    testing.expect(found_created, "run_created event should be emitted with RunRecord JSON")
 
-  // Verify in-memory SSE event ring serves chunk tokens with 0 SQLite writes and survives >512 wraparound
-  base_id := eng.last_event_id
-  for i in 0..600 {
-    emit_event(eng, rid, sid, "chunk", "tok")
-  }
-  tail := get_events_after(eng, arena, eng.last_event_id - 10, 20)
-  testing.expect(tail.len == 10 && tail[9].kind == "chunk", "SSE ring should serve latest 10 chunk events after wraparound")
-  testing.expect(eng.last_event_id == base_id + 600, "monotonic event id should advance across 600 in-memory chunks")
-  // Confirm zero chunk rows were written to SQLite
-  db_evs := get_run_events(eng, arena, rid, 0, 50)
-  for de in db_evs {
-    testing.expect(de.kind != "chunk", "ephemeral chunk tokens must never be persisted to SQLite")
+    // Settle the run, then steer it — append_steer_step must immediately flip status to running and unarchive
+    _ = settle_run_db(eng, rid, "done")
+    settled_rec := get_run(eng, rid) catch {
+      testing.expect(false, "get_run should succeed")
+      return
+    }
+    testing.expect(settled_rec.archived, "run should be archived after settle")
+
+    sid := append_steer_step(eng, rid, "Follow-up from phone", "mock", "")
+    testing.expect(sid.len > 0, "append_steer_step should return step_id")
+    after_steer := get_run(eng, rid) catch {
+      testing.expect(false, "get_run after steer should succeed")
+      return
+    }
+    testing.expect(after_steer.status == "running", "append_steer_step must immediately flip run status to running")
+    testing.expect(!after_steer.archived, "append_steer_step must immediately unarchive settled run")
+
+    // Verify in-memory SSE event ring serves chunk tokens with 0 SQLite writes and survives >512 wraparound
+    base_id := eng.last_event_id
+    for i in 0..600 {
+      emit_event(eng, rid, sid, "chunk", "tok")
+    }
+    tail := get_events_after(eng, eng.last_event_id - 10, 20)
+    testing.expect(tail.len == 10 && tail[9].kind == "chunk", "SSE ring should serve latest 10 chunk events after wraparound")
+    testing.expect(eng.last_event_id == base_id + 600, "monotonic event id should advance across 600 in-memory chunks")
+    // Confirm zero chunk rows were written to SQLite
+    db_evs := get_run_events(eng, rid, 0, 50)
+    for de in db_evs {
+      testing.expect(de.kind != "chunk", "ephemeral chunk tokens must never be persisted to SQLite")
+    }
   }
 }
 
 fn test_incremental_sync_and_compact_subagents() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "init_engine_with_db_path should succeed")
-    return
-  }
-  defer close_engine(eng)
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
 
-  empty_needs: []str
-  parent_id := "run-sync-parent-1"
-  parent_run := RunRecord{
-    id: parent_id,
-    workspace: "duet",
-    workflow_name: "import",
-    title: "Parent Sync Thread",
-    prompt: "Hello",
-    status: "running",
-    cwd: ".",
-    created_at: 1000,
-    updated_at: 1000,
-    external_ref: "t3code:parent-1",
-  }
-  steps1 := mem.push_array<StepRecord>(arena, 2)
-  steps1[0] = StepRecord{
-    run_id: parent_id, step_id: "step-1", title: "Agent", kind: "agent",
-    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p1",
-    status: "completed", output: "out1", started_at: 1000, finished_at: 1100, seq: 1,
-  }
-  steps1[1] = StepRecord{
-    run_id: parent_id, step_id: "step-2", title: "Reply", kind: "agent",
-    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p2",
-    status: "running", output: "partial", started_at: 1200, finished_at: 0, seq: 2,
-  }
-  acts1 := mem.push_array<EventRecord>(arena, 3)
-  acts1[0] = EventRecord{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
-  acts1[1] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
-  acts1[2] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
+    empty_needs: []str
+    parent_id := "run-sync-parent-1"
+    parent_run := RunRecord{
+      id: parent_id,
+      workspace: "duet",
+      workflow_name: "import",
+      title: "Parent Sync Thread",
+      prompt: "Hello",
+      status: "running",
+      cwd: ".",
+      created_at: 1000,
+      updated_at: 1000,
+      external_ref: "t3code:parent-1",
+    }
+    steps1 := #alloc([]StepRecord, 2)
+    steps1[0] = StepRecord{
+      run_id: parent_id, step_id: "step-1", title: "Agent", kind: "agent",
+      provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p1",
+      status: "completed", output: "out1", started_at: 1000, finished_at: 1100, seq: 1,
+    }
+    steps1[1] = StepRecord{
+      run_id: parent_id, step_id: "step-2", title: "Reply", kind: "agent",
+      provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p2",
+      status: "running", output: "partial", started_at: 1200, finished_at: 0, seq: 2,
+    }
+    acts1 := #alloc([]EventRecord, 3)
+    acts1[0] = EventRecord{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
+    acts1[1] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
+    acts1[2] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
 
-  insert_imported_run_db(eng, parent_run, steps1, acts1, parent_run.external_ref) catch {
-    testing.expect(false, "insert_imported_run_db should succeed")
-    return
+    insert_imported_run_db(eng, parent_run, steps1, acts1, parent_run.external_ref) catch {
+      testing.expect(false, "insert_imported_run_db should succeed")
+      return
+    }
+
+    // Identical content must report unchanged (zero DB writes)
+    testing.expect(!imported_run_content_changed(eng, parent_id, "running", steps1, acts1), "identical imported steps+activities should report unchanged")
+
+    before_evs := get_imported_activity_events_db(eng, parent_id)
+    testing.expect(before_evs.len == 3, "should have 3 initial activities")
+    id0 := before_evs[0].id
+    id1 := before_evs[1].id
+    id2 := before_evs[2].id
+    ev_id_before := eng.last_event_id
+
+    // Append 1 new activity and update step-2 output: prefix events 0..2 MUST keep exact same SQLite IDs!
+    steps2 := #alloc([]StepRecord, 2)
+    steps2[0] = steps1[0]
+    steps2[1] = steps1[1]
+    steps2[1].output = "partial + more"
+    acts2 := #alloc([]EventRecord, 4)
+    acts2[0] = acts1[0]
+    acts2[1] = acts1[1]
+    acts2[2] = acts1[2]
+    acts2[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Edit bar", ts: 1230 }
+
+    testing.expect(imported_run_content_changed(eng, parent_id, "running", steps2, acts2), "modified output/activities should report changed")
+    replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1230, steps2, acts2) catch {
+      testing.expect(false, "incremental replace_imported_steps_db should succeed")
+      return
+    }
+
+    after_evs := get_imported_activity_events_db(eng, parent_id)
+    testing.expect(after_evs.len == 4, "should have 4 activities after incremental append")
+    testing.expect(after_evs[0].id == id0 && after_evs[1].id == id1 && after_evs[2].id == id2, "unchanged prefix activities must preserve exact SQLite event IDs")
+    testing.expect(eng.last_event_id == ev_id_before + 1, "incremental append should allocate only 1 new event ID, not rewrite all 4")
+    testing.expect(!imported_run_content_changed(eng, parent_id, "running", steps2, acts2), "re-check after sync must report unchanged")
+
+    // Sliding-window shift (like LIMIT 600 dropping oldest item and appending 1 newest item):
+    // must delete only the 1 dropped front row and insert only 1 new row, keeping middle IDs identical!
+    id3 := after_evs[3].id
+    ev_id_before_slide := eng.last_event_id
+    acts3 := #alloc([]EventRecord, 4)
+    acts3[0] = acts2[1]
+    acts3[1] = acts2[2]
+    acts3[2] = acts2[3]
+    acts3[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "git status", ts: 1240 }
+    replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1240, steps2, acts3) catch {
+      testing.expect(false, "sliding-window replace_imported_steps_db should succeed")
+      return
+    }
+    slid_evs := get_imported_activity_events_db(eng, parent_id)
+    testing.expect(slid_evs.len == 4, "should still have 4 activities after sliding window shift")
+    testing.expect(slid_evs[0].id == id1 && slid_evs[1].id == id2 && slid_evs[2].id == id3, "sliding window shift must preserve exact SQLite event IDs for overlapping rows")
+    testing.expect(eng.last_event_id == ev_id_before_slide + 1, "sliding window shift should allocate only 1 new event ID")
+
+    // Verify build_run_detail returns compact summary for completed subagent and full events for running subagent
+    long_out := #alloc([]u8, 1200)
+    for j in 0..1200 { long_out[j] = 'a' }
+    done_sub := RunRecord{
+      id: "run-sub-done", workspace: "duet", workflow_name: "import", title: "Done Sub",
+      prompt: "Check perf", status: "completed", cwd: ".", parent_run_id: parent_id,
+      thread_kind: "subagent", role: "Auditor", created_at: 1050, updated_at: 1150, finished_at: 1150,
+    }
+    done_steps := #alloc([]StepRecord, 2)
+    done_steps[0] = StepRecord{
+      run_id: done_sub.id, step_id: "step-1", title: "Subagent", kind: "agent",
+      provider: "claude", model: "sonnet", needs: empty_needs, prompt: "Check perf",
+      status: "completed", output: "first", started_at: 1050, finished_at: 1100, seq: 1,
+    }
+    done_steps[1] = StepRecord{
+      run_id: done_sub.id, step_id: "step-2", title: "Reply", kind: "agent",
+      provider: "claude", model: "sonnet", needs: empty_needs, prompt: "more",
+      status: "completed", output: strings.from_bytes(long_out), started_at: 1100, finished_at: 1150, seq: 2,
+    }
+    done_acts := #alloc([]EventRecord, 5)
+    for j in 0..5 {
+      done_acts[j] = EventRecord{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
+    }
+    insert_imported_run_db(eng, done_sub, done_steps, done_acts, "t3code:sub-done") catch {
+      testing.expect(false, "insert completed subagent should succeed")
+      return
+    }
+
+    parent_now := get_run(eng, parent_id) catch { return }
+    detail := build_run_detail(eng, parent_now)
+    testing.expect(detail.children.len == 1, "parent detail should include 1 child")
+    testing.expect(detail.children[0].steps.len == 1, "completed child summary should compact to 1 latest step")
+    testing.expect(detail.children[0].steps[0].output.len < 400, "completed child output preview should be clipped")
+    testing.expect(detail.children[0].events.len == 0, "completed child with output should omit full historical events")
+
+    // Verify T3 synced prompts upsert idempotently and transition pending -> answered without touching native prompts
+    t3_prms := #alloc([]RunPromptRecord, 1)
+    t3_prms[0] = RunPromptRecord{
+      id: "t3prm_deadbeef",
+      run_id: parent_id,
+      step_id: "step-2",
+      title: "Input requested",
+      description: "",
+      spec_json: `{"questions":[{"id":"q1","question":"Ship now?","options":[{"label":"Yes","value":"1"}]}]}`,
+      status: "pending",
+      response_json: "",
+      is_secret: false,
+      created_at: 1250,
+      answered_at: 0,
+    }
+    testing.expect(sync_imported_prompts_db(eng, parent_id, t3_prms), "initial T3 prompt sync should report changed")
+    testing.expect(!sync_imported_prompts_db(eng, parent_id, t3_prms), "identical T3 prompt sync should be a no-op")
+    testing.expect(has_pending_run_prompts_db(eng, parent_id), "pending T3 prompt should be detected")
+
+    t3_prms[0].status = "answered"
+    t3_prms[0].response_json = `{"answers":{"q1":"1"}}`
+    t3_prms[0].answered_at = 1260
+    testing.expect(sync_imported_prompts_db(eng, parent_id, t3_prms), "pending -> answered transition should update prompt")
+    testing.expect(!has_pending_run_prompts_db(eng, parent_id), "answered T3 prompt should clear pending state")
+    listed := list_run_prompts_db(eng, parent_id)
+    testing.expect(listed.len == 1 && listed[0].status == "answered" && listed[0].response_json == `{"answers":{"q1":"1"}}`, "answered T3 prompt should persist answers")
   }
-
-  // Identical content must report unchanged (zero DB writes)
-  testing.expect(!imported_run_content_changed(eng, arena, parent_id, "running", steps1, acts1), "identical imported steps+activities should report unchanged")
-
-  before_evs := get_imported_activity_events_db(eng, arena, parent_id)
-  testing.expect(before_evs.len == 3, "should have 3 initial activities")
-  id0 := before_evs[0].id
-  id1 := before_evs[1].id
-  id2 := before_evs[2].id
-  ev_id_before := eng.last_event_id
-
-  // Append 1 new activity and update step-2 output: prefix events 0..2 MUST keep exact same SQLite IDs!
-  steps2 := mem.push_array<StepRecord>(arena, 2)
-  steps2[0] = steps1[0]
-  steps2[1] = steps1[1]
-  steps2[1].output = "partial + more"
-  acts2 := mem.push_array<EventRecord>(arena, 4)
-  acts2[0] = acts1[0]
-  acts2[1] = acts1[1]
-  acts2[2] = acts1[2]
-  acts2[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Edit bar", ts: 1230 }
-
-  testing.expect(imported_run_content_changed(eng, arena, parent_id, "running", steps2, acts2), "modified output/activities should report changed")
-  replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1230, steps2, acts2) catch {
-    testing.expect(false, "incremental replace_imported_steps_db should succeed")
-    return
-  }
-
-  after_evs := get_imported_activity_events_db(eng, arena, parent_id)
-  testing.expect(after_evs.len == 4, "should have 4 activities after incremental append")
-  testing.expect(after_evs[0].id == id0 && after_evs[1].id == id1 && after_evs[2].id == id2, "unchanged prefix activities must preserve exact SQLite event IDs")
-  testing.expect(eng.last_event_id == ev_id_before + 1, "incremental append should allocate only 1 new event ID, not rewrite all 4")
-  testing.expect(!imported_run_content_changed(eng, arena, parent_id, "running", steps2, acts2), "re-check after sync must report unchanged")
-
-  // Sliding-window shift (like LIMIT 600 dropping oldest item and appending 1 newest item):
-  // must delete only the 1 dropped front row and insert only 1 new row, keeping middle IDs identical!
-  id3 := after_evs[3].id
-  ev_id_before_slide := eng.last_event_id
-  acts3 := mem.push_array<EventRecord>(arena, 4)
-  acts3[0] = acts2[1]
-  acts3[1] = acts2[2]
-  acts3[2] = acts2[3]
-  acts3[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "git status", ts: 1240 }
-  replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1240, steps2, acts3) catch {
-    testing.expect(false, "sliding-window replace_imported_steps_db should succeed")
-    return
-  }
-  slid_evs := get_imported_activity_events_db(eng, arena, parent_id)
-  testing.expect(slid_evs.len == 4, "should still have 4 activities after sliding window shift")
-  testing.expect(slid_evs[0].id == id1 && slid_evs[1].id == id2 && slid_evs[2].id == id3, "sliding window shift must preserve exact SQLite event IDs for overlapping rows")
-  testing.expect(eng.last_event_id == ev_id_before_slide + 1, "sliding window shift should allocate only 1 new event ID")
-
-  // Verify build_run_detail returns compact summary for completed subagent and full events for running subagent
-  long_out := mem.push_array<u8>(arena, 1200)
-  for j in 0..1200 { long_out[j] = 'a' }
-  done_sub := RunRecord{
-    id: "run-sub-done", workspace: "duet", workflow_name: "import", title: "Done Sub",
-    prompt: "Check perf", status: "completed", cwd: ".", parent_run_id: parent_id,
-    thread_kind: "subagent", role: "Auditor", created_at: 1050, updated_at: 1150, finished_at: 1150,
-  }
-  done_steps := mem.push_array<StepRecord>(arena, 2)
-  done_steps[0] = StepRecord{
-    run_id: done_sub.id, step_id: "step-1", title: "Subagent", kind: "agent",
-    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "Check perf",
-    status: "completed", output: "first", started_at: 1050, finished_at: 1100, seq: 1,
-  }
-  done_steps[1] = StepRecord{
-    run_id: done_sub.id, step_id: "step-2", title: "Reply", kind: "agent",
-    provider: "claude", model: "sonnet", needs: empty_needs, prompt: "more",
-    status: "completed", output: strings.from_bytes(long_out), started_at: 1100, finished_at: 1150, seq: 2,
-  }
-  done_acts := mem.push_array<EventRecord>(arena, 5)
-  for j in 0..5 {
-    done_acts[j] = EventRecord{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
-  }
-  insert_imported_run_db(eng, done_sub, done_steps, done_acts, "t3code:sub-done") catch {
-    testing.expect(false, "insert completed subagent should succeed")
-    return
-  }
-
-  parent_now := get_run(eng, arena, parent_id) catch { return }
-  detail := build_run_detail(eng, arena, parent_now)
-  testing.expect(detail.children.len == 1, "parent detail should include 1 child")
-  testing.expect(detail.children[0].steps.len == 1, "completed child summary should compact to 1 latest step")
-  testing.expect(detail.children[0].steps[0].output.len < 400, "completed child output preview should be clipped")
-  testing.expect(detail.children[0].events.len == 0, "completed child with output should omit full historical events")
-
-  // Verify T3 synced prompts upsert idempotently and transition pending -> answered without touching native prompts
-  t3_prms := mem.push_array<RunPromptRecord>(arena, 1)
-  t3_prms[0] = RunPromptRecord{
-    id: "t3prm_deadbeef",
-    run_id: parent_id,
-    step_id: "step-2",
-    title: "Input requested",
-    description: "",
-    spec_json: `{"questions":[{"id":"q1","question":"Ship now?","options":[{"label":"Yes","value":"1"}]}]}`,
-    status: "pending",
-    response_json: "",
-    is_secret: false,
-    created_at: 1250,
-    answered_at: 0,
-  }
-  testing.expect(sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "initial T3 prompt sync should report changed")
-  testing.expect(!sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "identical T3 prompt sync should be a no-op")
-  testing.expect(has_pending_run_prompts_db(eng, parent_id), "pending T3 prompt should be detected")
-
-  t3_prms[0].status = "answered"
-  t3_prms[0].response_json = `{"answers":{"q1":"1"}}`
-  t3_prms[0].answered_at = 1260
-  testing.expect(sync_imported_prompts_db(eng, arena, parent_id, t3_prms), "pending -> answered transition should update prompt")
-  testing.expect(!has_pending_run_prompts_db(eng, parent_id), "answered T3 prompt should clear pending state")
-  listed := list_run_prompts_db(eng, arena, parent_id)
-  testing.expect(listed.len == 1 && listed[0].status == "answered" && listed[0].response_json == `{"answers":{"q1":"1"}}`, "answered T3 prompt should persist answers")
 }
 
 fn test_pr_inspect_helpers() {
@@ -696,20 +692,20 @@ fn test_pr_inspect_helpers() {
   testing.expect(classify_check_bucket("COMPLETED", "FAILURE", "") == "fail", "FAILURE conclusion -> fail")
   testing.expect(classify_check_bucket("IN_PROGRESS", "", "") == "pending", "IN_PROGRESS -> pending")
   testing.expect(classify_check_bucket("COMPLETED", "SKIPPED", "") == "skipping", "SKIPPED -> skipping")
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  testing.expect(
-    extract_first_github_pr_url(arena, "Creating pull request...\nhttps://github.com/17robots/dyn/pull/392\n") == "https://github.com/17robots/dyn/pull/392",
-    "should extract PR URL from gh pr create output",
-  )
-  testing.expect(
-    extract_first_github_pr_url(arena, `{"ok":true,"url":"https://github.com/17robots/dyn/pull/392","linked":true}`) == "https://github.com/17robots/dyn/pull/392",
-    "should extract PR URL from link_pull_request JSON",
-  )
-  testing.expect(
-    extract_first_github_pr_url(arena, "https://github.com/17robots/dyn/issues/12") == "",
-    "should ignore non-PR GitHub URLs",
-  )
+  region {
+    testing.expect(
+      extract_first_github_pr_url("Creating pull request...\nhttps://github.com/17robots/dyn/pull/392\n") == "https://github.com/17robots/dyn/pull/392",
+      "should extract PR URL from gh pr create output",
+    )
+    testing.expect(
+      extract_first_github_pr_url(`{"ok":true,"url":"https://github.com/17robots/dyn/pull/392","linked":true}`) == "https://github.com/17robots/dyn/pull/392",
+      "should extract PR URL from link_pull_request JSON",
+    )
+    testing.expect(
+      extract_first_github_pr_url("https://github.com/17robots/dyn/issues/12") == "",
+      "should ignore non-PR GitHub URLs",
+    )
+  }
 }
 
 fn test_t3_settled_and_utf8_helpers() {
@@ -726,463 +722,463 @@ fn test_t3_settled_and_utf8_helpers() {
 }
 
 fn test_steer_resumes_and_tracks_coordinator() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
-  }
-  defer close_engine(eng)
-
-  // Create a completed mock run, then steer it — append_steer_step marks runs.status='running'
-  // BEFORE resume_run_if_stopped runs, so coordinator tracking must spawn & execute the step!
-  run_id := start_run(eng, arena, CreateRunRequest{
-    workspace: "duet",
-    workflow: "quick",
-    prompt: "initial prompt",
-    provider: "mock",
-    cwd: ".",
-  }, false) catch {
-    testing.expect(false, "start_run failed")
-    return
-  }
-  update_step_state(eng, run_id, "main", "completed", 1, "initial reply", "", true, true)
-  update_run_status(eng, run_id, "completed", "", true)
-
-  testing.expect(!has_active_coordinator(eng, run_id), "no coordinator should be active initially")
-  testing.expect(try_register_coordinator(eng, run_id), "first coordinator registration should succeed")
-  testing.expect(!try_register_coordinator(eng, run_id), "duplicate coordinator registration should be rejected")
-  unregister_coordinator(eng, run_id)
-  testing.expect(!has_active_coordinator(eng, run_id), "coordinator should be inactive after unregister")
-
-  sid := append_steer_step(eng, run_id, "follow up question", "mock", "")
-  testing.expect(sid.len > 0, "append_steer_step should return step id")
-  resume_run_if_stopped(eng, run_id)
-
-  // Wait up to 3s for the mock follow-up step to execute & complete
-  completed := false
-  for _ in 0..60 {
-    check_arena := mem.arena_alloc(0)
-    steps := get_run_steps(eng, check_arena, run_id)
-    for s in steps {
-      if s.step_id == sid && s.status == "completed" && s.output.len > 0 {
-        completed = true
-      }
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
     }
-    mem.arena_release(check_arena)
-    if completed { break }
-    time.sleep(50 * time.Millisecond)
+    defer close_engine(eng)
+
+    // Create a completed mock run, then steer it — append_steer_step marks runs.status='running'
+    // BEFORE resume_run_if_stopped runs, so coordinator tracking must spawn & execute the step!
+    run_id := start_run(eng, CreateRunRequest{
+      workspace: "duet",
+      workflow: "quick",
+      prompt: "initial prompt",
+      provider: "mock",
+      cwd: ".",
+    }, false) catch {
+      testing.expect(false, "start_run failed")
+      return
+    }
+    update_step_state(eng, run_id, "main", "completed", 1, "initial reply", "", true, true)
+    update_run_status(eng, run_id, "completed", "", true)
+
+    testing.expect(!has_active_coordinator(eng, run_id), "no coordinator should be active initially")
+    testing.expect(try_register_coordinator(eng, run_id), "first coordinator registration should succeed")
+    testing.expect(!try_register_coordinator(eng, run_id), "duplicate coordinator registration should be rejected")
+    unregister_coordinator(eng, run_id)
+    testing.expect(!has_active_coordinator(eng, run_id), "coordinator should be inactive after unregister")
+
+    sid := append_steer_step(eng, run_id, "follow up question", "mock", "")
+    testing.expect(sid.len > 0, "append_steer_step should return step id")
+    resume_run_if_stopped(eng, run_id)
+
+    // Wait up to 3s for the mock follow-up step to execute & complete
+    completed := false
+    for _ in 0..60 {
+      region {
+        steps := get_run_steps(eng, run_id)
+        for s in steps {
+          if s.step_id == sid && s.status == "completed" && s.output.len > 0 {
+            completed = true
+          }
+        }
+      }
+      if completed { break }
+      time.sleep(50 * time.Millisecond)
+    }
+    testing.expect(completed, "follow-up steer step must be picked up and completed by coordinator")
   }
-  testing.expect(completed, "follow-up steer step must be picked up and completed by coordinator")
 }
 
 fn test_permissions_and_hook_guards() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // Dangerous shell command detection
-  testing.expect(is_dangerous_shell_cmd(arena, "rm -rf /tmp/foo"), "rm -rf should be flagged dangerous")
-  testing.expect(is_dangerous_shell_cmd(arena, "git push --force origin main"), "git push --force should be flagged dangerous")
-  testing.expect(is_dangerous_shell_cmd(arena, "git reset --hard HEAD~1"), "git reset --hard should be flagged dangerous")
-  testing.expect(is_dangerous_shell_cmd(arena, "sudo pacman -Syu"), "sudo should be flagged dangerous")
-  testing.expect(!is_dangerous_shell_cmd(arena, "git status && ls -la"), "benign read commands should not be flagged dangerous")
+    // Dangerous shell command detection
+    testing.expect(is_dangerous_shell_cmd("rm -rf /tmp/foo"), "rm -rf should be flagged dangerous")
+    testing.expect(is_dangerous_shell_cmd("git push --force origin main"), "git push --force should be flagged dangerous")
+    testing.expect(is_dangerous_shell_cmd("git reset --hard HEAD~1"), "git reset --hard should be flagged dangerous")
+    testing.expect(is_dangerous_shell_cmd("sudo pacman -Syu"), "sudo should be flagged dangerous")
+    testing.expect(!is_dangerous_shell_cmd("git status && ls -la"), "benign read commands should not be flagged dangerous")
 
-  // Tool classification helpers
-  testing.expect(is_readonly_tool_name("Read"), "Read should be classified read-only")
-  testing.expect(is_readonly_tool_name("Grep"), "Grep should be classified read-only")
-  testing.expect(is_edit_tool_name("Edit"), "Edit should be classified as edit tool")
-  testing.expect(is_edit_tool_name("Write"), "Write should be classified as edit tool")
-  testing.expect(!is_readonly_tool_name("Bash") && !is_edit_tool_name("Bash"), "Bash should be neither read-only nor edit")
+    // Tool classification helpers
+    testing.expect(is_readonly_tool_name("Read"), "Read should be classified read-only")
+    testing.expect(is_readonly_tool_name("Grep"), "Grep should be classified read-only")
+    testing.expect(is_edit_tool_name("Edit"), "Edit should be classified as edit tool")
+    testing.expect(is_edit_tool_name("Write"), "Write should be classified as edit tool")
+    testing.expect(!is_readonly_tool_name("Bash") && !is_edit_tool_name("Bash"), "Bash should be neither read-only nor edit")
 
-  // AppSettings permission persistence & per-provider resolution
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
+    // AppSettings permission persistence & per-provider resolution
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    s := load_app_settings(eng)
+    s.permission_policy = "ask"
+    s.dangerous_cmd_guard = true
+    s.provider_permissions_json = `{"claude":{"policy":"accept_edits","allowed_tools":"Read,Edit"},"codex":{"policy":"read_only","sandbox":"read-only"}}`
+    save_app_settings(eng, &s)
+
+    loaded := load_app_settings(eng)
+    testing.expect(loaded.permission_policy == "ask", "saved global permission_policy should persist")
+    testing.expect(loaded.dangerous_cmd_guard, "saved dangerous_cmd_guard should persist")
+
+    claude_perm := resolve_provider_perm(eng, "claude", "default")
+    testing.expect(claude_perm.policy == "accept_edits", "per-provider policy override should apply for claude")
+    testing.expect(claude_perm.allowed_tools == "Read,Edit", "per-provider allowed_tools should apply for claude")
+
+    codex_perm := resolve_provider_perm(eng, "codex", "default")
+    testing.expect(codex_perm.policy == "read_only", "per-provider policy override should apply for codex")
+    testing.expect(codex_perm.sandbox == "read-only", "per-provider sandbox override should apply for codex")
+
+    // Thread-level interaction mode overrides provider/global policy
+    plan_perm := resolve_provider_perm(eng, "claude", "plan")
+    testing.expect(plan_perm.policy == "read_only", "plan thread mode should force read_only")
+    auto_perm := resolve_provider_perm(eng, "codex", "auto")
+    testing.expect(auto_perm.policy == "full_auto", "auto thread mode should force full_auto")
   }
-  defer close_engine(eng)
-
-  s := load_app_settings(eng, arena)
-  s.permission_policy = "ask"
-  s.dangerous_cmd_guard = true
-  s.provider_permissions_json = `{"claude":{"policy":"accept_edits","allowed_tools":"Read,Edit"},"codex":{"policy":"read_only","sandbox":"read-only"}}`
-  save_app_settings(eng, &s)
-
-  loaded := load_app_settings(eng, arena)
-  testing.expect(loaded.permission_policy == "ask", "saved global permission_policy should persist")
-  testing.expect(loaded.dangerous_cmd_guard, "saved dangerous_cmd_guard should persist")
-
-  claude_perm := resolve_provider_perm(arena, eng, "claude", "default")
-  testing.expect(claude_perm.policy == "accept_edits", "per-provider policy override should apply for claude")
-  testing.expect(claude_perm.allowed_tools == "Read,Edit", "per-provider allowed_tools should apply for claude")
-
-  codex_perm := resolve_provider_perm(arena, eng, "codex", "default")
-  testing.expect(codex_perm.policy == "read_only", "per-provider policy override should apply for codex")
-  testing.expect(codex_perm.sandbox == "read-only", "per-provider sandbox override should apply for codex")
-
-  // Thread-level interaction mode overrides provider/global policy
-  plan_perm := resolve_provider_perm(arena, eng, "claude", "plan")
-  testing.expect(plan_perm.policy == "read_only", "plan thread mode should force read_only")
-  auto_perm := resolve_provider_perm(arena, eng, "codex", "auto")
-  testing.expect(auto_perm.policy == "full_auto", "auto thread mode should force full_auto")
 }
 
 fn test_repo_config_and_budget_helpers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // Exact integer microdollar parsing & formatting
-  testing.expect(parse_usd_to_micros("25.00") == 25_000_000, "25.00 -> 25_000_000 micros")
-  testing.expect(parse_usd_to_micros("$5.50") == 5_500_000, "$5.50 -> 5_500_000 micros")
-  testing.expect(parse_usd_to_micros("0.05") == 50_000, "0.05 -> 50_000 micros")
-  testing.expect(parse_usd_to_micros("") == 0, "empty budget -> 0")
-  testing.expect(format_micros_usd(arena, 5_500_000) == "5.50", "5_500_000 -> 5.50")
-  testing.expect(format_micros_usd(arena, 50_000) == "0.05", "50_000 -> 0.05")
+    // Exact integer microdollar parsing & formatting
+    testing.expect(parse_usd_to_micros("25.00") == 25_000_000, "25.00 -> 25_000_000 micros")
+    testing.expect(parse_usd_to_micros("$5.50") == 5_500_000, "$5.50 -> 5_500_000 micros")
+    testing.expect(parse_usd_to_micros("0.05") == 50_000, "0.05 -> 50_000 micros")
+    testing.expect(parse_usd_to_micros("") == 0, "empty budget -> 0")
+    testing.expect(format_micros_usd(5_500_000) == "5.50", "5_500_000 -> 5.50")
+    testing.expect(format_micros_usd(50_000) == "0.05", "50_000 -> 0.05")
 
-  // Repo-level .duet.dcf loader
-  tmp_dir := strings.format(arena, "/tmp/duet-repo-cfg-test-{}", unix_ms())
-  _ = fs.make_directory_all(tmp_dir) catch {}
-  cfg_path := strings.format(arena, "{}/.duet.dcf", tmp_dir)
-  _ = fs.write_text(
-    cfg_path,
-    "// repo overrides\nprovider = \"claude\"\nmodel = \"sonnet\"\npermission_policy = \"read_only\"\nverify_cmd = \"just test\"\nallow_patterns = \"git status,just test\"\ndeny_patterns = \"drop table\"\n",
-  ) catch {
-    testing.expect(false, "write temp .duet.dcf should succeed")
-    return
+    // Repo-level .duet.dcf loader
+    tmp_dir := strings.format("/tmp/duet-repo-cfg-test-{}", unix_ms())
+    _ = fs.make_directory_all(tmp_dir) catch {}
+    cfg_path := strings.format("{}/.duet.dcf", tmp_dir)
+    _ = fs.write_text(
+      cfg_path,
+      "// repo overrides\nprovider = \"claude\"\nmodel = \"sonnet\"\npermission_policy = \"read_only\"\nverify_cmd = \"just test\"\nallow_patterns = \"git status,just test\"\ndeny_patterns = \"drop table\"\n",
+    ) catch {
+      testing.expect(false, "write temp .duet.dcf should succeed")
+      return
+    }
+    defer {
+      _ = fs.remove(cfg_path) catch {}
+      _ = fs.remove(tmp_dir) catch {}
+    }
+
+    rc := load_repo_duet_config(tmp_dir)
+    testing.expect(rc.found, ".duet.dcf should be detected")
+    testing.expect(rc.provider == "claude", "provider parsed")
+    testing.expect(rc.model == "sonnet", "model parsed")
+    testing.expect(rc.permission_policy == "read_only", "permission_policy parsed")
+    testing.expect(rc.verify_cmd == "just test", "verify_cmd parsed")
+    testing.expect(rc.allow_patterns == "git status,just test", "allow_patterns parsed")
+    testing.expect(rc.deny_patterns == "drop table", "deny_patterns parsed")
+
+    base_perm := ResolvedProviderPerm{ policy: "accept_edits", dangerous_guard: true }
+    ov_default := apply_repo_perm_override(base_perm, tmp_dir, "default")
+    testing.expect(ov_default.policy == "read_only", ".duet.dcf should override default mode policy")
+    ov_auto := apply_repo_perm_override(base_perm, tmp_dir, "auto")
+    testing.expect(ov_auto.policy == "accept_edits", "explicit composer mode should not be overridden by .duet.dcf")
+
+    // Spend budget persistence & status calculation
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+    s := load_app_settings(eng)
+    s.daily_budget_usd = "10.00"
+    s.thread_budget_usd = "2.50"
+    save_app_settings(eng, &s)
+    st := compute_budget_status(eng)
+    testing.expect(st.daily_limit_usd == "10.00" && st.thread_limit_usd == "2.50", "budget limits should persist")
+    testing.expect(!st.over_daily, "fresh DB should not be over daily budget")
   }
-  defer {
-    _ = fs.remove(cfg_path) catch {}
-    _ = fs.remove(tmp_dir) catch {}
-  }
-
-  rc := load_repo_duet_config(arena, tmp_dir)
-  testing.expect(rc.found, ".duet.dcf should be detected")
-  testing.expect(rc.provider == "claude", "provider parsed")
-  testing.expect(rc.model == "sonnet", "model parsed")
-  testing.expect(rc.permission_policy == "read_only", "permission_policy parsed")
-  testing.expect(rc.verify_cmd == "just test", "verify_cmd parsed")
-  testing.expect(rc.allow_patterns == "git status,just test", "allow_patterns parsed")
-  testing.expect(rc.deny_patterns == "drop table", "deny_patterns parsed")
-
-  base_perm := ResolvedProviderPerm{ policy: "accept_edits", dangerous_guard: true }
-  ov_default := apply_repo_perm_override(arena, base_perm, tmp_dir, "default")
-  testing.expect(ov_default.policy == "read_only", ".duet.dcf should override default mode policy")
-  ov_auto := apply_repo_perm_override(arena, base_perm, tmp_dir, "auto")
-  testing.expect(ov_auto.policy == "accept_edits", "explicit composer mode should not be overridden by .duet.dcf")
-
-  // Spend budget persistence & status calculation
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
-  }
-  defer close_engine(eng)
-  s := load_app_settings(eng, arena)
-  s.daily_budget_usd = "10.00"
-  s.thread_budget_usd = "2.50"
-  save_app_settings(eng, &s)
-  st := compute_budget_status(eng, arena)
-  testing.expect(st.daily_limit_usd == "10.00" && st.thread_limit_usd == "2.50", "budget limits should persist")
-  testing.expect(!st.over_daily, "fresh DB should not be over daily budget")
 }
 
 fn test_compaction_preserves_history_and_auto_triggers() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // 1. T3 Code-aligned effective compaction windows
-  testing.expect(effective_context_window("antigravity", "gemini-4-neon") == 512000, "antigravity effective window should be 512k")
-  testing.expect(effective_context_window("claude", "claude-opus-4-6-1m") == 400000, "claude 1m effective window should be 400k")
-  testing.expect(effective_context_window("claude", "sonnet") == 200000, "claude standard effective window should be 200k")
-  testing.expect(effective_context_window("codex", "gpt-5.4") == 200000, "codex effective window should be 200k")
-  testing.expect(effective_context_window("ollama", "qwen2.5-coder") == 128000, "default effective window should be 128k")
+    // 1. T3 Code-aligned effective compaction windows
+    testing.expect(effective_context_window("antigravity", "gemini-4-neon") == 512000, "antigravity effective window should be 512k")
+    testing.expect(effective_context_window("claude", "claude-opus-4-6-1m") == 400000, "claude 1m effective window should be 400k")
+    testing.expect(effective_context_window("claude", "sonnet") == 200000, "claude standard effective window should be 200k")
+    testing.expect(effective_context_window("codex", "gpt-5.4") == 200000, "codex effective window should be 200k")
+    testing.expect(effective_context_window("ollama", "qwen2.5-coder") == 128000, "default effective window should be 128k")
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
-  }
-  defer close_engine(eng)
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
 
-  now := unix_ms()
-  run := RunRecord{
-    id: "run-compact-test",
-    workspace: "main",
-    workflow_name: "quick",
-    title: "Auth Refactor",
-    prompt: "Refactor JWT verification in auth.dyn",
-    status: "completed",
-    cwd: ".",
-    session_id: "sess_old_123",
-    created_at: now - 7200000,
-    updated_at: now - 4000000,
-    finished_at: now - 4000000,
-  }
-  empty_needs: []str
-  steps: [3]StepRecord = [
-    StepRecord{
-      run_id: "run-compact-test",
-      step_id: "respond",
-      title: "Agent",
-      kind: "agent",
-      provider: "claude",
-      model: "sonnet",
-      needs: empty_needs,
+    now := unix_ms()
+    run := RunRecord{
+      id: "run-compact-test",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Auth Refactor",
       prompt: "Refactor JWT verification in auth.dyn",
       status: "completed",
-      output: "Updated auth.dyn verify_jwt_token to enforce exp and aud claims.",
-      started_at: now - 7200000,
-      finished_at: now - 7100000,
-      seq: 1,
-    },
-    StepRecord{
-      run_id: "run-compact-test",
-      step_id: "steer_2",
-      title: "Reply",
-      kind: "agent",
-      provider: "claude",
-      model: "sonnet",
-      needs: empty_needs,
-      prompt: "Also add key rotation tests in auth_test.dyn",
-      status: "completed",
-      output: "Added test_jwt_key_rotation in auth_test.dyn and confirmed all 14 tests pass.",
-      started_at: now - 5000000,
-      finished_at: now - 4900000,
-      seq: 2,
-    },
-    StepRecord{
-      run_id: "run-compact-test",
-      step_id: "steer_3",
-      title: "Reply",
-      kind: "agent",
-      provider: "claude",
-      model: "sonnet",
-      needs: empty_needs,
-      prompt: "Wire middleware rate limiter next",
-      status: "completed",
-      output: "Prepared token-bucket hook in server.dyn ready for middleware wiring.",
-      started_at: now - 4100000,
+      cwd: ".",
+      session_id: "sess_old_123",
+      created_at: now - 7200000,
+      updated_at: now - 4000000,
       finished_at: now - 4000000,
-      seq: 3,
-    },
-  ]
-  insert_run(eng, run, steps[..]) catch {
-    testing.expect(false, "insert_run failed")
-    return
+    }
+    empty_needs: []str
+    steps: [3]StepRecord = [
+      StepRecord{
+        run_id: "run-compact-test",
+        step_id: "respond",
+        title: "Agent",
+        kind: "agent",
+        provider: "claude",
+        model: "sonnet",
+        needs: empty_needs,
+        prompt: "Refactor JWT verification in auth.dyn",
+        status: "completed",
+        output: "Updated auth.dyn verify_jwt_token to enforce exp and aud claims.",
+        started_at: now - 7200000,
+        finished_at: now - 7100000,
+        seq: 1,
+      },
+      StepRecord{
+        run_id: "run-compact-test",
+        step_id: "steer_2",
+        title: "Reply",
+        kind: "agent",
+        provider: "claude",
+        model: "sonnet",
+        needs: empty_needs,
+        prompt: "Also add key rotation tests in auth_test.dyn",
+        status: "completed",
+        output: "Added test_jwt_key_rotation in auth_test.dyn and confirmed all 14 tests pass.",
+        started_at: now - 5000000,
+        finished_at: now - 4900000,
+        seq: 2,
+      },
+      StepRecord{
+        run_id: "run-compact-test",
+        step_id: "steer_3",
+        title: "Reply",
+        kind: "agent",
+        provider: "claude",
+        model: "sonnet",
+        needs: empty_needs,
+        prompt: "Wire middleware rate limiter next",
+        status: "completed",
+        output: "Prepared token-bucket hook in server.dyn ready for middleware wiring.",
+        started_at: now - 4100000,
+        finished_at: now - 4000000,
+        seq: 3,
+      },
+    ]
+    insert_run(eng, run, steps[..]) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+    add_run_usage(eng, "run-compact-test", 170000, 12000, 500000)
+    set_run_session_id(eng, "run-compact-test", "sess_old_123")
+
+    // 2. Auto-compaction trigger at 91% (170k in + 12k out = 182k of 200k window, > 80% default threshold)
+    loaded_run := get_run(eng, "run-compact-test") catch {
+      testing.expect(false, "get_run failed")
+      return
+    }
+    loaded_steps := get_run_steps(eng, "run-compact-test")
+    reason := should_auto_compact_run(eng, &loaded_run, loaded_steps, "claude", "sonnet", now)
+    testing.expect(reason.len > 0 && strings.contains(reason, "91%"), "should trigger auto-compaction at 91% of 200k window")
+
+    // 3. Non-destructive compaction preserves ALL 3 prior turns + appends compact_4 checkpoint
+    comp := compact_run_db(eng, "run-compact-test", "preserve JWT & rate limiter context", false, false) catch {
+      testing.expect(false, "compact_run_db failed")
+      return
+    }
+    testing.expect(comp.ok, "compact should succeed")
+    testing.expect(comp.compacted_turns == 3, "should report 3 compacted turns")
+    testing.expect(strings.contains(comp.summary, "verify_jwt_token"), "summary should preserve Turn 1 technical details")
+    testing.expect(strings.contains(comp.summary, "test_jwt_key_rotation"), "summary should preserve Turn 2 technical details")
+    testing.expect(strings.contains(comp.summary, "token-bucket"), "summary should preserve Turn 3 recent working context")
+    testing.expect(strings.contains(comp.summary, "preserve JWT & rate limiter context"), "summary should include user focus")
+
+    after_run := get_run(eng, "run-compact-test") catch {
+      testing.expect(false, "get_run after compact failed")
+      return
+    }
+    after_steps := get_run_steps(eng, "run-compact-test")
+    testing.expect(after_steps.len == 4, "non-destructive compaction must keep all 3 prior turns + 1 compact checkpoint")
+    testing.expect(after_steps[3].kind == "compact", "appended checkpoint must have kind == compact")
+    testing.expect(after_run.session_id.len == 0, "compaction should clear old CLI session_id")
+    testing.expect(after_run.context_tokens > 0 && after_run.context_tokens < 5000, "compaction should reset context_tokens to compacted estimate")
+    testing.expect(after_run.input_tokens == 170000, "compaction should preserve lifetime cumulative input_tokens for spend tracking")
+
+    // 4. Auto-compaction should NOT re-trigger immediately after compaction (0 turns since compact)
+    no_reason := should_auto_compact_run(eng, &after_run, after_steps, "claude", "sonnet", now)
+    testing.expect(no_reason.len == 0, "should not auto-compact right after a compaction checkpoint")
+
+    // 5. Next steer prompt builder must include full compacted summary + pre-compaction working context
+    next_sid := append_steer_step(eng, "run-compact-test", "Finish the rate limiter middleware", "claude", "sonnet")
+    with_next := get_run_steps(eng, "run-compact-test")
+    seeded := build_steer_context_prompt(&after_run, with_next, next_sid, "Finish the rate limiter middleware")
+    testing.expect(strings.contains(seeded, "<compacted_thread_context>"), "next steer should include compacted_thread_context block")
+    testing.expect(strings.contains(seeded, "verify_jwt_token"), "next steer should keep earlier decisions")
+    testing.expect(strings.contains(seeded, "token-bucket"), "next steer should keep recent pre-compaction context")
+    testing.expect(strings.contains(seeded, "Finish the rate limiter middleware"), "next steer should end with follow-up")
   }
-  add_run_usage(eng, "run-compact-test", 170000, 12000, 500000)
-  set_run_session_id(eng, "run-compact-test", "sess_old_123")
-
-  // 2. Auto-compaction trigger at 91% (170k in + 12k out = 182k of 200k window, > 80% default threshold)
-  loaded_run := get_run(eng, arena, "run-compact-test") catch {
-    testing.expect(false, "get_run failed")
-    return
-  }
-  loaded_steps := get_run_steps(eng, arena, "run-compact-test")
-  reason := should_auto_compact_run(eng, arena, &loaded_run, loaded_steps, "claude", "sonnet", now)
-  testing.expect(reason.len > 0 && strings.contains(reason, "91%"), "should trigger auto-compaction at 91% of 200k window")
-
-  // 3. Non-destructive compaction preserves ALL 3 prior turns + appends compact_4 checkpoint
-  comp := compact_run_db(eng, arena, "run-compact-test", "preserve JWT & rate limiter context", false, false) catch {
-    testing.expect(false, "compact_run_db failed")
-    return
-  }
-  testing.expect(comp.ok, "compact should succeed")
-  testing.expect(comp.compacted_turns == 3, "should report 3 compacted turns")
-  testing.expect(strings.contains(comp.summary, "verify_jwt_token"), "summary should preserve Turn 1 technical details")
-  testing.expect(strings.contains(comp.summary, "test_jwt_key_rotation"), "summary should preserve Turn 2 technical details")
-  testing.expect(strings.contains(comp.summary, "token-bucket"), "summary should preserve Turn 3 recent working context")
-  testing.expect(strings.contains(comp.summary, "preserve JWT & rate limiter context"), "summary should include user focus")
-
-  after_run := get_run(eng, arena, "run-compact-test") catch {
-    testing.expect(false, "get_run after compact failed")
-    return
-  }
-  after_steps := get_run_steps(eng, arena, "run-compact-test")
-  testing.expect(after_steps.len == 4, "non-destructive compaction must keep all 3 prior turns + 1 compact checkpoint")
-  testing.expect(after_steps[3].kind == "compact", "appended checkpoint must have kind == compact")
-  testing.expect(after_run.session_id.len == 0, "compaction should clear old CLI session_id")
-  testing.expect(after_run.context_tokens > 0 && after_run.context_tokens < 5000, "compaction should reset context_tokens to compacted estimate")
-  testing.expect(after_run.input_tokens == 170000, "compaction should preserve lifetime cumulative input_tokens for spend tracking")
-
-  // 4. Auto-compaction should NOT re-trigger immediately after compaction (0 turns since compact)
-  no_reason := should_auto_compact_run(eng, arena, &after_run, after_steps, "claude", "sonnet", now)
-  testing.expect(no_reason.len == 0, "should not auto-compact right after a compaction checkpoint")
-
-  // 5. Next steer prompt builder must include full compacted summary + pre-compaction working context
-  next_sid := append_steer_step(eng, "run-compact-test", "Finish the rate limiter middleware", "claude", "sonnet")
-  with_next := get_run_steps(eng, arena, "run-compact-test")
-  seeded := build_steer_context_prompt(arena, &after_run, with_next, next_sid, "Finish the rate limiter middleware")
-  testing.expect(strings.contains(seeded, "<compacted_thread_context>"), "next steer should include compacted_thread_context block")
-  testing.expect(strings.contains(seeded, "verify_jwt_token"), "next steer should keep earlier decisions")
-  testing.expect(strings.contains(seeded, "token-bucket"), "next steer should keep recent pre-compaction context")
-  testing.expect(strings.contains(seeded, "Finish the rate limiter middleware"), "next steer should end with follow-up")
 }
 
 fn test_antigravity_stream_no_raw_ndjson_leak() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // 1. Structured NDJSON stream with empty parsed output must NEVER dump raw JSON lines
+    raw_ndjson := "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\"}}\n"
+    cancelled_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: stopped", 2, true)
+    testing.expect(cancelled_out.len == 0, "cancelled structured NDJSON stream must not dump raw JSON")
+
+    notes_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: permission auto-denied", 2, false)
+    testing.expect(notes_out == "jetski: permission auto-denied", "structured stream should surface non-JSON notes instead of raw NDJSON")
+
+    empty_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "", 2, false)
+    testing.expect(empty_out.len == 0, "structured stream with only JSON events and no prose must stay empty")
+
+    plain_err := resolve_streaming_final_output(.Antigravity, "", "fatal: binary failed to start", "fatal: binary failed to start", 0, false)
+    testing.expect(plain_err == "fatal: binary failed to start", "startup crash with 0 JSON lines should still surface raw error")
+
+    // 2. Truncated JSON lines must never be collected into non_json_notes
+    notes := strings.make_builder(128)
+    seen_json: usize = 0
+    record_stream_line_kind(.Antigravity, "{\"event\":\"init\"}", &seen_json, &notes)
+    record_stream_line_kind(.Antigravity, "{\"event\":\"step_update\",\"partial\":", &seen_json, &notes)
+    record_stream_line_kind(.Antigravity, "jetski: permission auto-denied", &seen_json, &notes)
+    testing.expect(seen_json == 1, "should count complete JSON event line")
+    testing.expect(strings.text(&notes) == "jetski: permission auto-denied", "truncated JSON line must not leak into non_json_notes")
+
+    // 3. Antigravity result event with empty response + denied_actions surfaces clean permission message
+    out := strings.make_builder(256)
+    denied_line := "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}"
+    handle_antigravity_line(eng, "run-agy-denied", "steer_1", denied_line, &out)
+    parsed := strings.text(&out)
+    testing.expect(strings.contains(parsed, "Bash"), "denied_actions should mention denied tool display_name")
+    testing.expect(!strings.contains(parsed, "\"event\""), "parsed output must never contain raw NDJSON")
   }
-  defer close_engine(eng)
-
-  // 1. Structured NDJSON stream with empty parsed output must NEVER dump raw JSON lines
-  raw_ndjson := "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\"}}\n"
-  cancelled_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: stopped", 2, true)
-  testing.expect(cancelled_out.len == 0, "cancelled structured NDJSON stream must not dump raw JSON")
-
-  notes_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: permission auto-denied", 2, false)
-  testing.expect(notes_out == "jetski: permission auto-denied", "structured stream should surface non-JSON notes instead of raw NDJSON")
-
-  empty_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "", 2, false)
-  testing.expect(empty_out.len == 0, "structured stream with only JSON events and no prose must stay empty")
-
-  plain_err := resolve_streaming_final_output(.Antigravity, "", "fatal: binary failed to start", "fatal: binary failed to start", 0, false)
-  testing.expect(plain_err == "fatal: binary failed to start", "startup crash with 0 JSON lines should still surface raw error")
-
-  // 2. Truncated JSON lines must never be collected into non_json_notes
-  notes := strings.make_builder(arena, 128)
-  seen_json: usize = 0
-  record_stream_line_kind(.Antigravity, "{\"event\":\"init\"}", &seen_json, &notes)
-  record_stream_line_kind(.Antigravity, "{\"event\":\"step_update\",\"partial\":", &seen_json, &notes)
-  record_stream_line_kind(.Antigravity, "jetski: permission auto-denied", &seen_json, &notes)
-  testing.expect(seen_json == 1, "should count complete JSON event line")
-  testing.expect(strings.text(&notes) == "jetski: permission auto-denied", "truncated JSON line must not leak into non_json_notes")
-
-  // 3. Antigravity result event with empty response + denied_actions surfaces clean permission message
-  out := strings.make_builder(arena, 256)
-  denied_line := "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}"
-  handle_antigravity_line(eng, "run-agy-denied", "steer_1", denied_line, &out)
-  parsed := strings.text(&out)
-  testing.expect(strings.contains(parsed, "Bash"), "denied_actions should mention denied tool display_name")
-  testing.expect(!strings.contains(parsed, "\"event\""), "parsed output must never contain raw NDJSON")
 }
 
 fn test_move_run_workspace_updates_cwd_and_clears_session() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
-  }
-  defer close_engine(eng)
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
 
-  now := unix_ms()
-  run := RunRecord{
-    id: "run-ws-move-1",
-    workspace: "dyn",
-    workflow_name: "quick",
-    title: "Move Workspace Test",
-    prompt: "Check workspace move",
-    status: "completed",
-    cwd: "/tmp/repo-a",
-    session_id: "sess_abc_123",
-    created_at: now,
-    updated_at: now,
-    finished_at: now,
-  }
-  empty_steps: []StepRecord
-  insert_run(eng, run, empty_steps) catch {
-    testing.expect(false, "insert_run failed")
-    return
-  }
-  set_run_session_id(eng, "run-ws-move-1", "sess_abc_123")
+    now := unix_ms()
+    run := RunRecord{
+      id: "run-ws-move-1",
+      workspace: "dyn",
+      workflow_name: "quick",
+      title: "Move Workspace Test",
+      prompt: "Check workspace move",
+      status: "completed",
+      cwd: "/tmp/repo-a",
+      session_id: "sess_abc_123",
+      created_at: now,
+      updated_at: now,
+      finished_at: now,
+    }
+    empty_steps: []StepRecord
+    insert_run(eng, run, empty_steps) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+    set_run_session_id(eng, "run-ws-move-1", "sess_abc_123")
 
-  // 1. Moving workspace with empty cwd preserves cwd & session_id
-  ok1 := move_run_workspace(eng, "run-ws-move-1", "scratch", "")
-  testing.expect(ok1, "move_run_workspace without cwd should succeed")
-  r1 := get_run(eng, arena, "run-ws-move-1") catch {
-    testing.expect(false, "get_run after move 1 failed")
-    return
-  }
-  testing.expect(r1.workspace == "scratch", "workspace should update to scratch")
-  testing.expect(r1.cwd == "/tmp/repo-a", "cwd should remain unchanged when new_cwd is empty")
-  testing.expect(r1.session_id == "sess_abc_123", "session_id should remain when cwd did not change")
+    // 1. Moving workspace with empty cwd preserves cwd & session_id
+    ok1 := move_run_workspace(eng, "run-ws-move-1", "scratch", "")
+    testing.expect(ok1, "move_run_workspace without cwd should succeed")
+    r1 := get_run(eng, "run-ws-move-1") catch {
+      testing.expect(false, "get_run after move 1 failed")
+      return
+    }
+    testing.expect(r1.workspace == "scratch", "workspace should update to scratch")
+    testing.expect(r1.cwd == "/tmp/repo-a", "cwd should remain unchanged when new_cwd is empty")
+    testing.expect(r1.session_id == "sess_abc_123", "session_id should remain when cwd did not change")
 
-  // 2. Moving workspace with a different cwd updates cwd and clears session_id
-  ok2 := move_run_workspace(eng, "run-ws-move-1", "duet", "/tmp/repo-b")
-  testing.expect(ok2, "move_run_workspace with new cwd should succeed")
-  r2 := get_run(eng, arena, "run-ws-move-1") catch {
-    testing.expect(false, "get_run after move 2 failed")
-    return
-  }
-  testing.expect(r2.workspace == "duet", "workspace should update to duet")
-  testing.expect(r2.cwd == "/tmp/repo-b", "cwd should update to /tmp/repo-b")
-  testing.expect(r2.session_id.len == 0, "session_id should clear when cwd changes so CLI starts in new sandbox")
+    // 2. Moving workspace with a different cwd updates cwd and clears session_id
+    ok2 := move_run_workspace(eng, "run-ws-move-1", "duet", "/tmp/repo-b")
+    testing.expect(ok2, "move_run_workspace with new cwd should succeed")
+    r2 := get_run(eng, "run-ws-move-1") catch {
+      testing.expect(false, "get_run after move 2 failed")
+      return
+    }
+    testing.expect(r2.workspace == "duet", "workspace should update to duet")
+    testing.expect(r2.cwd == "/tmp/repo-b", "cwd should update to /tmp/repo-b")
+    testing.expect(r2.session_id.len == 0, "session_id should clear when cwd changes so CLI starts in new sandbox")
 
-  // 3. Moving to home with "." updates cwd to "." cleanly
-  set_run_session_id(eng, "run-ws-move-1", "sess_def_456")
-  ok3 := move_run_workspace(eng, "run-ws-move-1", "home", ".")
-  testing.expect(ok3, "move_run_workspace to home should succeed")
-  r3 := get_run(eng, arena, "run-ws-move-1") catch {
-    testing.expect(false, "get_run after move 3 failed")
-    return
+    // 3. Moving to home with "." updates cwd to "." cleanly
+    set_run_session_id(eng, "run-ws-move-1", "sess_def_456")
+    ok3 := move_run_workspace(eng, "run-ws-move-1", "home", ".")
+    testing.expect(ok3, "move_run_workspace to home should succeed")
+    r3 := get_run(eng, "run-ws-move-1") catch {
+      testing.expect(false, "get_run after move 3 failed")
+      return
+    }
+    testing.expect(r3.workspace == "home", "workspace should update to home")
+    testing.expect(r3.cwd == ".", "home move should update cwd to '.'")
+    testing.expect(r3.session_id.len == 0, "session_id should clear when moving from repo cwd to home")
   }
-  testing.expect(r3.workspace == "home", "workspace should update to home")
-  testing.expect(r3.cwd == ".", "home move should update cwd to '.'")
-  testing.expect(r3.session_id.len == 0, "session_id should clear when moving from repo cwd to home")
 }
 
 fn test_terminal_utf8_sanitize_and_delta_read() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // 1. Valid UTF-8 passes through unchanged; truncated/invalid bytes become '?' so json.marshal never drops chunks
-  raw_mixed: [11]u8 = ['o', 'k', ' ', 0xE2, 0x9C, 0x93, ' ', 0xE2, 0x9C, '!', '\n']
-  safe := sanitize_terminal_utf8(arena, strings.from_bytes(raw_mixed[..]))
-  testing.expect(strings.contains(safe, "ok ✓ "), "valid UTF-8 prefix should be preserved")
-  testing.expect(strings.contains(safe, "??!\n"), "truncated UTF-8 bytes should become '?'")
-  encoded := json.marshal<TerminalChunkEvent>(arena, TerminalChunkEvent{ data: safe }) catch ""
-  testing.expect(encoded.len > 0, "sanitized terminal output must marshal cleanly to JSON")
+    // 1. Valid UTF-8 passes through unchanged; truncated/invalid bytes become '?' so json.marshal never drops chunks
+    raw_mixed: [11]u8 = ['o', 'k', ' ', 0xE2, 0x9C, 0x93, ' ', 0xE2, 0x9C, '!', '\n']
+    safe := sanitize_terminal_utf8(strings.from_bytes(raw_mixed[..]))
+    testing.expect(strings.contains(safe, "ok ✓ "), "valid UTF-8 prefix should be preserved")
+    testing.expect(strings.contains(safe, "??!\n"), "truncated UTF-8 bytes should become '?'")
+    encoded := json.marshal<TerminalChunkEvent>(TerminalChunkEvent{ data: safe }) catch ""
+    testing.expect(encoded.len > 0, "sanitized terminal output must marshal cleanly to JSON")
 
-  // 2. Nonexistent cwd falls back cleanly instead of failing pty.spawn
-  fallback_cwd := resolve_terminal_cwd(arena, "/nonexistent-duet-path-xyz-999")
-  testing.expect(fallback_cwd != "/nonexistent-duet-path-xyz-999", "missing cwd should fall back")
+    // 2. Nonexistent cwd falls back cleanly instead of failing pty.spawn
+    fallback_cwd := resolve_terminal_cwd("/nonexistent-duet-path-xyz-999")
+    testing.expect(fallback_cwd != "/nonexistent-duet-path-xyz-999", "missing cwd should fall back")
 
-  // 3. Incremental delta read + list_terminal_sessions advance byte cursor without duplicating output
-  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
-    testing.expect(false, "failed to initialize in-memory engine")
-    return
+    // 3. Incremental delta read + list_terminal_sessions advance byte cursor without duplicating output
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    sync.lock(&eng.term_lock)
+    slot := &eng.terminals[0]
+    slot.active = true
+    slot.exited = false
+    slot.id_len = copy_small(slot.id_buf[..], "term-test-1")
+    slot.shell_len = copy_small(slot.shell_buf[..], "/bin/sh")
+    slot.cwd_len = copy_small(slot.cwd_buf[..], ".")
+    slot.ring = #alloc([]u8, TermRingSize)
+    slot.total_written = 0
+    append_terminal_bytes_locked(slot, "hello ")
+    sync.unlock(&eng.term_lock)
+
+    listed := list_terminal_sessions(eng)
+    testing.expect(listed.len == 1 && listed[0].id == "term-test-1", "list_terminal_sessions should include active slot")
+
+    d1 := read_terminal_delta(eng, "term-test-1", 0, 0) catch {
+      testing.expect(false, "read_terminal_delta 1 failed")
+      return
+    }
+    testing.expect(d1.data == "hello ", "first delta should return initial bytes")
+    testing.expect(d1.cursor == 6, "first cursor should equal bytes written")
+
+    sync.lock(&eng.term_lock)
+    append_terminal_bytes_locked(&eng.terminals[0], "world\n")
+    sync.unlock(&eng.term_lock)
+
+    d2 := read_terminal_delta(eng, "term-test-1", d1.cursor, 0) catch {
+      testing.expect(false, "read_terminal_delta 2 failed")
+      return
+    }
+    testing.expect(d2.data == "world\n", "second delta should return only new bytes")
+    testing.expect(d2.cursor == 12, "second cursor should advance to total bytes")
+
+    sync.lock(&eng.term_lock)
+    eng.terminals[0].active = false
+    sync.unlock(&eng.term_lock)
   }
-  defer close_engine(eng)
-
-  sync.lock(&eng.term_lock)
-  slot := &eng.terminals[0]
-  slot.active = true
-  slot.exited = false
-  slot.id_len = copy_small(slot.id_buf[..], "term-test-1")
-  slot.shell_len = copy_small(slot.shell_buf[..], "/bin/sh")
-  slot.cwd_len = copy_small(slot.cwd_buf[..], ".")
-  slot.ring = mem.push_bytes(arena, TermRingSize)
-  slot.total_written = 0
-  append_terminal_bytes_locked(slot, "hello ")
-  sync.unlock(&eng.term_lock)
-
-  listed := list_terminal_sessions(eng, arena)
-  testing.expect(listed.len == 1 && listed[0].id == "term-test-1", "list_terminal_sessions should include active slot")
-
-  d1 := read_terminal_delta(eng, arena, "term-test-1", 0, 0) catch {
-    testing.expect(false, "read_terminal_delta 1 failed")
-    return
-  }
-  testing.expect(d1.data == "hello ", "first delta should return initial bytes")
-  testing.expect(d1.cursor == 6, "first cursor should equal bytes written")
-
-  sync.lock(&eng.term_lock)
-  append_terminal_bytes_locked(&eng.terminals[0], "world\n")
-  sync.unlock(&eng.term_lock)
-
-  d2 := read_terminal_delta(eng, arena, "term-test-1", d1.cursor, 0) catch {
-    testing.expect(false, "read_terminal_delta 2 failed")
-    return
-  }
-  testing.expect(d2.data == "world\n", "second delta should return only new bytes")
-  testing.expect(d2.cursor == 12, "second cursor should advance to total bytes")
-
-  sync.lock(&eng.term_lock)
-  eng.terminals[0].active = false
-  sync.unlock(&eng.term_lock)
 }
 
 fn test_antigravity_permission_flags() {
@@ -1205,70 +1201,128 @@ fn test_antigravity_permission_flags() {
 }
 
 fn test_antigravity_hooks_and_real_cwd() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
 
-  // 1. Antigravity tool classification & decision payloads
-  testing.expect(is_readonly_tool_name("read_file"), "read_file should be read-only")
-  testing.expect(is_readonly_tool_name("search_web"), "search_web should be read-only")
-  testing.expect(is_edit_tool_name("edit_file"), "edit_file should be edit tool")
-  testing.expect(is_edit_tool_name("write_file"), "write_file should be edit tool")
-  testing.expect(!is_readonly_tool_name("run_command") && !is_edit_tool_name("run_command"), "run_command should require shell permission check")
+    // 1. Antigravity tool classification & decision payloads
+    testing.expect(is_readonly_tool_name("read_file"), "read_file should be read-only")
+    testing.expect(is_readonly_tool_name("search_web"), "search_web should be read-only")
+    testing.expect(is_edit_tool_name("edit_file"), "edit_file should be edit tool")
+    testing.expect(is_edit_tool_name("write_file"), "write_file should be edit tool")
+    testing.expect(!is_readonly_tool_name("run_command") && !is_edit_tool_name("run_command"), "run_command should require shell permission check")
 
-  ag_ok := format_hook_decision(arena, true, "auto_approve", "Approved once in Duet")
-  testing.expect(strings.contains(ag_ok, `"decision":"auto_approve"`), "Antigravity approve should emit decision=auto_approve")
-  testing.expect(strings.contains(ag_ok, `"reason":"Approved once in Duet"`), "Antigravity approve should include reason")
+    ag_ok := format_hook_decision(true, "auto_approve", "Approved once in Duet")
+    testing.expect(strings.contains(ag_ok, `"decision":"auto_approve"`), "Antigravity approve should emit decision=auto_approve")
+    testing.expect(strings.contains(ag_ok, `"reason":"Approved once in Duet"`), "Antigravity approve should include reason")
 
-  ag_deny := format_hook_decision(arena, true, "deny", "Blocked")
-  testing.expect(strings.contains(ag_deny, `"decision":"deny"`), "Antigravity deny should emit decision=deny")
+    ag_deny := format_hook_decision(true, "deny", "Blocked")
+    testing.expect(strings.contains(ag_deny, `"decision":"deny"`), "Antigravity deny should emit decision=deny")
 
-  cl_ok := format_hook_decision(arena, false, "allow", "Ok")
-  testing.expect(strings.contains(cl_ok, `"permissionDecision":"allow"`), "Claude hook output should remain hookSpecificOutput")
+    cl_ok := format_hook_decision(false, "allow", "Ok")
+    testing.expect(strings.contains(cl_ok, `"permissionDecision":"allow"`), "Claude hook output should remain hookSpecificOutput")
 
-  // 2. Non-destructive hooks.json merge preserves existing user hooks and updates duet-approve
-  fresh := merge_antigravity_hooks_json(arena, "", "/usr/local/bin/duet")
-  testing.expect(strings.contains(fresh, `"duet-approve"`), "fresh merge should contain duet-approve")
-  testing.expect(strings.contains(fresh, `/usr/local/bin/duet hook-approve --antigravity`), "fresh merge should invoke hook-approve --antigravity")
+    // 2. Non-destructive hooks.json merge preserves existing user hooks and updates duet-approve
+    fresh := merge_antigravity_hooks_json("", "/usr/local/bin/duet")
+    testing.expect(strings.contains(fresh, `"duet-approve"`), "fresh merge should contain duet-approve")
+    testing.expect(strings.contains(fresh, `/usr/local/bin/duet hook-approve --antigravity`), "fresh merge should invoke hook-approve --antigravity")
 
-  existing := `{"my-lint":{"PostToolUse":[{"matcher":"edit_file","hooks":[{"type":"command","command":"./lint.sh"}]}]},"duet-approve":{"PreToolUse":[]}}`
-  merged := merge_antigravity_hooks_json(arena, existing, "/opt/duet")
-  testing.expect(strings.contains(merged, `"my-lint"`), "merge must preserve existing user hooks")
-  testing.expect(strings.contains(merged, `/opt/duet hook-approve --antigravity`), "merge must refresh duet-approve command")
-  parsed := json.parse(arena, merged) catch nil
-  testing.expect(parsed != nil && json.is_object(parsed), "merged hooks.json must be valid JSON")
+    existing := `{"my-lint":{"PostToolUse":[{"matcher":"edit_file","hooks":[{"type":"command","command":"./lint.sh"}]}]},"duet-approve":{"PreToolUse":[]}}`
+    merged := merge_antigravity_hooks_json(existing, "/opt/duet")
+    testing.expect(strings.contains(merged, `"my-lint"`), "merge must preserve existing user hooks")
+    testing.expect(strings.contains(merged, `/opt/duet hook-approve --antigravity`), "merge must refresh duet-approve command")
+    parsed := json.parse(merged) catch nil
+    testing.expect(parsed != nil && json.is_object(parsed), "merged hooks.json must be valid JSON")
 
-  // 3. cu_resolve_abs_cwd uses kernel getcwd and returns an absolute path
-  cwd := cu_resolve_abs_cwd(arena)
-  testing.expect(cwd.len > 1 && cwd[0] == '/', "cu_resolve_abs_cwd should return an absolute directory path")
+    // 3. cu_resolve_abs_cwd uses kernel getcwd and returns an absolute path
+    cwd := cu_resolve_abs_cwd()
+    testing.expect(cwd.len > 1 && cwd[0] == '/', "cu_resolve_abs_cwd should return an absolute directory path")
 
-  // 4. Non-destructive Antigravity mcp_config.json merge preserves user servers and injects duet + enabled MCP connections
-  empty_conns: []ConnectionRecord
-  mcp_fresh := merge_antigravity_mcp_json(arena, "", "/usr/local/bin/duet", empty_conns)
-  testing.expect(strings.contains(mcp_fresh, `"mcpServers"`), "fresh mcp_config should contain mcpServers")
-  testing.expect(strings.contains(mcp_fresh, `"/usr/local/bin/duet"`), "fresh mcp_config should point duet to resolved binary")
-  testing.expect(strings.contains(mcp_fresh, `"args":["mcp"]`), "fresh mcp_config should pass mcp arg")
+    // 4. Non-destructive Antigravity mcp_config.json merge preserves user servers and injects duet + enabled MCP connections
+    empty_conns: []ConnectionRecord
+    mcp_fresh := merge_antigravity_mcp_json("", "/usr/local/bin/duet", empty_conns)
+    testing.expect(strings.contains(mcp_fresh, `"mcpServers"`), "fresh mcp_config should contain mcpServers")
+    testing.expect(strings.contains(mcp_fresh, `"/usr/local/bin/duet"`), "fresh mcp_config should point duet to resolved binary")
+    testing.expect(strings.contains(mcp_fresh, `"args":["mcp"]`), "fresh mcp_config should pass mcp arg")
 
-  sample_conns: [3]ConnectionRecord = [
-    ConnectionRecord{ id: "c1", kind: "mcp", name: "sqlite-helper", command: "sqlite-mcp", args: "--db /tmp/test.db", enabled: true },
-    ConnectionRecord{ id: "c2", kind: "mcp", name: "remote-mcp", endpoint: "https://mcp.example.com/mcp", enabled: true },
-    ConnectionRecord{ id: "c3", kind: "mcp", name: "disabled-mcp", command: "nope", enabled: false },
-  ]
-  existing_mcp := `{"mcpServers":{"user-custom":{"command":"custom-bin","args":["--serve"]},"duet":{"command":"/old/duet","args":["mcp"]}}}`
-  mcp_merged := merge_antigravity_mcp_json(arena, existing_mcp, "/opt/duet", sample_conns[..])
-  testing.expect(strings.contains(mcp_merged, `"user-custom"`), "mcp merge must preserve user-defined MCP servers")
-  testing.expect(strings.contains(mcp_merged, `"/opt/duet"`), "mcp merge must refresh duet binary path")
-  testing.expect(!strings.contains(mcp_merged, `"/old/duet"`), "mcp merge must replace stale duet entry")
-  testing.expect(strings.contains(mcp_merged, `"sqlite-helper":{"command":"sqlite-mcp","args":["--db","/tmp/test.db"]}`), "mcp merge should include enabled stdio MCP connections")
-  testing.expect(strings.contains(mcp_merged, `"remote-mcp":{"url":"https://mcp.example.com/mcp"}`), "mcp merge should include enabled Streamable HTTP MCP connections")
-  testing.expect(!strings.contains(mcp_merged, `"disabled-mcp"`), "mcp merge should skip disabled MCP connections")
-  mcp_parsed := json.parse(arena, mcp_merged) catch nil
-  testing.expect(mcp_parsed != nil && json.is_object(mcp_parsed), "merged mcp_config.json must be valid JSON")
+    sample_conns: [3]ConnectionRecord = [
+      ConnectionRecord{ id: "c1", kind: "mcp", name: "sqlite-helper", command: "sqlite-mcp", args: "--db /tmp/test.db", enabled: true },
+      ConnectionRecord{ id: "c2", kind: "mcp", name: "remote-mcp", endpoint: "https://mcp.example.com/mcp", enabled: true },
+      ConnectionRecord{ id: "c3", kind: "mcp", name: "disabled-mcp", command: "nope", enabled: false },
+    ]
+    existing_mcp := `{"mcpServers":{"user-custom":{"command":"custom-bin","args":["--serve"]},"duet":{"command":"/old/duet","args":["mcp"]}}}`
+    mcp_merged := merge_antigravity_mcp_json(existing_mcp, "/opt/duet", sample_conns[..])
+    testing.expect(strings.contains(mcp_merged, `"user-custom"`), "mcp merge must preserve user-defined MCP servers")
+    testing.expect(strings.contains(mcp_merged, `"/opt/duet"`), "mcp merge must refresh duet binary path")
+    testing.expect(!strings.contains(mcp_merged, `"/old/duet"`), "mcp merge must replace stale duet entry")
+    testing.expect(strings.contains(mcp_merged, `"sqlite-helper":{"command":"sqlite-mcp","args":["--db","/tmp/test.db"]}`), "mcp merge should include enabled stdio MCP connections")
+    testing.expect(strings.contains(mcp_merged, `"remote-mcp":{"url":"https://mcp.example.com/mcp"}`), "mcp merge should include enabled Streamable HTTP MCP connections")
+    testing.expect(!strings.contains(mcp_merged, `"disabled-mcp"`), "mcp merge should skip disabled MCP connections")
+    mcp_parsed := json.parse(mcp_merged) catch nil
+    testing.expect(mcp_parsed != nil && json.is_object(mcp_parsed), "merged mcp_config.json must be valid JSON")
 
-  // 5. Antigravity subagent role protobuf extraction and prompt unwrapping
-  // Protobuf bytes: 0x0a 0x04 "self" 0x12 0x11 "Kit Site Migrator"
-  sample_hex := "0042270a0473656c6612114b69742053697465204d69677261746f7238"
-  role := extract_antigravity_role_from_summary(arena, sample_hex, "self")
-  testing.expect(role == "Kit Site Migrator", "should extract exact subagent Role from Antigravity raw_summary")
-  unwrapped := strip_antigravity_subagent_prompt(arena, "<SYSTEM_MESSAGE>\n[Message] sender=abc content=Port kit/site to regions\n</SYSTEM_MESSAGE>")
-  testing.expect(unwrapped == "Port kit/site to regions", "should strip Antigravity SYSTEM_MESSAGE wrapper from subagent prompt")
+    // 5. Antigravity subagent role protobuf extraction and prompt unwrapping
+    // Protobuf bytes: 0x0a 0x04 "self" 0x12 0x11 "Kit Site Migrator"
+    sample_hex := "0042270a0473656c6612114b69742053697465204d69677261746f7238"
+    role := extract_antigravity_role_from_summary(sample_hex, "self")
+    testing.expect(role == "Kit Site Migrator", "should extract exact subagent Role from Antigravity raw_summary")
+    unwrapped := strip_antigravity_subagent_prompt("<SYSTEM_MESSAGE>\n[Message] sender=abc content=Port kit/site to regions\n</SYSTEM_MESSAGE>")
+    testing.expect(unwrapped == "Port kit/site to regions", "should strip Antigravity SYSTEM_MESSAGE wrapper from subagent prompt")
+  }
+}
+
+fn test_tail_step_windowing_and_runs_etag() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    etag0 := runs_list_etag(eng, 1000)
+    testing.expect(strings.starts_with(etag0, "W/\""), "runs_list_etag should emit weak ETag")
+
+    now := unix_ms()
+    run := RunRecord{
+      id: "run-tail-1",
+      workspace: "duet",
+      workflow_name: "quick",
+      title: "Tail Pagination Test",
+      prompt: "First prompt",
+      status: "completed",
+      cwd: "/tmp/duet",
+      created_at: now,
+      updated_at: now,
+      finished_at: now,
+    }
+    steps: [5]StepRecord = [
+      StepRecord{ run_id: "run-tail-1", step_id: "s1", title: "Turn 1", kind: "agent", status: "completed", prompt: "p1", output: "o1", started_at: now + 1, finished_at: now + 2, seq: 1 },
+      StepRecord{ run_id: "run-tail-1", step_id: "s2", title: "Turn 2", kind: "agent", status: "completed", prompt: "p2", output: "o2", started_at: now + 3, finished_at: now + 4, seq: 2 },
+      StepRecord{ run_id: "run-tail-1", step_id: "s3", title: "Turn 3", kind: "agent", status: "completed", prompt: "p3", output: "o3", started_at: now + 5, finished_at: now + 6, seq: 3 },
+      StepRecord{ run_id: "run-tail-1", step_id: "s4", title: "Turn 4", kind: "agent", status: "completed", prompt: "p4", output: "o4", started_at: now + 7, finished_at: now + 8, seq: 4 },
+      StepRecord{ run_id: "run-tail-1", step_id: "s5", title: "Turn 5", kind: "agent", status: "completed", prompt: "p5", output: "o5", started_at: now + 9, finished_at: now + 10, seq: 5 },
+    ]
+    insert_run(eng, run, steps[..]) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+
+    etag1 := runs_list_etag(eng, 1000)
+    testing.expect(etag1 != etag0, "runs_list_etag should change after inserting a run")
+    etag1_again := runs_list_etag(eng, 1000)
+    testing.expect(etag1 == etag1_again, "runs_list_etag should be deterministic when unchanged")
+
+    testing.expect(count_run_steps(eng, "run-tail-1") == 5, "count_run_steps should return 5")
+    tail := get_run_steps_tail(eng, "run-tail-1", 2)
+    testing.expect(tail.len == 2, "get_run_steps_tail(2) should return 2 steps")
+    testing.expect(tail[0].step_id == "s4" && tail[1].step_id == "s5", "tail steps should be last 2 in chronological order")
+
+    detail_tail := build_run_detail_windowed(eng, run, 2, 100)
+    testing.expect(detail_tail.steps.len == 2, "windowed detail should include 2 tail steps")
+    testing.expect(detail_tail.total_steps == 5, "windowed detail should report total_steps=5")
+    testing.expect(detail_tail.has_earlier_steps, "windowed detail should set has_earlier_steps=true")
+
+    detail_full := build_run_detail(eng, run)
+    testing.expect(detail_full.steps.len == 5, "full detail should include all 5 steps")
+    testing.expect(detail_full.total_steps == 5, "full detail should report total_steps=5")
+    testing.expect(!detail_full.has_earlier_steps, "full detail should set has_earlier_steps=false")
+  }
 }

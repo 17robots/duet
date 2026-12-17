@@ -2,7 +2,6 @@
 
 use "core/io"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -27,19 +26,18 @@ fn is_safe_rel_path(path: str) bool {
 }
 
 fn collect_tree_recursive(
-  arena: *mem.Arena,
   root: str,
   rel_prefix: str,
   depth: usize,
   out: []FileTreeEntry,
   count: *usize,
-) {
+) in region {
   if depth > 4 || count.* >= out.len { return }
   dir_path := root
   if rel_prefix.len > 0 {
-    dir_path = strings.format(arena, "{}/{}", root, rel_prefix)
+    dir_path = strings.format("{}/{}", root, rel_prefix)
   }
-  entries := fs.list(arena, dir_path) catch { return }
+  entries := fs.list(dir_path) catch { return }
 
   // Directories first, then files.
   for pass in 0..2 {
@@ -52,7 +50,7 @@ fn collect_tree_recursive(
 
       rel := entry.name
       if rel_prefix.len > 0 {
-        rel = strings.format(arena, "{}/{}", rel_prefix, entry.name)
+        rel = strings.format("{}/{}", rel_prefix, entry.name)
       }
       out[count.*] = FileTreeEntry{
         path: rel,
@@ -62,27 +60,27 @@ fn collect_tree_recursive(
       }
       count.* += 1
       if is_dir {
-        collect_tree_recursive(arena, root, rel, depth + 1, out, count)
+        collect_tree_recursive(root, rel, depth + 1, out, count)
       }
     }
   }
 }
 
-fn list_project_files(arena: *mem.Arena, root: str) []FileTreeEntry {
+fn list_project_files(root: str) []FileTreeEntry in region {
   base := root
   if base.len == 0 { base = "." }
-  buf := mem.push_array<FileTreeEntry>(arena, 400)
+  buf := #alloc([]FileTreeEntry, 400)
   count: usize = 0
-  collect_tree_recursive(arena, base, "", 0, buf, &count)
+  collect_tree_recursive(base, "", 0, buf, &count)
   return buf[..count]
 }
 
-fn read_project_file(arena: *mem.Arena, root: str, rel_path: str) FileReadResponse!io.IoErr {
+fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in region {
   if !is_safe_rel_path(rel_path) { fail .InvalidInput }
   base := root
   if base.len == 0 { base = "." }
-  full := strings.format(arena, "{}/{}", base, rel_path)
-  raw := try read_text_capped(arena, full, 512 * mem.KiB)
+  full := strings.format("{}/{}", base, rel_path)
+  raw := try read_text_capped(full, 512 * KiB)
   // Detect binary files cleanly (NUL byte in first 512 bytes).
   check_len := raw.len
   if check_len > 512 { check_len = 512 }
@@ -105,22 +103,21 @@ fn read_project_file(arena: *mem.Arena, root: str, rel_path: str) FileReadRespon
 }
 
 fn write_project_file(
-  arena: *mem.Arena,
   root: str,
   rel_path: str,
   content: str,
-) FileWriteResponse {
+) FileWriteResponse in region {
   if !is_safe_rel_path(rel_path) {
     return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid relative file path" }
   }
   base := root
   if base.len == 0 { base = "." }
-  full := strings.format(arena, "{}/{}", base, rel_path)
+  full := strings.format("{}/{}", base, rel_path)
   fs.write_text(full, content) catch err {
     return FileWriteResponse{
       ok: false,
       path: rel_path,
-      error: strings.format(arena, "Failed writing file: {}", err),
+      error: strings.format("Failed writing file: {}", err),
     }
   }
   return FileWriteResponse{
@@ -131,13 +128,13 @@ fn write_project_file(
   }
 }
 
-fn search_project_files(arena: *mem.Arena, root: str, query: str) FileSearchResponse {
+fn search_project_files(root: str, query: str) FileSearchResponse in region {
   q := strings.trim(query)
   if q.len == 0 { return FileSearchResponse{ query: "", truncated: false } }
   dir := root
   if dir.len == 0 { dir = "." }
 
-  rg_exe := process.find_executable(arena, "rg") catch ""
+  rg_exe := process.find_executable("rg") catch ""
   raw_out: str = ""
   if rg_exe.len > 0 {
     argv: [11]str = [
@@ -153,10 +150,10 @@ fn search_project_files(arena: *mem.Arena, root: str, query: str) FileSearchResp
       q,
       ".",
     ]
-    cap := run_lab_cmd(arena, rg_exe, argv[..], dir) catch { break CmdCaptured{} }
+    cap := run_lab_cmd(rg_exe, argv[..], dir) catch { break CmdCaptured{} }
     raw_out = cap.output
   } else {
-    grep_exe := process.find_executable(arena, "grep") catch ""
+    grep_exe := process.find_executable("grep") catch ""
     if grep_exe.len > 0 {
       argv: [8]str = [
         grep_exe,
@@ -168,17 +165,19 @@ fn search_project_files(arena: *mem.Arena, root: str, query: str) FileSearchResp
         q,
         ".",
       ]
-      cap := run_lab_cmd(arena, grep_exe, argv[..], dir) catch { break CmdCaptured{} }
+      cap := run_lab_cmd(grep_exe, argv[..], dir) catch { break CmdCaptured{} }
       raw_out = cap.output
     }
   }
 
   max_hits: usize = 80
-  hits_buf := mem.push_array<FileSearchHit>(arena, max_hits)
+  hits_buf := #alloc([]FileSearchHit, max_hits)
   hit_count: usize = 0
   truncated := false
 
-  for line in strings.lines(raw_out) {
+  raw_lines := strings.lines(raw_out)
+  for strings.next_line(&raw_lines) {
+    line := raw_lines.item
     if line.len == 0 { continue }
     if hit_count >= max_hits {
       truncated = true
@@ -219,20 +218,22 @@ fn parse_u64_simple(s: str) u64 {
   return val
 }
 
-fn get_git_diffstat(arena: *mem.Arena, cwd: str) GitDiffStatResponse {
+fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
-  branch := strings.trim(run_git_capture(arena, dir, branch_args[..]))
+  branch := strings.trim(run_git_capture(dir, branch_args[..]))
   if branch.len == 0 { return GitDiffStatResponse{ is_repo: false } }
   num_args: [3]str = ["diff", "HEAD", "--numstat"]
-  num_raw := run_git_capture(arena, dir, num_args[..])
+  num_raw := run_git_capture(dir, num_args[..])
   files: u64 = 0
   ins: u64 = 0
   del: u64 = 0
-  for line in strings.lines(num_raw) {
+  num_lines := strings.lines(num_raw)
+  for strings.next_line(&num_lines) {
+    line := num_lines.item
     if line.len == 0 { continue }
-    parts := strings.split(arena, line, "\t")
+    parts := strings.split(line, "\t")
     if parts.len >= 3 {
       files += 1
       if parts[0] != "-" { ins += parse_u64_simple(parts[0]) }
@@ -248,32 +249,34 @@ fn get_git_diffstat(arena: *mem.Arena, cwd: str) GitDiffStatResponse {
   }
 }
 
-fn run_git_capture(arena: *mem.Arena, cwd: str, args: []str) str {
-  git_b := process.find_executable(arena, "git") catch ""
+fn run_git_capture(cwd: str, args: []str) str in region {
+  git_b := process.find_executable("git") catch ""
   if git_b.len == 0 { return "" }
-  argv := mem.push_array<str>(arena, args.len + 1)
+  argv := #alloc([]str, args.len + 1)
   argv[0] = git_b
   for a, i in args {
     argv[i + 1] = a
   }
-  cap := run_lab_cmd(arena, git_b, argv, cwd) catch { return "" }
+  cap := run_lab_cmd(git_b, argv, cwd) catch { return "" }
   if cap.exit.code != 0 { return "" }
   return cap.output
 }
 
-fn get_git_overview(arena: *mem.Arena, cwd: str) GitOverviewResponse {
+fn get_git_overview(cwd: str) GitOverviewResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
 
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
-  branch := strings.trim(run_git_capture(arena, dir, branch_args[..]))
+  branch := strings.trim(run_git_capture(dir, branch_args[..]))
   if branch.len == 0 { return GitOverviewResponse{ is_repo: false, branch: "", diff: "" } }
 
   status_args: [2]str = ["status", "--porcelain=v1"]
-  status_raw := run_git_capture(arena, dir, status_args[..])
-  changed_buf := mem.push_array<GitChangedFile>(arena, 200)
+  status_raw := run_git_capture(dir, status_args[..])
+  changed_buf := #alloc([]GitChangedFile, 200)
   changed_cnt: usize = 0
-  for line in strings.lines(status_raw) {
+  status_lines := strings.lines(status_raw)
+  for strings.next_line(&status_lines) {
+    line := status_lines.item
     if line.len < 4 || changed_cnt >= changed_buf.len { continue }
     code := strings.trim(line[..2])
     path := strings.trim(line[3..])
@@ -284,21 +287,23 @@ fn get_git_overview(arena: *mem.Arena, cwd: str) GitOverviewResponse {
 
   // Working tree diff (staged + unstaged against HEAD); if clean, show last commit patch!
   diff_args: [2]str = ["diff", "HEAD"]
-  diff_text := run_git_capture(arena, dir, diff_args[..])
+  diff_text := run_git_capture(dir, diff_args[..])
   diff_label: str = "Working tree vs HEAD"
   if strings.trim(diff_text).len == 0 {
     last_args: [4]str = ["show", "--stat", "--patch", "HEAD"]
-    diff_text = run_git_capture(arena, dir, last_args[..])
+    diff_text = run_git_capture(dir, last_args[..])
     diff_label = "Latest commit (HEAD)"
   }
 
   log_args: [4]str = ["log", "-n", "12", "--format=%h\t%s\t%cr\t%an"]
-  log_raw := run_git_capture(arena, dir, log_args[..])
-  commit_buf := mem.push_array<GitCommitInfo>(arena, 20)
+  log_raw := run_git_capture(dir, log_args[..])
+  commit_buf := #alloc([]GitCommitInfo, 20)
   commit_cnt: usize = 0
-  for line in strings.lines(log_raw) {
+  log_lines := strings.lines(log_raw)
+  for strings.next_line(&log_lines) {
+    line := log_lines.item
     if line.len == 0 || commit_cnt >= commit_buf.len { continue }
-    parts := strings.split(arena, line, "\t")
+    parts := strings.split(line, "\t")
     if parts.len >= 4 {
       commit_buf[commit_cnt] = GitCommitInfo{
         hash: parts[0],
@@ -320,21 +325,21 @@ fn get_git_overview(arena: *mem.Arena, cwd: str) GitOverviewResponse {
   }
 }
 
-fn get_git_file_diff(arena: *mem.Arena, cwd: str, path: str) str {
+fn get_git_file_diff(cwd: str, path: str) str in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   if !is_safe_rel_path(path) { return "" }
   args: [4]str = ["diff", "HEAD", "--", path]
-  diff := run_git_capture(arena, dir, args[..])
+  diff := run_git_capture(dir, args[..])
   if strings.trim(diff).len > 0 { return diff }
   show_args: [4]str = ["show", "HEAD", "--", path]
-  return run_git_capture(arena, dir, show_args[..])
+  return run_git_capture(dir, show_args[..])
 }
 
-fn list_github_prs(arena: *mem.Arena, cwd: str) PrListResponse {
+fn list_github_prs(cwd: str) PrListResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  gh_b := process.find_executable(arena, "gh") catch ""
+  gh_b := process.find_executable("gh") catch ""
   if gh_b.len == 0 {
     return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
   }
@@ -361,20 +366,20 @@ fn list_github_prs(arena: *mem.Arena, cwd: str) PrListResponse {
     "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft",
   ]
   _ = argv
-  cap := run_lab_cmd(arena, gh_b, argv9[..], dir) catch err {
-    return PrListResponse{ available: false, error: strings.format(arena, "gh failed: {}", err) }
+  cap := run_lab_cmd(gh_b, argv9[..], dir) catch err {
+    return PrListResponse{ available: false, error: strings.format("gh failed: {}", err) }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
     return PrListResponse{ available: true, error: msg }
   }
-  root := json.parse(arena, cap.output) catch {
+  root := json.parse(cap.output) catch {
     return PrListResponse{ available: true, error: "Failed to parse gh pr list JSON" }
   }
   if !json.is_array(root) { return PrListResponse{ available: true } }
   n := json.count(root)
-  items := mem.push_array<PrSummary>(arena, n)
+  items := #alloc([]PrSummary, n)
   for i in 0..n {
     item := json.at(root, i)
     author_obj := json.object_get(item, "author")
@@ -395,10 +400,10 @@ fn list_github_prs(arena: *mem.Arena, cwd: str) PrListResponse {
   return PrListResponse{ available: true, prs: items }
 }
 
-fn get_github_pr_detail(arena: *mem.Arena, cwd: str, number: str) PrDetailResponse {
+fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  gh_b := process.find_executable(arena, "gh") catch ""
+  gh_b := process.find_executable("gh") catch ""
   if gh_b.len == 0 { return PrDetailResponse{ error: "`gh` CLI not found on PATH" } }
   view_argv: [5]str = [gh_b, "pr", "view", number, "--json"]
   _ = view_argv
@@ -410,16 +415,16 @@ fn get_github_pr_detail(arena: *mem.Arena, cwd: str, number: str) PrDetailRespon
     "--json",
     "number,title,body,state,headRefName,baseRefName,url,additions,deletions,changedFiles,author",
   ]
-  vcap := run_lab_cmd(arena, gh_b, view_argv6[..], dir) catch err {
-    return PrDetailResponse{ error: strings.format(arena, "gh pr view failed: {}", err) }
+  vcap := run_lab_cmd(gh_b, view_argv6[..], dir) catch err {
+    return PrDetailResponse{ error: strings.format("gh pr view failed: {}", err) }
   }
   if vcap.exit.code != 0 { return PrDetailResponse{ error: strings.trim(vcap.errors) } }
-  root := json.parse(arena, vcap.output) catch {
+  root := json.parse(vcap.output) catch {
     return PrDetailResponse{ error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
   diff_argv: [4]str = [gh_b, "pr", "diff", number]
-  dcap := run_lab_cmd(arena, gh_b, diff_argv[..], dir) catch { break CmdCaptured{} }
+  dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch { break CmdCaptured{} }
   return PrDetailResponse{
     number: json.object_get(root, "number").text,
     title: json_str(root, "title"),
@@ -481,24 +486,23 @@ fn skill_already_present(items: []SkillInfo, count: usize, name: str) bool {
 }
 
 fn scan_skills_dir(
-  arena: *mem.Arena,
   base_dir: str,
   source_label: str,
   out: []SkillInfo,
   count: *usize,
-) {
-  entries := fs.list(arena, base_dir) catch { return }
+) in region {
+  entries := fs.list(base_dir) catch { return }
   for entry in entries {
     if count.* >= out.len { return }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
-    skill_md := strings.format(arena, "{}/{}/SKILL.md", base_dir, entry.name)
+    skill_md := strings.format("{}/{}/SKILL.md", base_dir, entry.name)
     if !fs.exists(skill_md) { continue }
-    raw := read_text_capped(arena, skill_md, 128 * mem.KiB) catch { continue }
+    raw := read_text_capped(skill_md, 128 * KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, entry.name)
     if skill_already_present(out, count.*, parsed.name) { continue }
     out[count.*] = SkillInfo{
-      name: strings.clone(arena, parsed.name),
-      description: strings.clone(arena, parsed.description),
+      name: #clone(parsed.name),
+      description: #clone(parsed.description),
       source: source_label,
       path: skill_md,
     }
@@ -506,32 +510,32 @@ fn scan_skills_dir(
   }
 }
 
-fn list_skills(arena: *mem.Arena, cwd: str) []SkillInfo {
+fn list_skills(cwd: str) []SkillInfo in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  buf := mem.push_array<SkillInfo>(arena, 200)
+  buf := #alloc([]SkillInfo, 200)
   count: usize = 0
 
   // Project-local skills first (highest precedence).
-  scan_skills_dir(arena, strings.format(arena, "{}/.agents/skills", dir), "project", buf, &count)
-  scan_skills_dir(arena, strings.format(arena, "{}/.claude/skills", dir), "project", buf, &count)
-  scan_skills_dir(arena, strings.format(arena, "{}/skills", dir), "project", buf, &count)
+  scan_skills_dir(strings.format("{}/.agents/skills", dir), "project", buf, &count)
+  scan_skills_dir(strings.format("{}/.claude/skills", dir), "project", buf, &count)
+  scan_skills_dir(strings.format("{}/skills", dir), "project", buf, &count)
 
   // User-global skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills).
-  home := process.environment_or(arena, "HOME", "")
+  home := process.environment_or("HOME", "")
   if home.len > 0 {
-    scan_skills_dir(arena, strings.format(arena, "{}/.agents/skills", home), "user", buf, &count)
-    scan_skills_dir(arena, strings.format(arena, "{}/.claude/skills", home), "claude", buf, &count)
-    scan_skills_dir(arena, strings.format(arena, "{}/.codex/skills", home), "codex", buf, &count)
+    scan_skills_dir(strings.format("{}/.agents/skills", home), "user", buf, &count)
+    scan_skills_dir(strings.format("{}/.claude/skills", home), "claude", buf, &count)
+    scan_skills_dir(strings.format("{}/.codex/skills", home), "codex", buf, &count)
   }
   return buf[..count]
 }
 
-fn read_skill_by_name(arena: *mem.Arena, cwd: str, name: str) SkillReadResponse!io.IoErr {
-  skills := list_skills(arena, cwd)
+fn read_skill_by_name(cwd: str, name: str) SkillReadResponse!io.IoErr in region {
+  skills := list_skills(cwd)
   for s in skills {
     if s.name == name {
-      raw := try read_text_capped(arena, s.path, 256 * mem.KiB)
+      raw := try read_text_capped(s.path, 256 * KiB)
       return SkillReadResponse{
         name: s.name,
         description: s.description,
@@ -575,28 +579,27 @@ fn first_meaningful_line(raw: str) str {
 }
 
 fn scan_commands_dir(
-  arena: *mem.Arena,
   base_dir: str,
   source_label: str,
   out: []CommandInfo,
   count: *usize,
-) {
-  entries := fs.list(arena, base_dir) catch { return }
+) in region {
+  entries := fs.list(base_dir) catch { return }
   for entry in entries {
     if count.* >= out.len { return }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
     if !strings.ends_with(entry.name, ".md") { continue }
     stem := entry.name[..entry.name.len - 3]
     if stem.len == 0 { continue }
-    full := strings.format(arena, "{}/{}", base_dir, entry.name)
-    raw := read_text_capped(arena, full, 128 * mem.KiB) catch { continue }
+    full := strings.format("{}/{}", base_dir, entry.name)
+    raw := read_text_capped(full, 128 * KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, stem)
     desc := parsed.description
     if desc.len == 0 { desc = first_meaningful_line(raw) }
     if command_already_present(out, count.*, parsed.name) { continue }
     out[count.*] = CommandInfo{
-      name: strings.clone(arena, parsed.name),
-      description: strings.clone(arena, desc),
+      name: #clone(parsed.name),
+      description: #clone(desc),
       source: source_label,
       path: full,
     }
@@ -604,29 +607,29 @@ fn scan_commands_dir(
   }
 }
 
-fn list_custom_commands(arena: *mem.Arena, cwd: str) []CommandInfo {
+fn list_custom_commands(cwd: str) []CommandInfo in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  buf := mem.push_array<CommandInfo>(arena, 200)
+  buf := #alloc([]CommandInfo, 200)
   count: usize = 0
 
-  scan_commands_dir(arena, strings.format(arena, "{}/.agents/commands", dir), "project", buf, &count)
-  scan_commands_dir(arena, strings.format(arena, "{}/.claude/commands", dir), "project", buf, &count)
-  scan_commands_dir(arena, strings.format(arena, "{}/commands", dir), "project", buf, &count)
+  scan_commands_dir(strings.format("{}/.agents/commands", dir), "project", buf, &count)
+  scan_commands_dir(strings.format("{}/.claude/commands", dir), "project", buf, &count)
+  scan_commands_dir(strings.format("{}/commands", dir), "project", buf, &count)
 
-  home := process.environment_or(arena, "HOME", "")
+  home := process.environment_or("HOME", "")
   if home.len > 0 {
-    scan_commands_dir(arena, strings.format(arena, "{}/.agents/commands", home), "user", buf, &count)
-    scan_commands_dir(arena, strings.format(arena, "{}/.claude/commands", home), "claude", buf, &count)
+    scan_commands_dir(strings.format("{}/.agents/commands", home), "user", buf, &count)
+    scan_commands_dir(strings.format("{}/.claude/commands", home), "claude", buf, &count)
   }
   return buf[..count]
 }
 
-fn read_custom_command_by_name(arena: *mem.Arena, cwd: str, name: str) CommandReadResponse!io.IoErr {
-  cmds := list_custom_commands(arena, cwd)
+fn read_custom_command_by_name(cwd: str, name: str) CommandReadResponse!io.IoErr in region {
+  cmds := list_custom_commands(cwd)
   for c in cmds {
     if c.name == name {
-      raw := try read_text_capped(arena, c.path, 256 * mem.KiB)
+      raw := try read_text_capped(c.path, 256 * KiB)
       return CommandReadResponse{
         name: c.name,
         description: c.description,
@@ -641,31 +644,31 @@ fn read_custom_command_by_name(arena: *mem.Arena, cwd: str, name: str) CommandRe
 // ============================================================
 // GIT WORKTREES, PER-TURN DIFF SNAPSHOTS & REWIND
 // ============================================================
-fn create_git_worktree(arena: *mem.Arena, repo_dir: str, run_id: str) WorktreeInfo {
+fn create_git_worktree(repo_dir: str, run_id: str) WorktreeInfo in region {
   dir := repo_dir
   if dir.len == 0 { dir = "." }
-  git_b := process.find_executable(arena, "git") catch ""
+  git_b := process.find_executable("git") catch ""
   if git_b.len == 0 { return WorktreeInfo{ ok: false, error: "git not found on PATH" } }
   // Ensure repo root exists.
   top_argv: [3]str = [git_b, "rev-parse", "--show-toplevel"]
-  top_cap := run_lab_cmd(arena, git_b, top_argv[..], dir) catch {
+  top_cap := run_lab_cmd(git_b, top_argv[..], dir) catch {
     return WorktreeInfo{ ok: false, error: "not inside a git repository" }
   }
   if top_cap.exit.code != 0 {
     return WorktreeInfo{ ok: false, error: "not inside a git repository" }
   }
   repo_root := strings.trim(top_cap.output)
-  wt_base := strings.format(arena, "{}/.duet/worktrees", repo_root)
+  wt_base := strings.format("{}/.duet/worktrees", repo_root)
   fs.make_directory_all(wt_base) catch {}
 
   short := run_id
   if short.len > 18 { short = short[short.len - 12..] }
-  branch := strings.format(arena, "duet/{}", short)
-  wt_path := strings.format(arena, "{}/{}", wt_base, run_id)
+  branch := strings.format("duet/{}", short)
+  wt_path := strings.format("{}/{}", wt_base, run_id)
 
   argv: [6]str = [git_b, "worktree", "add", "-b", branch, wt_path]
-  cap := run_lab_cmd(arena, git_b, argv[..], repo_root) catch err {
-    return WorktreeInfo{ ok: false, error: strings.format(arena, "git worktree add failed: {}", err) }
+  cap := run_lab_cmd(git_b, argv[..], repo_root) catch err {
+    return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
@@ -675,22 +678,22 @@ fn create_git_worktree(arena: *mem.Arena, repo_dir: str, run_id: str) WorktreeIn
   return WorktreeInfo{ ok: true, path: wt_path, branch: branch }
 }
 
-fn capture_git_diff_snapshot(arena: *mem.Arena, cwd: str) str {
+fn capture_git_diff_snapshot(cwd: str) str in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   d_args: [2]str = ["diff", "HEAD"]
-  d := run_git_capture(arena, dir, d_args[..])
-  if d.len > 32768 { return strings.format(arena, "{}\n... (diff truncated)", d[..32768]) }
+  d := run_git_capture(dir, d_args[..])
+  if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
   return d
 }
 
-fn rewind_git_worktree(arena: *mem.Arena, cwd: str) bool {
+fn rewind_git_worktree(cwd: str) bool in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  git_b := process.find_executable(arena, "git") catch ""
+  git_b := process.find_executable("git") catch ""
   if git_b.len == 0 { return false }
   argv: [4]str = [git_b, "checkout", "--", "."]
-  cap := run_lab_cmd(arena, git_b, argv[..], dir) catch { return false }
+  cap := run_lab_cmd(git_b, argv[..], dir) catch { return false }
   return cap.exit.code == 0
 }
 
@@ -706,14 +709,14 @@ fn b64_val(c: u8) i32 {
   return -1
 }
 
-fn decode_base64(arena: *mem.Arena, src: str) []u8 {
+fn decode_base64(src: str) []u8 in region {
   // Strip optional data:...;base64, prefix
   payload := src
   comma := strings.find_byte(payload, ',') catch payload.len
   if comma < payload.len && comma < 64 {
     payload = payload[comma + 1..]
   }
-  out := mem.push_bytes(arena, (payload.len / 4 + 2) * 3)
+  out := #alloc([]u8, (payload.len / 4 + 2) * 3)
   out_len: usize = 0
   acc: u32 = 0
   bits: u32 = 0
@@ -735,8 +738,8 @@ fn decode_base64(arena: *mem.Arena, src: str) []u8 {
   return out[..out_len]
 }
 
-fn sanitize_upload_name(arena: *mem.Arena, raw: str) str {
-  out := mem.push_bytes(arena, 80)
+fn sanitize_upload_name(raw: str) str in region {
+  out := #alloc([]u8, 80)
   n: usize = 0
   for i in 0..raw.len {
     if n >= 64 { break }
@@ -755,8 +758,8 @@ struct OpenAiWhisperJson {
   text: str,
 }
 
-fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest) VoiceTranscribeResponse {
-  decoded := decode_base64(arena, req.data_base64)
+fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeResponse in region {
+  decoded := decode_base64(req.data_base64)
   if decoded.len == 0 {
     return VoiceTranscribeResponse{ ok: false, error: "Empty audio recording" }
   }
@@ -764,19 +767,19 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
   ext: str = "webm"
   if strings.contains(req.mime_type, "wav") { ext = "wav" } else if strings.contains(req.mime_type, "ogg") { ext = "ogg" } else if strings.contains(req.mime_type, "mp4") || strings.contains(req.mime_type, "m4a") { ext = "m4a" } else if strings.contains(req.mime_type, "mpeg") || strings.contains(req.mime_type, "mp3") { ext = "mp3" }
 
-  tmp_path := strings.format(arena, ".duet/uploads/voice-{}.{}", unix_ms(), ext)
+  tmp_path := strings.format(".duet/uploads/voice-{}.{}", unix_ms(), ext)
   fs.write_all(tmp_path, decoded) catch err {
-    return VoiceTranscribeResponse{ ok: false, error: strings.format(arena, "Failed saving audio: {}", err) }
+    return VoiceTranscribeResponse{ ok: false, error: strings.format("Failed saving audio: {}", err) }
   }
   defer fs.remove(tmp_path) catch {}
 
   // 1. Try OpenAI Whisper API when OPENAI_API_KEY is available
-  api_key := process.environment_or(arena, "OPENAI_API_KEY", "")
+  api_key := process.environment_or("OPENAI_API_KEY", "")
   if api_key.len > 0 {
-    curl_bin := process.find_executable(arena, "curl") catch ""
+    curl_bin := process.find_executable("curl") catch ""
     if curl_bin.len > 0 {
-      auth_hdr := strings.format(arena, "Authorization: Bearer {}", api_key)
-      file_arg := strings.format(arena, "file=@{}", tmp_path)
+      auth_hdr := strings.format("Authorization: Bearer {}", api_key)
+      file_arg := strings.format("file=@{}", tmp_path)
       argv: [11]str = [
         curl_bin,
         "-sS",
@@ -790,9 +793,9 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
         "-F",
         "model=whisper-1",
       ]
-      cap := run_lab_cmd(arena, curl_bin, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(curl_bin, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-        parsed := json.unmarshal<OpenAiWhisperJson>(arena, cap.output) catch {
+        parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch {
           break OpenAiWhisperJson{}
         }
         if strings.trim(parsed.text).len > 0 {
@@ -807,10 +810,10 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
   }
 
   // 2. Fallback: local whisper CLI (`whisper-cli` or `whisper`)
-  whisper_cli := process.find_executable(arena, "whisper-cli") catch ""
+  whisper_cli := process.find_executable("whisper-cli") catch ""
   if whisper_cli.len > 0 {
     argv: [3]str = [whisper_cli, "-nt", tmp_path]
-    cap := run_lab_cmd(arena, whisper_cli, argv[..], ".") catch { break CmdCaptured{} }
+    cap := run_lab_cmd(whisper_cli, argv[..], ".") catch { break CmdCaptured{} }
     if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
       return VoiceTranscribeResponse{
         ok: true,
@@ -820,10 +823,10 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
     }
   }
 
-  whisper_py := process.find_executable(arena, "whisper") catch ""
+  whisper_py := process.find_executable("whisper") catch ""
   if whisper_py.len > 0 {
     argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
-    cap := run_lab_cmd(arena, whisper_py, argv[..], ".") catch { break CmdCaptured{} }
+    cap := run_lab_cmd(whisper_py, argv[..], ".") catch { break CmdCaptured{} }
     if cap.exit.code == 0 {
       out_trim := strings.trim(cap.output)
       if out_trim.len > 0 {
@@ -842,23 +845,23 @@ fn transcribe_voice_audio(arena: *mem.Arena, req: *const VoiceTranscribeRequest)
   }
 }
 
-fn save_uploaded_image(arena: *mem.Arena, name: str, data_b64: str) UploadResponse!io.IoErr {
+fn save_uploaded_image(name: str, data_b64: str) UploadResponse!io.IoErr in region {
   fs.make_directory_all(".duet/uploads") catch {}
-  safe := sanitize_upload_name(arena, name)
-  fname := strings.format(arena, "{}-{}", unix_ms(), safe)
-  rel_path := strings.format(arena, ".duet/uploads/{}", fname)
-  decoded := decode_base64(arena, data_b64)
+  safe := sanitize_upload_name(name)
+  fname := strings.format("{}-{}", unix_ms(), safe)
+  rel_path := strings.format(".duet/uploads/{}", fname)
+  decoded := decode_base64(data_b64)
   if decoded.len == 0 { fail .InvalidInput }
   try fs.write_all(rel_path, decoded)
   abs_path := rel_path
-  cwd := cu_resolve_abs_cwd(arena)
+  cwd := cu_resolve_abs_cwd()
   if cwd.len > 0 && strings.starts_with(cwd, "/") {
-    abs_path = strings.format(arena, "{}/{}", cwd, rel_path)
+    abs_path = strings.format("{}/{}", cwd, rel_path)
   }
   return UploadResponse{
     name: fname,
     path: abs_path,
-    url: strings.format(arena, "/api/uploads/{}", fname),
+    url: strings.format("/api/uploads/{}", fname),
     size: decoded.len,
   }
 }
@@ -873,19 +876,19 @@ fn is_tui_editor(name: str) bool {
     name == "micro"
 }
 
-fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
+fn open_file_in_editor(rel_or_abs: str) OpenConfigResponse in region out {
   target := rel_or_abs
   if !strings.starts_with(target, "/") {
     // Use physical kernel CWD (pwd -P) rather than inherited PWD, which systemd leaves pointing at $HOME.
-    cwd := cu_resolve_abs_cwd(arena)
+    cwd := cu_resolve_abs_cwd()
     if cwd.len > 0 && strings.starts_with(cwd, "/") {
-      target = strings.format(arena, "{}/{}", cwd, target)
+      target = strings.format("{}/{}", cwd, target)
     }
   }
 
   candidates: [9]str = [
-    process.environment_or(arena, "VISUAL", ""),
-    process.environment_or(arena, "EDITOR", ""),
+    process.environment_or("VISUAL", ""),
+    process.environment_or("EDITOR", ""),
     "zed",
     "code",
     "cursor",
@@ -899,7 +902,7 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   for cand, idx in candidates {
     if cand.len == 0 { continue }
     if idx == 1 && is_tui_editor(cand) { continue }
-    found := process.find_executable(arena, cand) catch ""
+    found := process.find_executable(cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -915,8 +918,6 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   }
 
   argv: [2]str = [chosen_exe, target]
-  spawn_arena := mem.arena_alloc(0)
-  env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
     break fs.File{}
   }
@@ -927,24 +928,27 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   defer {
     if fs.is_open(&dev_null) { fs.close(&dev_null) }
   }
-  _ = process.spawn(
-    spawn_arena,
-    chosen_exe,
-    argv[..],
-    process.Options{
-      input: redir,
-      output: redir,
-      error: redir,
-      environment: env,
-      group: true,
-    },
-  ) catch err {
-    mem.arena_release(spawn_arena)
-    return OpenConfigResponse{
-      ok: false,
-      editor: chosen_name,
-      path: target,
-      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+  region {
+    env := inherit_environment()
+    _ = process.spawn(
+      chosen_exe,
+      argv[..],
+      process.Options{
+        input: redir,
+        output: redir,
+        error: redir,
+        environment: env,
+        group: true,
+      },
+    ) catch err {
+      in out {
+        return OpenConfigResponse{
+          ok: false,
+          editor: chosen_name,
+          path: target,
+          error: strings.format("failed launching {}: {}", chosen_name, err),
+        }
+      }
     }
   }
   return OpenConfigResponse{
@@ -954,19 +958,19 @@ fn open_file_in_editor(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   }
 }
 
-fn open_file_external(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
+fn open_file_external(rel_or_abs: str) OpenConfigResponse in region out {
   target := rel_or_abs
   if !strings.starts_with(target, "/") {
-    cwd := cu_resolve_abs_cwd(arena)
+    cwd := cu_resolve_abs_cwd()
     if cwd.len > 0 && strings.starts_with(cwd, "/") {
-      target = strings.format(arena, "{}/{}", cwd, target)
+      target = strings.format("{}/{}", cwd, target)
     }
   }
   candidates: [2]str = ["xdg-open", "open"]
   chosen_exe: str = ""
   chosen_name: str = ""
   for cand in candidates {
-    found := process.find_executable(arena, cand) catch ""
+    found := process.find_executable(cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -981,8 +985,6 @@ fn open_file_external(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
     }
   }
   argv: [2]str = [chosen_exe, target]
-  spawn_arena := mem.arena_alloc(0)
-  env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
     break fs.File{}
   }
@@ -993,24 +995,27 @@ fn open_file_external(arena: *mem.Arena, rel_or_abs: str) OpenConfigResponse {
   defer {
     if fs.is_open(&dev_null) { fs.close(&dev_null) }
   }
-  _ = process.spawn(
-    spawn_arena,
-    chosen_exe,
-    argv[..],
-    process.Options{
-      input: redir,
-      output: redir,
-      error: redir,
-      environment: env,
-      group: true,
-    },
-  ) catch err {
-    mem.arena_release(spawn_arena)
-    return OpenConfigResponse{
-      ok: false,
-      editor: chosen_name,
-      path: target,
-      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+  region {
+    env := inherit_environment()
+    _ = process.spawn(
+      chosen_exe,
+      argv[..],
+      process.Options{
+        input: redir,
+        output: redir,
+        error: redir,
+        environment: env,
+        group: true,
+      },
+    ) catch err {
+      in out {
+        return OpenConfigResponse{
+          ok: false,
+          editor: chosen_name,
+          path: target,
+          error: strings.format("failed launching {}: {}", chosen_name, err),
+        }
+      }
     }
   }
   return OpenConfigResponse{
@@ -1064,40 +1069,40 @@ fn parent_dir_of(path: str) str {
   return ""
 }
 
-fn expand_home_path(arena: *mem.Arena, raw: str) str {
+fn expand_home_path(raw: str) str in region {
   trimmed := strings.trim(raw)
   if trimmed.len == 0 { return "" }
   if trimmed[0] == '~' {
-    home := process.environment_or(arena, "HOME", "")
+    home := process.environment_or("HOME", "")
     if home.len > 0 {
       if trimmed.len == 1 { return home }
       if trimmed[1] == '/' {
-        return strings.format(arena, "{}{}", trim_trailing_slash(home), trimmed[1..])
+        return strings.format("{}{}", trim_trailing_slash(home), trimmed[1..])
       }
     }
   }
   return trimmed
 }
 
-fn detect_dir_vcs(arena: *mem.Arena, dir_path: str) str {
+fn detect_dir_vcs(dir_path: str) str in region {
   clean := trim_trailing_slash(dir_path)
-  if fs.exists(strings.format(arena, "{}/.jj", clean)) { return "jj" }
-  if fs.exists(strings.format(arena, "{}/.git", clean)) { return "git" }
+  if fs.exists(strings.format("{}/.jj", clean)) { return "jj" }
+  if fs.exists(strings.format("{}/.git", clean)) { return "git" }
   return ""
 }
 
-fn default_projects_parent(arena: *mem.Arena) str {
-  pwd := cu_resolve_abs_cwd(arena)
+fn default_projects_parent() str in region {
+  pwd := cu_resolve_abs_cwd()
   if pwd.len > 1 && pwd[0] == '/' {
     p := parent_dir_of(pwd)
     if p.len > 1 && fs.exists(p) { return p }
   }
-  home := process.environment_or(arena, "HOME", "")
+  home := process.environment_or("HOME", "")
   if home.len > 0 {
     clean_home := trim_trailing_slash(home)
     candidates: [4]str = ["projects", "dev", "code", "src"]
     for sub in candidates {
-      cand := strings.format(arena, "{}/{}", clean_home, sub)
+      cand := strings.format("{}/{}", clean_home, sub)
       if fs.exists(cand) { return cand }
     }
     return clean_home
@@ -1125,26 +1130,25 @@ fn push_unique_project(
 }
 
 fn scan_projects_dir(
-  arena: *mem.Arena,
   root: str,
   only_repos: bool,
   query: str,
   out: []DiscoveredProject,
   count: *usize,
-) {
+) in region {
   clean_root := trim_trailing_slash(root)
   if clean_root.len == 0 || !fs.exists(clean_root) { return }
-  entries := fs.list(arena, clean_root) catch { return }
+  entries := fs.list(clean_root) catch { return }
   for entry in entries {
     if count.* >= out.len { return }
     if entry.kind != .Directory { continue }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
     if is_ignored_name(entry.name) { continue }
-    full := strings.format(arena, "{}/{}", clean_root, entry.name)
+    full := strings.format("{}/{}", clean_root, entry.name)
     if clean_root == "/" {
-      full = strings.format(arena, "/{}", entry.name)
+      full = strings.format("/{}", entry.name)
     }
-    vcs := detect_dir_vcs(arena, full)
+    vcs := detect_dir_vcs(full)
     if only_repos && vcs.len == 0 { continue }
     if query.len > 0 && !contains_ascii_ci(entry.name, query) && !contains_ascii_ci(full, query) {
       continue
@@ -1153,17 +1157,17 @@ fn scan_projects_dir(
   }
 }
 
-fn discover_projects(arena: *mem.Arena, raw_query: str) ProjectDiscoverResponse {
-  def_parent := default_projects_parent(arena)
+fn discover_projects(raw_query: str) ProjectDiscoverResponse in region {
+  def_parent := default_projects_parent()
   q := strings.trim(raw_query)
-  out := mem.push_array<DiscoveredProject>(arena, 64)
+  out := #alloc([]DiscoveredProject, 64)
   count: usize = 0
 
   // Path autocomplete mode when query starts with `/` or `~`
   if q.len > 0 && (q[0] == '/' || q[0] == '~') {
-    expanded := expand_home_path(arena, q)
+    expanded := expand_home_path(q)
     if expanded.len > 0 && expanded[expanded.len - 1] == '/' {
-      scan_projects_dir(arena, expanded, false, "", out, &count)
+      scan_projects_dir(expanded, false, "", out, &count)
     } else {
       // Split into parent dir and name prefix
       last_slash: isize = -1
@@ -1174,10 +1178,10 @@ fn discover_projects(arena: *mem.Arena, raw_query: str) ProjectDiscoverResponse 
         base_dir := expanded[..#cast(usize, last_slash)]
         if base_dir.len == 0 { base_dir = "/" }
         prefix := expanded[#cast(usize, last_slash) + 1..]
-        scan_projects_dir(arena, base_dir, false, prefix, out, &count)
+        scan_projects_dir(base_dir, false, prefix, out, &count)
         // If expanded itself is an existing directory, also list its immediate children
         if fs.exists(expanded) && count < out.len {
-          scan_projects_dir(arena, expanded, false, "", out, &count)
+          scan_projects_dir(expanded, false, "", out, &count)
         }
       }
     }
@@ -1188,15 +1192,15 @@ fn discover_projects(arena: *mem.Arena, raw_query: str) ProjectDiscoverResponse 
   }
 
   // Smart nearby discovery: scan server's sibling parent dir (all folders) + standard dev roots (repos)
-  scan_projects_dir(arena, def_parent, false, q, out, &count)
-  home := process.environment_or(arena, "HOME", "")
+  scan_projects_dir(def_parent, false, q, out, &count)
+  home := process.environment_or("HOME", "")
   if home.len > 0 {
     clean_home := trim_trailing_slash(home)
     roots: [6]str = ["projects", "dev", "code", "src", "work", "repos"]
     for sub in roots {
-      cand := strings.format(arena, "{}/{}", clean_home, sub)
+      cand := strings.format("{}/{}", clean_home, sub)
       if cand == def_parent { continue }
-      scan_projects_dir(arena, cand, true, q, out, &count)
+      scan_projects_dir(cand, true, q, out, &count)
     }
   }
 
@@ -1206,21 +1210,21 @@ fn discover_projects(arena: *mem.Arena, raw_query: str) ProjectDiscoverResponse 
   }
 }
 
-fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjectResponse {
+fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region {
   name := strings.trim(req.name)
   if name.len == 0 { return CreateProjectResponse{ ok: false, error: "Project name is required" } }
   if strings.contains(name, "/") || strings.contains(name, "\\") || strings.contains(name, "..") {
     return CreateProjectResponse{ ok: false, error: "Project name cannot contain path separators or .." }
   }
 
-  parent := expand_home_path(arena, req.parent_dir)
+  parent := expand_home_path(req.parent_dir)
   if parent.len == 0 {
-    parent = default_projects_parent(arena)
+    parent = default_projects_parent()
   }
   clean_parent := trim_trailing_slash(parent)
-  full_path := strings.format(arena, "{}/{}", clean_parent, name)
+  full_path := strings.format("{}/{}", clean_parent, name)
   if clean_parent == "/" {
-    full_path = strings.format(arena, "/{}", name)
+    full_path = strings.format("/{}", name)
   }
 
   fs.make_directory_all(full_path) catch err {
@@ -1228,14 +1232,14 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
       ok: false,
       name: name,
       path: full_path,
-      error: strings.format(arena, "Failed creating directory: {}", err),
+      error: strings.format("Failed creating directory: {}", err),
     }
   }
 
   vcs := strings.trim(req.vcs)
-  actual_vcs: str = detect_dir_vcs(arena, full_path)
+  actual_vcs: str = detect_dir_vcs(full_path)
   if vcs == "jj" && actual_vcs != "jj" {
-    jj_bin := process.find_executable(arena, "jj") catch ""
+    jj_bin := process.find_executable("jj") catch ""
     if jj_bin.len == 0 {
       return CreateProjectResponse{
         ok: false,
@@ -1245,12 +1249,12 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
       }
     }
     argv: [3]str = [jj_bin, "git", "init"]
-    cap := run_lab_cmd(arena, jj_bin, argv[..], full_path) catch err {
+    cap := run_lab_cmd(jj_bin, argv[..], full_path) catch err {
       return CreateProjectResponse{
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `jj git init` failed: {}", err),
+        error: strings.format("Directory created, but `jj git init` failed: {}", err),
       }
     }
     if cap.exit.code != 0 {
@@ -1258,12 +1262,12 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `jj git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
+        error: strings.format("Directory created, but `jj git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
       }
     }
     actual_vcs = "jj"
   } else if vcs == "git" && actual_vcs.len == 0 {
-    git_bin := process.find_executable(arena, "git") catch ""
+    git_bin := process.find_executable("git") catch ""
     if git_bin.len == 0 {
       return CreateProjectResponse{
         ok: false,
@@ -1273,12 +1277,12 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
       }
     }
     argv: [2]str = [git_bin, "init"]
-    cap := run_lab_cmd(arena, git_bin, argv[..], full_path) catch err {
+    cap := run_lab_cmd(git_bin, argv[..], full_path) catch err {
       return CreateProjectResponse{
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `git init` failed: {}", err),
+        error: strings.format("Directory created, but `git init` failed: {}", err),
       }
     }
     if cap.exit.code != 0 {
@@ -1286,7 +1290,7 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
         ok: false,
         name: name,
         path: full_path,
-        error: strings.format(arena, "Directory created, but `git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
+        error: strings.format("Directory created, but `git init` exited {}: {}", cap.exit.code, strings.trim(cap.errors)),
       }
     }
     actual_vcs = "git"
@@ -1300,15 +1304,15 @@ fn create_project_dir(arena: *mem.Arena, req: CreateProjectRequest) CreateProjec
   }
 }
 
-fn inspect_project_context(arena: *mem.Arena, raw_cwd: str) ProjectContextResponse {
+fn inspect_project_context(raw_cwd: str) ProjectContextResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_cwd))
   if cwd.len == 0 { cwd = "." }
 
   candidates: [5]str = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules", "CONVENTIONS.md"]
-  rules := mem.push_array<str>(arena, 5)
+  rules := #alloc([]str, 5)
   rcnt: usize = 0
   for name in candidates {
-    full := strings.format(arena, "{}/{}", cwd, name)
+    full := strings.format("{}/{}", cwd, name)
     if fs.exists(full) {
       rules[rcnt] = name
       rcnt += 1
@@ -1317,30 +1321,30 @@ fn inspect_project_context(arena: *mem.Arena, raw_cwd: str) ProjectContextRespon
 
   vcmd: str = ""
   vlabel: str = ""
-  if fs.exists(strings.format(arena, "{}/deck.dcf", cwd)) {
+  if fs.exists(strings.format("{}/deck.dcf", cwd)) {
     vcmd = "deck run check && deck run test"
     vlabel = "deck check + test"
-  } else if fs.exists(strings.format(arena, "{}/justfile", cwd)) {
+  } else if fs.exists(strings.format("{}/justfile", cwd)) {
     vcmd = "just check && just test"
     vlabel = "just check + test"
-  } else if fs.exists(strings.format(arena, "{}/dyn.dcf", cwd)) {
+  } else if fs.exists(strings.format("{}/dyn.dcf", cwd)) {
     vcmd = "dyn check . && dyn test ."
     vlabel = "dyn check + test"
-  } else if fs.exists(strings.format(arena, "{}/Cargo.toml", cwd)) {
+  } else if fs.exists(strings.format("{}/Cargo.toml", cwd)) {
     vcmd = "cargo test"
     vlabel = "cargo test"
-  } else if fs.exists(strings.format(arena, "{}/go.mod", cwd)) {
+  } else if fs.exists(strings.format("{}/go.mod", cwd)) {
     vcmd = "go test ./..."
     vlabel = "go test"
-  } else if fs.exists(strings.format(arena, "{}/package.json", cwd)) {
-    if fs.exists(strings.format(arena, "{}/bun.lock", cwd)) || fs.exists(strings.format(arena, "{}/bun.lockb", cwd)) {
+  } else if fs.exists(strings.format("{}/package.json", cwd)) {
+    if fs.exists(strings.format("{}/bun.lock", cwd)) || fs.exists(strings.format("{}/bun.lockb", cwd)) {
       vcmd = "bun run typecheck"
       vlabel = "bun typecheck"
     } else {
       vcmd = "npm test"
       vlabel = "npm test"
     }
-  } else if fs.exists(strings.format(arena, "{}/pyproject.toml", cwd)) || fs.exists(strings.format(arena, "{}/pytest.ini", cwd)) {
+  } else if fs.exists(strings.format("{}/pyproject.toml", cwd)) || fs.exists(strings.format("{}/pytest.ini", cwd)) {
     vcmd = "pytest"
     vlabel = "pytest"
   }
@@ -1353,12 +1357,12 @@ fn inspect_project_context(arena: *mem.Arena, raw_cwd: str) ProjectContextRespon
   }
 }
 
-fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) ProjectVerifyResponse {
+fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in region {
   cwd := trim_trailing_slash(strings.trim(req.cwd))
   if cwd.len == 0 { cwd = "." }
   cmd := strings.trim(req.command)
   if cmd.len == 0 {
-    ctx := inspect_project_context(arena, cwd)
+    ctx := inspect_project_context(cwd)
     cmd = ctx.verify_cmd
   }
   if cmd.len == 0 {
@@ -1371,21 +1375,21 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
   }
 
   start_ms := unix_ms()
-  bash_found := process.find_executable(arena, "bash") catch ""
+  bash_found := process.find_executable("bash") catch ""
   bash_bin: str = bash_found
   if bash_bin.len == 0 { bash_bin = "/bin/sh" }
   argv: [3]str = [bash_bin, "-c", cmd]
-  cap := run_lab_cmd(arena, bash_bin, argv[..], cwd) catch err {
+  cap := run_lab_cmd(bash_bin, argv[..], cwd) catch err {
     return ProjectVerifyResponse{
       ok: false,
       command: cmd,
       exit_code: 1,
       duration_ms: unix_ms() - start_ms,
-      output: strings.format(arena, "Failed running verify command: {}", err),
+      output: strings.format("Failed running verify command: {}", err),
     }
   }
   dur := unix_ms() - start_ms
-  b := strings.make_builder(arena, cap.output.len + cap.errors.len + 16)
+  b := strings.make_builder(cap.output.len + cap.errors.len + 16)
   if cap.output.len > 0 { strings.push(&b, cap.output) }
   if cap.errors.len > 0 {
     if strings.len(&b) > 0 { strings.push(&b, "\n") }
@@ -1405,23 +1409,23 @@ fn run_project_verify(arena: *mem.Arena, req: *const ProjectVerifyRequest) Proje
   }
 }
 
-fn get_pr_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrChecksResponse {
+fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
     return PrChecksResponse{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
   }
   argv: [6]str = [gh, "pr", "checks", pr_number, "--json", "name,state,bucket,workflow,link"]
-  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch {
+  cap := run_lab_cmd(gh, argv[..], cwd) catch {
     return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Failed running `gh pr checks`" }
   }
   raw := strings.trim(cap.output)
-  items := mem.push_array<PrCheckItem>(arena, 64)
+  items := #alloc([]PrCheckItem, 64)
   cnt: usize = 0
   has_fail := false
   if raw.len > 1 && raw[0] == '[' {
-    arr := json.parse(arena, raw) catch nil
+    arr := json.parse(raw) catch nil
     if json.is_array(arr) {
       n := json.count(arr)
       for i in 0..n {
@@ -1446,14 +1450,14 @@ fn get_pr_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrChecksRespon
   failed_logs: str = ""
   if has_fail {
     id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-    id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
-    id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
+    id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+    id_arr := json.parse(strings.trim(id_cap.output)) catch nil
     if json.is_array(id_arr) && json.count(id_arr) > 0 {
       first := json.at(id_arr, 0)
       db_id := json.object_get(first, "databaseId")
       if db_id != nil && db_id.text.len > 0 {
         lf_argv: [5]str = [gh, "run", "view", db_id.text, "--log-failed"]
-        lf_cap := run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap := run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
         txt := strings.trim(lf_cap.output)
         if txt.len > 8192 { txt = txt[txt.len - 8192..] }
         failed_logs = txt
@@ -1469,17 +1473,17 @@ fn get_pr_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrChecksRespon
   }
 }
 
-fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrRerunResponse {
+fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrRerunResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   _ = pr_number
   j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-  j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch {
+  j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch {
     return PrRerunResponse{ ok: false, error: "Could not list failed workflow runs" }
   }
-  arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
+  arr := json.parse(strings.trim(j_cap.output)) catch nil
   if !json.is_array(arr) || json.count(arr) == 0 {
     return PrRerunResponse{ ok: false, error: "No failed CI runs found to rerun" }
   }
@@ -1489,7 +1493,7 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrRer
     return PrRerunResponse{ ok: false, error: "Could not resolve failed workflow run ID" }
   }
   rr_argv: [5]str = [gh, "run", "rerun", db_id.text, "--failed"]
-  rr_cap := run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+  rr_cap := run_lab_cmd(gh, rr_argv[..], cwd) catch {
     return PrRerunResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
   }
   if rr_cap.exit.code != 0 {
@@ -1497,12 +1501,12 @@ fn rerun_pr_failed_checks(arena: *mem.Arena, raw_dir: str, pr_number: str) PrRer
   }
   return PrRerunResponse{
     ok: true,
-    message: strings.format(arena, "Re-triggered failed jobs on workflow run #{}", db_id.text),
+    message: strings.format("Re-triggered failed jobs on workflow run #{}", db_id.text),
     error: "",
   }
 }
 
-fn open_url_external(arena: *mem.Arena, raw_url: str) OpenUrlResponse {
+fn open_url_external(raw_url: str) OpenUrlResponse in region out {
   target := strings.trim(raw_url)
   if !strings.starts_with(target, "https://") && !strings.starts_with(target, "http://") {
     return OpenUrlResponse{
@@ -1515,7 +1519,7 @@ fn open_url_external(arena: *mem.Arena, raw_url: str) OpenUrlResponse {
   chosen_exe: str = ""
   chosen_name: str = ""
   for cand in candidates {
-    found := process.find_executable(arena, cand) catch ""
+    found := process.find_executable(cand) catch ""
     if found.len > 0 {
       chosen_exe = found
       chosen_name = cand
@@ -1530,8 +1534,6 @@ fn open_url_external(arena: *mem.Arena, raw_url: str) OpenUrlResponse {
     }
   }
   argv: [2]str = [chosen_exe, target]
-  spawn_arena := mem.arena_alloc(0)
-  env := inherit_environment(spawn_arena)
   dev_null := fs.open("/dev/null") catch {
     break fs.File{}
   }
@@ -1542,24 +1544,27 @@ fn open_url_external(arena: *mem.Arena, raw_url: str) OpenUrlResponse {
   defer {
     if fs.is_open(&dev_null) { fs.close(&dev_null) }
   }
-  _ = process.spawn(
-    spawn_arena,
-    chosen_exe,
-    argv[..],
-    process.Options{
-      input: redir,
-      output: redir,
-      error: redir,
-      environment: env,
-      group: true,
-    },
-  ) catch err {
-    mem.arena_release(spawn_arena)
-    return OpenUrlResponse{
-      ok: false,
-      opener: chosen_name,
-      url: target,
-      error: strings.format(arena, "failed launching {}: {}", chosen_name, err),
+  region {
+    env := inherit_environment()
+    _ = process.spawn(
+      chosen_exe,
+      argv[..],
+      process.Options{
+        input: redir,
+        output: redir,
+        error: redir,
+        environment: env,
+        group: true,
+      },
+    ) catch err {
+      in out {
+        return OpenUrlResponse{
+          ok: false,
+          opener: chosen_name,
+          url: target,
+          error: strings.format("failed launching {}: {}", chosen_name, err),
+        }
+      }
     }
   }
   return OpenUrlResponse{
@@ -1622,12 +1627,11 @@ fn classify_check_bucket(status: str, conclusion: str, state: str) str {
 }
 
 fn inspect_github_pr(
-  arena: *mem.Arena,
   raw_dir: str,
   raw_target: str,
   include_diff: bool,
   include_logs: bool,
-) PrInspectResponse {
+) PrInspectResponse in region {
   empty_checks: []PrCheckItem
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
@@ -1635,17 +1639,17 @@ fn inspect_github_pr(
   if target.len == 0 {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "PR number or URL is required" }
   }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "`gh` CLI not found on PATH" }
   }
   fields := "number,title,body,state,isDraft,author,headRefName,baseRefName,url,additions,deletions,changedFiles,reviewDecision,mergeable,updatedAt,statusCheckRollup"
   argv: [6]str = [gh, "pr", "view", target, "--json", fields]
-  vcap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
+  vcap := run_lab_cmd(gh, argv[..], cwd) catch err {
     return PrInspectResponse{
       ok: false,
       checks: empty_checks,
-      error: strings.format(arena, "gh pr view failed: {}", err),
+      error: strings.format("gh pr view failed: {}", err),
     }
   }
   if vcap.exit.code != 0 {
@@ -1654,7 +1658,7 @@ fn inspect_github_pr(
     if msg.len == 0 { msg = "Could not load pull request via gh CLI" }
     return PrInspectResponse{ ok: false, checks: empty_checks, error: msg }
   }
-  root := json.parse(arena, strings.trim(vcap.output)) catch {
+  root := json.parse(strings.trim(vcap.output)) catch {
     return PrInspectResponse{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
@@ -1670,7 +1674,7 @@ fn inspect_github_pr(
   }
 
   rollup := json.object_get(root, "statusCheckRollup")
-  checks_buf := mem.push_array<PrCheckItem>(arena, 96)
+  checks_buf := #alloc([]PrCheckItem, 96)
   cnt: usize = 0
   pass_cnt: i64 = 0
   fail_cnt: i64 = 0
@@ -1728,16 +1732,16 @@ fn inspect_github_pr(
     if run_id.len == 0 {
       if repo.len > 0 {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
-        id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
+        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
         }
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(arena, gh, id_argv[..], cwd) catch { break CmdCaptured{} }
-        id_arr := json.parse(arena, strings.trim(id_cap.output)) catch nil
+        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
@@ -1748,10 +1752,10 @@ fn inspect_github_pr(
       lf_cap := CmdCaptured{}
       if repo.len > 0 {
         lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
-        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
       } else {
         lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
-        lf_cap = run_lab_cmd(arena, gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
       }
       txt := strings.trim(lf_cap.output)
       if txt.len > 10240 { txt = txt[txt.len - 10240..] }
@@ -1762,7 +1766,7 @@ fn inspect_github_pr(
   diff_out: str = ""
   if include_diff {
     diff_argv: [4]str = [gh, "pr", "diff", target]
-    dcap := run_lab_cmd(arena, gh, diff_argv[..], cwd) catch { break CmdCaptured{} }
+    dcap := run_lab_cmd(gh, diff_argv[..], cwd) catch { break CmdCaptured{} }
     if dcap.exit.code == 0 {
       raw_diff := dcap.output
       if raw_diff.len > 204800 { raw_diff = raw_diff[..204800] }
@@ -1810,13 +1814,13 @@ fn inspect_github_pr(
   }
 }
 
-fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+fn merge_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   flag := "--squash"
   if req.method == "merge" {
@@ -1840,8 +1844,8 @@ fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionRespo
     argv[n] = "--delete-branch"
     n += 1
   }
-  cap := run_lab_cmd(arena, gh, argv[..n], cwd) catch err {
-    return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr merge failed: {}", err) }
+  cap := run_lab_cmd(gh, argv[..n], cwd) catch err {
+    return PrActionResponse{ ok: false, error: strings.format("gh pr merge failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
@@ -1853,17 +1857,17 @@ fn merge_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionRespo
   return PrActionResponse{ ok: true, message: msg, url: target }
 }
 
-fn ready_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+fn ready_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   argv: [4]str = [gh, "pr", "ready", target]
-  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
-    return PrActionResponse{ ok: false, error: strings.format(arena, "gh pr ready failed: {}", err) }
+  cap := run_lab_cmd(gh, argv[..], cwd) catch err {
+    return PrActionResponse{ ok: false, error: strings.format("gh pr ready failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
@@ -1873,15 +1877,15 @@ fn ready_github_pr(arena: *mem.Arena, req: *const PrActionRequest) PrActionRespo
   return PrActionResponse{ ok: true, message: "Marked PR ready for review", url: target }
 }
 
-fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionRequest) PrActionResponse {
+fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionResponse in region {
   cwd := trim_trailing_slash(strings.trim(req.dir))
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
   if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
-  info := inspect_github_pr(arena, cwd, target, false, false)
+  info := inspect_github_pr(cwd, target, false, false)
   run_id: str = ""
   for chk in info.checks {
     if chk.bucket == "fail" {
@@ -1895,16 +1899,16 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
   if run_id.len == 0 {
     if info.repo.len > 0 {
       j_argv: [9]str = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break CmdCaptured{} }
-      arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
+      j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch { break CmdCaptured{} }
+      arr := json.parse(strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
         if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
       }
     } else {
       j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(arena, gh, j_argv[..], cwd) catch { break CmdCaptured{} }
-      arr := json.parse(arena, strings.trim(j_cap.output)) catch nil
+      j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch { break CmdCaptured{} }
+      arr := json.parse(strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
         if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
@@ -1917,12 +1921,12 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
   rr_cap := CmdCaptured{}
   if info.repo.len > 0 {
     rr_argv: [7]str = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
-    rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+    rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
       return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
     }
   } else {
     rr_argv: [5]str = [gh, "run", "rerun", run_id, "--failed"]
-    rr_cap = run_lab_cmd(arena, gh, rr_argv[..], cwd) catch {
+    rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
       return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
     }
   }
@@ -1933,23 +1937,22 @@ fn rerun_github_pr_checks_by_target(arena: *mem.Arena, req: *const PrActionReque
   }
   return PrActionResponse{
     ok: true,
-    message: strings.format(arena, "Re-triggered failed jobs on workflow run #{}", run_id),
+    message: strings.format("Re-triggered failed jobs on workflow run #{}", run_id),
     url: target,
   }
 }
 
 fn parse_github_issues_json(
-  arena: *mem.Arena,
   raw_json: str,
   workspace: str,
   dir: str,
-) []IssueSummary {
+) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(arena, strings.trim(raw_json)) catch nil
+  arr := json.parse(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
-  out := mem.push_array<IssueSummary>(arena, n)
+  out := #alloc([]IssueSummary, n)
   cnt: usize = 0
   for i in 0..n {
     item := json.at(arr, i)
@@ -1969,7 +1972,7 @@ fn parse_github_issues_json(
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<str>(arena, ln)
+        lbuf := #alloc([]str, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -1984,7 +1987,7 @@ fn parse_github_issues_json(
     }
     out[cnt] = IssueSummary{
       source: "github",
-      key: strings.format(arena, "#{}", num),
+      key: strings.format("#{}", num),
       number: num,
       title: title,
       state: json_str(item, "state"),
@@ -2000,11 +2003,11 @@ fn parse_github_issues_json(
   return out[..cnt]
 }
 
-fn list_github_issues(arena: *mem.Arena, raw_dir: str, workspace: str) IssuesListResponse {
+fn list_github_issues(raw_dir: str, workspace: str) IssuesListResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   empty_items: []IssueSummary
-  gh := process.find_executable(arena, "gh") catch ""
+  gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
     return IssuesListResponse{ available: false, items: empty_items, error: "`gh` CLI not found on PATH" }
   }
@@ -2019,11 +2022,11 @@ fn list_github_issues(arena: *mem.Arena, raw_dir: str, workspace: str) IssuesLis
     "--json",
     "number,title,state,author,labels,url,updatedAt",
   ]
-  cap := run_lab_cmd(arena, gh, argv[..], cwd) catch err {
+  cap := run_lab_cmd(gh, argv[..], cwd) catch err {
     return IssuesListResponse{
       available: false,
       items: empty_items,
-      error: strings.format(arena, "gh issue list failed: {}", err),
+      error: strings.format("gh issue list failed: {}", err),
     }
   }
   if cap.exit.code != 0 {
@@ -2031,17 +2034,17 @@ fn list_github_issues(arena: *mem.Arena, raw_dir: str, workspace: str) IssuesLis
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
     return IssuesListResponse{ available: true, items: empty_items, error: msg }
   }
-  items := parse_github_issues_json(arena, cap.output, workspace, cwd)
+  items := parse_github_issues_json(cap.output, workspace, cwd)
   return IssuesListResponse{ available: true, items: items, error: "" }
 }
 
-fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: str, repo: str) []IssueSummary {
+fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(arena, strings.trim(raw_json)) catch nil
+  arr := json.parse(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
-  out := mem.push_array<IssueSummary>(arena, n)
+  out := #alloc([]IssueSummary, n)
   cnt: usize = 0
   for i in 0..n {
     item := json.at(arr, i)
@@ -2064,7 +2067,7 @@ fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: str, repo: str) []
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<str>(arena, ln)
+        lbuf := #alloc([]str, ln)
         lc: usize = 0
         for j in 0..ln {
           nm := json_str(json.at(labels_v, j), "name")
@@ -2078,7 +2081,7 @@ fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: str, repo: str) []
     }
     out[cnt] = IssueSummary{
       source: "github",
-      key: strings.format(arena, "#{}", num),
+      key: strings.format("#{}", num),
       number: num,
       title: title,
       state: json_str(item, "state"),
@@ -2094,14 +2097,14 @@ fn parse_github_rest_issues_json(arena: *mem.Arena, raw_json: str, repo: str) []
   return out[..cnt]
 }
 
-fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []IssueSummary {
+fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region {
   empty_items: []IssueSummary
   raw_repos := strings.trim(repos_csv)
   if raw_repos.len == 0 { return empty_items }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
 
-  buf := mem.push_array<IssueSummary>(arena, 24)
+  buf := #alloc([]IssueSummary, 24)
   total: usize = 0
   start: usize = 0
   for i in 0..raw_repos.len + 1 {
@@ -2109,11 +2112,11 @@ fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []Issu
       repo := strings.trim(raw_repos[start..i])
       start = i + 1
       if repo.len == 0 || !strings.contains(repo, "/") || total >= 20 { continue }
-      url := strings.format(arena, "https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
+      url := strings.format("https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
       tok := strings.trim(token)
       cap := CmdCaptured{}
       if tok.len > 0 {
-        auth_h := strings.format(arena, "Authorization: Bearer {}", tok)
+        auth_h := strings.format("Authorization: Bearer {}", tok)
         argv: [10]str = [
           curl, "-sS", "--max-time", "8",
           "-H", "Accept: application/vnd.github+json",
@@ -2124,7 +2127,7 @@ fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []Issu
           argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
           argv[6], argv[7], argv[8], argv[9], url,
         ]
-        cap = run_lab_cmd(arena, curl, argv11[..], ".") catch { break CmdCaptured{} }
+        cap = run_lab_cmd(curl, argv11[..], ".") catch { break CmdCaptured{} }
       } else {
         argv9: [9]str = [
           curl, "-sS", "--max-time", "8",
@@ -2132,10 +2135,10 @@ fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []Issu
           "-H", "User-Agent: duet",
           url,
         ]
-        cap = run_lab_cmd(arena, curl, argv9[..], ".") catch { break CmdCaptured{} }
+        cap = run_lab_cmd(curl, argv9[..], ".") catch { break CmdCaptured{} }
       }
       if cap.exit.code != 0 || cap.output.len == 0 { continue }
-      items := parse_github_rest_issues_json(arena, cap.output, repo)
+      items := parse_github_rest_issues_json(cap.output, repo)
       for it in items {
         if total >= 20 { break }
         buf[total] = it
@@ -2146,16 +2149,16 @@ fn list_github_rest_issues(arena: *mem.Arena, token: str, repos_csv: str) []Issu
   return buf[..total]
 }
 
-fn parse_linear_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
+fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  root := json.parse(arena, strings.trim(raw_json)) catch nil
+  root := json.parse(strings.trim(raw_json)) catch nil
   data := json.object_get(root, "data")
   issues_obj := json.object_get(data, "issues")
   nodes := json.object_get(issues_obj, "nodes")
   if !json.is_array(nodes) { return empty_items }
   n := json.count(nodes)
   if n == 0 { return empty_items }
-  out := mem.push_array<IssueSummary>(arena, n)
+  out := #alloc([]IssueSummary, n)
   cnt: usize = 0
   for i in 0..n {
     nd := json.at(nodes, i)
@@ -2189,7 +2192,7 @@ fn parse_linear_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
     if json.is_array(labels_nodes) {
       ln := json.count(labels_nodes)
       if ln > 0 {
-        lbuf := mem.push_array<str>(arena, ln)
+        lbuf := #alloc([]str, ln)
         lc: usize = 0
         for j in 0..ln {
           nm := json_str(json.at(labels_nodes, j), "name")
@@ -2219,24 +2222,23 @@ fn parse_linear_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
   return out[..cnt]
 }
 
-fn list_linear_issues(arena: *mem.Arena, api_key: str, team_key: str) []IssueSummary {
+fn list_linear_issues(api_key: str, team_key: str) []IssueSummary in region {
   empty_items: []IssueSummary
   key := strings.trim(api_key)
   if key.len == 0 { return empty_items }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
   tk := strings.trim(team_key)
   gql: str = ""
   if tk.len > 0 {
     gql = strings.format(
-      arena,
       `{{"query":"query {{ issues(first: 12, filter: {{ state: {{ type: {{ nin: [\"completed\", \"canceled\"] }} }}, team: {{ key: {{ eq: {} }} }} }}) {{ nodes {{ identifier number title url updatedAt state {{ name }} team {{ key }} assignee {{ name }} labels {{ nodes {{ name }} }} }} }} }}"}}`,
-      marshal_json_str(arena, tk, `""`),
+      marshal_json_str(tk, `""`),
     )
   } else {
     gql = `{"query":"query { issues(first: 12, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier number title url updatedAt state { name } team { key } assignee { name } labels { nodes { name } } } } }"}`
   }
-  auth_h := strings.format(arena, "Authorization: {}", key)
+  auth_h := strings.format("Authorization: {}", key)
   argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
@@ -2244,18 +2246,18 @@ fn list_linear_issues(arena: *mem.Arena, api_key: str, team_key: str) []IssueSum
     "-d", gql,
     "https://api.linear.app/graphql",
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
-  return parse_linear_issues_json(arena, cap.output)
+  return parse_linear_issues_json(cap.output)
 }
 
-fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
+fn parse_gitlab_issues_json(raw_json: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(arena, strings.trim(raw_json)) catch nil
+  arr := json.parse(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
-  out := mem.push_array<IssueSummary>(arena, n)
+  out := #alloc([]IssueSummary, n)
   cnt: usize = 0
   for i in 0..n {
     item := json.at(arr, i)
@@ -2267,7 +2269,7 @@ fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
     title := json_str(item, "title")
     if iid == 0 && title.len == 0 { continue }
     refs_v := json.object_get(item, "references")
-    key: str = strings.format(arena, "#{}", iid)
+    key: str = strings.format("#{}", iid)
     if refs_v != nil {
       sh := json_str(refs_v, "short")
       if sh.len > 0 { key = sh }
@@ -2281,7 +2283,7 @@ fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<str>(arena, ln)
+        lbuf := #alloc([]str, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -2311,31 +2313,31 @@ fn parse_gitlab_issues_json(arena: *mem.Arena, raw_json: str) []IssueSummary {
   return out[..cnt]
 }
 
-fn list_gitlab_issues(arena: *mem.Arena, raw_url: str, token: str) []IssueSummary {
+fn list_gitlab_issues(raw_url: str, token: str) []IssueSummary in region {
   empty_items: []IssueSummary
   tok := strings.trim(token)
   if tok.len == 0 { return empty_items }
   base := trim_trailing_slash(strings.trim(raw_url))
   if base.len == 0 { base = "https://gitlab.com" }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
-  url := strings.format(arena, "{}/api/v4/issues?state=opened&per_page=12", base)
-  hdr := strings.format(arena, "PRIVATE-TOKEN: {}", tok)
+  url := strings.format("{}/api/v4/issues?state=opened&per_page=12", base)
+  hdr := strings.format("PRIVATE-TOKEN: {}", tok)
   argv: [7]str = [curl, "-sS", "--max-time", "8", "-H", hdr, url]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
-  return parse_gitlab_issues_json(arena, cap.output)
+  return parse_gitlab_issues_json(cap.output)
 }
 
-fn parse_jira_issues_json(arena: *mem.Arena, raw_json: str, raw_base_url: str) []IssueSummary {
+fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  root := json.parse(arena, strings.trim(raw_json)) catch nil
+  root := json.parse(strings.trim(raw_json)) catch nil
   arr := json.object_get(root, "issues")
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
   base := trim_trailing_slash(strings.trim(raw_base_url))
-  out := mem.push_array<IssueSummary>(arena, n)
+  out := #alloc([]IssueSummary, n)
   cnt: usize = 0
   for i in 0..n {
     item := json.at(arr, i)
@@ -2364,7 +2366,7 @@ fn parse_jira_issues_json(arena: *mem.Arena, raw_json: str, raw_base_url: str) [
     if json.is_array(labels_v) {
       ln := json.count(labels_v)
       if ln > 0 {
-        lbuf := mem.push_array<str>(arena, ln)
+        lbuf := #alloc([]str, ln)
         lc: usize = 0
         for j in 0..ln {
           lv := json.at(labels_v, j)
@@ -2376,7 +2378,7 @@ fn parse_jira_issues_json(arena: *mem.Arena, raw_json: str, raw_base_url: str) [
         lbls = lbuf[..lc]
       }
     }
-    url := strings.format(arena, "{}/browse/{}", base, key)
+    url := strings.format("{}/browse/{}", base, key)
     out[cnt] = IssueSummary{
       source: "jira",
       key: key,
@@ -2395,16 +2397,16 @@ fn parse_jira_issues_json(arena: *mem.Arena, raw_json: str, raw_base_url: str) [
   return out[..cnt]
 }
 
-fn list_jira_issues(arena: *mem.Arena, raw_url: str, email: str, token: str) []IssueSummary {
+fn list_jira_issues(raw_url: str, email: str, token: str) []IssueSummary in region {
   empty_items: []IssueSummary
   base := trim_trailing_slash(strings.trim(raw_url))
   em := strings.trim(email)
   tok := strings.trim(token)
   if base.len == 0 || em.len == 0 || tok.len == 0 { return empty_items }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
-  url := strings.format(arena, "{}/rest/api/3/search/jql", base)
-  cred := strings.format(arena, "{}:{}", em, tok)
+  url := strings.format("{}/rest/api/3/search/jql", base)
+  cred := strings.format("{}:{}", em, tok)
   body := `{"jql":"statusCategory != Done ORDER BY updated DESC","maxResults":12,"fields":["summary","status","assignee","labels","project","updated"]}`
   argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
@@ -2412,27 +2414,27 @@ fn list_jira_issues(arena: *mem.Arena, raw_url: str, email: str, token: str) []I
     "-H", "Content-Type: application/json",
     "-d", body, url,
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return empty_items }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
-  return parse_jira_issues_json(arena, cap.output, base)
+  return parse_jira_issues_json(cap.output, base)
 }
 
 // ============================================================
 // WORKTREE CHANGED FILES, CONFLICT RADAR, MERGE & KNOWLEDGE STUDIO
 // ============================================================
-fn list_worktree_changed_files(arena: *mem.Arena, wt_path: str) []str {
+fn list_worktree_changed_files(wt_path: str) []str in region {
   empty_files: []str
   dir := trim_trailing_slash(strings.trim(wt_path))
   if dir.len == 0 || !fs.exists(dir) { return empty_files }
-  git := process.find_executable(arena, "git") catch ""
+  git := process.find_executable("git") catch ""
   if git.len == 0 { return empty_files }
 
-  buf := mem.push_array<str>(arena, 128)
+  buf := #alloc([]str, 128)
   cnt: usize = 0
 
   // 1. Uncommitted working tree changes
   st_argv: [4]str = [git, "status", "--porcelain", "-uall"]
-  st_cap := run_lab_cmd(arena, git, st_argv[..], dir) catch { break CmdCaptured{} }
+  st_cap := run_lab_cmd(git, st_argv[..], dir) catch { break CmdCaptured{} }
   if st_cap.exit.code == 0 && st_cap.output.len > 0 {
     start: usize = 0
     for i in 0..st_cap.output.len + 1 {
@@ -2462,8 +2464,8 @@ fn list_worktree_changed_files(arena: *mem.Arena, wt_path: str) []str {
   // 2. Also include files committed on the worktree branch relative to HEAD~1 / main / master
   base_cands: [2]str = ["main", "master"]
   for bc in base_cands {
-    d_argv: [4]str = [git, "diff", "--name-only", strings.format(arena, "{}...HEAD", bc)]
-    d_cap := run_lab_cmd(arena, git, d_argv[..], dir) catch { continue }
+    d_argv: [4]str = [git, "diff", "--name-only", strings.format("{}...HEAD", bc)]
+    d_cap := run_lab_cmd(git, d_argv[..], dir) catch { continue }
     if d_cap.exit.code != 0 { continue }
     if d_cap.output.len > 0 {
       s2: usize = 0
@@ -2502,11 +2504,10 @@ struct WorktreeMergeResult {
 }
 
 fn apply_worktree_to_base(
-  arena: *mem.Arena,
   wt_path: str,
   wt_branch: str,
   raw_base_dir: str,
-) WorktreeMergeResult {
+) WorktreeMergeResult in region {
   empty_cf: []str
   wt := trim_trailing_slash(strings.trim(wt_path))
   base := trim_trailing_slash(strings.trim(raw_base_dir))
@@ -2514,24 +2515,24 @@ fn apply_worktree_to_base(
     return WorktreeMergeResult{ ok: false, error: "Worktree directory not found on disk" }
   }
   if base.len == 0 { base = "." }
-  git := process.find_executable(arena, "git") catch ""
+  git := process.find_executable("git") catch ""
   if git.len == 0 { return WorktreeMergeResult{ ok: false, error: "git not found on PATH" } }
 
   // If the worktree has uncommitted changes, stage & commit them on the worktree branch first so merge is atomic.
   st_argv: [3]str = [git, "status", "--porcelain"]
-  st_cap := run_lab_cmd(arena, git, st_argv[..], wt) catch { break CmdCaptured{} }
+  st_cap := run_lab_cmd(git, st_argv[..], wt) catch { break CmdCaptured{} }
   if strings.trim(st_cap.output).len > 0 {
     add_argv: [3]str = [git, "add", "-A"]
-    _ = run_lab_cmd(arena, git, add_argv[..], wt) catch { break CmdCaptured{} }
+    _ = run_lab_cmd(git, add_argv[..], wt) catch { break CmdCaptured{} }
     cm_argv: [4]str = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
-    _ = run_lab_cmd(arena, git, cm_argv[..], wt) catch { break CmdCaptured{} }
+    _ = run_lab_cmd(git, cm_argv[..], wt) catch { break CmdCaptured{} }
   }
 
   // Resolve branch or commit SHA from worktree HEAD
   target_ref := strings.trim(wt_branch)
   if target_ref.len == 0 {
     rev_argv: [3]str = [git, "rev-parse", "HEAD"]
-    rev_cap := run_lab_cmd(arena, git, rev_argv[..], wt) catch { break CmdCaptured{} }
+    rev_cap := run_lab_cmd(git, rev_argv[..], wt) catch { break CmdCaptured{} }
     target_ref = strings.trim(rev_cap.output)
   }
   if target_ref.len == 0 {
@@ -2540,22 +2541,22 @@ fn apply_worktree_to_base(
 
   // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
   m_argv: [4]str = [git, "merge", "--no-edit", target_ref]
-  m_cap := run_lab_cmd(arena, git, m_argv[..], base) catch err {
-    return WorktreeMergeResult{ ok: false, error: strings.format(arena, "git merge failed: {}", err) }
+  m_cap := run_lab_cmd(git, m_argv[..], base) catch err {
+    return WorktreeMergeResult{ ok: false, error: strings.format("git merge failed: {}", err) }
   }
   if m_cap.exit.code == 0 {
     return WorktreeMergeResult{
       ok: true,
       merged: true,
       conflict_files: empty_cf,
-      detail: strings.format(arena, "Merged `{}` cleanly into {}", target_ref, base),
+      detail: strings.format("Merged `{}` cleanly into {}", target_ref, base),
     }
   }
 
   // Collect conflicting filenames before aborting
   u_argv: [4]str = [git, "diff", "--name-only", "--diff-filter=U"]
-  u_cap := run_lab_cmd(arena, git, u_argv[..], base) catch { break CmdCaptured{} }
-  cbuf := mem.push_array<str>(arena, 32)
+  u_cap := run_lab_cmd(git, u_argv[..], base) catch { break CmdCaptured{} }
+  cbuf := #alloc([]str, 32)
   ccnt: usize = 0
   if u_cap.output.len > 0 {
     s0: usize = 0
@@ -2571,7 +2572,7 @@ fn apply_worktree_to_base(
     }
   }
   ab_argv: [3]str = [git, "merge", "--abort"]
-  _ = run_lab_cmd(arena, git, ab_argv[..], base) catch { break CmdCaptured{} }
+  _ = run_lab_cmd(git, ab_argv[..], base) catch { break CmdCaptured{} }
 
   err_msg := strings.trim(m_cap.errors)
   if err_msg.len == 0 { err_msg = strings.trim(m_cap.output) }
@@ -2585,7 +2586,7 @@ fn apply_worktree_to_base(
   }
 }
 
-fn read_knowledge_docs(arena: *mem.Arena, raw_dir: str) []KnowledgeDocItem {
+fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   specs: [3][3]str = [
@@ -2593,13 +2594,13 @@ fn read_knowledge_docs(arena: *mem.Arena, raw_dir: str) []KnowledgeDocItem {
     ["claude", "CLAUDE.md", "CLAUDE.md"],
     ["duet_rules", ".duet/instructions.md", ".duet/instructions.md"],
   ]
-  out := mem.push_array<KnowledgeDocItem>(arena, 3)
+  out := #alloc([]KnowledgeDocItem, 3)
   for sp, i in specs {
-    full := strings.format(arena, "{}/{}", cwd, sp[2])
+    full := strings.format("{}/{}", cwd, sp[2])
     ex := fs.exists(full)
     body: str = ""
     if ex {
-      raw := read_text_capped(arena, full, 256 * mem.KiB) catch ""
+      raw := read_text_capped(full, 256 * KiB) catch ""
       body = raw
     }
     out[i] = KnowledgeDocItem{
@@ -2613,15 +2614,15 @@ fn read_knowledge_docs(arena: *mem.Arena, raw_dir: str) []KnowledgeDocItem {
   return out
 }
 
-fn save_knowledge_doc(arena: *mem.Arena, raw_dir: str, rel_path: str, content: str) bool {
+fn save_knowledge_doc(raw_dir: str, rel_path: str, content: str) bool in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   p := strings.trim(rel_path)
   if p != "AGENTS.md" && p != "CLAUDE.md" && p != ".duet/instructions.md" { return false }
   if p == ".duet/instructions.md" {
-    fs.make_directory_all(strings.format(arena, "{}/.duet", cwd)) catch {}
+    fs.make_directory_all(strings.format("{}/.duet", cwd)) catch {}
   }
-  full := strings.format(arena, "{}/{}", cwd, p)
+  full := strings.format("{}/{}", cwd, p)
   fs.write_text(full, content) catch { return false }
   return true
 }

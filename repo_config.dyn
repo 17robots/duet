@@ -1,5 +1,4 @@
 use "std/fs"
-use "heap/mem"
 use "std/process"
 use "std/sync"
 use "vendor/sqlite"
@@ -17,12 +16,12 @@ fn strip_dcf_quotes(raw: str) str {
   return s
 }
 
-fn load_repo_duet_config(arena: *mem.Arena, dir: str) RepoDuetConfig {
+fn load_repo_duet_config(dir: str) RepoDuetConfig in region {
   out := RepoDuetConfig{}
   base := strings.trim(dir)
   if base.len == 0 { base = "." }
-  cand1 := strings.format(arena, "{}/.duet.dcf", base)
-  cand2 := strings.format(arena, "{}/.duet/config.dcf", base)
+  cand1 := strings.format("{}/.duet.dcf", base)
+  cand2 := strings.format("{}/.duet/config.dcf", base)
   chosen := ""
   if fs.exists(cand1) {
     chosen = cand1
@@ -30,12 +29,12 @@ fn load_repo_duet_config(arena: *mem.Arena, dir: str) RepoDuetConfig {
     chosen = cand2
   }
   if chosen.len == 0 { return out }
-  raw := fs.read_text(arena, chosen) catch ""
+  raw := fs.read_text(chosen) catch ""
   if raw.len == 0 { return out }
 
   out.found = true
   out.path = chosen
-  lines := strings.split(arena, raw, "\n")
+  lines := strings.split(raw, "\n")
   for raw_line in lines {
     line := strings.trim(raw_line)
     if line.len == 0 || strings.starts_with(line, "//") || strings.starts_with(line, "#") { continue }
@@ -96,20 +95,20 @@ fn parse_usd_to_micros(raw: str) i64 {
   return dollars * 1_000_000 + frac
 }
 
-fn format_micros_usd(arena: *mem.Arena, micros: i64) str {
+fn format_micros_usd(micros: i64) str in region {
   v := micros
   if v < 0 { v = 0 }
   cents_total := (v + 5_000) / 10_000
   whole := cents_total / 100
   cents := cents_total % 100
   if cents < 10 {
-    return strings.format(arena, "{}.0{}", whole, cents)
+    return strings.format("{}.0{}", whole, cents)
   }
-  return strings.format(arena, "{}.{}", whole, cents)
+  return strings.format("{}.{}", whole, cents)
 }
 
-fn compute_budget_status(eng: *Engine, arena: *mem.Arena) BudgetStatusResponse {
-  s := load_app_settings(eng, arena)
+fn compute_budget_status(eng: *Engine) BudgetStatusResponse in region {
+  s := load_app_settings(eng)
   since_ms := unix_ms() - 86_400_000
   today_micros: i64 = 0
   sync.lock(&eng.lock)
@@ -134,15 +133,15 @@ fn compute_budget_status(eng: *Engine, arena: *mem.Arena) BudgetStatusResponse {
   over_daily := daily_limit_micros > 0 && today_micros >= daily_limit_micros
   return BudgetStatusResponse{
     today_micros: today_micros,
-    today_usd: format_micros_usd(arena, today_micros),
+    today_usd: format_micros_usd(today_micros),
     daily_limit_usd: strings.trim(s.daily_budget_usd),
     thread_limit_usd: strings.trim(s.thread_budget_usd),
     over_daily: over_daily,
   }
 }
 
-fn send_desktop_notification(arena: *mem.Arena, title: str, body: str, urgency: str) bool {
-  exe := process.find_executable(arena, "notify-send") catch ""
+fn send_desktop_notification(title: str, body: str, urgency: str) bool in region {
+  exe := process.find_executable("notify-send") catch ""
   if exe.len == 0 { return false }
   urg := strings.trim(urgency)
   if urg != "low" && urg != "critical" { urg = "normal" }
@@ -153,9 +152,9 @@ fn send_desktop_notification(arena: *mem.Arena, title: str, body: str, urgency: 
   argv: [8]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t]
   if b.len > 0 {
     argv2: [9]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t, b]
-    _ = run_lab_cmd(arena, exe, argv2[..], ".") catch { return false }
+    _ = run_lab_cmd(exe, argv2[..], ".") catch { return false }
     return true
   }
-  _ = run_lab_cmd(arena, exe, argv[..], ".") catch { return false }
+  _ = run_lab_cmd(exe, argv[..], ".") catch { return false }
   return true
 }

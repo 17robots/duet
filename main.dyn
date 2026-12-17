@@ -9,7 +9,6 @@
 
 use "core/parse"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -26,40 +25,57 @@ struct LaunchAppArgs {
 
 fn launch_desktop_app_entry(args: *LaunchAppArgs) {
   time.sleep(450 * time.Millisecond)
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    url := strings.format("http://127.0.0.1:{}", args.port)
+    env := inherit_environment()
+    dev_null := fs.open("/dev/null") catch {
+      break fs.File{}
+    }
+    redir := process.Redirect{}
+    if fs.is_open(&dev_null) {
+      redir = process.redirect(dev_null.descriptor)
+    }
+    defer {
+      if fs.is_open(&dev_null) { fs.close(&dev_null) }
+    }
 
-  url := strings.format(arena, "http://127.0.0.1:{}", args.port)
-  env := inherit_environment(arena)
-  dev_null := fs.open("/dev/null") catch {
-    break fs.File{}
-  }
-  redir := process.Redirect{}
-  if fs.is_open(&dev_null) {
-    redir = process.redirect(dev_null.descriptor)
-  }
-  defer {
-    if fs.is_open(&dev_null) { fs.close(&dev_null) }
-  }
+    if args.frameless {
+      browsers: [8]str = [
+        "helium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+        "vivaldi",
+      ]
+      for name in browsers {
+        exe := process.find_executable(name) catch ""
+        if exe.len == 0 { continue }
+        app_flag := strings.format("--app={}", url)
+        argv: [4]str = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
+        _ = process.spawn(
+          exe,
+          argv[..],
+          process.Options{
+            input: redir,
+            output: redir,
+            error: redir,
+            environment: env,
+            group: true,
+          },
+        ) catch { continue }
+        return
+      }
+    }
 
-  if args.frameless {
-    browsers: [8]str = [
-      "helium-browser",
-      "google-chrome-stable",
-      "google-chrome",
-      "chromium",
-      "chromium-browser",
-      "brave",
-      "brave-browser",
-      "vivaldi",
-    ]
-    for name in browsers {
-      exe := process.find_executable(arena, name) catch ""
+    openers: [2]str = ["xdg-open", "open"]
+    for opener in openers {
+      exe := process.find_executable(opener) catch ""
       if exe.len == 0 { continue }
-      app_flag := strings.format(arena, "--app={}", url)
-      argv: [4]str = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
+      argv: [2]str = [exe, url]
       _ = process.spawn(
-        arena,
         exe,
         argv[..],
         process.Options{
@@ -73,33 +89,12 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
       return
     }
   }
-
-  openers: [2]str = ["xdg-open", "open"]
-  for opener in openers {
-    exe := process.find_executable(arena, opener) catch ""
-    if exe.len == 0 { continue }
-    argv: [2]str = [exe, url]
-    _ = process.spawn(
-      arena,
-      exe,
-      argv[..],
-      process.Options{
-        input: redir,
-        output: redir,
-        error: redir,
-        environment: env,
-        group: true,
-      },
-    ) catch { continue }
-    return
-  }
 }
 
-fn spawn_desktop_app(port: u16, frameless: bool) {
-  la_arena := mem.arena_alloc(0)
-  largs := mem.push<LaunchAppArgs>(la_arena)
+fn spawn_desktop_app(port: u16, frameless: bool) in region {
+  largs := #alloc(LaunchAppArgs)
   largs.* = LaunchAppArgs{ port: port, frameless: frameless }
-  _ = posix.spawn<LaunchAppArgs>(la_arena, launch_desktop_app_entry, largs, thread.SpawnOptions{}) catch {
+  _ = posix.spawn<LaunchAppArgs>(launch_desktop_app_entry, largs, thread.SpawnOptions{}) catch {
     return
   }
 }
@@ -124,9 +119,10 @@ fn print_usage() {
   console.println("  duet help")
 }
 
-fn cmd_providers(eng: *Engine, arena: *mem.Arena) i32 {
-  items := detect_providers(arena, &eng.config)
-  console.println("Configured providers (default: {}):", eng.config.default_provider)
+fn cmd_providers(eng: *Engine) i32 in region {
+  cfg := eng_config_clone(eng)
+  items := detect_providers(&cfg)
+  console.println("Configured providers (default: {}):", cfg.default_provider)
   for item in items {
     state: str = "unavailable"
     if item.available { state = "ready" }
@@ -135,13 +131,14 @@ fn cmd_providers(eng: *Engine, arena: *mem.Arena) i32 {
   return 0
 }
 
-fn cmd_workflows(eng: *Engine, arena: *mem.Arena) i32 {
-  items := list_workflows(arena, eng.config.workflows_dir, eng.workflow_schema)
+fn cmd_workflows(eng: *Engine) i32 in region {
+  wf_dir := eng_workflows_dir(eng)
+  items := list_workflows(wf_dir, eng.workflow_schema)
   if items.len == 0 {
-    console.println("No .dcf workflows found in {}", eng.config.workflows_dir)
+    console.println("No .dcf workflows found in {}", wf_dir)
     return 0
   }
-  console.println("Workflows in {}:", eng.config.workflows_dir)
+  console.println("Workflows in {}:", wf_dir)
   for item in items {
     if item.valid {
       console.println("  {:<22} ({} steps)  {}", item.workflow.name, item.workflow.steps.len, item.workflow.description)
@@ -152,7 +149,7 @@ fn cmd_workflows(eng: *Engine, arena: *mem.Arena) i32 {
   return 0
 }
 
-fn cmd_run(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
+fn cmd_run(eng: *Engine, args: []str) i32 in region {
   workflow: str = ""
   prompt: str = ""
   provider: str = ""
@@ -189,7 +186,7 @@ fn cmd_run(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
   // treat it as a zero-config quick prompt.
   if workflow.len > 0 && prompt.len == 0 {
     wf_found := true
-    _ = find_workflow_by_name(arena, eng.config.workflows_dir, eng.workflow_schema, workflow) catch {
+    _ = find_workflow_by_name(eng_workflows_dir(eng), eng.workflow_schema, workflow) catch {
       wf_found = false
       break WorkflowDef{}
     }
@@ -211,56 +208,54 @@ fn cmd_run(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
     model: model,
     cwd: cwd,
   }
-  run_id := start_run(eng, arena, req, true) catch err {
+  run_id := start_run(eng, req, true) catch err {
     console.eprintln("duet run: failed to start: {}", err)
     return 1
   }
   console.println("Started {} ({})", run_id, workflow)
 
   cursor: i64 = 0
-  loop_arena := mem.arena_alloc(0)
-  defer mem.arena_release(loop_arena)
-
   for {
-    mem.arena_reset(loop_arena)
-    evs := get_run_events(eng, loop_arena, run_id, cursor, 100)
-    for ev in evs {
-      cursor = ev.id
-      case ev.kind {
-        "chunk" => {
-          console.print("{}", ev.text)
+    region {
+      evs := get_run_events(eng, run_id, cursor, 100)
+      for ev in evs {
+        cursor = ev.id
+        case ev.kind {
+          "chunk" => {
+            console.print("{}", ev.text)
+          }
+          "step_started" => {
+            console.println("\n[{}] {}", ev.step_id, ev.text)
+          }
+          "tool" => {
+            console.println("\n  -> {}", ev.text)
+          }
+          "approval_needed" => {
+            console.println("\n[{}] Approval required (auto-approving in CLI mode): {}", ev.step_id, ev.text)
+            _ = approve_step_db(eng, run_id, ev.step_id, "")
+          }
+          "step_failed", "run_failed" => {
+            console.eprintln("\n[error] {}", ev.text)
+          }
+          _ => {}
         }
-        "step_started" => {
-          console.println("\n[{}] {}", ev.step_id, ev.text)
-        }
-        "tool" => {
-          console.println("\n  -> {}", ev.text)
-        }
-        "approval_needed" => {
-          console.println("\n[{}] Approval required (auto-approving in CLI mode): {}", ev.step_id, ev.text)
-          _ = approve_step_db(eng, run_id, ev.step_id, "")
-        }
-        "step_failed", "run_failed" => {
-          console.eprintln("\n[error] {}", ev.text)
-        }
-        _ => {}
       }
-    }
-    run := get_run(eng, loop_arena, run_id) catch { return 1 }
-    if run.status == "completed" {
-      console.println("\n\nRun {} completed.", run_id)
-      return 0
-    }
-    if run.status == "failed" || run.status == "cancelled" {
-      console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
-      return 1
+      run := get_run(eng, run_id) catch { return 1 }
+      if run.status == "completed" {
+        console.println("\n\nRun {} completed.", run_id)
+        return 0
+      }
+      if run.status == "failed" || run.status == "cancelled" {
+        console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
+        return 1
+      }
     }
     time.sleep(80 * time.Millisecond)
   }
 }
 
-fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
-  parent_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
+fn cmd_delegate(eng: *Engine, args: []str) i32 in region {
+  parent_id: str = process.environment_or("DUET_RUN_ID", "")
   role: str = "Subagent"
   provider: str = ""
   model: str = ""
@@ -295,7 +290,7 @@ fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
     console.eprintln("duet delegate: --parent (or DUET_RUN_ID) and --prompt are required")
     return 2
   }
-  child_id := spawn_subagent_run(eng, arena, parent_id, DelegateRequest{
+  child_id := spawn_subagent_run(eng, parent_id, DelegateRequest{
     role: role,
     provider: provider,
     model: model,
@@ -309,9 +304,9 @@ fn cmd_delegate(eng: *Engine, arena: *mem.Arena, args: []str) i32 {
   return 0
 }
 
-fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
-  run_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
-  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+fn cmd_html_render(args: []str) i32 in region {
+  run_id: str = process.environment_or("DUET_RUN_ID", "")
+  base_url: str = process.environment_or("DUET_URL", "http://127.0.0.1:4321")
   title: str = "Interactive HTML"
   file_path: str = ""
   html_inline: str = ""
@@ -347,7 +342,7 @@ fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
     return 2
   }
   if html_inline.len == 0 && file_path.len > 0 {
-    html_inline = read_text_capped(arena, file_path, 2 * mem.MiB) catch {
+    html_inline = read_text_capped(file_path, 2 * MiB) catch {
       console.eprintln("duet html-render: could not read {}", file_path)
       return 1
     }
@@ -357,7 +352,7 @@ fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
     return 2
   }
 
-  req_body := json.marshal<HtmlRenderRequest>(arena, HtmlRenderRequest{
+  req_body := json.marshal<HtmlRenderRequest>(HtmlRenderRequest{
     title: title,
     html: html_inline,
     path: file_path,
@@ -366,11 +361,11 @@ fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
     console.eprintln("duet html-render: failed to encode request")
     return 1
   }
-  url := strings.format(arena, "{}/api/runs/{}/html-render", trim_trailing_slash(base_url), run_id)
+  url := strings.format("{}/api/runs/{}/html-render", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 15 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet html-render: HTTP error: {}", err)
     return 1
   }
@@ -383,24 +378,23 @@ fn cmd_html_render(arena: *mem.Arena, args: []str) i32 {
 }
 
 fn build_shorthand_ask_spec(
-  arena: *mem.Arena,
   question: str,
   qtype: str,
   options_csv: str,
   placeholder: str,
-) str {
+) str in region {
   eff_type := qtype
   if eff_type.len == 0 {
     if options_csv.len > 0 { eff_type = "single" } else { eff_type = "text" }
   }
-  b := strings.make_builder(arena, 512)
+  b := strings.make_builder(512)
   strings.push(&b, `{"questions":[{"id":"q1","type":`)
-  strings.push(&b, marshal_json_str(arena, eff_type, `"text"`))
+  strings.push(&b, marshal_json_str(eff_type, `"text"`))
   strings.push(&b, `,"question":`)
-  strings.push(&b, marshal_json_str(arena, question, `"Please answer"`))
+  strings.push(&b, marshal_json_str(question, `"Please answer"`))
   if placeholder.len > 0 {
     strings.push(&b, `,"placeholder":`)
-    strings.push(&b, marshal_json_str(arena, placeholder, `""`))
+    strings.push(&b, marshal_json_str(placeholder, `""`))
   }
   if options_csv.len > 0 {
     strings.push(&b, `,"options":[`)
@@ -420,7 +414,7 @@ fn build_shorthand_ask_spec(
       if tok.len > 0 {
         if !first { strings.push_byte(&b, ',') }
         first = false
-        strings.push(&b, marshal_json_str(arena, tok, `""`))
+        strings.push(&b, marshal_json_str(tok, `""`))
       }
       if next_comma >= options_csv.len { break }
       pos = next_comma + 1
@@ -431,9 +425,9 @@ fn build_shorthand_ask_spec(
   return strings.text(&b)
 }
 
-fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
-  run_id: str = process.environment_or(arena, "DUET_RUN_ID", "")
-  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+fn cmd_ask(args: []str) i32 in region out {
+  run_id: str = process.environment_or("DUET_RUN_ID", "")
+  base_url: str = process.environment_or("DUET_URL", "http://127.0.0.1:4321")
   title: str = ""
   description: str = ""
   spec_json: str = ""
@@ -505,7 +499,7 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
     return 2
   }
   if spec_json.len == 0 && spec_file.len > 0 {
-    spec_json = read_text_capped(arena, spec_file, 256 * mem.KiB) catch {
+    spec_json = read_text_capped(spec_file, 256 * KiB) catch {
       console.eprintln("duet ask: could not read {}", spec_file)
       return 1
     }
@@ -515,10 +509,10 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
       console.eprintln("duet ask: provide --json '<spec>' or --question '<prompt>'")
       return 2
     }
-    spec_json = build_shorthand_ask_spec(arena, question, qtype, options_csv, placeholder)
+    spec_json = build_shorthand_ask_spec(question, qtype, options_csv, placeholder)
   }
   if title.len == 0 {
-    parsed := json.parse(arena, spec_json) catch nil
+    parsed := json.parse(spec_json) catch nil
     if parsed != nil && json.is_object(parsed) {
       t := json_str(parsed, "title")
       if t.len > 0 { title = t }
@@ -531,7 +525,7 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
     if question.len > 0 { title = question } else { title = "Input Needed" }
   }
 
-  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
     title: title,
     description: description,
     spec_json: spec_json,
@@ -540,11 +534,11 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
     console.eprintln("duet ask: failed to encode request")
     return 1
   }
-  create_url := strings.format(arena, "{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
+  create_url := strings.format("{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 10 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], req_body, 0) catch err {
+  c_resp := http.client_fetch(&pool, create_url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet ask: failed contacting duet server: {}", err)
     return 1
   }
@@ -552,44 +546,43 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
     console.eprintln("duet ask: server returned {}: {}", c_resp.status, c_resp.body)
     return 1
   }
-  created := json.unmarshal_bytes<RunPromptRecord>(arena, c_resp.body) catch {
+  created := json.unmarshal_bytes<RunPromptRecord>(c_resp.body) catch {
     console.eprintln("duet ask: invalid server response")
     return 1
   }
 
-  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
+  poll_url := strings.format("{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
   deadline := unix_ms() + timeout_sec * 1000
-  poll_arena := mem.arena_alloc(0)
-  defer mem.arena_release(poll_arena)
   no_hdrs: []http.Header
   for unix_ms() < deadline {
-    mem.arena_reset(poll_arena)
-    p_resp := http.client_fetch(poll_arena, &pool, poll_url, "GET", no_hdrs, "", 0) catch {
-      time.sleep(300 * time.Millisecond)
-      continue
-    }
-    if p_resp.status == 200 {
-      cur := json.unmarshal_bytes<RunPromptRecord>(poll_arena, p_resp.body) catch {
-        time.sleep(250 * time.Millisecond)
+    region {
+      p_resp := http.client_fetch(&pool, poll_url, "GET", no_hdrs, "", 0) catch {
+        time.sleep(300 * time.Millisecond)
         continue
       }
-      if cur.status == "answered" {
-        if is_secret && delivery == "file" {
-          parsed := json.parse(poll_arena, cur.response_json) catch nil
-          ans_obj := json.object_get(parsed, "answers")
-          sec_val := json_str(ans_obj, "q1")
-          if sec_val.len == 0 { sec_val = json_str(ans_obj, "secret") }
-          if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
-          fpath := write_secret_temp_file(poll_arena, sec_val)
-          console.println(`{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(poll_arena, fpath, `""`))
+      if p_resp.status == 200 {
+        cur := json.unmarshal_bytes<RunPromptRecord>(p_resp.body) catch {
+          time.sleep(250 * time.Millisecond)
+          continue
+        }
+        if cur.status == "answered" {
+          if is_secret && delivery == "file" {
+            parsed := json.parse(cur.response_json) catch nil
+            ans_obj := json.object_get(parsed, "answers")
+            sec_val := json_str(ans_obj, "q1")
+            if sec_val.len == 0 { sec_val = json_str(ans_obj, "secret") }
+            if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
+            fpath := write_secret_temp_file(sec_val)
+            console.println(`{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(fpath, `""`))
+            return 0
+          }
+          console.println("{}", cur.response_json)
           return 0
         }
-        console.println("{}", cur.response_json)
-        return 0
-      }
-      if cur.status == "dismissed" {
-        console.println("{}", `{"dismissed":true}`)
-        return 3
+        if cur.status == "dismissed" {
+          console.println("{}", `{"dismissed":true}`)
+          return 3
+        }
       }
     }
     time.sleep(250 * time.Millisecond)
@@ -598,16 +591,16 @@ fn cmd_ask(arena: *mem.Arena, args: []str) i32 {
   return 4
 }
 
-fn hook_to_lower(arena: *mem.Arena, s: str) str {
-  out := mem.push_array<u8>(arena, s.len)
+fn hook_to_lower(s: str) str in region {
+  out := #alloc([]u8, s.len)
   for b, i in s {
     if b >= 'A' && b <= 'Z' { out[i] = b + 32 } else { out[i] = b }
   }
   return #cast(str, out)
 }
 
-fn is_dangerous_shell_cmd(arena: *mem.Arena, raw_cmd: str) bool {
-  low := hook_to_lower(arena, raw_cmd)
+fn is_dangerous_shell_cmd(raw_cmd: str) bool in region {
+  low := hook_to_lower(raw_cmd)
   if strings.contains(low, "rm -rf") || strings.contains(low, "rm -fr") ||
     strings.contains(low, "git push --force") || strings.contains(low, "git push -f") ||
     strings.contains(low, "git reset --hard") || strings.contains(low, "git clean -f") ||
@@ -641,31 +634,31 @@ fn is_edit_tool_name(name: str) bool {
     name == "write_file" || name == "edit_file"
 }
 
-fn hook_allow_file(arena: *mem.Arena, run_id: str) str {
-  return strings.format(arena, "/tmp/duet-allow-{}.txt", run_id)
+fn hook_allow_file(run_id: str) str in region {
+  return strings.format("/tmp/duet-allow-{}.txt", run_id)
 }
 
-fn hook_is_tool_allowed_in_thread(arena: *mem.Arena, run_id: str, tool_name: str) bool {
+fn hook_is_tool_allowed_in_thread(run_id: str, tool_name: str) bool in region {
   if run_id.len == 0 || tool_name.len == 0 { return false }
-  raw := fs.read_text(arena, hook_allow_file(arena, run_id)) catch { return false }
-  needle := strings.format(arena, "\n{}\n", tool_name)
-  wrapped := strings.format(arena, "\n{}\n", raw)
+  raw := fs.read_text(hook_allow_file(run_id)) catch { return false }
+  needle := strings.format("\n{}\n", tool_name)
+  wrapped := strings.format("\n{}\n", raw)
   return strings.contains(wrapped, needle)
 }
 
-fn hook_remember_tool_allowed(arena: *mem.Arena, run_id: str, tool_name: str) {
+fn hook_remember_tool_allowed(run_id: str, tool_name: str) in region {
   if run_id.len == 0 || tool_name.len == 0 { return }
-  path := hook_allow_file(arena, run_id)
-  prev := fs.read_text(arena, path) catch ""
-  next := strings.format(arena, "{}{}\n", prev, tool_name)
+  path := hook_allow_file(run_id)
+  prev := fs.read_text(path) catch ""
+  next := strings.format("{}{}\n", prev, tool_name)
   _ = fs.write_text(path, next) catch {}
 }
 
-fn post_hook_audit(arena: *mem.Arena, base_url: str, run_id: str, tool: str, detail: str, decision: str, reason: str) {
+fn post_hook_audit(base_url: str, run_id: str, tool: str, detail: str, decision: str, reason: str) in region {
   if base_url.len == 0 { return }
   clipped := detail
   if clipped.len > 180 { clipped = clipped[..180] }
-  body := json.marshal<ApprovalAuditEntry>(arena, ApprovalAuditEntry{
+  body := json.marshal<ApprovalAuditEntry>(ApprovalAuditEntry{
     ts: unix_ms(),
     run_id: run_id,
     tool: tool,
@@ -673,43 +666,39 @@ fn post_hook_audit(arena: *mem.Arena, base_url: str, run_id: str, tool: str, det
     decision: decision,
     reason: reason,
   }) catch { return }
-  url := strings.format(arena, "{}/api/permissions/audit", trim_trailing_slash(base_url))
+  url := strings.format("{}/api/permissions/audit", trim_trailing_slash(base_url))
   pool := http.ClientPool{ timeout_ns: 2 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  _ = http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch { return }
+  _ = http.client_fetch(&pool, url, "POST", hdrs[..], body, 0) catch { return }
 }
 
-fn format_hook_decision(arena: *mem.Arena, is_antigravity: bool, decision: str, reason: str) str {
+fn format_hook_decision(is_antigravity: bool, decision: str, reason: str) str in region {
   if is_antigravity {
     if reason.len > 0 {
       return strings.format(
-        arena,
         `{{"decision":{},"reason":{}}}`,
-        marshal_json_str(arena, decision, `"allow"`),
-        marshal_json_str(arena, reason, `""`),
+        marshal_json_str(decision, `"allow"`),
+        marshal_json_str(reason, `""`),
       )
     }
     return strings.format(
-      arena,
       `{{"decision":{}}}`,
-      marshal_json_str(arena, decision, `"allow"`),
+      marshal_json_str(decision, `"allow"`),
     )
   }
   return strings.format(
-    arena,
     `{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":{},"permissionDecisionReason":{}}}}}`,
-    marshal_json_str(arena, decision, `"allow"`),
-    marshal_json_str(arena, reason, `""`),
+    marshal_json_str(decision, `"allow"`),
+    marshal_json_str(reason, `""`),
   )
 }
 
-fn print_hook_decision(arena: *mem.Arena, is_antigravity: bool, decision: str, reason: str) {
-  console.println("{}", format_hook_decision(arena, is_antigravity, decision, reason))
+fn print_hook_decision(is_antigravity: bool, decision: str, reason: str) in region {
+  console.println("{}", format_hook_decision(is_antigravity, decision, reason))
 }
 
 fn finish_hook_decision(
-  arena: *mem.Arena,
   is_antigravity: bool,
   base_url: str,
   run_id: str,
@@ -717,19 +706,19 @@ fn finish_hook_decision(
   detail: str,
   decision: str,
   reason: str,
-) i32 {
+) i32 in region {
   if run_id.len > 0 {
-    post_hook_audit(arena, base_url, run_id, tool, detail, decision, reason)
+    post_hook_audit(base_url, run_id, tool, detail, decision, reason)
   }
   wire_decision := decision
   if is_antigravity && decision == "allow" {
     wire_decision = "auto_approve"
   }
-  print_hook_decision(arena, is_antigravity, wire_decision, reason)
+  print_hook_decision(is_antigravity, wire_decision, reason)
   return 0
 }
 
-fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
+fn cmd_hook_approve(args: []str) i32 in region out {
   is_antigravity := false
   for a in args {
     if a == "--antigravity" {
@@ -737,9 +726,9 @@ fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
     }
   }
   // Read full PreToolUse JSON payload from stdin
-  b := strings.make_builder(arena, 512)
+  b := strings.make_builder(512)
   for {
-    line := console.read_line(arena) catch { break }
+    line := console.read_line() catch { break }
     if line.len == 0 { break }
     strings.push(&b, line)
     if line[line.len - 1] != '\n' {
@@ -748,13 +737,13 @@ fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
   }
   raw_in := strings.trim(strings.text(&b))
   if raw_in.len == 0 {
-    print_hook_decision(arena, is_antigravity, "allow", "")
+    print_hook_decision(is_antigravity, "allow", "")
     return 0
   }
 
-  parsed := json.parse(arena, raw_in) catch nil
+  parsed := json.parse(raw_in) catch nil
   if parsed == nil || !json.is_object(parsed) {
-    print_hook_decision(arena, is_antigravity, "allow", "")
+    print_hook_decision(is_antigravity, "allow", "")
     return 0
   }
   tool_call := json.object_get(parsed, "toolCall")
@@ -771,10 +760,10 @@ fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
   }
   if tool_name.len == 0 { tool_name = "Tool" }
 
-  run_id := process.environment_or(arena, "DUET_RUN_ID", "")
+  run_id := process.environment_or("DUET_RUN_ID", "")
   // If no Duet run context is attached, fail open cleanly so standalone CLI/IDE usage never hangs or alters rules.
   if run_id.len == 0 {
-    print_hook_decision(arena, is_antigravity, "allow", "")
+    print_hook_decision(is_antigravity, "allow", "")
     return 0
   }
 
@@ -783,20 +772,20 @@ fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
 
   if is_readonly_tool_name(tool_name) ||
     (tool_name == "call_mcp_tool" && json_str(tool_input, "ServerName") == "duet") {
-    print_hook_decision(arena, is_antigravity, allow_dec, "Read-only tool")
+    print_hook_decision(is_antigravity, allow_dec, "Read-only tool")
     return 0
   }
 
-  base_url := process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
-  policy := process.environment_or(arena, "DUET_PERM_POLICY", "accept_edits")
-  guard := process.environment_or(arena, "DUET_DANGEROUS_GUARD", "1") != "0"
+  base_url := process.environment_or("DUET_URL", "http://127.0.0.1:4321")
+  policy := process.environment_or("DUET_PERM_POLICY", "accept_edits")
+  guard := process.environment_or("DUET_DANGEROUS_GUARD", "1") != "0"
 
   cmd_txt := json_str(tool_input, "command")
   if cmd_txt.len == 0 { cmd_txt = json_str(tool_input, "CommandLine") }
   file_txt := json_str(tool_input, "file_path")
   if file_txt.len == 0 { file_txt = json_str(tool_input, "path") }
   if file_txt.len == 0 { file_txt = json_str(tool_input, "Path") }
-  dangerous := cmd_txt.len > 0 && is_dangerous_shell_cmd(arena, cmd_txt)
+  dangerous := cmd_txt.len > 0 && is_dangerous_shell_cmd(cmd_txt)
 
   audit_detail := cmd_txt
   if audit_detail.len == 0 { audit_detail = file_txt }
@@ -804,156 +793,153 @@ fn cmd_hook_approve(arena: *mem.Arena, args: []str) i32 {
   // Honor repo-level .duet.dcf permission_policy & allow/deny command patterns if present
   repo_cwd := json_str(parsed, "cwd")
   if repo_cwd.len == 0 { repo_cwd = "." }
-  repo_cfg := load_repo_duet_config(arena, repo_cwd)
+  repo_cfg := load_repo_duet_config(repo_cwd)
   if repo_cfg.found {
     if repo_cfg.deny_patterns.len > 0 && audit_detail.len > 0 {
-      pats := strings.split(arena, repo_cfg.deny_patterns, ",")
+      pats := strings.split(repo_cfg.deny_patterns, ",")
       for pat in pats {
         p := strings.trim(pat)
         if p.len > 0 && strings.contains(audit_detail, p) {
-          return finish_hook_decision(arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", strings.format(arena, "Blocked by .duet.dcf deny pattern: {}", p))
+          return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", strings.format("Blocked by .duet.dcf deny pattern: {}", p))
         }
       }
     }
     if repo_cfg.allow_patterns.len > 0 && audit_detail.len > 0 && !(dangerous && guard) {
-      pats := strings.split(arena, repo_cfg.allow_patterns, ",")
+      pats := strings.split(repo_cfg.allow_patterns, ",")
       for pat in pats {
         p := strings.trim(pat)
         if p.len > 0 && strings.contains(audit_detail, p) {
-          return finish_hook_decision(arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", strings.format(arena, "Auto-allowed by .duet.dcf pattern: {}", p))
+          return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", strings.format("Auto-allowed by .duet.dcf pattern: {}", p))
         }
       }
     }
   }
 
   if policy == "read_only" {
-    return finish_hook_decision(arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Blocked by Duet Read-only permission policy")
+    return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Blocked by Duet Read-only permission policy")
   }
 
   if is_edit_tool_name(tool_name) {
     if policy == "accept_edits" || policy == "full_auto" {
-      print_hook_decision(arena, is_antigravity, allow_dec, "Auto-approved by Duet policy")
+      print_hook_decision(is_antigravity, allow_dec, "Auto-approved by Duet policy")
       return 0
     }
-    if hook_is_tool_allowed_in_thread(arena, run_id, tool_name) {
-      print_hook_decision(arena, is_antigravity, allow_dec, "Allowed for this thread")
+    if hook_is_tool_allowed_in_thread(run_id, tool_name) {
+      print_hook_decision(is_antigravity, allow_dec, "Allowed for this thread")
       return 0
     }
   } else {
     if !(dangerous && guard) {
       if policy == "full_auto" {
-        print_hook_decision(arena, is_antigravity, allow_dec, "Full-auto policy")
+        print_hook_decision(is_antigravity, allow_dec, "Full-auto policy")
         return 0
       }
-      if hook_is_tool_allowed_in_thread(arena, run_id, tool_name) {
-        print_hook_decision(arena, is_antigravity, allow_dec, "Allowed for this thread")
+      if hook_is_tool_allowed_in_thread(run_id, tool_name) {
+        print_hook_decision(is_antigravity, allow_dec, "Allowed for this thread")
         return 0
       }
     }
   }
 
-  title := strings.format(arena, "Approve {}", tool_name)
+  title := strings.format("Approve {}", tool_name)
   if dangerous {
-    title = strings.format(arena, "⚠ Dangerous {}", tool_name)
+    title = strings.format("⚠ Dangerous {}", tool_name)
   }
   desc := ""
   if cmd_txt.len > 0 {
     clipped := cmd_txt
     if clipped.len > 260 { clipped = clipped[..260] }
-    desc = strings.format(arena, "$ {}", clipped)
+    desc = strings.format("$ {}", clipped)
   } else if file_txt.len > 0 {
     desc = file_txt
   } else {
-    desc = strings.format(arena, "Allow {} tool call?", tool_name)
+    desc = strings.format("Allow {} tool call?", tool_name)
   }
   if dangerous {
-    _ = send_desktop_notification(arena, title, desc, "critical")
+    _ = send_desktop_notification(title, desc, "critical")
   } else {
-    _ = send_desktop_notification(arena, title, desc, "normal")
+    _ = send_desktop_notification(title, desc, "normal")
   }
 
-  allow_thread_opt := strings.format(arena, "Allow {} for thread", tool_name)
+  allow_thread_opt := strings.format("Allow {} for thread", tool_name)
   spec_json := ""
   if dangerous {
     spec_json = strings.format(
-      arena,
       `{{"questions":[{{"id":"decision","type":"single","prompt":"Approve destructive command?","options":["Allow once","Deny"],"allowOther":false}}]}}`,
     )
   } else {
     spec_json = strings.format(
-      arena,
       `{{"questions":[{{"id":"decision","type":"single","prompt":"Allow this action?","options":["Allow once",{},"Deny"],"allowOther":false}}]}}`,
-      marshal_json_str(arena, allow_thread_opt, `"Allow for thread"`),
+      marshal_json_str(allow_thread_opt, `"Allow for thread"`),
     )
   }
 
-  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
     title: title,
     description: desc,
     spec_json: spec_json,
     is_secret: false,
   }) catch {
-    print_hook_decision(arena, is_antigravity, "deny", "Failed to encode approval request")
+    print_hook_decision(is_antigravity, "deny", "Failed to encode approval request")
     return 0
   }
 
-  create_url := strings.format(arena, "{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
+  create_url := strings.format("{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 10 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  c_resp := http.client_fetch(arena, &pool, create_url, "POST", hdrs[..], req_body, 0) catch {
-    print_hook_decision(arena, is_antigravity, "deny", "Could not reach Duet server for approval")
+  c_resp := http.client_fetch(&pool, create_url, "POST", hdrs[..], req_body, 0) catch {
+    print_hook_decision(is_antigravity, "deny", "Could not reach Duet server for approval")
     return 0
   }
   if c_resp.status >= 300 {
-    print_hook_decision(arena, is_antigravity, "deny", "Duet server rejected approval prompt")
+    print_hook_decision(is_antigravity, "deny", "Duet server rejected approval prompt")
     return 0
   }
-  created := json.unmarshal_bytes<RunPromptRecord>(arena, c_resp.body) catch {
-    print_hook_decision(arena, is_antigravity, "deny", "Invalid approval response")
+  created := json.unmarshal_bytes<RunPromptRecord>(c_resp.body) catch {
+    print_hook_decision(is_antigravity, "deny", "Invalid approval response")
     return 0
   }
 
-  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
+  poll_url := strings.format("{}/api/runs/{}/prompts/{}", trim_trailing_slash(base_url), run_id, created.id)
   deadline := unix_ms() + 600 * 1000
-  poll_arena := mem.arena_alloc(0)
-  defer mem.arena_release(poll_arena)
   no_hdrs: []http.Header
   for unix_ms() < deadline {
-    mem.arena_reset(poll_arena)
-    p_resp := http.client_fetch(poll_arena, &pool, poll_url, "GET", no_hdrs, "", 0) catch {
-      time.sleep(220 * time.Millisecond)
-      continue
-    }
-    if p_resp.status == 200 {
-      cur := json.unmarshal_bytes<RunPromptRecord>(poll_arena, p_resp.body) catch {
-        time.sleep(200 * time.Millisecond)
+    region {
+      p_resp := http.client_fetch(&pool, poll_url, "GET", no_hdrs, "", 0) catch {
+        time.sleep(220 * time.Millisecond)
         continue
       }
-      if cur.status == "answered" {
-        ans_root := json.parse(poll_arena, cur.response_json) catch nil
-        ans_obj := json.object_get(ans_root, "answers")
-        choice := json_str(ans_obj, "decision")
-        if choice == allow_thread_opt {
-          hook_remember_tool_allowed(poll_arena, run_id, tool_name)
-          return finish_hook_decision(poll_arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", "Allowed for thread in Duet")
+      if p_resp.status == 200 {
+        cur := json.unmarshal_bytes<RunPromptRecord>(p_resp.body) catch {
+          time.sleep(200 * time.Millisecond)
+          continue
         }
-        if choice == "Allow once" {
-          return finish_hook_decision(poll_arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", "Approved once in Duet")
+        if cur.status == "answered" {
+          ans_root := json.parse(cur.response_json) catch nil
+          ans_obj := json.object_get(ans_root, "answers")
+          choice := json_str(ans_obj, "decision")
+          if choice == allow_thread_opt {
+            hook_remember_tool_allowed(run_id, tool_name)
+            return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", "Allowed for thread in Duet")
+          }
+          if choice == "Allow once" {
+            return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "allow", "Approved once in Duet")
+          }
+          return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Denied by user in Duet")
         }
-        return finish_hook_decision(poll_arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Denied by user in Duet")
-      }
-      if cur.status == "dismissed" {
-        return finish_hook_decision(poll_arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Dismissed by user in Duet")
+        if cur.status == "dismissed" {
+          return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Dismissed by user in Duet")
+        }
       }
     }
     time.sleep(200 * time.Millisecond)
   }
-  return finish_hook_decision(arena, is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Approval timed out")
+  return finish_hook_decision(is_antigravity, base_url, run_id, tool_name, audit_detail, "deny", "Approval timed out")
 }
 
-fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {
-  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+fn cmd_html_preview(args: []str) i32 in region {
+  base_url: str = process.environment_or("DUET_URL", "http://127.0.0.1:4321")
   file_path: str = ""
   html_inline: str = ""
   width: i64 = 728
@@ -981,17 +967,17 @@ fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {
       i += 1
     }
   }
-  req_body := json.marshal<HtmlPreviewRequest>(arena, HtmlPreviewRequest{
+  req_body := json.marshal<HtmlPreviewRequest>(HtmlPreviewRequest{
     path: file_path,
     html: html_inline,
     width: width,
     appearance: appearance,
   }) catch { return 1 }
-  url := strings.format(arena, "{}/api/html/preview", trim_trailing_slash(base_url))
+  url := strings.format("{}/api/html/preview", trim_trailing_slash(base_url))
   pool := http.ClientPool{ timeout_ns: 30 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet html-preview: {}", err)
     return 1
   }
@@ -1000,30 +986,30 @@ fn cmd_html_preview(arena: *mem.Arena, args: []str) i32 {
   return 0
 }
 
-fn cmd_open(arena: *mem.Arena, args: []str, port_override: u16) i32 {
+fn cmd_open(args: []str, port_override: u16) i32 in region {
   target_dir: str = "."
   for a in args {
     if strings.starts_with(a, "--") { continue }
     target_dir = a
     break
   }
-  pwd := cu_resolve_abs_cwd(arena)
+  pwd := cu_resolve_abs_cwd()
   resolved := target_dir
   if target_dir == "." || target_dir.len == 0 {
     resolved = pwd
   } else if target_dir[0] != '/' {
-    resolved = strings.format(arena, "{}/{}", pwd, target_dir)
+    resolved = strings.format("{}/{}", pwd, target_dir)
   }
-  base_url: str = process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321")
+  base_url: str = process.environment_or("DUET_URL", "http://127.0.0.1:4321")
   if port_override > 0 {
-    base_url = strings.format(arena, "http://127.0.0.1:{}", port_override)
+    base_url = strings.format("http://127.0.0.1:{}", port_override)
   }
-  url := strings.format(arena, "{}/api/open-dir", base_url)
-  req_body: str = json.marshal<OpenDirRequest>(arena, OpenDirRequest{ dir: resolved }) catch "{}"
+  url := strings.format("{}/api/open-dir", base_url)
+  req_body: str = json.marshal<OpenDirRequest>(OpenDirRequest{ dir: resolved }) catch "{}"
   pool := http.ClientPool{ timeout_ns: 5 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet open: could not reach Duet at {} ({}). Start with `duet serve`.", base_url, err)
     return 1
   }
@@ -1036,103 +1022,103 @@ fn cmd_open(arena: *mem.Arena, args: []str, port_override: u16) i32 {
 }
 
 fn main() i32 {
-  program := process.start()
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  region {
+    empty_args: []str
+    args := process.arguments() catch empty_args
 
-  if program.args.len < 2 {
-    print_usage()
-    return 0
-  }
+    if args.len < 2 {
+      print_usage()
+      return 0
+    }
 
-  sub := program.args[1]
-  if sub == "help" || sub == "--help" || sub == "-h" {
-    print_usage()
-    return 0
-  }
+    sub := args[1]
+    if sub == "help" || sub == "--help" || sub == "-h" {
+      print_usage()
+      return 0
+    }
 
-  config_path: str = "duet.dcf"
-  web_dir: str = "web/dist"
-  port_override: u16 = 0
-  launch_app := false
-  launch_open := false
-  relay_secret: str = process.environment_or(arena, "DUET_RELAY_SECRET", "")
+    config_path: str = "duet.dcf"
+    web_dir: str = "web/dist"
+    port_override: u16 = 0
+    launch_app := false
+    launch_open := false
+    relay_secret: str = process.environment_or("DUET_RELAY_SECRET", "")
 
-  idx: usize = 2
-  for idx < program.args.len {
-    a := program.args[idx]
-    if a == "--config" && idx + 1 < program.args.len {
-      config_path = program.args[idx + 1]
-      idx += 2
-    } else if a == "--web" && idx + 1 < program.args.len {
-      web_dir = program.args[idx + 1]
-      idx += 2
-    } else if a == "--secret" && idx + 1 < program.args.len {
-      relay_secret = program.args[idx + 1]
-      idx += 2
-    } else if a == "--port" && idx + 1 < program.args.len {
-      parsed := parse.value<u64>(program.args[idx + 1]) catch 0
-      if parsed > 0 && parsed <= 65535 {
-        port_override = #cast(u16, parsed)
+    idx: usize = 2
+    for idx < args.len {
+      a := args[idx]
+      if a == "--config" && idx + 1 < args.len {
+        config_path = args[idx + 1]
+        idx += 2
+      } else if a == "--web" && idx + 1 < args.len {
+        web_dir = args[idx + 1]
+        idx += 2
+      } else if a == "--secret" && idx + 1 < args.len {
+        relay_secret = args[idx + 1]
+        idx += 2
+      } else if a == "--port" && idx + 1 < args.len {
+        parsed := parse.value<u64>(args[idx + 1]) catch 0
+        if parsed > 0 && parsed <= 65535 {
+          port_override = #cast(u16, parsed)
+        }
+        idx += 2
+      } else if a == "--app" {
+        launch_app = true
+        idx += 1
+      } else if a == "--open" {
+        launch_open = true
+        idx += 1
+      } else {
+        idx += 1
       }
-      idx += 2
-    } else if a == "--app" {
-      launch_app = true
-      idx += 1
-    } else if a == "--open" {
-      launch_open = true
-      idx += 1
-    } else {
-      idx += 1
     }
-  }
 
-  if sub == "relay" {
-    rport: u16 = 8443
-    if port_override > 0 { rport = port_override }
-    run_relay_server(arena, rport, relay_secret, web_dir) catch err {
-      console.eprintln("duet relay: {}", err)
+    if sub == "relay" {
+      rport: u16 = 8443
+      if port_override > 0 { rport = port_override }
+      run_relay_server(rport, relay_secret, web_dir) catch err {
+        console.eprintln("duet relay: {}", err)
+        return 1
+      }
+      return 0
+    }
+    if sub == "mcp" { return cmd_mcp_server() }
+    if sub == "html-preview" { return cmd_html_preview(args[2..]) }
+    if sub == "html-render" { return cmd_html_render(args[2..]) }
+    if sub == "ask" { return cmd_ask(args[2..]) }
+    if sub == "hook-approve" { return cmd_hook_approve(args[2..]) }
+    if sub == "open" { return cmd_open(args[2..], port_override) }
+
+    eng := init_engine(
+      config_path,
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      web_dir,
+    ) catch err {
+      console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
       return 1
     }
-    return 0
-  }
-  if sub == "mcp" { return cmd_mcp_server(arena) }
-  if sub == "html-preview" { return cmd_html_preview(arena, program.args[2..]) }
-  if sub == "html-render" { return cmd_html_render(arena, program.args[2..]) }
-  if sub == "ask" { return cmd_ask(arena, program.args[2..]) }
-  if sub == "hook-approve" { return cmd_hook_approve(arena, program.args[2..]) }
-  if sub == "open" { return cmd_open(arena, program.args[2..], port_override) }
+    defer close_engine(eng)
 
-  eng := init_engine(
-    arena,
-    config_path,
-    "schemas/providers.schema.dcf",
-    "schemas/workflow.schema.dcf",
-    web_dir,
-  ) catch err {
-    console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
-    return 1
-  }
-  defer close_engine(eng)
-
-  if sub == "providers" { return cmd_providers(eng, arena) }
-  if sub == "workflows" { return cmd_workflows(eng, arena) }
-  if sub == "run" { return cmd_run(eng, arena, program.args[2..]) }
-  if sub == "delegate" { return cmd_delegate(eng, arena, program.args[2..]) }
-  if sub == "serve" {
-    port := eng.config.port
-    if port_override > 0 { port = port_override }
-    if launch_app || launch_open {
-      spawn_desktop_app(port, launch_app)
+    if sub == "providers" { return cmd_providers(eng) }
+    if sub == "workflows" { return cmd_workflows(eng) }
+    if sub == "run" { return cmd_run(eng, args[2..]) }
+    if sub == "delegate" { return cmd_delegate(eng, args[2..]) }
+    if sub == "serve" {
+      port := eng_port(eng)
+      if port_override > 0 { port = port_override }
+      if launch_app || launch_open {
+        spawn_desktop_app(port, launch_app)
+      }
+      run_http_server(eng, port) catch err {
+        console.eprintln("duet serve: {}", err)
+        return 1
+      }
+      return 0
     }
-    run_http_server(eng, port) catch err {
-      console.eprintln("duet serve: {}", err)
-      return 1
-    }
-    return 0
-  }
 
-  console.eprintln("duet: unknown command `{}`", sub)
-  print_usage()
-  return 2
+    console.eprintln("duet: unknown command `{}`", sub)
+    print_usage()
+    return 2
+  }
 }

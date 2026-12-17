@@ -3,7 +3,6 @@
 
 use "core/parse"
 use "heap/c"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -93,37 +92,39 @@ extern fn mem_pressure_set_kill "webkit_memory_pressure_settings_set_kill_thresh
 extern fn mem_pressure_set_poll "webkit_memory_pressure_settings_set_poll_interval"(settings: rawptr, secs: f64)
 extern fn data_manager_set_mem_pressure "webkit_website_data_manager_set_memory_pressure_settings"(settings: rawptr)
 
-fn window_state_path(arena: *mem.Arena) str {
-  home := process.environment_or(arena, "HOME", "")
+fn window_state_path() str in region {
+  home := process.environment_or("HOME", "")
   if home.len == 0 { return "" }
-  dir := strings.format(arena, "{}/.local/share/duet", home)
+  dir := strings.format("{}/.local/share/duet", home)
   _ = fs.make_directory_all(dir) catch {}
-  return strings.format(arena, "{}/window.txt", dir)
+  return strings.format("{}/window.txt", dir)
 }
 
-fn load_window_size(arena: *mem.Arena, out_w: *c.int, out_h: *c.int) {
+fn load_window_size(out_w: *c.int, out_h: *c.int) {
   out_w.* = 1440
   out_h.* = 900
-  path := window_state_path(arena)
-  if path.len == 0 { return }
-  raw := fs.read_text(arena, path) catch { return }
-  trimmed := strings.trim(raw)
-  x_pos := strings.find_byte(trimmed, 'x') catch { return }
-  if x_pos == 0 || x_pos + 1 >= trimmed.len { return }
-  w := parse.value<u64>(trimmed[..x_pos]) catch 0
-  h := parse.value<u64>(trimmed[x_pos + 1..]) catch 0
-  if w >= 800 && w <= 7680 && h >= 500 && h <= 4320 {
-    out_w.* = #cast(c.int, w)
-    out_h.* = #cast(c.int, h)
+  region {
+    path := window_state_path()
+    if path.len == 0 { return }
+    raw := fs.read_text(path) catch { return }
+    trimmed := strings.trim(raw)
+    x_pos := strings.find_byte(trimmed, 'x') catch { return }
+    if x_pos == 0 || x_pos + 1 >= trimmed.len { return }
+    w := parse.value<u64>(trimmed[..x_pos]) catch 0
+    h := parse.value<u64>(trimmed[x_pos + 1..]) catch 0
+    if w >= 800 && w <= 7680 && h >= 500 && h <= 4320 {
+      out_w.* = #cast(c.int, w)
+      out_h.* = #cast(c.int, h)
+    }
   }
 }
 
-fn theme_bg_path(arena: *mem.Arena) str {
-  home := process.environment_or(arena, "HOME", "")
+fn theme_bg_path() str in region {
+  home := process.environment_or("HOME", "")
   if home.len == 0 { return "" }
-  dir := strings.format(arena, "{}/.local/share/duet", home)
+  dir := strings.format("{}/.local/share/duet", home)
   _ = fs.make_directory_all(dir) catch {}
-  return strings.format(arena, "{}/theme-bg.txt", dir)
+  return strings.format("{}/theme-bg.txt", dir)
 }
 
 fn hex_nibble(ch: u8) i32 {
@@ -133,10 +134,10 @@ fn hex_nibble(ch: u8) i32 {
   return -1
 }
 
-fn load_theme_bg_hex(arena: *mem.Arena) str {
-  path := theme_bg_path(arena)
+fn load_theme_bg_hex() str in region {
+  path := theme_bg_path()
   if path.len > 0 {
-    raw := fs.read_text(arena, path) catch ""
+    raw := fs.read_text(path) catch ""
     trimmed := strings.trim(raw)
     if trimmed.len == 7 && trimmed[0] == '#' {
       valid := true
@@ -166,74 +167,82 @@ fn parse_hex_rgba(hex: str) GdkRGBA {
   return GdkRGBA{ red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0 }
 }
 
-fn save_window_size(arena: *mem.Arena, w: c.int, h: c.int) {
+fn save_window_size(w: c.int, h: c.int) {
   if w < 800 || w > 7680 || h < 500 || h > 4320 { return }
-  path := window_state_path(arena)
-  if path.len == 0 { return }
-  txt := strings.format(arena, "{}x{}\n", w, h)
-  _ = fs.write_text(path, txt) catch {}
-}
-
-fn state_file_path(arena: *mem.Arena, name: str) str {
-  home := process.environment_or(arena, "HOME", "")
-  if home.len == 0 { return "" }
-  dir := strings.format(arena, "{}/.local/share/duet", home)
-  _ = fs.make_directory_all(dir) catch {}
-  return strings.format(arena, "{}/{}", dir, name)
-}
-
-fn load_window_maximized(arena: *mem.Arena) bool {
-  path := state_file_path(arena, "window-max.txt")
-  if path.len == 0 { return false }
-  raw := fs.read_text(arena, path) catch ""
-  return strings.trim(raw) == "1"
-}
-
-fn save_window_maximized(arena: *mem.Arena, maximized: bool) {
-  path := state_file_path(arena, "window-max.txt")
-  if path.len == 0 { return }
-  if maximized {
-    _ = fs.write_text(path, "1\n") catch {}
-  } else {
-    _ = fs.write_text(path, "0\n") catch {}
+  region {
+    path := window_state_path()
+    if path.len == 0 { return }
+    txt := strings.format("{}x{}\n", w, h)
+    _ = fs.write_text(path, txt) catch {}
   }
 }
 
-fn try_raise_existing_instance(arena: *mem.Arena) bool {
-  pid_path := state_file_path(arena, "desktop.pid")
-  raise_path := state_file_path(arena, "desktop.raise")
-  if pid_path.len == 0 || raise_path.len == 0 { return false }
-  if !fs.exists(pid_path) { return false }
-  raw := strings.trim(fs.read_text(arena, pid_path) catch "")
-  if raw.len == 0 { return false }
-  pid := parse.value<u64>(raw) catch 0
-  if pid == 0 { return false }
-  proc_cmd := strings.format(arena, "/proc/{}/cmdline", pid)
-  if !fs.exists(proc_cmd) { return false }
-  cmdline := fs.read_text(arena, proc_cmd) catch ""
-  if !strings.contains(cmdline, "duet-desktop") { return false }
-  _ = fs.write_text(raise_path, "raise\n") catch {}
-  return true
+fn state_file_path(name: str) str in region {
+  home := process.environment_or("HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format("{}/.local/share/duet", home)
+  _ = fs.make_directory_all(dir) catch {}
+  return strings.format("{}/{}", dir, name)
+}
+
+fn load_window_maximized() bool {
+  region {
+    path := state_file_path("window-max.txt")
+    if path.len == 0 { return false }
+    raw := fs.read_text(path) catch ""
+    return strings.trim(raw) == "1"
+  }
+}
+
+fn save_window_maximized(maximized: bool) {
+  region {
+    path := state_file_path("window-max.txt")
+    if path.len == 0 { return }
+    if maximized {
+      _ = fs.write_text(path, "1\n") catch {}
+    } else {
+      _ = fs.write_text(path, "0\n") catch {}
+    }
+  }
+}
+
+fn try_raise_existing_instance() bool {
+  region {
+    pid_path := state_file_path("desktop.pid")
+    raise_path := state_file_path("desktop.raise")
+    if pid_path.len == 0 || raise_path.len == 0 { return false }
+    if !fs.exists(pid_path) { return false }
+    raw := strings.trim(fs.read_text(pid_path) catch "")
+    if raw.len == 0 { return false }
+    pid := parse.value<u64>(raw) catch 0
+    if pid == 0 { return false }
+    proc_cmd := strings.format("/proc/{}/cmdline", pid)
+    if !fs.exists(proc_cmd) { return false }
+    cmdline := fs.read_text(proc_cmd) catch ""
+    if !strings.contains(cmdline, "duet-desktop") { return false }
+    _ = fs.write_text(raise_path, "raise\n") catch {}
+    return true
+  }
 }
 
 fn on_raise_poll(user_data: rawptr) c.int {
   if user_data == nil { return 0 }
   st := #cast(*DesktopWindowState, user_data)
   if widget_visible(st.window) == 0 { return 0 }
-  tmp := mem.arena_alloc(0)
-  defer mem.arena_release(tmp)
-  raise_path := state_file_path(tmp, "desktop.raise")
-  if raise_path.len > 0 && fs.exists(raise_path) {
-    _ = fs.remove(raise_path) catch {}
-    window_present(st.window)
+  region {
+    raise_path := state_file_path("desktop.raise")
+    if raise_path.len > 0 && fs.exists(raise_path) {
+      _ = fs.remove(raise_path) catch {}
+      window_present(st.window)
+    }
   }
   return 1
 }
 
-fn sanitize_download_name(arena: *mem.Arena, raw: str) str {
+fn sanitize_download_name(raw: str) str in region {
   s := strings.trim(raw)
   if s.len == 0 { return "duet-export.md" }
-  b := strings.make_builder(arena, s.len)
+  b := strings.make_builder(s.len)
   for i in 0..s.len {
     ch := s[i]
     if ch == '/' || ch == '\\' || ch == 0 {
@@ -249,65 +258,68 @@ fn sanitize_download_name(arena: *mem.Arena, raw: str) str {
 
 fn on_download_decide_dest(download: rawptr, suggested: cstr, _user_data: rawptr) c.int {
   if download == nil { return 0 }
-  tmp := mem.arena_alloc(0)
-  defer mem.arena_release(tmp)
-  home := process.environment_or(tmp, "HOME", "")
-  if home.len == 0 { return 0 }
-  dl_dir := strings.format(tmp, "{}/Downloads", home)
-  _ = fs.make_directory_all(dl_dir) catch {}
-  raw_name := ""
-  if suggested != nil {
-    raw_name = c.str_from_cstr(suggested, 512) catch ""
+  region {
+    home := process.environment_or("HOME", "")
+    if home.len == 0 { return 0 }
+    dl_dir := strings.format("{}/Downloads", home)
+    _ = fs.make_directory_all(dl_dir) catch {}
+    raw_name := ""
+    if suggested != nil {
+      raw_name = c.str_from_cstr(suggested, 512) catch ""
+    }
+    fname := sanitize_download_name(raw_name)
+    dest_path := strings.format("{}/{}", dl_dir, fname)
+    dest_uri := strings.format("file://{}", dest_path)
+    download_set_overwrite(download, 1)
+    download_set_destination(download, c.cstr_from_str(dest_uri) catch nil)
   }
-  fname := sanitize_download_name(tmp, raw_name)
-  dest_path := strings.format(tmp, "{}/{}", dl_dir, fname)
-  dest_uri := strings.format(tmp, "file://{}", dest_path)
-  download_set_overwrite(download, 1)
-  download_set_destination(download, c.cstr_from_str(tmp, dest_uri) catch nil)
   return 1
 }
 
 fn on_context_download_started(_ctx: rawptr, download: rawptr, _user_data: rawptr) {
   if download == nil { return }
-  tmp := mem.arena_alloc(0)
-  defer mem.arena_release(tmp)
-  _ = signal_connect_data(
-    download,
-    c.cstr_from_str(tmp, "decide-destination") catch nil,
-    #cast(rawptr, on_download_decide_dest),
-    nil,
-    nil,
-    0,
-  )
+  buf: [64]u8
+  region scratch(buf[..]) {
+    _ = signal_connect_data(
+      download,
+      c.cstr_from_str("decide-destination") catch nil,
+      #cast(rawptr, on_download_decide_dest),
+      nil,
+      nil,
+      0,
+    )
+  }
 }
 
-fn zoom_state_path(arena: *mem.Arena) str {
-  home := process.environment_or(arena, "HOME", "")
+fn zoom_state_path() str in region {
+  home := process.environment_or("HOME", "")
   if home.len == 0 { return "" }
-  dir := strings.format(arena, "{}/.local/share/duet", home)
+  dir := strings.format("{}/.local/share/duet", home)
   _ = fs.make_directory_all(dir) catch {}
-  return strings.format(arena, "{}/zoom.txt", dir)
+  return strings.format("{}/zoom.txt", dir)
 }
 
-fn load_zoom_pct(arena: *mem.Arena) i32 {
-  path := zoom_state_path(arena)
-  if path.len == 0 { return 100 }
-  raw := fs.read_text(arena, path) catch { return 100 }
-  val := parse.value<u64>(strings.trim(raw)) catch 100
-  if val >= 60 && val <= 200 {
-    return #cast(i32, val)
+fn load_zoom_pct() i32 {
+  region {
+    path := zoom_state_path()
+    if path.len == 0 { return 100 }
+    raw := fs.read_text(path) catch { return 100 }
+    val := parse.value<u64>(strings.trim(raw)) catch 100
+    if val >= 60 && val <= 200 {
+      return #cast(i32, val)
+    }
   }
   return 100
 }
 
 fn save_zoom_pct(pct: i32) {
   if pct < 60 || pct > 200 { return }
-  tmp := mem.arena_alloc(0)
-  defer mem.arena_release(tmp)
-  path := zoom_state_path(tmp)
-  if path.len == 0 { return }
-  txt := strings.format(tmp, "{}\n", pct)
-  _ = fs.write_text(path, txt) catch {}
+  region {
+    path := zoom_state_path()
+    if path.len == 0 { return }
+    txt := strings.format("{}\n", pct)
+    _ = fs.write_text(path, txt) catch {}
+  }
 }
 
 fn apply_zoom(st: *DesktopWindowState, next_pct: i32) {
@@ -421,31 +433,31 @@ fn url_origin(url: str) str {
   return url[..scheme_end + 3 + slash]
 }
 
-fn platform_self_exe(arena: *mem.Arena, argv0: str) str {
-  exe: str = fs.read_link(arena, "/proc/self/exe") catch ""
+fn platform_self_exe(argv0: str) str in region {
+  exe: str = fs.read_link("/proc/self/exe") catch ""
   if exe.len > 0 { return exe }
   if argv0.len > 0 && fs.exists(argv0) { return argv0 }
-  found: str = process.find_executable(arena, "duet-desktop") catch ""
+  found: str = process.find_executable("duet-desktop") catch ""
   return found
 }
 
-fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *LocalServer) i32 {
-  if try_raise_existing_instance(arena) {
+fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in region {
+  if try_raise_existing_instance() {
     return 0
   }
-  set_program_name(c.cstr_from_str(arena, "duet") catch nil)
+  set_program_name(c.cstr_from_str("duet") catch nil)
   if gtk_start(nil, nil) == 0 {
     console.eprintln("duet-desktop: no display to open a window on")
     return 1
   }
-  bg_hex := load_theme_bg_hex(arena)
+  bg_hex := load_theme_bg_hex()
   bg_rgba := parse_hex_rgba(bg_hex)
   screen := screen_default()
   if screen != nil {
     prov := css_provider_new()
     if prov != nil {
-      css := strings.format(arena, "window, .background {{ background-color: {}; }}", bg_hex)
-      _ = css_provider_load(prov, c.cstr_from_str(arena, css) catch nil, -1, nil)
+      css := strings.format("window, .background {{ background-color: {}; }}", bg_hex)
+      _ = css_provider_load(prov, c.cstr_from_str(css) catch nil, -1, nil)
       // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION = 600
       style_add_provider(screen, prov, 600)
       object_unref(prov)
@@ -453,13 +465,13 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   }
 
   window := window_new(0)
-  window_set_title(window, c.cstr_from_str(arena, "duet") catch nil)
-  window_set_icon_name(window, c.cstr_from_str(arena, "duet") catch nil)
+  window_set_title(window, c.cstr_from_str("duet") catch nil)
+  window_set_icon_name(window, c.cstr_from_str("duet") catch nil)
   init_w: c.int = 1440
   init_h: c.int = 900
-  load_window_size(arena, &init_w, &init_h)
+  load_window_size(&init_w, &init_h)
   window_set_default_size(window, init_w, init_h)
-  if load_window_maximized(arena) {
+  if load_window_maximized() {
     window_maximize(window)
   }
 
@@ -486,7 +498,7 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   // across window launches, while index.html (Cache-Control: no-store) always picks up updates.
   web_ctx := web_view_context(view)
   web_context_set_cache_model(web_ctx, 1)
-  _ = signal_connect_data(web_ctx, c.cstr_from_str(arena, "download-started") catch nil, #cast(rawptr, on_context_download_started), nil, nil, 0)
+  _ = signal_connect_data(web_ctx, c.cstr_from_str("download-started") catch nil, #cast(rawptr, on_context_download_started), nil, nil, 0)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)
@@ -494,33 +506,33 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
   // consistently instead of falling back to CPU Cairo software rasterization (ON_DEMAND is
   // deprecated in WebKitGTK 2.54 and causes compositing mode thrash on scroll/hover).
   settings_hw_accel(settings, 1)
-  if process.environment_or(arena, "DUET_DEVTOOLS", "").len > 0 {
+  if process.environment_or("DUET_DEVTOOLS", "").len > 0 {
     settings_developer_extras(settings, 1)
   }
 
   state := DesktopWindowState{
     window: window,
     view: view,
-    zoom_pct: load_zoom_pct(arena),
+    zoom_pct: load_zoom_pct(),
     fullscreen: false,
     base_host: url_origin(url),
   }
   if state.zoom_pct != 100 {
     web_view_set_zoom(view, #cast(f64, state.zoom_pct) / 100.0)
   }
-  _ = signal_connect_data(window, c.cstr_from_str(arena, "key-press-event") catch nil, #cast(rawptr, on_window_key_press), &state, nil, 0)
-  _ = signal_connect_data(view, c.cstr_from_str(arena, "decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), &state, nil, 0)
+  _ = signal_connect_data(window, c.cstr_from_str("key-press-event") catch nil, #cast(rawptr, on_window_key_press), &state, nil, 0)
+  _ = signal_connect_data(view, c.cstr_from_str("decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), &state, nil, 0)
 
   container_add(window, view)
   if problem.len > 0 {
-    web_view_load_html(view, c.cstr_from_str(arena, problem_page(arena, problem)) catch nil, nil)
+    web_view_load_html(view, c.cstr_from_str(problem_page(problem)) catch nil, nil)
   } else {
-    web_view_load(view, c.cstr_from_str(arena, url) catch nil)
+    web_view_load(view, c.cstr_from_str(url) catch nil)
   }
-  pid_path := state_file_path(arena, "desktop.pid")
-  self_pid := strings.trim(fs.read_link(arena, "/proc/self") catch "")
+  pid_path := state_file_path("desktop.pid")
+  self_pid := strings.trim(fs.read_link("/proc/self") catch "")
   if pid_path.len > 0 && self_pid.len > 0 {
-    _ = fs.write_text(pid_path, strings.format(arena, "{}\n", self_pid)) catch {}
+    _ = fs.write_text(pid_path, strings.format("{}\n", self_pid)) catch {}
   }
   defer {
     if pid_path.len > 0 {
@@ -552,7 +564,7 @@ fn platform_run_window(arena: *mem.Arena, url: str, problem: str, server: *Local
     }
     if server_has_exited(server) { return 1 }
   }
-  save_window_maximized(arena, was_max)
-  save_window_size(arena, last_w, last_h)
+  save_window_maximized(was_max)
+  save_window_size(last_w, last_h)
   return 0
 }

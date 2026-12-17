@@ -4,7 +4,6 @@
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -14,12 +13,12 @@ use "std/thread/posix"
 use "std/time"
 
 // Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders.
-fn render_template(arena: *mem.Arena, template: str, input: str, steps: []const StepRecord) str {
-  current := strings.replace(arena, template, "{{input}}", input)
+fn render_template(template: str, input: str, steps: []const StepRecord) str in region {
+  current := strings.replace(template, "{{input}}", input)
   for step in steps {
-    token := strings.format(arena, "{{{{steps.{}.output}}}}", step.step_id)
+    token := strings.format("{{{{steps.{}.output}}}}", step.step_id)
     if strings.contains(current, token) {
-      current = strings.replace(arena, current, token, step.output)
+      current = strings.replace(current, token, step.output)
     }
   }
   return current
@@ -32,24 +31,6 @@ struct StepWorkerArgs {
   step_id: [64]u8,
   step_id_len: usize,
   done_flag: *sync.Mutex,
-}
-
-struct DetachedRunArgs {
-  eng: *Engine,
-  coord_arena: *mem.Arena,
-  run_id: [64]u8,
-  run_id_len: usize,
-}
-
-struct StepExecArgs {
-  eng: *Engine,
-  run_id: [64]u8,
-  run_id_len: usize,
-  step_id: [64]u8,
-  step_id_len: usize,
-  cwd: [512]u8,
-  cwd_len: usize,
-  worker_arena: *mem.Arena,
 }
 
 fn should_mark_run_failed(steps: []const StepRecord) bool {
@@ -93,12 +74,11 @@ fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
 }
 
 fn build_steer_context_prompt(
-  arena: *mem.Arena,
   run: *const RunRecord,
   steps: []const StepRecord,
   current_step_id: str,
   rendered_prompt: str,
-) str {
+) str in region {
   // Find current step index and the latest compaction checkpoint strictly before it.
   cur_idx := steps.len
   last_compact_idx: i64 = -1
@@ -112,13 +92,13 @@ fn build_steer_context_prompt(
     }
   }
 
-  ctx := strings.make_builder(arena, 8192)
+  ctx := strings.make_builder(8192)
   if last_compact_idx >= 0 {
     c_idx := #cast(usize, last_compact_idx)
     comp := steps[c_idx]
     strings.push(&ctx, "<compacted_thread_context>\n")
     // Preserve the full compacted summary (up to 16 KiB — never truncate to 1.2 KiB!)
-    strings.push(&ctx, clip_utf8_preview(arena, strings.trim(comp.output), 16000))
+    strings.push(&ctx, clip_utf8_preview(strings.trim(comp.output), 16000))
     strings.push(&ctx, "\n</compacted_thread_context>\n")
 
     // If no turns have run after the compaction checkpoint yet, also include the last 2
@@ -140,10 +120,10 @@ fn build_steer_context_prompt(
         p_txt := strings.trim(prev.prompt)
         if p_txt.len == 0 && i == 0 { p_txt = strings.trim(run.prompt) }
         if p_txt.len > 0 {
-          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, p_txt, 1000))
+          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(p_txt, 1000))
         }
         if strings.trim(prev.output).len > 0 {
-          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.output), 2500))
+          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(strings.trim(prev.output), 2500))
         }
       }
     }
@@ -155,16 +135,16 @@ fn build_steer_context_prompt(
         prev := steps[i]
         if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
         if strings.trim(prev.prompt).len > 0 {
-          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.prompt), 1400))
+          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(strings.trim(prev.prompt), 1400))
         }
         if strings.trim(prev.output).len > 0 {
-          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.output), 4000))
+          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(strings.trim(prev.output), 4000))
         }
       }
     }
   } else {
     strings.push(&ctx, "Previous thread context:\n")
-    strings.push_format(&ctx, "Initial prompt: {}\n", clip_utf8_preview(arena, strings.trim(run.prompt), 1200))
+    strings.push_format(&ctx, "Initial prompt: {}\n", clip_utf8_preview(strings.trim(run.prompt), 1200))
     // Favor the most recent turns (up to ~24 KiB budget) when seeding a non-resuming session.
     start_i: usize = 0
     if cur_idx > 8 { start_i = cur_idx - 8 }
@@ -172,10 +152,10 @@ fn build_steer_context_prompt(
       prev := steps[i]
       if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
       if i > 0 && strings.trim(prev.prompt).len > 0 {
-        strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.prompt), 1000))
+        strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(strings.trim(prev.prompt), 1000))
       }
       if strings.trim(prev.output).len > 0 {
-        strings.push_format(&ctx, "\n[{}]:\n{}\n", prev.title, clip_utf8_preview(arena, strings.trim(prev.output), 3500))
+        strings.push_format(&ctx, "\n[{}]:\n{}\n", prev.title, clip_utf8_preview(strings.trim(prev.output), 3500))
       }
     }
   }
@@ -184,390 +164,423 @@ fn build_steer_context_prompt(
   return strings.text(&ctx)
 }
 
-fn step_worker_entry(args: *StepExecArgs) {
-  arena := args.worker_arena
-  mem.arena_transfer(arena)
-  defer mem.arena_release(arena)
-
-  eng := args.eng
-  run_id := strings.from_bytes(args.run_id[..args.run_id_len])
-  step_id := strings.from_bytes(args.step_id[..args.step_id_len])
-  cwd := strings.from_bytes(args.cwd[..args.cwd_len])
-
-  run := get_run(eng, arena, run_id) catch { return }
-  steps := get_run_steps(eng, arena, run_id)
-  step_ptr := find_step_in_slice(steps, step_id)
-  if step_ptr == nil { return }
-  step := step_ptr.*
-
-  // T3 Code-style pre-send auto-compaction: check effective context threshold / idle TTL
-  // right before executing a new user follow-up (never mid-tool-call).
-  if strings.starts_with(step.step_id, "steer_") && step.attempt == 0 {
-    auto_reason := should_auto_compact_run(eng, arena, &run, steps, step.provider, step.model, unix_ms())
-    if auto_reason.len > 0 {
-      emit_event(eng, run_id, step_id, "info", strings.format(arena, "Auto-compacting context ({})…", auto_reason))
-      _ = compact_run_db(eng, arena, run_id, "", true, true) catch {
-        break CompactRunResponse{}
-      }
-      // Reload run & steps so session_id='' and the new compact_* checkpoint are visible to this turn.
-      run = get_run(eng, arena, run_id) catch { return }
-      steps = get_run_steps(eng, arena, run_id)
-      step_ptr2 := find_step_in_slice(steps, step_id)
-      if step_ptr2 != nil { step = step_ptr2.* }
-    }
+fn step_worker_entry(slot: *StepWorkerSlot) {
+  eng := slot.eng
+  defer {
+    sync.lock(&eng.worker_lock)
+    slot.done = true
+    slot.active = false
+    sync.unlock(&eng.worker_lock)
   }
 
-  rendered_prompt := render_template(arena, step.prompt, run.prompt, steps)
-  rendered_command := render_template(arena, step.command, run.prompt, steps)
-  // Only inject prior text context manually if we don't have a native CLI session to resume
-  // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
-  has_native_resume := false
-  if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
-    prov_check := find_provider(&eng.config, step.provider) catch {
-      break ProviderConfig{}
-    }
-    if prov_check.kind == "claude-cli" ||
-      prov_check.kind == "codex-cli" ||
-      prov_check.kind == "antigravity-cli" ||
-      prov_check.kind == "opencode-cli"
-    {
-      // Match against the most recent completed non-compact turn's provider (not steps[0]).
-      last_prev_prov: str = ""
-      for prev in steps {
-        if prev.step_id == step.step_id { break }
-        if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
-        if prev.provider.len > 0 { last_prev_prov = prev.provider }
+  region {
+    run_id := #clone(strings.from_bytes(slot.run_id[..slot.run_id_len]))
+    step_id := #clone(strings.from_bytes(slot.step_id[..slot.step_id_len]))
+    cwd := #clone(strings.from_bytes(slot.cwd[..slot.cwd_len]))
+
+    run := get_run(eng, run_id) catch { return }
+    steps := get_run_steps(eng, run_id)
+    step_ptr := find_step_in_slice(steps, step_id)
+    if step_ptr == nil { return }
+    step := step_ptr.*
+
+    // T3 Code-style pre-send auto-compaction: check effective context threshold / idle TTL
+    // right before executing a new user follow-up (never mid-tool-call).
+    if strings.starts_with(step.step_id, "steer_") && step.attempt == 0 {
+      auto_reason := should_auto_compact_run(eng, &run, steps, step.provider, step.model, unix_ms())
+      if auto_reason.len > 0 {
+        emit_event(eng, run_id, step_id, "info", strings.format("Auto-compacting context ({})…", auto_reason))
+        _ = compact_run_db(eng, run_id, "", true, true) catch {
+          break CompactRunResponse{}
+        }
+        // Reload run & steps so session_id='' and the new compact_* checkpoint are visible to this turn.
+        run = get_run(eng, run_id) catch { return }
+        steps = get_run_steps(eng, run_id)
+        step_ptr2 := find_step_in_slice(steps, step_id)
+        if step_ptr2 != nil { step = step_ptr2.* }
       }
-      if last_prev_prov == step.provider {
-        has_native_resume = true
+    }
+
+    rendered_prompt := render_template(step.prompt, run.prompt, steps)
+    rendered_command := render_template(step.command, run.prompt, steps)
+    // Only inject prior text context manually if we don't have a native CLI session to resume
+    // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
+    has_native_resume := false
+    if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
+      prov_check := eng_find_provider(eng, step.provider) catch {
+        break ProviderConfig{}
+      }
+      if prov_check.kind == "claude-cli" ||
+        prov_check.kind == "codex-cli" ||
+        prov_check.kind == "antigravity-cli" ||
+        prov_check.kind == "opencode-cli"
+      {
+        // Match against the most recent completed non-compact turn's provider (not steps[0]).
+        last_prev_prov: str = ""
+        for prev in steps {
+          if prev.step_id == step.step_id { break }
+          if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
+          if prev.provider.len > 0 { last_prev_prov = prev.provider }
+        }
+        if last_prev_prov == step.provider {
+          has_native_resume = true
+        }
       }
     }
-  }
 
-  if strings.starts_with(step.step_id, "steer_") && !has_native_resume {
-    rendered_prompt = build_steer_context_prompt(arena, &run, steps, step.step_id, rendered_prompt)
-  }
-
-  max_attempts: u32 = step.retry_max + 1
-  attempt: u32 = step.attempt
-  for attempt < max_attempts {
-    attempt += 1
-    if is_run_cancelled(eng, run_id) {
-      update_step_state(eng, run_id, step_id, "cancelled", attempt, "", "Cancelled", false, true)
-      emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
-      return
-    }
-    update_step_state(eng, run_id, step_id, "running", attempt, "", "", attempt == 1, false)
-    emit_event(
-      eng,
-      run_id,
-      step_id,
-      "step_started",
-      strings.format(arena, "Started {} (attempt {}/{})", step.title, attempt, max_attempts),
-    )
-
-    pre_op := capture_jj_op_id(arena, cwd)
-    if pre_op.len > 0 {
-      set_step_op_id(eng, run_id, step_id, pre_op)
+    if strings.starts_with(step.step_id, "steer_") && !has_native_resume {
+      rendered_prompt = build_steer_context_prompt(&run, steps, step.step_id, rendered_prompt)
     }
 
-    resume_id: str = ""
-    if has_native_resume { resume_id = run.session_id }
-    eff_mode := run.interaction_mode
-    // Once the user approves the execution step of a Plan-mode thread, unlock edits!
-    if eff_mode == "plan" && step.step_id == "execute" {
-      eff_mode = "default"
-    }
-    res := execute_step_adapter(
-      arena,
-      eng,
-      run_id,
-      resume_id,
-      run.effort,
-      eff_mode,
-      &step,
-      rendered_prompt,
-      rendered_command,
-      cwd,
-    )
-    if res.ok {
-      update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
-      diff_snap := capture_vcs_diff_snapshot(arena, cwd)
-      if diff_snap.len > 0 {
-        set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
+    max_attempts: u32 = step.retry_max + 1
+    attempt: u32 = step.attempt
+    for attempt < max_attempts {
+      attempt += 1
+      if is_run_cancelled(eng, run_id) {
+        update_step_state(eng, run_id, step_id, "cancelled", attempt, "", "Cancelled", false, true)
+        emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+        return
       }
-      emit_event(eng, run_id, step_id, "step_completed", strings.format(arena, "Completed {}", step.title))
-      return
-    }
-    if res.rate_limited {
-      update_step_state(eng, run_id, step_id, "rate_limited", attempt, res.output, res.error, false, false)
-      set_run_rate_limited(eng, run_id, res.resume_at, res.error)
-      emit_event(eng, run_id, step_id, "rate_limited", res.error)
-      run_after := get_run(eng, arena, run_id) catch { return }
-      fire_webhooks(eng, "rate_limited", &run_after)
-      fire_mobile_push(eng, "rate_limited", &run_after)
-      return
-    }
-    if is_run_cancelled(eng, run_id) {
-      update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
-      emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
-      return
-    }
-    if attempt < max_attempts {
+      update_step_state(eng, run_id, step_id, "running", attempt, "", "", attempt == 1, false)
       emit_event(
         eng,
         run_id,
         step_id,
-        "info",
-        strings.format(arena, "Attempt {} failed ({}); retrying...", attempt, res.error),
+        "step_started",
+        strings.format("Started {} (attempt {}/{})", step.title, attempt, max_attempts),
       )
-      time.sleep(400 * time.Millisecond)
-    } else {
-      update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
-      emit_event(eng, run_id, step_id, "step_failed", res.error)
-      return
+
+      pre_op := capture_jj_op_id(cwd)
+      if pre_op.len > 0 {
+        set_step_op_id(eng, run_id, step_id, pre_op)
+      }
+
+      resume_id: str = ""
+      if has_native_resume { resume_id = run.session_id }
+      eff_mode := run.interaction_mode
+      // Once the user approves the execution step of a Plan-mode thread, unlock edits!
+      if eff_mode == "plan" && step.step_id == "execute" {
+        eff_mode = "default"
+      }
+      res := execute_step_adapter(
+        eng,
+        run_id,
+        resume_id,
+        run.effort,
+        eff_mode,
+        &step,
+        rendered_prompt,
+        rendered_command,
+        cwd,
+      )
+      if res.ok {
+        update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
+        diff_snap := capture_vcs_diff_snapshot(cwd)
+        if diff_snap.len > 0 {
+          set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
+        }
+        emit_event(eng, run_id, step_id, "step_completed", strings.format("Completed {}", step.title))
+        return
+      }
+      if res.rate_limited {
+        update_step_state(eng, run_id, step_id, "rate_limited", attempt, res.output, res.error, false, false)
+        set_run_rate_limited(eng, run_id, res.resume_at, res.error)
+        emit_event(eng, run_id, step_id, "rate_limited", res.error)
+        run_after := get_run(eng, run_id) catch { return }
+        fire_webhooks(eng, "rate_limited", &run_after)
+        fire_mobile_push(eng, "rate_limited", &run_after)
+        return
+      }
+      if is_run_cancelled(eng, run_id) {
+        update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
+        emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+        return
+      }
+      if attempt < max_attempts {
+        emit_event(
+          eng,
+          run_id,
+          step_id,
+          "info",
+          strings.format("Attempt {} failed ({}); retrying...", attempt, res.error),
+        )
+        time.sleep(400 * time.Millisecond)
+      } else {
+        update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
+        emit_event(eng, run_id, step_id, "step_failed", res.error)
+        return
+      }
     }
   }
 }
 
+fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoErr {
+  sync.lock(&eng.worker_lock)
+  slot_idx: isize = -1
+  for *slot, i in eng.step_workers[..] {
+    if !slot.active {
+      if slot.needs_join && slot.tmem.thread != nil {
+        slot.needs_join = false
+        sync.unlock(&eng.worker_lock)
+        posix.join(slot.tmem.thread) catch {}
+        sync.lock(&eng.worker_lock)
+        slot.tmem.thread = nil
+      }
+      if !slot.active {
+        slot_idx = #cast(isize, i)
+        break
+      }
+    }
+  }
+  if slot_idx < 0 {
+    sync.unlock(&eng.worker_lock)
+    fail .Capacity
+  }
+  slot := &eng.step_workers[#cast(usize, slot_idx)]
+  slot.active = true
+  slot.done = false
+  slot.eng = eng
+  slot.run_id_len = copy_small(slot.run_id[..], run_id)
+  slot.step_id_len = copy_small(slot.step_id[..], step_id)
+  slot.cwd_len = copy_small(slot.cwd[..], cwd)
+  slot.tmem.thread = nil
+  #clear(&slot.tmem.mem)
+  in slot.tmem.mem {
+    slot.tmem.thread = posix.spawn<StepWorkerSlot>(step_worker_entry, slot, thread.SpawnOptions{}) catch err {
+      slot.active = false
+      slot.needs_join = false
+      sync.unlock(&eng.worker_lock)
+      fail err
+    }
+  }
+  slot.needs_join = true
+  sync.unlock(&eng.worker_lock)
+}
+
 // Drives a single run through its DAG until all steps finish, fail, or cancel.
 fn run_coordinator_loop(eng: *Engine, run_id: str) {
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-
   emit_event(eng, run_id, "", "run_started", "Run started")
   last_hook_step_count: usize = 0
 
   for {
-    mem.arena_reset(scratch)
-    run := get_run(eng, scratch, run_id) catch { return }
-    if run.status == "cancelled" {
-      steps_cancel := get_run_steps(eng, scratch, run_id)
-      for s in steps_cancel {
-        if s.status == "pending" || s.status == "waiting_approval" {
-          update_step_state(eng, run_id, s.step_id, "cancelled", s.attempt, s.output, "Run cancelled", false, true)
-        }
-      }
-      emit_event(eng, run_id, "", "run_cancelled", "Run cancelled")
-      return
-    }
-
-    steps := get_run_steps(eng, scratch, run_id)
-    running_count: usize = 0
-    waiting_count: usize = 0
-    rate_limited_count: usize = 0
-    pending_count: usize = 0
     launched_any := false
+    should_wait := false
+    region {
+      run := get_run(eng, run_id) catch { return }
+      if run.status == "cancelled" {
+        steps_cancel := get_run_steps(eng, run_id)
+        for s in steps_cancel {
+          if s.status == "pending" || s.status == "waiting_approval" {
+            update_step_state(eng, run_id, s.step_id, "cancelled", s.attempt, s.output, "Run cancelled", false, true)
+          }
+        }
+        emit_event(eng, run_id, "", "run_cancelled", "Run cancelled")
+        return
+      }
 
-    for s in steps {
-      case s.status {
-        "running" => {
-          running_count += 1
-        }
-        "waiting_approval" => {
-          waiting_count += 1
-        }
-        "rate_limited" => {
-          rate_limited_count += 1
-        }
-        "pending" => {
-          if any_need_blocked(&s, steps) {
-            update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
-            emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
-            launched_any = true
-          } else if all_needs_completed(&s, steps) {
-            // Gate step or approval-gated step pauses until user approves.
-            if s.kind == "gate" {
-              if s.approved {
-                update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
-                emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
-                launched_any = true
-              } else {
-                update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", true, false)
-                emit_event(eng, run_id, s.step_id, "approval_needed", s.prompt)
+      steps := get_run_steps(eng, run_id)
+      running_count: usize = 0
+      waiting_count: usize = 0
+      rate_limited_count: usize = 0
+      pending_count: usize = 0
+
+      for s in steps {
+        case s.status {
+          "running" => {
+            running_count += 1
+          }
+          "waiting_approval" => {
+            waiting_count += 1
+          }
+          "rate_limited" => {
+            rate_limited_count += 1
+          }
+          "pending" => {
+            if any_need_blocked(&s, steps) {
+              update_step_state(eng, run_id, s.step_id, "skipped", s.attempt, "", "Skipped due to upstream failure", false, true)
+              emit_event(eng, run_id, s.step_id, "step_skipped", "Skipped because an upstream dependency failed")
+              launched_any = true
+            } else if all_needs_completed(&s, steps) {
+              // Gate step or approval-gated step pauses until user approves.
+              if s.kind == "gate" {
+                if s.approved {
+                  update_step_state(eng, run_id, s.step_id, "completed", 1, "Approved", "", true, true)
+                  emit_event(eng, run_id, s.step_id, "step_completed", "Gate approved")
+                  launched_any = true
+                } else {
+                  update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", true, false)
+                  emit_event(eng, run_id, s.step_id, "approval_needed", s.prompt)
+                  waiting_count += 1
+                  launched_any = true
+                }
+              } else if s.approval_required && !s.approved {
+                update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", false, false)
+                emit_event(
+                  eng,
+                  run_id,
+                  s.step_id,
+                  "approval_needed",
+                  strings.format("Waiting for approval to run {}", s.title),
+                )
                 waiting_count += 1
                 launched_any = true
+              } else {
+                // Mark running immediately before spawning so we never double-launch.
+                update_step_state(eng, run_id, s.step_id, "running", s.attempt, "", "", true, false)
+                spawn_step_worker(eng, run_id, s.step_id, run.cwd) catch err {
+                  err_text := strings.format("failed to spawn step thread: {}", err)
+                  update_step_state(eng, run_id, s.step_id, "failed", s.attempt + 1, "", err_text, false, true)
+                  emit_event(eng, run_id, s.step_id, "step_failed", err_text)
+                  continue
+                }
+                running_count += 1
+                launched_any = true
               }
-            } else if s.approval_required && !s.approved {
-              update_step_state(eng, run_id, s.step_id, "waiting_approval", 0, "", "", false, false)
-              emit_event(
-                eng,
-                run_id,
-                s.step_id,
-                "approval_needed",
-                strings.format(scratch, "Waiting for approval to run {}", s.title),
-              )
-              waiting_count += 1
-              launched_any = true
             } else {
-              // Mark running immediately before spawning so we never double-launch.
-              update_step_state(eng, run_id, s.step_id, "running", s.attempt, "", "", true, false)
-              worker_arena := mem.arena_alloc(0)
-              wargs := mem.push<StepExecArgs>(worker_arena)
-              wargs.* = StepExecArgs{
-                eng: eng,
-                run_id_len: copy_small(wargs.run_id[..], run_id),
-                step_id_len: copy_small(wargs.step_id[..], s.step_id),
-                cwd_len: copy_small(wargs.cwd[..], run.cwd),
-                worker_arena: worker_arena,
+              pending_count += 1
+            }
+          }
+          _ => {}
+        }
+      }
+
+      if !launched_any {
+        if running_count == 0 && waiting_count == 0 && rate_limited_count > 0 {
+          // Paused cleanly until auto-resume timer or manual Resume / Switch Provider triggers.
+          return
+        }
+
+        if running_count == 0 && waiting_count == 0 && pending_count == 0 {
+          if should_mark_run_failed(steps) {
+            update_run_status(eng, run_id, "failed", "One or more steps failed", true)
+            emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
+            has_end := true
+            r_end := get_run(eng, run_id) catch {
+              has_end = false
+              break RunRecord{}
+            }
+            if has_end {
+              fire_webhooks(eng, "failed", &r_end)
+              fire_mobile_push(eng, "failed", &r_end)
+              notify_messaging_bridge(eng, &r_end, false)
+            }
+          } else {
+            // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
+            settings := load_app_settings(eng)
+            hook_cmd := strings.trim(settings.post_edit_hook)
+            if hook_cmd.len > 0 && run.cwd.len > 0 && run.workflow_name != "import" && steps.len > last_hook_step_count {
+              last_hook_step_count = steps.len
+              hres := run_project_verify(&ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
+              if hres.ok {
+                emit_event(eng, run_id, "", "info", strings.format("✓ Post-edit hook passed ({} · {}ms)", hook_cmd, hres.duration_ms))
+              } else {
+                emit_event(eng, run_id, "", "info", strings.format("⚠ Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
               }
-              // Note: assign copy_small cleanly after struct literal.
-              wargs.run_id_len = copy_small(wargs.run_id[..], run_id)
-              wargs.step_id_len = copy_small(wargs.step_id[..], s.step_id)
-              wargs.cwd_len = copy_small(wargs.cwd[..], run.cwd)
-              _ = posix.spawn<StepExecArgs>(worker_arena, step_worker_entry, wargs, thread.SpawnOptions{}) catch err {
-                err_text := strings.format(scratch, "failed to spawn step thread: {}", err)
-                update_step_state(eng, run_id, s.step_id, "failed", s.attempt + 1, "", err_text, false, true)
-                emit_event(eng, run_id, s.step_id, "step_failed", err_text)
-                mem.arena_release(worker_arena)
-                continue
+            }
+
+            // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
+            if run.verify_loop_max > 0 && run.workflow_name != "import" {
+              loop_count: i64 = 0
+              last_prov: str = ""
+              last_model: str = ""
+              for st in steps {
+                if strings.starts_with(st.step_id, "loop_") {
+                  loop_count += 1
+                }
+                if st.kind == "agent" {
+                  if st.provider.len > 0 { last_prov = st.provider }
+                  if st.model.len > 0 { last_model = st.model }
+                }
               }
-              running_count += 1
-              launched_any = true
+              vres := run_project_verify(&ProjectVerifyRequest{ cwd: run.cwd, command: run.verify_loop_cmd })
+              if vres.ok {
+                emit_event(
+                  eng,
+                  run_id,
+                  "",
+                  "info",
+                  strings.format("✓ Verify loop passed: `{}` ({}ms)", vres.command, vres.duration_ms),
+                )
+              } else if loop_count < run.verify_loop_max {
+                next_iter := loop_count + 1
+                emit_event(
+                  eng,
+                  run_id,
+                  "",
+                  "info",
+                  strings.format(
+                    "↻ Verify loop {}/{} failed (`{}` exit {}) — feeding errors back to agent…",
+                    next_iter,
+                    run.verify_loop_max,
+                    vres.command,
+                    vres.exit_code,
+                  ),
+                )
+                tail := vres.output
+                if tail.len > 6144 {
+                  tail = tail[tail.len - 6144..]
+                }
+                fix_prompt := strings.format(
+                  "Auto-verify loop {}/{} failed.\nCommand: `{}`\nExit code: {}\n\nOutput:\n```\n{}\n```\n\nFix the root cause cleanly and verify your fix passes.",
+                  next_iter,
+                  run.verify_loop_max,
+                  vres.command,
+                  vres.exit_code,
+                  tail,
+                )
+                lid := append_verify_loop_step(eng, run_id, next_iter, fix_prompt, last_prov, last_model)
+                if lid.len > 0 { continue }
+              } else {
+                emit_event(
+                  eng,
+                  run_id,
+                  "",
+                  "info",
+                  strings.format("✗ Verify loop reached max ({}) attempts (`{}` still failing, exit {})", run.verify_loop_max, vres.command, vres.exit_code),
+                )
+              }
             }
-          } else {
-            pending_count += 1
+
+            update_run_status(eng, run_id, "completed", "", true)
+            emit_event(eng, run_id, "", "run_completed", "Run completed")
+            has_end := true
+            r_end := get_run(eng, run_id) catch {
+              has_end = false
+              break RunRecord{}
+            }
+            if has_end {
+              fire_webhooks(eng, "completed", &r_end)
+              fire_mobile_push(eng, "completed", &r_end)
+              notify_messaging_bridge(eng, &r_end, true)
+            }
           }
+          if run.parent_run_id.len > 0 {
+            emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
+          }
+          return
         }
-        _ => {}
+
+        if waiting_count > 0 && running_count == 0 {
+          if run.status != "waiting_approval" {
+            update_run_status(eng, run_id, "waiting_approval", "", false)
+            has_ap := true
+            r_ap := get_run(eng, run_id) catch {
+              has_ap = false
+              break RunRecord{}
+            }
+            if has_ap {
+              fire_webhooks(eng, "approval", &r_ap)
+              fire_mobile_push(eng, "approval", &r_ap)
+            }
+          }
+        } else if run.status != "running" {
+          update_run_status(eng, run_id, "running", "", false)
+        }
+        should_wait = true
       }
     }
 
-    if launched_any { continue }
-
-    if running_count == 0 && waiting_count == 0 && rate_limited_count > 0 {
-      // Paused cleanly until auto-resume timer or manual Resume / Switch Provider triggers.
-      return
-    }
-
-    if running_count == 0 && waiting_count == 0 && pending_count == 0 {
-      if should_mark_run_failed(steps) {
-        update_run_status(eng, run_id, "failed", "One or more steps failed", true)
-        emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
-        has_end := true
-        r_end := get_run(eng, scratch, run_id) catch {
-          has_end = false
-          break RunRecord{}
-        }
-        if has_end {
-          fire_webhooks(eng, "failed", &r_end)
-          fire_mobile_push(eng, "failed", &r_end)
-          notify_messaging_bridge(eng, scratch, &r_end, false)
-        }
-      } else {
-        // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
-        settings := load_app_settings(eng, scratch)
-        hook_cmd := strings.trim(settings.post_edit_hook)
-        if hook_cmd.len > 0 && run.cwd.len > 0 && run.workflow_name != "import" && steps.len > last_hook_step_count {
-          last_hook_step_count = steps.len
-          hres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
-          if hres.ok {
-            emit_event(eng, run_id, "", "info", strings.format(scratch, "✓ Post-edit hook passed ({} · {}ms)", hook_cmd, hres.duration_ms))
-          } else {
-            emit_event(eng, run_id, "", "info", strings.format(scratch, "⚠ Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
-          }
-        }
-
-        // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
-        if run.verify_loop_max > 0 && run.workflow_name != "import" {
-          loop_count: i64 = 0
-          last_prov: str = ""
-          last_model: str = ""
-          for st in steps {
-            if strings.starts_with(st.step_id, "loop_") {
-              loop_count += 1
-            }
-            if st.kind == "agent" {
-              if st.provider.len > 0 { last_prov = st.provider }
-              if st.model.len > 0 { last_model = st.model }
-            }
-          }
-          vres := run_project_verify(scratch, &ProjectVerifyRequest{ cwd: run.cwd, command: run.verify_loop_cmd })
-          if vres.ok {
-            emit_event(
-              eng,
-              run_id,
-              "",
-              "info",
-              strings.format(scratch, "✓ Verify loop passed: `{}` ({}ms)", vres.command, vres.duration_ms),
-            )
-          } else if loop_count < run.verify_loop_max {
-            next_iter := loop_count + 1
-            emit_event(
-              eng,
-              run_id,
-              "",
-              "info",
-              strings.format(
-                scratch,
-                "↻ Verify loop {}/{} failed (`{}` exit {}) — feeding errors back to agent…",
-                next_iter,
-                run.verify_loop_max,
-                vres.command,
-                vres.exit_code,
-              ),
-            )
-            tail := vres.output
-            if tail.len > 6144 {
-              tail = tail[tail.len - 6144..]
-            }
-            fix_prompt := strings.format(
-              scratch,
-              "Auto-verify loop {}/{} failed.\nCommand: `{}`\nExit code: {}\n\nOutput:\n```\n{}\n```\n\nFix the root cause cleanly and verify your fix passes.",
-              next_iter,
-              run.verify_loop_max,
-              vres.command,
-              vres.exit_code,
-              tail,
-            )
-            lid := append_verify_loop_step(eng, run_id, next_iter, fix_prompt, last_prov, last_model)
-            if lid.len > 0 { continue }
-          } else {
-            emit_event(
-              eng,
-              run_id,
-              "",
-              "info",
-              strings.format(scratch, "✗ Verify loop reached max ({}) attempts (`{}` still failing, exit {})", run.verify_loop_max, vres.command, vres.exit_code),
-            )
-          }
-        }
-
-        update_run_status(eng, run_id, "completed", "", true)
-        emit_event(eng, run_id, "", "run_completed", "Run completed")
-        has_end := true
-        r_end := get_run(eng, scratch, run_id) catch {
-          has_end = false
-          break RunRecord{}
-        }
-        if has_end {
-          fire_webhooks(eng, "completed", &r_end)
-          fire_mobile_push(eng, "completed", &r_end)
-          notify_messaging_bridge(eng, scratch, &r_end, true)
-        }
-      }
-      if run.parent_run_id.len > 0 {
-        emit_event(eng, run.parent_run_id, "", "subagent_done", run_id)
-      }
-      return
-    }
-
-    if waiting_count > 0 && running_count == 0 {
-      if run.status != "waiting_approval" {
-        update_run_status(eng, run_id, "waiting_approval", "", false)
-        has_ap := true
-        r_ap := get_run(eng, scratch, run_id) catch {
-          has_ap = false
-          break RunRecord{}
-        }
-        if has_ap {
-          fire_webhooks(eng, "approval", &r_ap)
-          fire_mobile_push(eng, "approval", &r_ap)
-        }
-      }
-    } else if run.status != "running" {
-      update_run_status(eng, run_id, "running", "", false)
-    }
+    if launched_any || !should_wait { continue }
 
     // Sleep cleanly on condition variable until any step completes, approves, or cancels.
     sync.lock(&eng.lock)
@@ -576,36 +589,72 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
   }
 }
 
-fn detached_run_entry(args: *DetachedRunArgs) {
+fn detached_run_entry(slot: *ActiveCoordinator) {
   run_id_copy: [64]u8
-  n := copy_small(run_id_copy[..], strings.from_bytes(args.run_id[..args.run_id_len]))
-  eng := args.eng
-  coord_arena := args.coord_arena
-  if coord_arena != nil { mem.arena_transfer(coord_arena) }
+  n := copy_small(run_id_copy[..], strings.from_bytes(slot.run_id_buf[..slot.run_id_len]))
+  eng := slot.eng
   rid := strings.from_bytes(run_id_copy[..n])
   defer {
-    unregister_coordinator(eng, rid)
-    if coord_arena != nil { mem.arena_release(coord_arena) }
+    sync.lock(&eng.lock)
+    slot.done = true
+    slot.active = false
+    slot.run_id_len = 0
+    sync.unlock(&eng.lock)
   }
   run_coordinator_loop(eng, rid)
 }
 
 fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
-  if !try_register_coordinator(eng, run_id) { return }
-  coord_arena := mem.arena_alloc(0)
-  dargs := mem.push<DetachedRunArgs>(coord_arena)
-  dargs.* = DetachedRunArgs{ eng: eng, coord_arena: coord_arena }
-  dargs.run_id_len = copy_small(dargs.run_id[..], run_id)
-  _ = posix.spawn<DetachedRunArgs>(coord_arena, detached_run_entry, dargs, thread.SpawnOptions{}) catch err {
-    unregister_coordinator(eng, run_id)
-    mem.arena_release(coord_arena)
-    fail err
+  sync.lock(&eng.lock)
+  for *slot in eng.coordinators[..] {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+      sync.unlock(&eng.lock)
+      return
+    }
   }
+  slot_idx: isize = -1
+  for *slot, i in eng.coordinators[..] {
+    if !slot.active {
+      if slot.needs_join && slot.tmem.thread != nil {
+        slot.needs_join = false
+        sync.unlock(&eng.lock)
+        posix.join(slot.tmem.thread) catch {}
+        sync.lock(&eng.lock)
+        slot.tmem.thread = nil
+      }
+      if !slot.active {
+        slot_idx = #cast(isize, i)
+        break
+      }
+    }
+  }
+  if slot_idx < 0 {
+    sync.unlock(&eng.lock)
+    fail .Capacity
+  }
+  slot := &eng.coordinators[#cast(usize, slot_idx)]
+  slot.active = true
+  slot.done = false
+  slot.eng = eng
+  slot.run_id_len = copy_small(slot.run_id_buf[..], run_id)
+  slot.tmem.thread = nil
+  #clear(&slot.tmem.mem)
+  in slot.tmem.mem {
+    slot.tmem.thread = posix.spawn<ActiveCoordinator>(detached_run_entry, slot, thread.SpawnOptions{}) catch err {
+      slot.active = false
+      slot.needs_join = false
+      slot.run_id_len = 0
+      sync.unlock(&eng.lock)
+      fail err
+    }
+  }
+  slot.needs_join = true
+  sync.unlock(&eng.lock)
 }
 
-fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background: bool) str!io.IoErr {
+fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr in region {
   now := unix_ms()
-  run_id := next_run_id(eng, arena)
+  run_id := next_run_id(eng)
 
   cwd := req.cwd
   if cwd.len == 0 { cwd = "." }
@@ -614,16 +663,16 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   steps: []StepRecord
 
   if req.workflow.len > 0 && req.workflow != "quick" {
-    wf := try find_workflow_by_name_cached(eng, arena, req.workflow)
+    wf := try find_workflow_by_name_cached(eng, req.workflow)
     wf_name = wf.name
     if req.cwd.len == 0 && wf.cwd.len > 0 {
       cwd = wf.cwd
     }
-    steps = mem.push_array<StepRecord>(arena, wf.steps.len)
+    steps = #alloc([]StepRecord, wf.steps.len)
     for sdef, i in wf.steps {
       prov := sdef.provider
       if prov.len == 0 { prov = req.provider }
-      if prov.len == 0 { prov = eng.config.default_provider }
+      if prov.len == 0 { prov = eng_default_provider(eng) }
       title := sdef.title
       if title.len == 0 { title = sdef.id }
       kind := sdef.kind
@@ -652,10 +701,10 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   } else {
     // Zero-config quick run: single agent step, or 2-step Plan -> Approval -> Execute when mode == "plan".
     prov := req.provider
-    if prov.len == 0 { prov = eng.config.default_provider }
+    if prov.len == 0 { prov = eng_default_provider(eng) }
     empty_needs: []str
     if req.mode == "plan" {
-      steps = mem.push_array<StepRecord>(arena, 2)
+      steps = #alloc([]StepRecord, 2)
       steps[0] = StepRecord{
         run_id: run_id,
         step_id: "plan",
@@ -673,7 +722,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
         attempt: 0,
         seq: 0,
       }
-      exec_needs := mem.push_array<str>(arena, 1)
+      exec_needs := #alloc([]str, 1)
       exec_needs[0] = "plan"
       steps[1] = StepRecord{
         run_id: run_id,
@@ -692,7 +741,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
         seq: 1,
       }
     } else {
-      steps = mem.push_array<StepRecord>(arena, 1)
+      steps = #alloc([]StepRecord, 1)
       steps[0] = StepRecord{
         run_id: run_id,
         step_id: "main",
@@ -722,12 +771,12 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   wt_path: str = ""
   wt_branch: str = ""
   vcs_kind: str = ""
-  app_set := load_app_settings(eng, arena)
-  if detect_jj_root(arena, cwd).len > 0 && app_set.vcs_preferred != "git" {
+  app_set := load_app_settings(eng)
+  if detect_jj_root(cwd).len > 0 && app_set.vcs_preferred != "git" {
     vcs_kind = "jj"
   }
   if req.use_worktree {
-    wt := create_isolated_workspace(arena, cwd, run_id, app_set.vcs_preferred, app_set.vcs_base_ref)
+    wt := create_isolated_workspace(cwd, run_id, app_set.vcs_preferred, app_set.vcs_base_ref)
     if wt.ok {
       wt_path = wt.path
       wt_branch = wt.branch
@@ -739,7 +788,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
   vloop_max := req.verify_loop_max
   if vloop_max < 0 { vloop_max = 0 }
   if vloop_max > 12 { vloop_max = 12 }
-  auto_title := derive_auto_title(arena, req.prompt, wf_name)
+  auto_title := derive_auto_title(req.prompt, wf_name)
   run := RunRecord{
     id: run_id,
     workspace: ws,
@@ -762,7 +811,7 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
     updated_at: now,
   }
   try insert_run(eng, run, steps)
-  run_created_payload := json.marshal<RunRecord>(arena, run) catch strings.format(arena, "Created {} run", wf_name)
+  run_created_payload := json.marshal<RunRecord>(run) catch strings.format("Created {} run", wf_name)
   emit_event(eng, run_id, "", "run_created", run_created_payload)
   if req.parent_run_id.len > 0 {
     emit_event(eng, req.parent_run_id, "", "subagent", run_id)
@@ -778,16 +827,15 @@ fn start_run(eng: *Engine, arena: *mem.Arena, req: CreateRunRequest, background:
 
 fn spawn_subagent_run(
   eng: *Engine,
-  arena: *mem.Arena,
   parent_id: str,
   req: DelegateRequest,
-) str!io.IoErr {
-  parent := try get_run(eng, arena, parent_id)
+) str!io.IoErr in region {
+  parent := try get_run(eng, parent_id)
   if count_active_subagents_db(eng, parent_id) >= 6 { fail .InvalidInput }
   role := req.role
   if role.len == 0 { role = "Subagent" }
   prov := req.provider
-  if prov.len == 0 { prov = eng.config.default_provider }
+  if prov.len == 0 { prov = eng_default_provider(eng) }
   target_ws := strings.trim(req.workspace)
   if target_ws.len == 0 { target_ws = parent.workspace }
   target_cwd := strings.trim(req.cwd)
@@ -800,11 +848,10 @@ fn spawn_subagent_run(
   if strings.trim(req.files_owned).len > 0 {
     _ = add_board_note_db(
       eng,
-      arena,
       parent_id,
       role,
       "file_claim",
-      strings.format(arena, "Claimed files for worker {}", role),
+      strings.format("Claimed files for worker {}", role),
       strings.trim(req.files_owned),
     )
   }
@@ -822,7 +869,7 @@ fn spawn_subagent_run(
     effort: req.effort,
     mode: child_mode,
   }
-  return try start_run(eng, arena, create, true)
+  return try start_run(eng, create, true)
 }
 
 struct SchedulerArgs {
@@ -837,8 +884,8 @@ fn hash_bytes_fnv(data: str) u64 {
   return h
 }
 
-fn check_config_hot_reload(eng: *Engine, scratch: *mem.Arena, last_hash: *u64) {
-  raw := read_text_capped(scratch, eng.config_path, 256 * mem.KiB) catch ""
+fn check_config_hot_reload(eng: *Engine, last_hash: *u64) in region {
+  raw := read_text_capped(eng.config_path, 256 * KiB) catch ""
   if raw.len == 0 { return }
   h := hash_bytes_fnv(raw)
   if last_hash.* == 0 {
@@ -848,26 +895,22 @@ fn check_config_hot_reload(eng: *Engine, scratch: *mem.Arena, last_hash: *u64) {
   if h == last_hash.* { return }
   last_hash.* = h
 
-  resolved := resolve_dcf_file(scratch, eng.config_path, eng.providers_schema)
+  resolved := resolve_dcf_file(eng.config_path, eng.providers_schema)
   if !resolved.ok { return }
-  sync.lock(&eng.lock)
   reloaded := true
-  new_cfg := json.unmarshal<DuetConfig>(eng.arena, resolved.json_text) catch {
+  new_cfg := json.unmarshal<DuetConfig>(resolved.json_text) catch {
     reloaded = false
     break DuetConfig{}
   }
   if reloaded {
-    eng.config = new_cfg
-  }
-  sync.unlock(&eng.lock)
-  if reloaded {
+    eng_set_config(eng, &new_cfg)
     emit_event(eng, "", "", "config_reloaded", "Reloaded duet.dcf")
   }
 }
 
-fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
+fn cleanup_stale_secret_files(now_ms: i64) in region {
   empty_entries: []fs.DirectoryEntry
-  entries := fs.list(arena, "/tmp") catch empty_entries
+  entries := fs.list("/tmp") catch empty_entries
   max_age_ms: i64 = 5 * 60 * 1000
   for ent in entries {
     name := ent.name
@@ -875,32 +918,32 @@ fn cleanup_stale_secret_files(arena: *mem.Arena, now_ms: i64) {
     mid := name[12..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
-      full := strings.format(arena, "/tmp/{}", name)
+      full := strings.format("/tmp/{}", name)
       fs.remove(full) catch {}
     }
   }
 }
 
 // Auto-shutdown idle headless Chrome (port 9229) after 5 minutes of inactivity (~750 MB RAM reclaimed).
-fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
+fn reap_idle_shared_browser(now_ms: i64) in region {
   pid_path := ".duet/browser.pid"
   if !fs.exists(pid_path) { return }
-  raw_ts := read_text_capped(arena, ".duet/browser-last-used.txt", 128) catch ""
+  raw_ts := read_text_capped(".duet/browser-last-used.txt", 128) catch ""
   last_ms := parse.value<i64>(strings.trim(raw_ts)) catch 0
   idle_limit_ms: i64 = 5 * 60 * 1000
   if last_ms > 0 && now_ms - last_ms < idle_limit_ms { return }
 
-  raw_pid := read_text_capped(arena, pid_path, 64) catch ""
+  raw_pid := read_text_capped(pid_path, 64) catch ""
   pid_txt := strings.trim(raw_pid)
   if pid_txt.len > 0 {
-    kill_exe: str = process.find_executable(arena, "kill") catch ""
+    kill_exe: str = process.find_executable("kill") catch ""
     if kill_exe.len > 0 {
       // Send SIGTERM to the detached headless Chrome process group.
-      neg_pid := strings.format(arena, "-{}", pid_txt)
+      neg_pid := strings.format("-{}", pid_txt)
       argv: [3]str = [kill_exe, "-TERM", neg_pid]
-      _ = run_lab_cmd(arena, kill_exe, argv[..], ".") catch { break CmdCaptured{} }
+      _ = run_lab_cmd(kill_exe, argv[..], ".") catch { break CmdCaptured{} }
       argv2: [3]str = [kill_exe, "-TERM", pid_txt]
-      _ = run_lab_cmd(arena, kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
+      _ = run_lab_cmd(kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
     }
   }
   fs.remove(pid_path) catch {}
@@ -911,20 +954,19 @@ fn reap_idle_shared_browser(arena: *mem.Arena, now_ms: i64) {
 // TELEGRAM & DISCORD BRIDGE TO PERSISTENT HOME CONDUCTOR
 // (0 CPU / 0 network overhead when unconfigured)
 // ============================================================
-fn send_telegram_message(arena: *mem.Arena, bot_token: str, chat_id: str, text: str) bool {
+fn send_telegram_message(bot_token: str, chat_id: str, text: str) bool in region {
   tok := strings.trim(bot_token)
   cid := strings.trim(chat_id)
   if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 3500 { clipped = clipped[..3500] }
-  url := strings.format(arena, "https://api.telegram.org/bot{}/sendMessage", tok)
+  url := strings.format("https://api.telegram.org/bot{}/sendMessage", tok)
   body := strings.format(
-    arena,
     `{{"chat_id":{},"text":{}}}`,
-    marshal_json_str(arena, cid, `""`),
-    marshal_json_str(arena, clipped, `""`),
+    marshal_json_str(cid, `""`),
+    marshal_json_str(clipped, `""`),
   )
   argv: [10]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
@@ -936,52 +978,52 @@ fn send_telegram_message(arena: *mem.Arena, bot_token: str, chat_id: str, text: 
     argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
     argv[6], argv[7], argv[8], argv[9], url,
   ]
-  cap := run_lab_cmd(arena, curl, argv11[..], ".") catch { return false }
+  cap := run_lab_cmd(curl, argv11[..], ".") catch { return false }
   return cap.exit.code == 0 && strings.contains(cap.output, `"ok":true`)
 }
 
-fn send_discord_webhook(arena: *mem.Arena, webhook_url: str, text: str) bool {
+fn send_discord_webhook(webhook_url: str, text: str) bool in region {
   url := strings.trim(webhook_url)
   if url.len == 0 || text.len == 0 { return false }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 1800 { clipped = clipped[..1800] }
-  body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
+  body := strings.format(`{{"content":{}}}`, marshal_json_str(clipped, `""`))
   argv: [11]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-d", body, url,
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return false }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return false }
   return cap.exit.code == 0
 }
 
-fn send_discord_bot_message(arena: *mem.Arena, bot_token: str, channel_id: str, text: str) bool {
+fn send_discord_bot_message(bot_token: str, channel_id: str, text: str) bool in region {
   tok := strings.trim(bot_token)
   cid := strings.trim(channel_id)
   if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
   clipped := text
   if clipped.len > 1900 { clipped = clipped[..1900] }
-  url := strings.format(arena, "https://discord.com/api/v10/channels/{}/messages", cid)
-  auth_h := strings.format(arena, "Authorization: Bot {}", tok)
-  body := strings.format(arena, `{{"content":{}}}`, marshal_json_str(arena, clipped, `""`))
+  url := strings.format("https://discord.com/api/v10/channels/{}/messages", cid)
+  auth_h := strings.format("Authorization: Bot {}", tok)
+  body := strings.format(`{{"content":{}}}`, marshal_json_str(clipped, `""`))
   argv: [13]str = [
     curl, "-sS", "--max-time", "8", "-X", "POST",
     "-H", "Content-Type: application/json",
     "-H", auth_h,
     "-d", body, url,
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return false }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return false }
   return cap.exit.code == 0 && strings.contains(cap.output, `"id"`)
 }
 
-fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: str, verify_loop_max: i64) str {
-  home_id := find_latest_home_conductor_run(eng, arena)
+fn dispatch_to_home_conductor(eng: *Engine, prompt: str, verify_loop_max: i64) str in region {
+  home_id := find_latest_home_conductor_run(eng)
   if home_id.len > 0 {
-    sid := append_steer_step(eng, home_id, prompt, eng.config.default_provider, "")
+    sid := append_steer_step(eng, home_id, prompt, eng_default_provider(eng), "")
     if sid.len > 0 {
       if verify_loop_max > 0 {
         _ = set_run_verify_loop_db(eng, home_id, verify_loop_max, "")
@@ -991,11 +1033,11 @@ fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: str, veri
       return home_id
     }
   }
-  rid := start_run(eng, arena, CreateRunRequest{
+  rid := start_run(eng, CreateRunRequest{
     workspace: "home",
     workflow: "quick",
     prompt: prompt,
-    provider: eng.config.default_provider,
+    provider: eng_default_provider(eng),
     cwd: ".",
     thread_kind: "main",
     mode: "conductor",
@@ -1006,27 +1048,27 @@ fn dispatch_to_home_conductor(eng: *Engine, arena: *mem.Arena, prompt: str, veri
   return rid
 }
 
-fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
-  tok := strings.trim(get_setting_raw(eng, arena, "discord_bot_token", ""))
-  cid := strings.trim(get_setting_raw(eng, arena, "discord_channel_id", ""))
+fn poll_discord_bridge(eng: *Engine) in region {
+  tok := strings.trim(get_setting_raw(eng, "discord_bot_token", ""))
+  cid := strings.trim(get_setting_raw(eng, "discord_channel_id", ""))
   if tok.len == 0 || cid.len == 0 { return }
 
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return }
 
-  last_id := strings.trim(get_setting_raw(eng, arena, "discord_last_message_id", ""))
+  last_id := strings.trim(get_setting_raw(eng, "discord_last_message_id", ""))
   url: str = ""
   if last_id.len > 0 {
-    url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=5&after={}", cid, last_id)
+    url = strings.format("https://discord.com/api/v10/channels/{}/messages?limit=5&after={}", cid, last_id)
   } else {
-    url = strings.format(arena, "https://discord.com/api/v10/channels/{}/messages?limit=1", cid)
+    url = strings.format("https://discord.com/api/v10/channels/{}/messages?limit=1", cid)
   }
-  auth_h := strings.format(arena, "Authorization: Bot {}", tok)
+  auth_h := strings.format("Authorization: Bot {}", tok)
   argv: [7]str = [curl, "-sS", "--max-time", "6", "-H", auth_h, url]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
-  arr := json.parse(arena, strings.trim(cap.output)) catch nil
+  arr := json.parse(strings.trim(cap.output)) catch nil
   if !json.is_array(arr) { return }
   cnt := json.count(arr)
   if cnt == 0 { return }
@@ -1053,8 +1095,8 @@ fn poll_discord_bridge(eng: *Engine, arena: *mem.Arena) {
     if bot_v != nil && bot_v.kind == .Bool && bot_v.boolean { continue }
     txt := strings.trim(json_str(msg, "content"))
     if txt.len == 0 { continue }
-    _ = dispatch_to_home_conductor(eng, arena, txt, 0)
-    _ = send_discord_bot_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
+    _ = dispatch_to_home_conductor(eng, txt, 0)
+    _ = send_discord_bot_message(tok, cid, "✦ Received — Home Conductor is on it…")
   }
   if newest_seen.len > 0 && newest_seen != last_id {
     set_setting_raw(eng, "discord_last_message_id", newest_seen)
@@ -1067,8 +1109,8 @@ struct ParsedWebhookTrigger {
   detail: str,
 }
 
-fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label: str) ParsedWebhookTrigger {
-  root := json.parse(arena, strings.trim(raw_body)) catch nil
+fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhookTrigger in region {
+  root := json.parse(strings.trim(raw_body)) catch nil
   if !json.is_object(root) {
     return ParsedWebhookTrigger{ should_dispatch: false, detail: "Invalid JSON payload" }
   }
@@ -1094,13 +1136,13 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
     if act == "labeled" && lbl_name != wanted {
       return ParsedWebhookTrigger{
         should_dispatch: false,
-        detail: strings.format(arena, "Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
+        detail: strings.format("Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
       }
     }
     if act != "labeled" && act != "opened" && act != "assigned" {
       return ParsedWebhookTrigger{
         should_dispatch: false,
-        detail: strings.format(arena, "Ignored GitHub issue action `{}`", act),
+        detail: strings.format("Ignored GitHub issue action `{}`", act),
       }
     }
     title := json_str(gh_issue, "title")
@@ -1113,14 +1155,13 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
     num_txt: str = ""
     if num_v != nil { num_txt = num_v.text }
     prompt := strings.format(
-      arena,
       "Autonomous GitHub trigger ({}) for issue #{} in {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the matching workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and summarize ready for a PR.",
       act, num_txt, repo_name, title, url, body,
     )
     return ParsedWebhookTrigger{
       should_dispatch: true,
       prompt: prompt,
-      detail: strings.format(arena, "Dispatched GitHub issue #{} to Home Conductor", num_txt),
+      detail: strings.format("Dispatched GitHub issue #{} to Home Conductor", num_txt),
     }
   }
 
@@ -1134,29 +1175,28 @@ fn parse_webhook_trigger_payload(arena: *mem.Arena, raw_body: str, trigger_label
     desc := json_str(lin_data, "description")
     if desc.len > 1500 { desc = desc[..1500] }
     prompt := strings.format(
-      arena,
       "Autonomous Linear trigger for {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the relevant workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and report back ready for PR.",
       ident, title, url, desc,
     )
     return ParsedWebhookTrigger{
       should_dispatch: true,
       prompt: prompt,
-      detail: strings.format(arena, "Dispatched Linear issue {} to Home Conductor", ident),
+      detail: strings.format("Dispatched Linear issue {} to Home Conductor", ident),
     }
   }
 
   return ParsedWebhookTrigger{ should_dispatch: false, detail: "Unrecognized webhook payload (no prompt, GitHub issue, or Linear issue found)" }
 }
 
-fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecord, succeeded: bool) {
+fn notify_messaging_bridge(eng: *Engine, run: *const RunRecord, succeeded: bool) in region {
   if run.workspace != "home" || run.interaction_mode != "conductor" { return }
-  settings := load_app_settings(eng, arena)
+  settings := load_app_settings(eng)
   has_tg := strings.trim(settings.telegram_bot_token).len > 0 && strings.trim(settings.telegram_chat_id).len > 0
   has_dc := strings.trim(settings.discord_webhook_url).len > 0
   has_dc_bot := strings.trim(settings.discord_bot_token).len > 0 && strings.trim(settings.discord_channel_id).len > 0
   if !has_tg && !has_dc && !has_dc_bot { return }
 
-  steps := get_run_steps(eng, arena, run.id)
+  steps := get_run_steps(eng, run.id)
   reply: str = ""
   for s in steps {
     if strings.trim(s.output).len > 0 { reply = strings.trim(s.output) }
@@ -1167,20 +1207,20 @@ fn notify_messaging_bridge(eng: *Engine, arena: *mem.Arena, run: *const RunRecor
   if reply.len > 1500 { reply = reply[..1500] }
   prefix: str = "✦ Home Conductor"
   if !succeeded { prefix = "✗ Home Conductor (failed)" }
-  msg := strings.format(arena, "{}\n\n{}", prefix, reply)
+  msg := strings.format("{}\n\n{}", prefix, reply)
   if has_tg {
-    _ = send_telegram_message(arena, settings.telegram_bot_token, settings.telegram_chat_id, msg)
+    _ = send_telegram_message(settings.telegram_bot_token, settings.telegram_chat_id, msg)
   }
   if has_dc {
-    _ = send_discord_webhook(arena, settings.discord_webhook_url, msg)
+    _ = send_discord_webhook(settings.discord_webhook_url, msg)
   }
   if has_dc_bot {
-    _ = send_discord_bot_message(arena, settings.discord_bot_token, settings.discord_channel_id, msg)
+    _ = send_discord_bot_message(settings.discord_bot_token, settings.discord_channel_id, msg)
   }
 }
 
-fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) str {
-  all := list_runs(eng, arena, 40)
+fn find_latest_home_conductor_run(eng: *Engine) str in region {
+  all := list_runs(eng, 40)
   for r in all {
     if r.workspace == "home" && !r.archived && r.interaction_mode == "conductor" && r.thread_kind != "subagent" {
       return r.id
@@ -1189,31 +1229,31 @@ fn find_latest_home_conductor_run(eng: *Engine, arena: *mem.Arena) str {
   return ""
 }
 
-fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
-  tok := strings.trim(get_setting_raw(eng, arena, "telegram_bot_token", ""))
+fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
+  tok := strings.trim(get_setting_raw(eng, "telegram_bot_token", ""))
   if tok.len == 0 { return }
 
   if last_update_id.* == 0 {
-    saved := get_setting_raw(eng, arena, "telegram_last_update_id", "0")
+    saved := get_setting_raw(eng, "telegram_last_update_id", "0")
     last_update_id.* = parse.value<i64>(saved) catch 0
   }
 
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return }
 
   offset := last_update_id.* + 1
-  url := strings.format(arena, "https://api.telegram.org/bot{}/getUpdates?timeout=0&limit=5&offset={}", tok, offset)
+  url := strings.format("https://api.telegram.org/bot{}/getUpdates?timeout=0&limit=5&offset={}", tok, offset)
   argv: [5]str = [curl, "-sS", "--max-time", "6", url]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+  cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
-  root := json.parse(arena, cap.output) catch nil
+  root := json.parse(cap.output) catch nil
   res_arr := json.object_get(root, "result")
   if !json.is_array(res_arr) { return }
   cnt := json.count(res_arr)
   if cnt == 0 { return }
 
-  allowed_chat := strings.trim(get_setting_raw(eng, arena, "telegram_chat_id", ""))
+  allowed_chat := strings.trim(get_setting_raw(eng, "telegram_chat_id", ""))
   advanced := false
 
   for i in 0..cnt {
@@ -1240,19 +1280,19 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
     } else if allowed_chat != cid { continue }
 
     // Route incoming Telegram message directly into the persistent Home Conductor
-    home_id := find_latest_home_conductor_run(eng, arena)
+    home_id := find_latest_home_conductor_run(eng)
     if home_id.len > 0 {
-      sid := append_steer_step(eng, home_id, txt, eng.config.default_provider, "")
+      sid := append_steer_step(eng, home_id, txt, eng_default_provider(eng), "")
       if sid.len > 0 {
         emit_event(eng, home_id, sid, "steer", txt)
         resume_run_if_stopped(eng, home_id)
       }
     } else {
-      _ = start_run(eng, arena, CreateRunRequest{
+      _ = start_run(eng, CreateRunRequest{
         workspace: "home",
         workflow: "quick",
         prompt: txt,
-        provider: eng.config.default_provider,
+        provider: eng_default_provider(eng),
         cwd: ".",
         thread_kind: "main",
         mode: "conductor",
@@ -1260,18 +1300,18 @@ fn poll_telegram_bridge(eng: *Engine, arena: *mem.Arena, last_update_id: *i64) {
         continue
       }
     }
-    _ = send_telegram_message(arena, tok, cid, "✦ Received — Home Conductor is on it…")
+    _ = send_telegram_message(tok, cid, "✦ Received — Home Conductor is on it…")
   }
 
   if advanced {
-    set_setting_raw(eng, "telegram_last_update_id", strings.format(arena, "{}", last_update_id.*))
+    set_setting_raw(eng, "telegram_last_update_id", strings.format("{}", last_update_id.*))
   }
 }
 
 // Prune temporary Computer Use screenshots (cu-<ms>.png) older than 24h to keep .duet/uploads lean.
-fn cleanup_stale_cu_screenshots(arena: *mem.Arena, now_ms: i64) {
+fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
   empty_entries: []fs.DirectoryEntry
-  entries := fs.list(arena, ".duet/uploads") catch empty_entries
+  entries := fs.list(".duet/uploads") catch empty_entries
   max_age_ms: i64 = 24 * 60 * 60 * 1000
   for ent in entries {
     name := ent.name
@@ -1279,103 +1319,102 @@ fn cleanup_stale_cu_screenshots(arena: *mem.Arena, now_ms: i64) {
     mid := name[3..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
-      fs.remove(strings.format(arena, ".duet/uploads/{}", name)) catch {}
+      fs.remove(strings.format(".duet/uploads/{}", name)) catch {}
     }
   }
 }
 
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
   last_cfg_hash: u64 = 0
   last_tg_update_id: i64 = 0
   tick: u64 = 0
-  cleanup_stale_secret_files(scratch, unix_ms())
-  cleanup_stale_cu_screenshots(scratch, unix_ms())
-  reap_idle_shared_browser(scratch, unix_ms())
-  // Warm provider & workflow caches on boot, then immediately release startup scratch pages.
-  _ = refresh_providers_cache(eng, scratch)
-  _ = list_workflows_cached(eng, scratch)
-  mem.arena_release(scratch)
-  scratch = mem.arena_alloc(0)
+  region {
+    now0 := unix_ms()
+    cleanup_stale_secret_files(now0)
+    cleanup_stale_cu_screenshots(now0)
+    reap_idle_shared_browser(now0)
+    // Warm provider & workflow caches on boot, then immediately release startup scratch pages.
+    _ = refresh_providers_cache(eng)
+    _ = list_workflows_cached(eng)
+  }
   for {
     time.sleep(400 * time.Millisecond)
     tick += 1
-    mem.arena_reset(scratch)
-    now := unix_ms()
+    should_shrink := false
+    region {
+      now := unix_ms()
 
-    // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
-    if tick % 112 == 0 || eng.providers_cache_at == 0 {
-      _ = refresh_providers_cache(eng, scratch)
-    }
-
-    // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
-    if tick % 150 == 0 {
-      cleanup_stale_secret_files(scratch, now)
-      cleanup_stale_cu_screenshots(scratch, now)
-      reap_idle_shared_browser(scratch, now)
-    }
-
-    // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.4s) and Claude / Codex (~8s).
-    sync_res := sync_active_imported_runs(eng, scratch, tick % 20 == 0, false)
-
-    // 0b. Release peak-sync OS pages immediately after a sync or periodically (~2 min).
-    if sync_res.synced_count > 0 || tick % 300 == 0 {
-      mem.arena_release(scratch)
-      scratch = mem.arena_alloc(0)
-      shrink_db_memory(eng)
-    }
-
-    // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2s).
-    if tick % 5 == 0 {
-      due_ids := list_due_rate_limited_runs(eng, scratch, now)
-      for rid in due_ids {
-        if clear_run_rate_limit(eng, rid, "", "") {
-          emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
-          spawn_run_coordinator(eng, rid) catch {}
-        }
+      // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
+      if tick % 112 == 0 || eng.providers_cache_at == 0 {
+        _ = refresh_providers_cache(eng)
       }
 
-      // Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
-      check_config_hot_reload(eng, scratch, &last_cfg_hash)
-    }
+      // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
+      if tick % 150 == 0 {
+        cleanup_stale_secret_files(now)
+        cleanup_stale_cu_screenshots(now)
+        reap_idle_shared_browser(now)
+      }
 
-    // 2b. Poll optional Telegram & Discord 2-way bridges (~3.6s) — instant NO-OP when unconfigured.
-    if tick % 9 == 0 {
-      poll_telegram_bridge(eng, scratch, &last_tg_update_id)
-      poll_discord_bridge(eng, scratch)
-    }
+      // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.4s) and Claude / Codex (~8s).
+      sync_res := sync_active_imported_runs(eng, tick % 20 == 0, false)
+      if sync_res.synced_count > 0 || tick % 300 == 0 {
+        should_shrink = true
+      }
 
-    // 3. Evaluate recurring schedules every ~10 seconds.
-    if tick % 14 == 0 {
-      scheds := list_schedules(eng, scratch)
-      for s in scheds {
-        if !s.enabled { continue }
-        if s.next_run_at > 0 && s.next_run_at <= now {
-          mark_schedule_triggered(eng, s.id, s.interval_mins)
-          _ = start_run(eng, scratch, CreateRunRequest{
-            workspace: s.workspace,
-            workflow: s.workflow,
-            prompt: s.prompt,
-            provider: s.provider,
-            model: s.model,
-            cwd: s.cwd,
-            thread_kind: "main",
-          }, true) catch {
-            continue
+      // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2s).
+      if tick % 5 == 0 {
+        due_ids := list_due_rate_limited_runs(eng, now)
+        for rid in due_ids {
+          if clear_run_rate_limit(eng, rid, "", "") {
+            emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
+            spawn_run_coordinator(eng, rid) catch {}
+          }
+        }
+
+        // Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
+        check_config_hot_reload(eng, &last_cfg_hash)
+      }
+
+      // 2b. Poll optional Telegram & Discord 2-way bridges (~3.6s) — instant NO-OP when unconfigured.
+      if tick % 9 == 0 {
+        poll_telegram_bridge(eng, &last_tg_update_id)
+        poll_discord_bridge(eng)
+      }
+
+      // 3. Evaluate recurring schedules every ~10 seconds.
+      if tick % 14 == 0 {
+        scheds := list_schedules(eng)
+        for s in scheds {
+          if !s.enabled { continue }
+          if s.next_run_at > 0 && s.next_run_at <= now {
+            mark_schedule_triggered(eng, s.id, s.interval_mins)
+            _ = start_run(eng, CreateRunRequest{
+              workspace: s.workspace,
+              workflow: s.workflow,
+              prompt: s.prompt,
+              provider: s.provider,
+              model: s.model,
+              cwd: s.cwd,
+              thread_kind: "main",
+            }, true) catch {
+              continue
+            }
           }
         }
       }
     }
+    if should_shrink {
+      shrink_db_memory(eng)
+    }
   }
 }
 
-fn start_scheduler_loop(eng: *Engine) {
-  s_arena := mem.arena_alloc(0)
-  sargs := mem.push<SchedulerArgs>(s_arena)
+fn start_scheduler_loop(eng: *Engine) in region {
+  sargs := #alloc(SchedulerArgs)
   sargs.* = SchedulerArgs{ eng: eng }
-  _ = posix.spawn<SchedulerArgs>(s_arena, scheduler_loop_entry, sargs, thread.SpawnOptions{}) catch {
+  _ = posix.spawn<SchedulerArgs>(scheduler_loop_entry, sargs, thread.SpawnOptions{}) catch {
     return
   }
 }
@@ -1388,16 +1427,16 @@ fn cancel_run(eng: *Engine, run_id: str) {
 }
 
 fn resume_run_if_stopped(eng: *Engine, run_id: str) {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  run := get_run(eng, arena, run_id) catch { return }
-  _ = set_run_archived(eng, run_id, false)
-  // Spawn a coordinator whenever no local coordinator is active for this run (even if
-  // append_steer_step or an external T3 import already marked runs.status = 'running').
-  if !has_active_coordinator(eng, run_id) {
-    if run.status != "running" {
-      update_run_status(eng, run_id, "running", "", false)
+  region {
+    run := get_run(eng, run_id) catch { return }
+    _ = set_run_archived(eng, run_id, false)
+    // Spawn a coordinator whenever no local coordinator is active for this run (even if
+    // append_steer_step or an external T3 import already marked runs.status = 'running').
+    if !has_active_coordinator(eng, run_id) {
+      if run.status != "running" {
+        update_run_status(eng, run_id, "running", "", false)
+      }
+      spawn_run_coordinator(eng, run_id) catch {}
     }
-    spawn_run_coordinator(eng, run_id) catch {}
   }
 }

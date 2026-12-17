@@ -3,7 +3,6 @@
 
 use "core/io"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -23,7 +22,7 @@ struct PeerInfo {
 //   [0..2] sin_family (AF_INET = 2)
 //   [2..4] sin_port
 //   [4..8] sin_addr (4 IPv4 octets in network byte order)
-fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
+fn inspect_peer_socket(fd: isize) PeerInfo in region {
   buf: [128]u8
   alen: u32 = 128
   rc := connect_getpeername(#cast(i32, fd), &buf[0], &alen)
@@ -34,7 +33,7 @@ fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
     b := buf[5]
     c_oct := buf[6]
     d := buf[7]
-    ip := strings.format(arena, "{}.{}.{}.{}", a, b, c_oct, d)
+    ip := strings.format("{}.{}.{}.{}", a, b, c_oct, d)
     return PeerInfo{
       is_loopback: a == 127,
       ip: ip,
@@ -49,7 +48,7 @@ fn inspect_peer_socket(arena: *mem.Arena, fd: isize) PeerInfo {
     if is_v6_lo && buf[23] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
     // IPv4-mapped IPv6 ::ffff:127.x.x.x
     if buf[18] == 0xff && buf[19] == 0xff && buf[20] == 127 {
-      ip := strings.format(arena, "{}.{}.{}.{}", buf[20], buf[21], buf[22], buf[23])
+      ip := strings.format("{}.{}.{}.{}", buf[20], buf[21], buf[22], buf[23])
       return PeerInfo{ is_loopback: true, ip: ip }
     }
     return PeerInfo{ is_loopback: false, ip: "ipv6" }
@@ -76,11 +75,11 @@ fn read_random_bytes(dest: []u8) {
   }
 }
 
-fn generate_random_hex(arena: *mem.Arena, num_bytes: usize) str {
-  raw := mem.push_bytes(arena, num_bytes)
+fn generate_random_hex(num_bytes: usize) str in region {
+  raw := #alloc([]u8, num_bytes)
   read_random_bytes(raw)
   hex_chars := "0123456789abcdef"
-  out := mem.push_bytes(arena, num_bytes * 2)
+  out := #alloc([]u8, num_bytes * 2)
   for i in 0..num_bytes {
     b := raw[i]
     out[i * 2] = hex_chars[(b >> 4) & 0x0f]
@@ -90,11 +89,11 @@ fn generate_random_hex(arena: *mem.Arena, num_bytes: usize) str {
 }
 
 // Human-friendly 8-char code ("A7K9-M3P2") without visually ambiguous O/0/I/1/L.
-fn generate_pairing_code(arena: *mem.Arena) str {
+fn generate_pairing_code() str in region {
   alphabet := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
   raw: [8]u8
   read_random_bytes(raw[..])
-  out := mem.push_bytes(arena, 9)
+  out := #alloc([]u8, 9)
   for i in 0..4 {
     out[i] = alphabet[#cast(usize, raw[i]) % alphabet.len]
   }
@@ -113,18 +112,18 @@ struct ConnectNetworkInfo {
   lan_ip: str,
 }
 
-fn read_hostname(arena: *mem.Arena) str {
-  raw: str = read_text_capped(arena, "/etc/hostname", 256) catch ""
+fn read_hostname() str in region {
+  raw: str = read_text_capped("/etc/hostname", 256) catch ""
   trimmed := strings.trim(raw)
   if trimmed.len > 0 { return trimmed }
   return "duet-host"
 }
 
-fn detect_lan_ip(arena: *mem.Arena) str {
-  ip_bin := process.find_executable(arena, "ip") catch ""
+fn detect_lan_ip() str in region {
+  ip_bin := process.find_executable("ip") catch ""
   if ip_bin.len == 0 { return "" }
   argv: [5]str = [ip_bin, "-4", "-o", "addr", "show"]
-  cap := run_lab_cmd(arena, ip_bin, argv[..], ".") catch { return "" }
+  cap := run_lab_cmd(ip_bin, argv[..], ".") catch { return "" }
   if cap.exit.code != 0 { return "" }
 
   pos: usize = 0
@@ -147,36 +146,36 @@ fn detect_lan_ip(arena: *mem.Arena) str {
     slash := strings.find_byte(rest, '/') catch rest.len
     cand := strings.trim(rest[..slash])
     if cand.len >= 7 && !strings.starts_with(cand, "127.") && !strings.starts_with(cand, "169.254.") {
-      return strings.clone(arena, cand)
+      return #clone(cand)
     }
   }
   return ""
 }
 
-fn detect_connect_network(arena: *mem.Arena) ConnectNetworkInfo {
+fn detect_connect_network() ConnectNetworkInfo in region {
   info := ConnectNetworkInfo{
-    host_name: read_hostname(arena),
-    lan_ip: detect_lan_ip(arena),
+    host_name: read_hostname(),
+    lan_ip: detect_lan_ip(),
   }
 
-  ts_bin := process.find_executable(arena, "tailscale") catch ""
+  ts_bin := process.find_executable("tailscale") catch ""
   if ts_bin.len > 0 {
     argv: [3]str = [ts_bin, "status", "--json"]
-    cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+    cap := run_lab_cmd(ts_bin, argv[..], ".") catch {
       return info
     }
     if cap.exit.code == 0 && cap.output.len > 0 {
-      root := json.parse(arena, cap.output) catch nil
+      root := json.parse(cap.output) catch nil
       if root != nil && json.is_object(root) {
         self_node := json.object_get(root, "Self")
         if json.is_object(self_node) {
           hn := json_str(self_node, "HostName")
-          if hn.len > 0 { info.host_name = strings.clone(arena, hn) }
+          if hn.len > 0 { info.host_name = #clone(hn) }
           dns := json_str(self_node, "DNSName")
           if dns.len > 0 {
             // Strip trailing dot from FQDN ("arch-desktop.tail.ts.net.")
             if dns[dns.len - 1] == '.' { dns = dns[..dns.len - 1] }
-            info.tailscale_dns = strings.clone(arena, dns)
+            info.tailscale_dns = #clone(dns)
           }
           on := json.object_get(self_node, "Online")
           if json.is_bool(on) { info.tailscale_online = on.boolean }
@@ -185,7 +184,7 @@ fn detect_connect_network(arena: *mem.Arena) ConnectNetworkInfo {
             for i in 0..json.count(ips) {
               ip_val := json.at(ips, i)
               if json.is_string(ip_val) && strings.contains(ip_val.text, ".") {
-                info.tailscale_ip = strings.clone(arena, ip_val.text)
+                info.tailscale_ip = #clone(ip_val.text)
                 break
               }
             }
@@ -206,44 +205,42 @@ struct QrPairPayload {
 }
 
 fn build_connect_urls(
-  arena: *mem.Arena,
   net_info: *const ConnectNetworkInfo,
   port: u16,
   public_url: str,
-) []str {
-  out := mem.push_array<str>(arena, 5)
+) []str in region {
+  out := #alloc([]str, 5)
   cnt: usize = 0
   clean_pub := trim_trailing_slash(strings.trim(public_url))
   if clean_pub.len > 0 {
-    out[cnt] = strings.clone(arena, clean_pub)
+    out[cnt] = #clone(clean_pub)
     cnt += 1
   }
   if net_info.tailscale_ip.len > 0 {
-    out[cnt] = strings.format(arena, "http://{}:{}", net_info.tailscale_ip, port)
+    out[cnt] = strings.format("http://{}:{}", net_info.tailscale_ip, port)
     cnt += 1
   }
   if net_info.tailscale_dns.len > 0 {
-    out[cnt] = strings.format(arena, "http://{}:{}", net_info.tailscale_dns, port)
+    out[cnt] = strings.format("http://{}:{}", net_info.tailscale_dns, port)
     cnt += 1
   }
   if net_info.lan_ip.len > 0 {
-    out[cnt] = strings.format(arena, "http://{}:{}", net_info.lan_ip, port)
+    out[cnt] = strings.format("http://{}:{}", net_info.lan_ip, port)
     cnt += 1
   }
   if cnt == 0 {
-    out[cnt] = strings.format(arena, "http://127.0.0.1:{}", port)
+    out[cnt] = strings.format("http://127.0.0.1:{}", port)
     cnt += 1
   }
   return out[..cnt]
 }
 
 fn build_active_pairing(
-  arena: *mem.Arena,
   host_name: str,
   urls: []str,
   code: str,
   expires_at: i64,
-) ActivePairingCode {
+) ActivePairingCode in region {
   if code.len == 0 { return ActivePairingCode{} }
   qr_obj := QrPairPayload{
     v: 1,
@@ -252,10 +249,10 @@ fn build_active_pairing(
     code: code,
     urls: urls,
   }
-  qr_json := json.marshal<QrPairPayload>(arena, qr_obj) catch ""
+  qr_json := json.marshal<QrPairPayload>(qr_obj) catch ""
   primary: str = ""
   if urls.len > 0 { primary = urls[0] }
-  deep_link := strings.format(arena, "duet://pair?code={}&url={}&name={}", code, primary, host_name)
+  deep_link := strings.format("duet://pair?code={}&url={}&name={}", code, primary, host_name)
   return ActivePairingCode{
     code: code,
     expires_at: expires_at,
@@ -264,21 +261,21 @@ fn build_active_pairing(
   }
 }
 
-fn build_connect_status(eng: *Engine, arena: *mem.Arena, port: u16, bind_all: bool) ConnectStatusResponse {
-  net_info := detect_connect_network(arena)
-  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+fn build_connect_status(eng: *Engine, port: u16, bind_all: bool) ConnectStatusResponse in region {
+  net_info := detect_connect_network()
+  public_url := get_kv_setting_db(eng, "connect_public_url")
   if public_url.len == 0 {
-    rly := load_relay_status(eng, arena)
+    rly := load_relay_status(eng)
     if rly.public_machine_url.len > 0 { public_url = rly.public_machine_url }
   }
-  urls := build_connect_urls(arena, &net_info, port, public_url)
+  urls := build_connect_urls(&net_info, port, public_url)
   primary: str = ""
   if urls.len > 0 { primary = urls[0] }
 
   exp: i64 = 0
-  code := latest_active_pairing_code_db(eng, arena, &exp)
-  pairing := build_active_pairing(arena, net_info.host_name, urls, code, exp)
-  devices := list_paired_devices_db(eng, arena)
+  code := latest_active_pairing_code_db(eng, &exp)
+  pairing := build_active_pairing(net_info.host_name, urls, code, exp)
+  devices := list_paired_devices_db(eng)
 
   bind_mode: str = "localhost"
   if bind_all { bind_mode = "network" }
@@ -299,26 +296,25 @@ fn build_connect_status(eng: *Engine, arena: *mem.Arena, port: u16, bind_all: bo
   }
 }
 
-fn generate_new_pairing(eng: *Engine, arena: *mem.Arena, port: u16) ActivePairingCode {
-  net_info := detect_connect_network(arena)
-  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
+fn generate_new_pairing(eng: *Engine, port: u16) ActivePairingCode in region {
+  net_info := detect_connect_network()
+  public_url := get_kv_setting_db(eng, "connect_public_url")
   if public_url.len == 0 {
-    rly := load_relay_status(eng, arena)
+    rly := load_relay_status(eng)
     if rly.public_machine_url.len > 0 { public_url = rly.public_machine_url }
   }
-  urls := build_connect_urls(arena, &net_info, port, public_url)
-  code := generate_pairing_code(arena)
+  urls := build_connect_urls(&net_info, port, public_url)
+  code := generate_pairing_code()
   exp := create_pairing_code_db(eng, code, 10 * 60 * 1000)
-  return build_active_pairing(arena, net_info.host_name, urls, code, exp)
+  return build_active_pairing(net_info.host_name, urls, code, exp)
 }
 
 fn claim_pairing(
   eng: *Engine,
-  arena: *mem.Arena,
   port: u16,
   req: *const ClaimPairingRequest,
   peer_ip: str,
-) ClaimPairingResponse {
+) ClaimPairingResponse in region {
   code := strings.trim(req.code)
   if code.len == 0 { return ClaimPairingResponse{ ok: false, error: "Pairing code is required" } }
   dev_name := strings.trim(req.device_name)
@@ -326,19 +322,19 @@ fn claim_pairing(
   platform := strings.trim(req.platform)
   if platform.len == 0 { platform = "mobile" }
 
-  dev_id := strings.format(arena, "dev-{}", generate_random_hex(arena, 8))
-  token := generate_random_hex(arena, 32)
+  dev_id := strings.format("dev-{}", generate_random_hex(8))
+  token := generate_random_hex(32)
   if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
     return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
   }
 
-  net_info := detect_connect_network(arena)
-  public_url := get_kv_setting_db(eng, arena, "connect_public_url")
-  urls := build_connect_urls(arena, &net_info, port, public_url)
+  net_info := detect_connect_network()
+  public_url := get_kv_setting_db(eng, "connect_public_url")
+  urls := build_connect_urls(&net_info, port, public_url)
   primary: str = ""
   if urls.len > 0 { primary = urls[0] }
 
-  emit_event(eng, "", "", "device_paired", strings.format(arena, "{} ({})", dev_name, platform))
+  emit_event(eng, "", "", "device_paired", strings.format("{} ({})", dev_name, platform))
 
   return ClaimPairingResponse{
     ok: true,
@@ -360,74 +356,110 @@ struct ExpoPushMessage {
   sound: str,
 }
 
-struct PushWorkerArgs {
-  arena: *mem.Arena,
-  payload_json: str,
-}
-
-fn push_worker_entry(args: *PushWorkerArgs) {
-  arena := args.arena
-  defer mem.arena_release(arena)
-  curl := process.find_executable(arena, "curl") catch ""
-  if curl.len == 0 { return }
-  argv: [11]str = [
-    curl,
-    "-sS",
-    "--max-time",
-    "6",
-    "-X",
-    "POST",
-    "-H",
-    "Content-Type: application/json",
-    "-d",
-    args.payload_json,
-    "https://exp.host/--/api/v2/push/send",
-  ]
-  _ = run_lab_cmd(arena, curl, argv[..], ".") catch { return }
+fn push_worker_entry(slot: *PushWorkerSlot) {
+  eng := slot.eng
+  defer {
+    sync.lock(&eng.worker_lock)
+    slot.done = true
+    slot.active = false
+    sync.unlock(&eng.worker_lock)
+  }
+  region {
+    curl := process.find_executable("curl") catch ""
+    if curl.len == 0 { return }
+    payload := #clone(slot.payload.json)
+    argv: [11]str = [
+      curl,
+      "-sS",
+      "--max-time",
+      "6",
+      "-X",
+      "POST",
+      "-H",
+      "Content-Type: application/json",
+      "-d",
+      payload,
+      "https://exp.host/--/api/v2/push/send",
+    ]
+    _ = run_lab_cmd(curl, argv[..], ".") catch { return }
+  }
 }
 
 fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  tokens := list_active_push_tokens_db(eng, scratch)
-  if tokens.len == 0 { return }
+  region {
+    tokens := list_active_push_tokens_db(eng)
+    if tokens.len == 0 { return }
 
-  title := case event_kind {
-    "completed" => "duet · Thread finished"
-    "failed" => "duet · Thread failed"
-    "approval" => "duet · Approval needed"
-    "rate_limited" => "duet · Rate limited"
-    _ => "duet"
-  }
-
-  label := run.title
-  if label.len == 0 { label = run.workflow_name }
-  if label.len == 0 { label = "Thread" }
-  ws := run.workspace
-  if ws.len == 0 { ws = "home" }
-  body_txt := strings.format(scratch, "/{}: {}", ws, label)
-
-  msgs := mem.push_array<ExpoPushMessage>(scratch, tokens.len)
-  for tok, i in tokens {
-    msgs[i] = ExpoPushMessage{
-      to: tok,
-      title: title,
-      body: body_txt,
-      sound: "default",
+    title := case event_kind {
+      "completed" => "duet · Thread finished"
+      "failed" => "duet · Thread failed"
+      "approval" => "duet · Approval needed"
+      "rate_limited" => "duet · Rate limited"
+      _ => "duet"
     }
-  }
-  encoded := json.marshal<[]ExpoPushMessage>(scratch, msgs) catch ""
-  if encoded.len == 0 { return }
 
-  w_arena := mem.arena_alloc(0)
-  wargs := mem.push<PushWorkerArgs>(w_arena)
-  wargs.* = PushWorkerArgs{
-    arena: w_arena,
-    payload_json: strings.clone(w_arena, encoded),
-  }
-  _ = posix.spawn<PushWorkerArgs>(w_arena, push_worker_entry, wargs, thread.SpawnOptions{}) catch {
-    mem.arena_release(w_arena)
-    return
+    label := run.title
+    if label.len == 0 { label = run.workflow_name }
+    if label.len == 0 { label = "Thread" }
+    ws := run.workspace
+    if ws.len == 0 { ws = "home" }
+    body_txt := strings.format("/{}: {}", ws, label)
+
+    msgs := #alloc([]ExpoPushMessage, tokens.len)
+    for tok, i in tokens {
+      msgs[i] = ExpoPushMessage{
+        to: tok,
+        title: title,
+        body: body_txt,
+        sound: "default",
+      }
+    }
+    encoded := json.marshal<[]ExpoPushMessage>(msgs) catch ""
+    if encoded.len == 0 { return }
+
+    sync.lock(&eng.worker_lock)
+    slot_idx: isize = -1
+    for *slot, i in eng.push_workers[..] {
+      if !slot.active {
+        if slot.needs_join && slot.tmem.thread != nil {
+          slot.needs_join = false
+          sync.unlock(&eng.worker_lock)
+          posix.join(slot.tmem.thread) catch {}
+          sync.lock(&eng.worker_lock)
+          slot.tmem.thread = nil
+        }
+        if !slot.active {
+          slot_idx = #cast(isize, i)
+          break
+        }
+      }
+    }
+    if slot_idx < 0 {
+      sync.unlock(&eng.worker_lock)
+      return
+    }
+    slot := &eng.push_workers[#cast(usize, slot_idx)]
+    slot.active = true
+    slot.done = false
+    slot.eng = eng
+    slot.payload.json = ""
+    #clear(&slot.payload.mem)
+    in slot.payload.mem {
+      slot.payload.json = #clone(encoded)
+    }
+    slot.tmem.thread = nil
+    #clear(&slot.tmem.mem)
+    in slot.tmem.mem {
+      slot.tmem.thread = posix.spawn<PushWorkerSlot>(push_worker_entry, slot, thread.SpawnOptions{}) catch {
+        slot.active = false
+        slot.needs_join = false
+        slot.payload.json = ""
+        sync.unlock(&eng.worker_lock)
+        return
+      }
+    }
+    slot.needs_join = true
+    sync.unlock(&eng.worker_lock)
   }
 }
 
@@ -436,31 +468,30 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
 // ============================================================
 fn toggle_tailscale_serve(
   eng: *Engine,
-  arena: *mem.Arena,
   port: u16,
   bind_all: bool,
   mode: str,
-) TailscaleServeResponse {
-  ts_bin := process.find_executable(arena, "tailscale") catch ""
+) TailscaleServeResponse in region {
+  ts_bin := process.find_executable("tailscale") catch ""
   if ts_bin.len == 0 {
     return TailscaleServeResponse{
       ok: false,
       mode: mode,
       error: "tailscale CLI not found on PATH",
-      status: build_connect_status(eng, arena, port, bind_all),
+      status: build_connect_status(eng, port, bind_all),
     }
   }
-  net_info := detect_connect_network(arena)
-  target := strings.format(arena, "http://127.0.0.1:{}", port)
+  net_info := detect_connect_network()
+  target := strings.format("http://127.0.0.1:{}", port)
 
   if mode == "off" {
     argv: [3]str = [ts_bin, "serve", "reset"]
-    cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+    cap := run_lab_cmd(ts_bin, argv[..], ".") catch {
       return TailscaleServeResponse{
         ok: false,
         mode: mode,
         error: "Failed running `tailscale serve reset`",
-        status: build_connect_status(eng, arena, port, bind_all),
+        status: build_connect_status(eng, port, bind_all),
       }
     }
     set_kv_setting_db(eng, "connect_public_url", "")
@@ -470,19 +501,19 @@ fn toggle_tailscale_serve(
       url: "",
       output: strings.trim(cap.output),
       error: strings.trim(cap.errors),
-      status: build_connect_status(eng, arena, port, bind_all),
+      status: build_connect_status(eng, port, bind_all),
     }
   }
 
   subcmd: str = "serve"
   if mode == "funnel" { subcmd = "funnel" }
   argv: [5]str = [ts_bin, subcmd, "--bg", "--https=443", target]
-  cap := run_lab_cmd(arena, ts_bin, argv[..], ".") catch {
+  cap := run_lab_cmd(ts_bin, argv[..], ".") catch {
     return TailscaleServeResponse{
       ok: false,
       mode: subcmd,
-      error: strings.format(arena, "Failed running `tailscale {}`", subcmd),
-      status: build_connect_status(eng, arena, port, bind_all),
+      error: strings.format("Failed running `tailscale {}`", subcmd),
+      status: build_connect_status(eng, port, bind_all),
     }
   }
   if cap.exit.code != 0 {
@@ -494,13 +525,13 @@ fn toggle_tailscale_serve(
       mode: subcmd,
       output: strings.trim(cap.output),
       error: err_msg,
-      status: build_connect_status(eng, arena, port, bind_all),
+      status: build_connect_status(eng, port, bind_all),
     }
   }
 
   https_url: str = ""
   if net_info.tailscale_dns.len > 0 {
-    https_url = strings.format(arena, "https://{}", net_info.tailscale_dns)
+    https_url = strings.format("https://{}", net_info.tailscale_dns)
     set_kv_setting_db(eng, "connect_public_url", https_url)
   }
   return TailscaleServeResponse{
@@ -508,7 +539,7 @@ fn toggle_tailscale_serve(
     mode: subcmd,
     url: https_url,
     output: strings.trim(cap.output),
-    status: build_connect_status(eng, arena, port, bind_all),
+    status: build_connect_status(eng, port, bind_all),
   }
 }
 
@@ -517,24 +548,23 @@ fn toggle_tailscale_serve(
 // ============================================================
 fn pair_remote_duet_host(
   eng: *Engine,
-  arena: *mem.Arena,
   req: *const PairRemoteHostRequest,
-) PairRemoteHostResponse {
+) PairRemoteHostResponse in region {
   url := trim_trailing_slash(strings.trim(req.url))
   code := strings.trim(req.code)
   if url.len == 0 || code.len == 0 {
     return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
   }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" } }
-  my_name := read_hostname(arena)
-  claim_body := json.marshal<ClaimPairingRequest>(arena, ClaimPairingRequest{
+  my_name := read_hostname()
+  claim_body := json.marshal<ClaimPairingRequest>(ClaimPairingRequest{
     code: code,
     device_name: my_name,
     platform: "desktop",
   }) catch ""
 
-  endpoint := strings.format(arena, "{}/api/connect/claim", url)
+  endpoint := strings.format("{}/api/connect/claim", url)
   argv: [11]str = [
     curl,
     "-sS",
@@ -548,13 +578,13 @@ fn pair_remote_duet_host(
     claim_body,
     endpoint,
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch {
+  cap := run_lab_cmd(curl, argv[..], ".") catch {
     return PairRemoteHostResponse{ ok: false, error: "Could not reach remote duet host" }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
     return PairRemoteHostResponse{ ok: false, error: "Connection to remote duet host failed" }
   }
-  claimed := json.unmarshal<ClaimPairingResponse>(arena, cap.output) catch {
+  claimed := json.unmarshal<ClaimPairingResponse>(cap.output) catch {
     return PairRemoteHostResponse{ ok: false, error: "Invalid response from remote duet host" }
   }
   if !claimed.ok || claimed.token.len == 0 {
@@ -566,7 +596,7 @@ fn pair_remote_duet_host(
   host_name := strings.trim(req.name)
   if host_name.len == 0 { host_name = claimed.host_name }
   if host_name.len == 0 { host_name = url }
-  host_id := strings.format(arena, "remote-{}", generate_random_hex(arena, 6))
+  host_id := strings.format("remote-{}", generate_random_hex(6))
   if !upsert_linked_host_db(eng, host_id, host_name, url, claimed.token) {
     return PairRemoteHostResponse{ ok: false, error: "Failed saving linked host" }
   }
@@ -579,7 +609,7 @@ fn pair_remote_duet_host(
     endpoint: url,
     scope: "global",
   }
-  _ = upsert_connection_db(eng, arena, &conn_req) catch {
+  _ = upsert_connection_db(eng, &conn_req) catch {
     break ConnectionRecord{}
   }
 
@@ -596,20 +626,19 @@ fn pair_remote_duet_host(
 
 fn launch_on_remote_host(
   eng: *Engine,
-  arena: *mem.Arena,
   host_id: str,
   req: *const RemoteLaunchRequest,
-) RemoteLaunchResponse {
+) RemoteLaunchResponse in region {
   url: str = ""
-  tok := get_linked_host_token_db(eng, arena, host_id, &url)
+  tok := get_linked_host_token_db(eng, host_id, &url)
   if tok.len == 0 || url.len == 0 {
     return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
   }
-  curl := process.find_executable(arena, "curl") catch ""
+  curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" } }
   ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "home" }
-  body := json.marshal<CreateRunRequest>(arena, CreateRunRequest{
+  body := json.marshal<CreateRunRequest>(CreateRunRequest{
     workspace: ws,
     workflow: "quick",
     prompt: req.prompt,
@@ -620,8 +649,8 @@ fn launch_on_remote_host(
     mode: "default",
   }) catch ""
 
-  endpoint := strings.format(arena, "{}/api/runs", url)
-  auth_hdr := strings.format(arena, "Authorization: Bearer {}", tok)
+  endpoint := strings.format("{}/api/runs", url)
+  auth_hdr := strings.format("Authorization: Bearer {}", tok)
   argv: [13]str = [
     curl,
     "-sS",
@@ -637,13 +666,13 @@ fn launch_on_remote_host(
     body,
     endpoint,
   ]
-  cap := run_lab_cmd(arena, curl, argv[..], ".") catch {
+  cap := run_lab_cmd(curl, argv[..], ".") catch {
     return RemoteLaunchResponse{ ok: false, error: "Failed connecting to remote host" }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
     return RemoteLaunchResponse{ ok: false, error: "Remote launch request failed" }
   }
-  root := json.parse(arena, cap.output) catch nil
+  root := json.parse(cap.output) catch nil
   if root == nil || !json.is_object(root) {
     return RemoteLaunchResponse{ ok: false, error: "Unexpected response from remote host" }
   }

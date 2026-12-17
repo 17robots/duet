@@ -2,15 +2,17 @@
 
 use "core/io"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
 use "std/sync"
+use "std/thread/posix"
 use "std/time"
 use "vendor/sqlite"
 
 const MaxActiveChildren: usize = 64
+const MaxStepWorkers: usize = 128
+const MaxPushWorkers: usize = 32
 const EventRingHalf: usize = 256
 const EventRingCap: usize = 512
 
@@ -23,15 +25,62 @@ struct ActiveChild {
   child: *process.Child,
 }
 
+struct ThreadMem {
+  thread: *posix.Thread,
+  mem: region,
+}
+
 struct ActiveCoordinator {
   active: bool,
+  done: bool,
+  needs_join: bool,
+  eng: *Engine,
   run_id_buf: [64]u8,
   run_id_len: usize,
+  tmem: ThreadMem,
+}
+
+struct StepWorkerSlot {
+  active: bool,
+  done: bool,
+  needs_join: bool,
+  eng: *Engine,
+  run_id: [64]u8,
+  run_id_len: usize,
+  step_id: [64]u8,
+  step_id_len: usize,
+  cwd: [512]u8,
+  cwd_len: usize,
+  tmem: ThreadMem,
+}
+
+struct PushWorkerSlot {
+  active: bool,
+  done: bool,
+  needs_join: bool,
+  eng: *Engine,
+  payload: JsonCache,
+  tmem: ThreadMem,
+}
+
+struct ConfigBox {
+  value: DuetConfig,
+  mem: region,
+}
+
+struct JsonCache {
+  json: str,
+  mem: region,
+}
+
+struct EventRingHalfBox {
+  items: [EventRingHalf]EventRecord,
+  mem: region,
 }
 
 nocopy struct Engine {
-  arena: *mem.Arena,
-  config: DuetConfig,
+  config_lock: sync.Mutex,
+  config_box: ConfigBox,
   config_path: str,
   providers_schema: str,
   workflow_schema: str,
@@ -43,24 +92,73 @@ nocopy struct Engine {
   boot_id: i64,
   run_seq: u64,
   providers_lock: sync.Mutex,
-  providers_cache_arena: *mem.Arena,
-  providers_cache_json: str,
+  providers_cache: JsonCache,
   providers_cache_at: i64,
   providers_refreshing: bool,
   workflows_lock: sync.Mutex,
-  workflows_cache_arena: *mem.Arena,
-  workflows_cache_json: str,
+  workflows_cache: JsonCache,
   workflows_cache_at: i64,
-  event_ring: [EventRingCap]EventRecord,
-  ring_arenas: [2]*mem.Arena,
+  ring_halves: [2]EventRingHalfBox,
   ring_head: usize,
   ring_min_id: i64,
   children: [MaxActiveChildren]ActiveChild,
   coordinators: [MaxActiveChildren]ActiveCoordinator,
+  worker_lock: sync.Mutex,
+  step_workers: [MaxStepWorkers]StepWorkerSlot,
+  push_workers: [MaxPushWorkers]PushWorkerSlot,
   term_lock: sync.Mutex,
   term_cond: sync.Condition,
   term_seq: u64,
   terminals: [MaxTerminals]TerminalSlot,
+}
+
+fn eng_set_config(eng: *Engine, cfg: *const DuetConfig) {
+  sync.lock(&eng.config_lock)
+  #clear(&eng.config_box.mem)
+  in eng.config_box.mem {
+    eng.config_box.value = #clone(cfg.*)
+  }
+  sync.unlock(&eng.config_lock)
+}
+
+fn eng_config_clone(eng: *Engine) DuetConfig in region {
+  sync.lock(&eng.config_lock)
+  out := #clone(eng.config_box.value)
+  sync.unlock(&eng.config_lock)
+  return out
+}
+
+fn eng_default_provider(eng: *Engine) str in region {
+  sync.lock(&eng.config_lock)
+  out := #clone(eng.config_box.value.default_provider)
+  sync.unlock(&eng.config_lock)
+  return out
+}
+
+fn eng_workflows_dir(eng: *Engine) str in region {
+  sync.lock(&eng.config_lock)
+  out := #clone(eng.config_box.value.workflows_dir)
+  sync.unlock(&eng.config_lock)
+  return out
+}
+
+fn eng_database(eng: *Engine) str in region {
+  sync.lock(&eng.config_lock)
+  out := #clone(eng.config_box.value.database)
+  sync.unlock(&eng.config_lock)
+  return out
+}
+
+fn eng_port(eng: *Engine) u16 {
+  sync.lock(&eng.config_lock)
+  p := eng.config_box.value.port
+  sync.unlock(&eng.config_lock)
+  return p
+}
+
+fn eng_find_provider(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
+  cfg := eng_config_clone(eng)
+  return try find_provider(&cfg, id)
 }
 
 fn unix_ms() i64 {
@@ -69,24 +167,22 @@ fn unix_ms() i64 {
 }
 
 fn init_engine(
-  arena: *mem.Arena,
   config_path: str,
   providers_schema: str,
   workflow_schema: str,
   web_dir: str,
-) *Engine!io.IoErr {
-  return try init_engine_with_db_path(arena, config_path, providers_schema, workflow_schema, web_dir, "")
+) *Engine!io.IoErr in region {
+  return try init_engine_with_db_path(config_path, providers_schema, workflow_schema, web_dir, "")
 }
 
 fn init_engine_with_db_path(
-  arena: *mem.Arena,
   config_path: str,
   providers_schema: str,
   workflow_schema: str,
   web_dir: str,
   db_path_override: str,
-) *Engine!io.IoErr {
-  cfg := try load_config(arena, config_path, providers_schema)
+) *Engine!io.IoErr in region {
+  cfg := try load_config(config_path, providers_schema)
   db_path := cfg.database
   if db_path_override.len > 0 { db_path = db_path_override }
   if db_path != ":memory:" {
@@ -102,7 +198,7 @@ fn init_engine_with_db_path(
   schema_buf: [2048]u8
   try sq_execute(
     db,
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-1000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=0;",
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
     schema_buf[..],
   )
   try sq_execute(
@@ -421,36 +517,30 @@ fn init_engine_with_db_path(
   ) catch {}
   sq_execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
 
-  eng := mem.push<Engine>(arena)
-  eng.* = Engine{
-    arena: arena,
-    config: cfg,
-    config_path: config_path,
-    providers_schema: providers_schema,
-    workflow_schema: workflow_schema,
-    web_dir: web_dir,
-    db: db,
-    lock: sync.mutex(),
-    event_cond: sync.condition(),
-    last_event_id: 0,
-    boot_id: unix_ms(),
-    run_seq: 0,
-    providers_lock: sync.mutex(),
-    providers_cache_arena: mem.arena_alloc(0),
-    providers_cache_json: "",
-    providers_cache_at: 0,
-    providers_refreshing: false,
-    workflows_lock: sync.mutex(),
-    workflows_cache_arena: mem.arena_alloc(0),
-    workflows_cache_json: "",
-    workflows_cache_at: 0,
-    ring_arenas: [mem.arena_alloc(0), mem.arena_alloc(0)],
-    ring_head: 0,
-    ring_min_id: 0,
-    term_lock: sync.mutex(),
-    term_cond: sync.condition(),
-    term_seq: 0,
-  }
+  eng := #alloc(Engine)
+  eng.config_lock = sync.mutex()
+  eng_set_config(eng, &cfg)
+  eng.config_path = config_path
+  eng.providers_schema = providers_schema
+  eng.workflow_schema = workflow_schema
+  eng.web_dir = web_dir
+  eng.db = db
+  eng.lock = sync.mutex()
+  eng.event_cond = sync.condition()
+  eng.last_event_id = 0
+  eng.boot_id = unix_ms()
+  eng.run_seq = 0
+  eng.providers_lock = sync.mutex()
+  eng.providers_cache_at = 0
+  eng.providers_refreshing = false
+  eng.workflows_lock = sync.mutex()
+  eng.workflows_cache_at = 0
+  eng.ring_head = 0
+  eng.ring_min_id = 0
+  eng.worker_lock = sync.mutex()
+  eng.term_lock = sync.mutex()
+  eng.term_cond = sync.condition()
+  eng.term_seq = 0
   eng.last_event_id = query_max_event_id(eng)
   return eng
 }
@@ -458,14 +548,14 @@ fn init_engine_with_db_path(
 fn invalidate_providers_cache(eng: *Engine) {
   sync.lock(&eng.providers_lock)
   eng.providers_cache_at = 0
-  eng.providers_cache_json = ""
+  eng.providers_cache.json = ""
   sync.unlock(&eng.providers_lock)
 }
 
 fn invalidate_workflows_cache(eng: *Engine) {
   sync.lock(&eng.workflows_lock)
   eng.workflows_cache_at = 0
-  eng.workflows_cache_json = ""
+  eng.workflows_cache.json = ""
   sync.unlock(&eng.workflows_lock)
 }
 
@@ -478,20 +568,47 @@ fn shrink_db_memory(eng: *Engine) {
 }
 
 fn close_engine(eng: *Engine) {
-  if eng.providers_cache_arena != nil {
-    mem.arena_release(eng.providers_cache_arena)
-    eng.providers_cache_arena = nil
-  }
-  if eng.workflows_cache_arena != nil {
-    mem.arena_release(eng.workflows_cache_arena)
-    eng.workflows_cache_arena = nil
-  }
-  for i in 0..2 {
-    if eng.ring_arenas[i] != nil {
-      mem.arena_transfer(eng.ring_arenas[i])
-      mem.arena_release(eng.ring_arenas[i])
-      eng.ring_arenas[i] = nil
+  sync.lock(&eng.lock)
+  for *c in eng.coordinators[..] {
+    if c.needs_join && c.tmem.thread != nil {
+      c.needs_join = false
+      sync.unlock(&eng.lock)
+      posix.join(c.tmem.thread) catch {}
+      sync.lock(&eng.lock)
+      c.tmem.thread = nil
     }
+    c.* = ActiveCoordinator{}
+  }
+  sync.unlock(&eng.lock)
+  sync.lock(&eng.worker_lock)
+  for *s in eng.step_workers[..] {
+    if s.needs_join && s.tmem.thread != nil {
+      s.needs_join = false
+      sync.unlock(&eng.worker_lock)
+      posix.join(s.tmem.thread) catch {}
+      sync.lock(&eng.worker_lock)
+      s.tmem.thread = nil
+    }
+    s.* = StepWorkerSlot{}
+  }
+  for *p in eng.push_workers[..] {
+    if p.needs_join && p.tmem.thread != nil {
+      p.needs_join = false
+      sync.unlock(&eng.worker_lock)
+      posix.join(p.tmem.thread) catch {}
+      sync.lock(&eng.worker_lock)
+      p.tmem.thread = nil
+    }
+    p.* = PushWorkerSlot{}
+  }
+  sync.unlock(&eng.worker_lock)
+  eng.config_box = ConfigBox{}
+  eng.providers_cache = JsonCache{}
+  eng.workflows_cache = JsonCache{}
+  eng.ring_halves[0] = EventRingHalfBox{}
+  eng.ring_halves[1] = EventRingHalfBox{}
+  for *ts in eng.terminals[..] {
+    ts.* = TerminalSlot{}
   }
   sqlite.close(eng.db)
 }
@@ -505,13 +622,13 @@ fn query_max_event_id(eng: *Engine) i64 {
   return sqlite.integer(&stmt, 0)
 }
 
-fn next_run_id(eng: *Engine, arena: *mem.Arena) str {
+fn next_run_id(eng: *Engine) str in region {
   sync.lock(&eng.lock)
   eng.run_seq += 1
   seq := eng.run_seq
   sync.unlock(&eng.lock)
   now := unix_ms()
-  return strings.format(arena, "run-{}-{}", now, seq)
+  return strings.format("run-{}-{}", now, seq)
 }
 
 fn copy_small(dst: []u8, src: str) usize {
@@ -526,7 +643,7 @@ fn copy_small(dst: []u8, src: str) usize {
 fn has_active_coordinator(eng: *Engine, run_id: str) bool {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  for slot in eng.coordinators[..] {
+  for *slot in eng.coordinators[..] {
     if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
       return true
     }
@@ -537,7 +654,7 @@ fn has_active_coordinator(eng: *Engine, run_id: str) bool {
 fn try_register_coordinator(eng: *Engine, run_id: str) bool {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  for slot in eng.coordinators[..] {
+  for *slot in eng.coordinators[..] {
     if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
       return false
     }
@@ -616,26 +733,24 @@ fn kill_run_children(eng: *Engine, run_id: str) {
 fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind: str, text: str, ts: i64) {
   idx := eng.ring_head % EventRingCap
   half := idx / EventRingHalf
-  ra := eng.ring_arenas[half]
-  if ra != nil {
-    mem.arena_transfer(ra)
-  }
-  if idx % EventRingHalf == 0 {
+  slot := idx % EventRingHalf
+  if slot == 0 {
     if eng.ring_head >= EventRingCap {
-      other_start := (1 - half) * EventRingHalf
-      eng.ring_min_id = eng.event_ring[other_start].id
+      other_half := 1 - half
+      eng.ring_min_id = eng.ring_halves[other_half].items[0].id
     }
-    if ra != nil {
-      mem.arena_reset(ra)
-    }
+    #clear(&eng.ring_halves[half].mem)
   }
-  eng.event_ring[idx] = EventRecord{
-    id: id,
-    run_id: strings.clone(ra, run_id),
-    step_id: strings.clone(ra, step_id),
-    kind: strings.clone(ra, kind),
-    text: strings.clone(ra, text),
-    ts: ts,
+  rh := &eng.ring_halves[half]
+  in rh.mem {
+    rh.items[slot] = EventRecord{
+      id: id,
+      run_id: #clone(run_id),
+      step_id: #clone(step_id),
+      kind: #clone(kind),
+      text: #clone(text),
+      ts: ts,
+    }
   }
   if eng.ring_head == 0 {
     eng.ring_min_id = id
@@ -711,7 +826,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   sync.condition_broadcast(&eng.event_cond)
 }
 
-fn derive_auto_title(arena: *mem.Arena, prompt: str, workflow_name: str) str {
+fn derive_auto_title(prompt: str, workflow_name: str) str in region {
   raw := strings.trim(prompt)
   // Strip leading injected context wrappers (<side_chat>, <file>, <skill>, <command>,
   // <pasted_snippet>, and [Attached image/file ...]) so auto-titles only use user text.
@@ -756,66 +871,66 @@ fn derive_auto_title(arena: *mem.Arena, prompt: str, workflow_name: str) str {
     if workflow_name.len > 0 { return workflow_name }
     return "New Thread"
   }
-  if line.len <= 56 { return strings.clone(arena, line) }
+  if line.len <= 56 { return #clone(line) }
   cut: usize = 56
   for cut > 28 && line[cut] != ' ' {
     cut -= 1
   }
   if cut <= 28 { cut = 56 }
-  return strings.format(arena, "{}…", strings.trim(line[..cut]))
+  return strings.format("{}…", strings.trim(line[..cut]))
 }
 
 fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
-  scratch_title := mem.arena_alloc(0)
-  defer mem.arena_release(scratch_title)
-  auto_title := run.title
-  if strings.trim(auto_title).len == 0 {
-    auto_title = derive_auto_title(scratch_title, run.prompt, run.workflow_name)
-  }
+  region {
+    auto_title := run.title
+    if strings.trim(auto_title).len == 0 {
+      auto_title = derive_auto_title(run.prompt, run.workflow_name)
+    }
 
-  prep_run := try sq_prepare(
-    eng.db,
-    `INSERT INTO runs(
+    prep_run := try sq_prepare(
+      eng.db,
+      `INSERT INTO runs(
       id, workspace, workflow_name, title, prompt, status, cwd,
       parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
       created_at, updated_at, finished_at, error, verify_loop_max, verify_loop_cmd
     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)`,
-  )
-  stmt_run := prep_run.statement
-  defer sqlite.finalize(&stmt_run)
-  ws := run.workspace
-  if ws.len == 0 { ws = "main" }
-  kind := run.thread_kind
-  if kind.len == 0 { kind = "main" }
-  imode := run.interaction_mode
-  if imode.len == 0 { imode = "default" }
-  try sqlite.run(
-    &stmt_run,
-    run.id,
-    ws,
-    run.workflow_name,
-    auto_title,
-    run.prompt,
-    run.status,
-    run.cwd,
-    run.parent_run_id,
-    kind,
-    run.role,
-    run.worktree_path,
-    run.worktree_branch,
-    run.vcs_kind,
-    run.effort,
-    imode,
-    run.created_at,
-    run.updated_at,
-    run.finished_at,
-    run.error,
-    run.verify_loop_max,
-    run.verify_loop_cmd,
-  )
+    )
+    stmt_run := prep_run.statement
+    defer sqlite.finalize(&stmt_run)
+    ws := run.workspace
+    if ws.len == 0 { ws = "main" }
+    kind := run.thread_kind
+    if kind.len == 0 { kind = "main" }
+    imode := run.interaction_mode
+    if imode.len == 0 { imode = "default" }
+    try sqlite.run(
+      &stmt_run,
+      run.id,
+      ws,
+      run.workflow_name,
+      auto_title,
+      run.prompt,
+      run.status,
+      run.cwd,
+      run.parent_run_id,
+      kind,
+      run.role,
+      run.worktree_path,
+      run.worktree_branch,
+      run.vcs_kind,
+      run.effort,
+      imode,
+      run.created_at,
+      run.updated_at,
+      run.finished_at,
+      run.error,
+      run.verify_loop_max,
+      run.verify_loop_cmd,
+    )
+  }
 
   prep_step := try sq_prepare(
     eng.db,
@@ -828,40 +943,39 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
   stmt_step := prep_step.statement
   defer sqlite.finalize(&stmt_step)
 
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
   for step in steps {
-    mem.arena_reset(scratch)
-    needs_encoded := json.marshal<[]str>(scratch, step.needs) catch ""
-    needs_json: str = "[]"
-    if needs_encoded.len > 0 { needs_json = needs_encoded }
-    req_int: i64 = 0
-    if step.approval_required { req_int = 1 }
-    app_int: i64 = 0
-    if step.approved { app_int = 1 }
-    try sqlite.run(
-      &stmt_step,
-      step.run_id,
-      step.step_id,
-      step.title,
-      step.kind,
-      step.provider,
-      step.model,
-      needs_json,
-      step.prompt,
-      step.system,
-      step.command,
-      step.status,
-      req_int,
-      app_int,
-      #cast(i64, step.retry_max),
-      #cast(i64, step.attempt),
-      step.output,
-      step.error,
-      step.started_at,
-      step.finished_at,
-      step.seq,
-    )
+    region {
+      needs_encoded := json.marshal<[]str>(step.needs) catch ""
+      needs_json: str = "[]"
+      if needs_encoded.len > 0 { needs_json = needs_encoded }
+      req_int: i64 = 0
+      if step.approval_required { req_int = 1 }
+      app_int: i64 = 0
+      if step.approved { app_int = 1 }
+      try sqlite.run(
+        &stmt_step,
+        step.run_id,
+        step.step_id,
+        step.title,
+        step.kind,
+        step.provider,
+        step.model,
+        needs_json,
+        step.prompt,
+        step.system,
+        step.command,
+        step.status,
+        req_int,
+        app_int,
+        #cast(i64, step.retry_max),
+        #cast(i64, step.attempt),
+        step.output,
+        step.error,
+        step.started_at,
+        step.finished_at,
+        step.seq,
+      )
+    }
   }
 }
 
@@ -1094,12 +1208,12 @@ fn settle_run_db(eng: *Engine, run_id: str, note: str) bool {
   return true
 }
 
-fn settle_all_finished_db(eng: *Engine, arena: *mem.Arena, workspace: str, note: str) []str {
+fn settle_all_finished_db(eng: *Engine, workspace: str, note: str) []str in region {
   now := unix_ms()
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
-  ids_buf := mem.push_array<str>(arena, 128)
+  ids_buf := #alloc([]str, 128)
   count: usize = 0
 
   if workspace.len > 0 {
@@ -1120,7 +1234,7 @@ fn settle_all_finished_db(eng: *Engine, arena: *mem.Arena, workspace: str, note:
       return empty
     }
     for (sqlite.next(&stmt_sel) catch false) && count < 128 {
-      ids_buf[count] = sq_text(arena, &stmt_sel, 0)
+      ids_buf[count] = sq_text(&stmt_sel, 0)
       count += 1
     }
     sqlite.done(&stmt_sel)
@@ -1142,7 +1256,7 @@ fn settle_all_finished_db(eng: *Engine, arena: *mem.Arena, workspace: str, note:
       return empty
     }
     for (sqlite.next(&stmt_sel) catch false) && count < 128 {
-      ids_buf[count] = sq_text(arena, &stmt_sel, 0)
+      ids_buf[count] = sq_text(&stmt_sel, 0)
       count += 1
     }
     sqlite.done(&stmt_sel)
@@ -1197,7 +1311,9 @@ fn update_run_meta_db(eng: *Engine, run_id: str, req: *const UpdateRunMetaReques
   return true
 }
 
-fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model: str) str {
+fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model: str) str in region {
+  prov := provider
+  if prov.len == 0 { prov = eng_default_provider(eng) }
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -1216,11 +1332,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   if next_seq <= cnt { next_seq = cnt + 1 }
   now := unix_ms()
 
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  step_id := strings.format(scratch, "steer_{}", next_seq)
-  prov := provider
-  if prov.len == 0 { prov = eng.config.default_provider }
+  step_id := strings.format("steer_{}", next_seq)
 
   prep_ins := sq_prepare(
     eng.db,
@@ -1256,7 +1368,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   }
 
   sync.condition_broadcast(&eng.event_cond)
-  return strings.clone(eng.arena, step_id)
+  return step_id
 }
 
 fn append_verify_loop_step(
@@ -1266,7 +1378,9 @@ fn append_verify_loop_step(
   prompt: str,
   provider: str,
   model: str,
-) str {
+) str in region {
+  prov := provider
+  if prov.len == 0 { prov = eng_default_provider(eng) }
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -1284,12 +1398,8 @@ fn append_verify_loop_step(
   if next_seq <= cnt { next_seq = cnt + 1 }
   now := unix_ms()
 
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  step_id := strings.format(scratch, "loop_{}_{}", iter, next_seq)
-  title := strings.format(scratch, "Verify Fix #{}", iter)
-  prov := provider
-  if prov.len == 0 { prov = eng.config.default_provider }
+  step_id := strings.format("loop_{}_{}", iter, next_seq)
+  title := strings.format("Verify Fix #{}", iter)
 
   prep_ins := sq_prepare(
     eng.db,
@@ -1304,7 +1414,7 @@ fn append_verify_loop_step(
   sqlite.run(&stmt_ins, run_id, step_id, title, prov, model, prompt, now, next_seq) catch { return "" }
 
   sync.condition_broadcast(&eng.event_cond)
-  return strings.clone(eng.arena, step_id)
+  return step_id
 }
 
 fn set_run_verify_loop_db(eng: *Engine, run_id: str, max_iters: i64, cmd: str) bool {
@@ -1382,45 +1492,45 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
   return true
 }
 
-fn read_run_row(arena: *mem.Arena, stmt: *sqlite.Statement) RunRecord {
+fn read_run_row(stmt: *sqlite.Statement) RunRecord in region {
   return RunRecord{
-    id: sq_text(arena, stmt, 0),
-    workspace: sq_text(arena, stmt, 1),
-    workflow_name: sq_text(arena, stmt, 2),
-    title: sq_text(arena, stmt, 3),
-    prompt: sq_text(arena, stmt, 4),
-    status: sq_text(arena, stmt, 5),
-    cwd: sq_text(arena, stmt, 6),
-    session_id: sq_text(arena, stmt, 7),
+    id: sq_text(stmt, 0),
+    workspace: sq_text(stmt, 1),
+    workflow_name: sq_text(stmt, 2),
+    title: sq_text(stmt, 3),
+    prompt: sq_text(stmt, 4),
+    status: sq_text(stmt, 5),
+    cwd: sq_text(stmt, 6),
+    session_id: sq_text(stmt, 7),
     archived: sqlite.integer(stmt, 8) != 0,
     pinned: sqlite.integer(stmt, 9) != 0,
     settled_at: sqlite.integer(stmt, 10),
-    settle_note: sq_text(arena, stmt, 11),
-    parent_run_id: sq_text(arena, stmt, 12),
-    thread_kind: sq_text(arena, stmt, 13),
-    role: sq_text(arena, stmt, 14),
-    worktree_path: sq_text(arena, stmt, 15),
-    worktree_branch: sq_text(arena, stmt, 16),
-    vcs_kind: sq_text(arena, stmt, 17),
-    effort: sq_text(arena, stmt, 18),
-    interaction_mode: sq_text(arena, stmt, 19),
+    settle_note: sq_text(stmt, 11),
+    parent_run_id: sq_text(stmt, 12),
+    thread_kind: sq_text(stmt, 13),
+    role: sq_text(stmt, 14),
+    worktree_path: sq_text(stmt, 15),
+    worktree_branch: sq_text(stmt, 16),
+    vcs_kind: sq_text(stmt, 17),
+    effort: sq_text(stmt, 18),
+    interaction_mode: sq_text(stmt, 19),
     resume_at: sqlite.integer(stmt, 20),
-    rate_limit_msg: sq_text(arena, stmt, 21),
+    rate_limit_msg: sq_text(stmt, 21),
     input_tokens: sqlite.integer(stmt, 22),
     output_tokens: sqlite.integer(stmt, 23),
     cost_micros: sqlite.integer(stmt, 24),
     created_at: sqlite.integer(stmt, 25),
     updated_at: sqlite.integer(stmt, 26),
     finished_at: sqlite.integer(stmt, 27),
-    error: sq_text(arena, stmt, 28),
-    external_ref: sq_text(arena, stmt, 29),
+    error: sq_text(stmt, 28),
+    external_ref: sq_text(stmt, 29),
     verify_loop_max: sqlite.integer(stmt, 30),
-    verify_loop_cmd: sq_text(arena, stmt, 31),
+    verify_loop_cmd: sq_text(stmt, 31),
     context_tokens: sqlite.integer(stmt, 32),
   }
 }
 
-fn get_run(eng: *Engine, arena: *mem.Arena, run_id: str) RunRecord!io.IoErr {
+fn get_run(eng: *Engine, run_id: str) RunRecord!io.IoErr in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := try sq_prepare(
@@ -1437,10 +1547,10 @@ fn get_run(eng: *Engine, arena: *mem.Arena, run_id: str) RunRecord!io.IoErr {
   defer sqlite.finalize(&stmt)
   has := try sqlite.first(&stmt, run_id)
   if !has { fail .NotFound }
-  return read_run_row(arena, &stmt)
+  return read_run_row(&stmt)
 }
 
-fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
+fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1)") catch {
@@ -1457,7 +1567,7 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
     empty: []RunRecord
     return empty
   }
-  rows := mem.push_array<RunRecord>(arena, total)
+  rows := #alloc([]RunRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT id, workspace, workflow_name, title, SUBSTR(prompt, 1, 160), status, cwd, session_id, archived,
@@ -1480,13 +1590,37 @@ fn list_runs(eng: *Engine, arena: *mem.Arena, limit: i64) []RunRecord {
   defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
-    rows[idx] = read_run_row(arena, &stmt)
+    rows[idx] = read_run_row(&stmt)
     idx += 1
   }
   return rows[..idx]
 }
 
-fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: str) []RunRecord {
+fn runs_list_etag(eng: *Engine, limit: i64) str in region {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(MAX(created_at), 0), COALESCE(SUM(archived), 0), COALESCE(SUM(pinned), 0), COALESCE(SUM(input_tokens + output_tokens + context_tokens), 0), COALESCE(SUM(LENGTH(title) + LENGTH(workspace) + LENGTH(status)), 0) FROM runs",
+  ) catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt) catch false {
+    cnt := sqlite.integer(&stmt, 0)
+    max_u := sqlite.integer(&stmt, 1)
+    max_c := sqlite.integer(&stmt, 2)
+    sum_a := sqlite.integer(&stmt, 3)
+    sum_p := sqlite.integer(&stmt, 4)
+    sum_t := sqlite.integer(&stmt, 5)
+    sum_l := sqlite.integer(&stmt, 6)
+    return strings.format("W/\"{}-{}-{}-{}-{}-{}-{}-{}\"", limit, cnt, max_u, max_c, sum_a, sum_p, sum_t, sum_l)
+  }
+  return ""
+}
+
+fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1") catch {
@@ -1503,7 +1637,7 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: str) []RunRecord 
     empty: []RunRecord
     return empty
   }
-  rows := mem.push_array<RunRecord>(arena, total)
+  rows := #alloc([]RunRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
@@ -1526,13 +1660,13 @@ fn list_child_runs(eng: *Engine, arena: *mem.Arena, parent_id: str) []RunRecord 
   defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
-    rows[idx] = read_run_row(arena, &stmt)
+    rows[idx] = read_run_row(&stmt)
     idx += 1
   }
   return rows[..idx]
 }
 
-fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: str) []StepRecord {
+fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
@@ -1549,7 +1683,7 @@ fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: str) []StepRecord {
     empty: []StepRecord
     return empty
   }
-  rows := mem.push_array<StepRecord>(arena, total)
+  rows := #alloc([]StepRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
@@ -1573,27 +1707,27 @@ fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: str) []StepRecord {
   for (sqlite.next(&stmt) catch false) && idx < total {
     needs_raw := sqlite.bytes(&stmt, 6)
     empty_needs: []str
-    needs := json.unmarshal_bytes<[]str>(arena, needs_raw) catch empty_needs
+    needs := json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
     rows[idx] = StepRecord{
-      run_id: sq_text(arena, &stmt, 0),
-      step_id: sq_text(arena, &stmt, 1),
-      title: sq_text(arena, &stmt, 2),
-      kind: sq_text(arena, &stmt, 3),
-      provider: sq_text(arena, &stmt, 4),
-      model: sq_text(arena, &stmt, 5),
+      run_id: sq_text(&stmt, 0),
+      step_id: sq_text(&stmt, 1),
+      title: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      provider: sq_text(&stmt, 4),
+      model: sq_text(&stmt, 5),
       needs: needs,
-      prompt: sq_text(arena, &stmt, 7),
-      system: sq_text(arena, &stmt, 8),
-      command: sq_text(arena, &stmt, 9),
-      status: sq_text(arena, &stmt, 10),
+      prompt: sq_text(&stmt, 7),
+      system: sq_text(&stmt, 8),
+      command: sq_text(&stmt, 9),
+      status: sq_text(&stmt, 10),
       approval_required: sqlite.integer(&stmt, 11) != 0,
       approved: sqlite.integer(&stmt, 12) != 0,
       retry_max: #cast(u32, sqlite.integer(&stmt, 13)),
       attempt: #cast(u32, sqlite.integer(&stmt, 14)),
-      output: sq_text(arena, &stmt, 15),
-      diff_snapshot: sq_text(arena, &stmt, 16),
-      op_id: sq_text(arena, &stmt, 17),
-      error: sq_text(arena, &stmt, 18),
+      output: sq_text(&stmt, 15),
+      diff_snapshot: sq_text(&stmt, 16),
+      op_id: sq_text(&stmt, 17),
+      error: sq_text(&stmt, 18),
       started_at: sqlite.integer(&stmt, 19),
       finished_at: sqlite.integer(&stmt, 20),
       seq: sqlite.integer(&stmt, 21),
@@ -1603,7 +1737,105 @@ fn get_run_steps(eng: *Engine, arena: *mem.Arena, run_id: str) []StepRecord {
   return rows[..idx]
 }
 
-fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, limit: i64) []EventRecord {
+fn count_run_steps(eng: *Engine, run_id: str) i64 {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+    return 0
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, run_id) catch false {
+    return sqlite.integer(&stmt, 0)
+  }
+  return 0
+}
+
+fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord in region {
+  if tail_limit <= 0 {
+    return get_run_steps(eng, run_id)
+  }
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+    empty: []StepRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total_all: i64 = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    total_all = sqlite.integer(&stmt_cnt, 0)
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total_all <= 0 {
+    empty: []StepRecord
+    return empty
+  }
+  want := total_all
+  if want > tail_limit { want = tail_limit }
+  total := #cast(usize, want)
+  rows := #alloc([]StepRecord, total)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+            command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
+            started_at, finished_at, seq
+     FROM (
+       SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+              command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
+              started_at, finished_at, seq, rowid AS _rid
+       FROM run_steps
+       WHERE run_id = ?1
+       ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END DESC, seq DESC, rowid DESC
+       LIMIT ?2
+     )
+     ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, _rid ASC`,
+  ) catch {
+    empty: []StepRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id, tail_limit) catch {
+    empty: []StepRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < total {
+    needs_raw := sqlite.bytes(&stmt, 6)
+    empty_needs: []str
+    needs := json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
+    rows[idx] = StepRecord{
+      run_id: sq_text(&stmt, 0),
+      step_id: sq_text(&stmt, 1),
+      title: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      provider: sq_text(&stmt, 4),
+      model: sq_text(&stmt, 5),
+      needs: needs,
+      prompt: sq_text(&stmt, 7),
+      system: sq_text(&stmt, 8),
+      command: sq_text(&stmt, 9),
+      status: sq_text(&stmt, 10),
+      approval_required: sqlite.integer(&stmt, 11) != 0,
+      approved: sqlite.integer(&stmt, 12) != 0,
+      retry_max: #cast(u32, sqlite.integer(&stmt, 13)),
+      attempt: #cast(u32, sqlite.integer(&stmt, 14)),
+      output: sq_text(&stmt, 15),
+      diff_snapshot: sq_text(&stmt, 16),
+      op_id: sq_text(&stmt, 17),
+      error: sq_text(&stmt, 18),
+      started_at: sqlite.integer(&stmt, 19),
+      finished_at: sqlite.integer(&stmt, 20),
+      seq: sqlite.integer(&stmt, 21),
+    }
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -1628,7 +1860,7 @@ fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, l
       empty: []EventRecord
       return empty
     }
-    rows := mem.push_array<EventRecord>(arena, total)
+    rows := #alloc([]EventRecord, total)
     prep := sq_prepare(
       eng.db,
       `SELECT id, run_id, step_id, kind, text, ts FROM (
@@ -1653,10 +1885,10 @@ fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, l
     for (sqlite.next(&stmt) catch false) && idx < total {
       rows[idx] = EventRecord{
         id: sqlite.integer(&stmt, 0),
-        run_id: sq_text(arena, &stmt, 1),
-        step_id: sq_text(arena, &stmt, 2),
-        kind: sq_text(arena, &stmt, 3),
-        text: sq_text(arena, &stmt, 4),
+        run_id: sq_text(&stmt, 1),
+        step_id: sq_text(&stmt, 2),
+        kind: sq_text(&stmt, 3),
+        text: sq_text(&stmt, 4),
         ts: sqlite.integer(&stmt, 5),
       }
       idx += 1
@@ -1678,7 +1910,7 @@ fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, l
     empty: []EventRecord
     return empty
   }
-  rows := mem.push_array<EventRecord>(arena, total)
+  rows := #alloc([]EventRecord, total)
   prep := sq_prepare(
     eng.db,
     "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
@@ -1697,10 +1929,10 @@ fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, l
   for (sqlite.next(&stmt) catch false) && idx < total {
     rows[idx] = EventRecord{
       id: sqlite.integer(&stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      step_id: sq_text(arena, &stmt, 2),
-      kind: sq_text(arena, &stmt, 3),
-      text: sq_text(arena, &stmt, 4),
+      run_id: sq_text(&stmt, 1),
+      step_id: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      text: sq_text(&stmt, 4),
       ts: sqlite.integer(&stmt, 5),
     }
     idx += 1
@@ -1708,7 +1940,7 @@ fn get_run_events(eng: *Engine, arena: *mem.Arena, run_id: str, after_id: i64, l
   return rows[..idx]
 }
 
-fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) []EventRecord {
+fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -1724,8 +1956,8 @@ fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) 
     max_take := #cast(usize, limit)
     cnt: usize = 0
     for k in 0..valid {
-      ev := eng.event_ring[(start + k) % EventRingCap]
-      if ev.id > after_id {
+      pos := (start + k) % EventRingCap
+      if eng.ring_halves[pos / EventRingHalf].items[pos % EventRingHalf].id > after_id {
         cnt += 1
         if cnt >= max_take { break }
       }
@@ -1734,18 +1966,20 @@ fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) 
       empty: []EventRecord
       return empty
     }
-    out := mem.push_array<EventRecord>(arena, cnt)
+    out := #alloc([]EventRecord, cnt)
     oi: usize = 0
     for k in 0..valid {
-      ev := eng.event_ring[(start + k) % EventRingCap]
-      if ev.id > after_id {
+      pos := (start + k) % EventRingCap
+      rh := &eng.ring_halves[pos / EventRingHalf]
+      slot := pos % EventRingHalf
+      if rh.items[slot].id > after_id {
         out[oi] = EventRecord{
-          id: ev.id,
-          run_id: strings.clone(arena, ev.run_id),
-          step_id: strings.clone(arena, ev.step_id),
-          kind: strings.clone(arena, ev.kind),
-          text: strings.clone(arena, ev.text),
-          ts: ev.ts,
+          id: rh.items[slot].id,
+          run_id: #clone(rh.items[slot].run_id),
+          step_id: #clone(rh.items[slot].step_id),
+          kind: #clone(rh.items[slot].kind),
+          text: #clone(rh.items[slot].text),
+          ts: rh.items[slot].ts,
         }
         oi += 1
         if oi >= cnt { break }
@@ -1768,7 +2002,7 @@ fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) 
     empty: []EventRecord
     return empty
   }
-  rows := mem.push_array<EventRecord>(arena, total)
+  rows := #alloc([]EventRecord, total)
   prep := sq_prepare(
     eng.db,
     "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
@@ -1787,10 +2021,10 @@ fn get_events_after(eng: *Engine, arena: *mem.Arena, after_id: i64, limit: i64) 
   for (sqlite.next(&stmt) catch false) && idx < total {
     rows[idx] = EventRecord{
       id: sqlite.integer(&stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      step_id: sq_text(arena, &stmt, 2),
-      kind: sq_text(arena, &stmt, 3),
-      text: sq_text(arena, &stmt, 4),
+      run_id: sq_text(&stmt, 1),
+      step_id: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      text: sq_text(&stmt, 4),
       ts: sqlite.integer(&stmt, 5),
     }
     idx += 1
@@ -1811,7 +2045,7 @@ fn is_run_cancelled(eng: *Engine, run_id: str) bool {
 // ============================================================
 // SCHEDULED RUNS STORE
 // ============================================================
-fn list_schedules(eng: *Engine, arena: *mem.Arena) []ScheduleRecord {
+fn list_schedules(eng: *Engine) []ScheduleRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM schedules") catch {
@@ -1828,7 +2062,7 @@ fn list_schedules(eng: *Engine, arena: *mem.Arena) []ScheduleRecord {
     empty: []ScheduleRecord
     return empty
   }
-  rows := mem.push_array<ScheduleRecord>(arena, total)
+  rows := #alloc([]ScheduleRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT id, name, workspace, workflow, provider, model, prompt, cwd,
@@ -1848,14 +2082,14 @@ fn list_schedules(eng: *Engine, arena: *mem.Arena) []ScheduleRecord {
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
     rows[idx] = ScheduleRecord{
-      id: sq_text(arena, &stmt, 0),
-      name: sq_text(arena, &stmt, 1),
-      workspace: sq_text(arena, &stmt, 2),
-      workflow: sq_text(arena, &stmt, 3),
-      provider: sq_text(arena, &stmt, 4),
-      model: sq_text(arena, &stmt, 5),
-      prompt: sq_text(arena, &stmt, 6),
-      cwd: sq_text(arena, &stmt, 7),
+      id: sq_text(&stmt, 0),
+      name: sq_text(&stmt, 1),
+      workspace: sq_text(&stmt, 2),
+      workflow: sq_text(&stmt, 3),
+      provider: sq_text(&stmt, 4),
+      model: sq_text(&stmt, 5),
+      prompt: sq_text(&stmt, 6),
+      cwd: sq_text(&stmt, 7),
       interval_mins: sqlite.integer(&stmt, 8),
       enabled: sqlite.integer(&stmt, 9) != 0,
       last_run_at: sqlite.integer(&stmt, 10),
@@ -1867,14 +2101,14 @@ fn list_schedules(eng: *Engine, arena: *mem.Arena) []ScheduleRecord {
   return rows[..idx]
 }
 
-fn create_schedule_db(eng: *Engine, arena: *mem.Arena, req: *const CreateScheduleRequest) ScheduleRecord!io.IoErr {
+fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleRecord!io.IoErr in region {
   now := unix_ms()
   mins := req.interval_mins
   if mins < 1 { mins = 60 }
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   eng.run_seq += 1
-  id := strings.format(arena, "sched-{}-{}", now, eng.run_seq)
+  id := strings.format("sched-{}-{}", now, eng.run_seq)
   ws := req.workspace
   if ws.len == 0 { ws = "main" }
   wf := req.workflow
@@ -1882,7 +2116,7 @@ fn create_schedule_db(eng: *Engine, arena: *mem.Arena, req: *const CreateSchedul
   cwd := req.cwd
   if cwd.len == 0 { cwd = "." }
   prov := req.provider
-  if prov.len == 0 { prov = eng.config.default_provider }
+  if prov.len == 0 { prov = eng_default_provider(eng) }
   name := req.name
   if name.len == 0 { name = "Scheduled Run" }
   next_at := now + mins * 60 * 1000
@@ -1964,27 +2198,27 @@ fn set_step_op_id(eng: *Engine, run_id: str, step_id: str, op_id: str) {
 // ============================================================
 // CONNECTIONS STORE (Providers, MCP Servers, Remote Machines, Webhooks)
 // ============================================================
-fn read_connection_row(arena: *mem.Arena, stmt: *sqlite.Statement) ConnectionRecord {
+fn read_connection_row(stmt: *sqlite.Statement) ConnectionRecord in region {
   return ConnectionRecord{
-    id: sq_text(arena, stmt, 0),
-    kind: sq_text(arena, stmt, 1),
-    name: sq_text(arena, stmt, 2),
+    id: sq_text(stmt, 0),
+    kind: sq_text(stmt, 1),
+    name: sq_text(stmt, 2),
     enabled: sqlite.integer(stmt, 3) != 0,
-    endpoint: sq_text(arena, stmt, 4),
-    command: sq_text(arena, stmt, 5),
-    args: sq_text(arena, stmt, 6),
-    model: sq_text(arena, stmt, 7),
-    api_key_env: sq_text(arena, stmt, 8),
-    target: sq_text(arena, stmt, 9),
-    scope: sq_text(arena, stmt, 10),
-    status: sq_text(arena, stmt, 11),
-    detail: sq_text(arena, stmt, 12),
+    endpoint: sq_text(stmt, 4),
+    command: sq_text(stmt, 5),
+    args: sq_text(stmt, 6),
+    model: sq_text(stmt, 7),
+    api_key_env: sq_text(stmt, 8),
+    target: sq_text(stmt, 9),
+    scope: sq_text(stmt, 10),
+    status: sq_text(stmt, 11),
+    detail: sq_text(stmt, 12),
     created_at: sqlite.integer(stmt, 13),
     updated_at: sqlite.integer(stmt, 14),
   }
 }
 
-fn list_connections(eng: *Engine, arena: *mem.Arena) []ConnectionRecord {
+fn list_connections(eng: *Engine) []ConnectionRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM connections") catch {
@@ -2001,7 +2235,7 @@ fn list_connections(eng: *Engine, arena: *mem.Arena) []ConnectionRecord {
     empty: []ConnectionRecord
     return empty
   }
-  rows := mem.push_array<ConnectionRecord>(arena, total)
+  rows := #alloc([]ConnectionRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT id, kind, name, enabled, endpoint, command, args, model, api_key_env,
@@ -2020,13 +2254,13 @@ fn list_connections(eng: *Engine, arena: *mem.Arena) []ConnectionRecord {
   defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
-    rows[idx] = read_connection_row(arena, &stmt)
+    rows[idx] = read_connection_row(&stmt)
     idx += 1
   }
   return rows[..idx]
 }
 
-fn get_connection(eng: *Engine, arena: *mem.Arena, id: str) ConnectionRecord!io.IoErr {
+fn get_connection(eng: *Engine, id: str) ConnectionRecord!io.IoErr in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := try sq_prepare(
@@ -2039,17 +2273,17 @@ fn get_connection(eng: *Engine, arena: *mem.Arena, id: str) ConnectionRecord!io.
   defer sqlite.finalize(&stmt)
   has := try sqlite.first(&stmt, id)
   if !has { fail .NotFound }
-  return read_connection_row(arena, &stmt)
+  return read_connection_row(&stmt)
 }
 
-fn upsert_connection_db(eng: *Engine, arena: *mem.Arena, req: *const UpsertConnectionRequest) ConnectionRecord!io.IoErr {
+fn upsert_connection_db(eng: *Engine, req: *const UpsertConnectionRequest) ConnectionRecord!io.IoErr in region {
   now := unix_ms()
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   id := req.id
   if id.len == 0 {
     eng.run_seq += 1
-    id = strings.format(arena, "conn-{}-{}", now, eng.run_seq)
+    id = strings.format("conn-{}-{}", now, eng.run_seq)
   }
   kind := req.kind
   if kind.len == 0 { kind = "provider" }
@@ -2156,14 +2390,14 @@ fn delete_connection_db(eng: *Engine, id: str) bool {
 // ============================================================
 // GLOBAL APP SETTINGS STORE
 // ============================================================
-fn get_setting_raw(eng: *Engine, arena: *mem.Arena, key: str, fallback: str) str {
+fn get_setting_raw(eng: *Engine, key: str, fallback: str) str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(eng.db, "SELECT value FROM app_settings WHERE key = ?1") catch { return fallback }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if !(sqlite.first(&stmt, key) catch false) { return fallback }
-  return sq_text(arena, &stmt, 0)
+  return sq_text(&stmt, 0)
 }
 
 fn set_setting_raw(eng: *Engine, key: str, value: str) {
@@ -2180,45 +2414,45 @@ fn set_setting_raw(eng: *Engine, key: str, value: str) {
   sqlite.run(&stmt, key, value, now) catch {}
 }
 
-fn load_app_settings(eng: *Engine, arena: *mem.Arena) AppSettings {
+fn load_app_settings(eng: *Engine) AppSettings in region {
   return AppSettings{
-    vcs_preferred: get_setting_raw(eng, arena, "vcs_preferred", "auto"),
-    vcs_base_ref: get_setting_raw(eng, arena, "vcs_base_ref", ""),
-    vcs_auto_cleanup: get_setting_raw(eng, arena, "vcs_auto_cleanup", "true") == "true",
-    default_effort: get_setting_raw(eng, arena, "default_effort", ""),
-    default_mode: get_setting_raw(eng, arena, "default_mode", "default"),
-    auto_minimize_sides: get_setting_raw(eng, arena, "auto_minimize_sides", "false") == "true",
-    notify_enabled: get_setting_raw(eng, arena, "notify_enabled", "false") == "true",
-    sound_enabled: get_setting_raw(eng, arena, "sound_enabled", "true") == "true",
-    workspace_presets_json: get_setting_raw(eng, arena, "workspace_presets_json", "{}"),
-    system_prompt: get_setting_raw(eng, arena, "system_prompt", ""),
-    post_edit_hook: get_setting_raw(eng, arena, "post_edit_hook", ""),
-    auto_audit_conductor: get_setting_raw(eng, arena, "auto_audit_conductor", "false") == "true",
-    telegram_bot_token: get_setting_raw(eng, arena, "telegram_bot_token", ""),
-    telegram_chat_id: get_setting_raw(eng, arena, "telegram_chat_id", ""),
-    discord_webhook_url: get_setting_raw(eng, arena, "discord_webhook_url", ""),
-    github_token: get_setting_raw(eng, arena, "github_token", ""),
-    github_repos: get_setting_raw(eng, arena, "github_repos", ""),
-    linear_api_key: get_setting_raw(eng, arena, "linear_api_key", ""),
-    linear_team_key: get_setting_raw(eng, arena, "linear_team_key", ""),
-    gitlab_url: get_setting_raw(eng, arena, "gitlab_url", "https://gitlab.com"),
-    gitlab_token: get_setting_raw(eng, arena, "gitlab_token", ""),
-    jira_url: get_setting_raw(eng, arena, "jira_url", ""),
-    jira_email: get_setting_raw(eng, arena, "jira_email", ""),
-    jira_token: get_setting_raw(eng, arena, "jira_token", ""),
-    hidden_providers: get_setting_raw(eng, arena, "hidden_providers", ""),
-    discord_bot_token: get_setting_raw(eng, arena, "discord_bot_token", ""),
-    discord_channel_id: get_setting_raw(eng, arena, "discord_channel_id", ""),
-    webhook_trigger_secret: get_setting_raw(eng, arena, "webhook_trigger_secret", ""),
-    webhook_trigger_label: get_setting_raw(eng, arena, "webhook_trigger_label", "duet"),
-    permission_policy: get_setting_raw(eng, arena, "permission_policy", "accept_edits"),
-    dangerous_cmd_guard: get_setting_raw(eng, arena, "dangerous_cmd_guard", "true") == "true",
-    provider_permissions_json: get_setting_raw(eng, arena, "provider_permissions_json", "{}"),
-    daily_budget_usd: get_setting_raw(eng, arena, "daily_budget_usd", ""),
-    thread_budget_usd: get_setting_raw(eng, arena, "thread_budget_usd", ""),
-    auto_compact_enabled: get_setting_raw(eng, arena, "auto_compact_enabled", "true") == "true",
-    auto_compact_pct: parse_compact_pct_setting(get_setting_raw(eng, arena, "auto_compact_pct", "80")),
-    auto_compact_idle: get_setting_raw(eng, arena, "auto_compact_idle", "false") == "true",
+    vcs_preferred: get_setting_raw(eng, "vcs_preferred", "auto"),
+    vcs_base_ref: get_setting_raw(eng, "vcs_base_ref", ""),
+    vcs_auto_cleanup: get_setting_raw(eng, "vcs_auto_cleanup", "true") == "true",
+    default_effort: get_setting_raw(eng, "default_effort", ""),
+    default_mode: get_setting_raw(eng, "default_mode", "default"),
+    auto_minimize_sides: get_setting_raw(eng, "auto_minimize_sides", "false") == "true",
+    notify_enabled: get_setting_raw(eng, "notify_enabled", "false") == "true",
+    sound_enabled: get_setting_raw(eng, "sound_enabled", "true") == "true",
+    workspace_presets_json: get_setting_raw(eng, "workspace_presets_json", "{}"),
+    system_prompt: get_setting_raw(eng, "system_prompt", ""),
+    post_edit_hook: get_setting_raw(eng, "post_edit_hook", ""),
+    auto_audit_conductor: get_setting_raw(eng, "auto_audit_conductor", "false") == "true",
+    telegram_bot_token: get_setting_raw(eng, "telegram_bot_token", ""),
+    telegram_chat_id: get_setting_raw(eng, "telegram_chat_id", ""),
+    discord_webhook_url: get_setting_raw(eng, "discord_webhook_url", ""),
+    github_token: get_setting_raw(eng, "github_token", ""),
+    github_repos: get_setting_raw(eng, "github_repos", ""),
+    linear_api_key: get_setting_raw(eng, "linear_api_key", ""),
+    linear_team_key: get_setting_raw(eng, "linear_team_key", ""),
+    gitlab_url: get_setting_raw(eng, "gitlab_url", "https://gitlab.com"),
+    gitlab_token: get_setting_raw(eng, "gitlab_token", ""),
+    jira_url: get_setting_raw(eng, "jira_url", ""),
+    jira_email: get_setting_raw(eng, "jira_email", ""),
+    jira_token: get_setting_raw(eng, "jira_token", ""),
+    hidden_providers: get_setting_raw(eng, "hidden_providers", ""),
+    discord_bot_token: get_setting_raw(eng, "discord_bot_token", ""),
+    discord_channel_id: get_setting_raw(eng, "discord_channel_id", ""),
+    webhook_trigger_secret: get_setting_raw(eng, "webhook_trigger_secret", ""),
+    webhook_trigger_label: get_setting_raw(eng, "webhook_trigger_label", "duet"),
+    permission_policy: get_setting_raw(eng, "permission_policy", "accept_edits"),
+    dangerous_cmd_guard: get_setting_raw(eng, "dangerous_cmd_guard", "true") == "true",
+    provider_permissions_json: get_setting_raw(eng, "provider_permissions_json", "{}"),
+    daily_budget_usd: get_setting_raw(eng, "daily_budget_usd", ""),
+    thread_budget_usd: get_setting_raw(eng, "thread_budget_usd", ""),
+    auto_compact_enabled: get_setting_raw(eng, "auto_compact_enabled", "true") == "true",
+    auto_compact_pct: parse_compact_pct_setting(get_setting_raw(eng, "auto_compact_pct", "80")),
+    auto_compact_idle: get_setting_raw(eng, "auto_compact_idle", "false") == "true",
   }
 }
 
@@ -2286,9 +2520,10 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   }
   pct := s.auto_compact_pct
   if pct < 50 || pct > 95 { pct = 80 }
-  pct_arena := mem.arena_alloc(0)
-  defer mem.arena_release(pct_arena)
-  set_setting_raw(eng, "auto_compact_pct", strings.format_i64(pct_arena, pct))
+  pct_buf: [32]u8
+  region scratch(pct_buf[..]) {
+    set_setting_raw(eng, "auto_compact_pct", strings.format_i64(pct))
+  }
   if s.auto_compact_idle {
     set_setting_raw(eng, "auto_compact_idle", "true")
   } else {
@@ -2349,7 +2584,7 @@ fn clear_run_rate_limit(eng: *Engine, run_id: str, new_provider: str, new_model:
   return true
 }
 
-fn list_due_rate_limited_runs(eng: *Engine, arena: *mem.Arena, now_ms: i64) []str {
+fn list_due_rate_limited_runs(eng: *Engine, now_ms: i64) []str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(
@@ -2369,7 +2604,7 @@ fn list_due_rate_limited_runs(eng: *Engine, arena: *mem.Arena, now_ms: i64) []st
     empty: []str
     return empty
   }
-  out := mem.push_array<str>(arena, total)
+  out := #alloc([]str, total)
   prep := sq_prepare(
     eng.db,
     "SELECT id FROM runs WHERE status = 'rate_limited' AND resume_at > 0 AND resume_at <= ?1",
@@ -2386,7 +2621,7 @@ fn list_due_rate_limited_runs(eng: *Engine, arena: *mem.Arena, now_ms: i64) []st
   defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
-    out[idx] = sq_text(arena, &stmt, 0)
+    out[idx] = sq_text(&stmt, 0)
     idx += 1
   }
   return out[..idx]
@@ -2409,13 +2644,13 @@ fn add_run_usage(eng: *Engine, run_id: str, in_tok: i64, out_tok: i64, cost_micr
 // ============================================================
 // FULL-TEXT SEARCH, FORK, COMPACT, EXPORT & USAGE ANALYTICS
 // ============================================================
-fn make_snippet(arena: *mem.Arena, text: str, q_lower: str) str {
+fn make_snippet(text: str, q_lower: str) str in region {
   clean := strings.trim(text)
   if clean.len == 0 { return "" }
   // Lowercase scan up to first 4KB
   scan_len := clean.len
   if scan_len > 4096 { scan_len = 4096 }
-  low := mem.push_bytes(arena, scan_len)
+  low := #alloc([]u8, scan_len)
   for i in 0..scan_len {
     c := clean[i]
     if c >= 'A' && c <= 'Z' { low[i] = c + 32 } else { low[i] = c }
@@ -2425,7 +2660,7 @@ fn make_snippet(arena: *mem.Arena, text: str, q_lower: str) str {
   if pos > 32 { start = pos - 32 }
   end := start + 140
   if end > clean.len { end = clean.len }
-  sub := mem.push_bytes(arena, end - start)
+  sub := #alloc([]u8, end - start)
   for i in 0..(end - start) {
     ch := clean[start + i]
     if ch == '\n' || ch == '\r' || ch == '\t' { sub[i] = ' ' } else { sub[i] = ch }
@@ -2434,25 +2669,25 @@ fn make_snippet(arena: *mem.Arena, text: str, q_lower: str) str {
   suffix: str = ""
   if start > 0 { prefix = "…" }
   if end < clean.len { suffix = "…" }
-  return strings.format(arena, "{}{}{}", prefix, strings.trim(strings.from_bytes(sub)), suffix)
+  return strings.format("{}{}{}", prefix, strings.trim(strings.from_bytes(sub)), suffix)
 }
 
-fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: str, limit: usize) []RunSearchHit {
+fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in region {
   q := strings.trim(raw_query)
   if q.len == 0 {
     empty: []RunSearchHit
     return empty
   }
-  q_low := mem.push_bytes(arena, q.len)
+  q_low := #alloc([]u8, q.len)
   for i in 0..q.len {
     c := q[i]
     if c >= 'A' && c <= 'Z' { q_low[i] = c + 32 } else { q_low[i] = c }
   }
-  pattern := strings.format(arena, "%{}%", q)
+  pattern := strings.format("%{}%", q)
 
   max_hits := limit
   if max_hits == 0 || max_hits > 40 { max_hits = 25 }
-  hits := mem.push_array<RunSearchHit>(arena, max_hits)
+  hits := #alloc([]RunSearchHit, max_hits)
   hit_cnt: usize = 0
 
   sync.lock(&eng.lock)
@@ -2486,16 +2721,16 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: str, limit: usize)
   defer sqlite.done(&stmt)
 
   for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
-    run := read_run_row(arena, &stmt)
-    matched_step := sq_text(arena, &stmt, 33)
+    run := read_run_row(&stmt)
+    matched_step := sq_text(&stmt, 33)
     q_low_str := strings.from_bytes(q_low)
     src: str = "prompt"
-    snip := make_snippet(arena, run.prompt, q_low_str)
+    snip := make_snippet(run.prompt, q_low_str)
     if matched_step.len > 0 {
       src = "transcript"
-      snip = make_snippet(arena, matched_step, q_low_str)
+      snip = make_snippet(matched_step, q_low_str)
     } else if run.settle_note.len > 0 {
-      note_snip := make_snippet(arena, run.settle_note, q_low_str)
+      note_snip := make_snippet(run.settle_note, q_low_str)
       if note_snip.len > 0 {
         src = "settle_note"
         snip = note_snip
@@ -2511,9 +2746,9 @@ fn search_runs_db(eng: *Engine, arena: *mem.Arena, raw_query: str, limit: usize)
   return hits[..hit_cnt]
 }
 
-fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: str, up_to_step_id: str, target_ws: str) str!io.IoErr {
-  src_run := try get_run(eng, arena, src_run_id)
-  src_steps := get_run_steps(eng, arena, src_run_id)
+fn fork_run_db(eng: *Engine, src_run_id: str, up_to_step_id: str, target_ws: str) str!io.IoErr in region {
+  src_run := try get_run(eng, src_run_id)
+  src_steps := get_run_steps(eng, src_run_id)
 
   // Determine how many steps to carry over
   keep_count: usize = src_steps.len
@@ -2526,15 +2761,15 @@ fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: str, up_to_step_id: 
     }
   }
 
-  new_id := next_run_id(eng, arena)
+  new_id := next_run_id(eng)
   now := unix_ms()
   ws := target_ws
   if ws.len == 0 { ws = src_run.workspace }
   base_title := src_run.title
-  if base_title.len == 0 { base_title = derive_auto_title(arena, src_run.prompt, src_run.workflow_name) }
-  fork_title := strings.format(arena, "Fork: {}", base_title)
+  if base_title.len == 0 { base_title = derive_auto_title(src_run.prompt, src_run.workflow_name) }
+  fork_title := strings.format("Fork: {}", base_title)
 
-  cloned_steps := mem.push_array<StepRecord>(arena, keep_count)
+  cloned_steps := #alloc([]StepRecord, keep_count)
   for i in 0..keep_count {
     st := src_steps[i]
     st.run_id = new_id
@@ -2571,7 +2806,7 @@ fn fork_run_db(eng: *Engine, arena: *mem.Arena, src_run_id: str, up_to_step_id: 
     error: "",
   }
   try insert_run(eng, new_run, cloned_steps[..])
-  emit_event(eng, new_id, "", "info", strings.format(arena, "Forked from {} ({} turns)", base_title, keep_count))
+  emit_event(eng, new_id, "", "info", strings.format("Forked from {} ({} turns)", base_title, keep_count))
   return new_id
 }
 
@@ -2638,14 +2873,13 @@ fn estimate_active_context_tokens(run: *const RunRecord, steps: []const StepReco
 // Returns an empty string when compaction is not needed, or a concise trigger reason.
 fn should_auto_compact_run(
   eng: *Engine,
-  arena: *mem.Arena,
   run: *const RunRecord,
   steps: []const StepRecord,
   provider: str,
   model: str,
   now_ms: i64,
-) str {
-  settings := load_app_settings(eng, arena)
+) str in region {
+  settings := load_app_settings(eng)
   if !settings.auto_compact_enabled && !settings.auto_compact_idle {
     return ""
   }
@@ -2664,7 +2898,7 @@ fn should_auto_compact_run(
     thresh := settings.auto_compact_pct
     if thresh < 50 || thresh > 95 { thresh = 80 }
     if pct >= thresh {
-      return strings.format(arena, "context reached {}% of {}k window", pct, eff_win / 1000)
+      return strings.format("context reached {}% of {}k window", pct, eff_win / 1000)
     }
   }
 
@@ -2678,21 +2912,20 @@ fn should_auto_compact_run(
     }
     idle_ms := now_ms - last_activity
     if last_activity > 0 && idle_ms >= 3600000 {
-      return strings.format(arena, "stale thread idle >1h at {}k tokens", used_tok / 1000)
+      return strings.format("stale thread idle >1h at {}k tokens", used_tok / 1000)
     }
   }
   return ""
 }
 
 fn build_deterministic_compact_summary(
-  arena: *mem.Arena,
   run: *const RunRecord,
   steps: []const StepRecord,
   start_idx: usize,
   prior_summary: str,
   focus: str,
-) str {
-  b := strings.make_builder(arena, 8192)
+) str in region {
+  b := strings.make_builder(8192)
   strings.push(&b, "## Compacted Context Handoff\n\n")
   if run.title.len > 0 {
     strings.push_format(&b, "**Thread:** {}\n", run.title)
@@ -2710,11 +2943,11 @@ fn build_deterministic_compact_summary(
 
   if prior_summary.len > 0 {
     strings.push(&b, "### Prior Compacted Context\n")
-    strings.push(&b, clip_utf8_preview(arena, prior_summary, 4500))
+    strings.push(&b, clip_utf8_preview(prior_summary, 4500))
     strings.push(&b, "\n\n")
   } else if strings.trim(run.prompt).len > 0 {
     strings.push(&b, "### Initial Goal\n")
-    strings.push(&b, clip_utf8_preview(arena, strings.trim(run.prompt), 900))
+    strings.push(&b, clip_utf8_preview(strings.trim(run.prompt), 900))
     strings.push(&b, "\n\n")
   }
 
@@ -2756,17 +2989,17 @@ fn build_deterministic_compact_summary(
     strings.push_format(&b, "\n**Turn {} ({})**\n", seen, st.title)
     if p_clean.len > 0 {
       strings.push(&b, "- **User:** ")
-      strings.push(&b, clip_utf8_preview(arena, p_clean, p_lim))
+      strings.push(&b, clip_utf8_preview(p_clean, p_lim))
       strings.push(&b, "\n")
     }
     if o_clean.len > 0 {
       strings.push(&b, "- **Outcome:** ")
-      strings.push(&b, clip_utf8_preview(arena, o_clean, o_lim))
+      strings.push(&b, clip_utf8_preview(o_clean, o_lim))
       strings.push(&b, "\n")
     }
     if st.diff_snapshot.len > 0 {
       strings.push(&b, "- **Files/Diff touched:** ")
-      strings.push(&b, clip_utf8_preview(arena, strings.trim(st.diff_snapshot), 320))
+      strings.push(&b, clip_utf8_preview(strings.trim(st.diff_snapshot), 320))
       strings.push(&b, "\n")
     }
   }
@@ -2774,13 +3007,12 @@ fn build_deterministic_compact_summary(
 }
 
 fn build_compaction_transcript_for_ai(
-  arena: *mem.Arena,
   run: *const RunRecord,
   steps: []const StepRecord,
   start_idx: usize,
   prior_summary: str,
-) str {
-  b := strings.make_builder(arena, 16384)
+) str in region {
+  b := strings.make_builder(16384)
   if run.title.len > 0 {
     strings.push_format(&b, "Thread title: {}\n", run.title)
   }
@@ -2789,7 +3021,7 @@ fn build_compaction_transcript_for_ai(
   }
   if prior_summary.len > 0 {
     strings.push(&b, "\n[Previous compacted summary]:\n")
-    strings.push(&b, clip_utf8_preview(arena, prior_summary, 6000))
+    strings.push(&b, clip_utf8_preview(prior_summary, 6000))
     strings.push(&b, "\n")
   }
   max_total: usize = 42000
@@ -2815,12 +3047,12 @@ fn build_compaction_transcript_for_ai(
     strings.push_format(&b, "\n--- Turn {} ---\n", turn_num)
     if p_txt.len > 0 {
       strings.push(&b, "USER:\n")
-      strings.push(&b, clip_utf8_preview(arena, p_txt, p_lim))
+      strings.push(&b, clip_utf8_preview(p_txt, p_lim))
       strings.push(&b, "\n")
     }
     if strings.trim(st.output).len > 0 {
       strings.push(&b, "ASSISTANT:\n")
-      strings.push(&b, clip_utf8_preview(arena, strings.trim(st.output), o_lim))
+      strings.push(&b, clip_utf8_preview(strings.trim(st.output), o_lim))
       strings.push(&b, "\n")
     }
   }
@@ -2829,14 +3061,13 @@ fn build_compaction_transcript_for_ai(
 
 fn compact_run_db(
   eng: *Engine,
-  arena: *mem.Arena,
   run_id: str,
   focus: str,
   is_auto: bool,
   use_ai: bool,
-) CompactRunResponse!io.IoErr {
-  run := try get_run(eng, arena, run_id)
-  steps := get_run_steps(eng, arena, run_id)
+) CompactRunResponse!io.IoErr in region {
+  run := try get_run(eng, run_id)
+  steps := get_run_steps(eng, run_id)
 
   last_c := find_last_compact_idx(steps)
   start_idx: usize = 0
@@ -2847,7 +3078,7 @@ fn compact_run_db(
   }
 
   compacted_turns: usize = 0
-  prov := eng.config.default_provider
+  prov := eng_default_provider(eng)
   model: str = ""
   max_seq: i64 = 0
   for st, i in steps {
@@ -2868,18 +3099,17 @@ fn compact_run_db(
   ai_used := false
 
   if use_ai && compacted_turns > 0 {
-    transcript := build_compaction_transcript_for_ai(arena, &run, steps, start_idx, prior_summary)
+    transcript := build_compaction_transcript_for_ai(&run, steps, start_idx, prior_summary)
     focus_clause: str = ""
     if clean_focus.len > 0 {
-      focus_clause = strings.format(arena, "\nSpecial user focus to preserve carefully: {}\n", clean_focus)
+      focus_clause = strings.format("\nSpecial user focus to preserve carefully: {}\n", clean_focus)
     }
     compact_prompt := strings.format(
-      arena,
       "Produce a high-signal compaction handoff summary of the conversation below so an agent resuming in a fresh context window can continue seamlessly with ZERO loss of critical working context.{}\n\nStructure the summary with concise Markdown sections:\n1. ## Goal & Active Task\n2. ## Key Decisions & Architecture\n3. ## Files Modified & Important Locations (exact paths, symbols, commits)\n4. ## Current State & Verification (what works, tests/checks, exact remaining errors)\n5. ## Next Steps & Open Items\n\nPreserve exact file paths, symbol names, commands, user preferences, and the most recent turns accurately. Do NOT run tools or edit files; output ONLY the summary.\n\n<conversation>\n{}\n</conversation>",
       focus_clause,
       transcript,
     )
-    sum_prov := pick_audit_provider(eng, arena, "", prov)
+    sum_prov := pick_audit_provider(eng, "", prov)
     if sum_prov.id.len > 0 && sum_prov.kind != "mock" {
       sum_step := StepRecord{
         step_id: "compact_summarize",
@@ -2893,7 +3123,7 @@ fn compact_run_db(
       sum_dir := run.worktree_path
       if sum_dir.len == 0 { sum_dir = run.cwd }
       if sum_dir.len == 0 { sum_dir = "." }
-      out := execute_step_adapter(arena, eng, "", "", "low", "plan", &sum_step, compact_prompt, "", sum_dir)
+      out := execute_step_adapter(eng, "", "", "low", "plan", &sum_step, compact_prompt, "", sum_dir)
       cand := strings.trim(out.output)
       if out.ok && cand.len >= 80 && !strings.starts_with(cand, "[mock]") {
         summary = cand
@@ -2903,7 +3133,7 @@ fn compact_run_db(
   }
 
   if summary.len == 0 {
-    summary = build_deterministic_compact_summary(arena, &run, steps, start_idx, prior_summary, clean_focus)
+    summary = build_deterministic_compact_summary(&run, steps, start_idx, prior_summary, clean_focus)
   }
 
   // Non-destructive compaction checkpoint: preserve ALL prior turns in run_steps so visible
@@ -2921,14 +3151,14 @@ fn compact_run_db(
       bump_pending_step_id = tail.step_id
     }
   }
-  c_step_id := strings.format(arena, "compact_{}", insert_seq)
+  c_step_id := strings.format("compact_{}", insert_seq)
   c_title: str = "Compacted Context"
   c_prompt: str = "/compact"
   if is_auto {
     c_title = "Auto-Compacted Context"
     c_prompt = "[Auto-Compacted]"
   } else if clean_focus.len > 0 {
-    c_prompt = strings.format(arena, "/compact {}", clean_focus)
+    c_prompt = strings.format("/compact {}", clean_focus)
   }
   est_tok: i64 = #cast(i64, (summary.len + 3) / 4)
 
@@ -2978,7 +3208,7 @@ fn compact_run_db(
     run_id,
     c_step_id,
     "info",
-    strings.format(arena, "Compacted {} turns into a fresh context checkpoint ({} · ~{} tok)", compacted_turns, mode_lbl, est_tok),
+    strings.format("Compacted {} turns into a fresh context checkpoint ({} · ~{} tok)", compacted_turns, mode_lbl, est_tok),
   )
   return CompactRunResponse{
     ok: true,
@@ -2991,14 +3221,14 @@ fn compact_run_db(
   }
 }
 
-fn build_run_markdown_export(eng: *Engine, arena: *mem.Arena, run_id: str) RunExportResponse!io.IoErr {
-  run := try get_run(eng, arena, run_id)
-  steps := get_run_steps(eng, arena, run_id)
+fn build_run_markdown_export(eng: *Engine, run_id: str) RunExportResponse!io.IoErr in region {
+  run := try get_run(eng, run_id)
+  steps := get_run_steps(eng, run_id)
 
   title := run.title
-  if title.len == 0 { title = derive_auto_title(arena, run.prompt, run.workflow_name) }
+  if title.len == 0 { title = derive_auto_title(run.prompt, run.workflow_name) }
 
-  b := strings.make_builder(arena, 4096)
+  b := strings.make_builder(4096)
   strings.push(&b, "# ")
   strings.push(&b, title)
   strings.push(&b, "\n\n")
@@ -3038,7 +3268,7 @@ fn build_run_markdown_export(eng: *Engine, arena: *mem.Arena, run_id: str) RunEx
   }
 
   // Build safe filename slug
-  slug := mem.push_bytes(arena, 40)
+  slug := #alloc([]u8, 40)
   slen: usize = 0
   for i in 0..title.len {
     if slen >= 36 { break }
@@ -3058,12 +3288,12 @@ fn build_run_markdown_export(eng: *Engine, arena: *mem.Arena, run_id: str) RunEx
     return RunExportResponse{ filename: "duet-thread.md", markdown: strings.text(&b) }
   }
   return RunExportResponse{
-    filename: strings.format(arena, "{}.md", slug[..slen]),
+    filename: strings.format("{}.md", slug[..slen]),
     markdown: strings.text(&b),
   }
 }
 
-fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
+fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -3092,7 +3322,7 @@ fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
   sqlite.finalize(&s_tot)
 
   // By workspace
-  ws_buf := mem.push_array<UsageBucket>(arena, 32)
+  ws_buf := #alloc([]UsageBucket, 32)
   ws_cnt: usize = 0
   p_ws := sq_prepare(
     eng.db,
@@ -3109,7 +3339,7 @@ fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
   sqlite.query(&s_ws) catch {}
   for (sqlite.next(&s_ws) catch false) && ws_cnt < 32 {
     ws_buf[ws_cnt] = UsageBucket{
-      key: sq_text(arena, &s_ws, 0),
+      key: sq_text(&s_ws, 0),
       runs: sqlite.integer(&s_ws, 1),
       input_tokens: sqlite.integer(&s_ws, 2),
       output_tokens: sqlite.integer(&s_ws, 3),
@@ -3122,7 +3352,7 @@ fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
   res.by_workspace = ws_buf[..ws_cnt]
 
   // By provider (using first step's provider per run)
-  prov_buf := mem.push_array<UsageBucket>(arena, 32)
+  prov_buf := #alloc([]UsageBucket, 32)
   prov_cnt: usize = 0
   p_pr := sq_prepare(
     eng.db,
@@ -3143,7 +3373,7 @@ fn get_usage_summary_db(eng: *Engine, arena: *mem.Arena) UsageSummaryResponse {
   sqlite.query(&s_pr) catch {}
   for (sqlite.next(&s_pr) catch false) && prov_cnt < 32 {
     prov_buf[prov_cnt] = UsageBucket{
-      key: sq_text(arena, &s_pr, 0),
+      key: sq_text(&s_pr, 0),
       runs: sqlite.integer(&s_pr, 1),
       input_tokens: sqlite.integer(&s_pr, 2),
       output_tokens: sqlite.integer(&s_pr, 3),
@@ -3191,7 +3421,7 @@ fn has_imported_external_ref_db(eng: *Engine, ext_ref: str, session_id: str) boo
   return false
 }
 
-fn find_run_id_by_external_ref_db(eng: *Engine, arena: *mem.Arena, ext_ref: str) str {
+fn find_run_id_by_external_ref_db(eng: *Engine, ext_ref: str) str in region {
   if ext_ref.len == 0 { return "" }
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
@@ -3202,20 +3432,19 @@ fn find_run_id_by_external_ref_db(eng: *Engine, arena: *mem.Arena, ext_ref: str)
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, ext_ref) catch { return "" }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false { return sq_text(arena, &stmt, 0) }
+  if sqlite.next(&stmt) catch false { return sq_text(&stmt, 0) }
   return ""
 }
 
 fn find_run_sync_state_by_external_ref_db(
   eng: *Engine,
-  arena: *mem.Arena,
   ext_ref: str,
   out_archived: *bool,
   out_workspace: *str,
   out_cwd: *str,
   out_status: *str,
   out_updated_at: *i64,
-) str {
+) str in region {
   out_archived.* = false
   out_workspace.* = ""
   out_cwd.* = "."
@@ -3235,11 +3464,11 @@ fn find_run_sync_state_by_external_ref_db(
   sqlite.query(&stmt, ext_ref) catch { return "" }
   defer sqlite.done(&stmt)
   if sqlite.next(&stmt) catch false {
-    id := sq_text(arena, &stmt, 0)
+    id := sq_text(&stmt, 0)
     out_archived.* = sqlite.integer(&stmt, 1) != 0
-    out_workspace.* = sq_text(arena, &stmt, 2)
-    out_cwd.* = sq_text(arena, &stmt, 3)
-    out_status.* = sq_text(arena, &stmt, 4)
+    out_workspace.* = sq_text(&stmt, 2)
+    out_cwd.* = sq_text(&stmt, 3)
+    out_status.* = sq_text(&stmt, 4)
     out_updated_at.* = sqlite.integer(&stmt, 5)
     return id
   }
@@ -3274,7 +3503,7 @@ fn ensure_subagent_parent_db(eng: *Engine, child_id: str, parent_id: str) {
   sqlite.run(&stmt, parent_id, child_id) catch {}
 }
 
-fn get_imported_activity_events_db(eng: *Engine, arena: *mem.Arena, run_id: str) []EventRecord {
+fn get_imported_activity_events_db(eng: *Engine, run_id: str) []EventRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(
@@ -3294,7 +3523,7 @@ fn get_imported_activity_events_db(eng: *Engine, arena: *mem.Arena, run_id: str)
     empty: []EventRecord
     return empty
   }
-  rows := mem.push_array<EventRecord>(arena, total)
+  rows := #alloc([]EventRecord, total)
   prep := sq_prepare(
     eng.db,
     `SELECT id, run_id, step_id, kind, text, ts
@@ -3316,10 +3545,10 @@ fn get_imported_activity_events_db(eng: *Engine, arena: *mem.Arena, run_id: str)
   for (sqlite.next(&stmt) catch false) && idx < total {
     rows[idx] = EventRecord{
       id: sqlite.integer(&stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      step_id: sq_text(arena, &stmt, 2),
-      kind: sq_text(arena, &stmt, 3),
-      text: sq_text(arena, &stmt, 4),
+      run_id: sq_text(&stmt, 1),
+      step_id: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      text: sq_text(&stmt, 4),
       ts: sqlite.integer(&stmt, 5),
     }
     idx += 1
@@ -3327,17 +3556,17 @@ fn get_imported_activity_events_db(eng: *Engine, arena: *mem.Arena, run_id: str)
   return rows[..idx]
 }
 
-fn clip_utf8_preview(arena: *mem.Arena, text: str, max_bytes: usize) str {
+fn clip_utf8_preview(text: str, max_bytes: usize) str in region {
   if text.len <= max_bytes { return text }
   cut := max_bytes
   for cut > 0 && (text[cut] & 0xC0) == 0x80 {
     cut -= 1
   }
   if cut == 0 { return "" }
-  return strings.format(arena, "{}…", text[..cut])
+  return strings.format("{}…", text[..cut])
 }
 
-fn get_compact_child_steps_db(eng: *Engine, arena: *mem.Arena, run_id: str) []StepRecord {
+fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   // Fetch first step's provider/model and latest non-empty output in 2 fast indexed queries
@@ -3364,20 +3593,20 @@ fn get_compact_child_steps_db(eng: *Engine, arena: *mem.Arena, run_id: str) []St
     empty: []StepRecord
     return empty
   }
-  out := mem.push_array<StepRecord>(arena, 1)
+  out := #alloc([]StepRecord, 1)
   empty_needs: []str
   out[0] = StepRecord{
     run_id: run_id,
-    step_id: sq_text(arena, &stmt, 0),
-    title: sq_text(arena, &stmt, 1),
-    kind: sq_text(arena, &stmt, 2),
-    provider: sq_text(arena, &stmt, 3),
-    model: sq_text(arena, &stmt, 4),
+    step_id: sq_text(&stmt, 0),
+    title: sq_text(&stmt, 1),
+    kind: sq_text(&stmt, 2),
+    provider: sq_text(&stmt, 3),
+    model: sq_text(&stmt, 4),
     needs: empty_needs,
-    prompt: clip_utf8_preview(arena, sq_text(arena, &stmt, 5), 220),
-    status: sq_text(arena, &stmt, 6),
-    output: clip_utf8_preview(arena, sq_text(arena, &stmt, 7), 360),
-    error: clip_utf8_preview(arena, sq_text(arena, &stmt, 8), 200),
+    prompt: clip_utf8_preview(sq_text(&stmt, 5), 220),
+    status: sq_text(&stmt, 6),
+    output: clip_utf8_preview(sq_text(&stmt, 7), 360),
+    error: clip_utf8_preview(sq_text(&stmt, 8), 200),
     started_at: sqlite.integer(&stmt, 9),
     finished_at: sqlite.integer(&stmt, 10),
     seq: sqlite.integer(&stmt, 11),
@@ -3385,7 +3614,7 @@ fn get_compact_child_steps_db(eng: *Engine, arena: *mem.Arena, run_id: str) []St
   return out
 }
 
-fn get_latest_child_activity_db(eng: *Engine, arena: *mem.Arena, run_id: str) []EventRecord {
+fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(
@@ -3410,13 +3639,13 @@ fn get_latest_child_activity_db(eng: *Engine, arena: *mem.Arena, run_id: str) []
     empty: []EventRecord
     return empty
   }
-  out := mem.push_array<EventRecord>(arena, 1)
+  out := #alloc([]EventRecord, 1)
   out[0] = EventRecord{
     id: sqlite.integer(&stmt, 0),
-    run_id: sq_text(arena, &stmt, 1),
-    step_id: sq_text(arena, &stmt, 2),
-    kind: sq_text(arena, &stmt, 3),
-    text: clip_utf8_preview(arena, sq_text(arena, &stmt, 4), 220),
+    run_id: sq_text(&stmt, 1),
+    step_id: sq_text(&stmt, 2),
+    kind: sq_text(&stmt, 3),
+    text: clip_utf8_preview(sq_text(&stmt, 4), 220),
     ts: sqlite.integer(&stmt, 5),
   }
   return out
@@ -3487,12 +3716,12 @@ struct SyncCandidateRun {
   archived: bool,
 }
 
-fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usize) []SyncCandidateRun {
+fn list_active_imported_runs_db(eng: *Engine, max_count: usize) []SyncCandidateRun in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   cap := max_count
   if cap == 0 { cap = 1 }
-  out := mem.push_array<SyncCandidateRun>(arena, cap)
+  out := #alloc([]SyncCandidateRun, cap)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -3509,13 +3738,13 @@ fn list_active_imported_runs_db(eng: *Engine, arena: *mem.Arena, max_count: usiz
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < cap {
     out[cnt] = SyncCandidateRun{
-      id: sq_text(arena, &stmt, 0),
-      workspace: sq_text(arena, &stmt, 1),
-      title: sq_text(arena, &stmt, 2),
-      cwd: sq_text(arena, &stmt, 3),
-      session_id: sq_text(arena, &stmt, 4),
-      external_ref: sq_text(arena, &stmt, 5),
-      status: sq_text(arena, &stmt, 6),
+      id: sq_text(&stmt, 0),
+      workspace: sq_text(&stmt, 1),
+      title: sq_text(&stmt, 2),
+      cwd: sq_text(&stmt, 3),
+      session_id: sq_text(&stmt, 4),
+      external_ref: sq_text(&stmt, 5),
+      status: sq_text(&stmt, 6),
       updated_at: sqlite.integer(&stmt, 7),
       archived: sqlite.integer(&stmt, 8) != 0,
     }
@@ -3538,369 +3767,368 @@ fn replace_imported_steps_db(
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
+  region {
+    tx_buf: [64]u8
+    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
 
-  tx_buf: [64]u8
-  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
-
-  // 1. Incremental step diff: keep unchanged historical step-% rows untouched in SQLite.
-  old_steps_cap: usize = 0
-  {
-    prep_sc := sq_prepare(
-      eng.db,
-      "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'step-%'",
-    ) catch err {
-      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-      fail err
-    }
-    stmt_sc := prep_sc.statement
-    if sqlite.first(&stmt_sc, run_id) catch false {
-      old_steps_cap = #cast(usize, sqlite.integer(&stmt_sc, 0))
-    }
-    sqlite.finalize(&stmt_sc)
-  }
-  old_steps := mem.push_array<StepRecord>(scratch, old_steps_cap)
-  old_steps_cnt: usize = 0
-  if old_steps_cap > 0 {
-    prep_os := sq_prepare(
-      eng.db,
-      `SELECT step_id, title, kind, provider, model, prompt, status, output, error, started_at, finished_at, seq
-       FROM run_steps
-       WHERE run_id = ?1 AND step_id LIKE 'step-%'
-       ORDER BY seq ASC`,
-    ) catch err {
-      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-      fail err
-    }
-    stmt_os := prep_os.statement
-    q_ok := true
-    sqlite.query(&stmt_os, run_id) catch { q_ok = false }
-    if q_ok {
-      empty_needs: []str
-      for (sqlite.next(&stmt_os) catch false) && old_steps_cnt < old_steps_cap {
-        old_steps[old_steps_cnt] = StepRecord{
-          run_id: run_id,
-          step_id: sq_text(scratch, &stmt_os, 0),
-          title: sq_text(scratch, &stmt_os, 1),
-          kind: sq_text(scratch, &stmt_os, 2),
-          provider: sq_text(scratch, &stmt_os, 3),
-          model: sq_text(scratch, &stmt_os, 4),
-          needs: empty_needs,
-          prompt: sq_text(scratch, &stmt_os, 5),
-          status: sq_text(scratch, &stmt_os, 6),
-          output: sq_text(scratch, &stmt_os, 7),
-          error: sq_text(scratch, &stmt_os, 8),
-          started_at: sqlite.integer(&stmt_os, 9),
-          finished_at: sqlite.integer(&stmt_os, 10),
-          seq: sqlite.integer(&stmt_os, 11),
-        }
-        old_steps_cnt += 1
-      }
-      sqlite.done(&stmt_os)
-    }
-    sqlite.finalize(&stmt_os)
-  }
-  old_steps = old_steps[..old_steps_cnt]
-
-  // Delete any removed step-% rows
-  for os in old_steps {
-    still_present := false
-    for ns in steps {
-      if os.step_id == ns.step_id {
-        still_present = true
-        break
-      }
-    }
-    if !still_present {
-      prep_ds := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2") catch err {
+    // 1. Incremental step diff: keep unchanged historical step-% rows untouched in SQLite.
+    old_steps_cap: usize = 0
+    {
+      prep_sc := sq_prepare(
+        eng.db,
+        "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'step-%'",
+      ) catch err {
         sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
         fail err
       }
-      stmt_ds := prep_ds.statement
-      sqlite.run(&stmt_ds, run_id, os.step_id) catch {}
-      sqlite.finalize(&stmt_ds)
+      stmt_sc := prep_sc.statement
+      if sqlite.first(&stmt_sc, run_id) catch false {
+        old_steps_cap = #cast(usize, sqlite.integer(&stmt_sc, 0))
+      }
+      sqlite.finalize(&stmt_sc)
     }
-  }
+    old_steps := #alloc([]StepRecord, old_steps_cap)
+    old_steps_cnt: usize = 0
+    if old_steps_cap > 0 {
+      prep_os := sq_prepare(
+        eng.db,
+        `SELECT step_id, title, kind, provider, model, prompt, status, output, error, started_at, finished_at, seq
+         FROM run_steps
+         WHERE run_id = ?1 AND step_id LIKE 'step-%'
+         ORDER BY seq ASC`,
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_os := prep_os.statement
+      q_ok := true
+      sqlite.query(&stmt_os, run_id) catch { q_ok = false }
+      if q_ok {
+        empty_needs: []str
+        for (sqlite.next(&stmt_os) catch false) && old_steps_cnt < old_steps_cap {
+          old_steps[old_steps_cnt] = StepRecord{
+            run_id: run_id,
+            step_id: sq_text(&stmt_os, 0),
+            title: sq_text(&stmt_os, 1),
+            kind: sq_text(&stmt_os, 2),
+            provider: sq_text(&stmt_os, 3),
+            model: sq_text(&stmt_os, 4),
+            needs: empty_needs,
+            prompt: sq_text(&stmt_os, 5),
+            status: sq_text(&stmt_os, 6),
+            output: sq_text(&stmt_os, 7),
+            error: sq_text(&stmt_os, 8),
+            started_at: sqlite.integer(&stmt_os, 9),
+            finished_at: sqlite.integer(&stmt_os, 10),
+            seq: sqlite.integer(&stmt_os, 11),
+          }
+          old_steps_cnt += 1
+        }
+        sqlite.done(&stmt_os)
+      }
+      sqlite.finalize(&stmt_os)
+    }
+    old_steps = old_steps[..old_steps_cnt]
 
-  // Upsert only new or modified steps
-  prep_step_ins := sq_prepare(
-    eng.db,
-    `INSERT INTO run_steps(
-      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
-      command, status, approval_required, approved, retry_max, attempt, output, error,
-      started_at, finished_at, seq
-    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
-  ) catch err {
-    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    fail err
-  }
-  stmt_step_ins := prep_step_ins.statement
-  defer sqlite.finalize(&stmt_step_ins)
-
-  prep_step_upd := sq_prepare(
-    eng.db,
-    `UPDATE run_steps
-     SET title = ?1, kind = ?2, provider = ?3, model = ?4, prompt = ?5, status = ?6,
-         output = ?7, error = ?8, started_at = ?9, finished_at = ?10, seq = ?11
-     WHERE run_id = ?12 AND step_id = ?13`,
-  ) catch err {
-    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    fail err
-  }
-  stmt_step_upd := prep_step_upd.statement
-  defer sqlite.finalize(&stmt_step_upd)
-
-  ins_ok := true
-  for step in steps {
-    found_idx: isize = -1
-    for os, oi in old_steps {
-      if os.step_id == step.step_id {
-        found_idx = #cast(isize, oi)
-        break
+    // Delete any removed step-% rows
+    for os in old_steps {
+      still_present := false
+      for ns in steps {
+        if os.step_id == ns.step_id {
+          still_present = true
+          break
+        }
+      }
+      if !still_present {
+        prep_ds := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2") catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_ds := prep_ds.statement
+        sqlite.run(&stmt_ds, run_id, os.step_id) catch {}
+        sqlite.finalize(&stmt_ds)
       }
     }
-    if found_idx >= 0 {
-      os := old_steps[#cast(usize, found_idx)]
-      if os.title == step.title &&
-        os.kind == step.kind &&
-        os.provider == step.provider &&
-        os.model == step.model &&
-        os.prompt == step.prompt &&
-        os.status == step.status &&
-        os.output == step.output &&
-        os.error == step.error &&
-        os.started_at == step.started_at &&
-        os.finished_at == step.finished_at &&
-        os.seq == step.seq {
-        continue
+
+    // Upsert only new or modified steps
+    prep_step_ins := sq_prepare(
+      eng.db,
+      `INSERT INTO run_steps(
+        run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+        command, status, approval_required, approved, retry_max, attempt, output, error,
+        started_at, finished_at, seq
+      ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
+    ) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_step_ins := prep_step_ins.statement
+    defer sqlite.finalize(&stmt_step_ins)
+
+    prep_step_upd := sq_prepare(
+      eng.db,
+      `UPDATE run_steps
+       SET title = ?1, kind = ?2, provider = ?3, model = ?4, prompt = ?5, status = ?6,
+           output = ?7, error = ?8, started_at = ?9, finished_at = ?10, seq = ?11
+       WHERE run_id = ?12 AND step_id = ?13`,
+    ) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_step_upd := prep_step_upd.statement
+    defer sqlite.finalize(&stmt_step_upd)
+
+    ins_ok := true
+    for step in steps {
+      found_idx: isize = -1
+      for os, oi in old_steps {
+        if os.step_id == step.step_id {
+          found_idx = #cast(isize, oi)
+          break
+        }
       }
-      sqlite.run(
-        &stmt_step_upd,
-        step.title,
-        step.kind,
-        step.provider,
-        step.model,
-        step.prompt,
-        step.status,
-        step.output,
-        step.error,
-        step.started_at,
-        step.finished_at,
-        step.seq,
-        step.run_id,
-        step.step_id,
-      ) catch {
-        ins_ok = false
-        break
+      if found_idx >= 0 {
+        os := old_steps[#cast(usize, found_idx)]
+        if os.title == step.title &&
+          os.kind == step.kind &&
+          os.provider == step.provider &&
+          os.model == step.model &&
+          os.prompt == step.prompt &&
+          os.status == step.status &&
+          os.output == step.output &&
+          os.error == step.error &&
+          os.started_at == step.started_at &&
+          os.finished_at == step.finished_at &&
+          os.seq == step.seq {
+          continue
+        }
+        sqlite.run(
+          &stmt_step_upd,
+          step.title,
+          step.kind,
+          step.provider,
+          step.model,
+          step.prompt,
+          step.status,
+          step.output,
+          step.error,
+          step.started_at,
+          step.finished_at,
+          step.seq,
+          step.run_id,
+          step.step_id,
+        ) catch {
+          ins_ok = false
+          break
+        }
+      } else {
+        sqlite.run(
+          &stmt_step_ins,
+          step.run_id,
+          step.step_id,
+          step.title,
+          step.kind,
+          step.provider,
+          step.model,
+          "[]",
+          step.prompt,
+          step.system,
+          step.command,
+          step.status,
+          #cast(i64, 0),
+          #cast(i64, 0),
+          #cast(i64, step.retry_max),
+          #cast(i64, step.attempt),
+          step.output,
+          step.error,
+          step.started_at,
+          step.finished_at,
+          step.seq,
+        ) catch {
+          ins_ok = false
+          break
+        }
+      }
+    }
+    if !ins_ok {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail .InvalidInput
+    }
+
+    // 2. Prefix-preserving incremental activity event sync:
+    // Preserves stable events.id across live syncs so SQLite WAL writes drop by ~200-600x
+    // and frontend structural sharing keeps 99%+ of EventRecord references intact.
+    old_ev_cap: usize = 0
+    {
+      prep_ec := sq_prepare(
+        eng.db,
+        "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_ec := prep_ec.statement
+      if sqlite.first(&stmt_ec, run_id) catch false {
+        old_ev_cap = #cast(usize, sqlite.integer(&stmt_ec, 0))
+      }
+      sqlite.finalize(&stmt_ec)
+    }
+    old_evs := #alloc([]EventRecord, old_ev_cap)
+    old_ev_cnt: usize = 0
+    if old_ev_cap > 0 {
+      prep_oe := sq_prepare(
+        eng.db,
+        `SELECT id, step_id, kind, text, ts
+         FROM events
+         WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')
+         ORDER BY id ASC`,
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_oe := prep_oe.statement
+      q_ok := true
+      sqlite.query(&stmt_oe, run_id) catch { q_ok = false }
+      if q_ok {
+        for (sqlite.next(&stmt_oe) catch false) && old_ev_cnt < old_ev_cap {
+          old_evs[old_ev_cnt] = EventRecord{
+            id: sqlite.integer(&stmt_oe, 0),
+            run_id: run_id,
+            step_id: sq_text(&stmt_oe, 1),
+            kind: sq_text(&stmt_oe, 2),
+            text: sq_text(&stmt_oe, 3),
+            ts: sqlite.integer(&stmt_oe, 4),
+          }
+          old_ev_cnt += 1
+        }
+        sqlite.done(&stmt_oe)
+      }
+      sqlite.finalize(&stmt_oe)
+    }
+    old_evs = old_evs[..old_ev_cnt]
+
+    // Sliding-window alignment: handles both normal tail append (best_shift = 0)
+    // AND 600-item sliding-window shifts (best_shift = 1..K) where older items roll off the front.
+    // Keeps 599/600 rows untouched with their exact SQLite events.id!
+    best_shift: usize = 0
+    best_matched: usize = 0
+    if old_evs.len > 0 && activities.len > 0 {
+      for s in 0..old_evs.len {
+        if old_evs.len - s <= best_matched { break }
+        oe0 := old_evs[s]
+        ne0 := activities[0]
+        if oe0.step_id != ne0.step_id || oe0.kind != ne0.kind || oe0.text != ne0.text { continue }
+        max_m := old_evs.len - s
+        if activities.len < max_m { max_m = activities.len }
+        m: usize = 1
+        for m < max_m {
+          oe := old_evs[s + m]
+          ne := activities[m]
+          if oe.step_id != ne.step_id || oe.kind != ne.kind || oe.text != ne.text { break }
+          m += 1
+        }
+        if m > best_matched {
+          best_matched = m
+          best_shift = s
+          if m == max_m { break }
+        }
+      }
+    }
+
+    if best_matched == 0 {
+      if old_evs.len > 0 {
+        prep_ev_del := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_ev_del := prep_ev_del.statement
+        sqlite.run(&stmt_ev_del, run_id) catch {}
+        sqlite.finalize(&stmt_ev_del)
       }
     } else {
-      sqlite.run(
-        &stmt_step_ins,
-        step.run_id,
-        step.step_id,
-        step.title,
-        step.kind,
-        step.provider,
-        step.model,
-        "[]",
-        step.prompt,
-        step.system,
-        step.command,
-        step.status,
-        #cast(i64, 0),
-        #cast(i64, 0),
-        #cast(i64, step.retry_max),
-        #cast(i64, step.attempt),
-        step.output,
-        step.error,
-        step.started_at,
-        step.finished_at,
-        step.seq,
-      ) catch {
-        ins_ok = false
-        break
-      }
-    }
-  }
-  if !ins_ok {
-    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    fail .InvalidInput
-  }
-
-  // 2. Prefix-preserving incremental activity event sync:
-  // Preserves stable events.id across live syncs so SQLite WAL writes drop by ~200-600x
-  // and frontend structural sharing keeps 99%+ of EventRecord references intact.
-  old_ev_cap: usize = 0
-  {
-    prep_ec := sq_prepare(
-      eng.db,
-      "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
-    ) catch err {
-      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-      fail err
-    }
-    stmt_ec := prep_ec.statement
-    if sqlite.first(&stmt_ec, run_id) catch false {
-      old_ev_cap = #cast(usize, sqlite.integer(&stmt_ec, 0))
-    }
-    sqlite.finalize(&stmt_ec)
-  }
-  old_evs := mem.push_array<EventRecord>(scratch, old_ev_cap)
-  old_ev_cnt: usize = 0
-  if old_ev_cap > 0 {
-    prep_oe := sq_prepare(
-      eng.db,
-      `SELECT id, step_id, kind, text, ts
-       FROM events
-       WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')
-       ORDER BY id ASC`,
-    ) catch err {
-      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-      fail err
-    }
-    stmt_oe := prep_oe.statement
-    q_ok := true
-    sqlite.query(&stmt_oe, run_id) catch { q_ok = false }
-    if q_ok {
-      for (sqlite.next(&stmt_oe) catch false) && old_ev_cnt < old_ev_cap {
-        old_evs[old_ev_cnt] = EventRecord{
-          id: sqlite.integer(&stmt_oe, 0),
-          run_id: run_id,
-          step_id: sq_text(scratch, &stmt_oe, 1),
-          kind: sq_text(scratch, &stmt_oe, 2),
-          text: sq_text(scratch, &stmt_oe, 3),
-          ts: sqlite.integer(&stmt_oe, 4),
+      if best_shift > 0 {
+        front_cutoff := old_evs[best_shift].id
+        prep_del_front := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND id < ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
         }
-        old_ev_cnt += 1
+        stmt_del_front := prep_del_front.statement
+        sqlite.run(&stmt_del_front, run_id, front_cutoff) catch {}
+        sqlite.finalize(&stmt_del_front)
       }
-      sqlite.done(&stmt_oe)
-    }
-    sqlite.finalize(&stmt_oe)
-  }
-  old_evs = old_evs[..old_ev_cnt]
-
-  // Sliding-window alignment: handles both normal tail append (best_shift = 0)
-  // AND 600-item sliding-window shifts (best_shift = 1..K) where older items roll off the front.
-  // Keeps 599/600 rows untouched with their exact SQLite events.id!
-  best_shift: usize = 0
-  best_matched: usize = 0
-  if old_evs.len > 0 && activities.len > 0 {
-    for s in 0..old_evs.len {
-      if old_evs.len - s <= best_matched { break }
-      oe0 := old_evs[s]
-      ne0 := activities[0]
-      if oe0.step_id != ne0.step_id || oe0.kind != ne0.kind || oe0.text != ne0.text { continue }
-      max_m := old_evs.len - s
-      if activities.len < max_m { max_m = activities.len }
-      m: usize = 1
-      for m < max_m {
-        oe := old_evs[s + m]
-        ne := activities[m]
-        if oe.step_id != ne.step_id || oe.kind != ne.kind || oe.text != ne.text { break }
-        m += 1
-      }
-      if m > best_matched {
-        best_matched = m
-        best_shift = s
-        if m == max_m { break }
+      if best_shift + best_matched < old_evs.len {
+        tail_cutoff := old_evs[best_shift + best_matched].id
+        prep_del_tail := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND id >= ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_del_tail := prep_del_tail.statement
+        sqlite.run(&stmt_del_tail, run_id, tail_cutoff) catch {}
+        sqlite.finalize(&stmt_del_tail)
       }
     }
-  }
 
-  if best_matched == 0 {
-    if old_evs.len > 0 {
-      prep_ev_del := sq_prepare(
+    if best_matched < activities.len {
+      prep_ev_ins := sq_prepare(
         eng.db,
-        "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
       ) catch err {
         sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
         fail err
       }
-      stmt_ev_del := prep_ev_del.statement
-      sqlite.run(&stmt_ev_del, run_id) catch {}
-      sqlite.finalize(&stmt_ev_del)
-    }
-  } else {
-    if best_shift > 0 {
-      front_cutoff := old_evs[best_shift].id
-      prep_del_front := sq_prepare(
-        eng.db,
-        "DELETE FROM events WHERE run_id = ?1 AND id < ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
-      ) catch err {
-        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-        fail err
+      stmt_ev_ins := prep_ev_ins.statement
+      for i in best_matched..activities.len {
+        ev := activities[i]
+        eng.last_event_id += 1
+        sqlite.run(&stmt_ev_ins, eng.last_event_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
       }
-      stmt_del_front := prep_del_front.statement
-      sqlite.run(&stmt_del_front, run_id, front_cutoff) catch {}
-      sqlite.finalize(&stmt_del_front)
+      sqlite.finalize(&stmt_ev_ins)
     }
-    if best_shift + best_matched < old_evs.len {
-      tail_cutoff := old_evs[best_shift + best_matched].id
-      prep_del_tail := sq_prepare(
-        eng.db,
-        "DELETE FROM events WHERE run_id = ?1 AND id >= ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
-      ) catch err {
-        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-        fail err
-      }
-      stmt_del_tail := prep_del_tail.statement
-      sqlite.run(&stmt_del_tail, run_id, tail_cutoff) catch {}
-      sqlite.finalize(&stmt_del_tail)
-    }
-  }
 
-  if best_matched < activities.len {
-    prep_ev_ins := sq_prepare(
+    finished_val := updated_at
+    if run_status == "running" { finished_val = 0 }
+
+    prep_upd := sq_prepare(
       eng.db,
-      "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+      `UPDATE runs
+       SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+           role = CASE WHEN thread_kind = 'subagent' AND ?1 != '' THEN ?1 ELSE role END,
+           prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
+           session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
+           status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,
+           updated_at = ?5,
+           finished_at = ?6
+       WHERE id = ?7`,
     ) catch err {
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
-    stmt_ev_ins := prep_ev_ins.statement
-    for i in best_matched..activities.len {
-      ev := activities[i]
-      eng.last_event_id += 1
-      sqlite.run(&stmt_ev_ins, eng.last_event_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+    stmt_upd := prep_upd.statement
+    upd_ok := true
+    sqlite.run(&stmt_upd, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
+    sqlite.finalize(&stmt_upd)
+    if !upd_ok {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail .InvalidInput
     }
-    sqlite.finalize(&stmt_ev_ins)
-  }
 
-  finished_val := updated_at
-  if run_status == "running" { finished_val = 0 }
-
-  prep_upd := sq_prepare(
-    eng.db,
-    `UPDATE runs
-     SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
-         role = CASE WHEN thread_kind = 'subagent' AND ?1 != '' THEN ?1 ELSE role END,
-         prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
-         session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
-         status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,
-         updated_at = ?5,
-         finished_at = ?6
-     WHERE id = ?7`,
-  ) catch err {
-    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    fail err
+    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
   }
-  stmt_upd := prep_upd.statement
-  upd_ok := true
-  sqlite.run(&stmt_upd, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
-  sqlite.finalize(&stmt_upd)
-  if !upd_ok {
-    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    fail .InvalidInput
-  }
-
-  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
 }
 
 // ============================================================
 // CONNECT: PAIRED DEVICES, PAIRING CODES & CROSS-DEVICE SYNC
 // ============================================================
-fn get_kv_setting_db(eng: *Engine, arena: *mem.Arena, key: str) str {
+fn get_kv_setting_db(eng: *Engine, key: str) str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(eng.db, "SELECT value FROM app_settings WHERE key = ?1 LIMIT 1") catch {
@@ -3910,7 +4138,7 @@ fn get_kv_setting_db(eng: *Engine, arena: *mem.Arena, key: str) str {
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, key) catch { return "" }
   defer sqlite.done(&stmt)
-  if sqlite.next(&stmt) catch false { return sq_text(arena, &stmt, 0) }
+  if sqlite.next(&stmt) catch false { return sq_text(&stmt, 0) }
   return ""
 }
 
@@ -3954,7 +4182,7 @@ fn create_pairing_code_db(eng: *Engine, code: str, ttl_ms: i64) i64 {
   return exp
 }
 
-fn latest_active_pairing_code_db(eng: *Engine, arena: *mem.Arena, out_expires: *i64) str {
+fn latest_active_pairing_code_db(eng: *Engine, out_expires: *i64) str in region {
   now := unix_ms()
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
@@ -3967,7 +4195,7 @@ fn latest_active_pairing_code_db(eng: *Engine, arena: *mem.Arena, out_expires: *
   sqlite.query(&stmt, now) catch { return "" }
   defer sqlite.done(&stmt)
   if sqlite.next(&stmt) catch false {
-    c := sq_text(arena, &stmt, 0)
+    c := sq_text(&stmt, 0)
     out_expires.* = sqlite.integer(&stmt, 1)
     return c
   }
@@ -4051,10 +4279,10 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
   return true
 }
 
-fn list_paired_devices_db(eng: *Engine, arena: *mem.Arena) []PairedDeviceRecord {
+fn list_paired_devices_db(eng: *Engine) []PairedDeviceRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<PairedDeviceRecord>(arena, 64)
+  buf := #alloc([]PairedDeviceRecord, 64)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4070,10 +4298,10 @@ fn list_paired_devices_db(eng: *Engine, arena: *mem.Arena) []PairedDeviceRecord 
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
     buf[cnt] = PairedDeviceRecord{
-      id: sq_text(arena, &stmt, 0),
-      name: sq_text(arena, &stmt, 1),
-      platform: sq_text(arena, &stmt, 2),
-      last_ip: sq_text(arena, &stmt, 3),
+      id: sq_text(&stmt, 0),
+      name: sq_text(&stmt, 1),
+      platform: sq_text(&stmt, 2),
+      last_ip: sq_text(&stmt, 3),
       created_at: sqlite.integer(&stmt, 4),
       last_seen_at: sqlite.integer(&stmt, 5),
     }
@@ -4094,7 +4322,7 @@ fn revoke_paired_device_db(eng: *Engine, id: str) bool {
   return true
 }
 
-fn get_sync_state_db(eng: *Engine, arena: *mem.Arena) SyncStatePayload {
+fn get_sync_state_db(eng: *Engine) SyncStatePayload in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(
@@ -4124,10 +4352,10 @@ fn get_sync_state_db(eng: *Engine, arena: *mem.Arena) SyncStatePayload {
   if sqlite.next(&stmt) catch false {
     return SyncStatePayload{
       version: sqlite.integer(&stmt, 0),
-      workspaces_json: sq_text(arena, &stmt, 1),
-      workspace_dirs_json: sq_text(arena, &stmt, 2),
-      active_workspace: sq_text(arena, &stmt, 3),
-      read_cursors_json: sq_text(arena, &stmt, 4),
+      workspaces_json: sq_text(&stmt, 1),
+      workspace_dirs_json: sq_text(&stmt, 2),
+      active_workspace: sq_text(&stmt, 3),
+      read_cursors_json: sq_text(&stmt, 4),
       updated_at: sqlite.integer(&stmt, 5),
     }
   }
@@ -4218,10 +4446,10 @@ fn save_device_push_token_db(eng: *Engine, bearer_token: str, push_token: str) b
   return true
 }
 
-fn list_active_push_tokens_db(eng: *Engine, arena: *mem.Arena) []str {
+fn list_active_push_tokens_db(eng: *Engine) []str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<str>(arena, 32)
+  buf := #alloc([]str, 32)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4232,7 +4460,7 @@ fn list_active_push_tokens_db(eng: *Engine, arena: *mem.Arena) []str {
   sqlite.query(&stmt) catch { return buf[..0] }
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    tok := sq_text(arena, &stmt, 0)
+    tok := sq_text(&stmt, 0)
     if tok.len > 0 {
       buf[cnt] = tok
       cnt += 1
@@ -4256,10 +4484,10 @@ fn upsert_linked_host_db(eng: *Engine, id: str, name: str, url: str, token: str)
   return true
 }
 
-fn list_linked_hosts_db(eng: *Engine, arena: *mem.Arena) []LinkedRemoteHost {
+fn list_linked_hosts_db(eng: *Engine) []LinkedRemoteHost in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<LinkedRemoteHost>(arena, 32)
+  buf := #alloc([]LinkedRemoteHost, 32)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4271,9 +4499,9 @@ fn list_linked_hosts_db(eng: *Engine, arena: *mem.Arena) []LinkedRemoteHost {
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
     buf[cnt] = LinkedRemoteHost{
-      id: sq_text(arena, &stmt, 0),
-      name: sq_text(arena, &stmt, 1),
-      url: sq_text(arena, &stmt, 2),
+      id: sq_text(&stmt, 0),
+      name: sq_text(&stmt, 1),
+      url: sq_text(&stmt, 2),
       created_at: sqlite.integer(&stmt, 3),
     }
     cnt += 1
@@ -4281,7 +4509,7 @@ fn list_linked_hosts_db(eng: *Engine, arena: *mem.Arena) []LinkedRemoteHost {
   return buf[..cnt]
 }
 
-fn get_linked_host_token_db(eng: *Engine, arena: *mem.Arena, id: str, out_url: *str) str {
+fn get_linked_host_token_db(eng: *Engine, id: str, out_url: *str) str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(eng.db, "SELECT url, token FROM linked_hosts WHERE id = ?1 LIMIT 1") catch {
@@ -4292,8 +4520,8 @@ fn get_linked_host_token_db(eng: *Engine, arena: *mem.Arena, id: str, out_url: *
   sqlite.query(&stmt, id) catch { return "" }
   defer sqlite.done(&stmt)
   if sqlite.next(&stmt) catch false {
-    out_url.* = sq_text(arena, &stmt, 0)
-    return sq_text(arena, &stmt, 1)
+    out_url.* = sq_text(&stmt, 0)
+    return sq_text(&stmt, 1)
   }
   return ""
 }
@@ -4311,9 +4539,9 @@ fn delete_linked_host_db(eng: *Engine, id: str) bool {
 // ============================================================
 // INTERACTIVE AGENT PROMPT INPUTS (run_prompts)
 // ============================================================
-fn create_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: str, req: *const CreatePromptRequest) RunPromptRecord {
+fn create_run_prompt_db(eng: *Engine, run_id: str, req: *const CreatePromptRequest) RunPromptRecord in region {
   now := unix_ms()
-  pid := strings.format(arena, "prm_{}", now)
+  pid := strings.format("prm_{}", now)
   title := strings.trim(req.title)
   if title.len == 0 { title = "Agent Question" }
   spec := strings.trim(req.spec_json)
@@ -4353,7 +4581,7 @@ fn create_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: str, req: *cons
   }
 }
 
-fn get_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: str, prompt_id: str) RunPromptRecord {
+fn get_run_prompt_db(eng: *Engine, run_id: str, prompt_id: str) RunPromptRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(
@@ -4367,14 +4595,14 @@ fn get_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: str, prompt_id: st
   defer sqlite.done(&stmt)
   if sqlite.next(&stmt) catch false {
     return RunPromptRecord{
-      id: sq_text(arena, &stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      step_id: sq_text(arena, &stmt, 2),
-      title: sq_text(arena, &stmt, 3),
-      description: sq_text(arena, &stmt, 4),
-      spec_json: sq_text(arena, &stmt, 5),
-      status: sq_text(arena, &stmt, 6),
-      response_json: sq_text(arena, &stmt, 7),
+      id: sq_text(&stmt, 0),
+      run_id: sq_text(&stmt, 1),
+      step_id: sq_text(&stmt, 2),
+      title: sq_text(&stmt, 3),
+      description: sq_text(&stmt, 4),
+      spec_json: sq_text(&stmt, 5),
+      status: sq_text(&stmt, 6),
+      response_json: sq_text(&stmt, 7),
       is_secret: sqlite.integer(&stmt, 8) != 0,
       created_at: sqlite.integer(&stmt, 9),
       answered_at: sqlite.integer(&stmt, 10),
@@ -4383,10 +4611,10 @@ fn get_run_prompt_db(eng: *Engine, arena: *mem.Arena, run_id: str, prompt_id: st
   return RunPromptRecord{}
 }
 
-fn list_run_prompts_db(eng: *Engine, arena: *mem.Arena, run_id: str) []RunPromptRecord {
+fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<RunPromptRecord>(arena, 64)
+  buf := #alloc([]RunPromptRecord, 64)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4399,19 +4627,19 @@ fn list_run_prompts_db(eng: *Engine, arena: *mem.Arena, run_id: str) []RunPrompt
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
     is_sec := sqlite.integer(&stmt, 8) != 0
-    st := sq_text(arena, &stmt, 6)
-    resp := sq_text(arena, &stmt, 7)
+    st := sq_text(&stmt, 6)
+    resp := sq_text(&stmt, 7)
     // Never echo answered secrets back to UI/chat history lists
     if is_sec && st == "answered" {
       resp = `{"redacted":true}`
     }
     buf[cnt] = RunPromptRecord{
-      id: sq_text(arena, &stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      step_id: sq_text(arena, &stmt, 2),
-      title: sq_text(arena, &stmt, 3),
-      description: sq_text(arena, &stmt, 4),
-      spec_json: sq_text(arena, &stmt, 5),
+      id: sq_text(&stmt, 0),
+      run_id: sq_text(&stmt, 1),
+      step_id: sq_text(&stmt, 2),
+      title: sq_text(&stmt, 3),
+      description: sq_text(&stmt, 4),
+      spec_json: sq_text(&stmt, 5),
       status: st,
       response_json: resp,
       is_secret: is_sec,
@@ -4425,12 +4653,11 @@ fn list_run_prompts_db(eng: *Engine, arena: *mem.Arena, run_id: str) []RunPrompt
 
 fn answer_run_prompt_db(
   eng: *Engine,
-  arena: *mem.Arena,
   run_id: str,
   prompt_id: str,
   status: str,
   response_json: str,
-) RunPromptRecord {
+) RunPromptRecord in region {
   now := unix_ms()
   sync.lock(&eng.lock)
   prep_ok := true
@@ -4448,7 +4675,7 @@ fn answer_run_prompt_db(
     sqlite.finalize(&stmt)
   }
   sync.unlock(&eng.lock)
-  rec := get_run_prompt_db(eng, arena, run_id, prompt_id)
+  rec := get_run_prompt_db(eng, run_id, prompt_id)
   if rec.is_secret && rec.status == "answered" {
     rec.response_json = `{"redacted":true}`
   }
@@ -4487,16 +4714,15 @@ fn count_imported_prompts_db(eng: *Engine, run_id: str) i64 {
 
 fn sync_imported_prompts_db(
   eng: *Engine,
-  arena: *mem.Arena,
   run_id: str,
   prompts: []RunPromptRecord,
-) bool {
+) bool in region {
   if run_id.len == 0 { return false }
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
   // Load existing t3prm_% prompts to avoid redundant writes & SSE churn.
-  existing := mem.push_array<RunPromptRecord>(arena, 64)
+  existing := #alloc([]RunPromptRecord, 64)
   ex_cnt: usize = 0
   prep_ex := sq_prepare(
     eng.db,
@@ -4512,14 +4738,14 @@ fn sync_imported_prompts_db(
   if q_ok {
     for (sqlite.next(&stmt_ex) catch false) && ex_cnt < existing.len {
       existing[ex_cnt] = RunPromptRecord{
-        id: sq_text(arena, &stmt_ex, 0),
-        run_id: sq_text(arena, &stmt_ex, 1),
-        step_id: sq_text(arena, &stmt_ex, 2),
-        title: sq_text(arena, &stmt_ex, 3),
-        description: sq_text(arena, &stmt_ex, 4),
-        spec_json: sq_text(arena, &stmt_ex, 5),
-        status: sq_text(arena, &stmt_ex, 6),
-        response_json: sq_text(arena, &stmt_ex, 7),
+        id: sq_text(&stmt_ex, 0),
+        run_id: sq_text(&stmt_ex, 1),
+        step_id: sq_text(&stmt_ex, 2),
+        title: sq_text(&stmt_ex, 3),
+        description: sq_text(&stmt_ex, 4),
+        spec_json: sq_text(&stmt_ex, 5),
+        status: sq_text(&stmt_ex, 6),
+        response_json: sq_text(&stmt_ex, 7),
         is_secret: sqlite.integer(&stmt_ex, 8) != 0,
         created_at: sqlite.integer(&stmt_ex, 9),
         answered_at: sqlite.integer(&stmt_ex, 10),
@@ -4628,10 +4854,10 @@ fn sync_imported_prompts_db(
 // ============================================================
 // PR PER-FILE VIEWED TRACKING (pr_files_viewed)
 // ============================================================
-fn list_pr_viewed_files_db(eng: *Engine, arena: *mem.Arena, repo_dir: str, pr_number: str) []str {
+fn list_pr_viewed_files_db(eng: *Engine, repo_dir: str, pr_number: str) []str in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<str>(arena, 512)
+  buf := #alloc([]str, 512)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4642,7 +4868,7 @@ fn list_pr_viewed_files_db(eng: *Engine, arena: *mem.Arena, repo_dir: str, pr_nu
   sqlite.query(&stmt, repo_dir, pr_number) catch { return buf[..0] }
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = sq_text(arena, &stmt, 0)
+    buf[cnt] = sq_text(&stmt, 0)
     cnt += 1
   }
   return buf[..cnt]
@@ -4687,10 +4913,10 @@ fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path:
 // ============================================================
 // CONDUCTOR SHARED BLACKBOARD (board_notes) & PROJECT MEMORY
 // ============================================================
-fn list_board_notes_db(eng: *Engine, arena: *mem.Arena, run_id: str) []BoardNoteRecord {
+fn list_board_notes_db(eng: *Engine, run_id: str) []BoardNoteRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<BoardNoteRecord>(arena, 128)
+  buf := #alloc([]BoardNoteRecord, 128)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4703,11 +4929,11 @@ fn list_board_notes_db(eng: *Engine, arena: *mem.Arena, run_id: str) []BoardNote
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
     buf[cnt] = BoardNoteRecord{
       id: sqlite.integer(&stmt, 0),
-      run_id: sq_text(arena, &stmt, 1),
-      author: sq_text(arena, &stmt, 2),
-      topic: sq_text(arena, &stmt, 3),
-      content: sq_text(arena, &stmt, 4),
-      files: sq_text(arena, &stmt, 5),
+      run_id: sq_text(&stmt, 1),
+      author: sq_text(&stmt, 2),
+      topic: sq_text(&stmt, 3),
+      content: sq_text(&stmt, 4),
+      files: sq_text(&stmt, 5),
       created_at: sqlite.integer(&stmt, 6),
     }
     cnt += 1
@@ -4717,13 +4943,12 @@ fn list_board_notes_db(eng: *Engine, arena: *mem.Arena, run_id: str) []BoardNote
 
 fn add_board_note_db(
   eng: *Engine,
-  arena: *mem.Arena,
   run_id: str,
   author: str,
   topic: str,
   content: str,
   files: str,
-) BoardNoteRecord {
+) BoardNoteRecord in region {
   now := unix_ms()
   a := strings.trim(author)
   if a.len == 0 { a = "conductor" }
@@ -4744,7 +4969,7 @@ fn add_board_note_db(
     sqlite.finalize(&stmt)
   }
   sync.unlock(&eng.lock)
-  emit_event(eng, run_id, "", "board_updated", strings.format(arena, "{}: {}", t, a))
+  emit_event(eng, run_id, "", "board_updated", strings.format("{}: {}", t, a))
   return BoardNoteRecord{
     id: now,
     run_id: run_id,
@@ -4756,7 +4981,7 @@ fn add_board_note_db(
   }
 }
 
-fn get_project_memory_db(eng: *Engine, arena: *mem.Arena, workspace: str) ProjectMemoryRecord {
+fn get_project_memory_db(eng: *Engine, workspace: str) ProjectMemoryRecord in region {
   ws := strings.trim(workspace)
   if ws.len == 0 { ws = "home" }
   sync.lock(&eng.lock)
@@ -4771,9 +4996,9 @@ fn get_project_memory_db(eng: *Engine, arena: *mem.Arena, workspace: str) Projec
   defer sqlite.done(&stmt)
   if !(sqlite.next(&stmt) catch false) { return ProjectMemoryRecord{ workspace: ws } }
   return ProjectMemoryRecord{
-    workspace: sq_text(arena, &stmt, 0),
-    cwd: sq_text(arena, &stmt, 1),
-    content: sq_text(arena, &stmt, 2),
+    workspace: sq_text(&stmt, 0),
+    cwd: sq_text(&stmt, 1),
+    content: sq_text(&stmt, 2),
     updated_at: sqlite.integer(&stmt, 3),
   }
 }
@@ -4830,10 +5055,10 @@ fn count_active_subagents_db(eng: *Engine, parent_id: str) i64 {
   return 0
 }
 
-fn list_workspace_summaries_db(eng: *Engine, arena: *mem.Arena) []WorkspaceSummaryItem {
+fn list_workspace_summaries_db(eng: *Engine) []WorkspaceSummaryItem in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  buf := mem.push_array<WorkspaceSummaryItem>(arena, 64)
+  buf := #alloc([]WorkspaceSummaryItem, 64)
   cnt: usize = 0
   prep := sq_prepare(
     eng.db,
@@ -4853,8 +5078,8 @@ fn list_workspace_summaries_db(eng: *Engine, arena: *mem.Arena) []WorkspaceSumma
   defer sqlite.done(&stmt)
   for (sqlite.next(&stmt) catch false) && cnt < buf.len {
     buf[cnt] = WorkspaceSummaryItem{
-      workspace: sq_text(arena, &stmt, 0),
-      cwd: sq_text(arena, &stmt, 1),
+      workspace: sq_text(&stmt, 0),
+      cwd: sq_text(&stmt, 1),
       active_runs: #cast(u64, sqlite.integer(&stmt, 2)),
       running_runs: #cast(u64, sqlite.integer(&stmt, 3)),
       settled_runs: #cast(u64, sqlite.integer(&stmt, 4)),
@@ -4897,11 +5122,11 @@ fn promote_run_to_project_db(
   emit_event(eng, run_id, "", "run_promoted", ws)
 }
 
-fn list_active_worktree_runs_db(eng: *Engine, arena: *mem.Arena, workspace: str) []RunRecord {
+fn list_active_worktree_runs_db(eng: *Engine, workspace: str) []RunRecord in region {
   empty: []RunRecord
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  rows := mem.push_array<RunRecord>(arena, 32)
+  rows := #alloc([]RunRecord, 32)
   ws := strings.trim(workspace)
   prep_ok := true
   prep := sq_prepare(
@@ -4927,15 +5152,15 @@ fn list_active_worktree_runs_db(eng: *Engine, arena: *mem.Arena, workspace: str)
   defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_run_row(arena, &stmt)
+    rows[idx] = read_run_row(&stmt)
     idx += 1
   }
   return rows[..idx]
 }
 
-fn get_analytics_db(eng: *Engine, arena: *mem.Arena) AnalyticsResponse {
-  usage := get_usage_summary_db(eng, arena)
-  pbuf := mem.push_array<ProviderMetricItem>(arena, 32)
+fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
+  usage := get_usage_summary_db(eng)
+  pbuf := #alloc([]ProviderMetricItem, 32)
   pcnt: usize = 0
   total_runs: u64 = 0
 
@@ -4969,7 +5194,7 @@ fn get_analytics_db(eng: *Engine, arena: *mem.Arena) AnalyticsResponse {
         tot := #cast(u64, sqlite.integer(&stmt, 1))
         total_runs += tot
         pbuf[pcnt] = ProviderMetricItem{
-          provider: sq_text(arena, &stmt, 0),
+          provider: sq_text(&stmt, 0),
           total_runs: tot,
           completed_runs: #cast(u64, sqlite.integer(&stmt, 2)),
           failed_runs: #cast(u64, sqlite.integer(&stmt, 3)),
@@ -5008,7 +5233,7 @@ fn sq_execute(db: sqlite.Database, sql: str, _buf: []u8) !io.IoErr {
   _ = _buf
   try sqlite.execute(db, sql)
 }
-fn sq_text(arena: *mem.Arena, stmt: *const sqlite.Statement, idx: usize) str { return strings.from_bytes(sqlite.text(arena, stmt, idx)) }
-fn read_text_capped(arena: *mem.Arena, path: str, max_bytes: usize) str!io.IoErr {
-  return try fs.read_text_bounded(arena, path, max_bytes)
+fn sq_text(stmt: *const sqlite.Statement, idx: usize) str in region { return strings.from_bytes(sqlite.text(stmt, idx)) }
+fn read_text_capped(path: str, max_bytes: usize) str!io.IoErr in region {
+  return try fs.read_text_bounded(path, max_bytes)
 }

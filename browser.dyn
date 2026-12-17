@@ -4,34 +4,33 @@
 
 use "core/parse"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
 
-fn find_js_runtime(arena: *mem.Arena) str {
+fn find_js_runtime() str in region {
   cands: [2]str = ["node", "bun"]
   for c in cands {
-    exe := process.find_executable(arena, c) catch ""
+    exe := process.find_executable(c) catch ""
     if exe.len > 0 { return exe }
   }
   return ""
 }
 
-fn find_browser_script(arena: *mem.Arena) str {
+fn find_browser_script() str in region {
   if fs.exists("scripts/duet-browser.mjs") { return "scripts/duet-browser.mjs" }
-  cwd := cu_resolve_abs_cwd(arena)
+  cwd := cu_resolve_abs_cwd()
   if cwd.len > 0 {
-    p := strings.format(arena, "{}/scripts/duet-browser.mjs", trim_trailing_slash(cwd))
+    p := strings.format("{}/scripts/duet-browser.mjs", trim_trailing_slash(cwd))
     if fs.exists(p) { return p }
   }
   return "scripts/duet-browser.mjs"
 }
 
-fn run_browser_script(arena: *mem.Arena, extra_args: []str) str {
-  rt := find_js_runtime(arena)
+fn run_browser_script(extra_args: []str) str in region {
+  rt := find_js_runtime()
   if rt.len == 0 { return `{"ok":false,"error":"Neither bun nor node found on PATH"}` }
-  script := find_browser_script(arena)
+  script := find_browser_script()
   if !fs.exists(script) { return `{"ok":false,"error":"scripts/duet-browser.mjs not found"}` }
   argv_buf: [24]str
   argc: usize = 0
@@ -45,25 +44,25 @@ fn run_browser_script(arena: *mem.Arena, extra_args: []str) str {
       argc += 1
     }
   }
-  res := run_lab_cmd(arena, rt, argv_buf[..argc], ".") catch {
+  res := run_lab_cmd(rt, argv_buf[..argc], ".") catch {
     return `{"ok":false,"error":"Failed executing browser bridge script"}`
   }
   out := strings.trim(res.output)
   if out.len == 0 {
     err_txt := strings.trim(res.errors)
     if err_txt.len == 0 { err_txt = "Empty browser bridge output" }
-    return strings.format(arena, `{{"ok":false,"error":{}}}`, marshal_json_str(arena, err_txt, `"error"`))
+    return strings.format(`{{"ok":false,"error":{}}}`, marshal_json_str(err_txt, `"error"`))
   }
   return out
 }
 
-fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPreviewResponse {
+fn run_html_preview(req: *const HtmlPreviewRequest) HtmlPreviewResponse in region {
   html_src := req.html
   if html_src.len == 0 && req.path.len > 0 {
-    html_src = read_text_capped(arena, req.path, 2 * mem.MiB) catch {
+    html_src = read_text_capped(req.path, 2 * MiB) catch {
       return HtmlPreviewResponse{
         ok: false,
-        error: strings.format(arena, "Could not read HTML file: {}", req.path),
+        error: strings.format("Could not read HTML file: {}", req.path),
       }
     }
   }
@@ -73,9 +72,9 @@ fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPrevi
 
   fs.make_directory_all(".duet/uploads") catch {}
   ts := unix_ms()
-  tmp_html := strings.format(arena, ".duet/uploads/_preview_src_{}.html", ts)
-  png_name := strings.format(arena, "html_preview_{}.png", ts)
-  png_path := strings.format(arena, ".duet/uploads/{}", png_name)
+  tmp_html := strings.format(".duet/uploads/_preview_src_{}.html", ts)
+  png_name := strings.format("html_preview_{}.png", ts)
+  png_path := strings.format(".duet/uploads/{}", png_name)
   fs.write_text(tmp_html, html_src) catch {
     return HtmlPreviewResponse{ ok: false, error: "Failed writing temp HTML preview file" }
   }
@@ -94,12 +93,12 @@ fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPrevi
     "--out",
     png_path,
     "--width",
-    strings.format(arena, "{}", w),
+    strings.format("{}", w),
     "--appearance",
     app_mode,
   ]
-  raw := run_browser_script(arena, args[..])
-  root := json.parse(arena, raw) catch {
+  raw := run_browser_script(args[..])
+  root := json.parse(raw) catch {
     return HtmlPreviewResponse{ ok: false, error: raw }
   }
   ok_v := json.object_get(root, "ok")
@@ -114,43 +113,42 @@ fn run_html_preview(arena: *mem.Arena, req: *const HtmlPreviewRequest) HtmlPrevi
   cons_val := json.object_get(root, "consoleMessages")
   cons_json: str = "[]"
   if cons_val != nil && cons_val.kind != .Missing {
-    cons_json = json_value_to_string(arena, cons_val)
+    cons_json = json_value_to_string(cons_val)
   }
-  abs_cwd := cu_resolve_abs_cwd(arena)
+  abs_cwd := cu_resolve_abs_cwd()
   abs_png := png_path
   if abs_cwd.len > 0 {
-    abs_png = strings.format(arena, "{}/{}", trim_trailing_slash(abs_cwd), png_path)
+    abs_png = strings.format("{}/{}", trim_trailing_slash(abs_cwd), png_path)
   }
   return HtmlPreviewResponse{
     ok: true,
     width: w,
     content_height: ch,
     screenshot_path: abs_png,
-    screenshot_url: strings.format(arena, "/api/uploads/{}", png_name),
+    screenshot_url: strings.format("/api/uploads/{}", png_name),
     console_json: cons_json,
     error: "",
   }
 }
 
-fn broadcast_browser_update(eng: *Engine, arena: *mem.Arena, url: str, title: str, shot_url: str) {
+fn broadcast_browser_update(eng: *Engine, url: str, title: str, shot_url: str) in region {
   payload := strings.format(
-    arena,
     `{{"url":{},"title":{},"screenshot_url":{},"ts":{}}}`,
-    marshal_json_str(arena, url, `""`),
-    marshal_json_str(arena, title, `""`),
-    marshal_json_str(arena, shot_url, `""`),
+    marshal_json_str(url, `""`),
+    marshal_json_str(title, `""`),
+    marshal_json_str(shot_url, `""`),
     unix_ms(),
   )
   emit_event(eng, "", "", "browser_updated", payload)
 }
 
-fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserCommandRequest) BrowserCommandResponse {
+fn run_browser_command(eng: *Engine, req: *const BrowserCommandRequest) BrowserCommandResponse in region {
   cmd := strings.trim(req.action)
   if cmd.len == 0 { cmd = "status" }
 
   fs.make_directory_all(".duet/uploads") catch {}
-  shot_name := strings.format(arena, "browser_{}.png", unix_ms())
-  shot_rel := strings.format(arena, ".duet/uploads/{}", shot_name)
+  shot_name := strings.format("browser_{}.png", unix_ms())
+  shot_rel := strings.format(".duet/uploads/{}", shot_name)
   shot_url: str = ""
 
   argv: [12]str
@@ -168,7 +166,7 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
       argc += 1
       argv[argc] = shot_rel
       argc += 1
-      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+      shot_url = strings.format("/api/uploads/{}", shot_name)
     }
     "click", "fill" => {
       argv[argc] = "--target"
@@ -185,7 +183,7 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
       argc += 1
       argv[argc] = shot_rel
       argc += 1
-      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+      shot_url = strings.format("/api/uploads/{}", shot_name)
     }
     "press" => {
       argv[argc] = "--key"
@@ -196,7 +194,7 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
       argc += 1
       argv[argc] = shot_rel
       argc += 1
-      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+      shot_url = strings.format("/api/uploads/{}", shot_name)
     }
     "evaluate" => {
       argv[argc] = "--expr"
@@ -209,7 +207,7 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
       argc += 1
       argv[argc] = shot_rel
       argc += 1
-      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+      shot_url = strings.format("/api/uploads/{}", shot_name)
     }
     "inspect_at" => {
       argv[argc] = "--target"
@@ -220,13 +218,13 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
       argc += 1
       argv[argc] = shot_rel
       argc += 1
-      shot_url = strings.format(arena, "/api/uploads/{}", shot_name)
+      shot_url = strings.format("/api/uploads/{}", shot_name)
     }
     _ => {}
   }
 
-  raw := run_browser_script(arena, argv[..argc])
-  root := json.parse(arena, raw) catch {
+  raw := run_browser_script(argv[..argc])
+  root := json.parse(raw) catch {
     return BrowserCommandResponse{ ok: false, error: raw }
   }
   ok_v := json.object_get(root, "ok")
@@ -239,7 +237,7 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
   val_node := json.object_get(root, "value")
   val_json: str = ""
   if val_node != nil && val_node.kind != .Missing {
-    val_json = json_value_to_string(arena, val_node)
+    val_json = json_value_to_string(val_node)
   }
   run_v := json.object_get(root, "running")
   is_running := run_v != nil && run_v.kind == .Bool && run_v.boolean
@@ -247,14 +245,14 @@ fn run_browser_command(eng: *Engine, arena: *mem.Arena, req: *const BrowserComma
 
   abs_png: str = ""
   if shot_url.len > 0 && fs.exists(shot_rel) {
-    abs_cwd := cu_resolve_abs_cwd(arena)
+    abs_cwd := cu_resolve_abs_cwd()
     if abs_cwd.len > 0 {
-      abs_png = strings.format(arena, "{}/{}", trim_trailing_slash(abs_cwd), shot_rel)
+      abs_png = strings.format("{}/{}", trim_trailing_slash(abs_cwd), shot_rel)
     } else {
       abs_png = shot_rel
     }
     if eng != nil && is_ok {
-      broadcast_browser_update(eng, arena, url, title, shot_url)
+      broadcast_browser_update(eng, url, title, shot_url)
     }
   } else {
     shot_url = ""

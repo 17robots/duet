@@ -8,7 +8,6 @@
 
 use "core/parse"
 use "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -16,7 +15,7 @@ use "std/net/http"
 use "std/process"
 use "std/time"
 
-fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value) {
+fn push_json_value(b: *strings.Builder, v: *const json.Value) in region {
   if v == nil || v.kind == .Missing || v.kind == .Null {
     strings.push(b, "null")
     return
@@ -30,7 +29,7 @@ fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value)
     return
   }
   if v.kind == .String {
-    strings.push(b, marshal_json_str(arena, v.text, `""`))
+    strings.push(b, marshal_json_str(v.text, `""`))
     return
   }
   if v.kind == .Array {
@@ -40,7 +39,7 @@ fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value)
     for cur != nil {
       if !first { strings.push_byte(b, ',') }
       first = false
-      push_json_value(arena, b, cur)
+      push_json_value(b, cur)
       cur = cur.next
     }
     strings.push_byte(b, ']')
@@ -53,9 +52,9 @@ fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value)
     for cur != nil {
       if !first { strings.push_byte(b, ',') }
       first = false
-      strings.push(b, marshal_json_str(arena, cur.key, `""`))
+      strings.push(b, marshal_json_str(cur.key, `""`))
       strings.push_byte(b, ':')
-      push_json_value(arena, b, cur)
+      push_json_value(b, cur)
       cur = cur.next
     }
     strings.push_byte(b, '}')
@@ -64,14 +63,14 @@ fn push_json_value(arena: *mem.Arena, b: *strings.Builder, v: *const json.Value)
   strings.push(b, "null")
 }
 
-fn json_value_to_string(arena: *mem.Arena, v: *const json.Value) str {
-  b := strings.make_builder(arena, 256)
-  push_json_value(arena, &b, v)
+fn json_value_to_string(v: *const json.Value) str in region {
+  b := strings.make_builder(256)
+  push_json_value(&b, v)
   return strings.text(&b)
 }
 
-fn mcp_tools_manifest(arena: *mem.Arena) str {
-  b := strings.make_builder(arena, 4096)
+fn mcp_tools_manifest() str in region {
+  b := strings.make_builder(4096)
   strings.push(&b, `{"tools":[`)
   strings.push(&b, `{"name":"ask_question","description":"Ask the user one or more structured interactive questions (single-select, multi-select, confirm, text, textarea, secret, number) right inside the Duet thread. Blocks until answered and returns structured JSON.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"questions":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"type":{"type":"string","enum":["single","multi","confirm","text","textarea","secret","number"]},"header":{"type":"string"},"question":{"type":"string"},"description":{"type":"string"},"options":{"type":"array"},"is_multi_select":{"type":"boolean"},"placeholder":{"type":"string"},"min":{"type":"number"},"max":{"type":"number"},"yesLabel":{"type":"string"},"noLabel":{"type":"string"}},"required":["question"]}}},"required":["questions"]}},`)
   strings.push(&b, `{"name":"request_secret","description":"Prompt the user for a password, token, API key, or sudo secret with a masked input that is never echoed into chat history. Set delivery='file' to write the secret to a 0600 temp file and return its path.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"question":{"type":"string"},"placeholder":{"type":"string"},"delivery":{"type":"string","enum":["value","file"]}},"required":["question"]}},`)
@@ -103,139 +102,136 @@ fn mcp_tools_manifest(arena: *mem.Arena) str {
   return strings.text(&b)
 }
 
-fn mcp_send_result(arena: *mem.Arena, id_json: str, result_json: str) {
-  out := strings.format(arena, `{{"jsonrpc":"2.0","id":{},"result":{}}}`, id_json, result_json)
+fn mcp_send_result(id_json: str, result_json: str) in region {
+  out := strings.format(`{{"jsonrpc":"2.0","id":{},"result":{}}}`, id_json, result_json)
   console.println("{}", out)
 }
 
-fn mcp_send_error(arena: *mem.Arena, id_json: str, code: i64, msg: str) {
+fn mcp_send_error(id_json: str, code: i64, msg: str) in region {
   out := strings.format(
-    arena,
     `{{"jsonrpc":"2.0","id":{},"error":{{"code":{},"message":{}}}}}`,
     id_json,
     code,
-    marshal_json_str(arena, msg, `"error"`),
+    marshal_json_str(msg, `"error"`),
   )
   console.println("{}", out)
 }
 
-fn mcp_tool_text_result(arena: *mem.Arena, text: str, is_error: bool) str {
+fn mcp_tool_text_result(text: str, is_error: bool) str in region {
   err_str: str = "false"
   if is_error { err_str = "true" }
   return strings.format(
-    arena,
     `{{"content":[{{"type":"text","text":{}}}],"isError":{}}}`,
-    marshal_json_str(arena, text, `""`),
+    marshal_json_str(text, `""`),
     err_str,
   )
 }
 
-fn mcp_http_post(arena: *mem.Arena, url: str, body: str, timeout_s: i64) str {
+fn mcp_http_post(url: str, body: str, timeout_s: i64) str in region {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "POST", hdrs[..], body, 0) catch {
+  resp := http.client_fetch(&pool, url, "POST", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
   return http.response_body_str(&resp)
 }
 
-fn mcp_http_put(arena: *mem.Arena, url: str, body: str, timeout_s: i64) str {
+fn mcp_http_put(url: str, body: str, timeout_s: i64) str in region {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
   hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(arena, &pool, url, "PUT", hdrs[..], body, 0) catch {
+  resp := http.client_fetch(&pool, url, "PUT", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
   return http.response_body_str(&resp)
 }
 
-fn mcp_http_get(arena: *mem.Arena, url: str, timeout_s: i64) str {
+fn mcp_http_get(url: str, timeout_s: i64) str in region {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
   no_hdrs: []http.Header
-  resp := http.client_fetch(arena, &pool, url, "GET", no_hdrs, "", 0) catch {
+  resp := http.client_fetch(&pool, url, "GET", no_hdrs, "", 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
   return http.response_body_str(&resp)
 }
 
 fn mcp_wait_prompt_answer(
-  arena: *mem.Arena,
   base_url: str,
   run_id: str,
   title: str,
   description: str,
   spec_json: str,
   is_secret: bool,
-) str {
-  req_body := json.marshal<CreatePromptRequest>(arena, CreatePromptRequest{
+) str in region out {
+  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
     title: title,
     description: description,
     spec_json: spec_json,
     is_secret: is_secret,
   }) catch { return `{"ok":false,"error":"Failed encoding prompt"}` }
 
-  create_url := strings.format(arena, "{}/api/runs/{}/prompts", base_url, run_id)
-  c_body := mcp_http_post(arena, create_url, req_body, 10)
-  created := json.unmarshal<RunPromptRecord>(arena, c_body) catch {
-    return strings.format(arena, `{{"ok":false,"error":{}}}`, marshal_json_str(arena, c_body, `"create failed"`))
+  create_url := strings.format("{}/api/runs/{}/prompts", base_url, run_id)
+  c_body := mcp_http_post(create_url, req_body, 10)
+  created := json.unmarshal<RunPromptRecord>(c_body) catch {
+    return strings.format(`{{"ok":false,"error":{}}}`, marshal_json_str(c_body, `"create failed"`))
   }
   if created.id.len == 0 { return `{"ok":false,"error":"Duet server did not create prompt"}` }
 
-  poll_url := strings.format(arena, "{}/api/runs/{}/prompts/{}", base_url, run_id, created.id)
+  poll_url := strings.format("{}/api/runs/{}/prompts/{}", base_url, run_id, created.id)
   deadline := unix_ms() + 600 * 1000
-  poll_arena := mem.arena_alloc(0)
-  defer mem.arena_release(poll_arena)
   for unix_ms() < deadline {
-    mem.arena_reset(poll_arena)
-    p_body := mcp_http_get(poll_arena, poll_url, 5)
-    cur := json.unmarshal<RunPromptRecord>(poll_arena, p_body) catch {
-      time.sleep(250 * time.Millisecond)
-      continue
+    region {
+      p_body := mcp_http_get(poll_url, 5)
+      cur := json.unmarshal<RunPromptRecord>(p_body) catch {
+        time.sleep(250 * time.Millisecond)
+        continue
+      }
+      if cur.status == "answered" {
+        in out { return #clone(cur.response_json) }
+      }
+      if cur.status == "dismissed" { return `{"dismissed":true}` }
     }
-    if cur.status == "answered" { return strings.clone(arena, cur.response_json) }
-    if cur.status == "dismissed" { return `{"dismissed":true}` }
     time.sleep(250 * time.Millisecond)
   }
   return `{"ok":false,"error":"Timed out waiting for user answer"}`
 }
 
-fn write_secret_temp_file(arena: *mem.Arena, secret_val: str) str {
-  path := strings.format(arena, "/tmp/duet-secret-{}.txt", unix_ms())
-  fs.write_text(path, strings.format(arena, "{}\n", secret_val)) catch { return "" }
+fn write_secret_temp_file(secret_val: str) str in region {
+  path := strings.format("/tmp/duet-secret-{}.txt", unix_ms())
+  fs.write_text(path, strings.format("{}\n", secret_val)) catch { return "" }
   // Restrict permissions to owner-only (0600)
-  chmod_exe := process.find_executable(arena, "chmod") catch ""
+  chmod_exe := process.find_executable("chmod") catch ""
   if chmod_exe.len > 0 {
     argv: [3]str = [chmod_exe, "600", path]
-    _ = run_lab_cmd(arena, chmod_exe, argv[..], "/tmp") catch { break CmdCaptured{} }
+    _ = run_lab_cmd(chmod_exe, argv[..], "/tmp") catch { break CmdCaptured{} }
   }
   return path
 }
 
 fn mcp_handle_tool_call(
-  arena: *mem.Arena,
   base_url: str,
   run_id: str,
   name: str,
   args: *const json.Value,
-) str {
+) str in region out {
   if name == "ask_question" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     title := json_str(args, "title")
     if title.len == 0 { title = "Question" }
     desc := json_str(args, "description")
-    spec := json_value_to_string(arena, args)
+    spec := json_value_to_string(args)
     is_sec := strings.contains(spec, `"secret"`)
-    ans := mcp_wait_prompt_answer(arena, base_url, run_id, title, desc, spec, is_sec)
-    return mcp_tool_text_result(arena, ans, false)
+    ans := mcp_wait_prompt_answer(base_url, run_id, title, desc, spec, is_sec)
+    return mcp_tool_text_result(ans, false)
   }
 
   if name == "request_secret" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     title := json_str(args, "title")
     if title.len == 0 { title = "Secret Required" }
@@ -244,66 +240,64 @@ fn mcp_handle_tool_call(
     ph := json_str(args, "placeholder")
     delivery := json_str(args, "delivery")
     spec := strings.format(
-      arena,
       `{{"title":{},"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{},"placeholder":{}}}]}}`,
-      marshal_json_str(arena, title, `"Secret"`),
-      marshal_json_str(arena, q, `"Enter secret"`),
-      marshal_json_str(arena, ph, `""`),
+      marshal_json_str(title, `"Secret"`),
+      marshal_json_str(q, `"Enter secret"`),
+      marshal_json_str(ph, `""`),
     )
-    raw_ans := mcp_wait_prompt_answer(arena, base_url, run_id, title, "", spec, true)
+    raw_ans := mcp_wait_prompt_answer(base_url, run_id, title, "", spec, true)
     if delivery == "file" {
-      parsed := json.parse(arena, raw_ans) catch nil
+      parsed := json.parse(raw_ans) catch nil
       answers_obj := json.object_get(parsed, "answers")
       sec_val := json_str(answers_obj, "secret")
       if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
-      if sec_val.len == 0 { return mcp_tool_text_result(arena, raw_ans, true) }
-      fpath := write_secret_temp_file(arena, sec_val)
+      if sec_val.len == 0 { return mcp_tool_text_result(raw_ans, true) }
+      fpath := write_secret_temp_file(sec_val)
       if fpath.len == 0 {
-        return mcp_tool_text_result(arena, `{"ok":false,"error":"Failed writing 0600 secret file"}`, true)
+        return mcp_tool_text_result(`{"ok":false,"error":"Failed writing 0600 secret file"}`, true)
       }
       return mcp_tool_text_result(
-        arena,
-        strings.format(arena, `{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(arena, fpath, `""`)),
+        strings.format(`{{"ok":true,"delivery":"file","file":{}}}`, marshal_json_str(fpath, `""`)),
         false,
       )
     }
-    return mcp_tool_text_result(arena, raw_ans, false)
+    return mcp_tool_text_result(raw_ans, false)
   }
 
   if name == "html_preview" {
     w: i64 = 728
     wv := json.object_get(args, "width")
     if wv != nil && wv.text.len > 0 { w = parse.value<i64>(wv.text) catch 728 }
-    req_body := json.marshal<HtmlPreviewRequest>(arena, HtmlPreviewRequest{
+    req_body := json.marshal<HtmlPreviewRequest>(HtmlPreviewRequest{
       path: json_str(args, "path"),
       html: json_str(args, "html"),
       width: w,
       appearance: json_str(args, "appearance"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding html_preview request", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/html/preview", base_url), req_body, 30)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding html_preview request", true) }
+    body := mcp_http_post(strings.format("{}/api/html/preview", base_url), req_body, 30)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "html_render" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     h: i64 = 480
     hv := json.object_get(args, "height")
     if hv != nil && hv.text.len > 0 { h = parse.value<i64>(hv.text) catch 480 }
-    req_body := json.marshal<HtmlRenderRequest>(arena, HtmlRenderRequest{
+    req_body := json.marshal<HtmlRenderRequest>(HtmlRenderRequest{
       title: json_str(args, "title"),
       html: json_str(args, "html"),
       path: json_str(args, "path"),
       height: h,
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding html_render request", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/html-render", base_url, run_id), req_body, 20)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding html_render request", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/html-render", base_url, run_id), req_body, 20)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "delegate_task" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     wt_v := json.object_get(args, "use_worktree")
     use_wt := wt_v != nil && wt_v.kind == .Bool && wt_v.boolean
@@ -311,7 +305,7 @@ fn mcp_handle_tool_call(
     should_wait := wait_v != nil && wait_v.kind == .Bool && wait_v.boolean
     role := json_str(args, "role")
     if role.len == 0 { role = "Subagent" }
-    req_body := json.marshal<DelegateRequest>(arena, DelegateRequest{
+    req_body := json.marshal<DelegateRequest>(DelegateRequest{
       role: role,
       prompt: json_str(args, "prompt"),
       provider: json_str(args, "provider"),
@@ -320,74 +314,73 @@ fn mcp_handle_tool_call(
       cwd: json_str(args, "cwd"),
       files_owned: json_str(args, "files_owned"),
       use_worktree: use_wt,
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding delegate_task", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/delegate", base_url, run_id), req_body, 20)
+    }) catch { return mcp_tool_text_result("Failed encoding delegate_task", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/delegate", base_url, run_id), req_body, 20)
     if should_wait {
-      parsed := json.parse(arena, body) catch nil
+      parsed := json.parse(body) catch nil
       run_obj := json.object_get(parsed, "run")
       child_id := json_str(run_obj, "id")
       if child_id.len > 0 {
         deadline := unix_ms() + 300 * 1000
-        poll_a := mem.arena_alloc(0)
-        defer mem.arena_release(poll_a)
         for unix_ms() < deadline {
-          mem.arena_reset(poll_a)
-          st_body := mcp_http_get(poll_a, strings.format(poll_a, "{}/api/runs/{}", base_url, child_id), 10)
-          sr := json.parse(poll_a, st_body) catch nil
-          ro := json.object_get(sr, "run")
-          st := json_str(ro, "status")
-          if st == "completed" || st == "failed" || st == "cancelled" {
-            return mcp_tool_text_result(arena, strings.clone(arena, st_body), st == "failed")
+          region {
+            st_body := mcp_http_get(strings.format("{}/api/runs/{}", base_url, child_id), 10)
+            sr := json.parse(st_body) catch nil
+            ro := json.object_get(sr, "run")
+            st := json_str(ro, "status")
+            if st == "completed" || st == "failed" || st == "cancelled" {
+              in out { return mcp_tool_text_result(#clone(st_body), st == "failed") }
+            }
           }
           time.sleep(500 * time.Millisecond)
         }
       }
     }
-    return mcp_tool_text_result(arena, body, false)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "task_status" {
     rid := json_str(args, "run_id")
-    body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}", base_url, rid), 10)
-    return mcp_tool_text_result(arena, body, false)
+    body := mcp_http_get(strings.format("{}/api/runs/{}", base_url, rid), 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "list_providers" {
-    body := mcp_http_get(arena, strings.format(arena, "{}/api/providers", base_url), 10)
-    return mcp_tool_text_result(arena, body, false)
+    body := mcp_http_get(strings.format("{}/api/providers", base_url), 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "list_workspaces" {
-    body := mcp_http_get(arena, strings.format(arena, "{}/api/workspaces", base_url), 10)
-    return mcp_tool_text_result(arena, body, false)
+    body := mcp_http_get(strings.format("{}/api/workspaces", base_url), 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "steer_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
-    req_body := json.marshal<NoteRequest>(arena, NoteRequest{
+    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    req_body := json.marshal<NoteRequest>(NoteRequest{
       note: json_str(args, "note"),
       provider: json_str(args, "provider"),
       model: json_str(args, "model"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding steer_worker", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/steer", base_url, rid), req_body, 15)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding steer_worker", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/steer", base_url, rid), req_body, 15)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "cancel_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/cancel", base_url, rid), "{}", 10)
-    return mcp_tool_text_result(arena, body, false)
+    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/cancel", base_url, rid), "{}", 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "launch_thread" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     wt_v := json.object_get(args, "use_worktree")
     use_wt := wt_v != nil && wt_v.kind == .Bool && wt_v.boolean
-    req_body := json.marshal<LaunchThreadRequest>(arena, LaunchThreadRequest{
+    req_body := json.marshal<LaunchThreadRequest>(LaunchThreadRequest{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
       title: json_str(args, "title"),
@@ -395,185 +388,183 @@ fn mcp_handle_tool_call(
       provider: json_str(args, "provider"),
       model: json_str(args, "model"),
       use_worktree: use_wt,
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding launch_thread", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/launch-thread", base_url, run_id), req_body, 20)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding launch_thread", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/launch-thread", base_url, run_id), req_body, 20)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "promote_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result(arena, "run_id is required", true) }
-    req_body := json.marshal<PromoteRunRequest>(arena, PromoteRunRequest{
+    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    req_body := json.marshal<PromoteRunRequest>(PromoteRunRequest{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding promote_worker", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/promote", base_url, rid), req_body, 15)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding promote_worker", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/promote", base_url, rid), req_body, 15)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "board_post" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
-    req_body := json.marshal<PostBoardNoteRequest>(arena, PostBoardNoteRequest{
+    req_body := json.marshal<PostBoardNoteRequest>(PostBoardNoteRequest{
       author: json_str(args, "author"),
       topic: json_str(args, "topic"),
       content: json_str(args, "content"),
       files: json_str(args, "files"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding board_post", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/board", base_url, run_id), req_body, 10)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding board_post", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/board", base_url, run_id), req_body, 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "board_read" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
-    body := mcp_http_get(arena, strings.format(arena, "{}/api/runs/{}/board", base_url, run_id), 10)
-    return mcp_tool_text_result(arena, body, false)
+    body := mcp_http_get(strings.format("{}/api/runs/{}/board", base_url, run_id), 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "verify_project" {
     dir := json_str(args, "dir")
     if dir.len == 0 { dir = "." }
-    req_body := json.marshal<ProjectVerifyRequest>(arena, ProjectVerifyRequest{
+    req_body := json.marshal<ProjectVerifyRequest>(ProjectVerifyRequest{
       cwd: dir,
       command: json_str(args, "command"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding verify_project", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/projects/verify", base_url), req_body, 120)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding verify_project", true) }
+    body := mcp_http_post(strings.format("{}/api/projects/verify", base_url), req_body, 120)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "open_pane" {
-    req_body := json.marshal<OpenPaneRequest>(arena, OpenPaneRequest{
+    req_body := json.marshal<OpenPaneRequest>(OpenPaneRequest{
       kind: json_str(args, "kind"),
       workspace: json_str(args, "workspace"),
       dir: json_str(args, "dir"),
       target: json_str(args, "target"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding open_pane", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/ui/open-pane", base_url), req_body, 10)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding open_pane", true) }
+    body := mcp_http_post(strings.format("{}/api/ui/open-pane", base_url), req_body, 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "memory_read" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
-    body := mcp_http_get(arena, strings.format(arena, "{}/api/memory?workspace={}", base_url, ws), 10)
-    return mcp_tool_text_result(arena, body, false)
+    body := mcp_http_get(strings.format("{}/api/memory?workspace={}", base_url, ws), 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "memory_write" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
-    req_body := json.marshal<UpsertProjectMemoryRequest>(arena, UpsertProjectMemoryRequest{
+    req_body := json.marshal<UpsertProjectMemoryRequest>(UpsertProjectMemoryRequest{
       workspace: ws,
       cwd: json_str(args, "cwd"),
       content: json_str(args, "content"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding memory_write", true) }
-    body := mcp_http_put(arena, strings.format(arena, "{}/api/memory", base_url), req_body, 10)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding memory_write", true) }
+    body := mcp_http_put(strings.format("{}/api/memory", base_url), req_body, 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if strings.starts_with(name, "preview_") {
     act := strings.strip_prefix(name, "preview_")
-    req_body := json.marshal<BrowserCommandRequest>(arena, BrowserCommandRequest{
+    req_body := json.marshal<BrowserCommandRequest>(BrowserCommandRequest{
       action: act,
       url: json_str(args, "url"),
       target: json_str(args, "target"),
       value: json_str(args, "value"),
       expression: json_str(args, "expression"),
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding browser request", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/browser/command", base_url), req_body, 30)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding browser request", true) }
+    body := mcp_http_post(strings.format("{}/api/browser/command", base_url), req_body, 30)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "schedule_task" {
     iv: i64 = 60
     iv_v := json.object_get(args, "interval_minutes")
     if iv_v != nil && iv_v.text.len > 0 { iv = parse.value<i64>(iv_v.text) catch 60 }
-    req_body := json.marshal<CreateScheduleRequest>(arena, CreateScheduleRequest{
+    req_body := json.marshal<CreateScheduleRequest>(CreateScheduleRequest{
       name: json_str(args, "name"),
       workflow: "quick",
       prompt: json_str(args, "prompt"),
       provider: json_str(args, "provider"),
       workspace: json_str(args, "workspace"),
       interval_mins: iv,
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding schedule_task", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/schedules", base_url), req_body, 10)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding schedule_task", true) }
+    body := mcp_http_post(strings.format("{}/api/schedules", base_url), req_body, 10)
+    return mcp_tool_text_result(body, false)
   }
 
   if name == "update_tasks" {
     if run_id.len == 0 {
-      return mcp_tool_text_result(arena, "DUET_RUN_ID is not set in this environment.", true)
+      return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
     steps_node := json.object_get(args, "steps")
-    tasks_json := json_value_to_string(arena, steps_node)
-    req_body := json.marshal<UpdateTasksRequest>(arena, UpdateTasksRequest{
+    tasks_json := json_value_to_string(steps_node)
+    req_body := json.marshal<UpdateTasksRequest>(UpdateTasksRequest{
       tasks_json: tasks_json,
-    }) catch { return mcp_tool_text_result(arena, "Failed encoding update_tasks", true) }
-    body := mcp_http_post(arena, strings.format(arena, "{}/api/runs/{}/tasks", base_url, run_id), req_body, 10)
-    return mcp_tool_text_result(arena, body, false)
+    }) catch { return mcp_tool_text_result("Failed encoding update_tasks", true) }
+    body := mcp_http_post(strings.format("{}/api/runs/{}/tasks", base_url, run_id), req_body, 10)
+    return mcp_tool_text_result(body, false)
   }
 
-  return mcp_tool_text_result(arena, strings.format(arena, "Unknown Duet MCP tool: {}", name), true)
+  return mcp_tool_text_result(strings.format("Unknown Duet MCP tool: {}", name), true)
 }
 
-fn cmd_mcp_server(arena: *mem.Arena) i32 {
-  base_url := trim_trailing_slash(process.environment_or(arena, "DUET_URL", "http://127.0.0.1:4321"))
-  run_id := process.environment_or(arena, "DUET_RUN_ID", "")
-  line_arena := mem.arena_alloc(0)
-  defer mem.arena_release(line_arena)
+fn cmd_mcp_server() i32 in region {
+  base_url := trim_trailing_slash(process.environment_or("DUET_URL", "http://127.0.0.1:4321"))
+  run_id := process.environment_or("DUET_RUN_ID", "")
 
   for {
-    mem.arena_reset(line_arena)
-    line := console.read_line(line_arena) catch {
-      break
-    }
-    if line.len == 0 { break }
-    trimmed := strings.trim(line)
-    if trimmed.len == 0 { continue }
-
-    req := json.parse(line_arena, trimmed) catch { continue }
-    method := json_str(req, "method")
-    id_node := json.object_get(req, "id")
-    has_id := id_node != nil && id_node.kind != .Missing
-    id_json: str = "null"
-    if has_id {
-      id_json = json_value_to_string(line_arena, id_node)
-    }
-
-    if method == "initialize" {
-      if has_id {
-        mcp_send_result(
-          line_arena,
-          id_json,
-          `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duet","version":"1.0.0"}}`,
-        )
+    region {
+      line := console.read_line() catch {
+        break
       }
-      continue
-    }
-    if method == "notifications/initialized" || strings.starts_with(method, "notifications/") {
-      continue
-    }
-    if method == "ping" {
-      if has_id { mcp_send_result(line_arena, id_json, `{}`) }
-      continue
-    }
-    if method == "tools/list" {
-      if has_id { mcp_send_result(line_arena, id_json, mcp_tools_manifest(line_arena)) }
-      continue
-    }
-    if method == "tools/call" {
-      params := json.object_get(req, "params")
-      tname := json_str(params, "name")
-      targs := json.object_get(params, "arguments")
-      res := mcp_handle_tool_call(line_arena, base_url, run_id, tname, targs)
-      if has_id { mcp_send_result(line_arena, id_json, res) }
-      continue
-    }
-    if has_id {
-      mcp_send_error(line_arena, id_json, -32601, strings.format(line_arena, "Method not found: {}", method))
+      if line.len == 0 { break }
+      trimmed := strings.trim(line)
+      if trimmed.len == 0 { continue }
+
+      req := json.parse(trimmed) catch { continue }
+      method := json_str(req, "method")
+      id_node := json.object_get(req, "id")
+      has_id := id_node != nil && id_node.kind != .Missing
+      id_json: str = "null"
+      if has_id {
+        id_json = json_value_to_string(id_node)
+      }
+
+      if method == "initialize" {
+        if has_id {
+          mcp_send_result(
+            id_json,
+            `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duet","version":"1.0.0"}}`,
+          )
+        }
+        continue
+      }
+      if method == "notifications/initialized" || strings.starts_with(method, "notifications/") {
+        continue
+      }
+      if method == "ping" {
+        if has_id { mcp_send_result(id_json, `{}`) }
+        continue
+      }
+      if method == "tools/list" {
+        if has_id { mcp_send_result(id_json, mcp_tools_manifest()) }
+        continue
+      }
+      if method == "tools/call" {
+        params := json.object_get(req, "params")
+        tname := json_str(params, "name")
+        targs := json.object_get(params, "arguments")
+        res := mcp_handle_tool_call(base_url, run_id, tname, targs)
+        if has_id { mcp_send_result(id_json, res) }
+        continue
+      }
+      if has_id {
+        mcp_send_error(id_json, -32601, strings.format("Method not found: {}", method))
+      }
     }
   }
   return 0
