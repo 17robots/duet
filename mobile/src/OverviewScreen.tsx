@@ -1,8 +1,7 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Animated,
-  Easing,
   PanResponder,
   Pressable,
   RefreshControl,
@@ -25,6 +24,8 @@ interface OverviewScreenProps {
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
   onMoveRunToWorkspace: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onClose: () => void;
+  onPinchOutProgress?: (progress: number) => void;
+  onPinchOutEnd?: (commit: boolean, velocity: number) => void;
 }
 
 function cleanSnippet(raw: string): string {
@@ -44,7 +45,7 @@ interface DragState {
 const GHOST_W = 216;
 const GHOST_H = 74;
 
-export function OverviewScreen({
+export const OverviewScreen = memo(function OverviewScreen({
   workspaces,
   runs,
   activeRunId,
@@ -55,6 +56,8 @@ export function OverviewScreen({
   onOpenToolForWorkspace,
   onMoveRunToWorkspace,
   onClose,
+  onPinchOutProgress,
+  onPinchOutEnd,
 }: OverviewScreenProps) {
   const { theme } = useTheme();
   const activeRuns = runs.filter((r) => !r.archived && r.thread_kind !== "subagent");
@@ -88,13 +91,19 @@ export function OverviewScreen({
 
   const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const dragScale = useRef(new Animated.Value(1)).current;
-  const overviewScale = useRef(new Animated.Value(1)).current;
   const pinchOutStartRef = useRef<number | null>(null);
   const pinchOutActiveRef = useRef(false);
   const pinchOutDeltaRef = useRef(0);
+  const pinchOutProgressRef = useRef(1);
+  const pinchOutLastTimeRef = useRef(0);
+  const pinchOutVelRef = useRef(0);
   const pinchOutDetentRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPinchOutProgressRef = useRef(onPinchOutProgress);
+  onPinchOutProgressRef.current = onPinchOutProgress;
+  const onPinchOutEndRef = useRef(onPinchOutEnd);
+  onPinchOutEndRef.current = onPinchOutEnd;
 
   const clearPendingHold = useCallback(() => {
     if (pendingTimerRef.current) {
@@ -273,6 +282,9 @@ export function OverviewScreen({
           clearPendingHold();
           pinchOutStartRef.current = d;
           pinchOutDeltaRef.current = 0;
+          pinchOutProgressRef.current = 1;
+          pinchOutLastTimeRef.current = Date.now();
+          pinchOutVelRef.current = 0;
           pinchOutDetentRef.current = false;
           pinchOutActiveRef.current = true;
           return true;
@@ -291,6 +303,9 @@ export function OverviewScreen({
             clearPendingHold();
             pinchOutStartRef.current = d;
             pinchOutDeltaRef.current = 0;
+            pinchOutProgressRef.current = 1;
+            pinchOutLastTimeRef.current = Date.now();
+            pinchOutVelRef.current = 0;
             pinchOutDetentRef.current = false;
             pinchOutActiveRef.current = true;
           }
@@ -324,13 +339,21 @@ export function OverviewScreen({
             );
             const dd = Math.max(0, d - pinchOutStartRef.current);
             pinchOutDeltaRef.current = dd;
-            const p = Math.min(1, dd / 140);
-            const sc = 1 + 0.14 * (1 - Math.pow(1 - p, 1.45));
-            overviewScale.setValue(sc);
-            if (dd >= 28 && !pinchOutDetentRef.current) {
+            // Drive unified overviewProgress 1.0 -> 0.25 continuously 1:1 with finger spread
+            const raw = Math.min(1, dd / 155);
+            const nextProgress = 1 - 0.75 * (1 - Math.pow(1 - raw, 1.3));
+            const now = Date.now();
+            const dt = Math.max(8, now - pinchOutLastTimeRef.current) / 1000;
+            const instVel = (nextProgress - pinchOutProgressRef.current) / dt;
+            pinchOutVelRef.current = pinchOutVelRef.current * 0.45 + instVel * 0.55;
+            pinchOutLastTimeRef.current = now;
+            pinchOutProgressRef.current = nextProgress;
+            onPinchOutProgressRef.current?.(nextProgress);
+            const ready = dd >= 26 || nextProgress <= 0.8;
+            if (ready && !pinchOutDetentRef.current) {
               pinchOutDetentRef.current = true;
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            } else if (dd < 28) {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            } else if (!ready) {
               pinchOutDetentRef.current = false;
             }
           }
@@ -341,28 +364,19 @@ export function OverviewScreen({
       },
       onPanResponderRelease: () => {
         if (pinchOutActiveRef.current) {
-          const shouldZoomIn = pinchOutDeltaRef.current >= 26;
+          const dd = pinchOutDeltaRef.current;
+          const vel = pinchOutVelRef.current;
+          const shouldZoomIn = dd >= 24 || (dd >= 10 && vel < -0.55);
           pinchOutActiveRef.current = false;
           pinchOutStartRef.current = null;
           pinchOutDeltaRef.current = 0;
+          pinchOutProgressRef.current = 1;
+          pinchOutVelRef.current = 0;
           pinchOutDetentRef.current = false;
-          if (shouldZoomIn) {
-            Animated.timing(overviewScale, {
-              toValue: 1.06,
-              duration: 70,
-              easing: Easing.out(Easing.cubic),
-              useNativeDriver: true,
-            }).start(() => {
-              overviewScale.setValue(1);
-              onCloseRef.current();
-            });
-          } else {
-            Animated.spring(overviewScale, {
-              toValue: 1,
-              useNativeDriver: true,
-              damping: 26,
-              stiffness: 340,
-            }).start();
+          if (onPinchOutEndRef.current) {
+            onPinchOutEndRef.current(shouldZoomIn, vel);
+          } else if (shouldZoomIn) {
+            onCloseRef.current();
           }
           return;
         }
@@ -373,13 +387,10 @@ export function OverviewScreen({
           pinchOutActiveRef.current = false;
           pinchOutStartRef.current = null;
           pinchOutDeltaRef.current = 0;
+          pinchOutProgressRef.current = 1;
+          pinchOutVelRef.current = 0;
           pinchOutDetentRef.current = false;
-          Animated.spring(overviewScale, {
-            toValue: 1,
-            useNativeDriver: true,
-            damping: 22,
-            stiffness: 300,
-          }).start();
+          onPinchOutEndRef.current?.(false, 0);
           return;
         }
         endDrag(false);
@@ -388,11 +399,11 @@ export function OverviewScreen({
   ).current;
 
   return (
-    <Animated.View
+    <View
       ref={rootRef}
       style={[
         styles.wrap,
-        { backgroundColor: theme.bg, transform: [{ scale: overviewScale }] },
+        { backgroundColor: theme.bg },
       ]}
       onLayout={() => {
         rootRef.current?.measureInWindow((x, y, width, height) => {
@@ -690,9 +701,9 @@ export function OverviewScreen({
           </View>
         </Animated.View>
       )}
-    </Animated.View>
+    </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, position: "relative" },

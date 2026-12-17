@@ -103,6 +103,7 @@ interface ThreadScreenProps {
   onDragDrawerProgress?: (progress: number) => void;
   onDragDrawerEnd?: (open: boolean) => void;
   drawerWidth?: number;
+  scrollLocked?: boolean;
   onStartNewThread: (payload: {
     workspace: string;
     workflow?: string;
@@ -596,7 +597,7 @@ const TurnRow = memo(function TurnRow({
                     onPreviewImage={onPreviewImage}
                   />
                 ) : (
-                  <Text selectable style={[styles.userText, { color: theme.text }]}>
+                  <Text style={[styles.userText, { color: theme.text }]}>
                     {parsedUser.text}
                   </Text>
                 )}
@@ -814,7 +815,7 @@ const TurnRow = memo(function TurnRow({
       {/* Step Error + Retry */}
       {step.error ? (
         <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
-          <Text selectable style={[styles.stepErrTxt, { color: theme.err }]}>
+          <Text style={[styles.stepErrTxt, { color: theme.err }]}>
             {step.error}
           </Text>
           <Pressable
@@ -1077,6 +1078,7 @@ export function ThreadScreen({
   onDragDrawerProgress,
   onDragDrawerEnd,
   drawerWidth = 300,
+  scrollLocked = false,
   onStartNewThread,
   onStartSideChat,
   onClearDraftParent,
@@ -1318,6 +1320,8 @@ export function ThreadScreen({
   wsColumnsRef.current = wsColumns;
   const runIdRef = useRef(run?.id ?? null);
   runIdRef.current = run?.id ?? null;
+  const scrollLockedRef = useRef(scrollLocked);
+  scrollLockedRef.current = scrollLocked;
 
   const headerPan = useRef(
     PanResponder.create({
@@ -1417,7 +1421,7 @@ export function ThreadScreen({
   const edgePan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gs) => {
-        if (isHorizontalSwipeLocked()) return false;
+        if (scrollLockedRef.current || isHorizontalSwipeLocked()) return false;
         const absX = Math.abs(gs.dx);
         const absY = Math.abs(gs.dy);
         const fromLeftEdge = gs.x0 < 36 && gs.dx > 12;
@@ -2495,6 +2499,7 @@ export function ThreadScreen({
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={styles.blankContent}
+          scrollEnabled={!scrollLocked}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="interactive"
         >
@@ -2606,6 +2611,7 @@ export function ThreadScreen({
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
+        scrollEnabled={!scrollLocked}
         scrollEventThrottle={48}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
@@ -2824,7 +2830,6 @@ export function ThreadScreen({
                       )}
                       {lastOut ? (
                         <Text
-                          selectable
                           style={[styles.subOutput, { color: theme.textSoft }]}
                           numberOfLines={10}
                         >

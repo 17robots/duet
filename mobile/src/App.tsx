@@ -6,7 +6,6 @@ import {
   Animated,
   AppState,
   Dimensions,
-  Easing,
   Keyboard,
   Modal,
   PanResponder,
@@ -50,6 +49,9 @@ import {
 type ToolId = "files" | "diff" | "screen" | "terminal";
 
 const DRAWER_WIDTH = Math.min(320, Math.round(Dimensions.get("window").width * 0.84));
+const DECK_ROW_H = 54;
+const DECK_ROW_GAP = 6;
+const DECK_ROW_PITCH = DECK_ROW_H + DECK_ROW_GAP;
 
 function formatAgo(ms: number): string {
   if (!ms || ms <= 0) return "";
@@ -81,6 +83,7 @@ function DuetMobileInner() {
   // Chat-first state: null openRunId = full-screen blank New Chat ready to type
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const [overviewMounted, setOverviewMounted] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
@@ -92,17 +95,62 @@ function DuetMobileInner() {
   const drawerAnim = useRef(new Animated.Value(0)).current;
   const stageSlideX = useRef(new Animated.Value(0)).current;
   const stageSlideY = useRef(new Animated.Value(0)).current;
-  const stageScale = useRef(new Animated.Value(1)).current;
-  const stageOpacity = useRef(new Animated.Value(1)).current;
-  const overviewAnim = useRef(new Animated.Value(0)).current;
+  const stageHoldScale = useRef(new Animated.Value(1)).current;
+  // Unified 0..1 continuous cross-zoom progress (0 = Thread Stage, 1 = Workspace Overview)
+  const overviewProgress = useRef(new Animated.Value(0)).current;
   const wsDeckAnim = useRef(new Animated.Value(0)).current;
-  const [gesturePreview, setGesturePreview] = useState<{ text: string; ready: boolean } | null>(null);
+  const deckIndicatorY = useRef(new Animated.Value(0)).current;
+  const wsDeckScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [wsDeckOpen, setWsDeckOpen] = useState(false);
   const [wsDeckHover, setWsDeckHover] = useState<string | null>(null);
   const [wsDeckPinned, setWsDeckPinned] = useState(false);
   const keyboardOpenRef = useRef(false);
   const overviewOpenRef = useRef(false);
   overviewOpenRef.current = overviewOpen;
+
+  const stageZoomScale = useMemo(
+    () =>
+      overviewProgress.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1, 0.78],
+        extrapolate: "clamp",
+      }),
+    [overviewProgress],
+  );
+  const stageZoomOpacity = useMemo(
+    () =>
+      overviewProgress.interpolate({
+        inputRange: [0, 0.85, 1],
+        outputRange: [1, 0.14, 0],
+        extrapolate: "clamp",
+      }),
+    [overviewProgress],
+  );
+  const overviewLayerScale = useMemo(
+    () =>
+      overviewProgress.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1.14, 1],
+        extrapolate: "clamp",
+      }),
+    [overviewProgress],
+  );
+  const overviewLayerOpacity = useMemo(
+    () =>
+      overviewProgress.interpolate({
+        inputRange: [0, 0.05, 0.85, 1],
+        outputRange: [0, 0.06, 0.94, 1],
+        extrapolate: "clamp",
+      }),
+    [overviewProgress],
+  );
+
+  // Pre-warm OverviewScreen shortly after connecting so first pinch-in has zero mount hitch
+  useEffect(() => {
+    if (!activeHostId || overviewMounted) return;
+    const t = setTimeout(() => setOverviewMounted(true), 380);
+    return () => clearTimeout(t);
+  }, [activeHostId, overviewMounted]);
 
   useEffect(() => {
     const s1 = Keyboard.addListener("keyboardDidShow", () => {
@@ -118,61 +166,65 @@ function DuetMobileInner() {
   }, []);
 
   const openOverviewAnimated = useCallback(
-    (fromPinch = false) => {
+    (velocity = 0) => {
+      setOverviewMounted(true);
       setOverviewOpen(true);
-      overviewAnim.setValue(fromPinch ? 0.18 : 0);
-      Animated.parallel([
-        Animated.timing(stageScale, {
-          toValue: 0.84,
-          duration: 185,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.timing(stageOpacity, {
-          toValue: 0,
-          duration: 165,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.spring(overviewAnim, {
-          toValue: 1,
-          useNativeDriver: true,
-          damping: 26,
-          stiffness: 270,
-          mass: 0.72,
-        }),
-      ]).start();
+      overviewProgress.stopAnimation();
+      Animated.spring(overviewProgress, {
+        toValue: 1,
+        velocity: Math.max(0, Math.min(6, velocity)),
+        useNativeDriver: true,
+        damping: 28,
+        stiffness: 270,
+        mass: 0.72,
+      }).start();
     },
-    [overviewAnim, stageOpacity, stageScale],
+    [overviewProgress],
   );
 
-  const closeOverviewAnimated = useCallback(() => {
-    stageScale.setValue(0.9);
-    stageOpacity.setValue(0.25);
-    Animated.parallel([
-      Animated.timing(overviewAnim, {
+  const closeOverviewAnimated = useCallback(
+    (velocity = 0) => {
+      setOverviewOpen(false);
+      overviewProgress.stopAnimation();
+      Animated.spring(overviewProgress, {
         toValue: 0,
-        duration: 165,
-        easing: Easing.out(Easing.cubic),
+        velocity: Math.min(0, Math.max(-6, velocity)),
         useNativeDriver: true,
-      }),
-      Animated.spring(stageScale, {
-        toValue: 1,
-        useNativeDriver: true,
-        damping: 26,
-        stiffness: 320,
-        mass: 0.65,
-      }),
-      Animated.timing(stageOpacity, {
-        toValue: 1,
-        duration: 155,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }),
-    ]).start(({ finished }) => {
-      if (finished) setOverviewOpen(false);
-    });
-  }, [overviewAnim, stageOpacity, stageScale]);
+        damping: 28,
+        stiffness: 290,
+        mass: 0.68,
+      }).start();
+    },
+    [overviewProgress],
+  );
+
+  const handleOverviewPinchOutProgress = useCallback(
+    (progress: number) => {
+      overviewProgress.stopAnimation();
+      overviewProgress.setValue(Math.max(0, Math.min(1, progress)));
+    },
+    [overviewProgress],
+  );
+
+  const handleOverviewPinchOutEnd = useCallback(
+    (commit: boolean, velocity: number) => {
+      if (commit) {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        closeOverviewAnimated(velocity);
+      } else {
+        overviewProgress.stopAnimation();
+        Animated.spring(overviewProgress, {
+          toValue: 1,
+          velocity: Math.max(0, Math.min(4, velocity)),
+          useNativeDriver: true,
+          damping: 26,
+          stiffness: 300,
+          mass: 0.7,
+        }).start();
+      }
+    },
+    [closeOverviewAnimated, overviewProgress],
+  );
 
   const triggerStageSlide = (axis: "x" | "y", fromPx: number) => {
     const val = axis === "x" ? stageSlideX : stageSlideY;
@@ -508,17 +560,21 @@ function DuetMobileInner() {
     }),
   ).current;
 
-  // Tight Stage Gestures (1-Finger Hold Workspace Switcher + 60fps Pinch-to-Overview):
-  // 1) 1-Finger Hold (~340ms, anywhere on stage outside header/composer) -> pops open Floating Workspace Deck;
-  //    slide that same finger up/down to scrub workspaces with haptic ticks, release to switch (or lift to pin for 1-tap).
-  // 2) 2-Finger Pinch-in (zoom out) -> GPU-driven smooth scale+fade morph into Workspace Overview (zero per-frame re-renders).
+  // Tight Stage Gestures (1-Finger Hold Workspace Switcher + Continuous 60fps Pinch-to-Overview):
+  // 1) 1-Finger Hold (~270ms, anywhere on stage outside header/composer) -> pops open Floating Workspace Deck
+  //    with subtle Haptic Touch press-in scale and spring-gliding highlight bar; slide that same finger up/down
+  //    to scrub workspaces with haptic ticks, release to switch (or lift to pin for 1-tap).
+  // 2) 2-Finger Pinch-in (zoom out) -> real-time continuous 1:1 cross-zoom morph into pre-warmed Workspace Overview
+  //    with velocity-carrying spring settle and zero per-frame re-renders.
   const multiModeRef = useRef<"none" | "pending" | "pinch" | "ws_scrub">("none");
   const multiStartDistRef = useRef<number | null>(null);
   const multiStartMidYRef = useRef<number | null>(null);
   const multiLastMidYRef = useRef<number>(0);
   const multiScrubAnchorYRef = useRef<number>(0);
   const multiLastDistDeltaRef = useRef(0);
-  const multiLastScaleRef = useRef(1);
+  const multiLastProgressRef = useRef(0);
+  const multiLastPinchTimeRef = useRef(0);
+  const multiPinchVelRef = useRef(0);
   const multiDetentRef = useRef(false);
   const multiStartWsIdxRef = useRef(0);
   const multiHoverWsRef = useRef<string | null>(null);
@@ -528,9 +584,8 @@ function DuetMobileInner() {
   const singleHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const singleHoldStartRef = useRef<{ x: number; y: number } | null>(null);
   const singlePanCapturedRef = useRef(false);
-  const previewReadyShownRef = useRef<boolean | null>(null);
   const selectWorkspaceDirectRef = useRef<(targetWs: string, dirHint?: -1 | 1) => void>(() => {});
-  const openOverviewRef = useRef<(fromPinch?: boolean) => void>(() => {});
+  const openOverviewRef = useRef<(velocity?: number) => void>(() => {});
   openOverviewRef.current = openOverviewAnimated;
   const activeStripWsRef = useRef("home");
   const drawerOpenRef = useRef(false);
@@ -558,14 +613,44 @@ function DuetMobileInner() {
     wsDeckPinnedRef.current = false;
     setWsDeckHover(null);
     multiHoverWsRef.current = null;
-    Animated.timing(wsDeckAnim, {
-      toValue: 0,
-      duration: 120,
-      useNativeDriver: true,
-    }).start(() => {
+    Animated.parallel([
+      Animated.timing(wsDeckAnim, {
+        toValue: 0,
+        duration: 130,
+        useNativeDriver: true,
+      }),
+      Animated.spring(stageHoldScale, {
+        toValue: 1,
+        useNativeDriver: true,
+        damping: 26,
+        stiffness: 340,
+        mass: 0.65,
+      }),
+    ]).start(() => {
       setWsDeckOpen(false);
     });
-  }, [wsDeckAnim]);
+  }, [wsDeckAnim, stageHoldScale]);
+
+  const moveDeckIndicator = (idx: number, animated: boolean) => {
+    const targetY = Math.max(0, idx) * DECK_ROW_PITCH;
+    if (animated) {
+      Animated.spring(deckIndicatorY, {
+        toValue: targetY,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 430,
+        mass: 0.48,
+      }).start();
+    } else {
+      deckIndicatorY.setValue(targetY);
+    }
+    if (workspacesRef.current.length > 5) {
+      wsDeckScrollRef.current?.scrollTo({
+        y: Math.max(0, targetY - DECK_ROW_PITCH * 1.5),
+        animated,
+      });
+    }
+  };
 
   const enterWsScrub = (anchorY: number, fromHold: boolean) => {
     if (workspacesRef.current.length < 2) return;
@@ -582,19 +667,30 @@ function DuetMobileInner() {
     setWsDeckHover(curWs);
     setWsDeckPinned(false);
     setWsDeckOpen(true);
+    moveDeckIndicator(curIdx, false);
     wsDeckAnim.setValue(0);
-    Animated.spring(wsDeckAnim, {
-      toValue: 1,
-      useNativeDriver: true,
-      damping: 22,
-      stiffness: 360,
-      mass: 0.65,
-    }).start();
+    Animated.parallel([
+      Animated.spring(wsDeckAnim, {
+        toValue: 1,
+        useNativeDriver: true,
+        damping: 22,
+        stiffness: 380,
+        mass: 0.6,
+      }),
+      Animated.spring(stageHoldScale, {
+        toValue: 0.955,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 320,
+        mass: 0.65,
+      }),
+    ]).start();
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
   };
 
   const beginTwoFinger = (touches: ReadonlyArray<{ pageX: number; pageY: number }>) => {
     clearSingleHoldTimer();
+    setOverviewMounted(true);
     const t0 = touches[0];
     const t1 = touches[1];
     const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
@@ -604,18 +700,19 @@ function DuetMobileInner() {
     multiStartMidYRef.current = midY;
     multiLastMidYRef.current = midY;
     multiLastDistDeltaRef.current = 0;
-    multiLastScaleRef.current = 1;
+    multiLastProgressRef.current = 0;
+    multiLastPinchTimeRef.current = Date.now();
+    multiPinchVelRef.current = 0;
     multiDetentRef.current = false;
     multiMovedDuringScrubRef.current = false;
     multiOpenedByHoldRef.current = false;
-    previewReadyShownRef.current = null;
     clearMultiHoldTimer();
     if (workspacesRef.current.length >= 2) {
       multiHoldTimerRef.current = setTimeout(() => {
         if (multiModeRef.current === "pending") {
           enterWsScrub(multiLastMidYRef.current, true);
         }
-      }, 190);
+      }, 175);
     }
   };
 
@@ -623,42 +720,54 @@ function DuetMobileInner() {
     clearMultiHoldTimer();
     clearSingleHoldTimer();
     singlePanCapturedRef.current = false;
+    const prevMode = multiModeRef.current;
     multiModeRef.current = "none";
     multiStartDistRef.current = null;
     multiStartMidYRef.current = null;
     multiLastDistDeltaRef.current = 0;
-    multiLastScaleRef.current = 1;
+    multiLastProgressRef.current = 0;
+    multiPinchVelRef.current = 0;
     multiDetentRef.current = false;
-    previewReadyShownRef.current = null;
-    setGesturePreview(null);
     if (!keepDeckOpen) {
       closeWsDeck();
     }
     if (animateBack) {
-      Animated.parallel([
-        Animated.spring(stageScale, {
-          toValue: 1,
-          useNativeDriver: true,
-          damping: 26,
-          stiffness: 340,
-        }),
-        Animated.timing(stageOpacity, {
-          toValue: 1,
-          duration: 140,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
+      const anims: Animated.CompositeAnimation[] = [
         Animated.spring(stageSlideY, {
           toValue: 0,
           useNativeDriver: true,
           damping: 26,
           stiffness: 360,
         }),
-      ]).start();
+      ];
+      if (prevMode === "pinch") {
+        overviewProgress.stopAnimation();
+        anims.push(
+          Animated.spring(overviewProgress, {
+            toValue: 0,
+            useNativeDriver: true,
+            damping: 26,
+            stiffness: 340,
+            mass: 0.7,
+          }),
+        );
+      }
+      if (!keepDeckOpen) {
+        anims.push(
+          Animated.spring(stageHoldScale, {
+            toValue: 1,
+            useNativeDriver: true,
+            damping: 26,
+            stiffness: 340,
+          }),
+        );
+      }
+      Animated.parallel(anims).start();
     } else {
-      stageScale.setValue(1);
-      stageOpacity.setValue(1);
       stageSlideY.setValue(0);
+      if (!keepDeckOpen) {
+        stageHoldScale.setValue(1);
+      }
     }
   };
 
@@ -675,7 +784,7 @@ function DuetMobileInner() {
     const t = touches[0];
     const winH = Dimensions.get("window").height;
     // Keep top header buttons and bottom composer/input area free for normal controls & cursor dragging
-    if (t.pageY < 60 || t.pageY > winH - 120) return;
+    if (t.pageY < 58 || t.pageY > winH - 116) return;
     clearSingleHoldTimer();
     singlePanCapturedRef.current = false;
     singleHoldStartRef.current = { x: t.pageX, y: t.pageY };
@@ -684,7 +793,7 @@ function DuetMobileInner() {
       if (singleHoldStartRef.current && multiModeRef.current === "none" && !drawerOpenRef.current && !overviewOpenRef.current) {
         enterWsScrub(anchorY, true);
       }
-    }, 340);
+    }, 270);
   };
 
   const handleStageTouchMove = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
@@ -695,7 +804,7 @@ function DuetMobileInner() {
       clearSingleHoldTimer();
       return;
     }
-    if (Math.hypot(touches[0].pageX - start.x, touches[0].pageY - start.y) > 10) {
+    if (Math.hypot(touches[0].pageX - start.x, touches[0].pageY - start.y) > 12) {
       clearSingleHoldTimer();
     }
   };
@@ -749,14 +858,14 @@ function DuetMobileInner() {
               ? (touches[0].pageY + touches[1].pageY) / 2
               : touches[0].pageY;
           const scrubDy = midY - multiScrubAnchorYRef.current;
-          const visualDy = Math.max(-34, Math.min(34, scrubDy * 0.24));
+          const visualDy = Math.max(-24, Math.min(24, scrubDy * 0.16));
           stageSlideY.setValue(visualDy);
           const list = workspacesRef.current;
           if (list.length >= 2) {
             const rawSteps =
-              Math.abs(scrubDy) < 18
+              Math.abs(scrubDy) < 12
                 ? 0
-                : Math.sign(scrubDy) * Math.floor((Math.abs(scrubDy) - 18) / 36 + 1);
+                : Math.sign(scrubDy) * Math.floor((Math.abs(scrubDy) - 12) / 30 + 1);
             const nextIdx = Math.max(
               0,
               Math.min(list.length - 1, multiStartWsIdxRef.current + rawSteps),
@@ -766,6 +875,7 @@ function DuetMobileInner() {
               multiHoverWsRef.current = nextWs;
               multiMovedDuringScrubRef.current = true;
               setWsDeckHover(nextWs);
+              moveDeckIndicator(nextIdx, true);
               void Haptics.selectionAsync();
             }
           }
@@ -787,11 +897,13 @@ function DuetMobileInner() {
         const midDy = midY - multiStartMidYRef.current;
 
         if (multiModeRef.current === "pending") {
-          if (dd <= -10 && Math.abs(dd) > Math.abs(midDy) * 0.72) {
+          if (dd <= -9 && Math.abs(dd) > Math.abs(midDy) * 0.7) {
             clearMultiHoldTimer();
             multiModeRef.current = "pinch";
-            previewReadyShownRef.current = false;
-            setGesturePreview({ text: "Pinch in for Overview", ready: false });
+            multiLastPinchTimeRef.current = Date.now();
+            multiLastProgressRef.current = 0;
+            multiPinchVelRef.current = 0;
+            overviewProgress.stopAnimation();
           } else if (
             workspacesRef.current.length >= 2 &&
             Math.abs(midDy) >= 16 &&
@@ -803,47 +915,47 @@ function DuetMobileInner() {
         }
 
         if (multiModeRef.current === "pinch") {
-          // Smooth rubber-banded scale curve driven 100% on GPU native driver (zero React re-renders per frame)
-          const progress = Math.max(0, Math.min(1, -dd / 155));
-          const easedScale = 1 - 0.28 * (1 - Math.pow(1 - progress, 1.45));
+          // Real-time continuous 0 -> 0.72 cross-zoom morph driven 100% on GPU native driver (zero React re-renders)
+          const raw = Math.max(0, Math.min(1, -dd / 160));
+          const progress = 0.74 * (1 - Math.pow(1 - raw, 1.32));
+          const now = Date.now();
+          const dt = Math.max(8, now - multiLastPinchTimeRef.current) / 1000;
+          const instVel = (progress - multiLastProgressRef.current) / dt;
+          multiPinchVelRef.current = multiPinchVelRef.current * 0.45 + instVel * 0.55;
+          multiLastPinchTimeRef.current = now;
           multiLastDistDeltaRef.current = dd;
-          multiLastScaleRef.current = easedScale;
-          stageScale.setValue(easedScale);
-          stageOpacity.setValue(1 - progress * 0.18);
-          const ready = dd <= -30 || easedScale <= 0.85;
+          multiLastProgressRef.current = progress;
+          overviewProgress.setValue(progress);
+          const ready = dd <= -26 || progress >= 0.2;
           if (ready && !multiDetentRef.current) {
             multiDetentRef.current = true;
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
           } else if (!ready) {
             multiDetentRef.current = false;
-          }
-          if (previewReadyShownRef.current !== ready) {
-            previewReadyShownRef.current = ready;
-            setGesturePreview({
-              text: ready ? "Release for Overview" : "Pinch in for Overview",
-              ready,
-            });
           }
         }
       },
       onPanResponderRelease: () => {
         const mode = multiModeRef.current;
         const dd = multiLastDistDeltaRef.current;
-        const sc = multiLastScaleRef.current;
+        const p = multiLastProgressRef.current;
+        const vel = multiPinchVelRef.current;
         const targetWs = multiHoverWsRef.current;
         const fromHold = multiOpenedByHoldRef.current;
         const movedScrub = multiMovedDuringScrubRef.current;
 
-        if (mode === "pinch" && (dd <= -26 || sc <= 0.86)) {
+        if (mode === "pinch" && (dd <= -24 || p >= 0.18 || (dd <= -10 && vel > 0.55))) {
           clearMultiHoldTimer();
           clearSingleHoldTimer();
           multiModeRef.current = "none";
           multiStartDistRef.current = null;
           multiStartMidYRef.current = null;
-          previewReadyShownRef.current = null;
-          setGesturePreview(null);
+          multiLastDistDeltaRef.current = 0;
+          multiLastProgressRef.current = 0;
+          multiPinchVelRef.current = 0;
+          multiDetentRef.current = false;
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          openOverviewRef.current(true);
+          openOverviewRef.current(vel);
           return;
         }
 
@@ -2180,14 +2292,24 @@ function DuetMobileInner() {
     >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Main Stage (stays mounted underneath Overview for silky 60fps cross-zoom) */}
+      {/* Main Stage (stays mounted underneath Overview for continuous 60fps interactive cross-zoom) */}
       <View
-        style={[styles.safe, { backgroundColor: "#000" }]}
+        style={[styles.safe, { backgroundColor: theme.bg }]}
         onTouchStart={handleStageTouchStart}
         onTouchMove={handleStageTouchMove}
         onTouchEnd={handleStageTouchEnd}
         onTouchCancel={handleStageTouchEnd}
         {...multiTouchPan.panHandlers}
+      >
+      <Animated.View
+        style={[
+          styles.safe,
+          {
+            opacity: stageZoomOpacity,
+            transform: [{ scale: stageZoomScale }],
+          },
+        ]}
+        pointerEvents={wsDeckOpen ? "none" : "auto"}
       >
       {activeTool ? (
         <Animated.View
@@ -2197,8 +2319,7 @@ function DuetMobileInner() {
               backgroundColor: theme.bg,
               borderRadius: 16,
               overflow: "hidden",
-              opacity: stageOpacity,
-              transform: [{ translateY: stageSlideY }, { scale: stageScale }],
+              transform: [{ translateY: stageSlideY }, { scale: stageHoldScale }],
             },
           ]}
           {...toolBackPan.panHandlers}
@@ -2302,8 +2423,7 @@ function DuetMobileInner() {
               backgroundColor: theme.bg,
               borderRadius: 16,
               overflow: "hidden",
-              opacity: stageOpacity,
-              transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageScale }],
+              transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageHoldScale }],
             },
           ]}
         >
@@ -2333,6 +2453,7 @@ function DuetMobileInner() {
           onDragDrawerProgress={updateDrawerDrag}
           onDragDrawerEnd={finishDrawerDrag}
           drawerWidth={DRAWER_WIDTH}
+          scrollLocked={wsDeckOpen}
           onStartNewThread={startNewThread}
           onStartSideChat={(parentRun) => startBlankChat(parentRun.workspace, parentRun)}
           onClearDraftParent={() => setDraftParentRun(null)}
@@ -2340,7 +2461,7 @@ function DuetMobileInner() {
           onVerifyRace={(gid) => void handleVerifyRace(gid)}
           onAdoptRaceWinner={(gid, wid) => void handleAdoptRaceWinner(gid, wid)}
           onOpenDrawer={openDrawer}
-          onOpenOverview={() => openOverviewAnimated(false)}
+          onOpenOverview={() => openOverviewAnimated(0)}
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
           onOpenDiff={() => setActiveTool("diff")}
@@ -2366,25 +2487,20 @@ function DuetMobileInner() {
         />
         </Animated.View>
       )}
+      </Animated.View>
       </View>
 
-      {/* Smooth Cross-Zoom Workspace Overview Overlay */}
-      {overviewOpen && (
+      {/* Continuous Real-Time Cross-Zoom Workspace Overview Overlay (pre-warmed for zero mount hitch) */}
+      {(overviewMounted || overviewOpen) && (
         <Animated.View
+          pointerEvents={overviewOpen ? "auto" : "none"}
           style={[
             StyleSheet.absoluteFill,
             {
               zIndex: 25,
               backgroundColor: theme.bg,
-              opacity: overviewAnim,
-              transform: [
-                {
-                  scale: overviewAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [1.08, 1],
-                  }),
-                },
-              ],
+              opacity: overviewLayerOpacity,
+              transform: [{ scale: overviewLayerScale }],
             },
           ]}
         >
@@ -2400,25 +2516,27 @@ function DuetMobileInner() {
               }}
               onSelectRun={(run) => {
                 void openThread(run);
-                closeOverviewAnimated();
+                closeOverviewAnimated(0);
               }}
               onNewInWorkspace={(ws) => {
                 startBlankChat(ws);
-                closeOverviewAnimated();
+                closeOverviewAnimated(0);
               }}
               onOpenToolForWorkspace={(ws, tool) => {
                 setSelectedWsFilter(ws);
                 setActiveTool(tool);
-                closeOverviewAnimated();
+                closeOverviewAnimated(0);
               }}
               onMoveRunToWorkspace={moveRunToWorkspace}
-              onClose={closeOverviewAnimated}
+              onClose={() => closeOverviewAnimated(0)}
+              onPinchOutProgress={handleOverviewPinchOutProgress}
+              onPinchOutEnd={handleOverviewPinchOutEnd}
             />
           </SafeAreaView>
         </Animated.View>
       )}
 
-      {/* 2-Finger Hold / Scrub Floating Workspace Switcher Deck */}
+      {/* 1-Finger Hold / Scrub Floating Workspace Switcher Deck */}
       {wsDeckOpen && (
         <View
           style={[StyleSheet.absoluteFill, { zIndex: 42, justifyContent: "center", alignItems: "center" }]}
@@ -2428,7 +2546,7 @@ function DuetMobileInner() {
             style={[
               StyleSheet.absoluteFill,
               {
-                backgroundColor: "rgba(0,0,0,0.46)",
+                backgroundColor: "rgba(0,0,0,0.44)",
                 opacity: wsDeckAnim,
               },
             ]}
@@ -2437,14 +2555,14 @@ function DuetMobileInner() {
           </Animated.View>
           <Animated.View
             style={{
-              width: Math.min(290, Dimensions.get("window").width - 48),
-              maxHeight: "68%",
-              borderRadius: 18,
+              width: Math.min(308, Dimensions.get("window").width - 42),
+              maxHeight: "70%",
+              borderRadius: 20,
               borderWidth: 1,
               borderColor: theme.borderStrong,
               backgroundColor: theme.bgCard,
               padding: 12,
-              gap: 6,
+              gap: 8,
               opacity: wsDeckAnim,
               transform: [
                 {
@@ -2455,108 +2573,146 @@ function DuetMobileInner() {
                 },
               ],
               shadowColor: "#000",
-              shadowOpacity: 0.36,
-              shadowRadius: 18,
-              shadowOffset: { width: 0, height: 8 },
-              elevation: 14,
+              shadowOpacity: 0.4,
+              shadowRadius: 22,
+              shadowOffset: { width: 0, height: 10 },
+              elevation: 16,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4, paddingBottom: 4 }}>
-              <Text style={{ fontSize: 11, fontWeight: "700", letterSpacing: 0.7, color: theme.textMuted }}>
-                SWITCH WORKSPACE
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4 }}>
+              <Text style={{ fontSize: 11, fontWeight: "700", letterSpacing: 0.8, color: theme.textMuted }}>
+                WORKSPACES
               </Text>
               <Text style={{ fontSize: 11, color: theme.accent, fontWeight: "600" }}>
-                {wsDeckPinned ? "Tap to open" : "Slide ↑↓ · Release"}
+                {wsDeckPinned ? "Tap to switch" : "Slide ↑↓ · Release"}
               </Text>
             </View>
-            <ScrollView style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 5 }}>
-              {workspaces.map((ws, idx) => {
-                const isCur = ws === activeStripWs;
-                const isHover = (wsDeckHover ?? activeStripWs) === ws;
-                const activeCount = runs.filter(
-                  (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === ws,
-                ).length;
-                return (
-                  <Pressable
-                    key={`deck-${ws}`}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 10,
-                      paddingHorizontal: 12,
-                      paddingVertical: 11,
-                      borderRadius: 11,
-                      borderWidth: 1,
-                      borderColor: isHover ? theme.accent : theme.border,
-                      backgroundColor: isHover ? theme.accentBg : theme.bgElevated,
-                    }}
-                    onPress={() => {
-                      if (!wsDeckPinned) return;
-                      const curIdx = workspaces.indexOf(activeStripWs);
-                      const dirHint: -1 | 1 = idx >= curIdx ? 1 : -1;
-                      closeWsDeck();
-                      if (ws !== activeStripWs) {
-                        void Haptics.selectionAsync();
-                        selectWorkspaceDirect(ws, dirHint);
-                      }
-                    }}
-                  >
-                    <View
+            <ScrollView
+              ref={wsDeckScrollRef}
+              style={{ flexGrow: 0 }}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={{ position: "relative", gap: DECK_ROW_GAP }}>
+                {/* Smooth spring-gliding highlight bar behind workspace rows */}
+                <Animated.View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    height: DECK_ROW_H,
+                    borderRadius: 13,
+                    borderWidth: 1.5,
+                    borderColor: theme.accent,
+                    backgroundColor: theme.accentBg,
+                    transform: [{ translateY: deckIndicatorY }],
+                  }}
+                />
+                {workspaces.map((ws, idx) => {
+                  const isCur = ws === activeStripWs;
+                  const isHover = (wsDeckHover ?? activeStripWs) === ws;
+                  const wsRuns = runs.filter(
+                    (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === ws,
+                  );
+                  const runningInWs = wsRuns.some((r) => r.status === "running");
+                  const latestRun = wsRuns[0];
+                  const previewLine = latestRun
+                    ? (latestRun.title || "").trim() || cleanSnippet(latestRun.prompt).slice(0, 40) || "Active thread"
+                    : "Ready for new chat";
+                  return (
+                    <Pressable
+                      key={`deck-${ws}`}
                       style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: 4,
-                        backgroundColor: isHover ? theme.accent : isCur ? theme.ok : theme.textDim,
+                        height: DECK_ROW_H,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                        paddingHorizontal: 12,
+                        borderRadius: 13,
+                        borderWidth: 1,
+                        borderColor: isHover ? "transparent" : theme.border,
+                        backgroundColor: "transparent",
                       }}
-                    />
-                    <Text
-                      style={{
-                        flex: 1,
-                        fontSize: 14,
-                        fontWeight: isHover ? "700" : "600",
-                        color: isHover ? theme.accent : theme.text,
+                      onPress={() => {
+                        if (!wsDeckPinned) return;
+                        const curIdx = workspaces.indexOf(activeStripWs);
+                        const dirHint: -1 | 1 = idx >= curIdx ? 1 : -1;
+                        closeWsDeck();
+                        if (ws !== activeStripWs) {
+                          void Haptics.selectionAsync();
+                          selectWorkspaceDirect(ws, dirHint);
+                        }
                       }}
-                      numberOfLines={1}
                     >
-                      {ws === "home" ? "Home" : `/${ws}`}
-                    </Text>
-                    <Text style={{ fontSize: 11.5, color: isHover ? theme.accent : theme.textMuted, fontFamily: "monospace" }}>
-                      {isCur ? "current" : `${activeCount} active`}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <View
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: 5,
+                          backgroundColor: isHover
+                            ? theme.accent
+                            : runningInWs
+                              ? theme.ok
+                              : isCur
+                                ? theme.accent
+                                : theme.textDim,
+                        }}
+                      />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text
+                          style={{
+                            fontSize: 14.5,
+                            fontWeight: isHover ? "700" : "600",
+                            color: isHover ? theme.accent : theme.text,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {ws === "home" ? "Home" : `/${ws}`}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: isHover ? theme.textSoft : theme.textMuted,
+                            marginTop: 1,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {previewLine}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 999,
+                          backgroundColor: isCur ? theme.accentBg : theme.bgCard,
+                          borderWidth: 1,
+                          borderColor: isCur ? theme.accent : theme.border,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: "600",
+                            color: isCur ? theme.accent : theme.textMuted,
+                            fontFamily: "monospace",
+                          }}
+                        >
+                          {isCur ? "current" : `${wsRuns.length}`}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </ScrollView>
-            <Text style={{ fontSize: 10.5, color: theme.textDim, textAlign: "center", paddingTop: 2 }}>
-              {wsDeckPinned ? "Tap outside to cancel" : "Slide finger ↑↓ to pick · Release to switch"}
+            <Text style={{ fontSize: 10.5, color: theme.textDim, textAlign: "center" }}>
+              {wsDeckPinned ? "Tap outside to close" : "Release on a workspace to switch · Lift to pin"}
             </Text>
           </Animated.View>
         </View>
       )}
-
-      {/* Live Multi-Touch Gesture Preview Pill (Pinch-to-Overview) */}
-      {gesturePreview ? (
-        <View pointerEvents="none" style={styles.wsHudWrap}>
-          <View
-            style={[
-              styles.wsHudPill,
-              {
-                backgroundColor: gesturePreview.ready ? theme.accent : theme.bgElevated,
-                borderColor: theme.accent,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.wsHudTxt,
-                { color: gesturePreview.ready ? theme.accentText : theme.text },
-              ]}
-            >
-              {gesturePreview.text}
-            </Text>
-          </View>
-        </View>
-      ) : null}
 
       {/* Brief Floating Workspace Switch HUD Pill */}
       {wsHud ? (
@@ -3312,7 +3468,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                openOverviewAnimated(false);
+                openOverviewAnimated(0);
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>

@@ -374,7 +374,7 @@ export function TerminalScreen({
           keyboardDismissMode="interactive"
         >
           {term ? (
-            <Text selectable style={[styles.termText, { color: theme.text }]}>
+            <Text style={[styles.termText, { color: theme.text }]}>
               {output || `$ ${term.cwd}\n`}
             </Text>
           ) : (

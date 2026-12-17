@@ -280,7 +280,7 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang?: string; code:
         onScrollBeginDrag={() => lockHorizontalSwipe(true)}
         onScrollEndDrag={() => lockHorizontalSwipe(false)}
       >
-        <Text selectable style={[styles.codeText, { color: theme.text }]}>
+        <Text style={[styles.codeText, { color: theme.text }]}>
           {code}
         </Text>
       </ScrollView>
@@ -474,7 +474,7 @@ export const MarkdownView = memo(function MarkdownView({
         if (b.type === "quote") {
           return (
             <View key={idx} style={[styles.quoteBox, { borderLeftColor: theme.borderStrong }]}>
-              <Text selectable style={[styles.quoteTxt, { color: theme.textSoft }]}>
+              <Text style={[styles.quoteTxt, { color: theme.textSoft }]}>
                 {renderInline(b.text)}
               </Text>
             </View>
@@ -497,7 +497,6 @@ export const MarkdownView = memo(function MarkdownView({
           return (
             <Text
               key={idx}
-              selectable
               style={[
                 styles.heading,
                 { color: theme.text },
@@ -514,7 +513,7 @@ export const MarkdownView = memo(function MarkdownView({
               {b.items.map((item, li) => (
                 <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
                   <Text style={[styles.bullet, { color: theme.textMuted }]}>{item.marker}</Text>
-                  <Text selectable style={[styles.body, { color: theme.text, flex: 1 }]}>
+                  <Text style={[styles.body, { color: theme.text, flex: 1 }]}>
                     {renderInline(item.text)}
                   </Text>
                 </View>
@@ -523,7 +522,7 @@ export const MarkdownView = memo(function MarkdownView({
           );
         }
         return (
-          <Text key={idx} selectable style={[styles.body, { color: theme.text }]}>
+          <Text key={idx} style={[styles.body, { color: theme.text }]}>
             {renderInline(b.text)}
           </Text>
         );

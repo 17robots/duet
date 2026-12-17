@@ -171,7 +171,7 @@ export function FilesScreen({
                       <Text style={[styles.lnNum, { color: hl ? theme.accent : theme.textDim }]}>
                         {num}
                       </Text>
-                      <Text selectable style={[styles.lnTxt, { color: theme.text }]}>
+                      <Text style={[styles.lnTxt, { color: theme.text }]}>
                         {ln || " "}
                       </Text>
                     </View>
