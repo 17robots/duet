@@ -203,7 +203,12 @@ fn extract_t3_attachment_markers(arena: *mem.Arena, home: str, attachments_json:
 
     disp_name := att_name
     if disp_name.len == 0 { disp_name = strings.format(arena, "image{}", matched_ext) }
-    strings.push_format(&b, "[Attached image \"{}\" saved at: .duet/uploads/{}]\n\n", disp_name, copied)
+    abs_cwd := cu_resolve_abs_cwd(arena)
+    saved_path := strings.format(arena, ".duet/uploads/{}", copied)
+    if abs_cwd.len > 0 {
+      saved_path = strings.format(arena, "{}/.duet/uploads/{}", trim_trailing_slash(abs_cwd), copied)
+    }
+    strings.push_format(&b, "[Attached image \"{}\" saved at: {}]\n\n", disp_name, saved_path)
   }
   return strings.text(&b)
 }

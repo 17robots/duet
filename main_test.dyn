@@ -1240,4 +1240,27 @@ fn test_antigravity_hooks_and_real_cwd() {
   // 3. cu_resolve_abs_cwd uses kernel getcwd and returns an absolute path
   cwd := cu_resolve_abs_cwd(arena)
   testing.expect(cwd.len > 1 && cwd[0] == '/', "cu_resolve_abs_cwd should return an absolute directory path")
+
+  // 4. Non-destructive Antigravity mcp_config.json merge preserves user servers and injects duet + enabled MCP connections
+  empty_conns: []ConnectionRecord
+  mcp_fresh := merge_antigravity_mcp_json(arena, "", "/usr/local/bin/duet", empty_conns)
+  testing.expect(strings.contains(mcp_fresh, `"mcpServers"`), "fresh mcp_config should contain mcpServers")
+  testing.expect(strings.contains(mcp_fresh, `"/usr/local/bin/duet"`), "fresh mcp_config should point duet to resolved binary")
+  testing.expect(strings.contains(mcp_fresh, `"args":["mcp"]`), "fresh mcp_config should pass mcp arg")
+
+  sample_conns: [3]ConnectionRecord = [
+    ConnectionRecord{ id: "c1", kind: "mcp", name: "sqlite-helper", command: "sqlite-mcp", args: "--db /tmp/test.db", enabled: true },
+    ConnectionRecord{ id: "c2", kind: "mcp", name: "remote-mcp", endpoint: "https://mcp.example.com/mcp", enabled: true },
+    ConnectionRecord{ id: "c3", kind: "mcp", name: "disabled-mcp", command: "nope", enabled: false },
+  ]
+  existing_mcp := `{"mcpServers":{"user-custom":{"command":"custom-bin","args":["--serve"]},"duet":{"command":"/old/duet","args":["mcp"]}}}`
+  mcp_merged := merge_antigravity_mcp_json(arena, existing_mcp, "/opt/duet", sample_conns[..])
+  testing.expect(strings.contains(mcp_merged, `"user-custom"`), "mcp merge must preserve user-defined MCP servers")
+  testing.expect(strings.contains(mcp_merged, `"/opt/duet"`), "mcp merge must refresh duet binary path")
+  testing.expect(!strings.contains(mcp_merged, `"/old/duet"`), "mcp merge must replace stale duet entry")
+  testing.expect(strings.contains(mcp_merged, `"sqlite-helper":{"command":"sqlite-mcp","args":["--db","/tmp/test.db"]}`), "mcp merge should include enabled stdio MCP connections")
+  testing.expect(strings.contains(mcp_merged, `"remote-mcp":{"url":"https://mcp.example.com/mcp"}`), "mcp merge should include enabled Streamable HTTP MCP connections")
+  testing.expect(!strings.contains(mcp_merged, `"disabled-mcp"`), "mcp merge should skip disabled MCP connections")
+  mcp_parsed := json.parse(arena, mcp_merged) catch nil
+  testing.expect(mcp_parsed != nil && json.is_object(mcp_parsed), "merged mcp_config.json must be valid JSON")
 }

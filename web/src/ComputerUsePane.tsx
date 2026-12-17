@@ -210,8 +210,10 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
       .map((w) => `- id=${w.id} [${w.app_id}] "${w.title}"${w.is_focused ? " (focused)" : ""}`)
       .join("\n");
     const task = agentTask().trim() || "Inspect my screen and help me with what is currently open.";
-    const imgLine = curShot?.url
-      ? `[Attached image "desktop.png" saved at: .duet/uploads/${curShot.url.split("/").pop()}]\n\n`
+    const shotPath =
+      curShot?.path || (curShot?.url ? `.duet/uploads/${curShot.url.split("/").pop()}` : "");
+    const imgLine = shotPath
+      ? `[Attached image "desktop.png" saved at: ${shotPath}]\n\n`
       : "";
     const guide = [
       "Duet Computer Use API (http://127.0.0.1:4321):",

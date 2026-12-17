@@ -370,18 +370,56 @@ async function run() {
       activeWorkspace: "home",
       columnsByWs: {
         home: [{ id: "col-home-draft", runIds: ["draft-e2e-home"], activePane: 0, width: "wide" }],
-        dyn: sampleRuns[0]
-          ? [{ id: "col-dyn-1", runIds: [sampleRuns[0].id], activePane: 0, width: "half" }]
-          : [],
+        dyn: [
+          {
+            id: "col-dyn-1",
+            runIds: [sampleRuns[0] ? sampleRuns[0].id : "draft-e2e-dyn"],
+            activePane: 0,
+            width: "half",
+          },
+        ],
+        main: [
+          {
+            id: "col-main-1",
+            runIds: ["draft-e2e-main"],
+            activePane: 0,
+            width: "half",
+          },
+        ],
       },
       focusedColByWs: {
         home: "col-home-draft",
-        ...(sampleRuns[0] ? { dyn: "col-dyn-1" } : {}),
+        dyn: "col-dyn-1",
+        main: "col-main-1",
       },
       minimizedThreadIds: sampleRuns[1] ? [sampleRuns[1].id] : [],
     };
     const seededDrafts = {
       "draft-e2e-home": {
+        workflow: "quick",
+        provider: "",
+        model: "",
+        effort: "",
+        mode: "default",
+        useWorktree: false,
+        prompt: "",
+        tags: [],
+        cwd: "",
+        launching: false,
+      },
+      "draft-e2e-dyn": {
+        workflow: "quick",
+        provider: "",
+        model: "",
+        effort: "",
+        mode: "default",
+        useWorktree: false,
+        prompt: "",
+        tags: [],
+        cwd: "",
+        launching: false,
+      },
+      "draft-e2e-main": {
         workflow: "quick",
         provider: "",
         model: "",
@@ -608,6 +646,255 @@ async function run() {
         newPageErrors: v2PageErrs.length,
         newConsoleErrors: v2ConsoleErrs.length,
       }),
+    );
+
+    // 13. Desktop pointer drag-and-drop in Niri Overview (Wayland/WebKitGTK-safe pointer engine)
+    const dndErrBefore = pageErrors.length;
+    const dndConsoleBefore = consoleErrors.length;
+    const dndResult = await cdp.eval(`
+      // Open Niri Overview (Alt+O)
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 350));
+
+      // Prefer the seeded draft column so we never mutate real DB runs
+      const srcSlot =
+        document.querySelector('.ov-window-slot[data-ov-drop-col="col-home-draft"]') ||
+        document.querySelector(".ov-window-slot[data-ov-drop-col]");
+      const colId = srcSlot?.getAttribute("data-ov-drop-col") || "";
+      const fromWs = srcSlot?.getAttribute("data-ov-drop-col-ws") || "";
+      const ribbons = [...document.querySelectorAll("[data-ov-drop-ws]")];
+      const dstRibbon = ribbons.find((el) => {
+        const ws = el.getAttribute("data-ov-drop-ws") || "";
+        return ws && ws !== fromWs;
+      });
+      const toWs = dstRibbon?.getAttribute("data-ov-drop-ws") || "";
+      if (!srcSlot || !dstRibbon || !colId || !fromWs || !toWs) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        return { found: false, colId, fromWs, toWs };
+      }
+
+      srcSlot.scrollIntoView({ block: "center", inline: "center" });
+      dstRibbon.scrollIntoView({ block: "center", inline: "center" });
+      await new Promise((r) => setTimeout(r, 150));
+
+      const sRect = srcSlot.getBoundingClientRect();
+      const dRect = dstRibbon.getBoundingClientRect();
+      const sx = Math.round(sRect.left + sRect.width / 2);
+      const sy = Math.round(sRect.top + sRect.height / 2);
+      const dx = Math.round(dRect.left + Math.min(180, dRect.width / 2));
+      const dy = Math.round(dRect.top + dRect.height / 2);
+
+      srcSlot.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        button: 0,
+        buttons: 1,
+        clientX: sx,
+        clientY: sy,
+        bubbles: true,
+        cancelable: true,
+      }));
+      window.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        button: 0,
+        buttons: 1,
+        clientX: sx + 12,
+        clientY: sy + 12,
+        bubbles: true,
+        cancelable: true,
+      }));
+      window.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        button: 0,
+        buttons: 1,
+        clientX: dx,
+        clientY: dy,
+        bubbles: true,
+        cancelable: true,
+      }));
+      await new Promise((r) => setTimeout(r, 150));
+
+      const bodyDragging = document.body.classList.contains("is-pointer-dragging");
+      const ghostEl = document.querySelector(".ptr-drag-ghost");
+      const targetText = ghostEl?.querySelector(".ptr-drag-target")?.textContent?.trim() || "";
+
+      window.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        button: 0,
+        buttons: 0,
+        clientX: dx,
+        clientY: dy,
+        bubbles: true,
+        cancelable: true,
+      }));
+      await new Promise((r) => setTimeout(r, 250));
+
+      const ghostCleared = !document.querySelector(".ptr-drag-ghost");
+      const movedSlot = document.querySelector(\`.ov-window-slot[data-ov-drop-col="\${colId}"]\`);
+      const afterWs = movedSlot?.getAttribute("data-ov-drop-col-ws") || "";
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      return {
+        found: true,
+        colId,
+        fromWs,
+        toWs,
+        bodyDragging,
+        hasGhost: !!ghostEl,
+        targetText,
+        ghostCleared,
+        afterWs,
+      };
+    `);
+    const dndPageErrs = pageErrors.slice(dndErrBefore);
+    const dndConsoleErrs = consoleErrors.slice(dndConsoleBefore);
+    const dndOk =
+      dndResult.found &&
+      dndResult.bodyDragging &&
+      dndResult.hasGhost &&
+      dndResult.targetText.length > 0 &&
+      dndResult.ghostCleared &&
+      dndResult.afterWs === dndResult.toWs &&
+      dndPageErrs.length === 0 &&
+      dndConsoleErrs.length === 0;
+    record(
+      "overview_pointer_drag_and_drop",
+      dndOk,
+      JSON.stringify({
+        ...dndResult,
+        newPageErrors: dndPageErrs.length,
+        newConsoleErrors: dndConsoleErrs.length,
+      }),
+    );
+
+    // 14. Live Terminal API: spawn, list, input, delta cursor read & clean shutdown
+    let termId = "";
+    let termListed = false;
+    let termMatched = false;
+    let termCursor = 0;
+    let termIdleDeltaEmpty = false;
+    let termErr = "";
+    try {
+      const createRes = await fetch(`${DUET_URL}/api/terminals`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd: ".", cols: 80, rows: 24 }),
+      });
+      const created = await createRes.json();
+      if (!createRes.ok || !created?.id) {
+        termErr = `create status=${createRes.status}`;
+      } else {
+        termId = created.id;
+        const listRes = await fetch(`${DUET_URL}/api/terminals`);
+        const listJson = await listRes.json();
+        termListed = listRes.ok && Array.isArray(listJson) && listJson.some((t) => t.id === termId);
+
+        const inRes = await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/input`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ data: "echo DUET_E2E_TERM_OK\n" }),
+        });
+        if (!inRes.ok) {
+          termErr = `input status=${inRes.status}`;
+        } else {
+          let combined = "";
+          let cursor = 0;
+          const deadline = Date.now() + 4500;
+          while (Date.now() < deadline) {
+            const rd = await fetch(
+              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=800`,
+            );
+            if (!rd.ok) {
+              termErr = `read status=${rd.status}`;
+              break;
+            }
+            const chunk = await rd.json();
+            if (typeof chunk.cursor === "number" && chunk.cursor >= cursor) {
+              cursor = chunk.cursor;
+            }
+            if (typeof chunk.data === "string" && chunk.data.length > 0) {
+              combined += chunk.data;
+            }
+            if (combined.includes("DUET_E2E_TERM_OK")) {
+              termMatched = true;
+              break;
+            }
+          }
+          termCursor = cursor;
+          if (termMatched) {
+            await sleep(150);
+            const drainRes = await fetch(
+              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=50`,
+            );
+            if (drainRes.ok) {
+              const drainJson = await drainRes.json();
+              if (typeof drainJson.cursor === "number" && drainJson.cursor >= cursor) {
+                cursor = drainJson.cursor;
+                termCursor = cursor;
+              }
+            }
+            const rdIdle = await fetch(
+              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=80`,
+            );
+            if (rdIdle.ok) {
+              const idleJson = await rdIdle.json();
+              termIdleDeltaEmpty = idleJson.data === "" && idleJson.cursor === cursor;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      termErr = String(e?.message || e);
+    } finally {
+      if (termId) {
+        try {
+          await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(termId)}`, { method: "DELETE" });
+        } catch {}
+      }
+    }
+    record(
+      "terminal_api_delta_cursor_streaming",
+      termListed && termMatched && termCursor > 0 && termIdleDeltaEmpty && !termErr,
+      JSON.stringify({ termId, termListed, termMatched, termCursor, termIdleDeltaEmpty, ...(termErr ? { termErr } : {}) }),
+    );
+
+    // 15. Upload API returns a real existing absolute path (no stale systemd $PWD bug)
+    let uploadAbsOk = false;
+    let uploadExistsOk = false;
+    let uploadServeOk = false;
+    let uploadPath = "";
+    let uploadUrl = "";
+    let uploadErr = "";
+    try {
+      const tinyPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+      const upRes = await fetch(`${DUET_URL}/api/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "e2e-upload-check.png", data_base64: tinyPngB64 }),
+      });
+      const upJson = await upRes.json();
+      uploadPath = upJson?.path || "";
+      uploadUrl = upJson?.url || "";
+      uploadAbsOk = upRes.ok && uploadPath.startsWith("/") && uploadUrl.startsWith("/api/uploads/");
+      uploadExistsOk = uploadAbsOk && fs.existsSync(uploadPath);
+      if (uploadUrl) {
+        const getRes = await fetch(`${DUET_URL}${uploadUrl}`);
+        uploadServeOk = getRes.ok;
+      }
+    } catch (e) {
+      uploadErr = String(e?.message || e);
+    } finally {
+      if (uploadPath && uploadPath.includes(".duet/uploads/") && fs.existsSync(uploadPath)) {
+        try {
+          fs.unlinkSync(uploadPath);
+        } catch {}
+      }
+    }
+    record(
+      "upload_api_returns_existing_abs_path",
+      uploadAbsOk && uploadExistsOk && uploadServeOk && !uploadErr,
+      JSON.stringify({ uploadAbsOk, uploadExistsOk, uploadServeOk, uploadPath, ...(uploadErr ? { uploadErr } : {}) }),
     );
   } finally {
     cdp?.close();

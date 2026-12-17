@@ -1018,6 +1018,141 @@ fn write_antigravity_hook_config(arena: *mem.Arena) str {
   return path
 }
 
+fn is_managed_antigravity_mcp_name(name: str, duet_bin: str, conns: []ConnectionRecord) bool {
+  if duet_bin.len > 0 && name == "duet" { return true }
+  for c in conns {
+    if !c.enabled || c.kind != "mcp" || c.name.len == 0 { continue }
+    if c.command.len == 0 && c.endpoint.len == 0 { continue }
+    if c.name == name { return true }
+  }
+  return false
+}
+
+fn merge_antigravity_mcp_json(
+  arena: *mem.Arena,
+  existing: str,
+  duet_bin: str,
+  conns: []ConnectionRecord,
+) str {
+  b := strings.make_builder(arena, 512)
+  strings.push_byte(&b, '{')
+  top_first := true
+  existing_servers: *const json.Value = nil
+  trimmed := strings.trim(existing)
+  if trimmed.len > 0 {
+    root := json.parse(arena, trimmed) catch nil
+    if root != nil && json.is_object(root) {
+      cur := root.first
+      for cur != nil {
+        if cur.key == "mcpServers" {
+          if json.is_object(cur) { existing_servers = cur }
+        } else {
+          if !top_first { strings.push_byte(&b, ',') }
+          top_first = false
+          strings.push(&b, marshal_json_str(arena, cur.key, `""`))
+          strings.push_byte(&b, ':')
+          push_json_value(arena, &b, cur)
+        }
+        cur = cur.next
+      }
+    }
+  }
+  if !top_first { strings.push_byte(&b, ',') }
+  strings.push(&b, `"mcpServers":{`)
+  srv_first := true
+  if existing_servers != nil {
+    cur := existing_servers.first
+    for cur != nil {
+      if !is_managed_antigravity_mcp_name(cur.key, duet_bin, conns) {
+        if !srv_first { strings.push_byte(&b, ',') }
+        srv_first = false
+        strings.push(&b, marshal_json_str(arena, cur.key, `""`))
+        strings.push_byte(&b, ':')
+        push_json_value(arena, &b, cur)
+      }
+      cur = cur.next
+    }
+  }
+  if duet_bin.len > 0 {
+    if !srv_first { strings.push_byte(&b, ',') }
+    srv_first = false
+    strings.push(&b, `"duet":{"command":`)
+    strings.push(&b, marshal_json_str(arena, duet_bin, `"duet"`))
+    strings.push(&b, `,"args":["mcp"]}`)
+  }
+  for idx in 0..conns.len {
+    c := conns[idx]
+    if !c.enabled || c.kind != "mcp" || c.name.len == 0 { continue }
+    if c.name == "duet" && duet_bin.len > 0 { continue }
+    if c.command.len == 0 && c.endpoint.len == 0 { continue }
+    dup := false
+    for prev in 0..idx {
+      pc := conns[prev]
+      if pc.enabled && pc.kind == "mcp" && pc.name == c.name && (pc.command.len > 0 || pc.endpoint.len > 0) {
+        dup = true
+        break
+      }
+    }
+    if dup { continue }
+    if !srv_first { strings.push_byte(&b, ',') }
+    srv_first = false
+    strings.push(&b, marshal_json_str(arena, c.name, `"mcp"`))
+    strings.push_byte(&b, ':')
+    if c.command.len > 0 {
+      strings.push(&b, `{"command":`)
+      strings.push(&b, marshal_json_str(arena, c.command, `""`))
+      strings.push(&b, `,"args":[`)
+      if c.args.len > 0 {
+        ap: usize = 0
+        afirst := true
+        for ap < c.args.len {
+          for ap < c.args.len && (c.args[ap] == ' ' || c.args[ap] == '\t') { ap += 1 }
+          if ap >= c.args.len { break }
+          start := ap
+          for ap < c.args.len && c.args[ap] != ' ' && c.args[ap] != '\t' { ap += 1 }
+          tok := c.args[start..ap]
+          if !afirst { strings.push_byte(&b, ',') }
+          afirst = false
+          strings.push(&b, marshal_json_str(arena, tok, `""`))
+        }
+      }
+      strings.push(&b, `]}`)
+    } else {
+      strings.push(&b, `{"url":`)
+      strings.push(&b, marshal_json_str(arena, c.endpoint, `""`))
+      strings.push_byte(&b, '}')
+    }
+  }
+  strings.push(&b, `}}`)
+  return strings.text(&b)
+}
+
+fn write_antigravity_mcp_config(eng: *Engine, arena: *mem.Arena) str {
+  duet_bin := resolve_duet_binary_path(arena)
+  conns := list_connections(eng, arena)
+  has_any := duet_bin.len > 0
+  if !has_any {
+    for c in conns {
+      if c.enabled && c.kind == "mcp" && c.name.len > 0 && (c.command.len > 0 || c.endpoint.len > 0) {
+        has_any = true
+        break
+      }
+    }
+  }
+  if !has_any { return "" }
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.gemini/config", trim_trailing_slash(home))
+  _ = fs.make_directory_all(dir) catch {}
+  path := strings.format(arena, "{}/mcp_config.json", dir)
+  existing := fs.read_text(arena, path) catch ""
+  next := merge_antigravity_mcp_json(arena, existing, duet_bin, conns)
+  if strings.trim(existing) != strings.trim(next) {
+    _ = fs.write_text(path, next) catch { return "" }
+  }
+  return path
+}
+
 fn run_claude_adapter(
   arena: *mem.Arena,
   eng: *Engine,
@@ -1368,6 +1503,7 @@ fn run_antigravity_adapter(
   }
   perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, mode), cwd, mode)
   push_antigravity_perm_args(args_storage[..], &argc, perm)
+  _ = write_antigravity_mcp_config(eng, arena)
   if perm.policy == "ask" || perm.policy == "accept_edits" || perm.dangerous_guard {
     _ = write_antigravity_hook_config(arena)
   }
