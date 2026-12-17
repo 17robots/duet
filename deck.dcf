@@ -172,12 +172,15 @@ recipes {
   }
 
   "package-tarball" {
-    doc = "Create a self-contained Linux release tarball in dist/duet-linux-<arch>.tar.gz"
+    doc = "Create a self-contained Linux release tarball in dist/duet-<version>-linux-<arch>.tar.gz"
     deps = ["build-all"]
     sh = """
+      VERSION="$(tr -d '[:space:]' < VERSION)"
+      VERSION="${VERSION#v}"
       ARCH="$(uname -m)"
-      STAGE="dist/duet-linux-${ARCH}"
-      rm -rf "$STAGE" "dist/duet-linux-${ARCH}.tar.gz"
+      NAME="duet-${VERSION}-linux-${ARCH}"
+      STAGE="dist/${NAME}"
+      rm -rf "$STAGE" "dist/${NAME}.tar.gz"
       mkdir -p "$STAGE/bin" "$STAGE/share/duet/web" "$STAGE/share/icons" "$STAGE/desktop" "$STAGE/deploy"
       install -m 755 build/duet build/duet-desktop "$STAGE/bin/"
       cp -a web/dist "$STAGE/share/duet/web/dist"
@@ -185,9 +188,10 @@ recipes {
       cp -a desktop/duet.desktop "$STAGE/desktop/"
       cp -a web/public/icon.svg "$STAGE/share/icons/duet.svg"
       install -m 755 deploy/install.sh "$STAGE/deploy/install.sh"
-      tar -C dist -czf "dist/duet-linux-${ARCH}.tar.gz" "duet-linux-${ARCH}"
+      cp LICENSE README.md "$STAGE/"
+      tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
       rm -rf "$STAGE"
-      ls -lh "dist/duet-linux-${ARCH}.tar.gz"
+      ls -lh "dist/${NAME}.tar.gz"
     """
   }
 

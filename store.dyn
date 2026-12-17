@@ -183,8 +183,24 @@ fn init_engine_with_db_path(
   db_path_override: str,
 ) *Engine!io.IoErr in region {
   cfg := try load_config(config_path, providers_schema)
+  if cfg.workflows_dir.len > 0 && !strings.starts_with(cfg.workflows_dir, "/") && !fs.exists(cfg.workflows_dir) {
+    cslash := strings.find_last_byte(config_path, '/') catch config_path.len
+    if cslash < config_path.len && cslash > 0 {
+      cand_wf := strings.format("{}/{}", config_path[..cslash], cfg.workflows_dir)
+      if fs.exists(cand_wf) {
+        cfg.workflows_dir = cand_wf
+      }
+    }
+  }
   db_path := cfg.database
-  if db_path_override.len > 0 { db_path = db_path_override }
+  if db_path_override.len > 0 {
+    db_path = db_path_override
+  } else if db_path == ".duet/duet.sqlite3" && strings.starts_with(config_path, "/") {
+    home := process.environment_or("HOME", "")
+    if home.len > 0 {
+      db_path = strings.format("{}/.local/share/duet/duet.sqlite3", home)
+    }
+  }
   if db_path != ":memory:" {
     slash := strings.find_last_byte(db_path, '/') catch db_path.len
     if slash < db_path.len && slash > 0 {

@@ -18,6 +18,96 @@ use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
+const VersionFile: str = #load("VERSION")
+
+fn duet_version() str {
+  return strings.strip_prefix(strings.trim(VersionFile), "v")
+}
+
+fn cli_trimmed_slashes(path: str) str {
+  n := path.len
+  for n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\') { n -= 1 }
+  return path[..n]
+}
+
+fn cli_directory_of(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' || path[i] == '\\' { return path[..i] }
+  }
+  return ""
+}
+
+fn cli_is_duet_home(dir: str) bool {
+  if dir.len == 0 { return false }
+  clean := cli_trimmed_slashes(dir)
+  buf: [1024]u8
+  region scratch(buf[..]) {
+    return fs.exists(strings.format("{}/duet.dcf", clean)) &&
+      fs.exists(strings.format("{}/schemas/providers.schema.dcf", clean))
+  }
+}
+
+fn cli_self_exe(argv0: str) str in region {
+  exe: str = fs.read_link("/proc/self/exe") catch ""
+  if exe.len > 0 { return exe }
+  cand: str = ""
+  if argv0.len > 0 && strings.contains(argv0, "/") {
+    cand = argv0
+  } else if argv0.len > 0 {
+    cand = process.find_executable(argv0) catch ""
+  }
+  if cand.len == 0 {
+    cand = process.find_executable("duet") catch ""
+  }
+  if cand.len > 0 {
+    linked := fs.read_link(cand) catch ""
+    if linked.len > 0 {
+      if strings.starts_with(linked, "/") {
+        return linked
+      }
+      parent := cli_directory_of(cand)
+      if parent.len > 0 {
+        return strings.format("{}/{}", cli_trimmed_slashes(parent), linked)
+      }
+    }
+    return cand
+  }
+  return ""
+}
+
+fn cli_resolve_runtime_home(argv0: str) str in region {
+  if fs.exists("duet.dcf") && fs.exists("schemas/providers.schema.dcf") {
+    return ""
+  }
+  env_home := process.environment_or("DUET_HOME", "")
+  if env_home.len > 0 && cli_is_duet_home(env_home) {
+    return cli_trimmed_slashes(env_home)
+  }
+  self_exe := cli_self_exe(argv0)
+  if self_exe.len > 0 {
+    exe_dir := cli_directory_of(self_exe)
+    parent := cli_directory_of(exe_dir)
+    if parent.len > 0 {
+      share_cand := strings.format("{}/share/duet", cli_trimmed_slashes(parent))
+      if cli_is_duet_home(share_cand) { return share_cand }
+      if cli_is_duet_home(parent) { return cli_trimmed_slashes(parent) }
+    }
+    if cli_is_duet_home(exe_dir) { return cli_trimmed_slashes(exe_dir) }
+  }
+  home := cli_trimmed_slashes(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    xdg := strings.format("{}/.local/share/duet", home)
+    if cli_is_duet_home(xdg) { return xdg }
+    raw_hint := fs.read_text(strings.format("{}/root", xdg)) catch ""
+    hint := strings.trim(raw_hint)
+    if hint.len > 0 && cli_is_duet_home(hint) { return cli_trimmed_slashes(hint) }
+  }
+  if cli_is_duet_home("/usr/share/duet") { return "/usr/share/duet" }
+  return ""
+}
+
 struct LaunchAppArgs {
   port: u16,
   frameless: bool,
@@ -116,6 +206,7 @@ fn print_usage() {
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
   console.println("  duet providers [--config duet.dcf]")
   console.println("  duet workflows [--config duet.dcf]")
+  console.println("  duet version")
   console.println("  duet help")
 }
 
@@ -1036,9 +1127,17 @@ fn main() i32 {
       print_usage()
       return 0
     }
+    if sub == "version" || sub == "--version" || sub == "-V" {
+      console.println("duet {}", duet_version())
+      return 0
+    }
 
     config_path: str = "duet.dcf"
+    config_explicit := false
     web_dir: str = "web/dist"
+    web_explicit := false
+    providers_schema: str = "schemas/providers.schema.dcf"
+    workflow_schema: str = "schemas/workflow.schema.dcf"
     port_override: u16 = 0
     launch_app := false
     launch_open := false
@@ -1049,9 +1148,11 @@ fn main() i32 {
       a := args[idx]
       if a == "--config" && idx + 1 < args.len {
         config_path = args[idx + 1]
+        config_explicit = true
         idx += 2
       } else if a == "--web" && idx + 1 < args.len {
         web_dir = args[idx + 1]
+        web_explicit = true
         idx += 2
       } else if a == "--secret" && idx + 1 < args.len {
         relay_secret = args[idx + 1]
@@ -1073,6 +1174,28 @@ fn main() i32 {
       }
     }
 
+    argv0: str = ""
+    if args.len > 0 { argv0 = args[0] }
+    runtime_home := cli_resolve_runtime_home(argv0)
+    if runtime_home.len > 0 {
+      if !config_explicit {
+        config_path = strings.format("{}/duet.dcf", runtime_home)
+      }
+      providers_schema = strings.format("{}/schemas/providers.schema.dcf", runtime_home)
+      workflow_schema = strings.format("{}/schemas/workflow.schema.dcf", runtime_home)
+      if !web_explicit {
+        cand_web := strings.format("{}/web/dist", runtime_home)
+        cand_web_alt := strings.format("{}/web-dist", runtime_home)
+        if fs.exists(cand_web) {
+          web_dir = cand_web
+        } else if fs.exists(cand_web_alt) {
+          web_dir = cand_web_alt
+        } else {
+          web_dir = cand_web
+        }
+      }
+    }
+
     if sub == "relay" {
       rport: u16 = 8443
       if port_override > 0 { rport = port_override }
@@ -1091,8 +1214,8 @@ fn main() i32 {
 
     eng := init_engine(
       config_path,
-      "schemas/providers.schema.dcf",
-      "schemas/workflow.schema.dcf",
+      providers_schema,
+      workflow_schema,
       web_dir,
     ) catch err {
       console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)

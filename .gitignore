@@ -1,7 +1,10 @@
 build/
+dist/
 .duet/
 web/node_modules/
 web/dist/
+mobile/node_modules/
+mobile/.expo/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

@@ -1,0 +1,268 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  DYN_VERSION: 0.1.0-preview.77
+  DCF_VERSION: 0.17.0
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Verify & build Web UI
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bun run typecheck
+          node ../scripts/check-web-tdz.mjs
+          bun run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  build:
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            dyn_host: linux-x86_64-glibc2.39
+            dcf_label: linux-x86_64
+            target: ""
+            build_desktop: true
+          - label: macos-aarch64
+            os: macos-15
+            dyn_host: macos-aarch64
+            dcf_label: macos-aarch64
+            target: ""
+            build_desktop: false
+          - label: linux-aarch64
+            os: ubuntu-24.04
+            dyn_host: linux-x86_64-glibc2.39
+            dcf_label: linux-x86_64
+            target: aarch64-linux
+            build_desktop: false
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
+      LABEL: ${{ matrix.label }}
+      BUILD_DESKTOP: ${{ matrix.build_desktop }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "$BUILD_DESKTOP" = "true" ]; then
+            sudo apt-get install -y libsqlite3-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+          else
+            sudo apt-get install -y libsqlite3-dev libssl-dev
+          fi
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sqlite
+          SQLITE_LIB="$(brew --prefix sqlite)/lib"
+          {
+            echo "DYN_LIBRARY_PATH=${SQLITE_LIB}"
+            echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}"
+            echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Dyn and DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DYN_HOST: ${{ matrix.dyn_host }}
+          DCF_LABEL: ${{ matrix.dcf_label }}
+        run: |
+          asset="dyn-$DYN_VERSION-$DYN_HOST.tar.gz"
+          gh release download "v$DYN_VERSION" -R 17robots/dyn -p "$asset" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn" "$RUNNER_TEMP/dcf"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+          dcf_asset="dcf-$DCF_VERSION-$DCF_LABEL.tar.gz"
+          gh release download "v$DCF_VERSION" -R 17robots/dcf -p "$dcf_asset" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/$dcf_asset" -C "$RUNNER_TEMP/dcf" --strip-components 1
+          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare linux-aarch64 cross sysroot
+        if: matrix.target == 'aarch64-linux'
+        run: |
+          sudo apt-get install -y qemu-user
+          echo "ARM_LIBRARY_PATH=$(bash scripts/arm64_sysroot.sh "$RUNNER_TEMP/arm64-sysroot")" >> "$GITHUB_ENV"
+          echo "RUN_TARGET=qemu-aarch64 -L $RUNNER_TEMP/arm64-sysroot" >> "$GITHUB_ENV"
+
+      - name: Verify suite and build release binaries
+        run: |
+          target_flag=""
+          if [ -z "$TARGET" ]; then
+            dyn check .
+            dyn test .
+            if [ "$BUILD_DESKTOP" = "true" ]; then
+              dyn check desktop
+            fi
+          else
+            target_flag="--target $TARGET"
+            if [ "$TARGET" = "aarch64-linux" ]; then
+              export DYN_LIBRARY_PATH="$ARM_LIBRARY_PATH"
+            fi
+          fi
+          mkdir -p build
+          # shellcheck disable=SC2086 # empty or "--target X"
+          dyn build . --release $target_flag --output build/duet
+          if [ "$BUILD_DESKTOP" = "true" ]; then
+            dyn build desktop --release --output build/duet-desktop
+          fi
+
+      - name: Package release archive
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          VERSION="${VERSION#v}"
+          case "$GITHUB_REF" in
+            refs/tags/*)
+              if [ "${GITHUB_REF_NAME#v}" != "$VERSION" ]; then
+                echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($VERSION)"
+                exit 1
+              fi
+              ;;
+          esac
+
+          # shellcheck disable=SC2086 # RUN_TARGET may be multi-word (qemu-aarch64 -L ...)
+          actual_ver="$(${RUN_TARGET:-} ./build/duet version | awk '{print $2}')"
+          if [ "$actual_ver" != "$VERSION" ]; then
+            echo "::error::built duet reports version '$actual_ver', expected '$VERSION'"
+            exit 1
+          fi
+
+          mkdir -p dist
+          name="duet-${VERSION}-${LABEL}"
+          stage="dist/$name"
+          mkdir -p "$stage/bin" "$stage/share/duet/web" "$stage/share/icons" "$stage/desktop" "$stage/deploy"
+          install -m 755 build/duet "$stage/bin/duet"
+          if [ "$BUILD_DESKTOP" = "true" ]; then
+            install -m 755 build/duet-desktop "$stage/bin/duet-desktop"
+          fi
+          cp -a web/dist "$stage/share/duet/web/dist"
+          cp -a schemas workflows duet.dcf "$stage/share/duet/"
+          cp -a desktop/duet.desktop "$stage/desktop/"
+          cp -a web/public/icon.svg "$stage/share/icons/duet.svg"
+          install -m 755 deploy/install.sh "$stage/deploy/install.sh"
+          cp LICENSE README.md "$stage/"
+
+          # Smoke-test portable runtime lookup from outside the repo checkout.
+          if [ -z "$TARGET" ]; then
+            (cd /tmp && "$GITHUB_WORKSPACE/$stage/bin/duet" version && "$GITHUB_WORKSPACE/$stage/bin/duet" providers)
+          fi
+
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "$stage"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duet-${{ matrix.label }}
+          path: |
+            dist/duet-*.tar.gz
+            dist/duet-*.tar.gz.sha256
+
+  verify-linux-aarch64:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-0 libssl3t64
+
+      - name: Install DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="dcf-$DCF_VERSION-linux-aarch64.tar.gz"
+          gh release download "v$DCF_VERSION" -R 17robots/dcf -p "$asset" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dcf"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/dcf" --strip-components 1
+          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: duet-linux-aarch64
+          path: dist
+
+      - name: Smoke test natively on arm64
+        run: |
+          (cd dist && sha256sum -c duet-*-linux-aarch64.tar.gz.sha256)
+          tar -xzf dist/duet-*-linux-aarch64.tar.gz -C dist
+          bin="$(echo "$PWD"/dist/duet-*-linux-aarch64/bin/duet)"
+          file "$bin"
+          (cd /tmp && "$bin" version && "$bin" providers)
+
+  publish:
+    needs: [build, verify-linux-aarch64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: duet-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          for s in ./*.sha256; do
+            sha256sum -c "$s"
+          done
+          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f ./*.sha256
+          VERSION="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" duet-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              duet-*.tar.gz SHA256SUMS.txt \
+              --title "duet v${VERSION}" \
+              --generate-notes
+          fi

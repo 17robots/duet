@@ -143,8 +143,13 @@ fn resolve_duet_home(exe_dir: str, override_dir: str) str in region {
   }
   env_home := process.environment_or("DUET_HOME", "")
   if env_home.len > 0 && is_duet_home(env_home) { return trimmed_slashes(env_home) }
-  // If launched from build/duet-desktop, parent directory is the duet repo root.
+  // If launched from build/duet-desktop or <prefix>/bin/duet-desktop (e.g. mise / tarball),
+  // check <prefix>/share/duet first, then the parent directory (repo root).
   parent := directory_of(exe_dir)
+  if parent.len > 0 {
+    share_cand := strings.format("{}/share/duet", trimmed_slashes(parent))
+    if is_duet_home(share_cand) { return share_cand }
+  }
   if is_duet_home(parent) { return parent }
   if is_duet_home(exe_dir) { return exe_dir }
 
