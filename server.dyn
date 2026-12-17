@@ -753,7 +753,7 @@ fn api_open_dir(response: *http.Response, request: *const http.Request, app: *Se
   }
   dir := strings.trim(req.dir)
   if dir.len == 0 || dir == "." {
-    dir = process.environment_or(arena, "PWD", ".")
+    dir = cu_resolve_abs_cwd(arena)
   }
   ws := sanitize_ws_name_from_dir(arena, dir)
   payload := strings.format(arena, "{}\t{}", ws, dir)
@@ -3260,8 +3260,9 @@ fn api_run_workspace(response: *http.Response, request: *const http.Request, app
     try send_api_error(response, 400, "invalid JSON payload")
     return
   }
-  _ = move_run_workspace(app.eng, run_id, strings.trim(req.workspace))
-  emit_event(app.eng, run_id, "", "workspace_moved", req.workspace)
+  ws := strings.trim(req.workspace)
+  _ = move_run_workspace(app.eng, run_id, ws, strings.trim(req.cwd))
+  emit_event(app.eng, run_id, "", "workspace_moved", ws)
   try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
 }
 
@@ -3421,7 +3422,10 @@ fn api_run_compact(response: *http.Response, request: *const http.Request, app: 
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   run_id := try http.param(request, "id")
-  res := compact_run_db(app.eng, arena, run_id) catch {
+  req := json.unmarshal_bytes<CompactRunRequest>(arena, request.body) catch {
+    break CompactRunRequest{}
+  }
+  res := compact_run_db(app.eng, arena, run_id, req.focus, req.auto, true) catch {
     try send_api_error(response, 404, "failed to compact thread")
     return
   }
@@ -3669,10 +3673,50 @@ fn api_terminals_delete(response: *http.Response, request: *const http.Request, 
   try http.json(response, 200, `{"ok":true}`)
 }
 
+fn api_terminals_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  items := list_terminal_sessions(app.eng, arena)
+  try send_json_value<[]TerminalInfo>(response, 200, items)
+}
+
+fn api_terminals_read(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  id := try http.param(request, "id")
+  after_buf: [32]u8
+  wait_buf: [32]u8
+  after_text := http.query_or(request, "after", after_buf[..], "0") catch "0"
+  wait_text := http.query_or(request, "wait", wait_buf[..], "0") catch "0"
+  after := parse.value<u64>(after_text) catch 0
+  wait_ms := parse.value<i64>(wait_text) catch 0
+  res := read_terminal_delta(app.eng, arena, id, after, wait_ms) catch {
+    try send_api_error(response, 404, "terminal not found")
+    return
+  }
+  try send_json_value<TerminalReadResponse>(response, 200, res)
+}
+
 fn api_terminals_stream(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   id := try http.param(request, "id")
+
+  cursor: u64 = 0
+  after_buf: [32]u8
+  after_text := http.query_or(request, "after", after_buf[..], "") catch ""
+  if after_text.len > 0 {
+    cursor = parse.value<u64>(after_text) catch 0
+  } else {
+    last_hdr := http.request_header(request, "Last-Event-ID") catch ""
+    if last_hdr.len > 0 {
+      cursor = parse.value<u64>(last_hdr) catch 0
+    }
+  }
+
+  once_buf: [16]u8
+  once_text := http.query_or(request, "once", once_buf[..], "") catch ""
+  once_mode := once_text == "1" || once_text == "true"
 
   headers: [2]http.Header = [
     http.Header{ name: "Cache-Control", value: "no-cache" },
@@ -3688,6 +3732,11 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     },
   )
   writer := http.body_writer(&body)
+  if once_mode {
+    try io.write(writer, "retry: 150\n\n")
+  } else {
+    try io.write(writer, "retry: 1000\n\n")
+  }
   init_buf: [128]u8
   init_frame := try http.sse_event(init_buf[..], "ready", "", `{"ok":true}`)
   try io.write(writer, init_frame)
@@ -3696,7 +3745,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
   frame_buf := mem.push_bytes(arena, 32 * mem.KiB)
   loop_arena := mem.arena_alloc(0)
   defer mem.arena_release(loop_arena)
-  cursor: u64 = 0
+  waited_once := false
 
   for {
     mem.arena_reset(loop_arena)
@@ -3706,6 +3755,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
       sync.unlock(&app.eng.term_lock)
       exit_frame := http.sse_event(frame_buf, "exit", "", `{"code":0}`) catch { return }
       io.write(writer, exit_frame) catch {}
+      http.body_finish(&body) catch {}
       return
     }
     slot := &app.eng.terminals[#cast(usize, idx)]
@@ -3716,9 +3766,15 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
       }
       cursor += n
       sync.unlock(&app.eng.term_lock)
-      encoded := json.marshal<TerminalChunkEvent>(loop_arena, TerminalChunkEvent{ data: strings.from_bytes(chunk_buf[..n]) }) catch { continue }
-      frame := http.sse_event(frame_buf, "data", "", encoded) catch { continue }
+      safe_text := sanitize_terminal_utf8(loop_arena, strings.from_bytes(chunk_buf[..n]))
+      encoded := json.marshal<TerminalChunkEvent>(loop_arena, TerminalChunkEvent{ data: safe_text }) catch { continue }
+      id_text := strings.format(loop_arena, "{}", cursor)
+      frame := http.sse_event(frame_buf, "data", id_text, encoded) catch { continue }
       io.write(writer, frame) catch { return }
+      if once_mode {
+        http.body_finish(&body) catch {}
+        return
+      }
       continue
     }
     if slot.exited {
@@ -3728,11 +3784,26 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
       if encoded.len == 0 { encoded = `{"code":0}` }
       frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
       io.write(writer, frame) catch {}
+      http.body_finish(&body) catch {}
       return
     }
-    wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, 15 * time.Second) catch .TimedOut
+    if once_mode && waited_once {
+      sync.unlock(&app.eng.term_lock)
+      http.body_finish(&body) catch {}
+      return
+    }
+    wait_dur := 15 * time.Second
+    if once_mode { wait_dur = 8 * time.Second }
+    wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
     sync.unlock(&app.eng.term_lock)
-    if wait_res == .TimedOut {
+    if once_mode {
+      waited_once = true
+      if wait_res == .TimedOut {
+        io.write(writer, ": ping\n\n") catch {}
+        http.body_finish(&body) catch {}
+        return
+      }
+    } else if wait_res == .TimedOut {
       io.write(writer, ": ping\n\n") catch { return }
     }
   }
@@ -3959,6 +4030,180 @@ struct ConnArgs {
   arena: *mem.Arena,
 }
 
+fn shift_buf_left(buf: []u8, used: *usize, consumed: usize) {
+  if consumed == 0 { return }
+  if consumed >= used.* {
+    used.* = 0
+    return
+  }
+  rem := used.* - consumed
+  for i in 0..rem {
+    buf[i] = buf[consumed + i]
+  }
+  used.* = rem
+}
+
+fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, ctx: *ConnContext) {
+  max_req_bytes: usize = 24 * mem.MiB
+  used: usize = 0
+  ended := false
+
+  for {
+    // 1. Read until complete HTTP request head is present in base_storage.
+    head_res := http.FrameResult{}
+    head_ready := false
+    for !head_ready {
+      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        return
+      }
+      if fr.status == .Ready {
+        head_res = fr
+        head_ready = true
+        break
+      }
+      if ended {
+        if used == 0 { return }
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "incomplete HTTP request") catch {}
+        return
+      }
+      if used >= base_storage.len {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 431, "request headers too large") catch {}
+        return
+      }
+      n := io.read(input, base_storage[used..]) catch { return }
+      if n == 0 {
+        ended = true
+      } else {
+        used += n
+      }
+    }
+
+    if head_res.expect_continue {
+      _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
+    }
+
+    // 2. Fast path: non-chunked request fits in 64 KiB base_storage (zero extra allocation).
+    needed := head_res.consumed + head_res.body_length
+    if !head_res.chunked && head_res.body_length <= base_storage.len && needed <= base_storage.len {
+      for used < needed {
+        if ended { return }
+        n := io.read(input, base_storage[used..]) catch { return }
+        if n == 0 {
+          ended = true
+          return
+        }
+        used += n
+      }
+      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        return
+      }
+      if framed.status != .Ready { return }
+      req := framed.request
+      req.context = ctx
+      resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+      handle_http_request(&resp, &req) catch {
+        if !resp.started {
+          resp.closing = true
+          send_api_error(&resp, 500, "internal server error") catch {}
+        }
+        return
+      }
+      shift_buf_left(base_storage, &used, framed.consumed)
+      if !req.keep_alive || resp.closing { return }
+      continue
+    }
+
+    // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
+    // allocate an on-demand arena that is released immediately after this single request.
+    if !head_res.chunked && (head_res.body_length > max_req_bytes || needed > max_req_bytes) {
+      err_resp := http.Response{ output: output, closing: true }
+      send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+      return
+    }
+
+    big_cap := max_req_bytes
+    if !head_res.chunked && needed < big_cap {
+      big_cap = needed
+    }
+    big_arena := mem.arena_alloc(0)
+    big_buf := mem.push_bytes(big_arena, big_cap)
+    big_used := used
+    if big_used > big_cap {
+      mem.arena_release(big_arena)
+      err_resp := http.Response{ output: output, closing: true }
+      send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+      return
+    }
+    for i in 0..big_used {
+      big_buf[i] = base_storage[i]
+    }
+    used = 0
+
+    framed_big := http.FrameResult{}
+    big_ready := false
+    for !big_ready {
+      fr := http.frame_request_decoding(big_buf[..big_used], big_cap) catch {
+        mem.arena_release(big_arena)
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+        return
+      }
+      if fr.status == .Ready {
+        framed_big = fr
+        big_ready = true
+        break
+      }
+      if ended || big_used >= big_cap {
+        mem.arena_release(big_arena)
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body incomplete or exceeds limit") catch {}
+        return
+      }
+      n := io.read(input, big_buf[big_used..]) catch {
+        mem.arena_release(big_arena)
+        return
+      }
+      if n == 0 {
+        ended = true
+      } else {
+        big_used += n
+      }
+    }
+
+    req := framed_big.request
+    req.context = ctx
+    resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+    handle_ok := true
+    handle_http_request(&resp, &req) catch {
+      handle_ok = false
+      if !resp.started {
+        resp.closing = true
+        send_api_error(&resp, 500, "internal server error") catch {}
+      }
+    }
+    keep := handle_ok && req.keep_alive && !resp.closing
+    if keep && framed_big.consumed < big_used {
+      rem := big_used - framed_big.consumed
+      if rem <= base_storage.len {
+        for i in 0..rem {
+          base_storage[i] = big_buf[framed_big.consumed + i]
+        }
+        used = rem
+      } else {
+        keep = false
+      }
+    }
+    mem.arena_release(big_arena)
+    if !keep { return }
+  }
+}
+
 fn conn_worker_entry(args: *ConnArgs) {
   arena := args.arena
   defer mem.arena_release(arena)
@@ -3970,13 +4215,12 @@ fn conn_worker_entry(args: *ConnArgs) {
     peer: peer,
   }
   storage := mem.push_bytes(arena, 64 * mem.KiB)
-  http.serve_stream(
+  serve_dynamic_http(
     net.connection_reader(&conn),
     net.connection_writer(&conn),
     storage,
-    handle_http_request,
     &ctx,
-  ) catch {}
+  )
 }
 
 fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
@@ -3993,7 +4237,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     bind_all: true,
   }
 
-  routes: [166]http.Route<ServerApp> = [
+  routes: [168]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -4154,8 +4398,10 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/runs/:id/steps/:step/reject", api_step_reject),
     http.post<ServerApp>("/api/runs/:id/steps/:step/retry", api_step_retry),
     http.get<ServerApp>("/api/stream", api_stream),
+    http.get<ServerApp>("/api/terminals", api_terminals_list),
     http.post<ServerApp>("/api/terminals", api_terminals_create),
     http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
+    http.get<ServerApp>("/api/terminals/:id/read", api_terminals_read),
     http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
     http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
     http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),

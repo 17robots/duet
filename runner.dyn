@@ -92,6 +92,98 @@ fn any_need_blocked(step: *const StepRecord, steps: []const StepRecord) bool {
   return false
 }
 
+fn build_steer_context_prompt(
+  arena: *mem.Arena,
+  run: *const RunRecord,
+  steps: []const StepRecord,
+  current_step_id: str,
+  rendered_prompt: str,
+) str {
+  // Find current step index and the latest compaction checkpoint strictly before it.
+  cur_idx := steps.len
+  last_compact_idx: i64 = -1
+  for st, i in steps {
+    if st.step_id == current_step_id {
+      cur_idx = i
+      break
+    }
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") {
+      last_compact_idx = #cast(i64, i)
+    }
+  }
+
+  ctx := strings.make_builder(arena, 8192)
+  if last_compact_idx >= 0 {
+    c_idx := #cast(usize, last_compact_idx)
+    comp := steps[c_idx]
+    strings.push(&ctx, "<compacted_thread_context>\n")
+    // Preserve the full compacted summary (up to 16 KiB — never truncate to 1.2 KiB!)
+    strings.push(&ctx, clip_utf8_preview(arena, strings.trim(comp.output), 16000))
+    strings.push(&ctx, "\n</compacted_thread_context>\n")
+
+    // If no turns have run after the compaction checkpoint yet, also include the last 2
+    // pre-compaction turns verbatim (up to 2.5 KiB each) for seamless immediate continuity.
+    has_post_turns := false
+    for i in (c_idx + 1)..cur_idx {
+      if steps[i].output.len > 0 || steps[i].prompt.len > 0 {
+        has_post_turns = true
+        break
+      }
+    }
+    if !has_post_turns && c_idx > 0 {
+      pre_start: usize = 0
+      if c_idx > 2 { pre_start = c_idx - 2 }
+      strings.push(&ctx, "\nMost recent turns right before compaction:\n")
+      for i in pre_start..c_idx {
+        prev := steps[i]
+        if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
+        p_txt := strings.trim(prev.prompt)
+        if p_txt.len == 0 && i == 0 { p_txt = strings.trim(run.prompt) }
+        if p_txt.len > 0 {
+          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, p_txt, 1000))
+        }
+        if strings.trim(prev.output).len > 0 {
+          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.output), 2500))
+        }
+      }
+    }
+
+    // Include all turns after the compaction checkpoint so post-compaction context stays complete.
+    if has_post_turns {
+      strings.push(&ctx, "\nTurns since compaction:\n")
+      for i in (c_idx + 1)..cur_idx {
+        prev := steps[i]
+        if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
+        if strings.trim(prev.prompt).len > 0 {
+          strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.prompt), 1400))
+        }
+        if strings.trim(prev.output).len > 0 {
+          strings.push_format(&ctx, "\n[Assistant]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.output), 4000))
+        }
+      }
+    }
+  } else {
+    strings.push(&ctx, "Previous thread context:\n")
+    strings.push_format(&ctx, "Initial prompt: {}\n", clip_utf8_preview(arena, strings.trim(run.prompt), 1200))
+    // Favor the most recent turns (up to ~24 KiB budget) when seeding a non-resuming session.
+    start_i: usize = 0
+    if cur_idx > 8 { start_i = cur_idx - 8 }
+    for i in start_i..cur_idx {
+      prev := steps[i]
+      if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
+      if i > 0 && strings.trim(prev.prompt).len > 0 {
+        strings.push_format(&ctx, "\n[User]:\n{}\n", clip_utf8_preview(arena, strings.trim(prev.prompt), 1000))
+      }
+      if strings.trim(prev.output).len > 0 {
+        strings.push_format(&ctx, "\n[{}]:\n{}\n", prev.title, clip_utf8_preview(arena, strings.trim(prev.output), 3500))
+      }
+    }
+  }
+
+  strings.push_format(&ctx, "\nFollow-up instruction:\n{}", rendered_prompt)
+  return strings.text(&ctx)
+}
+
 fn step_worker_entry(args: *StepExecArgs) {
   arena := args.worker_arena
   mem.arena_transfer(arena)
@@ -108,10 +200,27 @@ fn step_worker_entry(args: *StepExecArgs) {
   if step_ptr == nil { return }
   step := step_ptr.*
 
+  // T3 Code-style pre-send auto-compaction: check effective context threshold / idle TTL
+  // right before executing a new user follow-up (never mid-tool-call).
+  if strings.starts_with(step.step_id, "steer_") && step.attempt == 0 {
+    auto_reason := should_auto_compact_run(eng, arena, &run, steps, step.provider, step.model, unix_ms())
+    if auto_reason.len > 0 {
+      emit_event(eng, run_id, step_id, "info", strings.format(arena, "Auto-compacting context ({})…", auto_reason))
+      _ = compact_run_db(eng, arena, run_id, "", true, true) catch {
+        break CompactRunResponse{}
+      }
+      // Reload run & steps so session_id='' and the new compact_* checkpoint are visible to this turn.
+      run = get_run(eng, arena, run_id) catch { return }
+      steps = get_run_steps(eng, arena, run_id)
+      step_ptr2 := find_step_in_slice(steps, step_id)
+      if step_ptr2 != nil { step = step_ptr2.* }
+    }
+  }
+
   rendered_prompt := render_template(arena, step.prompt, run.prompt, steps)
   rendered_command := render_template(arena, step.command, run.prompt, steps)
   // Only inject prior text context manually if we don't have a native CLI session to resume
-  // (e.g., switching providers mid-thread, mock, or HTTP adapters).
+  // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
   has_native_resume := false
   if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
     prov_check := find_provider(&eng.config, step.provider) catch {
@@ -119,29 +228,24 @@ fn step_worker_entry(args: *StepExecArgs) {
     }
     if prov_check.kind == "claude-cli" ||
       prov_check.kind == "codex-cli" ||
-      prov_check.kind == "antigravity-cli"
+      prov_check.kind == "antigravity-cli" ||
+      prov_check.kind == "opencode-cli"
     {
-      // Ensure the prior step used the same provider before resuming its native session.
-      if steps.len >= 2 && steps[0].provider == step.provider {
+      // Match against the most recent completed non-compact turn's provider (not steps[0]).
+      last_prev_prov: str = ""
+      for prev in steps {
+        if prev.step_id == step.step_id { break }
+        if prev.kind == "compact" || strings.starts_with(prev.step_id, "compact_") { continue }
+        if prev.provider.len > 0 { last_prev_prov = prev.provider }
+      }
+      if last_prev_prov == step.provider {
         has_native_resume = true
       }
     }
   }
 
   if strings.starts_with(step.step_id, "steer_") && !has_native_resume {
-    ctx := strings.make_builder(arena, 2048)
-    strings.push(&ctx, "Previous thread context:\n")
-    strings.push_format(&ctx, "Initial prompt: {}\n", run.prompt)
-    for prev in steps {
-      if prev.step_id == step.step_id { break }
-      if prev.output.len > 0 {
-        snippet := prev.output
-        if snippet.len > 1200 { snippet = snippet[..1200] }
-        strings.push_format(&ctx, "\n[{}]:\n{}\n", prev.title, snippet)
-      }
-    }
-    strings.push_format(&ctx, "\nFollow-up instruction:\n{}", rendered_prompt)
-    rendered_prompt = strings.text(&ctx)
+    rendered_prompt = build_steer_context_prompt(arena, &run, steps, step.step_id, rendered_prompt)
   }
 
   max_attempts: u32 = step.retry_max + 1

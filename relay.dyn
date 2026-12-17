@@ -180,7 +180,10 @@ fn relay_exec_local_request(
   poll: *const RelayPollResponse,
 ) RelayRespondRequest {
   eff_path := poll.path
-  if strings.starts_with(eff_path, "/api/stream") && !strings.contains(eff_path, "once=") {
+  is_sse_path :=
+    strings.starts_with(eff_path, "/api/stream") ||
+    (strings.starts_with(eff_path, "/api/terminals/") && strings.contains(eff_path, "/stream"))
+  if is_sse_path && !strings.contains(eff_path, "once=") {
     sep: str = "?"
     if strings.contains(eff_path, "?") { sep = "&" }
     eff_path = strings.format(arena, "{}{}once=1", eff_path, sep)
@@ -643,7 +646,10 @@ fn relay_proxy_machine_request(
   if request.query.len > 0 {
     full_sub = strings.format(req_arena, "{}?{}", sub_path, request.query)
   }
-  if strings.starts_with(sub_path, "/api/stream") {
+  is_sse_sub :=
+    strings.starts_with(sub_path, "/api/stream") ||
+    (strings.starts_with(sub_path, "/api/terminals/") && strings.contains(sub_path, "/stream"))
+  if is_sse_sub {
     last_ev := http.request_header(request, "Last-Event-ID") catch ""
     if last_ev.len > 0 && !strings.contains(full_sub, "after=") {
       sep: str = "?"

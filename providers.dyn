@@ -242,6 +242,10 @@ fn handle_gemini_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
   root := json.parse(scratch, trimmed) catch {
+    if trimmed[0] == '{' {
+      emit_event(eng, run_id, step_id, "log", trimmed)
+      return
+    }
     strings.push(out, trimmed)
     strings.push(out, "\n")
     emit_event(eng, run_id, step_id, "chunk", trimmed)
@@ -334,22 +338,42 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
 
     st_type := json_str(su, "step_type")
     state := json_str(su, "state")
+    tool_info := json.object_get(su, "tool_info")
+    params := json.object_get(tool_info, "parameters")
     if st_type != "user_input" && st_type != "agent_response" && st_type.len > 0 {
       if state == "ACTIVE" || state == "RUNNING" || state == "PENDING" {
         cmd := json_str(su, "command")
+        if cmd.len == 0 { cmd = json_str(params, "CommandLine") }
+        if cmd.len == 0 { cmd = json_str(params, "command") }
         if cmd.len > 0 {
           emit_event(eng, run_id, step_id, "command", strings.format(scratch, "$ {}", cmd))
         } else {
           tname := json_str(su, "title")
           if tname.len == 0 { tname = json_str(su, "tool_name") }
+          if tname.len == 0 { tname = json_str(tool_info, "name") }
           if tname.len == 0 { tname = json_str(su, "name") }
           if tname.len == 0 { tname = st_type }
           tpath := json_str(su, "path")
           if tpath.len == 0 { tpath = json_str(su, "file_path") }
+          if tpath.len == 0 { tpath = json_str(params, "Path") }
+          if tpath.len == 0 { tpath = json_str(params, "path") }
+          if tpath.len == 0 { tpath = json_str(params, "file_path") }
           if tpath.len > 0 && !strings.contains(tname, tpath) {
             emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{} {}", tname, tpath))
           } else {
             emit_event(eng, run_id, step_id, "tool", tname)
+          }
+        }
+      } else if state == "ERROR" {
+        err_obj := json.object_get(tool_info, "error")
+        err_msg := json_str(err_obj, "message")
+        if err_msg.len > 0 {
+          first_line := err_msg
+          nl := strings.find_byte(first_line, '\n') catch first_line.len
+          first_line = strings.trim(first_line[..nl])
+          if first_line.len > 240 { first_line = first_line[..240] }
+          if first_line.len > 0 {
+            emit_event(eng, run_id, step_id, "info", first_line)
           }
         }
       }
@@ -367,6 +391,36 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
     if resp_text.len > 0 && strings.len(out) == 0 {
       strings.push(out, resp_text)
       emit_event(eng, run_id, step_id, "chunk", resp_text)
+    } else if resp_text.len == 0 && strings.len(out) == 0 {
+      res_err := json_str(res_obj, "error")
+      if res_err.len > 0 {
+        strings.push(out, res_err)
+        emit_event(eng, run_id, step_id, "chunk", res_err)
+      } else {
+        denied := json.object_get(res_obj, "denied_actions")
+        if json.is_array(denied) && json.count(denied) > 0 {
+          names := strings.make_builder(scratch, 64)
+          dn := json.count(denied)
+          for i in 0..dn {
+            item := json.at(denied, i)
+            lbl := json_str(item, "display_name")
+            if lbl.len == 0 { lbl = json_str(item, "action") }
+            if lbl.len > 0 {
+              if strings.len(&names) > 0 { strings.push(&names, ", ") }
+              strings.push(&names, lbl)
+            }
+          }
+          denied_str := strings.text(&names)
+          if denied_str.len == 0 { denied_str = "tool action" }
+          msg := strings.format(
+            scratch,
+            "Antigravity stopped without a final reply because headless mode auto-denied permission for **{}**. Add an allow-rule in Antigravity settings or run with auto-approve permissions.",
+            denied_str,
+          )
+          strings.push(out, msg)
+          emit_event(eng, run_id, step_id, "chunk", msg)
+        }
+      }
     }
     parsed_res := json.unmarshal<AntigravityResultEvent>(scratch, trimmed) catch {
       break AntigravityResultEvent{}
@@ -416,7 +470,7 @@ fn handle_opencode_line(eng: *Engine, run_id: str, step_id: str, line: str, out:
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   root := json.parse(arena, trimmed) catch {
-    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    emit_event(eng, run_id, step_id, "log", trimmed)
     return
   }
   if !json.is_object(root) { return }
@@ -487,7 +541,7 @@ fn handle_pi_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *stri
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   root := json.parse(arena, trimmed) catch {
-    handle_plain_line(eng, run_id, step_id, trimmed, out)
+    emit_event(eng, run_id, step_id, "log", trimmed)
     return
   }
   if !json.is_object(root) { return }
@@ -635,6 +689,51 @@ fn run_streaming_process(
   )
 }
 
+fn is_json_object_line(line: str) bool {
+  t := strings.trim(line)
+  return t.len >= 2 && t[0] == '{' && t[t.len - 1] == '}'
+}
+
+fn record_stream_line_kind(
+  parser: StreamParser,
+  line: str,
+  seen_json_lines: *usize,
+  non_json_notes: *strings.Builder,
+) {
+  if parser == .Plain { return }
+  t := strings.trim(line)
+  if t.len == 0 { return }
+  if is_json_object_line(t) {
+    seen_json_lines.* += 1
+    return
+  }
+  if t[0] == '{' {
+    return
+  }
+  if strings.len(non_json_notes) < 4096 {
+    if strings.len(non_json_notes) > 0 { strings.push(non_json_notes, "\n") }
+    strings.push(non_json_notes, t)
+  }
+}
+
+fn resolve_streaming_final_output(
+  parser: StreamParser,
+  parsed_out: str,
+  raw_all: str,
+  non_json_notes: str,
+  seen_json_lines: usize,
+  cancelled: bool,
+) str {
+  out_trim := strings.trim(parsed_out)
+  if out_trim.len > 0 { return out_trim }
+  if parser == .Plain || seen_json_lines == 0 {
+    return strings.trim(raw_all)
+  }
+  // Structured stream-JSON providers must never dump raw NDJSON events into chat output.
+  if cancelled { return "" }
+  return strings.trim(non_json_notes)
+}
+
 fn run_streaming_process_with_perm(
   arena: *mem.Arena,
   eng: *Engine,
@@ -704,6 +803,8 @@ fn run_streaming_process_with_perm(
   out := strings.make_builder(arena, 4096)
   line_buf := strings.make_builder(arena, 1024)
   raw_all := strings.make_builder(arena, 4096)
+  non_json_notes := strings.make_builder(arena, 256)
+  seen_json_lines: usize = 0
   buf: [4096]u8
 
   for {
@@ -716,6 +817,7 @@ fn run_streaming_process_with_perm(
       if chunk[i] == '\n' {
         strings.push(&line_buf, chunk[start..i])
         line := strings.text(&line_buf)
+        record_stream_line_kind(parser, line, &seen_json_lines, &non_json_notes)
         case parser {
           .Claude => handle_claude_line(eng, run_id, step_id, line, &out)
           .Codex => handle_codex_line(eng, run_id, step_id, line, &out)
@@ -735,6 +837,7 @@ fn run_streaming_process_with_perm(
   }
   if strings.len(&line_buf) > 0 {
     tail := strings.text(&line_buf)
+    record_stream_line_kind(parser, tail, &seen_json_lines, &non_json_notes)
     case parser {
       .Claude => handle_claude_line(eng, run_id, step_id, tail, &out)
       .Codex => handle_codex_line(eng, run_id, step_id, tail, &out)
@@ -747,11 +850,16 @@ fn run_streaming_process_with_perm(
   }
 
   exit := process.wait(child, false) catch process.Exit{ code: 1, finished: true }
-  final_out := strings.trim(strings.text(&out))
-  if final_out.len == 0 {
-    final_out = strings.trim(strings.text(&raw_all))
-  }
-  if is_run_cancelled(eng, run_id) {
+  cancelled := is_run_cancelled(eng, run_id)
+  final_out := resolve_streaming_final_output(
+    parser,
+    strings.text(&out),
+    strings.text(&raw_all),
+    strings.text(&non_json_notes),
+    seen_json_lines,
+    cancelled,
+  )
+  if cancelled {
     return StepOutputResult{ ok: false, output: final_out, error: "Cancelled" }
   }
   if exit.signal != 0 {
@@ -857,6 +965,56 @@ fn write_claude_hook_settings(arena: *mem.Arena) str {
     marshal_json_str(arena, cmd_str, `""`),
   )
   _ = fs.write_text(path, body) catch { return "" }
+  return path
+}
+
+fn merge_antigravity_hooks_json(arena: *mem.Arena, existing: str, duet_bin: str) str {
+  cmd_str := strings.format(arena, "{} hook-approve --antigravity", duet_bin)
+  duet_entry := strings.format(
+    arena,
+    `{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":{},"timeout":600}}]}}]}}`,
+    marshal_json_str(arena, cmd_str, `""`),
+  )
+  b := strings.make_builder(arena, 256)
+  strings.push_byte(&b, '{')
+  first := true
+  trimmed := strings.trim(existing)
+  if trimmed.len > 0 {
+    root := json.parse(arena, trimmed) catch nil
+    if root != nil && json.is_object(root) {
+      cur := root.first
+      for cur != nil {
+        if cur.key != "duet-approve" {
+          if !first { strings.push_byte(&b, ',') }
+          first = false
+          strings.push(&b, marshal_json_str(arena, cur.key, `""`))
+          strings.push_byte(&b, ':')
+          push_json_value(arena, &b, cur)
+        }
+        cur = cur.next
+      }
+    }
+  }
+  if !first { strings.push_byte(&b, ',') }
+  strings.push(&b, `"duet-approve":`)
+  strings.push(&b, duet_entry)
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
+fn write_antigravity_hook_config(arena: *mem.Arena) str {
+  duet_bin := resolve_duet_binary_path(arena)
+  if duet_bin.len == 0 { return "" }
+  home := process.environment_or(arena, "HOME", "")
+  if home.len == 0 { return "" }
+  dir := strings.format(arena, "{}/.gemini/config", trim_trailing_slash(home))
+  _ = fs.make_directory_all(dir) catch {}
+  path := strings.format(arena, "{}/hooks.json", dir)
+  existing := fs.read_text(arena, path) catch ""
+  next := merge_antigravity_hooks_json(arena, existing, duet_bin)
+  if strings.trim(existing) != strings.trim(next) {
+    _ = fs.write_text(path, next) catch { return "" }
+  }
   return path
 }
 
@@ -1151,6 +1309,22 @@ fn run_gemini_adapter(
   return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Gemini)
 }
 
+fn push_antigravity_perm_args(args: []str, count: *usize, perm: ResolvedProviderPerm) {
+  if perm.policy == "read_only" {
+    push_arg(args, count, "--mode")
+    push_arg(args, count, "plan")
+  } else if perm.policy == "full_auto" {
+    // Headless `--print` mode auto-denies any command outside the sandbox under `--mode auto`,
+    // so Full Auto passes `--dangerously-skip-permissions` (matching Claude's Full Auto policy).
+    push_arg(args, count, "--dangerously-skip-permissions")
+  } else if perm.policy == "accept_edits" {
+    // `--mode auto` auto-approves workspace edits and safe sandboxed commands without prompting,
+    // while still blocking unsandboxed/privileged commands.
+    push_arg(args, count, "--mode")
+    push_arg(args, count, "auto")
+  }
+}
+
 fn run_antigravity_adapter(
   arena: *mem.Arena,
   eng: *Engine,
@@ -1175,7 +1349,7 @@ fn run_antigravity_adapter(
     full_prompt = strings.format(arena, "{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [36]str
+  args_storage: [64]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "--output-format")
@@ -1193,12 +1367,9 @@ fn run_antigravity_adapter(
     push_arg(args_storage[..], &argc, effort)
   }
   perm := apply_repo_perm_override(arena, resolve_provider_perm(arena, eng, prov.id, mode), cwd, mode)
-  if perm.policy == "read_only" {
-    push_arg(args_storage[..], &argc, "--mode")
-    push_arg(args_storage[..], &argc, "plan")
-  } else if perm.policy == "full_auto" {
-    push_arg(args_storage[..], &argc, "--mode")
-    push_arg(args_storage[..], &argc, "auto")
+  push_antigravity_perm_args(args_storage[..], &argc, perm)
+  if perm.policy == "ask" || perm.policy == "accept_edits" || perm.dangerous_guard {
+    _ = write_antigravity_hook_config(arena)
   }
   for extra in prov.extra_args {
     if argc + 2 < args_storage.len {
@@ -1210,7 +1381,18 @@ fn run_antigravity_adapter(
   }
   // Attach prompt directly to `--print=...` so Antigravity never misparses adjacent flags or leading dashes.
   push_arg(args_storage[..], &argc, strings.format(arena, "--print={}", full_prompt))
-  return run_streaming_process(arena, eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Antigravity)
+  return run_streaming_process_with_perm(
+    arena,
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .Antigravity,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn run_opencode_adapter(

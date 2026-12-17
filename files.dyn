@@ -851,9 +851,9 @@ fn save_uploaded_image(arena: *mem.Arena, name: str, data_b64: str) UploadRespon
   if decoded.len == 0 { fail .InvalidInput }
   try fs.write_all(rel_path, decoded)
   abs_path := rel_path
-  pwd := process.environment_or(arena, "PWD", "")
-  if pwd.len > 0 {
-    abs_path = strings.format(arena, "{}/{}", pwd, rel_path)
+  cwd := cu_resolve_abs_cwd(arena)
+  if cwd.len > 0 && strings.starts_with(cwd, "/") {
+    abs_path = strings.format(arena, "{}/{}", cwd, rel_path)
   }
   return UploadResponse{
     name: fname,
@@ -1087,7 +1087,7 @@ fn detect_dir_vcs(arena: *mem.Arena, dir_path: str) str {
 }
 
 fn default_projects_parent(arena: *mem.Arena) str {
-  pwd := process.environment_or(arena, "PWD", "")
+  pwd := cu_resolve_abs_cwd(arena)
   if pwd.len > 1 && pwd[0] == '/' {
     p := parent_dir_of(pwd)
     if p.len > 1 && fs.exists(p) { return p }

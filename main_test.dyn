@@ -1,6 +1,7 @@
 use "heap/strings"
 use "heap/encoding/json"
 use "heap/mem"
+use "std/sync"
 use "std/testing"
 use "std/time"
 
@@ -881,4 +882,362 @@ fn test_repo_config_and_budget_helpers() {
   st := compute_budget_status(eng, arena)
   testing.expect(st.daily_limit_usd == "10.00" && st.thread_limit_usd == "2.50", "budget limits should persist")
   testing.expect(!st.over_daily, "fresh DB should not be over daily budget")
+}
+
+fn test_compaction_preserves_history_and_auto_triggers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. T3 Code-aligned effective compaction windows
+  testing.expect(effective_context_window("antigravity", "gemini-4-neon") == 512000, "antigravity effective window should be 512k")
+  testing.expect(effective_context_window("claude", "claude-opus-4-6-1m") == 400000, "claude 1m effective window should be 400k")
+  testing.expect(effective_context_window("claude", "sonnet") == 200000, "claude standard effective window should be 200k")
+  testing.expect(effective_context_window("codex", "gpt-5.4") == 200000, "codex effective window should be 200k")
+  testing.expect(effective_context_window("ollama", "qwen2.5-coder") == 128000, "default effective window should be 128k")
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  now := unix_ms()
+  run := RunRecord{
+    id: "run-compact-test",
+    workspace: "main",
+    workflow_name: "quick",
+    title: "Auth Refactor",
+    prompt: "Refactor JWT verification in auth.dyn",
+    status: "completed",
+    cwd: ".",
+    session_id: "sess_old_123",
+    created_at: now - 7200000,
+    updated_at: now - 4000000,
+    finished_at: now - 4000000,
+  }
+  empty_needs: []str
+  steps: [3]StepRecord = [
+    StepRecord{
+      run_id: "run-compact-test",
+      step_id: "respond",
+      title: "Agent",
+      kind: "agent",
+      provider: "claude",
+      model: "sonnet",
+      needs: empty_needs,
+      prompt: "Refactor JWT verification in auth.dyn",
+      status: "completed",
+      output: "Updated auth.dyn verify_jwt_token to enforce exp and aud claims.",
+      started_at: now - 7200000,
+      finished_at: now - 7100000,
+      seq: 1,
+    },
+    StepRecord{
+      run_id: "run-compact-test",
+      step_id: "steer_2",
+      title: "Reply",
+      kind: "agent",
+      provider: "claude",
+      model: "sonnet",
+      needs: empty_needs,
+      prompt: "Also add key rotation tests in auth_test.dyn",
+      status: "completed",
+      output: "Added test_jwt_key_rotation in auth_test.dyn and confirmed all 14 tests pass.",
+      started_at: now - 5000000,
+      finished_at: now - 4900000,
+      seq: 2,
+    },
+    StepRecord{
+      run_id: "run-compact-test",
+      step_id: "steer_3",
+      title: "Reply",
+      kind: "agent",
+      provider: "claude",
+      model: "sonnet",
+      needs: empty_needs,
+      prompt: "Wire middleware rate limiter next",
+      status: "completed",
+      output: "Prepared token-bucket hook in server.dyn ready for middleware wiring.",
+      started_at: now - 4100000,
+      finished_at: now - 4000000,
+      seq: 3,
+    },
+  ]
+  insert_run(eng, run, steps[..]) catch {
+    testing.expect(false, "insert_run failed")
+    return
+  }
+  add_run_usage(eng, "run-compact-test", 170000, 12000, 500000)
+  set_run_session_id(eng, "run-compact-test", "sess_old_123")
+
+  // 2. Auto-compaction trigger at 91% (170k in + 12k out = 182k of 200k window, > 80% default threshold)
+  loaded_run := get_run(eng, arena, "run-compact-test") catch {
+    testing.expect(false, "get_run failed")
+    return
+  }
+  loaded_steps := get_run_steps(eng, arena, "run-compact-test")
+  reason := should_auto_compact_run(eng, arena, &loaded_run, loaded_steps, "claude", "sonnet", now)
+  testing.expect(reason.len > 0 && strings.contains(reason, "91%"), "should trigger auto-compaction at 91% of 200k window")
+
+  // 3. Non-destructive compaction preserves ALL 3 prior turns + appends compact_4 checkpoint
+  comp := compact_run_db(eng, arena, "run-compact-test", "preserve JWT & rate limiter context", false, false) catch {
+    testing.expect(false, "compact_run_db failed")
+    return
+  }
+  testing.expect(comp.ok, "compact should succeed")
+  testing.expect(comp.compacted_turns == 3, "should report 3 compacted turns")
+  testing.expect(strings.contains(comp.summary, "verify_jwt_token"), "summary should preserve Turn 1 technical details")
+  testing.expect(strings.contains(comp.summary, "test_jwt_key_rotation"), "summary should preserve Turn 2 technical details")
+  testing.expect(strings.contains(comp.summary, "token-bucket"), "summary should preserve Turn 3 recent working context")
+  testing.expect(strings.contains(comp.summary, "preserve JWT & rate limiter context"), "summary should include user focus")
+
+  after_run := get_run(eng, arena, "run-compact-test") catch {
+    testing.expect(false, "get_run after compact failed")
+    return
+  }
+  after_steps := get_run_steps(eng, arena, "run-compact-test")
+  testing.expect(after_steps.len == 4, "non-destructive compaction must keep all 3 prior turns + 1 compact checkpoint")
+  testing.expect(after_steps[3].kind == "compact", "appended checkpoint must have kind == compact")
+  testing.expect(after_run.session_id.len == 0, "compaction should clear old CLI session_id")
+  testing.expect(after_run.context_tokens > 0 && after_run.context_tokens < 5000, "compaction should reset context_tokens to compacted estimate")
+  testing.expect(after_run.input_tokens == 170000, "compaction should preserve lifetime cumulative input_tokens for spend tracking")
+
+  // 4. Auto-compaction should NOT re-trigger immediately after compaction (0 turns since compact)
+  no_reason := should_auto_compact_run(eng, arena, &after_run, after_steps, "claude", "sonnet", now)
+  testing.expect(no_reason.len == 0, "should not auto-compact right after a compaction checkpoint")
+
+  // 5. Next steer prompt builder must include full compacted summary + pre-compaction working context
+  next_sid := append_steer_step(eng, "run-compact-test", "Finish the rate limiter middleware", "claude", "sonnet")
+  with_next := get_run_steps(eng, arena, "run-compact-test")
+  seeded := build_steer_context_prompt(arena, &after_run, with_next, next_sid, "Finish the rate limiter middleware")
+  testing.expect(strings.contains(seeded, "<compacted_thread_context>"), "next steer should include compacted_thread_context block")
+  testing.expect(strings.contains(seeded, "verify_jwt_token"), "next steer should keep earlier decisions")
+  testing.expect(strings.contains(seeded, "token-bucket"), "next steer should keep recent pre-compaction context")
+  testing.expect(strings.contains(seeded, "Finish the rate limiter middleware"), "next steer should end with follow-up")
+}
+
+fn test_antigravity_stream_no_raw_ndjson_leak() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  // 1. Structured NDJSON stream with empty parsed output must NEVER dump raw JSON lines
+  raw_ndjson := "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\"}}\n"
+  cancelled_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: stopped", 2, true)
+  testing.expect(cancelled_out.len == 0, "cancelled structured NDJSON stream must not dump raw JSON")
+
+  notes_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "jetski: permission auto-denied", 2, false)
+  testing.expect(notes_out == "jetski: permission auto-denied", "structured stream should surface non-JSON notes instead of raw NDJSON")
+
+  empty_out := resolve_streaming_final_output(.Antigravity, "", raw_ndjson, "", 2, false)
+  testing.expect(empty_out.len == 0, "structured stream with only JSON events and no prose must stay empty")
+
+  plain_err := resolve_streaming_final_output(.Antigravity, "", "fatal: binary failed to start", "fatal: binary failed to start", 0, false)
+  testing.expect(plain_err == "fatal: binary failed to start", "startup crash with 0 JSON lines should still surface raw error")
+
+  // 2. Truncated JSON lines must never be collected into non_json_notes
+  notes := strings.make_builder(arena, 128)
+  seen_json: usize = 0
+  record_stream_line_kind(.Antigravity, "{\"event\":\"init\"}", &seen_json, &notes)
+  record_stream_line_kind(.Antigravity, "{\"event\":\"step_update\",\"partial\":", &seen_json, &notes)
+  record_stream_line_kind(.Antigravity, "jetski: permission auto-denied", &seen_json, &notes)
+  testing.expect(seen_json == 1, "should count complete JSON event line")
+  testing.expect(strings.text(&notes) == "jetski: permission auto-denied", "truncated JSON line must not leak into non_json_notes")
+
+  // 3. Antigravity result event with empty response + denied_actions surfaces clean permission message
+  out := strings.make_builder(arena, 256)
+  denied_line := "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}"
+  handle_antigravity_line(eng, "run-agy-denied", "steer_1", denied_line, &out)
+  parsed := strings.text(&out)
+  testing.expect(strings.contains(parsed, "Bash"), "denied_actions should mention denied tool display_name")
+  testing.expect(!strings.contains(parsed, "\"event\""), "parsed output must never contain raw NDJSON")
+}
+
+fn test_move_run_workspace_updates_cwd_and_clears_session() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  now := unix_ms()
+  run := RunRecord{
+    id: "run-ws-move-1",
+    workspace: "dyn",
+    workflow_name: "quick",
+    title: "Move Workspace Test",
+    prompt: "Check workspace move",
+    status: "completed",
+    cwd: "/tmp/repo-a",
+    session_id: "sess_abc_123",
+    created_at: now,
+    updated_at: now,
+    finished_at: now,
+  }
+  empty_steps: []StepRecord
+  insert_run(eng, run, empty_steps) catch {
+    testing.expect(false, "insert_run failed")
+    return
+  }
+  set_run_session_id(eng, "run-ws-move-1", "sess_abc_123")
+
+  // 1. Moving workspace with empty cwd preserves cwd & session_id
+  ok1 := move_run_workspace(eng, "run-ws-move-1", "scratch", "")
+  testing.expect(ok1, "move_run_workspace without cwd should succeed")
+  r1 := get_run(eng, arena, "run-ws-move-1") catch {
+    testing.expect(false, "get_run after move 1 failed")
+    return
+  }
+  testing.expect(r1.workspace == "scratch", "workspace should update to scratch")
+  testing.expect(r1.cwd == "/tmp/repo-a", "cwd should remain unchanged when new_cwd is empty")
+  testing.expect(r1.session_id == "sess_abc_123", "session_id should remain when cwd did not change")
+
+  // 2. Moving workspace with a different cwd updates cwd and clears session_id
+  ok2 := move_run_workspace(eng, "run-ws-move-1", "duet", "/tmp/repo-b")
+  testing.expect(ok2, "move_run_workspace with new cwd should succeed")
+  r2 := get_run(eng, arena, "run-ws-move-1") catch {
+    testing.expect(false, "get_run after move 2 failed")
+    return
+  }
+  testing.expect(r2.workspace == "duet", "workspace should update to duet")
+  testing.expect(r2.cwd == "/tmp/repo-b", "cwd should update to /tmp/repo-b")
+  testing.expect(r2.session_id.len == 0, "session_id should clear when cwd changes so CLI starts in new sandbox")
+
+  // 3. Moving to home with "." updates cwd to "." cleanly
+  set_run_session_id(eng, "run-ws-move-1", "sess_def_456")
+  ok3 := move_run_workspace(eng, "run-ws-move-1", "home", ".")
+  testing.expect(ok3, "move_run_workspace to home should succeed")
+  r3 := get_run(eng, arena, "run-ws-move-1") catch {
+    testing.expect(false, "get_run after move 3 failed")
+    return
+  }
+  testing.expect(r3.workspace == "home", "workspace should update to home")
+  testing.expect(r3.cwd == ".", "home move should update cwd to '.'")
+  testing.expect(r3.session_id.len == 0, "session_id should clear when moving from repo cwd to home")
+}
+
+fn test_terminal_utf8_sanitize_and_delta_read() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Valid UTF-8 passes through unchanged; truncated/invalid bytes become '?' so json.marshal never drops chunks
+  raw_mixed: [11]u8 = ['o', 'k', ' ', 0xE2, 0x9C, 0x93, ' ', 0xE2, 0x9C, '!', '\n']
+  safe := sanitize_terminal_utf8(arena, strings.from_bytes(raw_mixed[..]))
+  testing.expect(strings.contains(safe, "ok ✓ "), "valid UTF-8 prefix should be preserved")
+  testing.expect(strings.contains(safe, "??!\n"), "truncated UTF-8 bytes should become '?'")
+  encoded := json.marshal<TerminalChunkEvent>(arena, TerminalChunkEvent{ data: safe }) catch ""
+  testing.expect(encoded.len > 0, "sanitized terminal output must marshal cleanly to JSON")
+
+  // 2. Nonexistent cwd falls back cleanly instead of failing pty.spawn
+  fallback_cwd := resolve_terminal_cwd(arena, "/nonexistent-duet-path-xyz-999")
+  testing.expect(fallback_cwd != "/nonexistent-duet-path-xyz-999", "missing cwd should fall back")
+
+  // 3. Incremental delta read + list_terminal_sessions advance byte cursor without duplicating output
+  eng := init_engine_with_db_path(arena, "duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+    testing.expect(false, "failed to initialize in-memory engine")
+    return
+  }
+  defer close_engine(eng)
+
+  sync.lock(&eng.term_lock)
+  slot := &eng.terminals[0]
+  slot.active = true
+  slot.exited = false
+  slot.id_len = copy_small(slot.id_buf[..], "term-test-1")
+  slot.shell_len = copy_small(slot.shell_buf[..], "/bin/sh")
+  slot.cwd_len = copy_small(slot.cwd_buf[..], ".")
+  slot.ring = mem.push_bytes(arena, TermRingSize)
+  slot.total_written = 0
+  append_terminal_bytes_locked(slot, "hello ")
+  sync.unlock(&eng.term_lock)
+
+  listed := list_terminal_sessions(eng, arena)
+  testing.expect(listed.len == 1 && listed[0].id == "term-test-1", "list_terminal_sessions should include active slot")
+
+  d1 := read_terminal_delta(eng, arena, "term-test-1", 0, 0) catch {
+    testing.expect(false, "read_terminal_delta 1 failed")
+    return
+  }
+  testing.expect(d1.data == "hello ", "first delta should return initial bytes")
+  testing.expect(d1.cursor == 6, "first cursor should equal bytes written")
+
+  sync.lock(&eng.term_lock)
+  append_terminal_bytes_locked(&eng.terminals[0], "world\n")
+  sync.unlock(&eng.term_lock)
+
+  d2 := read_terminal_delta(eng, arena, "term-test-1", d1.cursor, 0) catch {
+    testing.expect(false, "read_terminal_delta 2 failed")
+    return
+  }
+  testing.expect(d2.data == "world\n", "second delta should return only new bytes")
+  testing.expect(d2.cursor == 12, "second cursor should advance to total bytes")
+
+  sync.lock(&eng.term_lock)
+  eng.terminals[0].active = false
+  sync.unlock(&eng.term_lock)
+}
+
+fn test_antigravity_permission_flags() {
+  args: [8]str
+  argc: usize = 0
+  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "full_auto" })
+  testing.expect(argc == 1 && args[0] == "--dangerously-skip-permissions", "full_auto should pass --dangerously-skip-permissions")
+
+  argc = 0
+  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "accept_edits" })
+  testing.expect(argc == 2 && args[0] == "--mode" && args[1] == "auto", "accept_edits should pass --mode auto")
+
+  argc = 0
+  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "read_only" })
+  testing.expect(argc == 2 && args[0] == "--mode" && args[1] == "plan", "read_only should pass --mode plan")
+
+  argc = 0
+  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "ask" })
+  testing.expect(argc == 0, "ask should leave Antigravity in default permission mode")
+}
+
+fn test_antigravity_hooks_and_real_cwd() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Antigravity tool classification & decision payloads
+  testing.expect(is_readonly_tool_name("read_file"), "read_file should be read-only")
+  testing.expect(is_readonly_tool_name("search_web"), "search_web should be read-only")
+  testing.expect(is_edit_tool_name("edit_file"), "edit_file should be edit tool")
+  testing.expect(is_edit_tool_name("write_file"), "write_file should be edit tool")
+  testing.expect(!is_readonly_tool_name("run_command") && !is_edit_tool_name("run_command"), "run_command should require shell permission check")
+
+  ag_ok := format_hook_decision(arena, true, "auto_approve", "Approved once in Duet")
+  testing.expect(strings.contains(ag_ok, `"decision":"auto_approve"`), "Antigravity approve should emit decision=auto_approve")
+  testing.expect(strings.contains(ag_ok, `"reason":"Approved once in Duet"`), "Antigravity approve should include reason")
+
+  ag_deny := format_hook_decision(arena, true, "deny", "Blocked")
+  testing.expect(strings.contains(ag_deny, `"decision":"deny"`), "Antigravity deny should emit decision=deny")
+
+  cl_ok := format_hook_decision(arena, false, "allow", "Ok")
+  testing.expect(strings.contains(cl_ok, `"permissionDecision":"allow"`), "Claude hook output should remain hookSpecificOutput")
+
+  // 2. Non-destructive hooks.json merge preserves existing user hooks and updates duet-approve
+  fresh := merge_antigravity_hooks_json(arena, "", "/usr/local/bin/duet")
+  testing.expect(strings.contains(fresh, `"duet-approve"`), "fresh merge should contain duet-approve")
+  testing.expect(strings.contains(fresh, `/usr/local/bin/duet hook-approve --antigravity`), "fresh merge should invoke hook-approve --antigravity")
+
+  existing := `{"my-lint":{"PostToolUse":[{"matcher":"edit_file","hooks":[{"type":"command","command":"./lint.sh"}]}]},"duet-approve":{"PreToolUse":[]}}`
+  merged := merge_antigravity_hooks_json(arena, existing, "/opt/duet")
+  testing.expect(strings.contains(merged, `"my-lint"`), "merge must preserve existing user hooks")
+  testing.expect(strings.contains(merged, `/opt/duet hook-approve --antigravity`), "merge must refresh duet-approve command")
+  parsed := json.parse(arena, merged) catch nil
+  testing.expect(parsed != nil && json.is_object(parsed), "merged hooks.json must be valid JSON")
+
+  // 3. cu_resolve_abs_cwd uses kernel getcwd and returns an absolute path
+  cwd := cu_resolve_abs_cwd(arena)
+  testing.expect(cwd.len > 1 && cwd[0] == '/', "cu_resolve_abs_cwd should return an absolute directory path")
 }

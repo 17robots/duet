@@ -14,8 +14,10 @@ use "std/process"
 use "std/time"
 
 fn cu_resolve_abs_cwd(arena: *mem.Arena) str {
-  // Always prefer physical kernel CWD (`pwd -P`) because systemd sets WorkingDirectory
-  // while leaving inherited `PWD` pointing at $HOME.
+  // Always prefer kernel getcwd (`process.current_directory`) over inherited `$PWD`,
+  // because systemd sets WorkingDirectory while leaving `$PWD` pointing at $HOME.
+  cur := strings.trim(process.current_directory(arena) catch "")
+  if cur.len > 0 && strings.starts_with(cur, "/") { return trim_trailing_slash(cur) }
   pwd_bin := discover_binary(arena, "pwd")
   if pwd_bin.len > 0 {
     argv: [2]str = [pwd_bin, "-P"]

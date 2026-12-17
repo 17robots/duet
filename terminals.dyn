@@ -5,6 +5,7 @@
 use "core/io"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
 use "std/process"
 use "std/process/pty"
 use "std/sync"
@@ -116,6 +117,87 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
   sync.unlock(&eng.term_lock)
 }
 
+fn sanitize_terminal_utf8(arena: *mem.Arena, raw: str) str {
+  if raw.len == 0 { return "" }
+  out := mem.push_bytes(arena, raw.len)
+  n: usize = 0
+  i: usize = 0
+  for i < raw.len {
+    b0 := raw[i]
+    if b0 < 0x80 {
+      out[n] = b0
+      n += 1
+      i += 1
+      continue
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < raw.len {
+      b1 := raw[i + 1]
+      if (b1 & 0xC0) == 0x80 {
+        out[n] = b0
+        out[n + 1] = b1
+        n += 2
+        i += 2
+        continue
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < raw.len {
+      b1 := raw[i + 1]
+      b2 := raw[i + 2]
+      ok := (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+      if ok && b0 == 0xE0 && b1 < 0xA0 { ok = false }
+      if ok && b0 == 0xED && b1 > 0x9F { ok = false }
+      if ok {
+        out[n] = b0
+        out[n + 1] = b1
+        out[n + 2] = b2
+        n += 3
+        i += 3
+        continue
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < raw.len {
+      b1 := raw[i + 1]
+      b2 := raw[i + 2]
+      b3 := raw[i + 3]
+      ok := (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+      if ok && b0 == 0xF0 && b1 < 0x90 { ok = false }
+      if ok && b0 == 0xF4 && b1 > 0x8F { ok = false }
+      if ok {
+        out[n] = b0
+        out[n + 1] = b1
+        out[n + 2] = b2
+        out[n + 3] = b3
+        n += 4
+        i += 4
+        continue
+      }
+    }
+    out[n] = '?'
+    n += 1
+    i += 1
+  }
+  return strings.from_bytes(out[..n])
+}
+
+fn resolve_terminal_cwd(arena: *mem.Arena, raw_cwd: str) str {
+  cwd := strings.trim(raw_cwd)
+  if cwd.len == 0 { return "." }
+  if cwd == "~" || strings.starts_with(cwd, "~/") {
+    home := process.environment_or(arena, "HOME", "")
+    if home.len > 0 {
+      if cwd == "~" {
+        cwd = home
+      } else {
+        cwd = strings.format(arena, "{}{}", home, cwd[1..])
+      }
+    }
+  }
+  if cwd != "." && !fs.exists(cwd) {
+    home := process.environment_or(arena, "HOME", "")
+    if home.len > 0 && fs.exists(home) { return home }
+    return "."
+  }
+  return cwd
+}
+
 fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRequest) TerminalInfo!io.IoErr {
   sync.lock(&eng.term_lock)
   slot_idx: isize = -1
@@ -137,8 +219,8 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
   errdefer mem.arena_release(term_arena)
 
   // Pick user's $SHELL or fall back cleanly to bash / sh.
-  shell := process.environment_or(term_arena, "SHELL", "")
-  if shell.len == 0 {
+  shell := strings.trim(process.environment_or(term_arena, "SHELL", ""))
+  if shell.len == 0 || !fs.exists(shell) {
     bash := process.find_executable(term_arena, "bash") catch ""
     if bash.len > 0 {
       shell = bash
@@ -147,8 +229,7 @@ fn spawn_terminal_session(eng: *Engine, arena: *mem.Arena, req: CreateTerminalRe
     }
   }
 
-  cwd := req.cwd
-  if cwd.len == 0 { cwd = "." }
+  cwd := resolve_terminal_cwd(term_arena, req.cwd)
 
   cols := req.cols
   if cols == 0 { cols = 90 }
@@ -264,6 +345,95 @@ fn resize_terminal_session(eng: *Engine, id: str, cols: u16, rows: u16) !io.IoEr
   term := slot.term
   sync.unlock(&eng.term_lock)
   try pty.resize(term, pty.Size{ columns: cols, rows: rows })
+}
+
+fn list_terminal_sessions(eng: *Engine, arena: *mem.Arena) []TerminalInfo {
+  out := mem.push_array<TerminalInfo>(arena, MaxTerminals)
+  cnt: usize = 0
+  sync.lock(&eng.term_lock)
+  for *slot in eng.terminals[..] {
+    if !slot.active { continue }
+    out[cnt] = TerminalInfo{
+      id: strings.clone(arena, strings.from_bytes(slot.id_buf[..slot.id_len])),
+      shell: strings.clone(arena, strings.from_bytes(slot.shell_buf[..slot.shell_len])),
+      cwd: strings.clone(arena, strings.from_bytes(slot.cwd_buf[..slot.cwd_len])),
+      exited: slot.exited,
+    }
+    cnt += 1
+  }
+  sync.unlock(&eng.term_lock)
+  return out[..cnt]
+}
+
+fn read_terminal_delta(
+  eng: *Engine,
+  arena: *mem.Arena,
+  id: str,
+  after: u64,
+  wait_ms: i64,
+) TerminalReadResponse!io.IoErr {
+  clamped_wait := wait_ms
+  if clamped_wait < 0 { clamped_wait = 0 }
+  if clamped_wait > 12000 { clamped_wait = 12000 }
+  deadline := unix_ms() + clamped_wait
+  raw_buf := mem.push_bytes(arena, 16384)
+
+  for {
+    sync.lock(&eng.term_lock)
+    idx := find_terminal_slot_locked(eng, id)
+    if idx < 0 {
+      sync.unlock(&eng.term_lock)
+      fail .NotFound
+    }
+    slot := &eng.terminals[#cast(usize, idx)]
+    cursor := after
+    if slot.total_written > cursor {
+      if slot.total_written - cursor > TermRingSize {
+        cursor = slot.total_written - TermRingSize
+      }
+      n := read_terminal_range_locked(slot, cursor, raw_buf)
+      next_cursor := cursor + n
+      exited := slot.exited
+      code := slot.exit_code
+      sync.unlock(&eng.term_lock)
+      safe_data := sanitize_terminal_utf8(arena, strings.from_bytes(raw_buf[..n]))
+      return TerminalReadResponse{
+        id: id,
+        cursor: next_cursor,
+        data: safe_data,
+        exited: exited,
+        exit_code: code,
+      }
+    }
+    if slot.exited {
+      code := slot.exit_code
+      cur := slot.total_written
+      sync.unlock(&eng.term_lock)
+      return TerminalReadResponse{
+        id: id,
+        cursor: cur,
+        data: "",
+        exited: true,
+        exit_code: code,
+      }
+    }
+    now := unix_ms()
+    if clamped_wait <= 0 || now >= deadline {
+      cur := slot.total_written
+      sync.unlock(&eng.term_lock)
+      return TerminalReadResponse{
+        id: id,
+        cursor: cur,
+        data: "",
+        exited: false,
+        exit_code: 0,
+      }
+    }
+    rem := deadline - now
+    if rem > 1000 { rem = 1000 }
+    _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, rem * time.Millisecond) catch .TimedOut
+    sync.unlock(&eng.term_lock)
+  }
 }
 
 fn close_terminal_session(eng: *Engine, id: str) bool {
