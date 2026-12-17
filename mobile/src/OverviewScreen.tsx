@@ -261,7 +261,23 @@ export function OverviewScreen({
 
   const rootPan = useRef(
     PanResponder.create({
-      onStartShouldSetPanResponderCapture: () => Boolean(draggingRef.current),
+      onStartShouldSetPanResponderCapture: (evt) => {
+        if (draggingRef.current) return true;
+        const touches = evt.nativeEvent.touches;
+        if (touches && touches.length === 2) {
+          const d = Math.hypot(
+            touches[0].pageX - touches[1].pageX,
+            touches[0].pageY - touches[1].pageY,
+          );
+          clearPendingHold();
+          pinchOutStartRef.current = d;
+          pinchOutDeltaRef.current = 0;
+          pinchOutDetentRef.current = false;
+          pinchOutActiveRef.current = true;
+          return true;
+        }
+        return false;
+      },
       onMoveShouldSetPanResponderCapture: (evt, gs) => {
         if (draggingRef.current) return true;
         const touches = evt.nativeEvent.touches;
@@ -271,19 +287,13 @@ export function OverviewScreen({
             touches[0].pageY - touches[1].pageY,
           );
           if (pinchOutStartRef.current === null) {
+            clearPendingHold();
             pinchOutStartRef.current = d;
             pinchOutDeltaRef.current = 0;
             pinchOutDetentRef.current = false;
-            return false;
-          }
-          const dd = d - pinchOutStartRef.current;
-          pinchOutDeltaRef.current = dd;
-          if (dd > 24) {
-            clearPendingHold();
             pinchOutActiveRef.current = true;
-            return true;
           }
-          return false;
+          return true;
         }
         pinchOutStartRef.current = null;
         if (pendingStartRef.current) {
@@ -295,6 +305,7 @@ export function OverviewScreen({
         }
         return false;
       },
+      onPanResponderTerminationRequest: () => !pinchOutActiveRef.current && !draggingRef.current,
       onPanResponderGrant: (evt) => {
         if (pinchOutActiveRef.current) return;
         panClaimedRef.current = true;
@@ -304,19 +315,20 @@ export function OverviewScreen({
       onPanResponderMove: (evt) => {
         if (pinchOutActiveRef.current) {
           const touches = evt.nativeEvent.touches;
-          if (touches && touches.length >= 2 && pinchOutStartRef.current !== null) {
+          if (!touches || touches.length < 2) return;
+          if (pinchOutStartRef.current !== null) {
             const d = Math.hypot(
               touches[0].pageX - touches[1].pageX,
               touches[0].pageY - touches[1].pageY,
             );
             const dd = Math.max(0, d - pinchOutStartRef.current);
             pinchOutDeltaRef.current = dd;
-            const sc = Math.min(1.16, 1 + dd / 340);
+            const sc = Math.min(1.16, 1 + dd / 210);
             overviewScale.setValue(sc);
-            if (dd >= 44 && !pinchOutDetentRef.current) {
+            if (dd >= 28 && !pinchOutDetentRef.current) {
               pinchOutDetentRef.current = true;
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            } else if (dd < 44) {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            } else if (dd < 28) {
               pinchOutDetentRef.current = false;
             }
           }
@@ -327,7 +339,7 @@ export function OverviewScreen({
       },
       onPanResponderRelease: () => {
         if (pinchOutActiveRef.current) {
-          const shouldZoomIn = pinchOutDeltaRef.current >= 42;
+          const shouldZoomIn = pinchOutDeltaRef.current >= 26;
           pinchOutActiveRef.current = false;
           pinchOutStartRef.current = null;
           pinchOutDeltaRef.current = 0;
@@ -335,7 +347,7 @@ export function OverviewScreen({
           if (shouldZoomIn) {
             Animated.timing(overviewScale, {
               toValue: 1.14,
-              duration: 90,
+              duration: 80,
               useNativeDriver: true,
             }).start(() => {
               overviewScale.setValue(1);
@@ -345,8 +357,8 @@ export function OverviewScreen({
             Animated.spring(overviewScale, {
               toValue: 1,
               useNativeDriver: true,
-              damping: 22,
-              stiffness: 300,
+              damping: 26,
+              stiffness: 380,
             }).start();
           }
           return;
