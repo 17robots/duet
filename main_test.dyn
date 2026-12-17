@@ -1263,4 +1263,12 @@ fn test_antigravity_hooks_and_real_cwd() {
   testing.expect(!strings.contains(mcp_merged, `"disabled-mcp"`), "mcp merge should skip disabled MCP connections")
   mcp_parsed := json.parse(arena, mcp_merged) catch nil
   testing.expect(mcp_parsed != nil && json.is_object(mcp_parsed), "merged mcp_config.json must be valid JSON")
+
+  // 5. Antigravity subagent role protobuf extraction and prompt unwrapping
+  // Protobuf bytes: 0x0a 0x04 "self" 0x12 0x11 "Kit Site Migrator"
+  sample_hex := "0042270a0473656c6612114b69742053697465204d69677261746f7238"
+  role := extract_antigravity_role_from_summary(arena, sample_hex, "self")
+  testing.expect(role == "Kit Site Migrator", "should extract exact subagent Role from Antigravity raw_summary")
+  unwrapped := strip_antigravity_subagent_prompt(arena, "<SYSTEM_MESSAGE>\n[Message] sender=abc content=Port kit/site to regions\n</SYSTEM_MESSAGE>")
+  testing.expect(unwrapped == "Port kit/site to regions", "should strip Antigravity SYSTEM_MESSAGE wrapper from subagent prompt")
 }

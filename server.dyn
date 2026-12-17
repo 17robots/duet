@@ -1594,6 +1594,21 @@ fn api_run_detail(response: *http.Response, request: *const http.Request, app: *
     try send_api_error(response, 404, "run not found")
     return
   }
+  if run.thread_kind == "subagent" && strings.starts_with(run.external_ref, "antigravity:subagent:") {
+    if sync_antigravity_subagent_by_run(app.eng, arena, run) {
+      run = get_run(app.eng, arena, run_id) catch run
+    }
+  } else if run.session_id.len > 0 && run.thread_kind != "subagent" {
+    _ = sync_antigravity_subagents_for_parent(
+      app.eng,
+      arena,
+      run.session_id,
+      run.id,
+      run.workspace,
+      run.cwd,
+      false,
+    )
+  }
   detail := build_run_detail(app.eng, arena, run)
   try send_json_value<RunDetailResponse>(response, 200, detail)
 }

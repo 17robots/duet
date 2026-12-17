@@ -62,6 +62,8 @@ export function SubagentCard(props: SubagentCardProps) {
   const steps = () => peekDetail()?.steps ?? props.subagent.steps;
   const events = () => peekDetail()?.events ?? props.subagent.events;
   const isExternalT3 = () => (run().external_ref || "").startsWith("t3code:");
+  const isExternalAgy = () => (run().external_ref || "").startsWith("antigravity:");
+  const isExternalSub = () => isExternalT3() || isExternalAgy();
 
   const modelBadge = createMemo(() => {
     const first = steps()[0];
@@ -320,7 +322,7 @@ export function SubagentCard(props: SubagentCardProps) {
             >
               Open in column ↗
             </button>
-            <Show when={props.onSteer && !isExternalT3()}>
+            <Show when={props.onSteer && !isExternalSub()}>
               <button
                 type="button"
                 class="mini-btn"
@@ -332,7 +334,7 @@ export function SubagentCard(props: SubagentCardProps) {
                 {run().status === "running" ? "Steer" : "Follow up"}
               </button>
             </Show>
-            <Show when={props.onPromote && !isExternalT3()}>
+            <Show when={props.onPromote && !isExternalSub()}>
               <button
                 type="button"
                 class="mini-btn"
@@ -345,7 +347,7 @@ export function SubagentCard(props: SubagentCardProps) {
                 ↗ /{promoteWs()}
               </button>
             </Show>
-            <Show when={run().status === "running" && !isExternalT3()}>
+            <Show when={run().status === "running" && !isExternalSub()}>
               <button
                 type="button"
                 class="mini-btn danger-text"
@@ -359,6 +361,9 @@ export function SubagentCard(props: SubagentCardProps) {
             </Show>
             <Show when={isExternalT3()}>
               <span class="tp-tag">Synced from T3 Code</span>
+            </Show>
+            <Show when={isExternalAgy()}>
+              <span class="tp-tag">Antigravity subagent</span>
             </Show>
             <span class="spacer" />
             <button

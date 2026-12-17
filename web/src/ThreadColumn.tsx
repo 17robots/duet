@@ -541,6 +541,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(5);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
+  const [subagentsMenuOpen, setSubagentsMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
   const [findOpen, setFindOpen] = createSignal(false);
@@ -1741,7 +1742,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     >
       {/* Sleek single-line T3-style header: status dot + title + minimal hover-revealed actions */}
       <header
-        class={`tp-header ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}
+        class={`tp-header ${sideMenuOpen() || subagentsMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}
         onDblClick={(e) => {
           const target = e.target as HTMLElement | null;
           if (target?.closest("button, input, textarea, a, .tp-title, .glass-menu")) return;
@@ -1927,6 +1928,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   onClick={(e) => {
                     e.stopPropagation();
                     setSideMenuOpen(false);
+                    setSubagentsMenuOpen(false);
                     setSettleOpen(false);
                     setMoreMenuOpen(false);
                     setProjMenuOpen((v) => !v);
@@ -2104,6 +2106,95 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             )}
           </Show>
+          <Show when={subagents().length > 0}>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class={`subagent-count-btn ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""} ${subagentsMenuOpen() ? "open" : ""}`}
+                title="Inspect subagents spawned by this thread"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSideMenuOpen(false);
+                  setSubagentsMenuOpen((v) => !v);
+                }}
+              >
+                <Show
+                  when={subagents().some((s) => s.run.status === "running")}
+                  fallback={<IconSparkles size={11} />}
+                >
+                  <span class="subagent-live-dot" />
+                </Show>
+                <span>
+                  {subagents().some((s) => s.run.status === "running")
+                    ? `${subagents().filter((s) => s.run.status === "running").length}/${subagents().length}`
+                    : subagents().length}
+                </span>
+                <IconChevronDown size={10} />
+              </button>
+              <Show when={subagentsMenuOpen()}>
+                <div
+                  class="glass-menu side-list-popover subagent-list-popover"
+                  onMouseDown={(e) => e.stopPropagation()}
+                >
+                  <div class="ws-menu-head">
+                    <span class="menu-section-label">Subagents ({subagents().length})</span>
+                    <Show when={earlierSubagents().length > 0}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          setSubagentsMenuOpen(false);
+                          setShowEarlierSubagents(true);
+                          jumpToBottom();
+                        }}
+                      >
+                        Show all inline
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="menu-list">
+                    <For
+                      each={[...subagents()].sort((a, b) => {
+                        const aLive = a.run.status === "running" ? 0 : 1;
+                        const bLive = b.run.status === "running" ? 0 : 1;
+                        if (aLive !== bLive) return aLive - bLive;
+                        return (b.run.created_at || 0) - (a.run.created_at || 0);
+                      })}
+                      keyed={(s) => s.run.id}
+                    >
+                      {(sub) => {
+                        const label = () =>
+                          (sub().run.role || sub().run.title || "").trim() ||
+                          cleanPromptText(sub().run.prompt || "", "Subagent").slice(0, 42);
+                        const st = () => sub().run.status;
+                        const prov = () => sub().steps[0]?.provider || "agent";
+                        return (
+                          <div class="menu-row side-item-row">
+                            <button
+                              type="button"
+                              class="ws-row-hit"
+                              onClick={() => {
+                                setSubagentsMenuOpen(false);
+                                props.onOpenSubagentColumn(sub().run.id);
+                              }}
+                            >
+                              <span class={statusDotClass(st())} />
+                              <span class="menu-row-stack">
+                                <span class="menu-row-label">{label()}</span>
+                                <span class="menu-row-path">
+                                  {prov()} · {st()} · click to open ↗
+                                </span>
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
           <Show when={(props.sideChats?.length ?? 0) > 0}>
             <div class="menu-anchor">
               <button
@@ -2112,6 +2203,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 title="View, restore, or minimize side chats branched from this thread"
                 onClick={(e) => {
                   e.stopPropagation();
+                  setSubagentsMenuOpen(false);
                   setSideMenuOpen((v) => !v);
                 }}
               >
@@ -2178,7 +2270,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
 
         <Show when={!props.overviewMode}>
-          <div class={`tp-actions ${sideMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+          <div class={`tp-actions ${sideMenuOpen() || subagentsMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
             <Show when={props.isCompareCandidate && props.onKeepCompareWinner}>
               <button
                 type="button"

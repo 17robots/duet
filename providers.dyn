@@ -358,10 +358,35 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
           if tpath.len == 0 { tpath = json_str(params, "Path") }
           if tpath.len == 0 { tpath = json_str(params, "path") }
           if tpath.len == 0 { tpath = json_str(params, "file_path") }
+          if tpath.len == 0 && tname == "invoke_subagent" {
+            tpath = strip_outer_quotes(json_str(params, "Role"))
+          }
           if tpath.len > 0 && !strings.contains(tname, tpath) {
             emit_event(eng, run_id, step_id, "tool", strings.format(scratch, "{} {}", tname, tpath))
           } else {
             emit_event(eng, run_id, step_id, "tool", tname)
+          }
+        }
+      } else if state == "DONE" || state == "COMPLETED" {
+        tname := json_str(su, "tool_name")
+        if tname.len == 0 { tname = json_str(tool_info, "name") }
+        if tname.len == 0 { tname = json_str(su, "name") }
+        if tname == "invoke_subagent" {
+          parent_ok := true
+          parent_run := get_run(eng, scratch, run_id) catch {
+            parent_ok = false
+            break RunRecord{}
+          }
+          if parent_ok && parent_run.session_id.len > 0 {
+            _ = sync_antigravity_subagents_for_parent(
+              eng,
+              scratch,
+              parent_run.session_id,
+              parent_run.id,
+              parent_run.workspace,
+              parent_run.cwd,
+              false,
+            )
           }
         }
       } else if state == "ERROR" {
@@ -386,6 +411,22 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
     r_cid := json_str(res_obj, "conversation_id")
     if r_cid.len > 0 {
       set_run_session_id(eng, run_id, r_cid)
+    }
+    parent_ok := true
+    parent_run := get_run(eng, scratch, run_id) catch {
+      parent_ok = false
+      break RunRecord{}
+    }
+    if parent_ok && parent_run.session_id.len > 0 {
+      _ = sync_antigravity_subagents_for_parent(
+        eng,
+        scratch,
+        parent_run.session_id,
+        parent_run.id,
+        parent_run.workspace,
+        parent_run.cwd,
+        false,
+      )
     }
     resp_text := json_str(res_obj, "response")
     if resp_text.len > 0 && strings.len(out) == 0 {

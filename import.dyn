@@ -4024,6 +4024,490 @@ fn sync_t3_subagents_for_parent(
   return any_changed
 }
 
+struct AntigravitySubagentMeta {
+  conv_id: str,
+  title: str,
+  agent_name: str,
+  status: str,
+  step_count: i64,
+  killed: bool,
+  updated_ms: i64,
+  raw_hex: str,
+}
+
+fn antigravity_summaries_db_path(arena: *mem.Arena) str {
+  home := home_dir(arena)
+  if home.len == 0 { return "" }
+  p := strings.format(arena, "{}/.gemini/antigravity-cli/conversation_summaries.db", trim_trailing_slash(home))
+  if fs.exists(p) { return p }
+  return ""
+}
+
+fn hex_nibble_val(ch: u8) i32 {
+  if ch >= '0' && ch <= '9' { return ch - '0' }
+  if ch >= 'a' && ch <= 'f' { return (ch - 'a') + 10 }
+  if ch >= 'A' && ch <= 'F' { return (ch - 'A') + 10 }
+  return -1
+}
+
+fn decode_hex_bytes(arena: *mem.Arena, hex_s: str) []u8 {
+  if hex_s.len < 2 {
+    empty: []u8
+    return empty
+  }
+  n := hex_s.len / 2
+  out := mem.push_bytes(arena, n)
+  for i in 0..n {
+    hi := hex_nibble_val(hex_s[i * 2])
+    lo := hex_nibble_val(hex_s[i * 2 + 1])
+    if hi < 0 || lo < 0 {
+      return out[..i]
+    }
+    out[i] = #cast(u8, (hi << 4) | lo)
+  }
+  return out
+}
+
+fn extract_antigravity_role_from_summary(arena: *mem.Arena, raw_hex: str, agent_name: str) str {
+  if raw_hex.len < 8 || agent_name.len == 0 || agent_name.len > 120 { return "" }
+  raw := decode_hex_bytes(arena, raw_hex)
+  needle_len := 2 + agent_name.len + 1
+  if raw.len < needle_len + 2 { return "" }
+  for pos in 0..(raw.len - needle_len) {
+    if raw[pos] != 0x0a || raw[pos + 1] != #cast(u8, agent_name.len) { continue }
+    matched := true
+    for j in 0..agent_name.len {
+      if raw[pos + 2 + j] != agent_name[j] {
+        matched = false
+        break
+      }
+    }
+    if !matched { continue }
+    if raw[pos + 2 + agent_name.len] != 0x12 { continue }
+    idx := pos + needle_len
+    slen: usize = 0
+    shift: u64 = 0
+    for idx < raw.len && shift <= 28 {
+      b := raw[idx]
+      idx += 1
+      slen |= (#cast(usize, b & 0x7f) << shift)
+      if (b & 0x80) == 0 { break }
+      shift += 7
+    }
+    if slen > 0 && slen <= 160 && idx + slen <= raw.len {
+      role := normalize_text_snippet(arena, strings.from_bytes(raw[idx..idx + slen]), 72)
+      if role.len > 0 { return role }
+    }
+  }
+  return ""
+}
+
+fn strip_antigravity_subagent_prompt(arena: *mem.Arena, raw: str) str {
+  trimmed := strings.trim(raw)
+  if trimmed.len == 0 { return "" }
+  idx := strings.find(trimmed, "content=") catch { return trimmed }
+  rest := trimmed[idx + 8..]
+  end_tag := strings.find(rest, "</SYSTEM_MESSAGE>") catch rest.len
+  return strings.trim(strings.clone(arena, rest[..end_tag]))
+}
+
+fn strip_outer_quotes(s: str) str {
+  t := strings.trim(s)
+  if t.len >= 2 && t[0] == '"' && t[t.len - 1] == '"' {
+    return strings.trim(t[1..t.len - 1])
+  }
+  return t
+}
+
+fn parse_antigravity_subagent_transcript(
+  arena: *mem.Arena,
+  conv_id: str,
+  run_id: str,
+  step_id: str,
+  out_prompt: *str,
+  out_output: *str,
+  out_model: *str,
+  out_start_ms: *i64,
+) []EventRecord {
+  empty_evs: []EventRecord
+  home := home_dir(arena)
+  if home.len == 0 || conv_id.len == 0 { return empty_evs }
+  tpath := strings.format(arena, "{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl", trim_trailing_slash(home), conv_id)
+  if !fs.exists(tpath) { return empty_evs }
+  raw := fs.read_text(arena, tpath) catch { return empty_evs }
+  if raw.len == 0 { return empty_evs }
+
+  ev_cap: usize = 64
+  evs := mem.push_array<EventRecord>(arena, ev_cap)
+  ev_cnt: usize = 0
+  line_arena := mem.arena_alloc(0)
+  defer mem.arena_release(line_arena)
+
+  pos: usize = 0
+  for pos < raw.len {
+    nl := strings.find_byte(raw[pos..], '\n') catch (raw.len - pos)
+    line := strings.trim(raw[pos..pos + nl])
+    pos += nl
+    if pos < raw.len && raw[pos] == '\n' { pos += 1 }
+    if line.len == 0 || line[0] != '{' { continue }
+
+    mem.arena_reset(line_arena)
+    obj := json.parse(line_arena, line) catch { continue }
+    if !json.is_object(obj) { continue }
+    typ := json_str(obj, "type")
+    ts := parse_iso_ms(json_str(obj, "created_at"))
+    if out_start_ms.* == 0 && ts > 0 { out_start_ms.* = ts }
+
+    if typ == "SYSTEM_MESSAGE" && out_prompt.*.len == 0 {
+      c := strip_antigravity_subagent_prompt(arena, json_str(obj, "content"))
+      if c.len > 0 { out_prompt.* = c }
+      continue
+    }
+    if typ == "PLANNER_RESPONSE" {
+      m := json_str(obj, "model")
+      if m.len > 0 && out_model.*.len == 0 {
+        out_model.* = strings.clone(arena, m)
+      }
+      th := strings.trim(json_str(obj, "thinking"))
+      if th.len > 0 {
+        sn := normalize_text_snippet(arena, th, 220)
+        if sn.len > 0 {
+          if ev_cnt >= ev_cap {
+            for k in 1..ev_cap { evs[k - 1] = evs[k] }
+            ev_cnt = ev_cap - 1
+          }
+          evs[ev_cnt] = EventRecord{ run_id: run_id, step_id: step_id, kind: "thought", text: sn, ts: ts }
+          ev_cnt += 1
+        }
+      }
+      tcs := json.object_get(obj, "tool_calls")
+      if json.is_array(tcs) {
+        tc_n := json.count(tcs)
+        for ti in 0..tc_n {
+          tc := json.at(tcs, ti)
+          tname := json_str(tc, "name")
+          if tname.len == 0 { continue }
+          targs := json.object_get(tc, "args")
+          ev_kind: str = "tool"
+          ev_text: str = strings.clone(arena, tname)
+          if tname == "run_command" {
+            cmd := strip_outer_quotes(json_str(targs, "CommandLine"))
+            if cmd.len > 0 {
+              ev_kind = "command"
+              ev_text = strings.format(arena, "$ {}", normalize_text_snippet(arena, cmd, 180))
+            }
+          } else {
+            p := strip_outer_quotes(json_str(targs, "Path"))
+            if p.len == 0 { p = strip_outer_quotes(json_str(targs, "Role")) }
+            if p.len > 0 {
+              ev_text = strings.format(arena, "{} {}", tname, normalize_text_snippet(arena, p, 140))
+            }
+          }
+          if ev_cnt >= ev_cap {
+            for k in 1..ev_cap { evs[k - 1] = evs[k] }
+            ev_cnt = ev_cap - 1
+          }
+          evs[ev_cnt] = EventRecord{ run_id: run_id, step_id: step_id, kind: ev_kind, text: ev_text, ts: ts }
+          ev_cnt += 1
+        }
+      }
+      c := strings.trim(json_str(obj, "content"))
+      if c.len > 0 {
+        out_output.* = strings.clone(arena, c)
+      }
+    }
+  }
+  return evs[..ev_cnt]
+}
+
+fn map_antigravity_subagent_status(raw_status: str, killed: bool) str {
+  if killed { return "cancelled" }
+  if raw_status == "CASCADE_RUN_STATUS_RUNNING" { return "running" }
+  return "completed"
+}
+
+fn upsert_antigravity_subagent_meta(
+  eng: *Engine,
+  arena: *mem.Arena,
+  meta: AntigravitySubagentMeta,
+  parent_duet_id: str,
+  parent_workspace: str,
+  parent_cwd: str,
+  force: bool,
+) bool {
+  ws := strings.trim(parent_workspace)
+  if ws.len == 0 { ws = "home" }
+  cwd := strings.trim(parent_cwd)
+  if cwd.len == 0 { cwd = "." }
+
+  child_ext_ref := strings.format(arena, "antigravity:subagent:{}", meta.conv_id)
+  existing_id := find_run_id_by_external_ref_db(eng, arena, child_ext_ref)
+
+  home := home_dir(arena)
+  tpath := ""
+  if home.len > 0 {
+    tpath = strings.format(arena, "{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl", trim_trailing_slash(home), meta.conv_id)
+  }
+  c_sig: u64 = 14695981039346656037
+  c_sig = fnv_mix_u64(c_sig, #cast(u64, meta.step_count))
+  c_sig = fnv_mix_u64(c_sig, #cast(u64, meta.updated_ms))
+  if meta.killed {
+    c_sig = fnv_mix_u64(c_sig, 4)
+  } else if meta.status == "CASCADE_RUN_STATUS_RUNNING" {
+    c_sig = fnv_mix_u64(c_sig, 2)
+  } else {
+    c_sig = fnv_mix_u64(c_sig, 1)
+  }
+  if tpath.len > 0 {
+    t_ok := true
+    tmeta := fs.metadata(tpath) catch {
+      t_ok = false
+      break fs.Metadata{}
+    }
+    if t_ok {
+      c_sig = fnv_mix_u64(c_sig, tmeta.size)
+      c_sig = fnv_mix_u64(c_sig, #cast(u64, tmeta.modified_seconds))
+    }
+  }
+
+  if existing_id.len > 0 && !force && c_sig != 0 && t3_sig_matches(existing_id, c_sig) {
+    return false
+  }
+
+  role_title := extract_antigravity_role_from_summary(arena, meta.raw_hex, meta.agent_name)
+  if role_title.len == 0 { role_title = normalize_text_snippet(arena, meta.title, 72) }
+  if role_title.len == 0 && meta.agent_name.len > 0 && meta.agent_name != "self" {
+    role_title = meta.agent_name
+  }
+  if role_title.len == 0 { role_title = "Subagent" }
+
+  status := map_antigravity_subagent_status(meta.status, meta.killed)
+  target_id := existing_id
+  if target_id.len == 0 {
+    target_id = next_run_id(eng, arena)
+  }
+
+  c_prompt: str = ""
+  c_output: str = ""
+  c_model: str = ""
+  c_start_ms: i64 = 0
+  activities := parse_antigravity_subagent_transcript(
+    arena,
+    meta.conv_id,
+    target_id,
+    "step-1",
+    &c_prompt,
+    &c_output,
+    &c_model,
+    &c_start_ms,
+  )
+
+  now := unix_ms()
+  if c_start_ms == 0 { c_start_ms = meta.updated_ms }
+  if c_start_ms == 0 { c_start_ms = now }
+  upd_ts := meta.updated_ms
+  if upd_ts == 0 { upd_ts = now }
+  done_ts := upd_ts
+  if status == "running" { done_ts = 0 }
+  if c_prompt.len == 0 { c_prompt = role_title }
+
+  steps := mem.push_array<StepRecord>(arena, 1)
+  empty_needs: []str
+  steps[0] = StepRecord{
+    run_id: target_id,
+    step_id: "step-1",
+    title: "Subagent",
+    kind: "agent",
+    provider: "antigravity",
+    model: c_model,
+    needs: empty_needs,
+    prompt: c_prompt,
+    status: status,
+    output: c_output,
+    started_at: c_start_ms,
+    finished_at: done_ts,
+    seq: 1,
+  }
+
+  if existing_id.len == 0 {
+    sub_run := RunRecord{
+      id: target_id,
+      workspace: ws,
+      workflow_name: "import",
+      title: role_title,
+      prompt: c_prompt,
+      status: status,
+      cwd: cwd,
+      session_id: meta.conv_id,
+      parent_run_id: parent_duet_id,
+      thread_kind: "subagent",
+      role: role_title,
+      interaction_mode: "default",
+      created_at: c_start_ms,
+      updated_at: upd_ts,
+      finished_at: done_ts,
+      external_ref: child_ext_ref,
+    }
+    insert_imported_run_db(eng, sub_run, steps, activities, child_ext_ref) catch {
+      return false
+    }
+    if c_sig != 0 { t3_sig_store(target_id, c_sig) }
+    emit_event(eng, parent_duet_id, "", "subagent", target_id)
+    return true
+  }
+
+  ensure_subagent_parent_db(eng, existing_id, parent_duet_id)
+  if !imported_run_content_changed(eng, arena, existing_id, status, steps, activities) {
+    if c_sig != 0 { t3_sig_store(existing_id, c_sig) }
+    return false
+  }
+  replace_imported_steps_db(eng, existing_id, role_title, c_prompt, meta.conv_id, status, upd_ts, steps, activities) catch {
+    return false
+  }
+  if c_sig != 0 { t3_sig_store(existing_id, c_sig) }
+  emit_event(eng, existing_id, "", "run_synced", strings.format(arena, "Synced Antigravity subagent {}", role_title))
+  return true
+}
+
+fn sync_antigravity_subagents_for_parent(
+  eng: *Engine,
+  arena: *mem.Arena,
+  parent_session_id: str,
+  parent_duet_id: str,
+  parent_workspace: str,
+  parent_cwd: str,
+  force: bool,
+) bool {
+  if parent_session_id.len == 0 || parent_duet_id.len == 0 { return false }
+  db_path := antigravity_summaries_db_path(arena)
+  if db_path.len == 0 { return false }
+
+  db: sqlite.Database
+  db_open := true
+  db = open_external_sqlite_ro(db_path) catch {
+    db_open = false
+    break db
+  }
+  if !db_open { return false }
+  defer sqlite.close(db)
+
+  prep_ok := true
+  prep := sq_prepare(
+    db,
+    `SELECT conversation_id,
+            COALESCE(title, ''),
+            COALESCE(agent_name, ''),
+            COALESCE(status, ''),
+            step_count,
+            COALESCE(killed, 0),
+            COALESCE(last_modified_time, ''),
+            COALESCE(hex(raw_summary), '')
+     FROM conversation_summaries
+     WHERE parent_conversation_id = ?1
+     ORDER BY last_modified_time ASC
+     LIMIT 64`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return false }
+
+  list := mem.push_array<AntigravitySubagentMeta>(arena, 64)
+  cnt: usize = 0
+  {
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    q_ok := true
+    sqlite.query(&stmt, parent_session_id) catch { q_ok = false }
+    if !q_ok { return false }
+    defer sqlite.done(&stmt)
+    for (sqlite.next(&stmt) catch false) && cnt < list.len {
+      list[cnt] = AntigravitySubagentMeta{
+        conv_id: sq_text(arena, &stmt, 0),
+        title: sq_text(arena, &stmt, 1),
+        agent_name: sq_text(arena, &stmt, 2),
+        status: sq_text(arena, &stmt, 3),
+        step_count: sqlite.integer(&stmt, 4),
+        killed: sqlite.integer(&stmt, 5) != 0,
+        updated_ms: parse_iso_ms(sq_text(arena, &stmt, 6)),
+        raw_hex: sq_text(arena, &stmt, 7),
+      }
+      cnt += 1
+    }
+  }
+  if cnt == 0 { return false }
+
+  sub_arena := mem.arena_alloc(0)
+  defer mem.arena_release(sub_arena)
+  any_changed := false
+  for i in 0..cnt {
+    mem.arena_reset(sub_arena)
+    if upsert_antigravity_subagent_meta(eng, sub_arena, list[i], parent_duet_id, parent_workspace, parent_cwd, force) {
+      any_changed = true
+    }
+  }
+  return any_changed
+}
+
+fn sync_antigravity_subagent_by_run(eng: *Engine, arena: *mem.Arena, run: RunRecord) bool {
+  if !strings.starts_with(run.external_ref, "antigravity:subagent:") { return false }
+  conv_id := run.external_ref[21..]
+  if conv_id.len == 0 || run.parent_run_id.len == 0 { return false }
+  db_path := antigravity_summaries_db_path(arena)
+  if db_path.len == 0 { return false }
+
+  db: sqlite.Database
+  db_open := true
+  db = open_external_sqlite_ro(db_path) catch {
+    db_open = false
+    break db
+  }
+  if !db_open { return false }
+  defer sqlite.close(db)
+
+  prep_ok := true
+  prep := sq_prepare(
+    db,
+    `SELECT conversation_id,
+            COALESCE(title, ''),
+            COALESCE(agent_name, ''),
+            COALESCE(status, ''),
+            step_count,
+            COALESCE(killed, 0),
+            COALESCE(last_modified_time, ''),
+            COALESCE(hex(raw_summary), '')
+     FROM conversation_summaries
+     WHERE conversation_id = ?1
+     LIMIT 1`,
+  ) catch {
+    prep_ok = false
+    break sqlite.Prepared{}
+  }
+  if !prep_ok { return false }
+
+  meta: AntigravitySubagentMeta
+  found := false
+  {
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    if sqlite.first(&stmt, conv_id) catch false {
+      meta = AntigravitySubagentMeta{
+        conv_id: sq_text(arena, &stmt, 0),
+        title: sq_text(arena, &stmt, 1),
+        agent_name: sq_text(arena, &stmt, 2),
+        status: sq_text(arena, &stmt, 3),
+        step_count: sqlite.integer(&stmt, 4),
+        killed: sqlite.integer(&stmt, 5) != 0,
+        updated_ms: parse_iso_ms(sq_text(arena, &stmt, 6)),
+        raw_hex: sq_text(arena, &stmt, 7),
+      }
+      found = true
+    }
+  }
+  if !found { return false }
+  return upsert_antigravity_subagent_meta(eng, arena, meta, run.parent_run_id, run.workspace, run.cwd, false)
+}
+
 fn sync_imported_run_internal(
   eng: *Engine,
   arena: *mem.Arena,

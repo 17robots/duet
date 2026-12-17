@@ -220,6 +220,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const [submitting, setSubmitting] = createSignal(false);
   const [localDone, setLocalDone] = createSignal<"pending" | "answered" | "dismissed">("pending");
   const [localAnswers, setLocalAnswers] = createSignal<Record<string, unknown> | null>(null);
+  const [answeredExpanded, setAnsweredExpanded] = createSignal(false);
 
   // Initialize default values once when spec loads
   createEffect(
@@ -375,9 +376,108 @@ export function PromptInputCard(props: PromptInputCardProps) {
     }
   };
 
+  const compactAnswerLabel = createMemo(() => {
+    if (effectiveStatus() === "dismissed") return "Skipped";
+    if (isSecretCard()) return "🔒 Delivered";
+    const qs = questions();
+    const ans = resolvedAnswers();
+    if (qs.length === 1) {
+      const val = resolveAnswerDisplay(qs[0], ans[qs[0].id]);
+      return val.length > 44 ? `${val.slice(0, 41)}…` : val;
+    }
+    const parts = qs
+      .map((q) => resolveAnswerDisplay(q, ans[q.id]))
+      .filter((v) => v && v !== "—");
+    if (parts.length === 0) return "Answered";
+    const joined = parts.join(" · ");
+    return joined.length > 48 ? `${joined.slice(0, 45)}…` : joined;
+  });
+
+  const compactAnswerTone = createMemo(() => {
+    if (effectiveStatus() === "dismissed") return "dismissed";
+    const lbl = compactAnswerLabel().toLowerCase();
+    if (lbl === "deny" || lbl === "denied" || lbl === "no") return "denied";
+    return "answered";
+  });
+
+  const descriptionText = () => (props.description || spec()?.description || "").trim();
+  const isCommandDesc = () => descriptionText().startsWith("$ ");
+  const singleLineDesc = () => descriptionText().replace(/\s+/g, " ").trim();
+
   return (
     <Show when={spec()}>
       {(s) => (
+        <Show
+          when={effectiveStatus() === "pending"}
+          fallback={
+            <div class={`prompt-card-done ${compactAnswerTone()} ${answeredExpanded() ? "expanded" : ""}`}>
+              <button
+                type="button"
+                class="prompt-done-bar"
+                title={answeredExpanded() ? "Collapse prompt details" : "Click to inspect prompt details"}
+                onClick={() => setAnsweredExpanded((v) => !v)}
+              >
+                <span class={`prompt-pill-badge ${compactAnswerTone()}`}>
+                  {compactAnswerTone() === "denied"
+                    ? "✕"
+                    : effectiveStatus() === "dismissed"
+                      ? "–"
+                      : "✓"}
+                </span>
+                <span class="prompt-done-title">
+                  {props.title || s().title || "Prompt"}
+                </span>
+                <Show when={singleLineDesc()}>
+                  <span class={`prompt-done-preview ${isCommandDesc() ? "is-cmd" : ""}`}>
+                    {singleLineDesc()}
+                  </span>
+                </Show>
+                <span class={`prompt-done-answer ${compactAnswerTone()}`}>
+                  {compactAnswerLabel()}
+                </span>
+                <span class="prompt-done-chev" aria-hidden="true">
+                  {answeredExpanded() ? "▾" : "▸"}
+                </span>
+              </button>
+              <Show when={answeredExpanded()}>
+                <div class="prompt-done-details">
+                  <Show when={descriptionText()}>
+                    <div class={`prompt-card-desc ${isCommandDesc() ? "is-cmd" : ""}`}>
+                      {descriptionText()}
+                    </div>
+                  </Show>
+                  <div class="prompt-summary">
+                    <Show
+                      when={effectiveStatus() === "answered"}
+                      fallback={<span class="prompt-summary-muted">Skipped by user.</span>}
+                    >
+                      <Show
+                        when={!isSecretCard()}
+                        fallback={
+                          <span class="prompt-summary-muted">
+                            🔒 Secret delivered securely (redacted from history)
+                          </span>
+                        }
+                      >
+                        <For each={questions()} keyed={(q) => q.id}>
+                          {(q) => {
+                            const formatted = () => resolveAnswerDisplay(q(), resolvedAnswers()[q().id]);
+                            return (
+                              <div class="prompt-summary-row">
+                                <span class="prompt-summary-q">{q().header || q().question}</span>
+                                <span class="prompt-summary-a">{formatted()}</span>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </Show>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          }
+        >
         <div
           class={`prompt-card ${effectiveStatus()} ${isSecretCard() ? "is-secret" : ""}`}
           tabindex={0}
@@ -387,13 +487,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
           <div class="prompt-card-head">
             <div class="prompt-head-left">
               <span class={`prompt-pill-badge ${effectiveStatus()}`}>
-                {effectiveStatus() === "answered"
-                  ? "✓ Answered"
-                  : effectiveStatus() === "dismissed"
-                    ? "Dismissed"
-                    : isSecretCard()
-                      ? "🔒 Secret Input"
-                      : "Question"}
+                {isSecretCard() ? "🔒 Secret Input" : "Question"}
               </span>
               <span class="prompt-card-title">
                 {props.title || s().title || "Input Needed"}
@@ -402,50 +496,19 @@ export function PromptInputCard(props: PromptInputCardProps) {
                 <span class="tp-tag">{props.sourceBadge}</span>
               </Show>
             </div>
-            <Show when={effectiveStatus() === "pending" && currentQ()}>
+            <Show when={currentQ()}>
               <span class="prompt-type-tag">{typeBadgeLabel(currentQ()!.type)}</span>
             </Show>
           </div>
 
-          <Show when={props.description || s().description}>
-            <div class="prompt-card-desc">{props.description || s().description}</div>
+          <Show when={descriptionText()}>
+            <div class={`prompt-card-desc ${isCommandDesc() ? "is-cmd" : ""}`}>
+              {descriptionText()}
+            </div>
           </Show>
 
-          {/* Completed / Dismissed compact summary */}
-          <Show
-            when={effectiveStatus() === "pending"}
-            fallback={
-              <div class="prompt-summary">
-                <Show
-                  when={effectiveStatus() === "answered"}
-                  fallback={<span class="prompt-summary-muted">Skipped by user.</span>}
-                >
-                  <Show
-                    when={!isSecretCard()}
-                    fallback={
-                      <span class="prompt-summary-muted">
-                        🔒 Secret delivered securely (redacted from history)
-                      </span>
-                    }
-                  >
-                    <For each={questions()} keyed={(q) => q.id}>
-                      {(q) => {
-                        const formatted = () => resolveAnswerDisplay(q(), resolvedAnswers()[q().id]);
-                        return (
-                          <div class="prompt-summary-row">
-                            <span class="prompt-summary-q">{q().header || q().question}</span>
-                            <span class="prompt-summary-a">{formatted()}</span>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </Show>
-                </Show>
-              </div>
-            }
-          >
-            {/* Multi-step wizard stepper */}
-            <Show when={questions().length > 1}>
+          {/* Multi-step wizard stepper */}
+          <Show when={questions().length > 1}>
               <div class="prompt-stepper">
                 <For each={questions()} keyed={(q) => q.id}>
                   {(q, idx) => (
@@ -783,8 +846,8 @@ export function PromptInputCard(props: PromptInputCardProps) {
                 </button>
               </Show>
             </div>
-          </Show>
         </div>
+        </Show>
       )}
     </Show>
   );
