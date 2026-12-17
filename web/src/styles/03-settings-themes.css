@@ -165,6 +165,33 @@
   border-color: rgba(125, 211, 252, 0.45);
 }
 
+.settings-input {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.028);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.settings-input::placeholder {
+  color: var(--text-dim);
+}
+
+.settings-input:hover {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.settings-input:focus {
+  border-color: rgba(125, 211, 252, 0.42);
+  background: rgba(255, 255, 255, 0.048);
+}
+
 .settings-prov-grid {
   display: flex;
   flex-direction: column;
@@ -2205,6 +2232,22 @@ button.conn-badge.clickable:hover {
 [data-theme="paper"] .dcf-editor {
   background: #ffffff;
   color: var(--text);
+}
+
+[data-theme="paper"] .settings-input {
+  background: rgba(15, 23, 42, 0.035);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: var(--text);
+}
+
+[data-theme="paper"] .settings-input:hover {
+  background: rgba(15, 23, 42, 0.055);
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+[data-theme="paper"] .settings-input:focus {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.45);
 }
 
 /* Accent Color Overrides */

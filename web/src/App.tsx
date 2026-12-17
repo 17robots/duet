@@ -5787,7 +5787,7 @@ export function App() {
           spawnComputerColumn();
         } else if (matchChord(e, kb.openSettings)) {
           e.preventDefault();
-          setSettingsTab("projects");
+          if (!settingsOpen()) setSettingsTab("general");
           setSettingsOpen((v) => !v);
         } else if (matchChord(e, kb.openLab)) {
           e.preventDefault();
@@ -10572,9 +10572,10 @@ export function App() {
             class={`chrome-btn icon-only has-alt-hint ${settingsOpen() ? "active" : ""}`}
             onClick={() => {
               setNewMenuOpen(false);
+              if (!settingsOpen()) setSettingsTab("general");
               setSettingsOpen((v) => !v);
             }}
-            title="Settings & Projects (Alt+,)"
+            title="Settings (Alt+,)"
           >
             <IconSettings size={14} />
             <span class="alt-kbd-hint" aria-hidden="true">
@@ -12255,7 +12256,10 @@ export function App() {
             onSpawnFiles={() => spawnFilesColumn()}
             onSpawnDiff={() => spawnDiffColumn()}
             onSpawnPreview={() => spawnPreviewColumn()}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSettings={() => {
+              setSettingsTab("general");
+              setSettingsOpen(true);
+            }}
             onSwitchWorkspace={(ws) => {
               ensureWorkspaceRegistered(ws);
               setActiveWorkspace(ws);
