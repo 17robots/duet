@@ -99,6 +99,7 @@ fn create_jj_workspace(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
       if msg.len == 0 { msg = strings.trim(cap.output) }
       return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
     }
+    copy_worktree_env_files(root, ws_path)
     return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
   }
 
@@ -111,6 +112,7 @@ fn create_jj_workspace(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
     if msg.len == 0 { msg = strings.trim(cap.output) }
     return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
   }
+  copy_worktree_env_files(root, ws_path)
   return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
 }
 
@@ -129,7 +131,7 @@ fn create_isolated_workspace(
       return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
     }
   }
-  wt := create_git_worktree(repo_dir, run_id)
+  wt := create_git_worktree(repo_dir, run_id, base_ref)
   return WorktreeInfo{
     ok: wt.ok,
     vcs: "git",

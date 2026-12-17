@@ -1183,7 +1183,7 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
       if lid == winner.id { continue }
       lrun := get_run(app.eng, lid) catch { continue }
       if lrun.worktree_path.len > 0 {
-        cleanup_isolated_workspace(app.eng, &lrun)
+        cleanup_isolated_workspace(app.eng, &lrun, true)
       }
       _ = settle_run_db(app.eng, lid, "Settled as race contender")
       _ = set_run_archived(app.eng, lid, true)
@@ -1333,7 +1333,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     }
     cleaned := false
     if req.cleanup && verified {
-      cleanup_isolated_workspace(app.eng, &run)
+      cleanup_isolated_workspace(app.eng, &run, true)
       _ = settle_run_db(app.eng, run.id, "Merged via Merge Queue")
       cleaned = true
     }
@@ -3268,7 +3268,7 @@ fn api_run_delete(response: *http.Response, request: *const http.Request, app: *
       break RunRecord{}
     }
     if has_run {
-      cleanup_isolated_workspace(app.eng, &existing)
+      cleanup_isolated_workspace(app.eng, &existing, true)
     }
     deleted := delete_run_db(app.eng, run_id)
     if deleted {
@@ -3374,7 +3374,7 @@ fn api_run_archive(response: *http.Response, request: *const http.Request, app: 
       break RunRecord{}
     }
     if has_run {
-      cleanup_isolated_workspace(app.eng, &existing)
+      cleanup_isolated_workspace(app.eng, &existing, false)
     }
     _ = set_run_archived(app.eng, run_id, true)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
@@ -3444,7 +3444,7 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
     }
 
     if req.cleanup_worktree && run.worktree_path.len > 0 {
-      cleanup_isolated_workspace(app.eng, &run)
+      cleanup_isolated_workspace(app.eng, &run, true)
       cleaned = true
     }
 
@@ -3472,7 +3472,7 @@ fn api_runs_settle_all(response: *http.Response, request: *const http.Request, a
         break RunRecord{}
       }
       if has_r {
-        cleanup_isolated_workspace(app.eng, &r)
+        cleanup_isolated_workspace(app.eng, &r, false)
       }
       emit_event(app.eng, id, "", "run_settled", strings.trim(req.note))
     }

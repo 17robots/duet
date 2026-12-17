@@ -644,7 +644,45 @@ fn read_custom_command_by_name(cwd: str, name: str) CommandReadResponse!io.IoErr
 // ============================================================
 // GIT WORKTREES, PER-TURN DIFF SNAPSHOTS & REWIND
 // ============================================================
-fn create_git_worktree(repo_dir: str, run_id: str) WorktreeInfo in region {
+fn ensure_duet_git_exclude(git_b: str, repo_root: str) in region {
+  gdir_argv: [3]str = [git_b, "rev-parse", "--git-common-dir"]
+  gdir_cap := run_lab_cmd(git_b, gdir_argv[..], repo_root) catch { return }
+  if gdir_cap.exit.code != 0 { return }
+  gdir := strings.trim(gdir_cap.output)
+  if gdir.len == 0 { return }
+  info_dir := ""
+  if gdir[0] == '/' {
+    info_dir = strings.format("{}/info", gdir)
+  } else {
+    info_dir = strings.format("{}/{}/info", repo_root, gdir)
+  }
+  fs.make_directory_all(info_dir) catch { return }
+  excl_path := strings.format("{}/exclude", info_dir)
+  existing := read_text_capped(excl_path, 256 * KiB) catch ""
+  if strings.contains(existing, ".duet/") || strings.contains(existing, "\n.duet\n") {
+    return
+  }
+  next_body := existing
+  if next_body.len > 0 && next_body[next_body.len - 1] != '\n' {
+    next_body = strings.format("{}\n", next_body)
+  }
+  next_body = strings.format("{}.duet/\n", next_body)
+  fs.write_all(excl_path, next_body) catch {}
+}
+
+fn copy_worktree_env_files(repo_root: str, wt_path: str) in region {
+  names: [3]str = [".env", ".env.local", ".env.development.local"]
+  for name in names {
+    src := strings.format("{}/{}", repo_root, name)
+    dst := strings.format("{}/{}", wt_path, name)
+    if fs.exists(src) && !fs.exists(dst) {
+      raw := read_text_capped(src, 512 * KiB) catch { continue }
+      fs.write_all(dst, raw) catch {}
+    }
+  }
+}
+
+fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo in region {
   dir := repo_dir
   if dir.len == 0 { dir = "." }
   git_b := process.find_executable("git") catch ""
@@ -658,23 +696,45 @@ fn create_git_worktree(repo_dir: str, run_id: str) WorktreeInfo in region {
     return WorktreeInfo{ ok: false, error: "not inside a git repository" }
   }
   repo_root := strings.trim(top_cap.output)
+  ensure_duet_git_exclude(git_b, repo_root)
+
+  // Prune any stale worktree registrations so parallel thread creation never hits stale locks
+  prune_argv: [3]str = [git_b, "worktree", "prune"]
+  _ = run_lab_cmd(git_b, prune_argv[..], repo_root) catch { break CmdCaptured{} }
+
   wt_base := strings.format("{}/.duet/worktrees", repo_root)
   fs.make_directory_all(wt_base) catch {}
 
   short := run_id
   if short.len > 18 { short = short[short.len - 12..] }
   branch := strings.format("duet/{}", short)
+  // Avoid collision if a previous run reused the same short suffix
+  chk_argv: [4]str = [git_b, "rev-parse", "--verify", strings.format("refs/heads/{}", branch)]
+  chk_cap := run_lab_cmd(git_b, chk_argv[..], repo_root) catch { break CmdCaptured{} }
+  if chk_cap.exit.code == 0 {
+    branch = strings.format("duet/{}-{}", short, unix_ms() % 10000)
+  }
   wt_path := strings.format("{}/{}", wt_base, run_id)
 
-  argv: [6]str = [git_b, "worktree", "add", "-b", branch, wt_path]
-  cap := run_lab_cmd(git_b, argv[..], repo_root) catch err {
-    return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
+  bref := strings.trim(base_ref)
+  cap := CmdCaptured{}
+  if bref.len > 0 {
+    argv7: [7]str = [git_b, "worktree", "add", "-b", branch, wt_path, bref]
+    cap = run_lab_cmd(git_b, argv7[..], repo_root) catch err {
+      return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
+    }
+  } else {
+    argv6: [6]str = [git_b, "worktree", "add", "-b", branch, wt_path]
+    cap = run_lab_cmd(git_b, argv6[..], repo_root) catch err {
+      return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
+    }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = strings.trim(cap.output) }
     return WorktreeInfo{ ok: false, error: msg }
   }
+  copy_worktree_env_files(repo_root, wt_path)
   return WorktreeInfo{ ok: true, path: wt_path, branch: branch }
 }
 
@@ -2537,6 +2597,19 @@ fn apply_worktree_to_base(
   }
   if target_ref.len == 0 {
     return WorktreeMergeResult{ ok: false, error: "Could not resolve worktree commit/branch" }
+  }
+
+  // Guard against merging into a dirty base working tree (gives clear actionable guidance)
+  base_st_argv: [3]str = [git, "status", "--porcelain"]
+  base_st_cap := run_lab_cmd(git, base_st_argv[..], base) catch { break CmdCaptured{} }
+  if strings.trim(base_st_cap.output).len > 0 {
+    return WorktreeMergeResult{
+      ok: false,
+      merged: false,
+      conflict_files: empty_cf,
+      detail: "",
+      error: "Base workspace has uncommitted changes — commit or stash them first, or ship a PR from this worktree branch.",
+    }
   }
 
   // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
