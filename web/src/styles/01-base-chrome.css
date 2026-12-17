@@ -548,6 +548,7 @@ select {
   min-height: 0;
   display: grid;
   grid-template-columns: 22px 1fr;
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   background: var(--canvas);
 }
@@ -790,6 +791,8 @@ body.is-pointer-dragging * {
 
 /* Normal Mode: Full-Bleed Horizontal Scrollable Strip (hidden native scrollbar) */
 .niri-main-view {
+  grid-column: -2 / -1;
+  grid-row: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -797,22 +800,25 @@ body.is-pointer-dragging * {
   height: 100%;
   overflow: hidden;
   transform-origin: center center;
+  opacity: 1;
+  transform: scale3d(1, 1, 1);
+  visibility: visible;
+  transition:
+    opacity 165ms var(--ease),
+    transform 210ms var(--ease-neovide),
+    visibility 0s linear 0s;
 }
 
-.niri-main-view.from-overview {
-  animation: strip-zoom-in 145ms var(--ease-neovide);
+.niri-main-view.overview-behind {
+  opacity: 0;
+  transform: scale3d(0.958, 0.958, 1);
+  pointer-events: none;
+  visibility: hidden;
   will-change: transform, opacity;
-}
-
-@keyframes strip-zoom-in {
-  from {
-    opacity: 0.5;
-    transform: scale3d(0.958, 0.958, 1);
-  }
-  to {
-    opacity: 1;
-    transform: scale3d(1, 1, 1);
-  }
+  transition:
+    opacity 140ms var(--ease),
+    transform 185ms var(--ease-neovide),
+    visibility 0s linear 185ms;
 }
 
 .niri-strip-shell {
@@ -1363,13 +1369,24 @@ body.is-pointer-dragging * {
    TRUE NIRI EXPANDED-OUT OVERVIEW (no enclosing workspace boxes)
    ============================================================ */
 .niri-overview {
+  grid-column: -2 / -1;
+  grid-row: 1;
+  position: relative;
+  z-index: 20;
   height: 100%;
   min-width: 0;
   overflow-y: auto;
   padding: 18px 24px 44px 12px;
   background: var(--canvas);
   contain: layout style;
-  animation: overview-in 110ms var(--ease);
+  opacity: 1;
+  animation: overview-in 130ms var(--ease);
+  transition: opacity 155ms var(--ease);
+}
+
+.niri-overview.is-closing {
+  opacity: 0;
+  pointer-events: none;
 }
 
 @keyframes overview-in {
@@ -1382,23 +1399,31 @@ body.is-pointer-dragging * {
 }
 
 .ov-workspaces {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 30px;
   max-width: 100%;
-  transform-origin: center top;
-  animation: overview-zoom-in 165ms var(--ease-neovide);
+  transform-origin: center center;
+  animation: overview-zoom-in 190ms var(--ease-neovide);
   will-change: transform, opacity;
+  transition: transform 170ms var(--ease-neovide), opacity 145ms var(--ease);
+}
+
+.niri-overview.is-closing .ov-workspaces {
+  animation: none;
+  opacity: 0;
+  transform: scale3d(1.045, 1.045, 1);
 }
 
 @keyframes overview-zoom-in {
   from {
     opacity: 0.25;
-    transform: scale3d(1.055, 1.055, 1) translate3d(0, 6px, 0);
+    transform: scale3d(1.045, 1.045, 1);
   }
   to {
     opacity: 1;
-    transform: scale3d(1, 1, 1) translate3d(0, 0, 0);
+    transform: scale3d(1, 1, 1);
   }
 }
 
@@ -1630,6 +1655,7 @@ body.is-pointer-dragging * {
 }
 
 .ov-strip {
+  position: relative;
   display: flex;
   align-items: stretch;
   gap: 12px;

@@ -892,8 +892,10 @@ export function App() {
 
   // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
-  const [stripFromOverview, setStripFromOverview] = createSignal(false);
-  let stripFromOverviewTimer: ReturnType<typeof setTimeout> | null = null;
+  const [overviewMounted, setOverviewMounted] = createSignal(false);
+  const [overviewClosing, setOverviewClosing] = createSignal(false);
+  const [ovExitOrigin, setOvExitOrigin] = createSignal<string>("");
+  let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
 
   // Named Workspace Switcher / Creator Popover
@@ -1097,6 +1099,31 @@ export function App() {
     springScrollTo(el, "left", el.scrollLeft + direction * step, { omega: 34 });
   };
 
+  // Untransformed layout offsets relative to a scroll container (immune to CSS scale3d transitions).
+  const offsetLeftIn = (el: HTMLElement, ancestor: HTMLElement): number => {
+    let x = 0;
+    let cur: HTMLElement | null = el;
+    let hops = 0;
+    while (cur && cur !== ancestor && hops < 12) {
+      x += cur.offsetLeft;
+      cur = cur.offsetParent as HTMLElement | null;
+      hops += 1;
+    }
+    return x;
+  };
+
+  const offsetTopIn = (el: HTMLElement, ancestor: HTMLElement): number => {
+    let y = 0;
+    let cur: HTMLElement | null = el;
+    let hops = 0;
+    while (cur && cur !== ancestor && hops < 12) {
+      y += cur.offsetTop;
+      cur = cur.offsetParent as HTMLElement | null;
+      hops += 1;
+    }
+    return y;
+  };
+
   const scrollOvToTarget = (ws: string, colId?: string, instant = false) => {
     const runScroll = (attempt = 0) => {
       const ovEl = ovContainerRef;
@@ -1105,16 +1132,15 @@ export function App() {
         if (attempt < 4) requestAnimationFrame(() => runScroll(attempt + 1));
         return;
       }
-      // Batch all DOM geometry reads BEFORE any scroll writes to prevent forced layout reflow
-      const ovRect = ovEl.getBoundingClientRect();
-      const ribRect = ribbonEl.getBoundingClientRect();
-      const relTop = ribRect.top - ovRect.top + ovEl.scrollTop;
+      // Use untransformed offsetTop/offsetLeft so zoom-in scale3d never skews scroll math
+      const relTop = offsetTopIn(ribbonEl, ovEl);
+      const ribH = ribbonEl.offsetHeight;
       const padY = 24;
       const visTop = ovEl.scrollTop;
       const visBot = visTop + ovEl.clientHeight;
       let nextTop: number | null = null;
-      if (relTop < visTop + padY || relTop + ribRect.height > visBot - padY) {
-        nextTop = Math.max(0, relTop - Math.max(padY, (ovEl.clientHeight - ribRect.height) / 2));
+      if (relTop < visTop + padY || relTop + ribH > visBot - padY) {
+        nextTop = Math.max(0, relTop - Math.max(padY, (ovEl.clientHeight - ribH) / 2));
       }
 
       const stripEl = ovStripRefs.get(ws);
@@ -1123,14 +1149,13 @@ export function App() {
       const slotEl = resolvedColId ? ovSlotRefs.get(resolvedColId) : undefined;
       let nextLeft: number | null = null;
       if (stripEl && slotEl && slotEl.isConnected) {
-        const sRect = stripEl.getBoundingClientRect();
-        const cRect = slotEl.getBoundingClientRect();
-        const relLeft = cRect.left - sRect.left + stripEl.scrollLeft;
+        const relLeft = offsetLeftIn(slotEl, stripEl);
+        const slotW = slotEl.offsetWidth;
         const padX = 24;
         const visLeft = stripEl.scrollLeft;
         const visRight = visLeft + stripEl.clientWidth;
-        if (relLeft < visLeft + padX || relLeft + cRect.width > visRight - padX) {
-          nextLeft = Math.max(0, relLeft - Math.max(padX, (stripEl.clientWidth - cRect.width) / 2));
+        if (relLeft < visLeft + padX || relLeft + slotW > visRight - padX) {
+          nextLeft = Math.max(0, relLeft - Math.max(padX, (stripEl.clientWidth - slotW) / 2));
         }
       }
 
@@ -1610,10 +1635,9 @@ export function App() {
       const cs = getComputedStyle(container);
       const padL = parseFloat(cs.paddingLeft) || 8;
       const padR = parseFloat(cs.paddingRight) || 8;
-      const cRect = container.getBoundingClientRect();
-      const eRect = el.getBoundingClientRect();
-      const relLeft = eRect.left - cRect.left + container.scrollLeft;
-      const colW = eRect.width;
+      // Untransformed layout geometry stays exact even while .niri-main-view scales out of Overview
+      const relLeft = offsetLeftIn(el, container);
+      const colW = el.offsetWidth;
       const viewW = container.clientWidth;
       const visLeft = container.scrollLeft;
       const visRight = visLeft + viewW;
@@ -1625,37 +1649,52 @@ export function App() {
       const lastEl = lastCol ? colElementRefs.get(lastCol.id) : undefined;
       let maxColScroll = Math.max(0, container.scrollWidth - viewW);
       if (lastEl && lastEl.isConnected && container.contains(lastEl)) {
-        const lastRect = lastEl.getBoundingClientRect();
-        const lastRight = lastRect.right - cRect.left + container.scrollLeft;
+        const lastRight = offsetLeftIn(lastEl, container) + lastEl.offsetWidth;
         maxColScroll = Math.max(0, Math.round(lastRight + padR - viewW));
       }
 
+      const colIdx = cols.findIndex((c) => c.id === colId);
       const clampLeft = (v: number) => Math.max(0, Math.min(maxColScroll, Math.round(v)));
       const centeredLeft = clampLeft(relLeft - (viewW - colW) / 2);
       const isFullCol = colObj?.width === "full" || colW >= viewW - padL - padR - 4;
-      const isHalfCol = colObj?.width === "half";
+      const isSideBySideCol = colW <= viewW * 0.56 && cols.length >= 2;
+      const fits = relLeft >= visLeft + 2 && relLeft + colW <= visRight - 2;
+      const leftAligned = clampLeft(relLeft - padL);
+      const rightAligned = clampLeft(relLeft + colW - viewW + padR);
+      const usableW = viewW - padL - padR + 6;
+      const prevEl = colIdx > 0 ? colElementRefs.get(cols[colIdx - 1].id) : undefined;
+      const nextEl = colIdx >= 0 && colIdx + 1 < cols.length ? colElementRefs.get(cols[colIdx + 1].id) : undefined;
+      const fitsWithPrev = Boolean(prevEl && prevEl.offsetWidth > 0 && prevEl.offsetWidth + colW + 8 <= usableW);
+      const fitsWithNext = Boolean(nextEl && nextEl.offsetWidth > 0 && nextEl.offsetWidth + colW + 8 <= usableW);
+      let minimalLeft = relLeft < visLeft + padL ? leftAligned : rightAligned;
+      if (isSideBySideCol) {
+        if (relLeft >= visLeft + padL) {
+          // Scrolling right: prefer pairing with previous column if both fit, else pair flush with next column
+          if (!fitsWithPrev && fitsWithNext) minimalLeft = leftAligned;
+        } else {
+          // Scrolling left: prefer pairing with next column if both fit, else pair flush with previous column
+          if (!fitsWithNext && fitsWithPrev) minimalLeft = rightAligned;
+        }
+      }
 
       let targetLeft: number | null = null;
       if (isFullCol) {
         // 100% columns always snap flush & centered into the viewport
         targetLeft = centeredLeft;
-      } else if (mode === "always" || instant) {
-        // Prioritize centering focused columns (especially 50% / 100%)
+      } else if (fits && isSideBySideCol) {
+        // Already sitting completely in view beside another column — keep both steady instead of yanking to center
+        targetLeft = null;
+      } else if (mode === "always") {
         targetLeft = centeredLeft;
       } else if (mode === "on-overflow") {
-        const fits = relLeft >= visLeft + 4 && relLeft + colW <= visRight - 4;
-        if (!fits || isHalfCol) {
-          targetLeft = centeredLeft;
+        if (!fits) {
+          // Frame side-by-side pairs flush edge-to-edge; center standalone or wide columns
+          targetLeft = isSideBySideCol ? minimalLeft : centeredLeft;
         }
       } else {
         // "never": only scroll minimally when column clips out of view
-        const fits = relLeft >= visLeft && relLeft + colW <= visRight;
         if (!fits) {
-          if (relLeft < visLeft) {
-            targetLeft = clampLeft(relLeft - padL);
-          } else {
-            targetLeft = clampLeft(relLeft + colW - viewW + padR);
-          }
+          targetLeft = minimalLeft;
         }
       }
       if (targetLeft !== null) {
@@ -1706,14 +1745,18 @@ export function App() {
   );
 
   createEffect(
-    () => !overviewMode() && !zenFocusMode(),
+    () => !zenFocusMode(),
     (active) => {
       if (!active || typeof ResizeObserver === "undefined") return;
       const shell = stripShellRef;
       if (!shell) return;
       syncStripInnerWidth();
+      let lastObservedW = Math.round(shell.clientWidth);
       const ro = new ResizeObserver(() => {
+        const nextW = Math.round(shell.clientWidth);
         syncStripInnerWidth();
+        if (nextW === 0 || Math.abs(nextW - lastObservedW) <= 1) return;
+        lastObservedW = nextW;
         if (resizeGlideTimer !== null) window.clearTimeout(resizeGlideTimer);
         resizeGlideTimer = window.setTimeout(() => {
           resizeGlideTimer = null;
@@ -1734,23 +1777,39 @@ export function App() {
     },
   );
 
-  // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
-  // and immediately snap + zoom-dive the kept-mounted Niri strip back to the chosen column on exit.
+  // Smooth GPU-composited Overview open/close lifecycle:
+  // - Keeps .niri-main-view mounted & laid out underneath (no display:none teardown/recalc)
+  // - Pre-positions scrollLeft synchronously using untransformed offsets before Frame 0 paint
+  // - Runs a brief 175ms dissolve/zoom-out on .niri-overview so exiting never hard-cuts
   createEffect(
     () => overviewMode(),
     (isOv, prevOv) => {
+      if (overviewCloseTimer) {
+        clearTimeout(overviewCloseTimer);
+        overviewCloseTimer = null;
+      }
       if (isOv) {
-        setStripFromOverview(false);
+        setOverviewClosing(false);
+        setOvExitOrigin("");
+        setOverviewMounted(true);
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
-      } else if (prevOv && !zenFocusMode()) {
-        const cur = focusedColId();
-        if (cur) glideToColumn(cur, true);
-        if (stripFromOverviewTimer) clearTimeout(stripFromOverviewTimer);
-        setStripFromOverview(true);
-        stripFromOverviewTimer = setTimeout(() => {
-          setStripFromOverview(false);
-          stripFromOverviewTimer = null;
-        }, 160);
+      } else if (prevOv) {
+        if (!zenFocusMode()) {
+          const cur = focusedColId();
+          if (cur) glideToColumn(cur, true);
+        }
+        if (appearance().motion === "reduced") {
+          setOverviewClosing(false);
+          setOverviewMounted(false);
+        } else {
+          setOverviewClosing(true);
+          overviewCloseTimer = setTimeout(() => {
+            setOverviewClosing(false);
+            setOverviewMounted(false);
+            setOvExitOrigin("");
+            overviewCloseTimer = null;
+          }, 180);
+        }
       }
     },
   );
@@ -1767,6 +1826,19 @@ export function App() {
   );
 
   const selectOverviewColumn = (targetWs: string, targetColId: string) => {
+    const wasOverview = overviewMode();
+    // Anchor the overview zoom-out directly toward the clicked window card
+    const ovEl = ovContainerRef;
+    const slotEl = ovSlotRefs.get(targetColId);
+    if (ovEl && slotEl && slotEl.isConnected) {
+      const ovR = ovEl.getBoundingClientRect();
+      const slR = slotEl.getBoundingClientRect();
+      if (ovR.width > 0 && ovR.height > 0) {
+        const px = Math.max(8, Math.min(92, Math.round(((slR.left + slR.width / 2 - ovR.left) / ovR.width) * 100)));
+        const py = Math.max(8, Math.min(92, Math.round(((slR.top + slR.height / 2 - ovR.top) / ovR.height) * 100)));
+        setOvExitOrigin(`${px}% ${py}%`);
+      }
+    }
     const targetCol = columnsForWorkspace(targetWs).find((c) => c.id === targetColId);
     if (targetCol && !targetCol.collapsed) {
       for (const id of targetCol.runIds) {
@@ -1783,7 +1855,7 @@ export function App() {
     recordNavVisit(targetWs, targetColId);
     setZenFocusMode(false);
     setOverviewMode(false);
-    glideToColumn(targetColId, true);
+    if (!wasOverview) glideToColumn(targetColId, true);
     focusColumnComposer(targetColId, targetWs);
   };
 
@@ -10905,16 +10977,19 @@ export function App() {
           }}
         />
 
-        {/* View 1: Frameless Niri Expanded-Out Overview (mounted only while open; strip stays warm via display:none) */}
-        <Show when={overviewMode()}>
+        {/* View 1: Frameless Niri Expanded-Out Overview (layered smoothly over kept-warm strip) */}
+        <Show when={overviewMounted()}>
           <div
             ref={(el) => (ovContainerRef = el)}
-            class="niri-overview"
+            class={`niri-overview ${overviewClosing() ? "is-closing" : ""}`}
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) setOverviewMode(false);
             }}
           >
-              <div class="ov-workspaces">
+              <div
+                class="ov-workspaces"
+                style={ovExitOrigin() ? `transform-origin:${ovExitOrigin()};` : undefined}
+              >
                 <For each={visibleWorkspaces()} keyed={(ws) => ws}>
                   {(ws, wsIdx) => {
                     const isHome = () => isHomeWorkspace(ws());
@@ -11213,10 +11288,7 @@ export function App() {
             </div>
         </Show>
 
-        <div
-          class={`niri-main-view ${stripFromOverview() ? "from-overview" : ""}`}
-          style={overviewMode() ? "display:none" : undefined}
-        >
+        <div class={`niri-main-view ${overviewMode() ? "overview-behind" : ""}`}>
           {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Niri Strip */}
           <Show
             when={!zenFocusMode() || !focusedCol()}

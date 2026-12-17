@@ -148,9 +148,11 @@ export function loadAppearance(): AppearancePrefs {
       const validPresets: ColumnWidthPreset[] =
         rawPresets.length > 0 ? rawPresets : ["full", "wide", "half", "narrow"];
       const validCenter: CenterFocusedMode =
-        parsed.centerFocused === "never" || parsed.centerFocused === "on-overflow"
+        parsed.centerFocused === "never" ||
+        parsed.centerFocused === "on-overflow" ||
+        parsed.centerFocused === "always"
           ? parsed.centerFocused
-          : "always";
+          : "on-overflow";
       const validGaps: ColumnGapsMode =
         parsed.columnGaps === "none" || parsed.columnGaps === "compact"
           ? parsed.columnGaps
@@ -186,7 +188,7 @@ export function loadAppearance(): AppearancePrefs {
     defaultChatWidth: "full",
     defaultToolWidth: "half",
     presetWidths: ["full", "wide", "half", "narrow"],
-    centerFocused: "always",
+    centerFocused: "on-overflow",
     columnGaps: "default",
     readingWidth: "t3",
     autoParkHours: 0,
