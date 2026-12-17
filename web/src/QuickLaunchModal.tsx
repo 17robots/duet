@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import { ProviderIcon } from "./icons";
+import { IconBranch, ProviderIcon } from "./icons";
 import { type BuiltinSlashCommand, type ContextTag, MentionComposer } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { HOME_WS } from "./stripState";
@@ -24,6 +24,7 @@ export interface QuickLaunchModalProps {
   quickLaunchModel: string;
   quickLaunchMode: string;
   quickLaunchEffort: string;
+  quickLaunchWorktree: boolean;
   quickLaunchBackground: boolean;
   quickLaunchSending: boolean;
   quickCompareMode: boolean;
@@ -48,6 +49,7 @@ export interface QuickLaunchModalProps {
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
   onProviderModelChange: (provider: string, model: string) => void;
   onEffortModeChange: (mode: string, effort: string) => void;
+  onToggleWorktree: () => void;
   onToggleBackground: () => void;
   onSubmit: (keepOpen: boolean) => void;
 }
@@ -217,6 +219,17 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
               effort={props.quickLaunchEffort || props.defaultEffort}
               onChange={(m, ef) => props.onEffortModeChange(m, ef)}
             />
+            <Show when={!props.quickCompareMode && !isHome(props.quickLaunchWs)}>
+              <button
+                type="button"
+                class={`composer-pill quiet mono ${props.quickLaunchWorktree ? "tinted" : ""}`}
+                title="Isolate this thread in its own Git/jj worktree so parallel threads never collide"
+                onClick={() => props.onToggleWorktree()}
+              >
+                <IconBranch size={11} />
+                <span>{props.quickLaunchWorktree ? "Worktree" : "wt"}</span>
+              </button>
+            </Show>
             <Show when={props.quickLaunchWs !== props.activeWorkspace}>
               <button
                 type="button"

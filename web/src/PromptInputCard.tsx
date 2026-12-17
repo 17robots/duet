@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconLock } from "./icons";
+import { IconAlertTriangle, IconLock } from "./icons";
 
 export type PromptQuestionType =
   | "single"
@@ -50,6 +50,8 @@ export interface PromptInputCardProps {
   responseJson?: string;
   isSecret?: boolean;
   inlineMode?: boolean;
+  docked?: boolean;
+  approveHotkeyLabel?: string;
   sourceBadge?: string;
   submitLabel?: string;
   helperNote?: string;
@@ -268,6 +270,45 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const questions = () => spec()?.questions ?? [];
   const currentQ = () => questions()[Math.min(stepIdx(), Math.max(0, questions().length - 1))];
   const isSecretCard = () => Boolean(props.isSecret || spec()?.is_secret);
+  const rawTitle = () => (props.title || spec()?.title || "").replace(/^⚠\s*/, "").trim();
+  const isDangerCard = () => {
+    const t = rawTitle().toLowerCase();
+    const q0 = questions()[0]?.question?.toLowerCase() ?? "";
+    return t.startsWith("dangerous ") || q0.includes("destructive command");
+  };
+  const isApprovalCard = () => {
+    if (isDangerCard()) return true;
+    const t = rawTitle().toLowerCase();
+    const q0 = questions()[0];
+    return (
+      t.startsWith("approve ") ||
+      Boolean(
+        q0 &&
+          q0.id === "decision" &&
+          q0.type === "single" &&
+          (q0.options ?? []).some((o) => /^allow\b/i.test(o.label)),
+      )
+    );
+  };
+  const isOneClickDecision = () => {
+    const qs = questions();
+    if (!isApprovalCard() || qs.length !== 1) return false;
+    const q0 = qs[0];
+    return q0.type === "single" && !q0.allowOther && (q0.options?.length ?? 0) >= 2 && (q0.options?.length ?? 0) <= 4;
+  };
+  const submitQuickDecision = async (q: PromptQuestion, value: string) => {
+    if (submitting()) return;
+    const finalAns: Record<string, unknown> = { [q.id]: value };
+    const formatted = formatAnswersMarkdown(questions(), finalAns, isSecretCard());
+    setSubmitting(true);
+    try {
+      await props.onSubmit(finalAns, formatted);
+      setLocalAnswers(finalAns);
+      setLocalDone("answered");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const isAnswered = (q: PromptQuestion): boolean => {
     const v = answers()[q.id];
@@ -360,8 +401,15 @@ export function PromptInputCard(props: PromptInputCardProps) {
       if (num >= 1 && num <= q.options.length) {
         e.preventDefault();
         const opt = q.options[num - 1];
-        if (q.type === "single") selectSingle(q, opt.value);
-        else toggleMulti(q, opt.value);
+        if (q.type === "single") {
+          if (isOneClickDecision()) {
+            void submitQuickDecision(q, opt.value);
+          } else {
+            selectSingle(q, opt.value);
+          }
+        } else {
+          toggleMulti(q, opt.value);
+        }
         return;
       }
     }
@@ -481,28 +529,45 @@ export function PromptInputCard(props: PromptInputCardProps) {
           }
         >
         <div
-          class={`prompt-card ${effectiveStatus()} ${isSecretCard() ? "is-secret" : ""}`}
+          class={`prompt-card ${effectiveStatus()} ${isSecretCard() ? "is-secret" : ""} ${isDangerCard() ? "is-danger" : isApprovalCard() ? "is-approval" : ""} ${props.docked ? "is-docked" : ""}`}
           tabindex={0}
           onKeyDown={handleKeyDown}
         >
           {/* Header */}
           <div class="prompt-card-head">
             <div class="prompt-head-left">
-              <span class={`prompt-pill-badge ${effectiveStatus()}`} style="display:inline-flex;align-items:center;gap:4px;">
-                <Show when={isSecretCard()} fallback="Question">
-                  <IconLock size={11} />
-                  <span>Secret Input</span>
+              <span
+                class={`prompt-pill-badge ${effectiveStatus()} ${isDangerCard() ? "danger" : isApprovalCard() ? "approval" : ""}`}
+                style="display:inline-flex;align-items:center;gap:4px;"
+              >
+                <Show
+                  when={isDangerCard()}
+                  fallback={
+                    <Show
+                      when={isSecretCard()}
+                      fallback={isApprovalCard() ? "Tool Approval" : "Input Needed"}
+                    >
+                      <IconLock size={11} />
+                      <span>Secret Input</span>
+                    </Show>
+                  }
+                >
+                  <IconAlertTriangle size={11} />
+                  <span>Dangerous Command</span>
                 </Show>
               </span>
               <span class="prompt-card-title">
-                {props.title || s().title || "Input Needed"}
+                {rawTitle() || "Input Needed"}
               </span>
               <Show when={props.sourceBadge}>
                 <span class="tp-tag">{props.sourceBadge}</span>
               </Show>
             </div>
-            <Show when={currentQ()}>
+            <Show when={currentQ() && !isOneClickDecision()}>
               <span class="prompt-type-tag">{typeBadgeLabel(currentQ()!.type)}</span>
+            </Show>
+            <Show when={isOneClickDecision() && props.approveHotkeyLabel}>
+              <kbd class="gate-kbd" title="Approve with keyboard">{props.approveHotkeyLabel}</kbd>
             </Show>
           </div>
 
@@ -545,19 +610,22 @@ export function PromptInputCard(props: PromptInputCardProps) {
                     <div class="prompt-q-sub">{q().description}</div>
                   </Show>
 
-                  {/* 1. Single-select radio cards */}
+                  {/* 1. Single-select: 1-click bar for tool approvals / dangerous commands, radio cards for questions */}
                   <Show when={q().type === "single"}>
-                    <div class="prompt-opt-list">
-                      <For each={q().options ?? []} keyed={(o) => o.value}>
-                        {(opt, idx) => {
-                          const selected = () =>
-                            !otherActive()[q().id] && answers()[q().id] === opt().value;
-                          return (
-                            <button
-                              type="button"
-                              class={`prompt-opt-card ${selected() ? "selected" : ""}`}
-                              onClick={() => selectSingle(q(), opt().value)}
-                            >
+                    <Show
+                      when={isOneClickDecision()}
+                      fallback={
+                        <div class="prompt-opt-list">
+                          <For each={q().options ?? []} keyed={(o) => o.value}>
+                            {(opt, idx) => {
+                              const selected = () =>
+                                !otherActive()[q().id] && answers()[q().id] === opt().value;
+                              return (
+                                <button
+                                  type="button"
+                                  class={`prompt-opt-card ${selected() ? "selected" : ""}`}
+                                  onClick={() => selectSingle(q(), opt().value)}
+                                >
                               <span class="prompt-opt-key">{idx() + 1}</span>
                               <span class={`prompt-radio-dot ${selected() ? "on" : ""}`} />
                               <div class="prompt-opt-copy">
@@ -602,7 +670,29 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           </Show>
                         </div>
                       </Show>
-                    </div>
+                        </div>
+                      }
+                    >
+                      <div class="prompt-quick-actions">
+                        <For each={q().options ?? []} keyed={(o) => o.value}>
+                          {(opt, idx) => {
+                            const isDeny = () => /^deny\b|^reject\b/i.test(opt().label);
+                            const isAllowPrimary = () => idx() === 0 && !isDeny();
+                            return (
+                              <button
+                                type="button"
+                                class={`prompt-quick-btn ${isDeny() ? "deny" : isAllowPrimary() ? (isDangerCard() ? "danger-allow" : "allow") : "secondary"}`}
+                                disabled={submitting()}
+                                onClick={() => void submitQuickDecision(q(), opt().value)}
+                              >
+                                <span class="prompt-opt-key">{idx() + 1}</span>
+                                <span>{opt().label}</span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
                   </Show>
 
                   {/* 2. Multi-select checkable cards */}
@@ -802,55 +892,57 @@ export function PromptInputCard(props: PromptInputCardProps) {
                 {props.helperNote}
               </div>
             </Show>
-            <div class="prompt-card-foot">
-              <Show when={props.onDismiss}>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={submitting()}
-                  onClick={() => void handleDismiss()}
+            <Show when={!isOneClickDecision()}>
+              <div class="prompt-card-foot">
+                <Show when={props.onDismiss}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={submitting()}
+                    onClick={() => void handleDismiss()}
+                  >
+                    Dismiss
+                  </button>
+                </Show>
+                <span class="spacer" />
+                <Show when={questions().length > 1 && stepIdx() > 0}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
+                  >
+                    ← Back
+                  </button>
+                </Show>
+                <Show
+                  when={stepIdx() < questions().length - 1}
+                  fallback={
+                    <button
+                      type="button"
+                      class="primary-btn prompt-submit-btn"
+                      disabled={submitting()}
+                      onClick={() => void handleSubmit()}
+                    >
+                      {submitting()
+                        ? "Sending…"
+                        : props.submitLabel
+                          ? props.submitLabel
+                          : props.inlineMode
+                            ? "Send Answers ↵"
+                            : "Submit ↵"}
+                    </button>
+                  }
                 >
-                  Dismiss
-                </button>
-              </Show>
-              <span class="spacer" />
-              <Show when={questions().length > 1 && stepIdx() > 0}>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
-                >
-                  ← Back
-                </button>
-              </Show>
-              <Show
-                when={stepIdx() < questions().length - 1}
-                fallback={
                   <button
                     type="button"
                     class="primary-btn prompt-submit-btn"
-                    disabled={submitting()}
-                    onClick={() => void handleSubmit()}
+                    onClick={() => setStepIdx((i) => Math.min(questions().length - 1, i + 1))}
                   >
-                    {submitting()
-                      ? "Sending…"
-                      : props.submitLabel
-                        ? props.submitLabel
-                        : props.inlineMode
-                          ? "Send Answers ↵"
-                          : "Submit ↵"}
+                    Next →
                   </button>
-                }
-              >
-                <button
-                  type="button"
-                  class="primary-btn prompt-submit-btn"
-                  onClick={() => setStepIdx((i) => Math.min(questions().length - 1, i + 1))}
-                >
-                  Next →
-                </button>
-              </Show>
-            </div>
+                </Show>
+              </div>
+            </Show>
         </div>
         </Show>
       )}

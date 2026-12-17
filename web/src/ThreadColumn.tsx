@@ -888,7 +888,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
-  const [showEarlierSubagents, setShowEarlierSubagents] = createSignal(false);
 
   // Pin each subagent right next to the turn that spawned it (works on both main & side chats)
   const subagentsByStep = createMemo(() => {
@@ -961,7 +960,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     return { byStep, unpinned };
   });
 
-  const earlierSubagents = () => subagentsByStep().unpinned;
   const launchedChildren = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "main"),
   );
@@ -1445,8 +1443,44 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
+  // Pending input requests, tool approvals, and dangerous commands stay docked right above the composer;
+  // resolved (answered/dismissed) prompts remain as quiet 1-line receipts inside their turn.
+  const pendingPrompts = createMemo(() =>
+    (props.detail.prompts ?? []).filter((p) => !p.status || p.status === "pending"),
+  );
+  const pendingApprovalSteps = createMemo(() =>
+    steps().filter((s) => s.status === "waiting_approval"),
+  );
+  const threadInfoPendingActions = createMemo(() => {
+    const out: Array<{ id: string; kind: "danger" | "approval" | "input"; title: string; detail?: string }> = [];
+    for (const st of pendingApprovalSteps()) {
+      out.push({
+        id: `gate-${st.step_id}`,
+        kind: "approval",
+        title: `Approval · ${st.title}`,
+        detail: st.command ? `$ ${st.command}` : st.prompt || "Review upcoming action",
+      });
+    }
+    for (const p of pendingPrompts()) {
+      const cleanTitle = (p.title || "Input needed").replace(/^⚠\s*/, "").trim();
+      const low = cleanTitle.toLowerCase();
+      const kind: "danger" | "approval" | "input" = low.startsWith("dangerous ")
+        ? "danger"
+        : low.startsWith("approve ")
+          ? "approval"
+          : "input";
+      out.push({
+        id: p.id,
+        kind,
+        title: cleanTitle,
+        detail: (p.description || "").slice(0, 80) || undefined,
+      });
+    }
+    return out;
+  });
+
   const promptsByStep = createMemo(() => {
-    const all = props.detail.prompts ?? [];
+    const all = (props.detail.prompts ?? []).filter((p) => p.status && p.status !== "pending");
     const stepIds = new Set(steps().map((s) => s.step_id));
     const byStep = new Map<string, RunPromptRecord[]>();
     const orphans: RunPromptRecord[] = [];
@@ -2356,7 +2390,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <button
                 type="button"
                 class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""}`}
-                title={`Thread Info: PRs, side chats & subagents (${formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")})`}
+                title={`Thread Info: PRs, side chats, subagents & actions (${formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")})`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setPeekingPr(null);
@@ -2365,8 +2399,17 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }}
               >
                 <span>Info</span>
-                <Show when={subagents().some((s) => s.run.status === "running")}>
-                  <span class="subagent-live-dot" />
+                <Show
+                  when={threadInfoPendingActions().length > 0}
+                  fallback={
+                    <Show when={subagents().some((s) => s.run.status === "running")}>
+                      <span class="subagent-live-dot" />
+                    </Show>
+                  }
+                >
+                  <span
+                    class={`t-dot ${threadInfoPendingActions().some((a) => a.kind === "danger") ? "err" : "warn"}`}
+                  />
                 </Show>
                 <span class="alt-kbd-hint" aria-hidden="true">
                   {formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")
@@ -3368,9 +3411,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                   Boolean(step().provider) &&
                   step().provider !== (steps()[0]?.provider || props.defaultProvider));
               const stepEvs = () => eventsByStep().get(step().step_id) ?? [];
-              const noteValue = () => approvalNotes()[step().step_id] ?? "";
-              const setNote = (val: string) =>
-                setApprovalNotes((prev) => ({ ...prev, [step().step_id]: val }));
 
               const isFindHit = () => {
                 const m = findMatches();
@@ -3548,77 +3588,14 @@ export function ThreadPane(props: ThreadPaneProps) {
                     );
                   })()}
 
-                  <Show when={step().status === "waiting_approval"}>
-                    {(() => {
-                      const prevDiff = () => {
-                        const list = steps();
-                        const idx = list.findIndex((s) => s.step_id === step().step_id);
-                        for (let j = idx - 1; j >= 0; j--) {
-                          if (list[j].diff_snapshot?.trim()) return list[j].diff_snapshot!;
-                        }
-                        return "";
-                      };
-                      return (
-                        <div class="gate-card">
-                          <div class="gate-copy">
-                            <strong>Approval needed · {step().title}</strong>
-                            <p>{step().prompt || "Review upcoming action before continuing."}</p>
-                          </div>
-                          <Show when={step().command}>
-                            <pre class="gate-cmd-preview">
-                              <code>$ {step().command}</code>
-                            </pre>
-                          </Show>
-                          <Show when={prevDiff()}>
-                            <div class="gate-diff-preview">
-                              <div class="gate-diff-label">Upstream patch preview</div>
-                              <pre class="gate-diff-code">
-                                {prevDiff().split("\n").slice(0, 18).join("\n")}
-                              </pre>
-                            </div>
-                          </Show>
-                          <div class="gate-controls">
-                            <input
-                              class="gate-input"
-                              type="text"
-                              placeholder="Optional guidance…"
-                              value={noteValue()}
-                              onInput={(e) => setNote(e.currentTarget.value)}
-                            />
-                            <button
-                              type="button"
-                              class="gate-btn approve"
-                              title={`Approve (${formatChord(props.keybinds?.approveFocused || "Alt+Y")} · Approve & Next ${formatChord(props.keybinds?.approveAndNext || "Alt+Shift+Y")})`}
-                              onClick={() => {
-                                props.onApprove(step().step_id, noteValue().trim());
-                                setNote("");
-                              }}
-                            >
-                              <span>Approve</span>
-                              <kbd class="gate-kbd">{formatChord(props.keybinds?.approveFocused || "Alt+Y")}</kbd>
-                            </button>
-                            <button
-                              type="button"
-                              class="gate-btn reject"
-                              onClick={() => {
-                                props.onReject(step().step_id, noteValue().trim());
-                                setNote("");
-                              }}
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </Show>
+                  {/* Workflow waiting_approval gates now live in the sticky Composer Action Dock above the input */}
 
                   <Show when={step().error && step().status !== "rate_limited"}>
                     <div class="turn-error">{step().error}</div>
                   </Show>
 
-                  {/* Interactive HTML Renders attached to this turn (skip mounting live iframes in zoomed-out Overview) */}
-                  <Show when={!props.overviewMode && (htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                  {/* Interactive HTML Renders attached to this turn (kept mounted across Overview/ws switches to prevent iframe reload flicker) */}
+                  <Show when={(htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
                     <Loading fallback={null}>
                       <div class="turn-html-renders">
                         <For
@@ -3676,8 +3653,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           }}
                         />
                       </div>
-                      <Show when={!props.overviewMode}>
-                        <div class="turn-hover-actions">
+                      <div class="turn-hover-actions">
                           <button
                             type="button"
                             class={`turn-act-btn turn-copy-btn ${copiedTurnId() === step().step_id ? "copied" : ""}`}
@@ -3810,7 +3786,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                             </Show>
                           </Show>
                         </div>
-                      </Show>
                     </div>
                   </Show>
 
@@ -3947,23 +3922,9 @@ export function ThreadPane(props: ThreadPaneProps) {
             }}
           </For>
 
-          {/* Orphan / top-level Pull Request cards */}
-          <Show when={prsByStep().orphans.length > 0}>
-            <div class="turn-pr-cards">
-              <For each={prsByStep().orphans} keyed={(pr) => prCacheKey(pr)}>
-                {(pr) => (
-                  <InlinePrCard
-                    pr={pr()}
-                    dir={run().worktree_path || run().cwd || "."}
-                    active={Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()))}
-                    onPeek={togglePeekPr}
-                  />
-                )}
-              </For>
-            </div>
-          </Show>
+          {/* Orphan PRs & earlier unpinned subagents live cleanly in Thread Info (Alt+I) rather than cluttering the stream */}
 
-          {/* Orphan / top-level HTML renders & active prompts not bound to a specific step */}
+          {/* Orphan / top-level HTML renders not bound to a specific step */}
           <Show when={htmlRendersByStep().orphans.length > 0}>
             <Loading fallback={null}>
               <div class="turn-html-renders">
@@ -3995,35 +3956,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         responseJson={prm().response_json}
                         isSecret={prm().is_secret}
                         sourceBadge={isT3Synced() ? "T3 Code" : undefined}
-                        submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
-                        helperNote={
-                          isT3Synced()
-                            ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
-                            : undefined
-                        }
-                        onSubmit={async (ans, formattedText) => {
-                          await api.runPromptAnswer(
-                            run().id,
-                            prm().id,
-                            JSON.stringify({ answers: ans }),
-                          );
-                          if (isT3Synced() && formattedText) {
-                            props.onSteer(
-                              formattedText,
-                              composerProvider(),
-                              composerModel(),
-                              composerEffort(),
-                              composerMode(),
-                            );
-                          }
-                        }}
-                        onDismiss={
-                          isT3Synced()
-                            ? undefined
-                            : async () => {
-                                await api.runPromptDismiss(run().id, prm().id);
-                              }
-                        }
+                        onSubmit={async () => {}}
                       />
                     );
                   }}
@@ -4104,45 +4037,12 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
-          {/* Fallback for subagents not bound to a loaded turn (e.g. earlier unhydrated turns or 0-step threads) */}
-          <Show when={earlierSubagents().length > 0}>
-            <div class="subagents-section">
-              <button
-                type="button"
-                class="subagents-earlier-toggle"
-                onClick={() => setShowEarlierSubagents((v) => !v)}
-              >
-                <IconSparkles size={10} />
-                <span>
-                  {showEarlierSubagents()
-                    ? `Hide ${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`
-                    : `${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`}
-                </span>
-                <span class="subagents-earlier-chev">
-                  {showEarlierSubagents() ? "▾" : "▸"}
-                </span>
-              </button>
-              <Show when={showEarlierSubagents()}>
-                <For each={earlierSubagents()} keyed={(s) => s.run.id}>
-                  {(sub) => (
-                    <SubagentCard
-                      subagent={sub()}
-                      nowMs={props.nowMs}
-                      onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
-                      onCancel={(id) => props.onCancelSubagent(id)}
-                      onSteer={props.onSteerSubagent}
-                      onPromote={props.onPromoteWorker}
-                    />
-                  )}
-                </For>
-              </Show>
-            </div>
-          </Show>
+          {/* Historical unpinned subagents live cleanly in Thread Info (Alt+I) */}
         </div>
         </div>
 
         {/* Jump-to-bottom pill anchored cleanly inside stream shell (always above Tasks & Composer) */}
-        <Show when={!stickBottom() && !props.overviewMode}>
+        <Show when={!stickBottom()}>
           <button
             type="button"
             class={`jump-bottom-btn ${hasUnreadBelow() ? "has-unread" : ""}`}
@@ -4155,9 +4055,9 @@ export function ThreadPane(props: ThreadPaneProps) {
 
         {/* T3-style Side Pull Request Peek Drawer (Checks, Overview, Merge, Diff, Open in Browser) */}
         <Show
-          when={!props.overviewMode ? peekingPr() : null}
+          when={peekingPr()}
           fallback={
-            <Show when={!props.overviewMode && props.infoDrawerOpen}>
+            <Show when={props.infoDrawerOpen}>
               <Loading fallback={null}>
                 <ThreadInfoDrawer
                   threadTitle={displayTitle()}
@@ -4178,6 +4078,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       ? `${fmtTok(threadUsage().inTok + threadUsage().outTok)} tok`
                       : undefined
                   }
+                  pendingActions={threadInfoPendingActions()}
                   prs={allInfoPrs()}
                   sideChats={props.sideChats ?? []}
                   subagents={subagents()}
@@ -4248,7 +4149,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       </div>
 
       {/* Inline Quick Delegate Bar (opened via /delegate) */}
-      <Show when={delegateOpen() && !props.overviewMode}>
+      <Show when={delegateOpen()}>
         <form
           class="delegate-bar"
           onSubmit={(e) => {
@@ -4315,13 +4216,136 @@ export function ThreadPane(props: ThreadPaneProps) {
         </form>
       </Show>
 
-      {/* Minimal T3 Floating Composer + Queued Follow-ups Strip */}
-      <Show when={!props.overviewMode}>
-        <div
-          ref={composerWrapRef}
-          class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}
-        >
-          {/* Live Task Progress Checklist (T3 Code todo_list, Claude TodoWrite, Duet update_tasks) */}
+      {/* Minimal T3 Floating Composer + Sticky Action Dock + Queued Follow-ups Strip (stays mounted across Overview & warm ws switches to avoid flicker) */}
+      <div
+        ref={composerWrapRef}
+        class={props.zenFocused ? "zen-composer-wrap" : "strip-composer-wrap"}
+      >
+        {/* Sticky Action Dock: Dangerous Commands, Tool Approvals, Workflow Gates & Input Requests pinned right above composer */}
+        <Show when={pendingApprovalSteps().length > 0 || pendingPrompts().length > 0}>
+          <div class="composer-action-dock" aria-label="Pending thread actions">
+            <For each={pendingApprovalSteps()} keyed={(s) => s.step_id}>
+              {(step) => {
+                const noteValue = () => approvalNotes()[step().step_id] ?? "";
+                const setNote = (v: string) =>
+                  setApprovalNotes((prev) => ({ ...prev, [step().step_id]: v }));
+                const prevDiff = () => {
+                  const list = steps();
+                  const idx = list.findIndex((s) => s.step_id === step().step_id);
+                  for (let j = idx - 1; j >= 0; j--) {
+                    if (list[j].diff_snapshot?.trim()) return list[j].diff_snapshot!;
+                  }
+                  return "";
+                };
+                return (
+                  <div class="gate-card is-docked">
+                    <div class="gate-copy">
+                      <strong>Approval needed · {step().title}</strong>
+                      <p>{step().prompt || "Review upcoming action before continuing."}</p>
+                    </div>
+                    <Show when={step().command}>
+                      <pre class="gate-cmd-preview">
+                        <code>$ {step().command}</code>
+                      </pre>
+                    </Show>
+                    <Show when={prevDiff()}>
+                      <div class="gate-diff-preview">
+                        <div class="gate-diff-label">Upstream patch preview</div>
+                        <pre class="gate-diff-code">
+                          {prevDiff().split("\n").slice(0, 12).join("\n")}
+                        </pre>
+                      </div>
+                    </Show>
+                    <div class="gate-controls">
+                      <input
+                        class="gate-input"
+                        type="text"
+                        placeholder="Optional guidance…"
+                        value={noteValue()}
+                        onInput={(e) => setNote(e.currentTarget.value)}
+                      />
+                      <button
+                        type="button"
+                        class="gate-btn approve"
+                        title={`Approve (${formatChord(props.keybinds?.approveFocused || "Alt+Y")} · Approve & Next ${formatChord(props.keybinds?.approveAndNext || "Alt+Shift+Y")})`}
+                        onClick={() => {
+                          props.onApprove(step().step_id, noteValue().trim());
+                          setNote("");
+                        }}
+                      >
+                        <span>Approve</span>
+                        <kbd class="gate-kbd">{formatChord(props.keybinds?.approveFocused || "Alt+Y")}</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        class="gate-btn reject"
+                        onClick={() => {
+                          props.onReject(step().step_id, noteValue().trim());
+                          setNote("");
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+            <Show when={pendingPrompts().length > 0}>
+              <Loading fallback={null}>
+                <For each={pendingPrompts()} keyed={(p) => p.id}>
+                  {(prm) => {
+                    const isT3Synced = () => prm().id.startsWith("t3prm_");
+                    return (
+                      <PromptInputCard
+                        docked
+                        approveHotkeyLabel={formatChord(props.keybinds?.approveFocused || "Alt+Y")}
+                        title={prm().title}
+                        description={prm().description}
+                        specJson={prm().spec_json}
+                        status={prm().status}
+                        responseJson={prm().response_json}
+                        isSecret={prm().is_secret}
+                        sourceBadge={isT3Synced() ? "T3 Code" : undefined}
+                        submitLabel={isT3Synced() ? "Reply in Duet ↵" : undefined}
+                        helperNote={
+                          isT3Synced()
+                            ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                            : undefined
+                        }
+                        onSubmit={async (ans, formattedText) => {
+                          await api.runPromptAnswer(
+                            run().id,
+                            prm().id,
+                            JSON.stringify({ answers: ans }),
+                          );
+                          if (isT3Synced() && formattedText) {
+                            props.onSteer(
+                              formattedText,
+                              composerProvider(),
+                              composerModel(),
+                              composerEffort(),
+                              composerMode(),
+                            );
+                          }
+                        }}
+                        onDismiss={
+                          isT3Synced()
+                            ? undefined
+                            : async () => {
+                                await api.runPromptDismiss(run().id, prm().id);
+                              }
+                        }
+                      />
+                    );
+                  }}
+                </For>
+              </Loading>
+            </Show>
+          </div>
+        </Show>
+
+        {/* Live Task Progress Checklist (T3 Code todo_list, Claude TodoWrite, Duet update_tasks) */}
           <TaskProgressCard tasks={latestTasks()} running={isActiveRun()} />
 
           <Show when={(props.queuedMessages?.length ?? 0) > 0}>
@@ -4810,7 +4834,6 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </form>
         </div>
-      </Show>
     </article>
   );
 }

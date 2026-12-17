@@ -747,6 +747,18 @@ function CodeBlock(props: {
   );
 }
 
+function ProseSegment(props: {
+  text: string;
+  hasFileOpener: boolean;
+  hasThreadOpener: boolean;
+  onClick: (e: MouseEvent) => void;
+}) {
+  const html = createMemo(() =>
+    renderProseHtml(props.text, props.hasFileOpener, props.hasThreadOpener),
+  );
+  return <div class="md-html" onClick={props.onClick} innerHTML={html()} />;
+}
+
 export function RichText(props: {
   text: string;
   mono?: boolean;
@@ -845,14 +857,11 @@ export function RichText(props: {
               <Show
                 when={codeSeg()}
                 fallback={
-                  <div
-                    class="md-html"
+                  <ProseSegment
+                    text={seg().text}
+                    hasFileOpener={Boolean(props.onOpenFile)}
+                    hasThreadOpener={Boolean(props.onOpenThreadRef)}
                     onClick={handleProseClick}
-                    innerHTML={renderProseHtml(
-                      seg().text,
-                      Boolean(props.onOpenFile),
-                      Boolean(props.onOpenThreadRef),
-                    )}
                   />
                 }
               >

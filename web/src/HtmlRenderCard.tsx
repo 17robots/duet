@@ -1,5 +1,14 @@
 import { Show, createEffect, createMemo, createSignal } from "solid-js";
-import { resolveAssetUrl } from "./api";
+import { api, resolveAssetUrl } from "./api";
+import {
+  IconCheck,
+  IconCode,
+  IconCopy,
+  IconDownload,
+  IconEye,
+  IconFocus,
+  IconRefresh,
+} from "./icons";
 
 export interface HtmlRenderCardProps {
   id?: string;
@@ -11,8 +20,8 @@ export interface HtmlRenderCardProps {
 }
 
 let frameSeq = 0;
-const MAX_HTML_DOC_CACHE = 24;
-const MAX_HTML_HEIGHT_CACHE = 48;
+const MAX_HTML_DOC_CACHE = 32;
+const MAX_HTML_HEIGHT_CACHE = 64;
 const htmlDocCache = new Map<string, string>();
 const htmlHeightCache = new Map<string, number>();
 
@@ -91,17 +100,22 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
   const varLines = Object.entries(vars)
     .map(([k, val]) => `${k}: ${val};`)
     .join("\n    ");
-  const injectedHead = `<style id="__duet_theme_base">
+  const injectedHead = `<meta http-equiv="Content-Security-Policy" content="default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; img-src https: data: blob:; font-src https: data:; style-src https: 'unsafe-inline'; script-src https: 'unsafe-inline' 'unsafe-eval'; connect-src https:;" />
+<style id="__duet_theme_base">
   :root {
     ${varLines}
+  }
+  *, *::before, *::after {
+    box-sizing: border-box;
   }
   html, body {
     background: transparent !important;
     color: var(--foreground);
     font-family: var(--font-sans);
     margin: 0;
-    padding: 8px;
+    padding: 4px 2px;
     overflow-x: hidden;
+    overflow-y: hidden;
     -webkit-font-smoothing: antialiased;
   }
 </style>
@@ -109,20 +123,26 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
 (function() {
   var FID = ${JSON.stringify(frameId)};
   var lastH = 0;
-  function measure() {
+  var rafId = 0;
+  function measureNow() {
+    rafId = 0;
     var body = document.body;
     if (!body) return;
     var bottom = 0;
     var kids = body.children;
     for (var i = 0; i < kids.length; i++) {
       var r = kids[i].getBoundingClientRect();
-      if (r.bottom > bottom) bottom = r.bottom;
+      if (r.height > 0 && r.bottom > bottom) bottom = r.bottom;
     }
-    var h = Math.ceil(bottom > 40 ? bottom + 12 : (body.scrollHeight || 0));
-    if (h > 40 && Math.abs(h - lastH) >= 3) {
+    var h = Math.ceil(bottom > 24 ? bottom + 8 : (body.scrollHeight || 0));
+    if (h >= 24 && Math.abs(h - lastH) >= 2) {
       lastH = h;
       try { window.parent.postMessage({ type: "duet:html-height", id: FID, height: h }, "*"); } catch (e) {}
     }
+  }
+  function scheduleMeasure() {
+    if (rafId) return;
+    rafId = requestAnimationFrame(measureNow);
   }
   window.addEventListener("message", function(ev) {
     var d = ev && ev.data;
@@ -132,22 +152,25 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
       if (k === "color-scheme") root.style.colorScheme = d.vars[k];
       else root.style.setProperty(k, d.vars[k]);
     });
-    setTimeout(measure, 30);
+    setTimeout(scheduleMeasure, 30);
   });
   window.addEventListener("load", function() {
-    measure();
-    setTimeout(measure, 120);
-    setTimeout(measure, 400);
+    measureNow();
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(scheduleMeasure).catch(function() {});
+    }
+    setTimeout(scheduleMeasure, 100);
+    setTimeout(scheduleMeasure, 350);
     if (typeof ResizeObserver !== "undefined" && document.body) {
-      var ro = new ResizeObserver(function() { measure(); });
+      var ro = new ResizeObserver(scheduleMeasure);
       ro.observe(document.body);
     }
     if (typeof MutationObserver !== "undefined" && document.body) {
-      var mo = new MutationObserver(function() { measure(); });
+      var mo = new MutationObserver(scheduleMeasure);
       mo.observe(document.body, { childList: true, subtree: true, attributes: true });
     }
   });
-  document.addEventListener("DOMContentLoaded", measure);
+  document.addEventListener("DOMContentLoaded", measureNow);
 })();
 </script>`;
 
@@ -172,28 +195,30 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
   const frameId = props.id || `duet-html-${++frameSeq}`;
   const cacheKey = () => props.url || props.id || "";
   const initialCachedHtml = props.html || (props.url ? htmlDocCache.get(props.url) ?? "" : "");
-  const initialCachedHeight =
+  const cachedHeight =
     (props.url ? htmlHeightCache.get(props.url) : undefined) ??
-    (props.id ? htmlHeightCache.get(props.id) : undefined) ??
-    props.initialHeight ??
-    420;
+    (props.id ? htmlHeightCache.get(props.id) : undefined);
+  const initialHeightVal = cachedHeight ?? props.initialHeight ?? 180;
+
   const [view, setView] = createSignal<"preview" | "source">(props.defaultView ?? "preview");
   const [rawSource, setRawSource] = createSignal<string>(initialCachedHtml);
   const [loading, setLoading] = createSignal<boolean>(!initialCachedHtml && Boolean(props.url));
   const [loadErr, setLoadErr] = createSignal<string>("");
   const [height, setHeight] = createSignal<number>(
-    Math.max(120, Math.min(2400, initialCachedHeight)),
+    Math.max(48, Math.min(2600, initialHeightVal)),
   );
-  const [collapsed, setCollapsed] = createSignal(false);
+  const [frameReady, setFrameReady] = createSignal<boolean>(Boolean(cachedHeight));
   const [expandedModal, setExpandedModal] = createSignal(false);
-  const [copied, setCopied] = createSignal(false);
+  const [copiedHtml, setCopiedHtml] = createSignal(false);
+  const [pngState, setPngState] = createSignal<"idle" | "busy" | "done" | "err">("idle");
   const [reloadNonce, setReloadNonce] = createSignal(0);
 
   let iframeRef: HTMLIFrameElement | undefined;
   let modalIframeRef: HTMLIFrameElement | undefined;
+  let stageRef: HTMLDivElement | undefined;
   let loadedUrl = initialCachedHtml && props.url ? props.url : "";
 
-  // Keep rawSource synced without unmounting/refetching when the same URL re-renders on 2s sync
+  // Keep rawSource synced without unmounting/refetching when the same URL re-renders on live sync
   createEffect(
     () => [props.html ?? "", props.url ?? ""] as const,
     ([html, url]) => {
@@ -250,13 +275,14 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         const d = ev.data as { type?: string; id?: string; height?: number } | null;
         if (!d || d.type !== "duet:html-height" || d.id !== frameId) return;
         const nextH = Number(d.height);
-        if (Number.isFinite(nextH) && nextH >= 60) {
-          const clamped = Math.max(80, Math.min(2400, Math.ceil(nextH)));
-          if (Math.abs(clamped - height()) >= 4) {
+        if (Number.isFinite(nextH) && nextH >= 24) {
+          const clamped = Math.max(48, Math.min(2600, Math.ceil(nextH)));
+          if (Math.abs(clamped - height()) >= 3) {
             setHeight(clamped);
             const ck = cacheKey();
             if (ck) setBoundedMap(htmlHeightCache, ck, clamped, MAX_HTML_HEIGHT_CACHE);
           }
+          if (!frameReady()) setFrameReady(true);
         }
       };
       window.addEventListener("message", onMsg);
@@ -282,6 +308,23 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
     },
   );
 
+  // Escape closes fullscreen modal
+  createEffect(
+    () => expandedModal(),
+    (isOpen) => {
+      if (!isOpen) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setExpandedModal(false);
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
+    },
+  );
+
   const srcDoc = createMemo(() => {
     void reloadNonce();
     const src = rawSource();
@@ -291,9 +334,48 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
 
   const copySource = () => {
     void navigator.clipboard?.writeText(rawSource()).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
+      setCopiedHtml(true);
+      setTimeout(() => setCopiedHtml(false), 1400);
     });
+  };
+
+  // T3 Code-style high-res PNG snapshot copy via Duet's headless Chromium html_preview renderer
+  const copyPngSnapshot = async () => {
+    if (pngState() === "busy") return;
+    const html = rawSource();
+    if (!html) return;
+    setPngState("busy");
+    try {
+      const isLight = document.documentElement.getAttribute("data-theme") === "paper";
+      const width = Math.max(480, Math.min(1200, Math.round(stageRef?.clientWidth || 760)));
+      const res = await api.htmlPreview({
+        html,
+        width,
+        appearance: isLight ? "light" : "dark",
+      });
+      if (!res.ok || !res.screenshot_url) {
+        throw new Error(res.error || "Render failed");
+      }
+      const imgRes = await fetch(resolveAssetUrl(res.screenshot_url));
+      const blob = await imgRes.blob();
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+        setPngState("done");
+      } else {
+        // Fallback: download PNG if clipboard image API unavailable
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = `${(props.title || "visual").toLowerCase().replace(/[^a-z0-9]+/g, "-") || "visual"}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        setPngState("done");
+      }
+      setTimeout(() => setPngState("idle"), 1600);
+    } catch {
+      setPngState("err");
+      setTimeout(() => setPngState("idle"), 1800);
+    }
   };
 
   const downloadHtml = () => {
@@ -312,103 +394,106 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
 
   return (
     <>
-      <div class="html-render-card">
-        <div class="html-render-bar">
-          <div class="html-render-title-wrap">
-            <span class="html-render-badge">HTML</span>
-            <span class="html-render-title" title={props.title || "Interactive HTML"}>
-              {props.title || "Interactive HTML"}
+      <div class={`html-render-embed ${view() === "source" ? "is-source" : ""}`}>
+        {/* Floating minimal T3-style corner controls (revealed quietly on hover, always visible in Source mode) */}
+        <div class="html-render-float-bar">
+          <Show when={props.title && props.title !== "Interactive HTML"}>
+            <span class="html-render-float-title" title={props.title}>
+              {props.title}
             </span>
-          </div>
-          <div class="md-bar-actions">
-            <button
-              type="button"
-              class={`md-tab-btn ${view() === "preview" ? "active" : ""}`}
-              onClick={() => {
-                setView("preview");
-                setCollapsed(false);
-              }}
-            >
-              Preview
-            </button>
-            <button
-              type="button"
-              class={`md-tab-btn ${view() === "source" ? "active" : ""}`}
-              onClick={() => {
-                setView("source");
-                setCollapsed(false);
-              }}
-            >
-              Source
-            </button>
-            <button
-              type="button"
-              class="md-copy-btn"
-              onClick={() => setReloadNonce((n) => n + 1)}
-              title="Reload interactive HTML"
-            >
-              ↻
-            </button>
-            <button
-              type="button"
-              class="md-copy-btn"
-              onClick={() => setExpandedModal(true)}
-              title="Open fullscreen"
-            >
-              ⤢
-            </button>
-            <button type="button" class="md-copy-btn" onClick={copySource}>
-              {copied() ? "Copied ✓" : "Copy"}
-            </button>
-            <button
-              type="button"
-              class="md-copy-btn"
-              onClick={downloadHtml}
-              title="Download .html file"
-            >
-              ↓
-            </button>
-            <button
-              type="button"
-              class="md-copy-btn"
-              onClick={() => setCollapsed((v) => !v)}
-              title={collapsed() ? "Expand" : "Collapse"}
-            >
-              {collapsed() ? "Show" : "Hide"}
-            </button>
-          </div>
-        </div>
-
-        <Show when={!collapsed()}>
-          <Show
-            when={!loading()}
-            fallback={<div class="html-render-status">Loading interactive visual…</div>}
+          </Show>
+          <button
+            type="button"
+            class={`html-float-btn ${view() === "source" ? "active" : ""}`}
+            title={view() === "preview" ? "View HTML source" : "Back to live preview"}
+            onClick={() => setView((v) => (v === "preview" ? "source" : "preview"))}
+          >
+            <Show when={view() === "preview"} fallback={<IconEye size={12} />}>
+              <IconCode size={12} />
+            </Show>
+          </button>
+          <button
+            type="button"
+            class={`html-float-btn ${pngState() === "done" ? "ok" : ""}`}
+            title="Copy high-res PNG snapshot"
+            disabled={pngState() === "busy"}
+            onClick={() => void copyPngSnapshot()}
           >
             <Show
-              when={!loadErr()}
-              fallback={<div class="turn-error">{loadErr()}</div>}
+              when={pngState() === "done"}
+              fallback={<span>{pngState() === "busy" ? "…" : pngState() === "err" ? "Err" : "PNG"}</span>}
             >
-              <Show
-                when={view() === "preview"}
-                fallback={
-                  <pre class="md-code-pre html-render-source">
-                    <code>{rawSource()}</code>
-                  </pre>
-                }
-              >
-                <div class="html-render-stage">
-                  <iframe
-                    ref={(el) => {
-                      iframeRef = el;
-                    }}
-                    class="html-render-iframe"
-                    title={props.title || "Interactive HTML"}
-                    sandbox="allow-scripts"
-                    srcdoc={srcDoc()}
-                    style={{ height: `${height()}px` }}
-                  />
-                </div>
-              </Show>
+              <IconCheck size={12} />
+            </Show>
+          </button>
+          <button
+            type="button"
+            class={`html-float-btn ${copiedHtml() ? "ok" : ""}`}
+            title="Copy HTML source"
+            onClick={copySource}
+          >
+            <Show when={copiedHtml()} fallback={<IconCopy size={12} />}>
+              <IconCheck size={12} />
+            </Show>
+          </button>
+          <button
+            type="button"
+            class="html-float-btn"
+            title="Reload visual"
+            onClick={() => {
+              setFrameReady(false);
+              setReloadNonce((n) => n + 1);
+            }}
+          >
+            <IconRefresh size={12} />
+          </button>
+          <button
+            type="button"
+            class="html-float-btn"
+            title="Download .html"
+            onClick={downloadHtml}
+          >
+            <IconDownload size={12} />
+          </button>
+          <button
+            type="button"
+            class="html-float-btn"
+            title="Expand fullscreen"
+            onClick={() => setExpandedModal(true)}
+          >
+            <IconFocus size={12} />
+          </button>
+        </div>
+
+        <Show
+          when={!loading()}
+          fallback={<div class="html-render-status">Rendering visual…</div>}
+        >
+          <Show
+            when={!loadErr()}
+            fallback={<div class="turn-error">{loadErr()}</div>}
+          >
+            <Show
+              when={view() === "preview"}
+              fallback={
+                <pre class="md-code-pre html-render-source">
+                  <code>{rawSource()}</code>
+                </pre>
+              }
+            >
+              <div ref={stageRef} class="html-render-stage">
+                <iframe
+                  ref={(el) => {
+                    iframeRef = el;
+                  }}
+                  class={`html-render-iframe ${frameReady() ? "is-ready" : ""}`}
+                  title={props.title || "Interactive HTML"}
+                  sandbox="allow-scripts"
+                  srcdoc={srcDoc()}
+                  style={{ height: `${height()}px` }}
+                  onLoad={() => setFrameReady(true)}
+                />
+              </div>
             </Show>
           </Show>
         </Show>
@@ -424,9 +509,16 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             onClick={(e) => e.stopPropagation()}
           >
             <div class="html-modal-head">
-              <span class="html-render-badge">HTML</span>
-              <span class="html-render-title">{props.title || "Interactive HTML"}</span>
+              <span class="html-render-title">{props.title || "Interactive Visual"}</span>
               <span class="spacer" />
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={pngState() === "busy"}
+                onClick={() => void copyPngSnapshot()}
+              >
+                {pngState() === "busy" ? "Capturing…" : pngState() === "done" ? "Copied PNG" : "Copy PNG"}
+              </button>
               <button type="button" class="mini-btn" onClick={downloadHtml}>
                 Download .html
               </button>
@@ -435,7 +527,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                 class="mini-btn"
                 onClick={() => setExpandedModal(false)}
               >
-                Close ✕
+                Close
               </button>
             </div>
             <div class="html-modal-body">

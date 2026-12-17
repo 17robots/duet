@@ -471,7 +471,7 @@ async function run() {
       savedBoot.stripAfterSwitch >= 400 &&
       savedBoot.filterBarHeight <= 48 &&
       savedBoot.cols >= 1 &&
-      savedBoot.activeRailTab.startsWith("Working");
+      savedBoot.activeRailTab.startsWith("Inbox");
     record(
       "saved_layout_boot",
       savedBootOk,

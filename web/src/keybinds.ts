@@ -24,14 +24,18 @@ export type KeybindActionId =
   | "closePane"
   | "reopenClosed"
   | "newChat"
+  | "newWorktreeChat"
   | "stackNewChat"
   | "sideChat"
   | "quickLaunch"
+  | "toggleInbox"
   | "jumpAttention"
   | "navBack"
   | "navForward"
   | "approveFocused"
   | "approveAndNext"
+  | "settleFocused"
+  | "settleAndNext"
   | "newTerminal"
   | "openFiles"
   | "openDiff"
@@ -100,14 +104,18 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
 
   // Open & Views
   { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
+  { id: "newWorktreeChat", group: "Open & Views", label: "New Chat in Isolated Worktree", defaultChord: "Alt+Shift+W" },
   { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
   { id: "quickLaunch", group: "Open & Views", label: "Quick spin-up chat into any row", defaultChord: "Alt+X" },
+  { id: "toggleInbox", group: "Open & Views", label: "Toggle Thread Inbox triage rail", defaultChord: "Alt+A" },
   { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
   { id: "navBack", group: "Workspaces", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
   { id: "navForward", group: "Workspaces", label: "Navigate forward in visit history", defaultChord: "Alt+=" },
   { id: "approveFocused", group: "Chat & Input", label: "Approve waiting gate in focused thread", defaultChord: "Alt+Y" },
   { id: "approveAndNext", group: "Chat & Input", label: "Approve waiting gate & jump to next attention", defaultChord: "Alt+Shift+Y" },
+  { id: "settleFocused", group: "Chat & Input", label: "Settle focused thread", defaultChord: "Alt+Shift+S" },
+  { id: "settleAndNext", group: "Chat & Input", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },

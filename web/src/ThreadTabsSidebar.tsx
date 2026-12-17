@@ -4,7 +4,7 @@ import { cleanPromptText } from "./MentionMenu";
 import { HOME_WS } from "./stripState";
 import { importSourceLabel, type RunRecord } from "./types";
 
-export type VerticalTabsFilter = "all" | "working" | "parked" | "settled";
+export type VerticalTabsFilter = "inbox" | "all" | "working" | "parked" | "settled";
 type StatusSubFilter = "all" | "running" | "waiting" | "unread";
 
 export interface ThreadTabsSidebarProps {
@@ -42,7 +42,9 @@ export interface ThreadTabsSidebarProps {
   onRestoreParkedRun?: (runId: string) => void;
   onStackRun: (run: RunRecord) => void;
   onNewThread: () => void;
+  onNewWorktreeThread?: () => void;
   onSettleRun: (runId: string) => void;
+  onApproveRun?: (runId: string) => void;
   onSweepAll: () => void;
   onDeleteRun: (runId: string) => void;
   onReorderRunColumns?: (dragRunId: string, targetRunId: string) => void;
@@ -188,7 +190,8 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     const visibleParentIds = new Set<string>();
     for (const r of props.runs) {
       if (r.thread_kind === "subagent") continue;
-      if (tab === "working" && r.archived) continue;
+      if ((tab === "working" || tab === "inbox") && r.archived) continue;
+      if (tab === "inbox" && isParked(r.id)) continue;
       if (tab === "parked" && (r.archived || !isParked(r.id))) continue;
       if (tab === "settled" && !r.archived) continue;
       if (onlyWs && (r.workspace || "main") !== curWs) continue;
@@ -197,7 +200,8 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
     return props.runs.filter((r) => {
       if (r.thread_kind === "subagent") return false;
-      if (tab === "working" && r.archived) return false;
+      if ((tab === "working" || tab === "inbox") && r.archived) return false;
+      if (tab === "inbox" && isParked(r.id)) return false;
       if (tab === "parked" && (r.archived || !isParked(r.id))) return false;
       if (tab === "settled" && !r.archived) return false;
       if (onlyWs && (r.workspace || "main") !== curWs) return false;
@@ -275,12 +279,72 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     return all.slice(0, 120);
   });
 
+  const showInboxBuckets = createMemo(
+    () => props.tab === "inbox" && props.search.trim().length === 0,
+  );
+
+  const inboxCount = createMemo(() => {
+    let n = 0;
+    for (const r of props.runs) {
+      if (r.archived || r.thread_kind === "subagent" || isParked(r.id)) continue;
+      const st = liveStatusOf(r);
+      if (
+        st === "waiting_approval" ||
+        st === "waiting_input" ||
+        st === "rate_limited" ||
+        st === "failed" ||
+        st === "running" ||
+        isUnread(r.id)
+      ) {
+        n += 1;
+      }
+    }
+    return n;
+  });
+
+  const inboxBuckets = createMemo(() => {
+    const action: RunRecord[] = [];
+    const review: RunRecord[] = [];
+    const running: RunRecord[] = [];
+    const open: RunRecord[] = [];
+    for (const r of visibleRuns()) {
+      if (r.archived || isParked(r.id)) continue;
+      const st = liveStatusOf(r);
+      if (
+        st === "waiting_approval" ||
+        st === "waiting_input" ||
+        st === "rate_limited" ||
+        st === "failed"
+      ) {
+        action.push(r);
+      } else if (st === "running" || st === "pending") {
+        running.push(r);
+      } else if (isUnread(r.id)) {
+        review.push(r);
+      } else {
+        open.push(r);
+      }
+    }
+    const sections: Array<{
+      id: "action" | "review" | "running" | "open";
+      label: string;
+      dotCls: string;
+      runs: RunRecord[];
+    }> = [];
+    if (action.length > 0) sections.push({ id: "action", label: "Needs Action", dotCls: "t-dot warn", runs: action });
+    if (review.length > 0) sections.push({ id: "review", label: "Ready to Review", dotCls: "t-dot ok", runs: review });
+    if (running.length > 0) sections.push({ id: "running", label: "Running", dotCls: "t-dot running", runs: running });
+    if (open.length > 0) sections.push({ id: "open", label: "Open", dotCls: "t-dot", runs: open });
+    return sections;
+  });
+
   const showGroupedMode = createMemo(
     () =>
       grouped() &&
       !wsOnly() &&
       props.search.trim().length === 0 &&
-      props.tab !== "settled",
+      props.tab !== "settled" &&
+      props.tab !== "inbox",
   );
 
   const groupedByWorkspace = createMemo(() => {
@@ -331,8 +395,15 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     return groups;
   });
 
-  // Flat keyboard navigation order matching exact visual order (both grouped and flat)
+  // Flat keyboard navigation order matching exact visual order (inbox buckets, grouped, or flat)
   const navOrderedRuns = createMemo<RunRecord[]>(() => {
+    if (showInboxBuckets()) {
+      const out: RunRecord[] = [];
+      for (const sec of inboxBuckets()) {
+        for (const r of sec.runs) out.push(r);
+      }
+      return out;
+    }
     if (!showGroupedMode()) return visibleRuns();
     const collapsed = collapsedGroups();
     const out: RunRecord[] = [];
@@ -411,7 +482,11 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       const target = list[curIdx];
       if (target) {
         e.preventDefault();
-        props.onOpenRun(target);
+        if (e.shiftKey) {
+          props.onStackRun(target);
+        } else {
+          props.onOpenRun(target);
+        }
       }
       return;
     }
@@ -440,9 +515,17 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       } else {
         props.onParkRun?.(target);
       }
-    } else if (!typingInSearch && key === "s" && target && !target.archived) {
+    } else if (!typingInSearch && (key === "s" || key === "e") && target && !target.archived) {
       e.preventDefault();
+      const nextItem = list[curIdx + 1] ?? list[curIdx - 1];
       props.onSettleRun(target.id);
+      if (nextItem) setActiveRunId(nextItem.id);
+    } else if (!typingInSearch && key === "y" && target && !target.archived) {
+      const st = liveStatusOf(target);
+      if (st === "waiting_approval" || st === "waiting_input") {
+        e.preventDefault();
+        props.onApproveRun?.(target.id);
+      }
     } else if (!typingInSearch && key === "r") {
       e.preventDefault();
       setStatusFilter((f) => (f === "running" ? "all" : "running"));
@@ -1033,10 +1116,21 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           <div class="segmented-group vtabs-tabs">
             <button
               type="button"
+              class={`seg-btn ${props.tab === "inbox" ? "active" : ""}`}
+              title="Prioritized thread inbox (Alt+A)"
+              onClick={() => props.onTabChange("inbox")}
+            >
+              <span>Inbox</span>
+              <Show when={inboxCount() > 0}>
+                <span class="seg-count">{inboxCount()}</span>
+              </Show>
+            </button>
+            <button
+              type="button"
               class={`seg-btn ${props.tab === "working" ? "active" : ""}`}
               onClick={() => props.onTabChange("working")}
             >
-              <span>Working</span>
+              <span>Active</span>
               <span class="seg-count">{props.workingCount}</span>
             </button>
             <button
@@ -1054,13 +1148,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             >
               <span>Settled</span>
               <span class="seg-count">{props.settledCount}</span>
-            </button>
-            <button
-              type="button"
-              class={`seg-btn ${props.tab === "all" ? "active" : ""}`}
-              onClick={() => props.onTabChange("all")}
-            >
-              <span>All</span>
             </button>
           </div>
         </div>
@@ -1129,6 +1216,9 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         </Show>
 
         <div class="vtabs-list" role="listbox">
+          <Show
+            when={showInboxBuckets()}
+            fallback={
           <Show
             when={showGroupedMode()}
             fallback={
@@ -1274,14 +1364,61 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               }}
             </For>
           </Show>
+            }
+          >
+            <For
+              each={inboxBuckets()}
+              keyed={(sec) => sec.id}
+              fallback={
+                <div class="vtabs-empty vtabs-inbox-zero">
+                  <strong>Inbox zero</strong>
+                  <span>All active threads are settled or parked.</span>
+                  <div class="vtabs-inbox-zero-acts">
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => props.onNewThread()}
+                    >
+                      + New Thread
+                    </button>
+                    <Show when={props.onNewWorktreeThread}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        title="Start a thread in an isolated git/jj worktree (Alt+Shift+W)"
+                        onClick={() => props.onNewWorktreeThread?.()}
+                      >
+                        + Worktree
+                      </button>
+                    </Show>
+                  </div>
+                </div>
+              }
+            >
+              {(sec) => (
+                <div class={`vtabs-inbox-sec sec-${sec().id}`}>
+                  <div class="vtabs-inbox-head">
+                    <span class={sec().dotCls} />
+                    <span class="vtabs-inbox-label">{sec().label}</span>
+                    <span class="vtabs-group-cnt">{sec().runs.length}</span>
+                  </div>
+                  <div class="vtabs-group-rows">
+                    <For each={sec().runs} keyed={(r) => r.id}>
+                      {(r) => renderRunRow(r, false)}
+                    </For>
+                  </div>
+                </div>
+              )}
+            </For>
+          </Show>
         </div>
 
         <div class="vtabs-kb-foot">
-          <span>↑↓ nav</span>
+          <span>j/k nav</span>
           <span>↵ open</span>
-          <span>^1-9 jump</span>
+          <span>e settle</span>
           <span>p park</span>
-          <span>s settle</span>
+          <span>y approve</span>
         </div>
       </aside>
     </Show>

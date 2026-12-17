@@ -1924,6 +1924,54 @@
   color: var(--text);
 }
 
+.vtabs-inbox-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.vtabs-inbox-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.vtabs-inbox-sec.sec-action .vtabs-inbox-label {
+  color: var(--amber);
+}
+
+.vtabs-inbox-sec.sec-review .vtabs-inbox-label {
+  color: var(--green);
+}
+
+.vtabs-inbox-zero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 14px;
+  text-align: center;
+}
+
+.vtabs-inbox-zero strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.vtabs-inbox-zero-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .vtabs-group-head {
   display: flex;
   align-items: center;

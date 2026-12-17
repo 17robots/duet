@@ -260,6 +260,7 @@ export function App() {
   const [quickLaunchModel, setQuickLaunchModel] = createSignal("");
   const [quickLaunchEffort, setQuickLaunchEffort] = createSignal("");
   const [quickLaunchMode, setQuickLaunchMode] = createSignal("");
+  const [quickLaunchWorktree, setQuickLaunchWorktree] = createSignal(false);
   const [quickLaunchBackground, setQuickLaunchBackground] = createSignal(false);
   const [quickLaunchSending, setQuickLaunchSending] = createSignal(false);
   const [quickCompareMode, setQuickCompareMode] = createSignal(false);
@@ -841,6 +842,11 @@ export function App() {
     return n;
   };
 
+  const wsDefaultWorktree = (ws: string): boolean => {
+    if (isHomeWorkspace(ws)) return false;
+    return Boolean(wsModelPrefs()[ws]?.defaultWorktree);
+  };
+
   const wsDefaultModelPref = (ws: string): WsModelPref => {
     const saved = wsModelPrefs()[ws];
     return {
@@ -848,6 +854,7 @@ export function App() {
       model: saved?.model ?? "",
       effort: saved?.effort ?? defaultEffortSetting(),
       mode: saved?.mode || defaultModeSetting(),
+      defaultWorktree: Boolean(saved?.defaultWorktree),
     };
   };
 
@@ -1003,7 +1010,7 @@ export function App() {
       return next;
     });
   };
-  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("working");
+  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("inbox");
   const [liveColWidths, setLiveColWidths] = createSignal<Record<string, ColumnWidthPreset>>({});
   const [liveActivityHints, setLiveActivityHints] = createSignal<Record<string, string>>({});
   const [settledSearch, setSettledSearch] = createSignal("");
@@ -1440,11 +1447,13 @@ export function App() {
 
   // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
   // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
-  // Also preserves hydrated columns for the 1 hidden keep-alive workspace so switching back is instant.
+  // Keeps a small sticky LRU per workspace so gently scrolling never unmounts/remounts columns (0 flicker).
+  const stickyHydratedByWs = new Map<string, string[]>();
   const hydratedColIds = createMemo<Set<string>>(
     () => {
       void stripScrollTick();
       const cols = activeColumns();
+      const curWs = activeWorkspace();
       const out = new Set<string>();
       const ready = wsHydrateReady();
 
@@ -1455,10 +1464,10 @@ export function App() {
           0,
           cols.findIndex((c) => c.id === fId),
         );
+        const validIds = new Set(cols.map((c) => c.id));
         if (!ready) {
-          // Frame 0 of cold workspace jump: mount ONLY focused column first for ~3x faster paint
           if (cols[fIdx]) out.add(cols[fIdx].id);
-        } else if (cols.length <= 4) {
+        } else if (cols.length <= 6) {
           for (const c of cols) out.add(c.id);
         } else {
           for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
@@ -1468,7 +1477,7 @@ export function App() {
           if (container && container.clientWidth > 0) {
             const viewW = container.clientWidth;
             const scrollLeft = container.scrollLeft;
-            const margin = Math.max(320, viewW * 0.4);
+            const margin = Math.max(360, viewW * 0.45);
             const minX = scrollLeft - margin;
             const maxX = scrollLeft + viewW + margin;
             const center = scrollLeft + viewW / 2;
@@ -1483,16 +1492,20 @@ export function App() {
               }
             }
             near.sort((a, b) => a.dist - b.dist);
-            for (const item of near.slice(0, 4)) {
+            for (const item of near.slice(0, 5)) {
               out.add(item.id);
             }
           }
+          // Preserve up to 8 recently hydrated columns in this workspace to eliminate edge-scroll flash
+          const prevSticky = (stickyHydratedByWs.get(curWs) ?? []).filter((id) => validIds.has(id));
+          const mergedSticky = [...out, ...prevSticky.filter((id) => !out.has(id))].slice(0, 8);
+          stickyHydratedByWs.set(curWs, mergedSticky);
+          for (const id of mergedSticky) out.add(id);
         }
       }
 
       // 2. Hidden keep-alive workspace (at most 1): preserve its focused + neighbor columns so
       // toggling back doesn't destroy and recreate thousands of DOM nodes.
-      const curWs = activeWorkspace();
       const fMap = focusedColByWs();
       for (const w of warmWorkspaces()) {
         if (w === curWs) continue;
@@ -2760,12 +2773,14 @@ export function App() {
     prefillPrompt = "",
     sideOf?: DraftState["sideOf"],
     overrideCwd?: string,
+    forceWorktree?: boolean,
   ) => {
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     const pref = wsDefaultModelPref(ws);
     const draftCwd = overrideCwd || workspaceDirOf(ws);
+    const defaultWt = forceWorktree ?? (!sideOf && wsDefaultWorktree(ws));
     setDrafts((prev) => ({
       ...prev,
       [draftId]: {
@@ -2774,7 +2789,7 @@ export function App() {
         model: pref.model,
         effort: pref.effort,
         mode: pref.mode,
-        useWorktree: false,
+        useWorktree: defaultWt,
         prompt: prefillPrompt,
         tags: [],
         cwd: draftCwd,
@@ -3899,15 +3914,82 @@ export function App() {
     jumpToRun(nextItem.run);
   };
 
-  // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
-  const approveFocusedGate = async (jumpNext = false) => {
-    const curCol = focusedCol();
-    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
-    if (!runId || isVirtualPaneId(runId)) {
-      if (jumpNext) jumpToNextAttention();
-      else showToast("No waiting approval in focused column.");
+  const toggleInboxRail = () => {
+    if (settledDrawerOpen() && settledTab() === "inbox" && !vtabsPinned()) {
+      setSettledDrawerOpen(false);
       return;
     }
+    setSettledTab("inbox");
+    setSettledDrawerOpen(true);
+  };
+
+  // Pick next thread for flow triage: attention queue first, then unread/active inbox threads
+  const jumpToNextFlowThread = (skipRunId = "") => {
+    const attn = attentionRuns().filter((x) => !skipRunId || x.run.id !== skipRunId);
+    if (attn.length > 0) {
+      const nextItem = attn[0];
+      setLastAttentionRunId(nextItem.run.id);
+      jumpToRun(nextItem.run);
+      return true;
+    }
+    const parked = parkedRunIdSet();
+    const unread = unreadRunIdSet();
+    const activeCandidates = runs()
+      .filter(
+        (r) =>
+          !r.archived &&
+          r.id !== skipRunId &&
+          r.thread_kind !== "subagent" &&
+          !parked.has(r.id),
+      )
+      .sort((a, b) => {
+        const aUnread = unread.has(a.id) ? 0 : 1;
+        const bUnread = unread.has(b.id) ? 0 : 1;
+        if (aUnread !== bUnread) return aUnread - bUnread;
+        const aSt = liveStatusById()[a.id] ?? a.status;
+        const bSt = liveStatusById()[b.id] ?? b.status;
+        const aRun = aSt === "running" ? 0 : 1;
+        const bRun = bSt === "running" ? 0 : 1;
+        if (aRun !== bRun) return aRun - bRun;
+        return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+      });
+    if (activeCandidates.length > 0) {
+      jumpToRun(activeCandidates[0]);
+      return true;
+    }
+    return false;
+  };
+
+  // Flow-preserving 1-key settle (Alt+Shift+S settle; Alt+Shift+D settle & jump to next thread)
+  const settleFocusedThread = async (jumpNext = false) => {
+    const curCol = focusedCol();
+    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    if (!curCol || !runId || isVirtualPaneId(runId)) {
+      if (jumpNext) {
+        if (!jumpToNextFlowThread()) showToast("Inbox clear — no other active threads.");
+      } else {
+        showToast("Focus a thread to settle it.");
+      }
+      return;
+    }
+    const ws = activeWorkspace();
+    const rec = runsById().get(runId);
+    try {
+      await settleRunAction(runId, curCol.id, ws, {
+        note: "",
+        cleanupWorktree: Boolean(rec?.worktree_path),
+        commitMessage: "",
+      });
+      if (jumpNext) {
+        jumpToNextFlowThread(runId);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed settling thread");
+    }
+  };
+
+  // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
+  const approveRunGate = async (runId: string, jumpNext = false) => {
     let detail = detailsMap()[runId];
     if (!detail) {
       try {
@@ -3921,11 +4003,9 @@ export function App() {
     if (gateStep) {
       try {
         await api.approveStep(runId, gateStep.step_id, "");
-        showToast(`✓ Approved "${gateStep.title || "step"}"`);
+        showToast(`Approved "${gateStep.title || "step"}"`);
         void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
-        if (jumpNext) {
-          jumpToNextAttention(runId);
-        }
+        if (jumpNext) jumpToNextAttention(runId);
       } catch (err) {
         showError(err instanceof Error ? err.message : "Approve failed");
       }
@@ -3942,11 +4022,9 @@ export function App() {
           pendingToolPrompt.id,
           JSON.stringify({ answers: { decision: "Allow once" } }),
         );
-        showToast(`✓ Allowed "${pendingToolPrompt.title || "tool"}"`);
+        showToast(`Allowed "${(pendingToolPrompt.title || "tool").replace(/^⚠\s*/, "")}"`);
         void Promise.all([ensureRunDetail(runId), refreshRunsAndUsage()]);
-        if (jumpNext) {
-          jumpToNextAttention(runId);
-        }
+        if (jumpNext) jumpToNextAttention(runId);
       } catch (err) {
         showError(err instanceof Error ? err.message : "Approve tool failed");
       }
@@ -3957,6 +4035,17 @@ export function App() {
     } else {
       showToast("No waiting approval in this thread.");
     }
+  };
+
+  const approveFocusedGate = async (jumpNext = false) => {
+    const curCol = focusedCol();
+    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    if (!runId || isVirtualPaneId(runId)) {
+      if (jumpNext) jumpToNextAttention();
+      else showToast("No waiting approval in focused column.");
+      return;
+    }
+    await approveRunGate(runId, jumpNext);
   };
 
   const getBroadcastTargets = (): BroadcastTarget[] => {
@@ -4084,6 +4173,7 @@ export function App() {
     setQuickLaunchModel(pref.model);
     setQuickLaunchEffort(pref.effort);
     setQuickLaunchMode(pref.mode);
+    setQuickLaunchWorktree(wsDefaultWorktree(targetWs));
     setQuickLaunchOpen(true);
     requestAnimationFrame(() => {
       const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
@@ -4104,6 +4194,7 @@ export function App() {
     setQuickLaunchModel(pref.model);
     setQuickLaunchEffort(pref.effort);
     setQuickLaunchMode(pref.mode);
+    setQuickLaunchWorktree(wsDefaultWorktree(ws));
   };
 
   const submitQuickLaunch = async (keepOpen = false) => {
@@ -4171,11 +4262,13 @@ export function App() {
       }
 
       const prov = quickLaunchProvider() || defaultProvider();
+      const useWt = quickLaunchWorktree() && targetWs !== HOME_WS;
       rememberWsModelPref(targetWs, {
         provider: prov,
         model: quickLaunchModel(),
         effort: quickLaunchEffort() || defaultEffortSetting(),
         mode: quickLaunchMode() || defaultModeSetting(),
+        defaultWorktree: useWt,
       });
       const res = await api.createRun({
         workspace: targetWs,
@@ -4185,6 +4278,7 @@ export function App() {
         model: quickLaunchModel(),
         cwd: targetDir,
         thread_kind: "main",
+        use_worktree: useWt,
         effort: quickLaunchEffort() || defaultEffortSetting(),
         mode: quickLaunchMode() || defaultModeSetting(),
       });
@@ -5791,9 +5885,20 @@ export function App() {
         } else if (matchChord(e, kb.jumpAttention)) {
           e.preventDefault();
           jumpToNextAttention();
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "a") {
+        } else if (matchChord(e, kb.toggleInbox)) {
           e.preventDefault();
-          setAttentionInboxOpen((v) => !v);
+          toggleInboxRail();
+        } else if (matchChord(e, kb.settleAndNext)) {
+          e.preventDefault();
+          void settleFocusedThread(true);
+        } else if (matchChord(e, kb.settleFocused)) {
+          e.preventDefault();
+          void settleFocusedThread(false);
+        } else if (matchChord(e, kb.newWorktreeChat)) {
+          e.preventDefault();
+          setOverviewMode(false);
+          setZenFocusMode(false);
+          spawnDraftColumn("quick", activeWorkspace(), "", undefined, undefined, true);
         } else if (matchChord(e, kb.navBack)) {
           e.preventDefault();
           navigateHistory(-1);
@@ -8098,44 +8203,40 @@ export function App() {
                         />
                         <span class="niri-tab-label">{info().label}</span>
                       </button>
-                      <Show when={!overviewMode()}>
-                        <button
-                          type="button"
-                          class="niri-tab-close"
-                          title="Close window (Alt+W)"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            closePane(col().id, rid(), ws());
-                          }}
-                        >
-                          ×
-                        </button>
-                      </Show>
+                      <button
+                        type="button"
+                        class="niri-tab-close"
+                        title="Close window (Alt+W)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closePane(col().id, rid(), ws());
+                        }}
+                      >
+                        ×
+                      </button>
                     </div>
                   );
                 }}
               </For>
             </div>
-            <Show when={!overviewMode()}>
-              <div class="niri-tab-bar-actions">
-                <button
-                  type="button"
-                  class="niri-tab-act"
-                  title="Stack new chat in this column (Alt+Shift+N)"
-                  onClick={() => spawnStackedDraftBelow(col().id, ws())}
-                >
-                  +
-                </button>
-                <button
-                  type="button"
-                  class="niri-tab-act"
-                  title="Un-overlap into vertical split (Alt+G)"
-                  onClick={() => toggleColumnTabbed(col().id, ws())}
-                >
-                  ⊟
-                </button>
-              </div>
-            </Show>
+            <div class="niri-tab-bar-actions">
+              <button
+                type="button"
+                class="niri-tab-act"
+                title="Stack new chat in this column (Alt+Shift+N)"
+                onClick={() => spawnStackedDraftBelow(col().id, ws())}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                class="niri-tab-act"
+                title="Un-overlap into vertical split (Alt+G)"
+                onClick={() => toggleColumnTabbed(col().id, ws())}
+              >
+                ⊟
+              </button>
+            </div>
           </div>
         </Show>
 
@@ -8559,7 +8660,7 @@ export function App() {
                             >
                       <header class={`tp-header ${draftProjMenuId() === rid() ? "has-menu" : ""}`}>
                         <div class="tp-header-left">
-                          <Show when={!overviewMode() && !isZen}>
+                          <Show when={!isZen}>
                             <span
                               class="tp-drag-grip"
                               title="Drag to reorder or drop onto a workspace"
@@ -8690,7 +8791,6 @@ export function App() {
                             <span class="tp-tag">{draft().workflow}</span>
                           </Show>
                         </div>
-                        <Show when={!overviewMode()}>
                           <div class="tp-actions">
                             <Show when={draft().sideOf}>
                               <button
@@ -8748,7 +8848,6 @@ export function App() {
                               </button>
                             </Show>
                           </div>
-                        </Show>
                       </header>
 
                       {/* Calm, uncluttered empty chat canvas — or sleek Side Chat handoff note */}
@@ -8782,7 +8881,6 @@ export function App() {
                         </Show>
                       </div>
 
-                      <Show when={!overviewMode()}>
                         <div class={isZen ? "zen-composer-wrap" : "strip-composer-wrap"}>
                           <form
                             class="tp-composer"
@@ -8863,13 +8961,17 @@ export function App() {
                                 <button
                                   type="button"
                                   class={`composer-pill quiet mono ${draft().useWorktree ? "tinted" : ""}`}
-                                  title="Isolate this thread in its own Git worktree branch"
-                                  onClick={() =>
+                                  title="Isolate this thread in its own Git/jj worktree (remembered per workspace · Alt+Shift+W)"
+                                  onClick={() => {
+                                    const nextWt = !draft().useWorktree;
+                                    if (!draft().sideOf) {
+                                      rememberWsModelPref(ws(), { defaultWorktree: nextWt });
+                                    }
                                     setDrafts((p) => ({
                                       ...p,
-                                      [rid()]: { ...p[rid()], useWorktree: !p[rid()].useWorktree },
-                                    }))
-                                  }
+                                      [rid()]: { ...p[rid()], useWorktree: nextWt },
+                                    }));
+                                  }}
                                 >
                                   <IconBranch size={11} />
                                   <span>{draft().useWorktree ? "Worktree" : "wt"}</span>
@@ -8965,7 +9067,6 @@ export function App() {
                             </div>
                           </form>
                         </div>
-                      </Show>
                     </article>
                   )}
                 </Show>
@@ -10921,11 +11022,21 @@ export function App() {
             setZenFocusMode(false);
             spawnDraftColumn("quick");
           }}
-          onSettleRun={(id) =>
-            void api
-              .settleRun(id, { note: "", cleanup_worktree: false })
-              .then(() => refreshRunsAndUsage())
-          }
+          onNewWorktreeThread={() => {
+            setZenFocusMode(false);
+            spawnDraftColumn("quick", activeWorkspace(), "", undefined, undefined, true);
+          }}
+          onSettleRun={(id) => {
+            const r = runsById().get(id);
+            const ws = r?.workspace || activeWorkspace();
+            const col = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(id));
+            void settleRunAction(id, col?.id ?? "", ws, {
+              note: "",
+              cleanupWorktree: Boolean(r?.worktree_path),
+              commitMessage: "",
+            }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+          }}
+          onApproveRun={(id) => void approveRunGate(id, false)}
           onSweepAll={() => void settleAllAction(activeWorkspace())}
           onDeleteRun={(id) =>
             void api.deleteRun(id).then(() => refreshRunsAndUsage())
@@ -12216,6 +12327,7 @@ export function App() {
           quickLaunchModel={quickLaunchModel()}
           quickLaunchMode={quickLaunchMode()}
           quickLaunchEffort={quickLaunchEffort()}
+          quickLaunchWorktree={quickLaunchWorktree()}
           quickLaunchBackground={quickLaunchBackground()}
           quickLaunchSending={quickLaunchSending()}
           quickCompareMode={quickCompareMode()}
@@ -12246,6 +12358,13 @@ export function App() {
             setQuickLaunchMode(m);
             setQuickLaunchEffort(ef);
           }}
+          onToggleWorktree={() =>
+            setQuickLaunchWorktree((v) => {
+              const next = !v;
+              rememberWsModelPref(quickLaunchWs(), { defaultWorktree: next });
+              return next;
+            })
+          }
           onToggleBackground={() => setQuickLaunchBackground((v) => !v)}
           onSubmit={(keepOpen) => void submitQuickLaunch(keepOpen)}
         />

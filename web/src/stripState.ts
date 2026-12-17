@@ -13,6 +13,7 @@ export interface WsModelPref {
   model: string;
   effort: string;
   mode: string;
+  defaultWorktree?: boolean;
 }
 
 export interface ClosedPaneEntry {

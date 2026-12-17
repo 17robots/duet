@@ -28,6 +28,13 @@ export interface ThreadInfoSideChatItem {
   liveSubagents?: number;
 }
 
+export interface ThreadInfoPendingItem {
+  id: string;
+  kind: "danger" | "approval" | "input";
+  title: string;
+  detail?: string;
+}
+
 export interface ThreadInfoDrawerProps {
   threadTitle: string;
   isSideChat?: boolean;
@@ -39,6 +46,7 @@ export interface ThreadInfoDrawerProps {
   turnCount: number;
   costLabel?: string;
   tokensLabel?: string;
+  pendingActions?: ThreadInfoPendingItem[];
   prs: ThreadInfoPrItem[];
   sideChats: ThreadInfoSideChatItem[];
   subagents: SubagentSummary[];
@@ -204,6 +212,43 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
       </div>
 
       <div class="tinfo-scroll">
+        {/* 0. Pending Actions (Dangerous Commands, Tool Approvals, Input Requests) */}
+        <Show when={(props.pendingActions?.length ?? 0) > 0}>
+          <section class="tinfo-section">
+            <div class="tinfo-sec-head">
+              <span class="tinfo-sec-title">
+                <span>Needs Action</span>
+                <span class="tinfo-sec-count is-warn">{props.pendingActions!.length}</span>
+              </span>
+            </div>
+            <div class="tinfo-list">
+              <For each={props.pendingActions!} keyed={(p) => p.id}>
+                {(item) => (
+                  <div
+                    class={`tinfo-row ${item().kind === "danger" ? "is-danger" : "is-warn"}`}
+                    role="button"
+                    tabindex={0}
+                    title="Jump to action dock above composer"
+                    onClick={() => props.onClose()}
+                  >
+                    <span class={`t-dot ${item().kind === "danger" ? "err" : "warn"}`} />
+                    <div class="tinfo-row-main">
+                      <div class="tinfo-row-top">
+                        <span class="tinfo-row-label">{item().title}</span>
+                      </div>
+                      <Show when={item().detail}>
+                        <div class="tinfo-row-sub">
+                          <span class="tinfo-row-preview">{item().detail}</span>
+                        </div>
+                      </Show>
+                    </div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </section>
+        </Show>
+
         {/* 1. Pull Requests */}
         <section class="tinfo-section">
           <div class="tinfo-sec-head">
