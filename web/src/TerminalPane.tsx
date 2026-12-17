@@ -1,6 +1,7 @@
 import { Show, createEffect, createSignal } from "solid-js";
 import type { ITheme, Terminal } from "@xterm/xterm";
 import { api, resolveStreamUrl } from "./api";
+import { IconSearch } from "./icons";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 
 const THEME_ANSI: Record<string, Partial<ITheme>> = {
@@ -433,7 +434,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 });
               }}
             >
-              ⌕
+              <IconSearch size={12} />
             </button>
             <button
               type="button"

@@ -306,6 +306,90 @@ export function IconChevronsDownUp(p: IconProps) {
   );
 }
 
+export function IconInfo(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="2" y="2.5" width="12" height="11" rx="2" />
+      <path d="M10 2.5v11" />
+      <path d="M4.75 6h3M4.75 8.5h2.25" />
+    </svg>
+  );
+}
+
+export function IconHome(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M2.5 7.5L8 2.75l5.5 4.75" />
+      <path d="M4 6.5v6.25a.75.75 0 0 0 .75.75h6.5a.75.75 0 0 0 .75-.75V6.5" />
+    </svg>
+  );
+}
+
+export function IconBell(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M4.25 10.75V7a3.75 3.75 0 0 1 7.5 0v3.75l1.25 1.5H3l1.25-1.5Z" />
+      <path d="M6.75 13.75a1.25 1.25 0 0 0 2.5 0" />
+    </svg>
+  );
+}
+
+export function IconBellOff(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M6.2 3.7A3.75 3.75 0 0 1 11.75 7v2.4M4.25 6.8v3.95L3 12.25h7.2" />
+      <path d="M6.75 13.75a1.25 1.25 0 0 0 2.5 0" />
+      <path d="M2.5 2.5l11 11" />
+    </svg>
+  );
+}
+
+export function IconLock(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="3.5" y="7.25" width="9" height="6.5" rx="1.5" />
+      <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+    </svg>
+  );
+}
+
+export function IconAlertTriangle(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M8 2.5L13.75 12.75a.75.75 0 0 1-.65 1.12H2.9a.75.75 0 0 1-.65-1.12L8 2.5Z" />
+      <path d="M8 6.5v3.25M8 11.75h.01" />
+    </svg>
+  );
+}
+
+export function IconStar(p: IconProps & { filled?: boolean }) {
+  return (
+    <svg
+      {...base(p)}
+      fill={p.filled ? "currentColor" : "none"}
+    >
+      <path d="M8 2.25l1.75 3.55 3.9.57-2.82 2.75.67 3.88L8 11.16 4.5 13l.67-3.88-2.82-2.75 3.9-.57L8 2.25Z" />
+    </svg>
+  );
+}
+
+export function IconSearch(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <circle cx="7.25" cy="7.25" r="4.5" />
+      <path d="M10.5 10.5l3 3" />
+    </svg>
+  );
+}
+
+export function IconMenu(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M2.75 4.5h10.5M2.75 8h10.5M2.75 11.5h10.5" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

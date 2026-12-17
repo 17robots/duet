@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { IconAlertTriangle, IconBranch } from "./icons";
 import { RichText } from "./markdown";
 import type {
   ColumnWidthPreset,
@@ -280,7 +281,7 @@ function UnifiedDiffView(props: {
                           {(f) => (
                             <div class={`diff-inline-audit sev-${f.severity || "nit"}`}>
                               <span class={`audit-sev sev-${f.severity || "nit"}`}>
-                                ✦ {(f.severity || "nit").toUpperCase()}
+                                {(f.severity || "nit").toUpperCase()}
                               </span>
                               <strong>{f.title}</strong>
                               <span class="diff-inline-audit-msg">{f.comment}</span>
@@ -1053,7 +1054,7 @@ export function DiffPane(props: DiffPaneProps) {
                 if (next) void loadBranches();
               }}
             >
-              ⎇ Branch
+              Branch
             </button>
             <button
               type="button"
@@ -1078,7 +1079,7 @@ export function DiffPane(props: DiffPaneProps) {
                 void runAiAudit();
               }}
             >
-              {auditBusy() ? "Auditing…" : "✦ Audit"}
+              {auditBusy() ? "Auditing…" : "Audit"}
             </button>
             <button
               type="button"
@@ -1223,7 +1224,10 @@ export function DiffPane(props: DiffPaneProps) {
         >
           Radar / Merge
           <Show when={(radar()?.overlaps.length ?? 0) > 0}>
-            <span class="radar-warn-pill">⚠ {radar()!.overlaps.length}</span>
+            <span class="radar-warn-pill">
+              <IconAlertTriangle size={11} />
+              <span>{radar()!.overlaps.length}</span>
+            </span>
           </Show>
           <Show when={(radar()?.overlaps.length ?? 0) === 0 && (radar()?.worktrees.length ?? 0) > 0}>
             <span class="radar-ok-pill">{radar()!.worktrees.length}</span>
@@ -1417,7 +1421,7 @@ export function DiffPane(props: DiffPaneProps) {
                 title="Generate commit message from current diff"
                 onClick={() => void suggestCommitMsg()}
               >
-                {suggestingMsg() ? "…" : "✨ Suggest"}
+                {suggestingMsg() ? "…" : "Suggest"}
               </button>
               <button
                 type="button"
@@ -1679,7 +1683,7 @@ export function DiffPane(props: DiffPaneProps) {
         {(res) => (
           <div class={`audit-panel ${res().ok ? "" : "err"}`}>
             <div class="audit-panel-head">
-              <span class="audit-badge">✦ AI Audit</span>
+              <span class="audit-badge">AI Audit</span>
               <Show when={res().reviewer_provider}>
                 <span class="tp-tag">
                   {res().reviewer_provider}
@@ -1918,7 +1922,7 @@ export function DiffPane(props: DiffPaneProps) {
                           )
                         }
                       >
-                        ✦ AI Review Guide
+                        AI Review Guide
                       </button>
                       <Show when={(prChecks()?.checks.length ?? 0) > 0}>
                         <div class="pr-checks-pills">
@@ -2183,8 +2187,11 @@ export function DiffPane(props: DiffPaneProps) {
 
           <Show when={(radar()?.overlaps.length ?? 0) > 0}>
             <div class="radar-section">
-              <div class="radar-section-title warn">
-                ⚠ {radar()!.overlaps.length} Overlapping {radar()!.overlaps.length === 1 ? "File" : "Files"} Across Active Worktrees
+              <div class="radar-section-title warn" style="display:flex;align-items:center;gap:6px;">
+                <IconAlertTriangle size={13} />
+                <span>
+                  {radar()!.overlaps.length} Overlapping {radar()!.overlaps.length === 1 ? "File" : "Files"} Across Active Worktrees
+                </span>
               </div>
               <div class="radar-overlap-list">
                 <For each={radar()!.overlaps} keyed={(o) => o.file}>
@@ -2195,7 +2202,8 @@ export function DiffPane(props: DiffPaneProps) {
                         <For each={ov().run_ids} keyed={(id) => id}>
                           {(rid, idx) => (
                             <span class="radar-branch-chip">
-                              ⎇ {ov().branches[idx()] || rid()} · {ov().titles[idx()] || "thread"}
+                              <IconBranch size={10} />
+                              <span>{ov().branches[idx()] || rid()} · {ov().titles[idx()] || "thread"}</span>
                             </span>
                           )}
                         </For>
@@ -2229,9 +2237,15 @@ export function DiffPane(props: DiffPaneProps) {
                         <div class="radar-wt-top">
                           <div class="radar-wt-meta">
                             <span class="radar-wt-title">{wt().title}</span>
-                            <span class="tp-tag">⎇ {wt().branch || wt().run_id.slice(0, 8)}</span>
+                            <span class="tp-tag">
+                              <IconBranch size={10} />
+                              <span>{wt().branch || wt().run_id.slice(0, 8)}</span>
+                            </span>
                             <Show when={wt().overlapping}>
-                              <span class="radar-warn-pill">⚠ overlap</span>
+                              <span class="radar-warn-pill">
+                                <IconAlertTriangle size={10} />
+                                <span>overlap</span>
+                              </span>
                             </Show>
                             <span class="race-diff-stat">
                               <span class="add">+{wt().additions}</span>{" "}
@@ -2278,7 +2292,7 @@ export function DiffPane(props: DiffPaneProps) {
                                     )
                                   }
                                 >
-                                  ✦ Resolve conflicts with AI
+                                  Resolve conflicts with AI
                                 </button>
                               </Show>
                             </div>

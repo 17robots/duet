@@ -14,6 +14,9 @@ export interface PrReference {
 const GH_PR_URL_RE =
   /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/[A-Za-z0-9_./-]*)?(?:#[A-Za-z0-9_.-]+)?/g;
 
+const GH_PR_CMD_RE =
+  /\bgh\s+pr\s+(?:view|checks|merge|edit|comment|review|diff|ready|reopen|close|checkout)\b[^\n;&|]*/g;
+
 export function normalizePrUrl(repo: string, number: string): string {
   return `https://github.com/${repo}/pull/${number}`;
 }
@@ -33,24 +36,49 @@ export function parsePrUrl(rawUrl: string): PrReference | null {
 }
 
 export function extractPrReferences(text: string): PrReference[] {
-  if (!text || !text.includes("github.com/") || !text.includes("/pull/")) return [];
+  if (!text) return [];
+  const hasUrl = text.includes("github.com/") && text.includes("/pull/");
+  const hasGhCmd = text.includes("gh pr ");
+  if (!hasUrl && !hasGhCmd) return [];
+
   const seen = new Set<string>();
   const out: PrReference[] = [];
-  GH_PR_URL_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = GH_PR_URL_RE.exec(text)) !== null) {
-    const repo = m[1];
-    const number = m[2];
+  const push = (repo: string, number: string) => {
     const key = `${repo.toLowerCase()}#${number}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key) || out.length >= 8) return;
     seen.add(key);
     out.push({
       url: normalizePrUrl(repo, number),
       repo,
       number,
     });
-    if (out.length >= 8) break;
+  };
+
+  if (hasUrl) {
+    GH_PR_URL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = GH_PR_URL_RE.exec(text)) !== null) {
+      push(m[1], m[2]);
+      if (out.length >= 8) return out;
+    }
   }
+
+  if (hasGhCmd) {
+    GH_PR_CMD_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = GH_PR_CMD_RE.exec(text)) !== null) {
+      const seg = m[0];
+      const repoMatch = seg.match(/(?:-R|--repo)(?:=|\s+)["']?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)["']?/);
+      const numMatch = seg.match(
+        /\bgh\s+pr\s+(?:view|checks|merge|edit|comment|review|diff|ready|reopen|close|checkout)\s+#?(\d+)\b/,
+      );
+      if (repoMatch && numMatch) {
+        push(repoMatch[1], numMatch[1]);
+        if (out.length >= 8) return out;
+      }
+    }
+  }
+
   return out;
 }
 
@@ -220,12 +248,13 @@ export function InlinePrCard(props: InlinePrCardProps) {
   const titleText = createMemo(
     () => info()?.title || props.pr.titleHint || `Pull Request #${props.pr.number}`,
   );
-  const reviewLabel = createMemo(() => {
-    const rd = (info()?.review_decision || "").toUpperCase();
-    if (rd === "APPROVED") return { tone: "pass", text: "Approved" };
-    if (rd === "CHANGES_REQUESTED") return { tone: "fail", text: "Changes requested" };
-    if (rd === "REVIEW_REQUIRED") return { tone: "muted", text: "Review required" };
-    return null;
+  const compactChecks = createMemo(() => {
+    const i = info();
+    const total = i?.checks?.length ?? 0;
+    if (!i || total === 0) return null;
+    if (i.checks_fail > 0) return { tone: "fail" as const, text: `${i.checks_fail} failed` };
+    if (i.checks_pending > 0) return { tone: "pending" as const, text: `${i.checks_pass}/${total}` };
+    return { tone: "pass" as const, text: `${i.checks_pass}/${total}` };
   });
 
   return (
@@ -233,7 +262,7 @@ export function InlinePrCard(props: InlinePrCardProps) {
       class={`pr-inline-card st-${kind()} ${props.active ? "is-peeking" : ""}`}
       role="button"
       tabindex={0}
-      title="Peek Pull Request & CI checks"
+      title={`${info()?.repo || props.pr.repo}#${props.pr.number} · ${titleText()} — click to inspect checks & details`}
       onClick={(e) => {
         e.stopPropagation();
         props.onPeek(props.pr);
@@ -245,68 +274,35 @@ export function InlinePrCard(props: InlinePrCardProps) {
         }
       }}
     >
-      <div class={`pr-inline-icon st-${kind()}`} aria-hidden="true">
-        <IconGitPr size={15} />
-      </div>
-
-      <div class="pr-inline-main">
-        <div class="pr-inline-top">
-          <span class="pr-inline-num">#{props.pr.number}</span>
-          <span class="pr-inline-title">{titleText()}</span>
-          <span class={`pr-state-pill st-${kind()}`}>{prStateLabel(kind())}</span>
-        </div>
-
-        <div class="pr-inline-meta">
-          <span class="pr-inline-repo">{info()?.repo || props.pr.repo}</span>
-          <Show when={info()?.head_ref}>
-            <span class="pr-branch-pill" title={`${info()!.head_ref} → ${info()!.base_ref}`}>
-              <span class="pr-branch-head">{info()!.head_ref}</span>
-              <span class="pr-branch-arrow">→</span>
-              <span class="pr-branch-base">{info()!.base_ref}</span>
-            </span>
-          </Show>
-          <Show when={info() && (info()!.additions > 0 || info()!.deletions > 0)}>
-            <span class="pr-diff-stat">
-              <span class="add">+{info()!.additions}</span>
-              <span class="del">-{info()!.deletions}</span>
-              <Show when={info()!.changed_files > 0}>
-                <span class="files">{info()!.changed_files}f</span>
-              </Show>
-            </span>
-          </Show>
-          <Show when={reviewLabel()}>
-            {(rv) => <span class={`pr-review-pill tone-${rv().tone}`}>{rv().text}</span>}
-          </Show>
-          <Show when={checks().tone !== "none"}>
-            <span class={`pr-checks-pill tone-${checks().tone}`}>
-              <span class={`pr-chk-dot tone-${checks().tone}`} />
-              <span>{checks().label}</span>
-            </span>
-          </Show>
-          <Show when={loading() && !info()}>
-            <span class="pr-inline-loading">Loading checks…</span>
-          </Show>
-        </div>
-      </div>
-
-      <div class="pr-inline-actions" onClick={(e) => e.stopPropagation()}>
-        <button
-          type="button"
-          class={`pr-inline-btn ${props.active ? "active" : ""}`}
-          title="Inspect PR checks & details in side drawer"
-          onClick={() => props.onPeek(props.pr)}
-        >
-          {props.active ? "Peeking" : "Checks"}
-        </button>
-        <button
-          type="button"
-          class="pr-inline-btn browser"
-          title={`Open ${props.pr.url} in browser`}
-          onClick={() => openInExternalBrowser(info()?.url || props.pr.url)}
-        >
-          ↗
-        </button>
-      </div>
+      <span class={`pr-inline-glyph st-${kind()}`} aria-hidden="true">
+        <IconGitPr size={13} />
+      </span>
+      <span class="pr-inline-num">#{props.pr.number}</span>
+      <span class="pr-inline-title">{titleText()}</span>
+      <span class={`pr-inline-state st-${kind()}`}>{prStateLabel(kind())}</span>
+      <Show when={compactChecks()}>
+        {(ck) => (
+          <span class={`pr-inline-chk tone-${ck().tone}`} title={checks().label}>
+            <span class={`pr-chk-dot tone-${ck().tone}`} />
+            <span>{ck().text}</span>
+          </span>
+        )}
+      </Show>
+      <Show when={loading() && !info()}>
+        <span class="pr-inline-loading">…</span>
+      </Show>
+      <button
+        type="button"
+        class="pr-inline-ext"
+        title={`Open ${props.pr.url} in browser`}
+        aria-label={`Open PR #${props.pr.number} in browser`}
+        onClick={(e) => {
+          e.stopPropagation();
+          openInExternalBrowser(info()?.url || props.pr.url);
+        }}
+      >
+        ↗
+      </button>
     </div>
   );
 }

@@ -61,7 +61,7 @@
                 if (rid && !/^(draft|term|files|diff|preview|computer|img)-/.test(rid)) {
                   window.__duetFocusedRunPreload = {
                     id: rid,
-                    promise: fetch("/api/runs/" + encodeURIComponent(rid), {
+                    promise: fetch("/api/runs/" + encodeURIComponent(rid) + "?tail_steps=20&tail_events=300", {
                       headers: { "Content-Type": "application/json" }
                     }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; })
                   };

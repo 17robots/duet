@@ -17,7 +17,9 @@ import type { PrCheckItem } from "./types";
 export interface PrPeekDrawerProps {
   pr: PrReference;
   dir: string;
+  embedded?: boolean;
   onClose: () => void;
+  onBackToInfo?: () => void;
   onOpenDiffColumn?: (dir: string) => void;
   onFixCi?: (prompt: string) => void;
   onNotify?: (msg: string) => void;
@@ -83,10 +85,11 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     },
   );
 
-  // Escape closes the side peek drawer
+  // Escape closes the side peek drawer (not when embedded as a full Niri column)
   createEffect(
-    () => props.pr.url,
-    () => {
+    () => [props.pr.url, Boolean(props.embedded)] as const,
+    ([, isEmbedded]) => {
+      if (isEmbedded) return;
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -239,13 +242,26 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
   return (
     <aside
-      class="pr-peek-drawer"
+      class={props.embedded ? "pr-peek-embedded" : "pr-peek-drawer"}
       aria-label={`Pull Request #${props.pr.number}`}
-      onMouseDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => {
+        if (!props.embedded) e.stopPropagation();
+      }}
     >
-      {/* Top Bar */}
+      {/* Top Bar (drawer mode only — Niri PrPane renders its own tp-header) */}
+      <Show when={!props.embedded}>
       <div class="pr-peek-head">
         <div class="pr-peek-head-id">
+          <Show when={props.onBackToInfo}>
+            <button
+              type="button"
+              class="icon-btn pr-peek-back-btn"
+              title="Back to Thread Info"
+              onClick={() => props.onBackToInfo?.()}
+            >
+              ←
+            </button>
+          </Show>
           <span class={`pr-inline-icon compact st-${kind()}`} aria-hidden="true">
             <IconGitPr size={13} />
           </span>
@@ -292,6 +308,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           </button>
         </div>
       </div>
+      </Show>
 
       {/* PR Hero Metadata */}
       <div class="pr-peek-hero">
@@ -491,7 +508,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       disabled={logsLoading()}
                       onClick={() => void handleAskAgentFixCi()}
                     >
-                      ✦ Ask Agent to Fix CI
+                      Ask Agent to Fix CI
                     </button>
                   </Show>
                 </div>

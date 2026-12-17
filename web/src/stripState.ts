@@ -147,6 +147,7 @@ export function isVirtualPaneId(id: string): boolean {
     id.startsWith("term-") ||
     id.startsWith("files-") ||
     id.startsWith("diff-") ||
+    id.startsWith("pr-") ||
     id.startsWith("preview-") ||
     id.startsWith("computer-") ||
     id.startsWith("img-")

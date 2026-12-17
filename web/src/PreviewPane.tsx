@@ -512,7 +512,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                     if (!next) setInspectedEl(null);
                   }}
                 >
-                  ⌖ {inspectMode() ? "Inspecting" : "Inspect"}
+                  {inspectMode() ? "Inspecting" : "Inspect"}
                 </button>
                 <button
                   type="button"
@@ -603,7 +603,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                           style="height:24px;padding:0 9px;font-size:11px;"
                           onClick={sendInspectedToAgent}
                         >
-                          ✦ Send to agent
+                          Send to agent
                         </button>
                       </Show>
                       <button

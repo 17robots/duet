@@ -1,23 +1,22 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconBranch, IconCheck, IconChevronDown, IconCopy, IconFolder, IconGitPr, IconLink, IconPaperclip, IconSparkles, ProviderIcon } from "./icons";
+import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
   InlinePrCard,
   type PrReference,
   extractPrReferences,
-  getCachedPr,
   openInExternalBrowser,
   parsePrUrl,
   prCacheKey,
-  prChecksSummary,
-  prStateKind,
 } from "./PrCard";
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
 const PrPeekDrawer = lazy(() => import("./PrPeekDrawer"), { export: "PrPeekDrawer" });
 const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
+const ThreadInfoDrawer = lazy(() => import("./ThreadInfoDrawer"), { export: "ThreadInfoDrawer" });
+import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
@@ -43,6 +42,7 @@ import {
   EventRecord,
   type GitDiffStatResponse,
   type HtmlRenderEventPayload,
+  type SubagentSummary,
   ProjectContextResponse,
   ProjectVerifyResponse,
   ProviderStatus,
@@ -91,7 +91,7 @@ export function statusMeta(status: string): { label: string; cls: string; icon: 
   if (status === "running") return { label: "Running", cls: "running", icon: "" };
   if (status === "waiting_approval") return { label: "Approval", cls: "warn", icon: "" };
   if (status === "waiting_input") return { label: "Input", cls: "warn", icon: "?" };
-  if (status === "rate_limited") return { label: "Rate Limited", cls: "warn", icon: "⏳" };
+  if (status === "rate_limited") return { label: "Rate Limited", cls: "warn", icon: "" };
   if (status === "completed") return { label: "Done", cls: "ok", icon: "✓" };
   if (status === "failed") return { label: "Failed", cls: "err", icon: "✕" };
   if (status === "rejected") return { label: "Rejected", cls: "err", icon: "✕" };
@@ -372,6 +372,9 @@ export interface SideChatSummaryItem {
   title: string;
   status: string;
   minimized: boolean;
+  prCount?: number;
+  subagentCount?: number;
+  liveSubagents?: number;
 }
 
 export interface ThreadPaneProps {
@@ -388,15 +391,21 @@ export interface ThreadPaneProps {
   defaultProvider: string;
   sideOf?: { parentRunId: string; parentTitle: string } | null;
   sideChats?: SideChatSummaryItem[];
+  sideChatPrs?: ThreadInfoPrItem[];
+  infoDrawerOpen?: boolean;
+  onToggleInfoDrawer?: () => void;
+  onCloseInfoDrawer?: () => void;
   remoteConnections?: ConnectionRecord[];
   queuedMessages?: string[];
   usageSummary?: UsageSummaryResponse | null;
   soundEnabled?: boolean;
   keybinds?: KeybindMap;
   onRefreshUsage?: () => void;
+  onLoadFullHistory?: () => void | Promise<void>;
   onOpenFileRef?: (path: string, line?: number) => void;
   onOpenProjectFiles?: (dir: string) => void;
   onOpenDiff?: (dir: string) => void;
+  onOpenPrColumn?: (pr: PrReference, dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   autoTileWorkers?: boolean;
   onToggleAutoTileWorkers?: () => void;
@@ -540,8 +549,6 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(5);
   const [stickBottom, setStickBottom] = createSignal(true);
-  const [sideMenuOpen, setSideMenuOpen] = createSignal(false);
-  const [subagentsMenuOpen, setSubagentsMenuOpen] = createSignal(false);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
   const [findOpen, setFindOpen] = createSignal(false);
@@ -670,10 +677,20 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
   const [peekingPr, setPeekingPr] = createSignal<PrReference | null>(null);
+  const [peekFromInfo, setPeekFromInfo] = createSignal(false);
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
 
-  const togglePeekPr = (pr: PrReference) => {
-    setPeekingPr((cur) => (cur && prCacheKey(cur) === prCacheKey(pr) ? null : pr));
+  const togglePeekPr = (pr: PrReference, fromInfo = false) => {
+    if (props.onOpenPrColumn) {
+      setPeekingPr(null);
+      setPeekFromInfo(false);
+      props.onCloseInfoDrawer?.();
+      props.onOpenPrColumn(pr, run().worktree_path || run().cwd || ".");
+      return;
+    }
+    const closing = Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr));
+    setPeekingPr(closing ? null : pr);
+    setPeekFromInfo(closing ? false : fromInfo);
   };
 
   // Cache extracted PR links per StepRecord identity (structural sharing preserves
@@ -726,8 +743,8 @@ export function ThreadPane(props: ThreadPaneProps) {
       } else if (
         (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") &&
         ev.text &&
-        ev.text.includes("github.com/") &&
-        ev.text.includes("/pull/") &&
+        ((ev.text.includes("github.com/") && ev.text.includes("/pull/")) ||
+          ev.text.includes("gh pr ")) &&
         ev.step_id &&
         stepIds.has(ev.step_id)
       ) {
@@ -773,7 +790,9 @@ export function ThreadPane(props: ThreadPaneProps) {
       let outRefs = stepPrCache.get(st);
       if (outRefs === undefined) {
         outRefs =
-          st.output && st.output.includes("github.com/") && st.output.includes("/pull/")
+          st.output &&
+          ((st.output.includes("github.com/") && st.output.includes("/pull/")) ||
+            st.output.includes("gh pr "))
             ? extractPrReferences(st.output)
             : [];
         stepPrCache.set(st, outRefs);
@@ -792,21 +811,24 @@ export function ThreadPane(props: ThreadPaneProps) {
     return { byStep, orphans, all };
   });
 
-  const primaryThreadPr = createMemo<PrReference | null>(() => {
+  // Combined PR list for Thread Info: PRs in this thread + branch ship PR + PRs from non-empty side chats
+  const allInfoPrs = createMemo<ThreadInfoPrItem[]>(() => {
+    const out: ThreadInfoPrItem[] = [];
+    const seen = new Set<string>();
+    const push = (pr: PrReference, sourceLabel?: string) => {
+      const k = prCacheKey(pr);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ pr, sourceLabel });
+    };
     const st = shipStatus();
     if (st?.pr_url) {
       const parsed = parsePrUrl(st.pr_url);
-      if (parsed) {
-        return { ...parsed, titleHint: st.pr_title || undefined };
-      }
+      if (parsed) push({ ...parsed, titleHint: st.pr_title || undefined });
     }
-    const all = prsByStep().all;
-    return all.length > 0 ? all[all.length - 1] : null;
-  });
-
-  const primaryPrInfo = createMemo(() => {
-    const pr = primaryThreadPr();
-    return pr ? getCachedPr(prCacheKey(pr)) : null;
+    for (const p of prsByStep().all) push(p);
+    for (const sp of props.sideChatPrs ?? []) push(sp.pr, sp.sourceLabel);
+    return out;
   });
 
   let streamRef: HTMLDivElement | undefined;
@@ -846,38 +868,100 @@ export function ThreadPane(props: ThreadPaneProps) {
     return list.slice(list.length - lim);
   });
 
+  const totalStepCount = () => Math.max(steps().length, props.detail.total_steps ?? steps().length);
+  const serverEarlierCount = () =>
+    props.detail.has_earlier_steps ? Math.max(0, totalStepCount() - steps().length) : 0;
+
   const hiddenTurnCount = createMemo(() => {
     if (focusedStepId() || findQuery().trim()) return 0;
-    return Math.max(0, steps().length - displayedSteps().length);
+    return Math.max(0, steps().length - displayedSteps().length) + serverEarlierCount();
   });
+
+  createEffect(
+    () => [outlineOpen(), Boolean(findQuery().trim()), Boolean(props.detail.has_earlier_steps)] as const,
+    ([outline, searching, hasMore]) => {
+      if ((outline || searching) && hasMore) {
+        void props.onLoadFullHistory?.();
+      }
+    },
+  );
   const subagents = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "subagent"),
   );
   const [showEarlierSubagents, setShowEarlierSubagents] = createSignal(false);
-  const splitSubagents = createMemo(() => {
+
+  // Pin each subagent right next to the turn that spawned it (works on both main & side chats)
+  const subagentsByStep = createMemo(() => {
+    const byStep = new Map<string, SubagentSummary[]>();
+    const unpinned: SubagentSummary[] = [];
     const all = subagents();
-    const stepList = steps();
-    const latestStep = stepList.length > 1 ? stepList[stepList.length - 1] : null;
-    const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
-    const current: typeof all = [];
-    const earlier: typeof all = [];
-    for (const s of all) {
-      const st = s.run.status;
-      const isLive =
-        st === "running" ||
-        st === "pending" ||
-        st === "waiting_approval" ||
-        st === "waiting_input";
-      if (!isLive && cutoff > 0 && s.run.created_at > 0 && s.run.created_at + 2000 < cutoff) {
-        earlier.push(s);
-      } else {
-        current.push(s);
+    if (all.length === 0) return { byStep, unpinned };
+    const list = steps();
+    if (list.length === 0) return { byStep, unpinned: [...all] };
+
+    const stepIds = new Set(list.map((s) => s.step_id));
+    const stepTextLower = new Map<string, string>();
+    for (const ev of events()) {
+      if (!ev.step_id || !stepIds.has(ev.step_id) || !ev.text) continue;
+      if (ev.kind === "tool" || ev.kind === "command" || ev.kind === "subagent" || ev.kind === "info") {
+        const prev = stepTextLower.get(ev.step_id) || "";
+        const low = ev.text.toLowerCase();
+        stepTextLower.set(ev.step_id, prev ? `${prev}\n${low}` : low);
       }
     }
-    return { current, earlier };
+
+    for (const sub of all) {
+      let matchedStepId = "";
+      const roleLower = (sub.run.role || "").trim().toLowerCase();
+      const extId = (sub.run.external_ref || "").split(":").pop()?.trim().toLowerCase() || "";
+      const runIdLower = sub.run.id.toLowerCase();
+
+      for (let i = list.length - 1; i >= 0; i--) {
+        const sid = list[i].step_id;
+        const txt = stepTextLower.get(sid);
+        if (!txt) continue;
+        if (
+          txt.includes(runIdLower) ||
+          (extId.length >= 8 && txt.includes(extId)) ||
+          (roleLower.length >= 3 && txt.includes(`invoke_subagent ${roleLower}`))
+        ) {
+          matchedStepId = sid;
+          break;
+        }
+      }
+
+      if (!matchedStepId && sub.run.created_at > 0) {
+        const created = sub.run.created_at;
+        const earliestStart = list[0].started_at || 0;
+        if (props.detail.has_earlier_steps && earliestStart > 0 && created + 5000 < earliestStart) {
+          matchedStepId = "";
+        } else {
+          for (let i = list.length - 1; i >= 0; i--) {
+            const st = list[i];
+            if (st.started_at > 0 && st.started_at <= created + 3000) {
+              matchedStepId = st.step_id;
+              break;
+            }
+          }
+          if (!matchedStepId && !props.detail.has_earlier_steps) {
+            matchedStepId = list[list.length - 1].step_id;
+          }
+        }
+      }
+
+      if (matchedStepId) {
+        const arr = byStep.get(matchedStepId) ?? [];
+        arr.push(sub);
+        byStep.set(matchedStepId, arr);
+      } else {
+        unpinned.push(sub);
+      }
+    }
+
+    return { byStep, unpinned };
   });
-  const currentSubagents = () => splitSubagents().current;
-  const earlierSubagents = () => splitSubagents().earlier;
+
+  const earlierSubagents = () => subagentsByStep().unpinned;
   const launchedChildren = createMemo(() =>
     (props.detail.children ?? []).filter((c) => c.run.thread_kind === "main"),
   );
@@ -1126,16 +1210,25 @@ export function ThreadPane(props: ThreadPaneProps) {
     autoLoadingHistory = true;
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
-    setVisibleTurnLimit((v) => v + delta);
-    requestAnimationFrame(() => {
-      if (streamRef) {
-        const diff = streamRef.scrollHeight - prevHeight;
-        if (diff > 0) streamRef.scrollTop = prevTop + diff;
-      }
-      window.setTimeout(() => {
-        autoLoadingHistory = false;
-      }, 120);
-    });
+    const nextLimit = visibleTurnLimit() + delta;
+    const needsServerFetch = Boolean(props.detail.has_earlier_steps) && nextLimit > steps().length;
+    setVisibleTurnLimit(nextLimit);
+    const restoreScroll = () => {
+      requestAnimationFrame(() => {
+        if (streamRef) {
+          const diff = streamRef.scrollHeight - prevHeight;
+          if (diff > 0) streamRef.scrollTop = prevTop + diff;
+        }
+        window.setTimeout(() => {
+          autoLoadingHistory = false;
+        }, 120);
+      });
+    };
+    if (needsServerFetch && props.onLoadFullHistory) {
+      Promise.resolve(props.onLoadFullHistory()).finally(restoreScroll);
+    } else {
+      restoreScroll();
+    }
   };
 
   let activeTurnRaf: number | null = null;
@@ -1742,7 +1835,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     >
       {/* Sleek single-line T3-style header: status dot + title + minimal hover-revealed actions */}
       <header
-        class={`tp-header ${sideMenuOpen() || subagentsMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}
+        class={`tp-header ${projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}
         onDblClick={(e) => {
           const target = e.target as HTMLElement | null;
           if (target?.closest("button, input, textarea, a, .tp-title, .glass-menu")) return;
@@ -1838,7 +1931,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 props.onUpdateMeta({ pinned: false });
               }}
             >
-              ★
+              <IconStar size={11} filled />
             </button>
           </Show>
           <Show when={props.muted}>
@@ -1851,7 +1944,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 props.onToggleMute?.();
               }}
             >
-              🔕
+              <IconBellOff size={11} />
             </button>
           </Show>
 
@@ -1927,14 +2020,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                   title={fullTip()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSideMenuOpen(false);
-                    setSubagentsMenuOpen(false);
                     setSettleOpen(false);
                     setMoreMenuOpen(false);
                     setProjMenuOpen((v) => !v);
                   }}
                 >
-                  <Show when={!isHome()} fallback={<span>⌂</span>}>
+                  <Show when={!isHome()} fallback={<IconHome size={11} />}>
                     <IconFolder size={11} />
                   </Show>
                   <span>{baseName()}</span>
@@ -2000,7 +2091,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                                 props.onMoveToWorkspace?.(targetWs());
                               }}
                             >
-                              <span class="menu-glyph">{targetWs() === "home" ? "⌂" : "/"}</span>
+                              <span class="menu-glyph">
+                                {targetWs() === "home" ? <IconHome size={11} /> : "/"}
+                              </span>
                               <span class="menu-row-label">
                                 {targetWs() === "home" ? "Home" : targetWs()}
                               </span>
@@ -2043,7 +2136,8 @@ export function ThreadPane(props: ThreadPaneProps) {
           </Show>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
-              ⎇ {run().worktree_branch}
+              <IconBranch size={10} />
+              <span>{run().worktree_branch}</span>
             </span>
           </Show>
           <Show
@@ -2056,7 +2150,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               class="tp-tag budget-warn-tag"
               title={`Thread spend (${fmtUsd(threadUsage().costMicros)}) reached your ${fmtUsd(props.threadBudgetMicros!)} cap`}
             >
-              ⚠ {fmtUsd(threadUsage().costMicros)} cap
+              <IconAlertTriangle size={10} />
+              <span>{fmtUsd(threadUsage().costMicros)} cap</span>
             </span>
           </Show>
           <Show when={run().thread_kind === "subagent" && run().parent_run_id && props.onJumpToParent}>
@@ -2106,171 +2201,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             )}
           </Show>
-          <Show when={subagents().length > 0}>
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class={`subagent-count-btn ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""} ${subagentsMenuOpen() ? "open" : ""}`}
-                title="Inspect subagents spawned by this thread"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSideMenuOpen(false);
-                  setSubagentsMenuOpen((v) => !v);
-                }}
-              >
-                <Show
-                  when={subagents().some((s) => s.run.status === "running")}
-                  fallback={<IconSparkles size={11} />}
-                >
-                  <span class="subagent-live-dot" />
-                </Show>
-                <span>
-                  {subagents().some((s) => s.run.status === "running")
-                    ? `${subagents().filter((s) => s.run.status === "running").length}/${subagents().length}`
-                    : subagents().length}
-                </span>
-                <IconChevronDown size={10} />
-              </button>
-              <Show when={subagentsMenuOpen()}>
-                <div
-                  class="glass-menu side-list-popover subagent-list-popover"
-                  onMouseDown={(e) => e.stopPropagation()}
-                >
-                  <div class="ws-menu-head">
-                    <span class="menu-section-label">Subagents ({subagents().length})</span>
-                    <Show when={earlierSubagents().length > 0}>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => {
-                          setSubagentsMenuOpen(false);
-                          setShowEarlierSubagents(true);
-                          jumpToBottom();
-                        }}
-                      >
-                        Show all inline
-                      </button>
-                    </Show>
-                  </div>
-                  <div class="menu-list">
-                    <For
-                      each={[...subagents()].sort((a, b) => {
-                        const aLive = a.run.status === "running" ? 0 : 1;
-                        const bLive = b.run.status === "running" ? 0 : 1;
-                        if (aLive !== bLive) return aLive - bLive;
-                        return (b.run.created_at || 0) - (a.run.created_at || 0);
-                      })}
-                      keyed={(s) => s.run.id}
-                    >
-                      {(sub) => {
-                        const label = () =>
-                          (sub().run.role || sub().run.title || "").trim() ||
-                          cleanPromptText(sub().run.prompt || "", "Subagent").slice(0, 42);
-                        const st = () => sub().run.status;
-                        const prov = () => sub().steps[0]?.provider || "agent";
-                        return (
-                          <div class="menu-row side-item-row">
-                            <button
-                              type="button"
-                              class="ws-row-hit"
-                              onClick={() => {
-                                setSubagentsMenuOpen(false);
-                                props.onOpenSubagentColumn(sub().run.id);
-                              }}
-                            >
-                              <span class={statusDotClass(st())} />
-                              <span class="menu-row-stack">
-                                <span class="menu-row-label">{label()}</span>
-                                <span class="menu-row-path">
-                                  {prov()} · {st()} · click to open ↗
-                                </span>
-                              </span>
-                            </button>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </div>
-              </Show>
-            </div>
-          </Show>
-          <Show when={(props.sideChats?.length ?? 0) > 0}>
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class={`side-count-btn ${sideMenuOpen() ? "open" : ""}`}
-                title="View, restore, or minimize side chats branched from this thread"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSubagentsMenuOpen(false);
-                  setSideMenuOpen((v) => !v);
-                }}
-              >
-                <IconBranch size={11} />
-                <span>{props.sideChats!.length}</span>
-                <IconChevronDown size={10} />
-              </button>
-              <Show when={sideMenuOpen()}>
-                <div
-                  class="glass-menu side-list-popover"
-                  onMouseDown={(e) => e.stopPropagation()}
-                >
-                  <div class="ws-menu-head">
-                    <span class="menu-section-label">Side Chats</span>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      onClick={() => {
-                        setSideMenuOpen(false);
-                        props.onSpawnSideChat();
-                      }}
-                    >
-                      + New
-                    </button>
-                  </div>
-                  <div class="menu-list">
-                    <For each={props.sideChats!} keyed={(s) => s.id}>
-                      {(sc) => (
-                        <div class="menu-row side-item-row">
-                          <button
-                            type="button"
-                            class="ws-row-hit"
-                            onClick={() => {
-                              setSideMenuOpen(false);
-                              props.onRestoreSideChat?.(sc().id);
-                            }}
-                          >
-                            <span class={statusDotClass(sc().status)} />
-                            <span class="menu-row-stack">
-                              <span class="menu-row-label">{sc().title}</span>
-                              <span class="menu-row-path">
-                                {sc().minimized ? "Minimized · click to open" : "Open beside thread"}
-                              </span>
-                            </span>
-                          </button>
-                          <Show when={!sc().minimized}>
-                            <button
-                              type="button"
-                              class="ws-ord-btn"
-                              title="Minimize side chat"
-                              onClick={() => props.onMinimizeSpecificSideChat?.(sc().id)}
-                            >
-                              —
-                            </button>
-                          </Show>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </div>
-              </Show>
-            </div>
-          </Show>
         </div>
 
         <Show when={!props.overviewMode}>
-          <div class={`tp-actions ${sideMenuOpen() || subagentsMenuOpen() || projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
+          <div class={`tp-actions ${projMenuOpen() || outlineOpen() || settleOpen() || shipOpen() || moreMenuOpen() ? "has-menu" : ""}`}>
             <Show when={props.isCompareCandidate && props.onKeepCompareWinner}>
               <button
                 type="button"
@@ -2281,7 +2215,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   props.onKeepCompareWinner?.();
                 }}
               >
-                ★ Keep
+                Keep
               </button>
             </Show>
             <Show when={steps().length >= 2}>
@@ -2316,7 +2250,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                             title="Filter to bookmarked turns only"
                             onClick={() => setOutlineBookmarkedOnly((v) => !v)}
                           >
-                            ★ {bookmarkedTurns().length}
+                            <IconStar size={10} filled />
+                            <span>{bookmarkedTurns().length}</span>
                           </button>
                         </Show>
                         <button
@@ -2328,7 +2263,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             requestAnimationFrame(() => findInputRef?.focus());
                           }}
                         >
-                          ⌕ Find
+                          Find
                         </button>
                       </div>
                     </div>
@@ -2357,7 +2292,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                               }}
                             >
                               <Show when={isTurnBookmarked(st().step_id)}>
-                                <span class="outline-star" title="Bookmarked">★</span>
+                                <span class="outline-star" title="Bookmarked">
+                                  <IconStar size={10} filled />
+                                </span>
                               </Show>
                               <span class={statusDotClass(st().status)} />
                               <span class="turn-outline-idx">#{idx() + 1}</span>
@@ -2414,50 +2351,29 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
-            {/* T3-style Header PR Pill (peeks PR + checks in side drawer, or opens Create PR panel) */}
-            <Show
-              when={primaryThreadPr()}
-              fallback={
-                <Show when={!props.projectFree && !props.sideOf}>
-                  <button
-                    type="button"
-                    class={`icon-btn pr-header-btn tp-hover-only ${shipOpen() ? "active" : ""}`}
-                    title="Commit or open a GitHub Pull Request (/ship)"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (shipOpen()) setShipOpen(false);
-                      else void openShipDrawer();
-                    }}
-                  >
-                    <IconGitPr size={12} />
-                    <span>PR</span>
-                  </button>
+            {/* Unified Thread Info Badge (replaces PR / Side Chat / Subagent header badges — Alt+I) */}
+            <Show when={props.onToggleInfoDrawer}>
+              <button
+                type="button"
+                class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""}`}
+                title={`Thread Info: PRs, side chats & subagents (${formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")})`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPeekingPr(null);
+                  setPeekFromInfo(false);
+                  props.onToggleInfoDrawer?.();
+                }}
+              >
+                <span>Info</span>
+                <Show when={subagents().some((s) => s.run.status === "running")}>
+                  <span class="subagent-live-dot" />
                 </Show>
-              }
-            >
-              {(pr) => {
-                const stKind = () => prStateKind(primaryPrInfo(), pr().draftHint);
-                const chk = () => prChecksSummary(primaryPrInfo());
-                const isPeeking = () =>
-                  Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()));
-                return (
-                  <button
-                    type="button"
-                    class={`icon-btn pr-header-pill st-${stKind()} ${isPeeking() ? "active" : ""}`}
-                    title={`Peek PR #${pr().number} & CI checks`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      togglePeekPr(pr());
-                    }}
-                  >
-                    <IconGitPr size={12} />
-                    <span>#{pr().number}</span>
-                    <Show when={chk().tone !== "none"}>
-                      <span class={`pr-chk-dot tone-${chk().tone}`} />
-                    </Show>
-                  </button>
-                );
-              }}
+                <span class="alt-kbd-hint" aria-hidden="true">
+                  {formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")
+                    .replace(/^Alt\+/i, "")
+                    .replace(/^Shift\+/i, "⇧")}
+                </span>
+              </button>
             </Show>
 
             {/* Compact Conductor Board toggle in header (shown only when notes exist or open) */}
@@ -2471,7 +2387,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   setBoardOpen((v) => !v);
                 }}
               >
-                <span>✦{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
+                <span>Board{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
               </button>
             </Show>
 
@@ -2487,7 +2403,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                   else void openSettlePopover();
                 }}
               >
-                <IconCheck size={12} />
                 <span>Settle</span>
               </button>
               <Show when={settleOpen()}>
@@ -2617,8 +2532,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                         props.onToggleMute?.();
                       }}
                     >
+                      {props.muted ? <IconBell size={13} /> : <IconBellOff size={13} />}
                       <span class="menu-row-label">
-                        {props.muted ? "🔔 Unmute notifications" : "🔕 Mute notifications"}
+                        {props.muted ? "Unmute notifications" : "Mute notifications"}
                       </span>
                     </button>
                   </Show>
@@ -2724,7 +2640,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       props.onUpdateMeta({ pinned: !run().pinned });
                     }}
                   >
-                    <span class="menu-glyph">{run().pinned ? "★" : "☆"}</span>
+                    <IconStar size={13} filled={Boolean(run().pinned)} />
                     <span class="menu-row-label">{run().pinned ? "Unpin thread" : "Pin thread"}</span>
                   </button>
                   <button
@@ -2736,7 +2652,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       setEditingTitle(true);
                     }}
                   >
-                    <span class="menu-glyph">✎</span>
+                    <IconEdit size={13} />
                     <span class="menu-row-label">Rename title</span>
                   </button>
                   <div class="menu-sep" />
@@ -2761,7 +2677,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       setBoardOpen((v) => !v);
                     }}
                   >
-                    <span class="menu-glyph">✦</span>
+                    <IconSparkles size={13} />
                     <span class="menu-row-label">
                       Blackboard &amp; Memory{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
                     </span>
@@ -2775,7 +2691,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       requestAnimationFrame(() => findInputRef?.focus());
                     }}
                   >
-                    <span class="menu-glyph">⌕</span>
+                    <IconSearch size={13} />
                     <span class="menu-row-label">Find in thread</span>
                     <kbd>⌘F</kbd>
                   </button>
@@ -3179,7 +3095,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       title="Pre-fill description from this thread's latest response"
                       onClick={fillPrDescriptionFromThread}
                     >
-                      ✦ Fill from thread
+                      Fill from thread
                     </button>
                   </div>
                   <button
@@ -3343,7 +3259,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <Show when={isHovered()}>
                       <span class="turn-tick-tip">
                         <Show when={isStarred()}>
-                          <span class="outline-star">★</span>
+                          <span class="outline-star">
+                            <IconStar size={10} filled />
+                          </span>
                         </Show>
                         <span class="turn-tick-num">#{tick().num}</span>
                         <span class="turn-tick-text">{tick().label}</span>
@@ -3394,9 +3312,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <button
                     type="button"
                     class="earlier-turns-all-btn"
-                    onClick={() => loadEarlierTurns(steps().length)}
+                    onClick={() => loadEarlierTurns(totalStepCount())}
                   >
-                    Show all {steps().length}
+                    Show all {totalStepCount()}
                   </button>
                 </Show>
               </div>
@@ -3484,7 +3402,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         <summary class="compact-boundary-summary">
                           <span class="compact-boundary-line" />
                           <span class="compact-boundary-pill">
-                            ⚡ {step().title || "Context compacted"} · ~
+                            {step().title || "Context compacted"} · ~
                             {Math.max(1, Math.round((step().output?.length || 0) / 4000 * 10) / 10)}k tok ▾
                           </span>
                           <span class="compact-boundary-line" />
@@ -3579,6 +3497,56 @@ export function ThreadPane(props: ThreadPaneProps) {
                       finishedAt={step().finished_at}
                     />
                   </Show>
+
+                  {/* Subagents spawned during this turn (slim inline rows right under the tool activity — main & side chats) */}
+                  <Show when={step().status !== "running" && (subagentsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <div class="turn-subagents-inline">
+                      <For each={subagentsByStep().byStep.get(step().step_id) ?? []} keyed={(s) => s.run.id}>
+                        {(sub) => (
+                          <SubagentCard
+                            subagent={sub()}
+                            nowMs={props.nowMs}
+                            onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                            onCancel={(id) => props.onCancelSubagent(id)}
+                            onSteer={props.onSteerSubagent}
+                            onPromote={props.onPromoteWorker}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
+                  {/* Slim Pull Request strips created during this turn's activity (when URL isn't already embedded in prose) */}
+                  {(() => {
+                    const turnActivityPrs = () => {
+                      if (step().status === "running") return [];
+                      const list = prsByStep().byStep.get(step().step_id) ?? [];
+                      if (list.length === 0) return list;
+                      const outLower = (step().output || "").toLowerCase();
+                      if (!outLower || step().kind === "shell") return list;
+                      return list.filter(
+                        (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
+                      );
+                    };
+                    return (
+                      <Show when={turnActivityPrs().length > 0}>
+                        <div class="turn-pr-cards">
+                          <For each={turnActivityPrs()} keyed={(pr) => prCacheKey(pr)}>
+                            {(pr) => (
+                              <InlinePrCard
+                                pr={pr()}
+                                dir={run().worktree_path || run().cwd || "."}
+                                active={Boolean(
+                                  peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
+                                )}
+                                onPeek={(p) => togglePeekPr(p, false)}
+                              />
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    );
+                  })()}
 
                   <Show when={step().status === "waiting_approval"}>
                     {(() => {
@@ -3758,7 +3726,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             aria-label={isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark turn"}
                             onClick={() => toggleBookmarkTurn(step().step_id)}
                           >
-                            {isTurnBookmarked(step().step_id) ? "★" : "☆"}
+                            <IconStar size={11} filled={isTurnBookmarked(step().step_id)} />
                           </button>
                           <Show when={step().status !== "running"}>
                             <button
@@ -3767,7 +3735,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                               title="Branch a Side Chat from this turn"
                               onClick={() => props.onSpawnSideChat("", step().output.slice(0, 3200))}
                             >
-                              <IconBranch size={11} />
                               <span>Side from here</span>
                             </button>
                             <button
@@ -3776,7 +3743,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                               title="Fork an independent thread column up to this turn"
                               onClick={() => props.onForkRun(step().step_id)}
                             >
-                              <span>⑂ Fork here</span>
+                              <span>Fork here</span>
                             </button>
                             <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
                               <div class="menu-anchor turn-act-secondary">
@@ -3838,7 +3805,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                                   )
                                 }
                               >
-                                <span>⚖ Second opinion</span>
+                                <span>Second opinion</span>
                               </button>
                             </Show>
                           </Show>
@@ -3856,6 +3823,51 @@ export function ThreadPane(props: ThreadPaneProps) {
                       finishedAt={step().finished_at}
                       nowMs={props.nowMs}
                     />
+                    <Show when={(subagentsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                      <div class="turn-subagents-inline">
+                        <For each={subagentsByStep().byStep.get(step().step_id) ?? []} keyed={(s) => s.run.id}>
+                          {(sub) => (
+                            <SubagentCard
+                              subagent={sub()}
+                              nowMs={props.nowMs}
+                              onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                              onCancel={(id) => props.onCancelSubagent(id)}
+                              onSteer={props.onSteerSubagent}
+                              onPromote={props.onPromoteWorker}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    {(() => {
+                      const liveTurnPrs = () => {
+                        const list = prsByStep().byStep.get(step().step_id) ?? [];
+                        if (list.length === 0) return list;
+                        const outLower = (step().output || "").toLowerCase();
+                        if (!outLower) return list;
+                        return list.filter(
+                          (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
+                        );
+                      };
+                      return (
+                        <Show when={liveTurnPrs().length > 0}>
+                          <div class="turn-pr-cards">
+                            <For each={liveTurnPrs()} keyed={(pr) => prCacheKey(pr)}>
+                              {(pr) => (
+                                <InlinePrCard
+                                  pr={pr()}
+                                  dir={run().worktree_path || run().cwd || "."}
+                                  active={Boolean(
+                                    peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
+                                  )}
+                                  onPeek={(p) => togglePeekPr(p, false)}
+                                />
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      );
+                    })()}
                   </Show>
 
                   {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask + T3 Code user_input_request) */}
@@ -3913,37 +3925,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                       </div>
                     </Loading>
                   </Show>
-
-                  {/* Fallback inline Pull Request cards for PRs opened on this turn whose URL was not pasted in prose */}
-                  {(() => {
-                    const fallbackTurnPrs = () => {
-                      const list = prsByStep().byStep.get(step().step_id) ?? [];
-                      if (list.length === 0) return list;
-                      const outLower = (step().output || "").toLowerCase();
-                      if (!outLower || step().kind === "shell") return list;
-                      return list.filter(
-                        (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
-                      );
-                    };
-                    return (
-                      <Show when={fallbackTurnPrs().length > 0}>
-                        <div class="turn-pr-cards">
-                          <For each={fallbackTurnPrs()} keyed={(pr) => prCacheKey(pr)}>
-                            {(pr) => (
-                              <InlinePrCard
-                                pr={pr()}
-                                dir={run().worktree_path || run().cwd || "."}
-                                active={Boolean(
-                                  peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
-                                )}
-                                onPeek={togglePeekPr}
-                              />
-                            )}
-                          </For>
-                        </div>
-                      </Show>
-                    );
-                  })()}
 
                   <Show when={step().diff_snapshot}>
                     <TurnDiffDisclosure
@@ -4123,69 +4104,25 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
-          {/* T3-style Clickable Subagent Links (finished subagents from earlier prompts are tucked away) */}
-          <Show when={currentSubagents().length > 0 || earlierSubagents().length > 0}>
+          {/* Fallback for subagents not bound to a loaded turn (e.g. earlier unhydrated turns or 0-step threads) */}
+          <Show when={earlierSubagents().length > 0}>
             <div class="subagents-section">
-              <Show when={currentSubagents().length > 0}>
-                <div class="subagents-label">
-                  <IconSparkles size={10} />
-                  <span>
-                    Subagents ({currentSubagents().length})
-                  </span>
-                  <Show when={currentSubagents().some((s) => s.run.status === "running")}>
-                    <span class="subagent-running-badge">
-                      <span class="subagent-live-dot" />
-                      {currentSubagents().filter((s) => s.run.status === "running").length} live
-                    </span>
-                  </Show>
-                  <Show when={earlierSubagents().length > 0}>
-                    <button
-                      type="button"
-                      class="subagents-earlier-toggle inline"
-                      onClick={() => setShowEarlierSubagents((v) => !v)}
-                    >
-                      <span>
-                        {showEarlierSubagents()
-                          ? `Hide ${earlierSubagents().length} earlier`
-                          : `+${earlierSubagents().length} earlier`}
-                      </span>
-                      <span class="subagents-earlier-chev">
-                        {showEarlierSubagents() ? "▾" : "▸"}
-                      </span>
-                    </button>
-                  </Show>
-                </div>
-                <For each={currentSubagents()} keyed={(s) => s.run.id}>
-                  {(sub) => (
-                    <SubagentCard
-                      subagent={sub()}
-                      nowMs={props.nowMs}
-                      onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
-                      onCancel={(id) => props.onCancelSubagent(id)}
-                      onSteer={props.onSteerSubagent}
-                      onPromote={props.onPromoteWorker}
-                    />
-                  )}
-                </For>
-              </Show>
-              <Show when={earlierSubagents().length > 0 && currentSubagents().length === 0}>
-                <button
-                  type="button"
-                  class="subagents-earlier-toggle"
-                  onClick={() => setShowEarlierSubagents((v) => !v)}
-                >
-                  <IconSparkles size={10} />
-                  <span>
-                    {showEarlierSubagents()
-                      ? `Hide ${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`
-                      : `${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`}
-                  </span>
-                  <span class="subagents-earlier-chev">
-                    {showEarlierSubagents() ? "▾" : "▸"}
-                  </span>
-                </button>
-              </Show>
-              <Show when={earlierSubagents().length > 0 && showEarlierSubagents()}>
+              <button
+                type="button"
+                class="subagents-earlier-toggle"
+                onClick={() => setShowEarlierSubagents((v) => !v)}
+              >
+                <IconSparkles size={10} />
+                <span>
+                  {showEarlierSubagents()
+                    ? `Hide ${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`
+                    : `${earlierSubagents().length} earlier ${earlierSubagents().length === 1 ? "subagent" : "subagents"}`}
+                </span>
+                <span class="subagents-earlier-chev">
+                  {showEarlierSubagents() ? "▾" : "▸"}
+                </span>
+              </button>
+              <Show when={showEarlierSubagents()}>
                 <For each={earlierSubagents()} keyed={(s) => s.run.id}>
                   {(sub) => (
                     <SubagentCard
@@ -4217,13 +4154,87 @@ export function ThreadPane(props: ThreadPaneProps) {
         </Show>
 
         {/* T3-style Side Pull Request Peek Drawer (Checks, Overview, Merge, Diff, Open in Browser) */}
-        <Show when={!props.overviewMode ? peekingPr() : null}>
+        <Show
+          when={!props.overviewMode ? peekingPr() : null}
+          fallback={
+            <Show when={!props.overviewMode && props.infoDrawerOpen}>
+              <Loading fallback={null}>
+                <ThreadInfoDrawer
+                  threadTitle={displayTitle()}
+                  isSideChat={Boolean(props.sideOf)}
+                  parentTitle={props.sideOf?.parentTitle}
+                  onJumpToParent={
+                    props.sideOf && props.onJumpToParent
+                      ? () => props.onJumpToParent?.(props.sideOf!.parentRunId)
+                      : undefined
+                  }
+                  dir={run().worktree_path || run().cwd || "."}
+                  branch={run().worktree_branch || diffStat()?.branch || shipStatus()?.branch || ""}
+                  diffStat={diffStat()}
+                  turnCount={props.detail.total_steps || steps().length}
+                  costLabel={threadUsage().costMicros > 0 ? fmtUsd(threadUsage().costMicros) : undefined}
+                  tokensLabel={
+                    threadUsage().inTok + threadUsage().outTok > 0
+                      ? `${fmtTok(threadUsage().inTok + threadUsage().outTok)} tok`
+                      : undefined
+                  }
+                  prs={allInfoPrs()}
+                  sideChats={props.sideChats ?? []}
+                  subagents={subagents()}
+                  nowMs={props.nowMs}
+                  projectFree={props.projectFree}
+                  hotkeyLabel={formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}
+                  onClose={() => props.onCloseInfoDrawer?.()}
+                  onPeekPr={(pr) => togglePeekPr(pr, true)}
+                  onCreatePr={() => {
+                    props.onCloseInfoDrawer?.();
+                    void openShipDrawer();
+                  }}
+                  onOpenSideChat={(id) => {
+                    props.onCloseInfoDrawer?.();
+                    props.onRestoreSideChat?.(id);
+                  }}
+                  onMinimizeSideChat={(id) => props.onMinimizeSpecificSideChat?.(id)}
+                  onNewSideChat={() => {
+                    props.onCloseInfoDrawer?.();
+                    props.onSpawnSideChat();
+                  }}
+                  onOpenSubagent={(id) => {
+                    props.onCloseInfoDrawer?.();
+                    props.onOpenSubagentColumn(id);
+                  }}
+                  onCancelSubagent={(id) => props.onCancelSubagent(id)}
+                  onOpenDiff={
+                    props.onOpenDiff
+                      ? (dir) => {
+                          props.onCloseInfoDrawer?.();
+                          props.onOpenDiff?.(dir);
+                        }
+                      : undefined
+                  }
+                />
+              </Loading>
+            </Show>
+          }
+        >
           {(pr) => (
             <Loading fallback={null}>
               <PrPeekDrawer
                 pr={pr()}
                 dir={run().worktree_path || run().cwd || "."}
-                onClose={() => setPeekingPr(null)}
+                onClose={() => {
+                  setPeekingPr(null);
+                  setPeekFromInfo(false);
+                }}
+                onBackToInfo={
+                  peekFromInfo()
+                    ? () => {
+                        setPeekingPr(null);
+                        setPeekFromInfo(false);
+                        if (!props.infoDrawerOpen) props.onToggleInfoDrawer?.();
+                      }
+                    : undefined
+                }
                 onOpenDiffColumn={props.onOpenDiff}
                 onNotify={props.onNotify}
                 onFixCi={(prompt) => {
@@ -4281,7 +4292,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               title="Run subagent in an isolated git worktree"
               onClick={() => setDelWorktree((v) => !v)}
             >
-              ⎇ wt
+              <IconBranch size={11} />
+              <span>wt</span>
             </button>
             <span class="spacer" />
             <button type="button" class="icon-btn" onClick={() => setDelegateOpen(false)}>

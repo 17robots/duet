@@ -1111,7 +1111,7 @@ export function ImportModal(props: ImportModalProps) {
                     value={fileWorkspace()}
                     onChange={(e) => setFileWorkspace(e.currentTarget.value)}
                   >
-                    <option value="home">⌂ Home</option>
+                    <option value="home">Home</option>
                     <For each={props.workspaces.filter((w) => w !== "home")}>
                       {(ws) => <option value={ws}>/{ws}</option>}
                     </For>

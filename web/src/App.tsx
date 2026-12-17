@@ -1,6 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { api, resolveStreamUrl, setApiTarget } from "./api";
 import {
+  IconAlertTriangle,
   IconBranch,
   IconCheck,
   IconChevronDown,
@@ -8,14 +9,18 @@ import {
   IconFolder,
   IconGitPr,
   IconGlobe,
-  IconSparkles,
   IconGrid,
+  IconHome,
+  IconMenu,
   IconMessage,
   IconPaperclip,
   IconPlus,
   IconSettings,
+  IconSparkles,
   IconTerminal,
 } from "./icons";
+import { type PrReference, extractPrReferences, parsePrUrl, prCacheKey } from "./PrCard";
+import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type KeybindActionId,
   type KeybindMap,
@@ -83,6 +88,7 @@ const ImportModal = lazy(() => import("./ImportModal"), { export: "ImportModal" 
 const OpenThreadModal = lazy(() => import("./OpenThreadModal"), { export: "OpenThreadModal" });
 const ComputerUsePane = lazy(() => import("./ComputerUsePane"), { export: "ComputerUsePane" });
 const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
+const PrPane = lazy(() => import("./PrPane"), { export: "PrPane" });
 const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export: "ProjectCreatorModal" });
 const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
 const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
@@ -347,6 +353,7 @@ export function App() {
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
+  const [threadInfoOpenByRun, setThreadInfoOpenByRun] = createSignal<Record<string, boolean>>({});
   const [openThreadOpen, setOpenThreadOpen] = createSignal(false);
   const [openThreadQuery, setOpenThreadQuery] = createSignal("");
   const [openThreadTab, setOpenThreadTab] = createSignal<"all" | "working" | "settled" | "external">("all");
@@ -703,7 +710,7 @@ export function App() {
       try {
         localStorage.setItem("duet.mutedRuns.v1", JSON.stringify(next));
       } catch {}
-      showToast(next.includes(runId) ? "🔕 Muted notifications for this thread" : "🔔 Unmuted notifications for this thread");
+      showToast(next.includes(runId) ? "Muted notifications for this thread" : "Unmuted notifications for this thread");
       return next;
     });
   };
@@ -873,6 +880,9 @@ export function App() {
     Record<string, { dir: string; path?: string; line?: number }>
   >({});
   const [diffPanesMap, setDiffPanesMap] = createSignal<Record<string, { dir: string }>>({});
+  const [prPanesMap, setPrPanesMap] = createSignal<
+    Record<string, { pr: PrReference; dir: string; sourceRunId?: string }>
+  >({});
   const [previewPanesMap, setPreviewPanesMap] = createSignal<Record<string, { url: string }>>({});
   const [imagePanesMap, setImagePanesMap] = createSignal<Record<string, { url: string; name: string }>>({});
   const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
@@ -1221,15 +1231,15 @@ export function App() {
             if (firstQ) qText = firstQ;
           } catch {}
         }
-        out[r.id] = `⚡ ${qText.slice(0, 76)}`;
+        out[r.id] = qText.slice(0, 76);
         continue;
       }
       if (st === "waiting_approval") {
-        out[r.id] = "⚡ Waiting for command approval";
+        out[r.id] = "Waiting for command approval";
         continue;
       }
       if (st === "rate_limited") {
-        out[r.id] = `⏳ ${(d?.run.rate_limit_msg || r.rate_limit_msg || "Rate limited").slice(0, 72)}`;
+        out[r.id] = (d?.run.rate_limit_msg || r.rate_limit_msg || "Rate limited").slice(0, 72);
         continue;
       }
       if (d && d.events.length > 0) {
@@ -1239,7 +1249,7 @@ export function App() {
           if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
             const txt = (ev.text || "").replace(/\s+/g, " ").trim();
             if (!txt) continue;
-            const prefix = ev.kind === "command" ? "$ " : ev.kind === "tool" ? "⚙ " : "💭 ";
+            const prefix = ev.kind === "command" ? "$ " : "";
             line = `${prefix}${txt.slice(0, 72)}`;
             break;
           }
@@ -1608,8 +1618,7 @@ export function App() {
       const visLeft = container.scrollLeft;
       const visRight = visLeft + viewW;
 
-      // Clamp auto-glide right edge to the last real column (excluding .niri-tail-group)
-      // so two 50% columns stay flush edge-to-edge across the full window instead of clipping left.
+      // Clamp auto-glide right edge to the last column so two 50% columns stay flush edge-to-edge.
       const cols = activeColumns();
       const colObj = cols.find((c) => c.id === colId);
       const lastCol = cols[cols.length - 1];
@@ -2004,6 +2013,12 @@ export function App() {
             delete next[id];
             return next;
           });
+        } else if (id.startsWith("pr-")) {
+          setPrPanesMap((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
         } else if (id.startsWith("preview-")) {
           setPreviewPanesMap((prev) => {
             const next = { ...prev };
@@ -2153,23 +2168,30 @@ export function App() {
 
   const inFlightDetails = new Set<string>();
   const pendingRefetchDetails = new Set<string>();
+  const fullHistoryLoaded = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
   const MAX_CACHED_RUN_DETAILS = 32;
 
-  const ensureRunDetail = async (runId: string, force = true) => {
+  const ensureRunDetail = async (runId: string, force = true, full = false) => {
     if (!runId || isVirtualPaneId(runId)) return;
-    if (!force && detailsMap()[runId]) {
+    if (full) fullHistoryLoaded.add(runId);
+    const wantFull = full || fullHistoryLoaded.has(runId);
+    const existing = detailsMap()[runId];
+    if (!force && existing && (!wantFull || !existing.has_earlier_steps)) {
       detailAccessOrder.set(runId, Date.now());
       return;
     }
     if (inFlightDetails.has(runId)) {
-      if (force) pendingRefetchDetails.add(runId);
+      if (force || full) pendingRefetchDetails.add(runId);
       return;
     }
     inFlightDetails.add(runId);
     pendingRefetchDetails.delete(runId);
     try {
-      const incoming = await api.runDetail(runId);
+      const incoming = await api.runDetail(runId, wantFull ? { full: true } : undefined);
+      if (!incoming.has_earlier_steps) {
+        fullHistoryLoaded.add(runId);
+      }
       detailAccessOrder.set(runId, Date.now());
       setDetailsMap((prev) => {
         const cur = prev[runId];
@@ -2282,7 +2304,11 @@ export function App() {
             cur.run.workspace === incoming.run.workspace &&
             cur.run.cwd === incoming.run.cwd;
 
-          if (runSame && !stepsChanged && !evsChanged && !childrenChanged && !promptsChanged) {
+          const metaSame =
+            (cur.total_steps ?? cur.steps.length) === (incoming.total_steps ?? incoming.steps.length) &&
+            Boolean(cur.has_earlier_steps) === Boolean(incoming.has_earlier_steps);
+
+          if (runSame && metaSame && !stepsChanged && !evsChanged && !childrenChanged && !promptsChanged) {
             return prev;
           }
 
@@ -2310,6 +2336,7 @@ export function App() {
             if (overflow <= 0) break;
             delete nextMap[k];
             detailAccessOrder.delete(k);
+            fullHistoryLoaded.delete(k);
             overflow -= 1;
           }
         }
@@ -2500,20 +2527,80 @@ export function App() {
     focusColumn(colId, ws);
   };
 
-  const spawnDiffColumn = (ws = activeWorkspace(), dir?: string) => {
+  const spawnDiffColumn = (ws = activeWorkspace(), dir?: string, afterColId?: string) => {
     ensureWorkspaceRegistered(ws);
     const resolvedDir = (dir ?? workspaceDirOf(ws)) || ".";
     const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
-    insertColumnsAfterFocused(ws, [
-      {
-        id: colId,
-        runIds: [paneId],
-        activePane: 0,
-        width: appearance().defaultToolWidth,
-      },
-    ]);
+    const newCol: NiriColumn = {
+      id: colId,
+      runIds: [paneId],
+      activePane: 0,
+      width: appearance().defaultToolWidth,
+    };
+    if (afterColId) {
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const idx = list.findIndex((c) => c.id === afterColId);
+        const insertAt = idx >= 0 ? idx + 1 : resolveInsertIndex(ws, list);
+        list.splice(insertAt, 0, newCol);
+        return { ...prev, [ws]: list };
+      });
+    } else {
+      insertColumnsAfterFocused(ws, [newCol]);
+    }
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    setWsMenuOpen(false);
+    focusColumn(colId, ws);
+  };
+
+  const spawnPrColumn = (
+    pr: PrReference,
+    dir?: string,
+    ws = activeWorkspace(),
+    sourceRunId?: string,
+    afterColId?: string,
+  ) => {
+    ensureWorkspaceRegistered(ws);
+    const targetKey = prCacheKey(pr);
+    const existingCols = columnsByWs()[ws] ?? [];
+    const curMap = prPanesMap();
+    for (const col of existingCols) {
+      const hitIdx = col.runIds.findIndex(
+        (id) => id.startsWith("pr-") && curMap[id] && prCacheKey(curMap[id].pr) === targetKey,
+      );
+      if (hitIdx >= 0) {
+        setActiveWorkspace(ws);
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        focusPane(col.id, hitIdx, ws, true);
+        return;
+      }
+    }
+    const resolvedDir = (dir ?? workspaceDirOf(ws)) || ".";
+    const paneId = `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    setPrPanesMap((prev) => ({ ...prev, [paneId]: { pr, dir: resolvedDir, sourceRunId } }));
+    const newCol: NiriColumn = {
+      id: colId,
+      runIds: [paneId],
+      activePane: 0,
+      width: appearance().defaultToolWidth,
+    };
+    if (afterColId) {
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ws] ?? [])];
+        const idx = list.findIndex((c) => c.id === afterColId);
+        const insertAt = idx >= 0 ? idx + 1 : resolveInsertIndex(ws, list);
+        list.splice(insertAt, 0, newCol);
+        return { ...prev, [ws]: list };
+      });
+    } else {
+      insertColumnsAfterFocused(ws, [newCol]);
+    }
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -3093,28 +3180,91 @@ export function App() {
     focusColumn(newColId, ws);
   };
 
+  const extractPrsFromDetail = (d: RunDetailResponse | undefined): PrReference[] => {
+    if (!d) return [];
+    const out: PrReference[] = [];
+    const seen = new Set<string>();
+    const push = (ref: PrReference) => {
+      const k = prCacheKey(ref);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(ref);
+    };
+    for (const ev of d.events ?? []) {
+      if (!ev.text) continue;
+      if (ev.kind === "pr_opened" || ev.kind === "pr_linked") {
+        let ref: PrReference | null = null;
+        try {
+          const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
+          if (parsed?.url) {
+            const p = parsePrUrl(parsed.url);
+            if (p) ref = { ...p, titleHint: parsed.title || undefined, draftHint: Boolean(parsed.draft) };
+          }
+        } catch {}
+        if (!ref) ref = parsePrUrl(ev.text);
+        if (ref) push(ref);
+      } else if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") {
+        for (const r of extractPrReferences(ev.text)) push(r);
+      }
+    }
+    for (const st of d.steps ?? []) {
+      if (st.output) {
+        for (const r of extractPrReferences(st.output)) push(r);
+      }
+    }
+    return out;
+  };
+
   const sideChatsForParent = (parentId: string): SideChatSummaryItem[] => {
     const minSet = new Set(minimizedSideIds());
+    const allRuns = runs();
     const out: SideChatSummaryItem[] = [];
-    for (const r of runs()) {
+    for (const r of allRuns) {
       if (r.archived) continue;
       const isSide =
         (r.thread_kind === "side" && r.parent_run_id === parentId) ||
         sideMeta()[r.id]?.parentRunId === parentId;
       if (!isSide) continue;
-      const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
+      const detail = detailsMap()[r.id];
+      const liveSt = detail?.run.status ?? r.status;
+      const sidePrs = extractPrsFromDetail(detail);
+      const subIds = new Set<string>();
+      let liveSubs = 0;
+      for (const sr of allRuns) {
+        if (sr.thread_kind === "subagent" && sr.parent_run_id === r.id) {
+          subIds.add(sr.id);
+          const sst = detailsMap()[sr.id]?.run.status ?? sr.status;
+          if (sst === "running" || sst === "pending" || sst === "waiting_approval" || sst === "waiting_input") {
+            liveSubs += 1;
+          }
+        }
+      }
+      for (const ch of detail?.children ?? []) {
+        if (ch.run.thread_kind === "subagent" && !subIds.has(ch.run.id)) {
+          subIds.add(ch.run.id);
+          const sst = ch.run.status;
+          if (sst === "running" || sst === "pending" || sst === "waiting_approval" || sst === "waiting_input") {
+            liveSubs += 1;
+          }
+        }
+      }
       out.push({
         id: r.id,
-        title: cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
+        title: (r.title || "").trim() || cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
         status: liveSt,
         minimized: minSet.has(r.id),
+        prCount: sidePrs.length,
+        subagentCount: subIds.size,
+        liveSubagents: liveSubs,
       });
     }
+    // Only include side-chat drafts that actually have content typed in them
     for (const [did, d] of Object.entries(drafts())) {
-      if (d.sideOf?.parentRunId === parentId) {
+      const trimmed = d.prompt.trim();
+      if (d.sideOf?.parentRunId === parentId && trimmed.length > 0) {
         out.push({
           id: did,
-          title: d.prompt.trim().slice(0, 56) || `Draft · ${d.sideOf.parentTitle}`,
+          title: trimmed.slice(0, 56),
           status: "draft",
           minimized: minSet.has(did),
         });
@@ -3122,6 +3272,165 @@ export function App() {
     }
     return out;
   };
+
+  const sideChatPrsForParent = (parentId: string): ThreadInfoPrItem[] => {
+    const out: ThreadInfoPrItem[] = [];
+    const seen = new Set<string>();
+    for (const sc of sideChatsForParent(parentId)) {
+      if (isVirtualPaneId(sc.id)) continue;
+      const d = detailsMap()[sc.id];
+      for (const pr of extractPrsFromDetail(d)) {
+        const k = prCacheKey(pr);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push({ pr, sourceLabel: sc.title });
+      }
+    }
+    return out;
+  };
+
+  const toggleThreadInfoForRun = (targetRunId?: string) => {
+    const fCol = focusedCol();
+    const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
+    let rid = targetRunId || (fPane && !isVirtualPaneId(fPane) ? fPane : "");
+    // If focused on a PR window or other virtual window (e.g. Diff), resolve back to its source/nearest thread
+    if (!rid && fPane.startsWith("pr-")) {
+      const src = prPanesMap()[fPane]?.sourceRunId;
+      if (src) rid = src;
+    }
+    if (!rid) {
+      const cols = activeColumns();
+      const fIdx = fCol ? cols.findIndex((c) => c.id === fCol.id) : -1;
+      for (let i = fIdx >= 0 ? fIdx - 1 : cols.length - 1; i >= 0; i--) {
+        const candidate = cols[i].runIds.find((id) => !isVirtualPaneId(id));
+        if (candidate) {
+          rid = candidate;
+          break;
+        }
+      }
+      if (!rid) {
+        for (const c of cols) {
+          const candidate = c.runIds.find((id) => !isVirtualPaneId(id));
+          if (candidate) {
+            rid = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (!rid) return;
+    let opened = false;
+    setThreadInfoOpenByRun((prev) => {
+      const next = !prev[rid];
+      opened = next;
+      return { ...prev, [rid]: next };
+    });
+    if (opened) {
+      // If we triggered Thread Info from a right-hand tool pane (like a PR window), ensure the owning thread is visible
+      const ownerCol = activeColumns().find((c) => c.runIds.includes(rid));
+      if (ownerCol && ownerCol.id !== focusedColId()) {
+        focusColumn(ownerCol.id, activeWorkspace());
+      }
+      // Quietly hydrate non-empty side chats so any PRs or subagents inside them appear in Thread Info
+      for (const sc of sideChatsForParent(rid)) {
+        if (!isVirtualPaneId(sc.id) && !detailsMap()[sc.id]) {
+          void ensureRunDetail(sc.id, false);
+        }
+      }
+    }
+  };
+
+  const openSubagentRunFromSidebar = (subRun: RunRecord) => {
+    const parentId = subRun.parent_run_id || "";
+    const parentRun = parentId ? runsById().get(parentId) : undefined;
+    const targetWs = (parentRun?.workspace || subRun.workspace || activeWorkspace() || "main").trim() || "main";
+    if (activeWorkspace() !== targetWs) {
+      goToWorkspace(targetWs);
+    }
+    const childSummary = parentId
+      ? detailsMap()[parentId]?.children?.find((c) => c.run.id === subRun.id)
+      : undefined;
+    if (childSummary && !detailsMap()[subRun.id]) {
+      setDetailsMap((prev) => ({
+        ...prev,
+        [subRun.id]: {
+          run: childSummary.run,
+          steps: childSummary.steps,
+          events: childSummary.events,
+          children: [],
+          prompts: [],
+        },
+      }));
+    }
+    void ensureRunDetail(subRun.id);
+    const existing = (columnsByWs()[targetWs] ?? []).find((c) => c.runIds.includes(subRun.id));
+    if (existing) {
+      setZenFocusMode(false);
+      focusColumn(existing.id, targetWs);
+      return;
+    }
+    const newColId = makeColId();
+    setColumnsByWs((prev) => {
+      const list = [...(prev[targetWs] ?? [])];
+      const pIdx = parentId ? list.findIndex((c) => c.runIds.includes(parentId)) : -1;
+      const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
+      list.splice(insertAt, 0, {
+        id: newColId,
+        runIds: [subRun.id],
+        activePane: 0,
+        width: appearance().defaultChatWidth,
+      });
+      return { ...prev, [targetWs]: list };
+    });
+    setZenFocusMode(false);
+    focusColumn(newColId, targetWs);
+  };
+
+  const focusedThreadInfoSummary = createMemo(() => {
+    const fCol = focusedCol();
+    const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
+    let targetRunId = fPane && !isVirtualPaneId(fPane) ? fPane : "";
+    if (!targetRunId && fPane.startsWith("pr-")) {
+      targetRunId = prPanesMap()[fPane]?.sourceRunId || "";
+    }
+    if (!targetRunId) return null;
+    const detail = detailsMap()[targetRunId];
+    const sideList = sideChatsForParent(targetRunId);
+    const prKeys = new Set<string>();
+    for (const p of extractPrsFromDetail(detail)) prKeys.add(prCacheKey(p));
+    for (const sp of sideChatPrsForParent(targetRunId)) prKeys.add(prCacheKey(sp.pr));
+
+    const subIds = new Set<string>();
+    let liveSubs = 0;
+    for (const r of runs()) {
+      if (r.thread_kind === "subagent" && r.parent_run_id === targetRunId) {
+        subIds.add(r.id);
+        const st = detailsMap()[r.id]?.run.status ?? r.status;
+        if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
+          liveSubs += 1;
+        }
+      }
+    }
+    for (const ch of detail?.children ?? []) {
+      if (ch.run.thread_kind === "subagent" && !subIds.has(ch.run.id)) {
+        subIds.add(ch.run.id);
+        const st = ch.run.status;
+        if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
+          liveSubs += 1;
+        }
+      }
+    }
+
+    return {
+      runId: targetRunId,
+      open: Boolean(threadInfoOpenByRun()[targetRunId]),
+      prCount: prKeys.size,
+      sideCount: sideList.length,
+      subCount: subIds.size,
+      liveSubs,
+      total: prKeys.size + sideList.length + subIds.size,
+    };
+  });
 
   const allWorkspaceSideChats = createMemo<Array<SideChatSummaryItem & { parentTitle: string }>>(() => {
     const ws = activeWorkspace();
@@ -3298,7 +3607,7 @@ export function App() {
     }),
     ({ running, approval, unread }) => {
       if (approval > 0) {
-        document.title = `⚡ ${approval} approval · duet`;
+        document.title = `(!) ${approval} approval · duet`;
       } else if (running > 0) {
         document.title = `● ${running} running · duet`;
       } else if (unread > 0) {
@@ -3491,8 +3800,8 @@ export function App() {
       });
       showToast(
         res.applied
-          ? `🏆 Adopted winner (${res.detail || "applied to workspace"}) · cleaned ${res.cleaned_losers} contender${res.cleaned_losers === 1 ? "" : "s"}`
-          : `🏆 Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`,
+          ? `Adopted winner (${res.detail || "applied to workspace"}) · cleaned ${res.cleaned_losers} contender${res.cleaned_losers === 1 ? "" : "s"}`
+          : `Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`,
       );
       void refreshRunsAndUsage();
     } catch (e) {
@@ -3630,7 +3939,7 @@ export function App() {
         }
       }),
     );
-    showToast(`⚡ Broadcast sent to ${sent} column${sent === 1 ? "" : "s"}`);
+    showToast(`Broadcast sent to ${sent} column${sent === 1 ? "" : "s"}`);
   };
 
   // Cross-agent Quote: list other open chat/draft columns to quote a reply into
@@ -3817,7 +4126,7 @@ export function App() {
       if (!keepOpen) setQuickLaunchOpen(false);
       if (inBg && targetWs !== activeWorkspace()) {
         showToast(
-          `Spun up in ${targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`}`,
+          `Spun up in ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`,
           {
             undoLabel: "Open",
             onUndo: () => jumpToRun(res.run),
@@ -4155,17 +4464,64 @@ export function App() {
     () => {
       const es = new EventSource(resolveStreamUrl("/api/stream"));
       let seenBootId = 0;
-      es.addEventListener("ready", () => {
+      let seenSyncVersion = -1;
+      let readyCount = 0;
+      const reconcileOnReconnect = (remoteSyncVer?: number) => {
+        void refreshRunsAndUsage();
+        if (remoteSyncVer === undefined || remoteSyncVer !== seenSyncVersion) {
+          void api
+            .syncStateGet()
+            .then((remote) => {
+              if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
+                applyRemoteSyncState(JSON.stringify(remote), false);
+              }
+              seenSyncVersion = remote.version;
+            })
+            .catch(() => {});
+        }
+        const hyd = hydratedRunIds();
+        for (const id of hyd) {
+          void ensureRunDetail(id, true);
+        }
+      };
+      es.addEventListener("ready", (msg) => {
         setConnected(true);
+        readyCount += 1;
         refreshBudgetStatus();
-        void api
-          .health()
-          .then((h) => {
-            if (!h.boot_id) return;
-            if (seenBootId === 0) seenBootId = h.boot_id;
-            else if (h.boot_id !== seenBootId) setServerUpdated(true);
-          })
-          .catch(() => {});
+        let readyBootId = 0;
+        let readySyncVer: number | undefined;
+        try {
+          const raw = (msg as MessageEvent).data;
+          if (typeof raw === "string" && raw.trim().startsWith("{")) {
+            const parsed = JSON.parse(raw) as { boot_id?: number; sync_version?: number };
+            if (typeof parsed.boot_id === "number" && parsed.boot_id > 0) readyBootId = parsed.boot_id;
+            if (typeof parsed.sync_version === "number") readySyncVer = parsed.sync_version;
+          }
+        } catch {}
+        if (readyBootId > 0) {
+          if (seenBootId === 0) seenBootId = readyBootId;
+          else if (readyBootId !== seenBootId) {
+            seenBootId = readyBootId;
+            setServerUpdated(true);
+          }
+        } else {
+          void api
+            .health()
+            .then((h) => {
+              if (!h.boot_id) return;
+              if (seenBootId === 0) seenBootId = h.boot_id;
+              else if (h.boot_id !== seenBootId) {
+                seenBootId = h.boot_id;
+                setServerUpdated(true);
+              }
+            })
+            .catch(() => {});
+        }
+        if (readyCount > 1) {
+          reconcileOnReconnect(readySyncVer);
+        } else if (readySyncVer !== undefined) {
+          seenSyncVersion = readySyncVer;
+        }
       });
       es.onerror = () => setConnected(false);
 
@@ -4198,7 +4554,7 @@ export function App() {
             if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
               const txt = (ev.text || "").replace(/\s+/g, " ").trim();
               if (!txt) continue;
-              const prefix = ev.kind === "command" ? "$ " : ev.kind === "tool" ? "⚙ " : "💭 ";
+              const prefix = ev.kind === "command" ? "$ " : "";
               if (!hintPatch) hintPatch = {};
               hintPatch[runId] = `${prefix}${txt.slice(0, 72)}`;
               break;
@@ -4456,7 +4812,25 @@ export function App() {
         } else if (ev.kind === "run_restored") {
           nextRun = { ...cur.run, archived: false, updated_at: ts };
         } else if (ev.kind === "run_updated" && ev.text) {
-          nextRun = { ...cur.run, title: ev.text, updated_at: ts };
+          let nextTitle = cur.run.title;
+          let nextPinned = cur.run.pinned;
+          if (ev.text.trim().startsWith("{")) {
+            try {
+              const p = JSON.parse(ev.text) as {
+                title?: string;
+                set_title?: boolean;
+                pinned?: boolean;
+                set_pinned?: boolean;
+              };
+              if (p.set_title && typeof p.title === "string") nextTitle = p.title;
+              if (p.set_pinned && typeof p.pinned === "boolean") nextPinned = p.pinned;
+            } catch {
+              nextTitle = ev.text;
+            }
+          } else {
+            nextTitle = ev.text;
+          }
+          nextRun = { ...cur.run, title: nextTitle, pinned: nextPinned, updated_at: ts };
         }
 
         if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
@@ -4498,6 +4872,25 @@ export function App() {
           }
           if (ev.kind === "sync_state") {
             applyRemoteSyncState(ev.text);
+            return;
+          }
+          if (ev.kind === "run_deleted" && ev.run_id) {
+            const delId = ev.run_id;
+            let nextRunsAfterDel: RunRecord[] | null = null;
+            setRuns((prev) => {
+              if (!prev.some((r) => r.id === delId)) return prev;
+              nextRunsAfterDel = prev.filter((r) => r.id !== delId);
+              return nextRunsAfterDel;
+            });
+            setDetailsMap((prev) => {
+              if (!prev[delId]) return prev;
+              const copy = { ...prev };
+              delete copy[delId];
+              return copy;
+            });
+            setUnreadRunIds((prev) => (prev.includes(delId) ? prev.filter((id) => id !== delId) : prev));
+            setMinimizedThreadIds((prev) => (prev.includes(delId) ? prev.filter((id) => id !== delId) : prev));
+            if (nextRunsAfterDel) syncRunsIntoColumns(nextRunsAfterDel);
             return;
           }
           if (ev.kind === "device_paired") {
@@ -4701,8 +5094,29 @@ export function App() {
               } else if (ev.kind === "run_restored") {
                 upd = { ...cur, archived: false, updated_at: ts };
                 patchedArchive = true;
+              } else if (ev.kind === "workspace_moved" && ev.text) {
+                upd = { ...cur, workspace: ev.text, updated_at: ts };
+                patchedArchive = true;
               } else if (ev.kind === "run_updated" && ev.text) {
-                upd = { ...cur, title: ev.text, updated_at: ts };
+                let nextTitle = cur.title;
+                let nextPinned = cur.pinned;
+                if (ev.text.trim().startsWith("{")) {
+                  try {
+                    const p = JSON.parse(ev.text) as {
+                      title?: string;
+                      set_title?: boolean;
+                      pinned?: boolean;
+                      set_pinned?: boolean;
+                    };
+                    if (p.set_title && typeof p.title === "string") nextTitle = p.title;
+                    if (p.set_pinned && typeof p.pinned === "boolean") nextPinned = p.pinned;
+                  } catch {
+                    nextTitle = ev.text;
+                  }
+                } else {
+                  nextTitle = ev.text;
+                }
+                upd = { ...cur, title: nextTitle, pinned: nextPinned, updated_at: ts };
               }
               if (!upd) return prev;
               const copy = prev.slice();
@@ -4903,11 +5317,44 @@ export function App() {
       void loadBootstrap();
       refreshLinkedRemotes();
       // Only tick the live duration clock when visible and at least one run is active (1s cadence)
+      let hiddenAt = 0;
+      let lastWakeSyncAt = 0;
+      const runWakeCatchUp = (forceReconnect = false) => {
+        const now = Date.now();
+        if (now - lastWakeSyncAt < 3000) return;
+        lastWakeSyncAt = now;
+        void refreshRunsAndUsage();
+        void api
+          .syncStateGet()
+          .then((remote) => {
+            if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
+              applyRemoteSyncState(JSON.stringify(remote), false);
+            }
+          })
+          .catch(() => {});
+        for (const id of hydratedRunIds()) {
+          void ensureRunDetail(id, true);
+        }
+        if (forceReconnect || !connected()) {
+          setStreamEpoch((v) => v + 1);
+        }
+      };
       const onVisibility = () => {
-        document.documentElement.classList.toggle("doc-hidden", document.hidden);
+        const isHidden = document.hidden;
+        document.documentElement.classList.toggle("doc-hidden", isHidden);
+        if (isHidden) {
+          hiddenAt = Date.now();
+        } else if (hiddenAt > 0 && Date.now() - hiddenAt > 8000) {
+          hiddenAt = 0;
+          runWakeCatchUp(false);
+        }
+      };
+      const onNetworkOnline = () => {
+        runWakeCatchUp(true);
       };
       onVisibility();
       document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("online", onNetworkOnline);
       const clock = setInterval(() => {
         if (document.hidden) return;
         const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
@@ -5304,6 +5751,9 @@ export function App() {
         } else if (matchChord(e, kb.toggleTopbar)) {
           e.preventDefault();
           toggleTopbarHidden();
+        } else if (matchChord(e, kb.toggleThreadInfo)) {
+          e.preventDefault();
+          toggleThreadInfoForRun();
         } else if (matchChord(e, kb.toggleRail)) {
           e.preventDefault();
           toggleRailHidden();
@@ -5471,6 +5921,7 @@ export function App() {
       return () => {
         clearInterval(clock);
         document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("online", onNetworkOnline);
         window.clearTimeout(autoParkBoot);
         window.clearInterval(autoParkTimer);
         clearModifierPeeks();
@@ -5845,7 +6296,7 @@ export function App() {
       sep: true,
       onSelect: () => toggleRailHidden(),
     });
-    openContextMenu(e, isHome ? "⌂ Home" : `/${ws}`, items);
+    openContextMenu(e, isHome ? "Home" : `/${ws}`, items);
   };
 
   const openColumnContextMenu = (e: MouseEvent, colId: string, paneId: string, ws: string) => {
@@ -5894,7 +6345,7 @@ export function App() {
           onSelect: () => void forkRunAction(paneId, "", ws),
         },
         {
-          label: isRunMuted(paneId) ? "🔔 Unmute notifications" : "🔕 Mute notifications",
+          label: isRunMuted(paneId) ? "Unmute notifications" : "Mute notifications",
           onSelect: () => toggleMuteRun(paneId),
         },
       );
@@ -6161,7 +6612,7 @@ export function App() {
       });
       if (realFromWs !== targetWs) {
         syncMovedRunWorkspace(liveRunId, targetWs);
-        const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+        const label = targetWs === HOME_WS ? "Home" : `/${targetWs}`;
         showToast(
           `Moved thread to ${label}`,
           switchToTarget
@@ -6209,7 +6660,7 @@ export function App() {
         }
       }
       retargetDraftPanesForWorkspace(col.runIds, targetWs);
-      const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+      const label = targetWs === HOME_WS ? "Home" : `/${targetWs}`;
       showToast(
         `Moved column to ${label}`,
         switchToTarget
@@ -6331,7 +6782,7 @@ export function App() {
       }
       return { ...prev, [effFromWs]: nextSrc, [targetWs]: dst };
     });
-    const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+    const label = targetWs === HOME_WS ? "Home" : `/${targetWs}`;
     showToast(`Moved thread to ${label}`, {
       undoLabel: "Open",
       onUndo: () => goToWorkspace(targetWs),
@@ -6429,7 +6880,7 @@ export function App() {
       (spec.kind === "ov-col" || spec.kind === "strip-col"
         ? columnDragLabel(spec.colId, spec.fromWs)
         : spec.fromWs === HOME_WS
-          ? "⌂ Home"
+          ? "Home"
           : `/${spec.fromWs}`);
 
     const findEl = (els: Element[], attr: string): Element | null => {
@@ -6472,7 +6923,7 @@ export function App() {
         setDropTargetWs(wsName);
         setDropTargetCol(validCol);
         if (wsName && wsName !== spec.fromWs) {
-          targetLabel = wsName === HOME_WS ? "→ ⌂ Home" : `→ /${wsName}`;
+          targetLabel = wsName === HOME_WS ? "→ Home" : `→ /${wsName}`;
         } else if (validCol) {
           targetLabel = "Reorder";
         }
@@ -6487,7 +6938,7 @@ export function App() {
           const pos: "before" | "after" =
             wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
           setDropWsTarget({ ws: wsName, pos });
-          targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "⌂ Home" : `/${wsName}`}`;
+          targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "Home" : `/${wsName}`}`;
           return { wsName, pos, targetLabel };
         }
         setDropWsTarget(null);
@@ -6504,7 +6955,7 @@ export function App() {
           setRailDropWs(railWs);
           setVtabsDropWs("");
           setStripDropTargetId(null);
-          targetLabel = railWs === HOME_WS ? "→ ⌂ Home" : `→ /${railWs}`;
+          targetLabel = railWs === HOME_WS ? "→ Home" : `→ /${railWs}`;
           return { railWs, vtabWs: "", stripCol: "", targetLabel };
         }
         const vtabEl = findEl(els, "data-vtabs-drop-ws");
@@ -6513,7 +6964,7 @@ export function App() {
           setRailDropWs("");
           setVtabsDropWs(vtabWs);
           setStripDropTargetId(null);
-          targetLabel = vtabWs === HOME_WS ? "→ ⌂ Home" : `→ /${vtabWs}`;
+          targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
           return { railWs: "", vtabWs, stripCol: "", targetLabel };
         }
         const colEl = findEl(els, "data-strip-drop-col");
@@ -6542,7 +6993,7 @@ export function App() {
           setRailDropWs(railWs);
           setVtabsDropWs("");
           setVtabsDropRunId("");
-          targetLabel = railWs === HOME_WS ? "→ ⌂ Home" : `→ /${railWs}`;
+          targetLabel = railWs === HOME_WS ? "→ Home" : `→ /${railWs}`;
           return { targetWs: railWs, reorderRunId: "", targetLabel };
         }
         const runEl = findEl(els, "data-vtabs-drop-run");
@@ -6568,7 +7019,7 @@ export function App() {
           setRailDropWs("");
           setVtabsDropWs(vtabWs);
           setVtabsDropRunId("");
-          targetLabel = vtabWs === HOME_WS ? "→ ⌂ Home" : `→ /${vtabWs}`;
+          targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
           return { targetWs: vtabWs, reorderRunId: "", targetLabel };
         }
         setRailDropWs("");
@@ -6585,7 +7036,7 @@ export function App() {
         const pos: "before" | "after" =
           wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
         setVtabsDropWsPos({ ws: wsName, pos });
-        targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "⌂ Home" : `/${wsName}`}`;
+        targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "Home" : `/${wsName}`}`;
         return { wsName, pos, targetLabel };
       }
       setVtabsDropWsPos(null);
@@ -6773,6 +7224,12 @@ export function App() {
         delete next[runId];
         return next;
       });
+    } else if (runId.startsWith("pr-")) {
+      setPrPanesMap((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
     } else if (runId.startsWith("preview-")) {
       setPreviewPanesMap((prev) => {
         const next = { ...prev };
@@ -6890,8 +7347,10 @@ export function App() {
   const refreshRunsAndUsage = async () => {
     try {
       const [all, u] = await Promise.all([api.runs(), api.usageSummary()]);
-      setRuns(all);
-      syncRunsIntoColumns(all);
+      if (all !== runs()) {
+        setRuns(all);
+        syncRunsIntoColumns(all);
+      }
       setUsageSummary(u);
     } catch {}
   };
@@ -7278,6 +7737,10 @@ export function App() {
       return { label: fp ? fp.split("/").pop() || "Files" : "Files", status: "files" };
     }
     if (id.startsWith("diff-")) return { label: "PR & Diff", status: "diff" };
+    if (id.startsWith("pr-")) {
+      const prInfo = prPanesMap()[id];
+      return { label: prInfo ? `PR #${prInfo.pr.number}` : "Pull Request", status: "diff" };
+    }
     if (id.startsWith("preview-")) return { label: "Preview", status: "preview" };
     if (id.startsWith("img-")) return { label: imagePanesMap()[id]?.name || "Image", status: "preview" };
     const r = detailsMap()[id]?.run ?? runsById().get(id);
@@ -7369,6 +7832,21 @@ export function App() {
           promptLine: df?.dir || "",
           replyLine: "",
           metaLine: "Changes & checkpoints",
+        };
+      }
+      if (rid.startsWith("pr-")) {
+        const pp = prPanesMap()[rid];
+        return {
+          kind: "virtual" as const,
+          title: pp ? `PR #${pp.pr.number}` : "Pull Request",
+          dotCls: "",
+          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
+          srcTag: "PR",
+          liveLine: "",
+          liveWarn: false,
+          promptLine: pp?.pr.titleHint || pp?.pr.repo || "",
+          replyLine: "",
+          metaLine: "Pull Request · CI & Diff",
         };
       }
       if (rid.startsWith("preview-")) {
@@ -7615,6 +8093,7 @@ export function App() {
                 const isTerm = () => rid().startsWith("term-");
                 const isFiles = () => rid().startsWith("files-");
                 const isDiff = () => rid().startsWith("diff-");
+                const isPr = () => rid().startsWith("pr-");
                 const isPreview = () => rid().startsWith("preview-");
                 const isComputer = () => rid().startsWith("computer-");
                 const isImage = () => rid().startsWith("img-");
@@ -7626,6 +8105,70 @@ export function App() {
                     class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
                     onMouseDown={() => focusPane(col().id, paneIdx(), ws(), false, false)}
                   >
+                    <Show
+                      when={!isPr()}
+                      fallback={
+                        <Show when={prPanesMap()[rid()]}>
+                          {(prInfo) => (
+                            <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                              <PrPane
+                                pr={prInfo().pr}
+                                dir={prInfo().dir}
+                                focused={isFocusedPane()}
+                                zenFocused={isZen}
+                                overviewMode={overviewMode()}
+                                columnWidth={col().width}
+                                isStacked={col().runIds.length > 1}
+                                canConsumeRight={colIndex() < totalCols() - 1}
+                                onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                                onToggleZenFocus={() => {
+                                  focusPane(col().id, paneIdx(), ws());
+                                  setOverviewMode(false);
+                                  setZenFocusMode((v) => !v);
+                                }}
+                                onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                                onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                                onExpel={() => expelPane(col().id, rid(), ws())}
+                                onClosePane={() => {
+                                  setZenFocusMode(false);
+                                  closePane(col().id, rid(), ws());
+                                }}
+                                onOpenDiffColumn={(dir) => {
+                                  setZenFocusMode(false);
+                                  spawnDiffColumn(ws(), dir, col().id);
+                                }}
+                                onFixCi={(prompt) => {
+                                  setZenFocusMode(false);
+                                  const srcId = prInfo().sourceRunId;
+                                  const targetRunId =
+                                    srcId && !isVirtualPaneId(srcId)
+                                      ? srcId
+                                      : (columnsByWs()[ws()] ?? [])
+                                          .flatMap((c) => c.runIds)
+                                          .find((id) => !isVirtualPaneId(id));
+                                  if (targetRunId) {
+                                    void api
+                                      .steerRun(
+                                        targetRunId,
+                                        prompt,
+                                        wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                      )
+                                      .then(() => {
+                                        showToast("Sent CI fix prompt to thread");
+                                        void ensureRunDetail(targetRunId, true);
+                                      })
+                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
+                                  } else {
+                                    spawnDraftColumn("quick", ws(), prompt);
+                                  }
+                                }}
+                                onNotify={(msg) => showToast(msg)}
+                              />
+                            </Loading>
+                          )}
+                        </Show>
+                      }
+                    >
                     <Show
                       when={!isImage()}
                       fallback={
@@ -8020,7 +8563,7 @@ export function App() {
                                     setDraftProjMenuId((cur) => (cur === rid() ? null : rid()));
                                   }}
                                 >
-                                  <Show when={!isHome()} fallback={<span>⌂</span>}>
+                                  <Show when={!isHome()} fallback={<IconHome size={11} />}>
                                     <IconFolder size={11} />
                                   </Show>
                                   <span>{baseName()}</span>
@@ -8056,7 +8599,9 @@ export function App() {
                                               retargetDraftWorkspace(rid(), col().id, ws(), targetWs());
                                             }}
                                           >
-                                            <span class="menu-glyph">{targetWs() === HOME_WS ? "⌂" : "/"}</span>
+                                            <span class="menu-glyph">
+                                              {targetWs() === HOME_WS ? <IconHome size={11} /> : "/"}
+                                            </span>
                                             <span class="menu-row-label">
                                               {targetWs() === HOME_WS ? "Home" : targetWs()}
                                             </span>
@@ -8140,7 +8685,9 @@ export function App() {
                           when={draft().sideOf}
                           fallback={
                             <div class="empty-chat-mark">
-                              <span class="brand-glyph lg">{isHomeWorkspace(ws()) ? "⌂" : "d"}</span>
+                              <span class="brand-glyph lg">
+                                {isHomeWorkspace(ws()) ? <IconHome size={20} /> : "d"}
+                              </span>
                               <div class="empty-chat-sub">
                                 {isHomeWorkspace(ws()) ? "Home · no project" : `/${ws()}`}
                               </div>
@@ -8252,7 +8799,8 @@ export function App() {
                                     }))
                                   }
                                 >
-                                  ⎇ {draft().useWorktree ? "Worktree" : "wt"}
+                                  <IconBranch size={11} />
+                                  <span>{draft().useWorktree ? "Worktree" : "wt"}</span>
                                 </button>
                               </Show>
                               <button
@@ -8471,6 +9019,14 @@ export function App() {
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
                     sideChats={sideChatsForParent(rid())}
+                    sideChatPrs={sideChatPrsForParent(rid())}
+                    infoDrawerOpen={Boolean(threadInfoOpenByRun()[rid()])}
+                    onToggleInfoDrawer={() => toggleThreadInfoForRun(rid())}
+                    onCloseInfoDrawer={() =>
+                      setThreadInfoOpenByRun((prev) =>
+                        prev[rid()] ? { ...prev, [rid()]: false } : prev,
+                      )
+                    }
                     remoteConnections={remoteConnections()}
                     queuedMessages={queuedByRun()[rid()] ?? []}
                     usageSummary={usageSummary()}
@@ -8479,6 +9035,7 @@ export function App() {
                     onRefreshUsage={() =>
                       void api.usageSummary().then((u) => setUsageSummary(u)).catch(() => {})
                     }
+                    onLoadFullHistory={() => ensureRunDetail(rid(), true, true)}
                     onOpenFileRef={(path, line) => {
                       setZenFocusMode(false);
                       const fallback = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
@@ -8491,7 +9048,11 @@ export function App() {
                     }}
                     onOpenDiff={(dir) => {
                       setZenFocusMode(false);
-                      spawnDiffColumn(ws(), dir);
+                      spawnDiffColumn(ws(), dir, col().id);
+                    }}
+                    onOpenPrColumn={(pr, dir) => {
+                      setZenFocusMode(false);
+                      spawnPrColumn(pr, dir, ws(), rid(), col().id);
                     }}
                     autoTileWorkers={autoTileWorkers()}
                     onToggleAutoTileWorkers={toggleAutoTileWorkers}
@@ -8900,6 +9461,7 @@ export function App() {
             </Show>
             </Show>
             </Show>
+            </Show>
                   </div>
                 );
               }}
@@ -8988,13 +9550,16 @@ export function App() {
               }}
               title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
             >
-              <span class="ws-slash">{isHomeWorkspace(activeWorkspace()) ? "⌂" : "/"}</span>
+              <Show when={!isHomeWorkspace(activeWorkspace())} fallback={<IconHome size={12} class="ws-slash" />}>
+                <span class="ws-slash">/</span>
+              </Show>
               <span class="ws-crumb-name">
                 {isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
               </span>
               <Show when={isHomeWorkspace(activeWorkspace()) && liveActiveCount() > 0}>
                 <span class="ws-home-live-tag" title="Live threads across all projects">
-                  ⚡ {liveActiveCount()}
+                  <span class="t-dot running" />
+                  <span>{liveActiveCount()}</span>
                 </span>
               </Show>
               <IconChevronDown size={11} class="pill-caret" />
@@ -9051,7 +9616,7 @@ export function App() {
                             />
                             <span class="menu-row-stack">
                               <span class="menu-row-label">
-                                {isHome() ? "⌂ Home" : ws()}
+                                {isHome() ? "Home" : ws()}
                               </span>
                               <Show
                                 when={!isHome()}
@@ -9204,7 +9769,7 @@ export function App() {
             title={
               isHomeWorkspace(activeWorkspace())
                 ? `Return to /${lastProjectWs()} (or Alt+J)`
-                : "Jump to ⌂ Home — see all live running, waiting-for-input, and unread threads across every repo (Alt+0)"
+                : "Jump to Home — see all live running, waiting-for-input, and unread threads across every repo (Alt+0)"
             }
             onClick={(e) => {
               e.stopPropagation();
@@ -9295,7 +9860,8 @@ export function App() {
                     setAttentionInboxOpen((v) => !v);
                   }}
                 >
-                  <span>⚡ {urgentAttentionCount()} needs you</span>
+                  <span class="t-dot warn" />
+                  <span>{urgentAttentionCount()} needs you</span>
                   <span class="alt-kbd-hint" aria-hidden="true">
                     {altHintLabel(keybinds().jumpAttention)}
                   </span>
@@ -9492,7 +10058,7 @@ export function App() {
                       openQuickLaunch(activeWorkspace());
                     }}
                   >
-                    <span class="layout-menu-sym">⚡</span>
+                    <IconPlus size={13} class="menu-ico" />
                     <span class="menu-row-label">Quick Spin-Up (Any Row)</span>
                     <span class="spacer" />
                     <span class="kbd">{formatChord(keybinds().quickLaunch)}</span>
@@ -9876,7 +10442,7 @@ export function App() {
                             setLayoutMenuOpen(false);
                           }}
                         >
-                          <span class="layout-menu-sym">☰</span>
+                          <IconMenu size={12} class="menu-ico" />
                           <span class="menu-row-label">
                             {settledDrawerOpen() ? "Hide Vertical Tabs" : "Show Vertical Tabs"}
                           </span>
@@ -9933,6 +10499,30 @@ export function App() {
             }}
           </Show>
 
+          <Show when={focusedThreadInfoSummary()}>
+            {(info) => (
+              <button
+                type="button"
+                class={`chrome-btn chrome-info-btn has-alt-hint ${info().open ? "active" : ""} ${info().liveSubs > 0 ? "is-live" : ""}`}
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  setWsMenuOpen(false);
+                  setLayoutMenuOpen(false);
+                  toggleThreadInfoForRun(info().runId);
+                }}
+                title={`Thread Info: ${info().prCount} PRs · ${info().sideCount} side chats · ${info().subCount} subagents (${formatChord(keybinds().toggleThreadInfo)})`}
+              >
+                <span>Info</span>
+                <Show when={info().liveSubs > 0}>
+                  <span class="subagent-live-dot" />
+                </Show>
+                <span class="alt-kbd-hint" aria-hidden="true">
+                  {altHintLabel(keybinds().toggleThreadInfo)}
+                </span>
+              </button>
+            )}
+          </Show>
+
           <button
             type="button"
             class={`chrome-btn icon-only has-alt-hint ${overviewMode() ? "active" : ""}`}
@@ -9958,8 +10548,11 @@ export function App() {
                 setSettingsOpen(true);
               }}
             >
-              ⚠ ${budgetStatus()!.today_usd}
-              {budgetStatus()!.daily_limit_usd ? ` / $${budgetStatus()!.daily_limit_usd}` : ""}
+              <IconAlertTriangle size={12} />
+              <span>
+                ${budgetStatus()!.today_usd}
+                {budgetStatus()!.daily_limit_usd ? ` / $${budgetStatus()!.daily_limit_usd}` : ""}
+              </span>
             </button>
           </Show>
           <button
@@ -10056,7 +10649,7 @@ export function App() {
                       onClick={() => goToWorkspace(ws())}
                       onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
                     >
-                      <Show when={!isHome()} fallback={<span class="ws-home-glyph">⌂</span>}>
+                      <Show when={!isHome()} fallback={<span class="ws-home-glyph"><IconHome size={12} /></span>}>
                         <span class="ws-dot-pill" />
                       </Show>
                     </button>
@@ -10150,7 +10743,7 @@ export function App() {
                         }`}
                       />
                       <span class="ws-peek-name">
-                        {isHome() ? "⌂ Home" : `/${ws()}`}
+                        {isHome() ? "Home" : `/${ws()}`}
                       </span>
                       <span class="spacer" />
                       <Show when={runningCount() > 0}>
@@ -10226,8 +10819,13 @@ export function App() {
           }}
           onOpenRun={(r) => {
             if (!vtabsPinned()) setSettledDrawerOpen(false);
-            jumpToRun(r);
+            if (r.thread_kind === "subagent") {
+              openSubagentRunFromSidebar(r);
+            } else {
+              jumpToRun(r);
+            }
           }}
+          sideMeta={sideMeta()}
           onPrefetchRun={(rid) => {
             if (!detailsMap()[rid]) void ensureRunDetail(rid, false);
           }}
@@ -10352,7 +10950,7 @@ export function App() {
                             </span>
                           </Show>
                           <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
-                            {isHome() ? "⌂ home" : ws()}
+                            {isHome() ? "home" : ws()}
                           </span>
                           <Show when={!isHome() && wsIdx() <= 9}>
                             <span class="ov-ws-kbd" title={`Jump to /${ws()} with Alt+${wsIdx()}`}>
@@ -10400,7 +10998,9 @@ export function App() {
                           </Show>
                           <Show when={isHome() && liveActiveCount() > 0}>
                             <span class="ov-live-pill" title="Active, waiting-for-input, or unread threads across all projects">
-                              ⚡ live <strong>{liveActiveCount()}</strong>
+                              <span class="t-dot running" />
+                              <span>live</span>
+                              <strong>{liveActiveCount()}</strong>
                             </span>
                           </Show>
                           <Show when={cols().length > 3}>
@@ -10439,7 +11039,7 @@ export function App() {
                                 void settleAllAction(ws());
                               }}
                             >
-                              ✓ Settle finished
+                              Settle finished
                             </button>
                           </Show>
                         </div>
@@ -10570,7 +11170,7 @@ export function App() {
                                             );
                                           }}
                                         >
-                                          ✓ Settle
+                                          Settle
                                         </button>
                                       )}
                                     </Show>
@@ -10638,7 +11238,7 @@ export function App() {
                 return (
                   <div class="race-scorecard-bar" role="region" aria-label="Multi-Model Race Scorecard">
                     <div class="race-scorecard-head">
-                      <span class="race-scorecard-title">⚔ Race Arena</span>
+                      <span class="race-scorecard-title">Race Arena</span>
                       <div class="race-scorecard-entries">
                         <For each={race().ids} keyed={(id) => id}>
                           {(rid) => {
@@ -10685,7 +11285,7 @@ export function App() {
                                   }
                                   onClick={() => void keepCompareWinner(rid(), activeWorkspace())}
                                 >
-                                  {adopting() ? "Adopting…" : "🏆 Adopt"}
+                                  {adopting() ? "Adopting…" : "Adopt"}
                                 </button>
                               </div>
                             );
@@ -10830,7 +11430,7 @@ export function App() {
                       <div class="home-lp-card">
                         <div class="home-lp-head">
                           <span class="home-lp-glyph">
-                            {homeMode() === "conductor" ? "✦" : "⌂"}
+                            {homeMode() === "conductor" ? <IconSparkles size={18} /> : <IconHome size={18} />}
                           </span>
                           <div style="flex:1;min-width:0;">
                             <h2 class="home-lp-title">
@@ -10853,7 +11453,7 @@ export function App() {
                                 } catch {}
                               }}
                             >
-                              ✦ Conductor
+                              Conductor
                             </button>
                             <button
                               type="button"
@@ -10962,7 +11562,7 @@ export function App() {
                                     setSettingsOpen(true);
                                   }}
                                 >
-                                  ⚙ Trackers
+                                  Trackers
                                 </button>
                                 <button
                                   type="button"
@@ -11024,7 +11624,7 @@ export function App() {
                                           title="Hand this issue directly to the Home Conductor"
                                           onClick={() => handIssueToConductor(iss())}
                                         >
-                                          ✦ Hand to Conductor
+                                          Hand to Conductor
                                         </button>
                                       </div>
                                     );
@@ -11047,7 +11647,7 @@ export function App() {
                                     setSettingsOpen(true);
                                   }}
                               >
-                                ⚙ Issues &amp; Bridges
+                                Issues &amp; Bridges
                               </button>
                               <button
                                 type="button"
@@ -11221,25 +11821,6 @@ export function App() {
                   );
                 }}
               </For>
-
-              <div class="niri-tail-group">
-                <button
-                  type="button"
-                  class="niri-tail-add"
-                  title="New chat (Alt+N)"
-                  onClick={() => spawnDraftColumn("quick", stripWs())}
-                >
-                  +
-                </button>
-                <button
-                  type="button"
-                  class="niri-tail-add term"
-                  title="New terminal (Alt+T)"
-                  onClick={() => void spawnTerminalColumn(stripWs())}
-                >
-                  &gt;_
-                </button>
-              </div>
             </div>
                 );
               }}
@@ -11387,7 +11968,7 @@ export function App() {
                                   <span class="menu-row-stack">
                                     <span class="menu-row-label">{mt().title}</span>
                                     <span class="menu-row-path">
-                                      {mt().workspace === HOME_WS ? "⌂ Home" : `/${mt().workspace}`} ·{" "}
+                                      {mt().workspace === HOME_WS ? "Home" : `/${mt().workspace}`} ·{" "}
                                       {statusMeta(mt().status).label}
                                     </span>
                                   </span>
@@ -11687,6 +12268,7 @@ export function App() {
             }}
             onToggleRail={() => toggleRailHidden()}
             onToggleTopbar={() => toggleTopbarHidden()}
+            onToggleThreadInfo={() => toggleThreadInfoForRun()}
             onCycleWidth={() => {
               const id = focusedColId();
               if (id) cycleColumnWidth(id);

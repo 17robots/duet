@@ -77,7 +77,7 @@ export function BroadcastModal(props: BroadcastModalProps) {
         >
           <div class="proj-modal-head">
             <div style="display:flex;align-items:center;gap:8px;">
-              <strong style="font-size:13.5px;color:var(--text);">⚡ Broadcast Prompt</strong>
+              <strong style="font-size:13.5px;color:var(--text);">Broadcast Prompt</strong>
               <span class="ql-tab-hint">Fan out one message simultaneously to selected columns</span>
             </div>
             <button type="button" class="icon-btn" title="Close (Esc)" onClick={() => props.onClose()}>

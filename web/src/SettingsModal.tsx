@@ -2040,7 +2040,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                 </div>
 
                                 <span class="ws-slim-name">
-                                  <span class="ws-slim-slash">{isHome() ? "⌂" : "/"}</span>
+                                  <span class="ws-slim-slash">{isHome() ? "" : "/"}</span>
                                   <span>{isHome() ? "Home" : ws()}</span>
                                 </span>
 
@@ -4561,7 +4561,7 @@ export function SettingsModal(props: SettingsModalProps) {
                         onChange={(e) => void loadKnowledgeForWs(e.currentTarget.value)}
                       >
                         <For each={props.workspaces} keyed={(w) => w}>
-                          {(w) => <option value={w()}>{w() === "home" ? "⌂ Home" : `/${w()}`}</option>}
+                          {(w) => <option value={w()}>{w() === "home" ? "Home" : `/${w()}`}</option>}
                         </For>
                       </select>
                       <div class="knowledge-tabs">
@@ -4748,7 +4748,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   {(w) => (
                                     <div class="analytics-row">
                                       <span class="analytics-name">
-                                        {w().key === "home" ? "⌂ Home" : `/${w().key}`}
+                                        {w().key === "home" ? "Home" : `/${w().key}`}
                                       </span>
                                       <span class="analytics-meta">
                                         {w().runs} runs · {((w().input_tokens + w().output_tokens) / 1000).toFixed(1)}k tok

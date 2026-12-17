@@ -220,6 +220,8 @@ export interface RunDetailResponse {
   events: EventRecord[];
   children?: SubagentSummary[];
   prompts?: RunPromptRecord[];
+  total_steps?: number;
+  has_earlier_steps?: boolean;
 }
 
 export interface BootstrapResponse {

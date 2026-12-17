@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconChevronDown, IconPlus } from "./icons";
+import { IconBranch, IconChevronDown, IconHome, IconSparkles, IconStar } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
 import { HOME_WS } from "./stripState";
 import { importSourceLabel, type RunRecord } from "./types";
@@ -24,6 +24,7 @@ export interface ThreadTabsSidebarProps {
   unreadRunIds?: Set<string>;
   liveStatusById?: Record<string, string>;
   liveActivityById?: Record<string, string>;
+  sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
   focusedRunId?: string;
   workingCount: number;
   parkedCount?: number;
@@ -82,9 +83,14 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     localStorage.getItem("duet.ui.vtabsGrouped") !== "0",
   );
   const [collapsedGroups, setCollapsedGroups] = createSignal<Record<string, boolean>>({});
+  const [expandedParents, setExpandedParents] = createSignal<Record<string, boolean>>({});
+  const [expandedAllSubs, setExpandedAllSubs] = createSignal<Record<string, boolean>>({});
   const [activeRunId, setActiveRunId] = createSignal("");
   const [showAll, setShowAll] = createSignal(false);
   let searchRef: HTMLInputElement | undefined;
+
+  const isLiveRunStatus = (st: string): boolean =>
+    st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input";
 
   const toggleGrouped = () => {
     setGrouped((prev) => {
@@ -119,27 +125,99 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     },
   );
 
+  // Index subagents and non-empty side chats by parent_run_id so desktop chat rows show their children
+  const childrenByParent = createMemo(() => {
+    const sideByParent = new Map<string, RunRecord[]>();
+    const subByParent = new Map<string, RunRecord[]>();
+    const meta = props.sideMeta ?? {};
+    for (const r of props.runs) {
+      if (r.thread_kind === "subagent") {
+        if (!r.parent_run_id) continue;
+        const arr = subByParent.get(r.parent_run_id) ?? [];
+        arr.push(r);
+        subByParent.set(r.parent_run_id, arr);
+      } else if (!r.archived) {
+        const pid =
+          (r.thread_kind === "side" && r.parent_run_id) ||
+          meta[r.id]?.parentRunId ||
+          "";
+        if (!pid || pid === r.id) continue;
+        const hasContent = Boolean((r.title || "").trim() || (r.prompt || "").trim());
+        if (!hasContent) continue;
+        const arr = sideByParent.get(pid) ?? [];
+        arr.push(r);
+        sideByParent.set(pid, arr);
+      }
+    }
+    const sortKids = (list: RunRecord[]) => {
+      list.sort((a, b) => {
+        const aLive = isLiveRunStatus(liveStatusOf(a)) ? 0 : 1;
+        const bLive = isLiveRunStatus(liveStatusOf(b)) ? 0 : 1;
+        if (aLive !== bLive) return aLive - bLive;
+        return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+      });
+    };
+    for (const arr of sideByParent.values()) sortKids(arr);
+    for (const arr of subByParent.values()) sortKids(arr);
+    return { sideByParent, subByParent };
+  });
+
+  const runMatchesQuery = (r: RunRecord, q: string): boolean => {
+    if (!q) return true;
+    const src = importSourceLabel(r.external_ref, r.workflow_name).toLowerCase();
+    return (
+      (r.title || "").toLowerCase().includes(q) ||
+      (r.role || "").toLowerCase().includes(q) ||
+      (r.prompt || "").toLowerCase().includes(q) ||
+      (r.settle_note || "").toLowerCase().includes(q) ||
+      (r.workspace || "").toLowerCase().includes(q) ||
+      src.includes(q)
+    );
+  };
+
   // Base runs before status sub-filter (used for sub-filter chip counts)
   const tabScopedRuns = createMemo(() => {
     const q = props.search.trim().toLowerCase();
     const tab = props.tab;
     const onlyWs = wsOnly();
     const curWs = props.activeWorkspace;
+    const meta = props.sideMeta ?? {};
+    const { sideByParent, subByParent } = childrenByParent();
+
+    // Pre-compute visible parent IDs in this tab so side chats nest cleanly under visible parents
+    const visibleParentIds = new Set<string>();
+    for (const r of props.runs) {
+      if (r.thread_kind === "subagent") continue;
+      if (tab === "working" && r.archived) continue;
+      if (tab === "parked" && (r.archived || !isParked(r.id))) continue;
+      if (tab === "settled" && !r.archived) continue;
+      if (onlyWs && (r.workspace || "main") !== curWs) continue;
+      visibleParentIds.add(r.id);
+    }
+
     return props.runs.filter((r) => {
       if (r.thread_kind === "subagent") return false;
       if (tab === "working" && r.archived) return false;
       if (tab === "parked" && (r.archived || !isParked(r.id))) return false;
       if (tab === "settled" && !r.archived) return false;
       if (onlyWs && (r.workspace || "main") !== curWs) return false;
+
+      // Nest non-archived side chats under their parent chat whenever the parent is in this view
+      if (!r.archived) {
+        const pid = (r.thread_kind === "side" && r.parent_run_id) || meta[r.id]?.parentRunId || "";
+        if (pid && pid !== r.id && visibleParentIds.has(pid)) {
+          return false;
+        }
+      }
+
       if (!q) return true;
-      const src = importSourceLabel(r.external_ref, r.workflow_name).toLowerCase();
-      return (
-        (r.title || "").toLowerCase().includes(q) ||
-        (r.prompt || "").toLowerCase().includes(q) ||
-        (r.settle_note || "").toLowerCase().includes(q) ||
-        (r.workspace || "").toLowerCase().includes(q) ||
-        src.includes(q)
-      );
+      if (runMatchesQuery(r, q)) return true;
+      const sides = sideByParent.get(r.id) ?? [];
+      if (sides.some((sc) => runMatchesQuery(sc, q) || (subByParent.get(sc.id) ?? []).some((s) => runMatchesQuery(s, q)))) {
+        return true;
+      }
+      const subs = subByParent.get(r.id) ?? [];
+      return subs.some((s) => runMatchesQuery(s, q));
     });
   });
 
@@ -406,180 +484,416 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       return props.liveActivityById?.[r().id] ?? "";
     };
 
-    return (
-      <div
-        data-vtabs-drop-run={r().id}
-        data-vtabs-drop-run-ws={r().workspace || "main"}
-        class={`vtab-row ${isFocused() ? "focused" : ""} ${isOnStrip() ? "in-strip" : ""} ${parked() ? "is-parked" : ""} ${isHighlighted() ? "kb-active" : ""} ${r().archived ? "is-settled" : ""} ${props.pointerDropRunId === r().id ? "drag-over" : ""} ${props.pointerDragRunId === r().id ? "is-drag-source" : ""}`}
-        role="option"
-        aria-selected={isFocused() ? "true" : "false"}
-        onPointerDown={(e) => {
-          if (r().archived || !props.onPointerDragRun) return;
-          const target = e.target as HTMLElement | null;
-          if (target?.closest(".vtab-acts, .vtab-act-btn")) return;
-          props.onPointerDragRun(e, r(), title());
-        }}
-        onMouseEnter={() => {
-          setActiveRunId(r().id);
-          props.onPrefetchRun?.(r().id);
-        }}
-      >
-        <button
-          type="button"
-          class="vtab-hit"
-          onClick={() => props.onOpenRun(r())}
-        >
-          <span
-            class={
-              st() === "running"
-                ? "t-dot running"
-                : isWaitingApproval() || isWaitingInput() || st() === "rate_limited"
-                  ? "t-dot warn"
-                  : st() === "failed"
-                    ? "t-dot err"
-                    : r().archived
-                      ? "t-dot settled"
-                      : st() === "completed"
-                        ? "t-dot ok"
-                        : "t-dot"
-            }
-          />
-          <Show when={!props.pinned && quickIdxByRunId().get(r().id)}>
-            {(num) => (
-              <span
-                class={`vtab-idx-kbd ${props.ctrlPeek ? "peek" : ""}`}
-                title={`Jump directly with Ctrl+${num()}`}
-              >
-                {num()}
-              </span>
-            )}
-          </Show>
-          <span class="vtab-copy">
-            <span class="vtab-title-row">
-              <span class="vtab-title">
-                <Show when={r().pinned}>
-                  <span class="tp-pin-inline">★</span>
-                </Show>
-                <Show when={unread()}>
-                  <span class="vtab-unread-dot" title="Unread reply" />
-                </Show>
-                {title()}
-              </span>
-              <Show when={relTime()}>
-                <span class="vtab-time">{relTime()}</span>
-              </Show>
-            </span>
-            <Show when={livePreview()}>
-              <span class={`vtab-live-preview ${isWaitingInput() || isWaitingApproval() ? "warn" : ""}`}>
-                {livePreview()}
-              </span>
-            </Show>
-            <span class="vtab-meta">
-              <Show when={!hideWsTag}>
-                <span class="vtab-ws">
-                  {r().workspace === HOME_WS ? "⌂ Home" : `/${r().workspace || "main"}`}
-                </span>
-              </Show>
-              <Show when={isWaitingInput()}>
-                <span class="vtab-attn-pill">input</span>
-              </Show>
-              <Show when={isWaitingApproval()}>
-                <span class="vtab-attn-pill">approve</span>
-              </Show>
-              <Show when={parked()}>
-                <span class="vtab-parked-pill">parked</span>
-              </Show>
-              <Show when={isOnStrip()}>
-                <span class="vtab-open-pill">on strip</span>
-              </Show>
-              <Show when={srcTag()}>
-                <span class="vtab-src">{srcTag()}</span>
-              </Show>
-              <Show when={r().settle_note}>
-                <span class="vtab-note">· {r().settle_note}</span>
-              </Show>
-            </span>
-          </span>
-        </button>
+    const childSides = () => childrenByParent().sideByParent.get(r().id) ?? [];
+    const childSubs = () => childrenByParent().subByParent.get(r().id) ?? [];
+    const liveChildSubs = () => childSubs().filter((s) => isLiveRunStatus(liveStatusOf(s))).length;
+    const hasNestedChildren = () => childSides().length > 0 || childSubs().length > 0;
+    const isStandaloneSide = () =>
+      r().thread_kind === "side" || Boolean(props.sideMeta?.[r().id]);
+    const childrenExpanded = () => {
+      if (!hasNestedChildren()) return false;
+      const override = expandedParents()[r().id];
+      if (override !== undefined) return override;
+      const q = props.search.trim().toLowerCase();
+      if (q) {
+        if (childSides().some((sc) => runMatchesQuery(sc, q))) return true;
+        if (childSubs().some((s) => runMatchesQuery(s, q))) return true;
+      }
+      if (liveChildSubs() > 0) return true;
+      if (childSides().some((sc) => isLiveRunStatus(liveStatusOf(sc)))) return true;
+      const fid = props.focusedRunId || "";
+      if (fid) {
+        if (childSides().some((sc) => sc.id === fid || (childrenByParent().subByParent.get(sc.id) ?? []).some((s) => s.id === fid))) {
+          return true;
+        }
+        if (childSubs().some((s) => s.id === fid)) return true;
+      }
+      return false;
+    };
+    const toggleChildren = (e: MouseEvent) => {
+      e.stopPropagation();
+      const cur = childrenExpanded();
+      setExpandedParents((prev) => ({ ...prev, [r().id]: !cur }));
+    };
 
-        <div class="vtab-acts">
-          <Show when={!r().archived && parked() && props.onRestoreParkedRun}>
-            <button
-              type="button"
-              class="vtab-act-btn"
-              title="Unpark back onto horizontal strip (p)"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onRestoreParkedRun?.(r().id);
-              }}
-            >
-              ↗
-            </button>
-          </Show>
-          <Show when={!r().archived && !parked() && isOnStrip() && props.onParkRun}>
-            <button
-              type="button"
-              class="vtab-act-btn"
-              title="Park thread in rail without settling (p)"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onParkRun?.(r());
-              }}
-            >
-              ⊟
-            </button>
-          </Show>
+    return (
+      <div class="vtab-node">
+        <div
+          data-vtabs-drop-run={r().id}
+          data-vtabs-drop-run-ws={r().workspace || "main"}
+          class={`vtab-row ${isFocused() ? "focused" : ""} ${isOnStrip() ? "in-strip" : ""} ${parked() ? "is-parked" : ""} ${isHighlighted() ? "kb-active" : ""} ${r().archived ? "is-settled" : ""} ${props.pointerDropRunId === r().id ? "drag-over" : ""} ${props.pointerDragRunId === r().id ? "is-drag-source" : ""}`}
+          role="option"
+          aria-selected={isFocused() ? "true" : "false"}
+          onPointerDown={(e) => {
+            if (r().archived || !props.onPointerDragRun) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest(".vtab-acts, .vtab-act-btn, .vtab-child-pill")) return;
+            props.onPointerDragRun(e, r(), title());
+          }}
+          onMouseEnter={() => {
+            setActiveRunId(r().id);
+            props.onPrefetchRun?.(r().id);
+          }}
+        >
           <button
             type="button"
-            class="vtab-act-btn"
-            title="Stack below focused column"
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onStackRun(r());
-            }}
+            class="vtab-hit"
+            onClick={() => props.onOpenRun(r())}
           >
-            ⤓
+            <span
+              class={
+                st() === "running"
+                  ? "t-dot running"
+                  : isWaitingApproval() || isWaitingInput() || st() === "rate_limited"
+                    ? "t-dot warn"
+                    : st() === "failed"
+                      ? "t-dot err"
+                      : r().archived
+                        ? "t-dot settled"
+                        : st() === "completed"
+                          ? "t-dot ok"
+                          : "t-dot"
+              }
+            />
+            <Show when={!props.pinned && quickIdxByRunId().get(r().id)}>
+              {(num) => (
+                <span
+                  class={`vtab-idx-kbd ${props.ctrlPeek ? "peek" : ""}`}
+                  title={`Jump directly with Ctrl+${num()}`}
+                >
+                  {num()}
+                </span>
+              )}
+            </Show>
+            <span class="vtab-copy">
+              <span class="vtab-title-row">
+                <span class="vtab-title">
+                  <Show when={r().pinned}>
+                    <span class="tp-pin-inline" title="Pinned">
+                      <IconStar size={10} filled />
+                    </span>
+                  </Show>
+                  <Show when={unread()}>
+                    <span class="vtab-unread-dot" title="Unread reply" />
+                  </Show>
+                  {title()}
+                </span>
+                <Show when={relTime()}>
+                  <span class="vtab-time">{relTime()}</span>
+                </Show>
+              </span>
+              <Show when={livePreview()}>
+                <span class={`vtab-live-preview ${isWaitingInput() || isWaitingApproval() ? "warn" : ""}`}>
+                  {livePreview()}
+                </span>
+              </Show>
+              <span class="vtab-meta">
+                <Show when={!hideWsTag}>
+                  <span class="vtab-ws">
+                    {r().workspace === HOME_WS ? "Home" : `/${r().workspace || "main"}`}
+                  </span>
+                </Show>
+                <Show when={isStandaloneSide()}>
+                  <span class="vtab-side-tag">
+                    <IconBranch size={9} />
+                    side
+                  </span>
+                </Show>
+                <Show when={isWaitingInput()}>
+                  <span class="vtab-attn-pill">input</span>
+                </Show>
+                <Show when={isWaitingApproval()}>
+                  <span class="vtab-attn-pill">approve</span>
+                </Show>
+                <Show when={parked()}>
+                  <span class="vtab-parked-pill">parked</span>
+                </Show>
+                <Show when={isOnStrip()}>
+                  <span class="vtab-open-pill">on strip</span>
+                </Show>
+                <Show when={childSides().length > 0}>
+                  <span
+                    class={`vtab-child-pill ${childrenExpanded() ? "open" : ""}`}
+                    role="button"
+                    tabindex={-1}
+                    title={`${childSides().length} side ${childSides().length === 1 ? "chat" : "chats"} — click to ${childrenExpanded() ? "collapse" : "expand"}`}
+                    onClick={toggleChildren}
+                  >
+                    <IconBranch size={9} />
+                    <span>{childSides().length}</span>
+                  </span>
+                </Show>
+                <Show when={childSubs().length > 0}>
+                  <span
+                    class={`vtab-child-pill ${liveChildSubs() > 0 ? "is-live" : ""} ${childrenExpanded() ? "open" : ""}`}
+                    role="button"
+                    tabindex={-1}
+                    title={`${childSubs().length} ${childSubs().length === 1 ? "subagent" : "subagents"} — click to ${childrenExpanded() ? "collapse" : "expand"}`}
+                    onClick={toggleChildren}
+                  >
+                    <Show when={liveChildSubs() > 0} fallback={<IconSparkles size={9} />}>
+                      <span class="subagent-live-dot" />
+                    </Show>
+                    <span>
+                      {liveChildSubs() > 0 ? `${liveChildSubs()}/${childSubs().length}` : childSubs().length}
+                    </span>
+                  </span>
+                </Show>
+                <Show when={srcTag()}>
+                  <span class="vtab-src">{srcTag()}</span>
+                </Show>
+                <Show when={r().settle_note}>
+                  <span class="vtab-note">· {r().settle_note}</span>
+                </Show>
+              </span>
+            </span>
           </button>
-          <Show
-            when={r().archived}
-            fallback={
+
+          <div class="vtab-acts">
+            <Show when={!r().archived && parked() && props.onRestoreParkedRun}>
               <button
                 type="button"
                 class="vtab-act-btn"
-                title="Settle thread (s)"
+                title="Unpark back onto horizontal strip (p)"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onSettleRun(r().id);
+                  props.onRestoreParkedRun?.(r().id);
                 }}
               >
-                ✓
+                ↗
               </button>
-            }
-          >
+            </Show>
+            <Show when={!r().archived && !parked() && isOnStrip() && props.onParkRun}>
+              <button
+                type="button"
+                class="vtab-act-btn"
+                title="Park thread in rail without settling (p)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onParkRun?.(r());
+                }}
+              >
+                ⊟
+              </button>
+            </Show>
             <button
               type="button"
               class="vtab-act-btn"
-              title="Restore thread to strip"
+              title="Stack below focused column"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onOpenRun(r());
+                props.onStackRun(r());
               }}
             >
-              ↺
+              ⤓
             </button>
-          </Show>
-          <button
-            type="button"
-            class="vtab-act-btn del"
-            title="Delete thread permanently"
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onDeleteRun(r().id);
-            }}
-          >
-            ×
-          </button>
+            <Show
+              when={r().archived}
+              fallback={
+                <button
+                  type="button"
+                  class="vtab-act-btn"
+                  title="Settle thread (s)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onSettleRun(r().id);
+                  }}
+                >
+                  ✓
+                </button>
+              }
+            >
+              <button
+                type="button"
+                class="vtab-act-btn"
+                title="Restore thread to strip"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onOpenRun(r());
+                }}
+              >
+                ↺
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="vtab-act-btn del"
+              title="Delete thread permanently"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onDeleteRun(r().id);
+              }}
+            >
+              ×
+            </button>
+          </div>
         </div>
+
+        {/* Nested Side Chats & Subagents attached to this chat */}
+        <Show when={childrenExpanded()}>
+          <div class="vtab-children">
+            <For each={childSides()} keyed={(sc) => sc.id}>
+              {(sc) => {
+                const scTitle = () =>
+                  (sc().title || "").trim() || cleanPromptText(sc().prompt || "", "Side chat");
+                const scSt = () => liveStatusOf(sc());
+                const scSubs = () => childrenByParent().subByParent.get(sc().id) ?? [];
+                const scLiveSubs = () => scSubs().filter((s) => isLiveRunStatus(liveStatusOf(s))).length;
+                const scTime = () => relativeTimeShort(sc().updated_at || sc().created_at);
+                return (
+                  <div class="vtab-child-group">
+                    <button
+                      type="button"
+                      class={`vtab-child-row is-side ${props.focusedRunId === sc().id ? "focused" : ""}`}
+                      title={`Side chat: ${scTitle()}`}
+                      onClick={() => props.onOpenRun(sc())}
+                      onMouseEnter={() => props.onPrefetchRun?.(sc().id)}
+                    >
+                      <span
+                        class={
+                          scSt() === "running"
+                            ? "t-dot running"
+                            : scSt() === "waiting_approval" || scSt() === "waiting_input"
+                              ? "t-dot warn"
+                              : scSt() === "failed"
+                                ? "t-dot err"
+                                : "t-dot ok"
+                        }
+                      />
+                      <IconBranch size={10} class="vtab-child-ico" />
+                      <span class="vtab-child-title">{scTitle()}</span>
+                      <Show when={scSubs().length > 0}>
+                        <span class={`vtab-child-mini ${scLiveSubs() > 0 ? "is-live" : ""}`}>
+                          <IconSparkles size={8} />
+                          {scLiveSubs() > 0 ? `${scLiveSubs()}/${scSubs().length}` : scSubs().length}
+                        </span>
+                      </Show>
+                      <Show when={scTime()}>
+                        <span class="vtab-time">{scTime()}</span>
+                      </Show>
+                    </button>
+                    <Show when={scSubs().length > 0}>
+                      <div class="vtab-children nested">
+                        <For each={scSubs()} keyed={(s) => s.id}>
+                          {(sub) => {
+                            const subSt = () => liveStatusOf(sub());
+                            const subLabel = () => {
+                              const role = (sub().role || "").trim();
+                              const t = (sub().title || "").trim();
+                              if (role && t && t.toLowerCase() !== role.toLowerCase()) return `${role} — ${t}`;
+                              return role || t || cleanPromptText(sub().prompt || "", "Subagent");
+                            };
+                            return (
+                              <button
+                                type="button"
+                                class={`vtab-child-row is-subagent ${props.focusedRunId === sub().id ? "focused" : ""} ${isLiveRunStatus(subSt()) ? "is-live" : ""}`}
+                                title={`Subagent (${subSt()}): ${subLabel()}`}
+                                onClick={() => props.onOpenRun(sub())}
+                                onMouseEnter={() => props.onPrefetchRun?.(sub().id)}
+                              >
+                                <Show
+                                  when={subSt() === "running"}
+                                  fallback={
+                                    <span
+                                      class={
+                                        subSt() === "failed" || subSt() === "rejected"
+                                          ? "t-dot err"
+                                          : subSt() === "waiting_approval" || subSt() === "waiting_input"
+                                            ? "t-dot warn"
+                                            : "t-dot ok"
+                                      }
+                                    />
+                                  }
+                                >
+                                  <span class="mini-spinner" />
+                                </Show>
+                                <IconSparkles size={10} class="vtab-child-ico" />
+                                <span class="vtab-child-title">{subLabel()}</span>
+                                <span class="vtab-child-arrow" aria-hidden="true">↗</span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+
+            <For
+              each={(() => {
+                const all = childSubs();
+                if (expandedAllSubs()[r().id] || props.search.trim().length > 0 || all.length <= 6) {
+                  return all;
+                }
+                const live = all.filter((s) => isLiveRunStatus(liveStatusOf(s)));
+                const rest = all.filter((s) => !isLiveRunStatus(liveStatusOf(s)));
+                return [...live, ...rest.slice(0, Math.max(0, 6 - live.length))];
+              })()}
+              keyed={(s) => s.id}
+            >
+              {(sub) => {
+                const subSt = () => liveStatusOf(sub());
+                const subLabel = () => {
+                  const role = (sub().role || "").trim();
+                  const t = (sub().title || "").trim();
+                  if (role && t && t.toLowerCase() !== role.toLowerCase()) return `${role} — ${t}`;
+                  return role || t || cleanPromptText(sub().prompt || "", "Subagent");
+                };
+                const subTime = () => relativeTimeShort(sub().updated_at || sub().created_at);
+                return (
+                  <button
+                    type="button"
+                    class={`vtab-child-row is-subagent ${props.focusedRunId === sub().id ? "focused" : ""} ${isLiveRunStatus(subSt()) ? "is-live" : ""}`}
+                    title={`Subagent (${subSt()}): ${subLabel()}`}
+                    onClick={() => props.onOpenRun(sub())}
+                    onMouseEnter={() => props.onPrefetchRun?.(sub().id)}
+                  >
+                    <Show
+                      when={subSt() === "running"}
+                      fallback={
+                        <span
+                          class={
+                            subSt() === "failed" || subSt() === "rejected"
+                              ? "t-dot err"
+                              : subSt() === "waiting_approval" || subSt() === "waiting_input"
+                                ? "t-dot warn"
+                                : "t-dot ok"
+                          }
+                        />
+                      }
+                    >
+                      <span class="mini-spinner" />
+                    </Show>
+                    <IconSparkles size={10} class="vtab-child-ico" />
+                    <span class="vtab-child-title">{subLabel()}</span>
+                    <Show when={subTime()}>
+                      <span class="vtab-time">{subTime()}</span>
+                    </Show>
+                    <span class="vtab-child-arrow" aria-hidden="true">↗</span>
+                  </button>
+                );
+              }}
+            </For>
+            <Show when={childSubs().length > 6 && props.search.trim().length === 0}>
+              <button
+                type="button"
+                class="vtab-child-row vtab-child-more"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedAllSubs((prev) => ({ ...prev, [r().id]: !prev[r().id] }));
+                }}
+              >
+                <span class="vtab-child-title">
+                  {expandedAllSubs()[r().id]
+                    ? "Show fewer subagents"
+                    : `Show all ${childSubs().length} subagents…`}
+                </span>
+              </button>
+            </Show>
+          </div>
+        </Show>
       </div>
     );
   };
@@ -606,7 +920,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                 title="Settle all completed unpinned threads in this workspace"
                 onClick={() => props.onSweepAll()}
               >
-                ✓ Sweep
+                Sweep
               </button>
             </Show>
             <button
@@ -618,8 +932,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                 props.onNewThread();
               }}
             >
-              <IconPlus size={11} />
-              <span>New</span>
+              <span>+ New</span>
             </button>
             <Show when={props.onTogglePin}>
               <button
@@ -644,13 +957,13 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </div>
 
-        {/* ⌂ Home · ⚡ Live Strip Shortcut */}
+        {/* Home · Live Strip Shortcut */}
         <Show when={props.onToggleLiveMode}>
           <button
             type="button"
             data-vtabs-drop-ws={HOME_WS}
             class={`vtabs-live-banner ${props.liveMode ? "active" : ""} ${props.pointerDropWs === HOME_WS ? "drop-run-target" : ""}`}
-            title="Jump to ⌂ Home — live running, waiting-for-input, and unread threads across all repos side-by-side (Alt+0 · Ctrl+Shift+L)"
+            title="Jump to Home — live running, waiting-for-input, and unread threads across all repos side-by-side (Alt+0 · Ctrl+Shift+L)"
             onClick={() => {
               if (!props.pinned) props.onClose();
               props.onToggleLiveMode?.();
@@ -658,7 +971,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           >
             <span class="vtabs-live-left">
               <span class={(props.runningCount ?? 0) > 0 ? "t-dot running" : (props.attentionCount ?? 0) > 0 ? "t-dot warn" : "t-dot ok"} />
-              <strong>⌂ Home · Live</strong>
+              <strong>Home · Live</strong>
             </span>
             <span class="vtabs-live-counts">
               <Show when={(props.runningCount ?? 0) > 0}>
@@ -712,7 +1025,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             title={wsOnly() ? "Showing current workspace only — click for all projects" : "Showing all projects — click for current workspace only"}
             onClick={() => setWsOnly((v) => !v)}
           >
-            {wsOnly() ? (props.activeWorkspace === HOME_WS ? "⌂" : `/${props.activeWorkspace}`) : "All"}
+            {wsOnly() ? (props.activeWorkspace === HOME_WS ? <IconHome size={12} /> : `/${props.activeWorkspace}`) : "All"}
           </button>
         </div>
 
@@ -900,7 +1213,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                           <IconChevronDown size={11} />
                         </span>
                         <span class="vtabs-group-name">
-                          {grp().ws === HOME_WS ? "⌂ Home" : `/${grp().ws}`}
+                          {grp().ws === HOME_WS ? "Home" : `/${grp().ws}`}
                         </span>
                         <Show
                           when={(() => {

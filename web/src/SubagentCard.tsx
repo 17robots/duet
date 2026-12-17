@@ -1,7 +1,7 @@
 import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconChevronDown, ProviderIcon } from "./icons";
+import { IconBranch, IconChevronDown, ProviderIcon } from "./icons";
 import { RichText } from "./markdown";
 import type { RunDetailResponse, SubagentSummary } from "./types";
 
@@ -90,9 +90,9 @@ export function SubagentCard(props: SubagentCardProps) {
       last.kind === "command"
         ? "$"
         : last.kind === "tool"
-          ? "⚙"
+          ? "·"
           : last.kind === "thought"
-            ? "💭"
+            ? "·"
             : "•";
     const text = (last.text || "").replace(/\s+/g, " ").trim().slice(0, 110);
     return text ? { prefix, text, kind: last.kind } : null;
@@ -187,7 +187,10 @@ export function SubagentCard(props: SubagentCardProps) {
             <span class="subagent-inline-preview">{summaryLine()}</span>
           </Show>
           <Show when={run().worktree_branch}>
-            <span class="tp-tag wt-tag">⎇ {run().worktree_branch}</span>
+            <span class="tp-tag wt-tag">
+              <IconBranch size={10} />
+              <span>{run().worktree_branch}</span>
+            </span>
           </Show>
           <span class={`subagent-state st-${statusCls()}`}>
             {run().created_at > 0

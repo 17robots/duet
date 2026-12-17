@@ -845,12 +845,6 @@ body.is-pointer-dragging * {
   padding: 4px 6px 6px 6px;
 }
 
-.niri-strip.single-col.center-single::before {
-  content: "";
-  flex: 0 0 46px;
-  pointer-events: none;
-}
-
 .niri-strip.single-col.center-single > .niri-col {
   margin-left: auto;
   margin-right: auto;
@@ -1195,37 +1189,6 @@ body.is-pointer-dragging * {
 }
 [data-gaps="none"] .thread-pane {
   border-radius: 0;
-}
-
-.niri-tail-group {
-  flex: 0 0 46px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.niri-tail-add {
-  flex: 1;
-  border-radius: 14px;
-  border: 1px dashed rgba(255, 255, 255, 0.06);
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 18px;
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-  transition: background-color var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), color var(--dur-ui) var(--ease), opacity var(--dur-ui) var(--ease);
-}
-
-.niri-tail-add.term {
-  font-family: var(--mono);
-  font-size: 13px;
-}
-
-.niri-tail-add:hover {
-  border-color: rgba(125, 211, 252, 0.35);
-  color: var(--accent);
-  background: rgba(125, 211, 252, 0.03);
 }
 
 /* Floating Whisper-Quiet Minimap Pill with column position counter */

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { IconLock, IconSparkles, IconTerminal } from "./icons";
 import type { ProviderStatus, StepDef, WorkflowDef, WorkflowFileInfo } from "./types";
 
 interface EditableStep {
@@ -673,14 +674,22 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
                           onClick={() => setSelectedUid(node().uid)}
                         >
                           <span class="wf-dag-glyph">
-                            {node().kind === "shell" ? "$" : node().kind === "gate" ? "🔒" : "✦"}
+                            {node().kind === "shell" ? (
+                              <IconTerminal size={11} />
+                            ) : node().kind === "gate" ? (
+                              <IconLock size={11} />
+                            ) : (
+                              <IconSparkles size={11} />
+                            )}
                           </span>
                           <span class="wf-dag-title">{node().title || node().id}</span>
                           <Show when={node().kind === "agent" && node().provider}>
                             <span class="wf-dag-prov">{node().provider}</span>
                           </Show>
                           <Show when={node().approval && node().kind !== "gate"}>
-                            <span class="wf-dag-lock" title="Pauses for approval">🔒</span>
+                            <span class="wf-dag-lock" title="Pauses for approval">
+                              <IconLock size={10} />
+                            </span>
                           </Show>
                         </button>
                       );
@@ -760,7 +769,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
                             })
                           }
                         >
-                          {k === "agent" ? "✦ Agent" : k === "shell" ? "$ Shell" : "🔒 Gate"}
+                          {k === "agent" ? "Agent" : k === "shell" ? "Shell" : "Gate"}
                         </button>
                       ))}
                     </div>
@@ -848,7 +857,12 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
                       title="Pause workflow and ask for explicit approval before running this step"
                       onClick={() => updateStep(step().uid, { approval: !step().approval })}
                     >
-                      <span>{step().approval ? "🔒 Approval gate: On" : "Approval gate: Off"}</span>
+                      <span style="display:inline-flex;align-items:center;gap:5px;">
+                        <Show when={step().approval}>
+                          <IconLock size={11} />
+                        </Show>
+                        <span>{step().approval ? "Approval gate: On" : "Approval gate: Off"}</span>
+                      </span>
                     </button>
 
                     <label class="wf-inline-field">

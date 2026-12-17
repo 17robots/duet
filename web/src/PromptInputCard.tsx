@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { IconLock } from "./icons";
 
 export type PromptQuestionType =
   | "single"
@@ -378,7 +379,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
 
   const compactAnswerLabel = createMemo(() => {
     if (effectiveStatus() === "dismissed") return "Skipped";
-    if (isSecretCard()) return "🔒 Delivered";
+    if (isSecretCard()) return "Delivered";
     const qs = questions();
     const ans = resolvedAnswers();
     if (qs.length === 1) {
@@ -454,8 +455,9 @@ export function PromptInputCard(props: PromptInputCardProps) {
                       <Show
                         when={!isSecretCard()}
                         fallback={
-                          <span class="prompt-summary-muted">
-                            🔒 Secret delivered securely (redacted from history)
+                          <span class="prompt-summary-muted" style="display:inline-flex;align-items:center;gap:5px;">
+                            <IconLock size={11} />
+                            <span>Secret delivered securely (redacted from history)</span>
                           </span>
                         }
                       >
@@ -486,8 +488,11 @@ export function PromptInputCard(props: PromptInputCardProps) {
           {/* Header */}
           <div class="prompt-card-head">
             <div class="prompt-head-left">
-              <span class={`prompt-pill-badge ${effectiveStatus()}`}>
-                {isSecretCard() ? "🔒 Secret Input" : "Question"}
+              <span class={`prompt-pill-badge ${effectiveStatus()}`} style="display:inline-flex;align-items:center;gap:4px;">
+                <Show when={isSecretCard()} fallback="Question">
+                  <IconLock size={11} />
+                  <span>Secret Input</span>
+                </Show>
               </span>
               <span class="prompt-card-title">
                 {props.title || s().title || "Input Needed"}

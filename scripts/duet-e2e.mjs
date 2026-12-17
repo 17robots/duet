@@ -896,6 +896,101 @@ async function run() {
       uploadAbsOk && uploadExistsOk && uploadServeOk && !uploadErr,
       JSON.stringify({ uploadAbsOk, uploadExistsOk, uploadServeOk, uploadPath, ...(uploadErr ? { uploadErr } : {}) }),
     );
+
+    // 16. Thread Info drawer (top bar button + Alt+I + Escape) and Desktop sidebar child indicators
+    const tiErrsBefore = pageErrors.length;
+    const tiConsBefore = consoleErrors.length;
+    const tiState = await cdp.eval(`
+      const ov = document.querySelector('.chrome-btn.active[title*="Overview"]');
+      if (ov) ov.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const activePane = document.querySelector('.niri-strip .thread-pane:not(.draft-pane)');
+      if (activePane) activePane.click();
+      await new Promise((r) => setTimeout(r, 150));
+      let infoBtn = document.querySelector('.chrome-info-btn');
+      if (!infoBtn) {
+        if (!document.querySelector('.vtabs-sidebar')) {
+          const vtabsBtn = document.querySelector('.vtabs-top-pill');
+          if (vtabsBtn) vtabsBtn.click();
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const rowHit = document.querySelector('.vtab-row .vtab-hit');
+        if (rowHit) rowHit.click();
+        await new Promise((r) => setTimeout(r, 400));
+        infoBtn = document.querySelector('.chrome-info-btn');
+      }
+      const headerInfoPill = document.querySelector('.tp-info-pill');
+      const hasHeaderInfoPill = Boolean(headerInfoPill && (headerInfoPill.textContent || '').trim().startsWith('Info'));
+      const noLegacyPrPill = !document.querySelector('.pr-header-pill');
+      const hasTopBtn = Boolean(infoBtn);
+      if (headerInfoPill) headerInfoPill.click();
+      else if (infoBtn) infoBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const drawerAfterClick = document.querySelector('.thread-info-drawer');
+      const drawerText = drawerAfterClick ? (drawerAfterClick.textContent || '') : '';
+      const hasSections =
+        drawerText.includes('Pull Requests') &&
+        drawerText.includes('Side Chats') &&
+        drawerText.includes('Subagents');
+      const hasHotkeyKbd = Boolean(drawerAfterClick?.querySelector('.tinfo-kbd')?.textContent?.includes('Alt+I'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 180));
+      const closedAfterEsc = !document.querySelector('.thread-info-drawer');
+
+      // Test Alt+I shortcut
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+      const openedViaHotkey = Boolean(document.querySelector('.thread-info-drawer'));
+
+      // If a PR or subagent or side chat row exists in Thread Info, verify clicking opens a new column to the right
+      const colsBefore = document.querySelectorAll('.niri-strip .niri-col').length;
+      const firstRow = document.querySelector('.thread-info-drawer .tinfo-row');
+      let openedRight = null;
+      if (firstRow) {
+        firstRow.click();
+        await new Promise((r) => setTimeout(r, 350));
+        const colsAfter = document.querySelectorAll('.niri-strip .niri-col').length;
+        openedRight = colsAfter >= colsBefore && !document.querySelector('.thread-info-drawer');
+      } else {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      // Open Mission Rail to verify nested child pills & rows render without errors
+      if (!document.querySelector('.vtabs-sidebar')) {
+        const vtabsBtn = document.querySelector('.vtabs-top-pill');
+        if (vtabsBtn) vtabsBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const vtabNodes = document.querySelectorAll('.vtab-node').length;
+      const childPill = document.querySelector('.vtab-child-pill');
+      const childPills = document.querySelectorAll('.vtab-child-pill').length;
+      if (childPill && !document.querySelector('.vtab-child-row')) {
+        childPill.click();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const childRows = document.querySelectorAll('.vtab-child-row').length;
+      return { hasHeaderInfoPill, noLegacyPrPill, hasTopBtn, hasSections, hasHotkeyKbd, closedAfterEsc, openedViaHotkey, openedRight, vtabNodes, childPills, childRows };
+    `);
+    const tiNewPageErrs = pageErrors.length - tiErrsBefore;
+    const tiNewConsErrs = consoleErrors.length - tiConsBefore;
+    record(
+      "thread_info_drawer_and_sidebar_children",
+      Boolean(
+        tiState?.hasHeaderInfoPill &&
+          tiState?.noLegacyPrPill &&
+          tiState?.hasTopBtn &&
+          tiState?.hasSections &&
+          tiState?.hasHotkeyKbd &&
+          tiState?.closedAfterEsc &&
+          tiState?.openedViaHotkey &&
+          (tiState?.openedRight === null || tiState?.openedRight === true) &&
+          tiState?.vtabNodes > 0 &&
+          tiNewPageErrs === 0 &&
+          tiNewConsErrs === 0,
+      ),
+      JSON.stringify({ ...tiState, newPageErrors: tiNewPageErrs, newConsoleErrors: tiNewConsErrs }),
+    );
   } finally {
     cdp?.close();
     try {

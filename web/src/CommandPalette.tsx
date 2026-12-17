@@ -134,6 +134,7 @@ export interface CommandPaletteProps {
   onToggleOverview: () => void;
   onToggleRail?: () => void;
   onToggleTopbar?: () => void;
+  onToggleThreadInfo?: () => void;
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
@@ -402,6 +403,21 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onToggleRail?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleThreadInfo
+        ? [
+            {
+              id: "act-toggle-thread-info",
+              group: "Actions",
+              title: "Toggle Thread Info",
+              sub: "Inspect PRs, non-empty side chats, and active subagents for the focused thread",
+              shortcut: "Alt+I",
+              run: () => {
+                props.onClose();
+                props.onToggleThreadInfo?.();
               },
             },
           ]

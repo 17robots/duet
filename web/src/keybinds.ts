@@ -42,6 +42,7 @@ export type KeybindActionId =
   | "toggleVerticalTabs"
   | "toggleRail"
   | "toggleTopbar"
+  | "toggleThreadInfo"
   | "toggleFocus"
   | "toggleOverview"
   | "openPalette"
@@ -117,6 +118,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Threads Mission Rail", defaultChord: "Mod+B" },
   { id: "toggleRail", group: "Open & Views", label: "Toggle Left Workspace Rail", defaultChord: "Alt+B" },
   { id: "toggleTopbar", group: "Open & Views", label: "Toggle Top Chrome Bar", defaultChord: "Alt+Shift+B" },
+  { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
   { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },

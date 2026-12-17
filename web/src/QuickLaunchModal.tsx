@@ -90,7 +90,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
                     class={`ql-ws-pill ${selected() ? "active" : ""}`}
                     onClick={() => props.onSelectWs(wsName())}
                   >
-                    {isHome(wsName()) ? "⌂ Home" : `/${wsName()}`}
+                    {isHome(wsName()) ? "Home" : `/${wsName()}`}
                   </button>
                 );
               }}
@@ -125,7 +125,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
                   }
                 }}
               >
-                ⚔ Race
+                Race
               </button>
             </Show>
             <span class="ql-tab-hint">Tab · Esc</span>
@@ -144,7 +144,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
                     title="Give each contender its own isolated git/jj worktree so edits never collide"
                     onClick={() => props.onToggleRaceWorktree()}
                   >
-                    ⎇ Isolated worktrees
+                    Isolated worktrees
                   </button>
                 </Show>
                 <button
@@ -194,7 +194,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
             dir={props.quickLaunchDir || "."}
             dataAttr="quick-launch"
             rows={3}
-            placeholder={`Spin up a chat in ${isHome(props.quickLaunchWs) ? "⌂ Home" : `/${props.quickLaunchWs}`}… / for commands, @ for files`}
+            placeholder={`Spin up a chat in ${isHome(props.quickLaunchWs) ? "Home" : `/${props.quickLaunchWs}`}… / for commands, @ for files`}
             value={props.quickLaunchPrompt}
             tags={props.quickLaunchTags}
             onPreviewImage={(url, name) => props.onPreviewImage(url, name)}

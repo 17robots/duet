@@ -103,7 +103,14 @@ export interface ApiTarget {
 
 let activeApiTarget: ApiTarget | null = null;
 
+let runsEtagCache: { targetKey: string; etag: string; data: RunRecord[] } | null = null;
+
+export function clearRunsListCache(): void {
+  runsEtagCache = null;
+}
+
 export function setApiTarget(target: ApiTarget | null): void {
+  runsEtagCache = null;
   activeApiTarget = target
     ? { ...target, url: target.url.replace(/\/+$/, "") }
     : null;
@@ -236,9 +243,37 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source }),
     }),
-  runs: () => jsonFetch<RunRecord[]>("/api/runs"),
-  runDetail: async (id: string): Promise<RunDetailResponse> => {
-    if (!activeApiTarget && typeof window !== "undefined") {
+  runs: async (): Promise<RunRecord[]> => {
+    const targetKey = activeApiTarget ? activeApiTarget.url : "";
+    const fullUrl = activeApiTarget ? `${activeApiTarget.url}/api/runs` : "/api/runs";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (activeApiTarget && activeApiTarget.token) {
+      headers.Authorization = `Bearer ${activeApiTarget.token}`;
+    }
+    if (runsEtagCache && runsEtagCache.targetKey === targetKey && runsEtagCache.etag) {
+      headers["If-None-Match"] = runsEtagCache.etag;
+    }
+    const res = await fetch(fullUrl, { headers });
+    if (res.status === 304 && runsEtagCache && runsEtagCache.targetKey === targetKey) {
+      return runsEtagCache.data;
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    const etag = res.headers.get("ETag") || "";
+    const list = data as RunRecord[];
+    if (etag) {
+      runsEtagCache = { targetKey, etag, data: list };
+    }
+    return list;
+  },
+  runDetail: async (
+    id: string,
+    opts?: { full?: boolean; tailSteps?: number; tailEvents?: number },
+  ): Promise<RunDetailResponse> => {
+    const wantFull = Boolean(opts?.full);
+    if (!wantFull && !activeApiTarget && typeof window !== "undefined") {
       const w = window as DuetPreloadWindow;
       const pre = w.__duetFocusedRunPreload;
       if (pre && pre.id === id) {
@@ -247,7 +282,10 @@ export const api = {
         if (hit && hit.run && hit.run.id === id) return hit;
       }
     }
-    return jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`);
+    const qs = wantFull
+      ? ""
+      : `?tail_steps=${opts?.tailSteps ?? 20}&tail_events=${opts?.tailEvents ?? 300}`;
+    return jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}${qs}`);
   },
   createRun: (payload: {
     workspace?: string;
