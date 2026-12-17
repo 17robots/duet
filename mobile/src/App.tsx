@@ -32,6 +32,7 @@ import { OverviewScreen } from "./OverviewScreen";
 import { TerminalScreen } from "./TerminalScreen";
 import { ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
+import { pressStyle, PulseDot, SheetModal } from "./ui";
 import {
   importSourceLabel,
   type EventRecord,
@@ -249,7 +250,21 @@ function DuetMobileInner() {
   const [raceVerifying, setRaceVerifying] = useState(false);
   const [raceAdoptingId, setRaceAdoptingId] = useState("");
   const [wsHud, setWsHud] = useState<string>("");
+  const wsHudLabelRef = useRef<string>("");
+  if (wsHud) wsHudLabelRef.current = wsHud;
+  const wsHudAnim = useRef(new Animated.Value(0)).current;
   const wsHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+
+  useEffect(() => {
+    Animated.spring(wsHudAnim, {
+      toValue: wsHud ? 1 : 0,
+      useNativeDriver: true,
+      damping: 22,
+      stiffness: 360,
+      mass: 0.55,
+    }).start();
+  }, [wsHud, wsHudAnim]);
   const [drawerDrag, setDrawerDrag] = useState<{
     run: RunRecord;
     sourceWs: string;
@@ -2285,12 +2300,67 @@ function DuetMobileInner() {
     outputRange: [0, 0.56],
   });
 
+  // Cross-workspace background attention badge for ≡ drawer button
+  const drawerBadge = useMemo(() => {
+    let approval = 0;
+    let failed = 0;
+    let unread = 0;
+    for (const r of runs) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      if (r.id === openRunId && !activeTool) continue;
+      if (r.status === "waiting_approval") approval += 1;
+      else if (r.status === "failed") failed += 1;
+      if (unreadRunIds[r.id]) unread += 1;
+    }
+    if (approval > 0) return { count: approval, tone: "err" as const };
+    if (failed > 0) return { count: failed, tone: "warn" as const };
+    if (unread > 0) return { count: unread, tone: "accent" as const };
+    return { count: 0, tone: "warn" as const };
+  }, [runs, openRunId, activeTool, unreadRunIds]);
+
   return (
     <SafeAreaView
       style={[styles.safe, { backgroundColor: theme.bg }]}
       edges={activeTool ? ["top", "bottom"] : ["top"]}
     >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
+
+      {/* Slim Offline / Reconnecting Banner (1-tap reconnect when network drops) */}
+      {!connected && activeHost && (
+        <Pressable
+          style={({ pressed }) => [
+            {
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 7,
+              backgroundColor: theme.warnBg,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: theme.warn,
+            },
+            pressStyle(pressed, 0.99),
+          ]}
+          onPress={() => {
+            if (reconnecting) return;
+            void Haptics.selectionAsync();
+            setReconnecting(true);
+            setStreamEpoch((v) => v + 1);
+            void fetchHostData(activeHost).finally(() => setReconnecting(false));
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+            <PulseDot color={theme.warn} size={7} active />
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }} numberOfLines={1}>
+              {reconnecting ? `Reconnecting to ${activeHost.name}…` : `Offline · ${activeHost.name}`}
+            </Text>
+          </View>
+          <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.warn }}>
+            {reconnecting ? "…" : "Retry ↻"}
+          </Text>
+        </Pressable>
+      )}
 
       {/* Main Stage (stays mounted underneath Overview for continuous 60fps interactive cross-zoom) */}
       <View
@@ -2454,6 +2524,9 @@ function DuetMobileInner() {
           onDragDrawerEnd={finishDrawerDrag}
           drawerWidth={DRAWER_WIDTH}
           scrollLocked={wsDeckOpen}
+          hydratingThread={Boolean(openRunId && !activeDetail)}
+          drawerBadgeCount={drawerBadge.count}
+          drawerBadgeTone={drawerBadge.tone}
           onStartNewThread={startNewThread}
           onStartSideChat={(parentRun) => startBlankChat(parentRun.workspace, parentRun)}
           onClearDraftParent={() => setDraftParentRun(null)}
@@ -2616,6 +2689,7 @@ function DuetMobileInner() {
                     (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === ws,
                   );
                   const runningInWs = wsRuns.some((r) => r.status === "running");
+                  const approvalInWs = wsRuns.some((r) => r.status === "waiting_approval");
                   const latestRun = wsRuns[0];
                   const previewLine = latestRun
                     ? (latestRun.title || "").trim() || cleanSnippet(latestRun.prompt).slice(0, 40) || "Active thread"
@@ -2623,17 +2697,20 @@ function DuetMobileInner() {
                   return (
                     <Pressable
                       key={`deck-${ws}`}
-                      style={{
-                        height: DECK_ROW_H,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 10,
-                        paddingHorizontal: 12,
-                        borderRadius: 13,
-                        borderWidth: 1,
-                        borderColor: isHover ? "transparent" : theme.border,
-                        backgroundColor: "transparent",
-                      }}
+                      style={({ pressed }) => [
+                        {
+                          height: DECK_ROW_H,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 10,
+                          paddingHorizontal: 12,
+                          borderRadius: 13,
+                          borderWidth: 1,
+                          borderColor: isHover ? "transparent" : theme.border,
+                          backgroundColor: "transparent",
+                        },
+                        wsDeckPinned && pressStyle(pressed, 0.97),
+                      ]}
                       onPress={() => {
                         if (!wsDeckPinned) return;
                         const curIdx = workspaces.indexOf(activeStripWs);
@@ -2645,19 +2722,20 @@ function DuetMobileInner() {
                         }
                       }}
                     >
-                      <View
-                        style={{
-                          width: 9,
-                          height: 9,
-                          borderRadius: 5,
-                          backgroundColor: isHover
-                            ? theme.accent
-                            : runningInWs
-                              ? theme.ok
-                              : isCur
-                                ? theme.accent
-                                : theme.textDim,
-                        }}
+                      <PulseDot
+                        color={
+                          approvalInWs
+                            ? theme.err
+                            : isHover
+                              ? theme.accent
+                              : runningInWs
+                                ? theme.warn
+                                : isCur
+                                  ? theme.accent
+                                  : theme.textDim
+                        }
+                        size={9}
+                        active={approvalInWs || runningInWs}
                       />
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text
@@ -2714,19 +2792,50 @@ function DuetMobileInner() {
         </View>
       )}
 
-      {/* Brief Floating Workspace Switch HUD Pill */}
-      {wsHud ? (
-        <View pointerEvents="none" style={styles.wsHudWrap}>
+      {/* Animated Floating Workspace Switch & Status HUD Toast */}
+      {Boolean(wsHudLabelRef.current) && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.wsHudWrap,
+            {
+              opacity: wsHudAnim,
+              transform: [
+                {
+                  translateY: wsHudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [-14, 0],
+                  }),
+                },
+                {
+                  scale: wsHudAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.92, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
+        >
           <View
             style={[
               styles.wsHudPill,
-              { backgroundColor: theme.bgElevated, borderColor: theme.accent },
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.accent,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 7,
+              },
             ]}
           >
-            <Text style={[styles.wsHudTxt, { color: theme.text }]}>{wsHud}</Text>
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent }} />
+            <Text style={[styles.wsHudTxt, { color: theme.text }]}>
+              {wsHud || wsHudLabelRef.current}
+            </Text>
           </View>
-        </View>
-      ) : null}
+        </Animated.View>
+      )}
 
       {/* Slide-Out Navigation Drawer (Swipe Right from Left Edge or Tap ≡) */}
       {drawerOpen && (
@@ -3045,14 +3154,17 @@ function DuetMobileInner() {
                   const isUnread = Boolean(unreadRunIds[run.id]);
                   const isBulkChecked = Boolean(bulkSelected[run.id]);
                   const hitSnippet = searchQuery.trim().length >= 2 ? ftsHits[run.id]?.snippet || "" : "";
+                  const isRunLive = run.status === "running" || run.status === "waiting_approval";
                   const dotColor =
-                    run.status === "running" || run.status === "waiting_approval"
-                      ? theme.warn
-                      : run.status === "failed"
-                        ? theme.err
-                        : isUnread
-                          ? theme.accent
-                          : theme.ok;
+                    run.status === "waiting_approval"
+                      ? theme.err
+                      : run.status === "running"
+                        ? theme.warn
+                        : run.status === "failed"
+                          ? theme.err
+                          : isUnread
+                            ? theme.accent
+                            : theme.ok;
                   const isLifted = drawerDrag?.run.id === run.id;
                   const childSides = childrenByParent.sides.get(run.id) ?? [];
                   const childSubs = childrenByParent.subs.get(run.id) ?? [];
@@ -3068,12 +3180,13 @@ function DuetMobileInner() {
                   return (
                     <View key={run.id}>
                     <Pressable
-                      style={[
+                      style={({ pressed }) => [
                         styles.threadRow,
                         { borderBottomColor: theme.border },
                         selected && { backgroundColor: theme.bgElevated, borderRadius: 10, paddingHorizontal: 8 },
                         isBulkChecked && { backgroundColor: theme.accentBg, borderRadius: 10, paddingHorizontal: 8 },
                         isLifted && { opacity: 0.3 },
+                        !isLifted && pressStyle(pressed, 0.985),
                       ]}
                       onPressIn={(evt) => {
                         if (bulkMode || threadBucket === "vault" || workspaces.length < 2 || drawerDragRef.current) return;
@@ -3120,7 +3233,12 @@ function DuetMobileInner() {
                           ) : null}
                         </View>
                       ) : (
-                        <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                        <PulseDot
+                          color={dotColor}
+                          size={8}
+                          active={isRunLive}
+                          style={{ marginTop: 5 }}
+                        />
                       )}
                       <View style={styles.threadBody}>
                         <View style={styles.threadTop}>
@@ -3420,19 +3538,13 @@ function DuetMobileInner() {
         </View>
       )}
 
-      {/* Expandable Workspace Tools Sheet (Tap ⊞) */}
-      <Modal
+      {/* Expandable Workspace Tools Sheet (Tap ⊞, Swipe-down to dismiss) */}
+      <SheetModal
         visible={toolsOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setToolsOpen(false)}
+        onClose={() => setToolsOpen(false)}
+        sheetStyle={{ gap: 12 }}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setToolsOpen(false)}>
-          <Pressable
-            style={[styles.toolsSheet, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}
-            onPress={() => {}}
-          >
-            <View style={[styles.sheetHandle, { backgroundColor: theme.borderStrong }]} />
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 11, paddingBottom: 6 }}>
             <View style={styles.toolsSheetHead}>
               <Text style={[styles.toolsSheetTitle, { color: theme.text }]}>Workspace Tools</Text>
               <Text style={[styles.toolsSheetSub, { color: theme.textMuted }]}>
@@ -3443,9 +3555,10 @@ function DuetMobileInner() {
               {toolItems.map((t) => (
                 <Pressable
                   key={t.id}
-                  style={[
+                  style={({ pressed }) => [
                     styles.toolTile,
                     { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                    pressStyle(pressed, 0.96),
                   ]}
                   onPress={() => {
                     void Haptics.selectionAsync();
@@ -3464,7 +3577,11 @@ function DuetMobileInner() {
               ))}
             </View>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
@@ -3477,7 +3594,11 @@ function DuetMobileInner() {
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
@@ -3490,7 +3611,11 @@ function DuetMobileInner() {
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
@@ -3503,7 +3628,11 @@ function DuetMobileInner() {
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
@@ -3516,7 +3645,11 @@ function DuetMobileInner() {
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
@@ -3529,22 +3662,25 @@ function DuetMobileInner() {
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
             <Pressable
-              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
                 setConnectOpen(true);
               }}
             >
-              <View style={[styles.hostDot, { backgroundColor: connected ? theme.ok : theme.warn }]} />
+              <PulseDot color={connected ? theme.ok : theme.warn} size={8} active={!connected} />
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
                 Machines, QR Pairing &amp; Themes
               </Text>
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+        </ScrollView>
+      </SheetModal>
 
       {/* Permissions, Schedules & Quick Broadcast Modal */}
       <Modal
@@ -3576,27 +3712,24 @@ function DuetMobileInner() {
         </SafeAreaView>
       </Modal>
 
-      {/* Quick Thread Triage Action Sheet (Snooze, Title Regen, Unread, Vault, Guest Share) */}
-      <Modal
+      {/* Quick Thread Triage Action Sheet (Swipe-down to dismiss) */}
+      <SheetModal
         visible={Boolean(triageRun)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setTriageRun(null)}
+        onClose={() => setTriageRun(null)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setTriageRun(null)}>
-          {triageRun && (
-            <Pressable
-              style={[styles.toolsSheet, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}
-              onPress={() => {}}
-            >
-              <View style={[styles.sheetHandle, { backgroundColor: theme.borderStrong }]} />
+        {triageRun && (
+          <View style={{ gap: 11, paddingBottom: 4 }}>
               <Text style={[styles.toolsSheetTitle, { color: theme.text }]} numberOfLines={1}>
                 {(triageRun.title || "").trim() || cleanSnippet(triageRun.prompt) || "Thread actions"}
               </Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7 }}>
                 {triageRun.snoozed_until && triageRun.snoozed_until > Date.now() ? (
                   <Pressable
-                    style={[styles.wsChip, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}
+                    style={({ pressed }) => [
+                      styles.wsChip,
+                      { borderColor: theme.accent, backgroundColor: theme.accentBg },
+                      pressStyle(pressed, 0.95),
+                    ]}
                     onPress={() => {
                       const id = triageRun.id;
                       setTriageRun(null);
@@ -3614,7 +3747,11 @@ function DuetMobileInner() {
                     ].map((opt) => (
                       <Pressable
                         key={opt.label}
-                        style={[styles.wsChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                        style={({ pressed }) => [
+                          styles.wsChip,
+                          { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                          pressStyle(pressed, 0.95),
+                        ]}
                         onPress={() => {
                           const id = triageRun.id;
                           setTriageRun(null);
@@ -3628,7 +3765,11 @@ function DuetMobileInner() {
                 )}
               </View>
               <Pressable
-                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
                 onPress={() => {
                   const id = triageRun.id;
                   setTriageRun(null);
@@ -3639,7 +3780,11 @@ function DuetMobileInner() {
                 <Text style={{ color: theme.textMuted }}>✨</Text>
               </Pressable>
               <Pressable
-                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
                 onPress={() => {
                   const id = triageRun.id;
                   setTriageRun(null);
@@ -3652,7 +3797,11 @@ function DuetMobileInner() {
                 <Text style={{ color: theme.accent }}>●</Text>
               </Pressable>
               <Pressable
-                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
                 onPress={() => {
                   const r = triageRun;
                   setTriageRun(null);
@@ -3667,7 +3816,11 @@ function DuetMobileInner() {
                 <Text style={{ color: theme.textMuted }}>›</Text>
               </Pressable>
               <Pressable
-                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
                 onPress={() => {
                   const id = triageRun.id;
                   setTriageRun(null);
@@ -3677,10 +3830,9 @@ function DuetMobileInner() {
                 <Text style={[styles.machinesRowTxt, { color: theme.warn }]}>Move to Archive Vault</Text>
                 <Text style={{ color: theme.textMuted }}>›</Text>
               </Pressable>
-            </Pressable>
-          )}
-        </Pressable>
-      </Modal>
+          </View>
+        )}
+      </SheetModal>
 
       {/* Guest Thread Share Modal */}
       {guestShareRun && (

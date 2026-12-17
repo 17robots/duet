@@ -11,6 +11,7 @@ import {
   View,
 } from "react-native";
 import { useTheme } from "./theme";
+import { pressStyle, PulseDot } from "./ui";
 import { importSourceLabel, type RunRecord } from "./types";
 
 interface OverviewScreenProps {
@@ -431,7 +432,11 @@ export const OverviewScreen = memo(function OverviewScreen({
           </Text>
         </View>
         <Pressable
-          style={[styles.doneBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+          style={({ pressed }) => [
+            styles.doneBtn,
+            { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
+            pressStyle(pressed, 0.94),
+          ]}
           onPress={() => {
             void Haptics.selectionAsync();
             onClose();
@@ -470,6 +475,7 @@ export const OverviewScreen = memo(function OverviewScreen({
           const wsRuns = activeRuns.filter((r) => (r.workspace || "home") === ws);
           const isHome = ws === "home";
           const runningCnt = wsRuns.filter((r) => r.status === "running").length;
+          const approvalCnt = wsRuns.filter((r) => r.status === "waiting_approval").length;
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
           return (
@@ -499,8 +505,16 @@ export const OverviewScreen = memo(function OverviewScreen({
                     <View style={[styles.dropPill, { backgroundColor: theme.accent }]}>
                       <Text style={[styles.dropPillTxt, { color: theme.accentText }]}>Drop here</Text>
                     </View>
+                  ) : approvalCnt > 0 ? (
+                    <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
+                      <PulseDot color={theme.err} size={6} active />
+                      <Text style={[styles.livePillTxt, { color: theme.err }]}>
+                        {approvalCnt} needs approval
+                      </Text>
+                    </View>
                   ) : runningCnt > 0 ? (
-                    <View style={[styles.livePill, { backgroundColor: theme.warnBg }]}>
+                    <View style={[styles.livePill, { backgroundColor: theme.warnBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
+                      <PulseDot color={theme.warn} size={6} active />
                       <Text style={[styles.livePillTxt, { color: theme.warn }]}>
                         {runningCnt} running
                       </Text>
@@ -510,7 +524,11 @@ export const OverviewScreen = memo(function OverviewScreen({
                 {!isHome && !dragging && (
                   <View style={styles.wsQuickTools}>
                     <Pressable
-                      style={[styles.wsToolChip, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      style={({ pressed }) => [
+                        styles.wsToolChip,
+                        { borderColor: theme.border, backgroundColor: theme.bgCard },
+                        pressStyle(pressed, 0.94),
+                      ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
                         onOpenToolForWorkspace(ws, "diff");
@@ -519,7 +537,11 @@ export const OverviewScreen = memo(function OverviewScreen({
                       <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Diff</Text>
                     </Pressable>
                     <Pressable
-                      style={[styles.wsToolChip, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      style={({ pressed }) => [
+                        styles.wsToolChip,
+                        { borderColor: theme.border, backgroundColor: theme.bgCard },
+                        pressStyle(pressed, 0.94),
+                      ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
                         onOpenToolForWorkspace(ws, "files");
@@ -550,23 +572,27 @@ export const OverviewScreen = memo(function OverviewScreen({
                     run.workflow_name !== "imported"
                       ? run.workflow_name
                       : "";
+                  const isLive = run.status === "running" || run.status === "waiting_approval";
                   const dotCol =
-                    run.status === "running" || run.status === "waiting_approval"
-                      ? theme.warn
-                      : run.status === "failed"
-                        ? theme.err
-                        : theme.ok;
+                    run.status === "waiting_approval"
+                      ? theme.err
+                      : run.status === "running"
+                        ? theme.warn
+                        : run.status === "failed"
+                          ? theme.err
+                          : theme.ok;
                   return (
                     <Pressable
                       key={run.id}
-                      style={[
+                      style={({ pressed }) => [
                         styles.miniCard,
                         {
                           backgroundColor: theme.bgCard,
                           borderColor: focused ? theme.accent : theme.borderStrong,
                         },
-                        focused && { backgroundColor: theme.bgElevated },
+                        focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
                         isLifted && styles.miniCardLifted,
+                        !isLifted && pressStyle(pressed, 0.97),
                       ]}
                       onPressIn={(evt) => {
                         if (!canMoveWorkspaces || draggingRef.current) return;
@@ -590,7 +616,7 @@ export const OverviewScreen = memo(function OverviewScreen({
                       }}
                     >
                       <View style={styles.miniCardTop}>
-                        <View style={[styles.dot, { backgroundColor: dotCol }]} />
+                        <PulseDot color={dotCol} size={8} active={isLive} />
                         <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
@@ -642,9 +668,10 @@ export const OverviewScreen = memo(function OverviewScreen({
 
                 {/* + New Column Slot at the end of every workspace row */}
                 <Pressable
-                  style={[
+                  style={({ pressed }) => [
                     styles.addSlot,
                     { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
+                    pressStyle(pressed, 0.95),
                   ]}
                   onPress={() => {
                     if (draggingRef.current) return;

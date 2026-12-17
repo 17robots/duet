@@ -11,15 +11,18 @@ import * as ImagePicker from "expo-image-picker";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Animated,
   Dimensions,
   Image,
   Keyboard,
   KeyboardAvoidingView,
+  LayoutAnimation,
   Linking,
   Modal,
   PanResponder,
   Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -56,6 +59,7 @@ import {
   type MobileThreadInfoSubagentItem,
 } from "./ThreadInfoModal";
 import { useTheme } from "./theme";
+import { pressStyle, PulseDot, SheetModal, SkeletonThread, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
   isT3SyncedRun,
@@ -104,6 +108,9 @@ interface ThreadScreenProps {
   onDragDrawerEnd?: (open: boolean) => void;
   drawerWidth?: number;
   scrollLocked?: boolean;
+  hydratingThread?: boolean;
+  drawerBadgeCount?: number;
+  drawerBadgeTone?: "warn" | "err" | "accent";
   onStartNewThread: (payload: {
     workspace: string;
     workflow?: string;
@@ -611,13 +618,13 @@ const TurnRow = memo(function TurnRow({
       {(acts.length > 0 || stepRunning) && (
         <View style={styles.activityWrap}>
           <Pressable
-            style={styles.activityToggle}
+            style={({ pressed }) => [styles.activityToggle, pressStyle(pressed, 0.98)]}
             onPress={() => onToggleExpand(step.step_id)}
           >
             {stepRunning && (
-              <ActivityIndicator size="small" color={theme.textMuted} style={{ transform: [{ scale: 0.7 }] }} />
+              <PulseDot color={theme.accent} size={7} active style={{ marginRight: 2 }} />
             )}
-            <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
+            <Text style={[styles.activityLabel, { color: stepRunning ? theme.accent : theme.textMuted }]}>
               {stepRunning
                 ? `Working${dur ? ` for ${dur}` : ""}…`
                 : `Worked${dur ? ` for ${dur}` : ""}`}
@@ -1079,6 +1086,9 @@ export function ThreadScreen({
   onDragDrawerEnd,
   drawerWidth = 300,
   scrollLocked = false,
+  hydratingThread = false,
+  drawerBadgeCount = 0,
+  drawerBadgeTone = "warn",
   onStartNewThread,
   onStartSideChat,
   onClearDraftParent,
@@ -1229,6 +1239,12 @@ export function ThreadScreen({
   const composerSelRef = useRef(0);
   const isNearBottomRef = useRef(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const jumpAnim = useRef(new Animated.Value(0)).current;
+  const peekAnim = useRef(new Animated.Value(0)).current;
+  const stripScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const colPillLayoutsRef = useRef<Record<string, { x: number; width: number }>>({});
   const [visibleTurnCount, setVisibleTurnCount] = useState(12);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [androidKbPad, setAndroidKbPad] = useState(0);
@@ -1368,25 +1384,41 @@ export function ThreadScreen({
     }),
   ).current;
 
-  // Right-edge vertical Workspace Rail gesture (swipe up/down anytime with thumb)
-  const railPan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_evt, gs) => Math.abs(gs.dy) > 10,
-      onPanResponderRelease: (_evt, gs) => {
-        if (gs.dy < -24) {
-          void Haptics.selectionAsync();
-          onGlideWsRef.current(1);
-        } else if (gs.dy > 24) {
-          void Haptics.selectionAsync();
-          onGlideWsRef.current(-1);
-        } else {
-          void Haptics.selectionAsync();
-          onOpenOverviewRef.current();
-        }
-      },
-    }),
-  ).current;
+  // Smooth spring animation for Jump-to-Bottom pill
+  useEffect(() => {
+    Animated.spring(jumpAnim, {
+      toValue: showJumpBottom ? 1 : 0,
+      useNativeDriver: true,
+      damping: 22,
+      stiffness: 340,
+      mass: 0.6,
+    }).start();
+  }, [showJumpBottom, jumpAnim]);
+
+  // Smooth spring pop for horizontal Swipe Neighbor Peek pill
+  useEffect(() => {
+    Animated.spring(peekAnim, {
+      toValue: swipePeek ? 1 : 0,
+      useNativeDriver: true,
+      damping: 22,
+      stiffness: 360,
+      mass: 0.55,
+    }).start();
+  }, [Boolean(swipePeek), peekAnim]);
+
+  // Auto-center active thread pill inside horizontal workspace column strip
+  useEffect(() => {
+    const curId = detail?.run?.id;
+    if (!curId || wsColumns.length <= 1) return;
+    const t = setTimeout(() => {
+      const layout = colPillLayoutsRef.current[curId];
+      if (!layout) return;
+      const winW = Dimensions.get("window").width;
+      const targetX = Math.max(0, layout.x + layout.width / 2 - winW / 2);
+      stripScrollRef.current?.scrollTo({ x: targetX, animated: true });
+    }, 45);
+    return () => clearTimeout(t);
+  }, [detail?.run?.id, wsColumns.length]);
 
   const toggleRaceProvider = (id: string) => {
     setRaceProviders((prev) => {
@@ -2041,6 +2073,8 @@ export function ThreadScreen({
   }, []);
 
   const handleToggleExpandStep = useCallback((stepId: string) => {
+    void Haptics.selectionAsync();
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
   }, []);
 
@@ -2236,21 +2270,35 @@ export function ThreadScreen({
             void Haptics.selectionAsync();
             onOpenDrawer();
           }}
-          style={styles.backBtn}
+          style={({ pressed }) => [styles.backBtn, pressStyle(pressed, 0.92)]}
           hitSlop={10}
         >
           <Text style={[styles.drawerGlyph, { color: theme.text }]}>≡</Text>
+          {drawerBadgeCount > 0 && (
+            <View style={styles.drawerAlertBadge} pointerEvents="none">
+              <PulseDot
+                color={
+                  drawerBadgeTone === "err"
+                    ? theme.err
+                    : drawerBadgeTone === "warn"
+                      ? theme.warn
+                      : theme.accent
+                }
+                size={7}
+                active={drawerBadgeTone !== "accent"}
+              />
+            </View>
+          )}
         </Pressable>
         <View style={styles.headerMid}>
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
             {title}
           </Text>
           <View style={styles.headerMetaRow}>
-            <View
-              style={[
-                styles.syncDot,
-                { backgroundColor: connected ? theme.ok : theme.warn },
-              ]}
+            <PulseDot
+              color={isRunning ? theme.accent : connected ? theme.ok : theme.warn}
+              size={6}
+              active={isRunning || !connected}
             />
             <Text style={[styles.headerWs, { color: theme.textMuted }]} numberOfLines={1}>
               {run
@@ -2258,12 +2306,16 @@ export function ThreadScreen({
                     run.workflow_name && run.workflow_name !== "quick" && run.workflow_name !== "imported"
                       ? ` · ⑂ ${run.workflow_name}`
                       : ""
-                  }`
+                  }${isRunning ? " · Live" : ""}`
                 : host.name}
             </Text>
             {sourceLabel ? (
               <Pressable
-                style={[styles.syncPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                style={({ pressed }) => [
+                  styles.syncPill,
+                  { borderColor: theme.border, backgroundColor: theme.bgCard },
+                  pressStyle(pressed, 0.95),
+                ]}
                 onPress={() => void handleSync()}
               >
                 <View style={[styles.syncDot, { backgroundColor: isRunning ? theme.warn : theme.ok }]} />
@@ -2278,24 +2330,29 @@ export function ThreadScreen({
         <View style={styles.headerRight}>
           {run && (
             <Pressable
-              style={[
+              style={({ pressed }) => [
                 styles.hdrInfoPill,
                 {
                   borderColor: hasLiveSubagents ? theme.accent : theme.border,
                   backgroundColor: theme.bgCard,
                 },
+                pressStyle(pressed, 0.94),
               ]}
               hitSlop={6}
               onPress={() => openThreadInfoSheet(null)}
             >
               {hasLiveSubagents && (
-                <View style={[styles.syncDot, { backgroundColor: theme.accent }]} />
+                <PulseDot color={theme.accent} size={6} active />
               )}
               <Text style={[styles.hdrInfoTxt, { color: theme.textSoft }]}>Info</Text>
             </Pressable>
           )}
           <Pressable
-            style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+            style={({ pressed }) => [
+              styles.hdrIconBtn,
+              { borderColor: theme.border, backgroundColor: theme.bgCard },
+              pressStyle(pressed, 0.92),
+            ]}
             hitSlop={6}
             onPress={() => {
               void Haptics.selectionAsync();
@@ -2310,7 +2367,11 @@ export function ThreadScreen({
           </Pressable>
           {run && (
             <Pressable
-              style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              style={({ pressed }) => [
+                styles.hdrIconBtn,
+                { borderColor: theme.border, backgroundColor: theme.bgCard },
+                pressStyle(pressed, 0.92),
+              ]}
               hitSlop={6}
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -2321,7 +2382,11 @@ export function ThreadScreen({
             </Pressable>
           )}
           <Pressable
-            style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+            style={({ pressed }) => [
+              styles.hdrIconBtn,
+              { borderColor: theme.border, backgroundColor: theme.bgCard },
+              pressStyle(pressed, 0.92),
+            ]}
             hitSlop={6}
             onPress={() => {
               void Haptics.selectionAsync();
@@ -2341,7 +2406,7 @@ export function ThreadScreen({
           </Pressable>
           {run && (
             <Pressable
-              style={styles.moreBtn}
+              style={({ pressed }) => [styles.moreBtn, pressStyle(pressed, 0.9)]}
               hitSlop={8}
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -2354,18 +2419,23 @@ export function ThreadScreen({
         </View>
       </View>
 
-      {/* Horizontal Workspace Column Strip (when workspace has active columns) */}
+      {/* Live Thinking / Streaming Progress Shimmer */}
+      {isRunning && <ThinkingBar color={theme.accent} trackColor={theme.border} />}
+
+      {/* Horizontal Workspace Column Strip (auto-centers active thread pill) */}
       {wsColumns.length > 1 && (
         <View style={[styles.stripColBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
           <ScrollView
+            ref={stripScrollRef}
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.stripColContent}
           >
             {wsColumns.map((colRun) => {
               const active = run?.id === colRun.id;
+              const colLive = colRun.status === "running" || colRun.status === "waiting_approval";
               const colDot =
-                colRun.status === "running" || colRun.status === "waiting_approval"
+                colLive
                   ? theme.warn
                   : colRun.status === "failed"
                     ? theme.err
@@ -2377,17 +2447,22 @@ export function ThreadScreen({
               return (
                 <Pressable
                   key={colRun.id}
-                  style={[
+                  onLayout={(e) => {
+                    const { x, width } = e.nativeEvent.layout;
+                    colPillLayoutsRef.current[colRun.id] = { x, width };
+                  }}
+                  style={({ pressed }) => [
                     styles.stripColPill,
                     { borderColor: active ? theme.accent : theme.border },
                     active && { backgroundColor: theme.accentBg },
+                    pressStyle(pressed, 0.95),
                   ]}
                   onPress={() => {
                     void Haptics.selectionAsync();
                     onSelectColumn(colRun);
                   }}
                 >
-                  <View style={[styles.syncDot, { backgroundColor: colDot }]} />
+                  <PulseDot color={colDot} size={6} active={colLive} />
                   <Text
                     style={[
                       styles.stripColTxt,
@@ -2401,7 +2476,11 @@ export function ThreadScreen({
               );
             })}
             <Pressable
-              style={[styles.stripColAdd, { borderColor: theme.border }]}
+              style={({ pressed }) => [
+                styles.stripColAdd,
+                { borderColor: theme.border },
+                pressStyle(pressed, 0.92),
+              ]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 onNewChat();
@@ -2493,9 +2572,11 @@ export function ThreadScreen({
         </Pressable>
       ) : null}
 
-      {/* Blank New Chat Canvas OR Live Conversation Stream (with 1:1 horizontal swipe & Jump-to-Bottom) */}
+      {/* Blank New Chat Canvas OR Hydrating Skeleton OR Live Conversation Stream */}
       <View style={styles.streamStage} {...edgePan.panHandlers}>
-      {!detail || !run ? (
+      {hydratingThread && (!detail || !run) ? (
+        <SkeletonThread />
+      ) : !detail || !run ? (
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={styles.blankContent}
@@ -2615,6 +2696,19 @@ export function ThreadScreen({
         scrollEventThrottle={48}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
+        refreshControl={
+          <RefreshControl
+            refreshing={pullRefreshing}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+            onRefresh={() => {
+              void Haptics.selectionAsync();
+              setPullRefreshing(true);
+              onRefresh();
+              setTimeout(() => setPullRefreshing(false), 650);
+            }}
+          />
+        }
         onScroll={(e) => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
           const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
@@ -2937,36 +3031,72 @@ export function ThreadScreen({
       </ScrollView>
       )}
 
-      {/* Floating Jump-to-Bottom Button (centered cleanly above composer, clear of workspace rail) */}
-      {Boolean(detail && run) && showJumpBottom && (
-        <Pressable
+      {/* Floating Jump-to-Bottom Button (smooth spring slide+fade) */}
+      {Boolean(detail && run) && (
+        <Animated.View
+          pointerEvents={showJumpBottom ? "auto" : "none"}
           style={[
-            styles.jumpBottomBtn,
+            styles.jumpBottomWrap,
             {
-              backgroundColor: theme.bgElevated,
-              borderColor: theme.borderStrong,
+              opacity: jumpAnim,
+              transform: [
+                {
+                  translateY: jumpAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [16, 0],
+                  }),
+                },
+                {
+                  scale: jumpAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.88, 1],
+                  }),
+                },
+              ],
             },
           ]}
-          hitSlop={10}
-          onPress={() => {
-            void Haptics.selectionAsync();
-            isNearBottomRef.current = true;
-            setShowJumpBottom(false);
-            scrollRef.current?.scrollToEnd({ animated: true });
-          }}
         >
-          <Text style={[styles.jumpBottomArrow, { color: theme.accent }]}>↓</Text>
-          <Text style={[styles.jumpBottomTxt, { color: theme.text }]}>Latest</Text>
-        </Pressable>
+          <Pressable
+            style={({ pressed }) => [
+              styles.jumpBottomBtn,
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.borderStrong,
+              },
+              pressStyle(pressed, 0.94),
+            ]}
+            hitSlop={10}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              isNearBottomRef.current = true;
+              setShowJumpBottom(false);
+              scrollRef.current?.scrollToEnd({ animated: true });
+            }}
+          >
+            <Text style={[styles.jumpBottomArrow, { color: theme.accent }]}>↓</Text>
+            <Text style={[styles.jumpBottomTxt, { color: theme.text }]}>Latest</Text>
+          </Pressable>
+        </Animated.View>
       )}
 
-      {/* Live Swipe Neighbor Peek Pill */}
+      {/* Live Swipe Neighbor Peek Pill (spring pop-in) */}
       {swipePeek && (
-        <View
+        <Animated.View
           pointerEvents="none"
           style={[
             styles.swipePeekWrap,
             swipePeek.dir > 0 ? styles.swipePeekRight : styles.swipePeekLeft,
+            {
+              opacity: peekAnim,
+              transform: [
+                {
+                  scale: peekAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [0.88, 1],
+                  }),
+                },
+              ],
+            },
           ]}
         >
           <View
@@ -2988,7 +3118,7 @@ export function ThreadScreen({
               {swipePeek.dir < 0 ? `‹ ${swipePeek.label}` : `${swipePeek.label} ›`}
             </Text>
           </View>
-        </View>
+        </Animated.View>
       )}
       </View>
 
@@ -3076,33 +3206,13 @@ export function ThreadScreen({
       })()}
 
       {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
-      {/* Subtle Right-Edge Vertical Workspace Rail (swipe up/down to change workspace, tap for Overview) */}
-      {workspaces.length > 1 && (
-        <View style={styles.wsRailWrap} {...railPan.panHandlers}>
-          {workspaces.map((ws) => {
-            const on = ws === activeWorkspace;
-            return (
-              <View
-                key={ws}
-                style={[
-                  styles.wsRailDot,
-                  {
-                    backgroundColor: on ? theme.accent : theme.borderStrong,
-                    height: on ? 18 : 6,
-                  },
-                ]}
-              />
-            );
-          })}
-        </View>
-      )}
       <View
         style={[
           styles.composerOuter,
           {
             borderTopColor: theme.border,
             backgroundColor: theme.bg,
-            paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 10),
+            paddingBottom: keyboardVisible ? 6 : Math.max(insets.bottom, 10),
           },
         ]}
       >
@@ -3267,20 +3377,32 @@ export function ThreadScreen({
           )}
 
           {recording ? (
-            <View style={[styles.voiceBar, { borderColor: theme.err, backgroundColor: theme.bgCard }]}>
-              <View style={[styles.recDot, { backgroundColor: theme.err }]} />
+            <View style={[styles.voiceBar, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
+              <PulseDot color={theme.err} size={10} active />
               <Text style={[styles.voiceTxt, { color: theme.text }]}>
                 Listening… {recordingSec}s
               </Text>
               <Pressable
-                style={[styles.voiceDoneBtn, { backgroundColor: theme.accent }]}
+                style={({ pressed }) => [
+                  styles.voiceDoneBtn,
+                  { backgroundColor: theme.accent },
+                  pressStyle(pressed, 0.94),
+                ]}
                 onPress={() => void handleToggleVoice()}
               >
                 <Text style={[styles.voiceDoneTxt, { color: theme.accentText }]}>Done</Text>
               </Pressable>
             </View>
           ) : (
-            <View style={[styles.composerBox, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+            <View
+              style={[
+                styles.composerBox,
+                {
+                  borderColor: composerFocused ? theme.accent : theme.borderStrong,
+                  backgroundColor: theme.bgCard,
+                },
+              ]}
+            >
               {draftCodeBlocks.length > 0 && (
                 <View
                   style={[
@@ -3352,6 +3474,8 @@ export function ThreadScreen({
                 }
                 placeholderTextColor={theme.textDim}
                 onChangeText={handleReplyChange}
+                onFocus={() => setComposerFocused(true)}
+                onBlur={() => setComposerFocused(false)}
                 onSelectionChange={(e) => {
                   composerSelRef.current = e.nativeEvent.selection.start;
                 }}
@@ -3466,7 +3590,11 @@ export function ThreadScreen({
                 <View style={styles.composerRight}>
                   {isRunning && run && (
                     <Pressable
-                      style={[styles.composerStopBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+                      style={({ pressed }) => [
+                        styles.composerStopBtn,
+                        { borderColor: theme.err, backgroundColor: theme.errBg },
+                        pressStyle(pressed, 0.93),
+                      ]}
                       hitSlop={6}
                       onPress={() => {
                         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -3477,12 +3605,13 @@ export function ThreadScreen({
                     </Pressable>
                   )}
                   <Pressable
-                    style={[
+                    style={({ pressed }) => [
                       styles.sendBtn,
                       {
                         backgroundColor: theme.accent,
                         opacity: (reply.trim() || attachments.length > 0) && !sending ? 1 : 0.32,
                       },
+                      pressStyle(pressed, 0.9),
                     ]}
                     disabled={(!reply.trim() && attachments.length === 0) || sending}
                     onPress={() => void sendReply()}
@@ -3497,13 +3626,13 @@ export function ThreadScreen({
           )}
       </View>
 
-      {/* Provider, Workflow & Race Arena Picker Sheet */}
-      <Modal visible={pickerOpen} transparent animationType="fade" onRequestClose={() => setPickerOpen(false)}>
-        <Pressable style={styles.sheetBackdrop} onPress={() => setPickerOpen(false)}>
-          <Pressable
-            style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong, padding: 14, gap: 12 }]}
-            onPress={() => {}}
-          >
+      {/* Provider, Workflow & Race Arena Picker Sheet (Swipe-down to dismiss) */}
+      <SheetModal
+        visible={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        sheetStyle={{ paddingHorizontal: 16, gap: 12 }}
+      >
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingBottom: 6 }}>
             <Text style={[styles.promptTitle, { color: theme.text }]}>
               {!run ? "Workflow, Provider & Race" : "Provider"}
             </Text>
@@ -3684,14 +3813,17 @@ export function ThreadScreen({
               </>
             )}
             <Pressable
-              style={[styles.approveBtn, { backgroundColor: theme.accent, alignItems: "center", paddingVertical: 9 }]}
+              style={({ pressed }) => [
+                styles.approveBtn,
+                { backgroundColor: theme.accent, alignItems: "center", paddingVertical: 10 },
+                pressStyle(pressed, 0.96),
+              ]}
               onPress={() => setPickerOpen(false)}
             >
               <Text style={[styles.approveTxt, { color: theme.accentText }]}>Done</Text>
             </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+        </ScrollView>
+      </SheetModal>
 
       {/* In-App HTML Preview Sheet */}
       <Modal visible={!!htmlPreview} transparent animationType="slide" onRequestClose={() => setHtmlPreview(null)}>
@@ -3754,24 +3886,17 @@ export function ThreadScreen({
         </View>
       </Modal>
 
-      {/* Overflow Actions Sheet */}
-      <Modal
+      {/* Overflow Actions Sheet (Swipe-down to dismiss) */}
+      <SheetModal
         visible={menuOpen && Boolean(run)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
+        onClose={() => {
           setMenuOpen(false);
           setMoveWsExpanded(false);
         }}
+        sheetStyle={{ paddingHorizontal: 0, paddingBottom: 16 }}
       >
-        <Pressable
-          style={styles.sheetBackdrop}
-          onPress={() => {
-            setMenuOpen(false);
-            setMoveWsExpanded(false);
-          }}
-        >
-          <View style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
+        <ScrollView showsVerticalScrollIndicator={false}>
+          <View>
             <Pressable
               style={[styles.sheetRow, { borderBottomColor: theme.border }]}
               onPress={() => {
@@ -3977,8 +4102,8 @@ export function ThreadScreen({
               </Pressable>
             )}
           </View>
-        </Pressable>
-      </Modal>
+        </ScrollView>
+      </SheetModal>
 
       {/* Fullscreen Image Lightbox */}
       <Modal visible={Boolean(lightbox)} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
@@ -4041,7 +4166,8 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  backBtn: { width: 28, height: 30, alignItems: "center", justifyContent: "center" },
+  backBtn: { width: 28, height: 30, alignItems: "center", justifyContent: "center", position: "relative" },
+  drawerAlertBadge: { position: "absolute", top: 3, right: 1 },
   backGlyph: { fontSize: 25, lineHeight: 27, fontWeight: "300" },
   headerMid: { flex: 1, minWidth: 0 },
   headerTitle: { fontSize: 14, fontWeight: "500" },
@@ -4080,10 +4206,13 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   loadEarlierTxt: { fontSize: 12, fontWeight: "600" },
-  jumpBottomBtn: {
+  jumpBottomWrap: {
     position: "absolute",
     bottom: 12,
     alignSelf: "center",
+    zIndex: 12,
+  },
+  jumpBottomBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
@@ -4091,7 +4220,6 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 999,
     borderWidth: 1,
-    zIndex: 12,
     shadowColor: "#000",
     shadowOpacity: 0.28,
     shadowRadius: 8,
