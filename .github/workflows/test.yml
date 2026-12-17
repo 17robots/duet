@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 env:
-  DYN_VERSION: 0.1.0-preview.77
-  DCF_VERSION: 0.17.0
+  DYN_VERSION: 0.1.0-preview.78
+  DCF_VERSION: 0.18.0
 
 jobs:
   linux:
