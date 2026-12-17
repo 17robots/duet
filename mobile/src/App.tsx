@@ -6,6 +6,8 @@ import {
   Animated,
   AppState,
   Dimensions,
+  Easing,
+  Keyboard,
   Modal,
   PanResponder,
   Platform,
@@ -91,12 +93,86 @@ function DuetMobileInner() {
   const stageSlideX = useRef(new Animated.Value(0)).current;
   const stageSlideY = useRef(new Animated.Value(0)).current;
   const stageScale = useRef(new Animated.Value(1)).current;
+  const stageOpacity = useRef(new Animated.Value(1)).current;
+  const overviewAnim = useRef(new Animated.Value(0)).current;
   const wsDeckAnim = useRef(new Animated.Value(0)).current;
-  const [pinchVisualActive, setPinchVisualActive] = useState(false);
   const [gesturePreview, setGesturePreview] = useState<{ text: string; ready: boolean } | null>(null);
   const [wsDeckOpen, setWsDeckOpen] = useState(false);
   const [wsDeckHover, setWsDeckHover] = useState<string | null>(null);
   const [wsDeckPinned, setWsDeckPinned] = useState(false);
+  const keyboardOpenRef = useRef(false);
+  const overviewOpenRef = useRef(false);
+  overviewOpenRef.current = overviewOpen;
+
+  useEffect(() => {
+    const s1 = Keyboard.addListener("keyboardDidShow", () => {
+      keyboardOpenRef.current = true;
+    });
+    const s2 = Keyboard.addListener("keyboardDidHide", () => {
+      keyboardOpenRef.current = false;
+    });
+    return () => {
+      s1.remove();
+      s2.remove();
+    };
+  }, []);
+
+  const openOverviewAnimated = useCallback(
+    (fromPinch = false) => {
+      setOverviewOpen(true);
+      overviewAnim.setValue(fromPinch ? 0.18 : 0);
+      Animated.parallel([
+        Animated.timing(stageScale, {
+          toValue: 0.84,
+          duration: 185,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(stageOpacity, {
+          toValue: 0,
+          duration: 165,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+        Animated.spring(overviewAnim, {
+          toValue: 1,
+          useNativeDriver: true,
+          damping: 26,
+          stiffness: 270,
+          mass: 0.72,
+        }),
+      ]).start();
+    },
+    [overviewAnim, stageOpacity, stageScale],
+  );
+
+  const closeOverviewAnimated = useCallback(() => {
+    stageScale.setValue(0.9);
+    stageOpacity.setValue(0.25);
+    Animated.parallel([
+      Animated.timing(overviewAnim, {
+        toValue: 0,
+        duration: 165,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.spring(stageScale, {
+        toValue: 1,
+        useNativeDriver: true,
+        damping: 26,
+        stiffness: 320,
+        mass: 0.65,
+      }),
+      Animated.timing(stageOpacity, {
+        toValue: 1,
+        duration: 155,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      if (finished) setOverviewOpen(false);
+    });
+  }, [overviewAnim, stageOpacity, stageScale]);
 
   const triggerStageSlide = (axis: "x" | "y", fromPx: number) => {
     const val = axis === "x" ? stageSlideX : stageSlideY;
@@ -432,11 +508,10 @@ function DuetMobileInner() {
     }),
   ).current;
 
-  // Tight Multi-Touch Stage Gestures (captures immediately on 2 fingers -> zero scroll bleed):
-  // 1) Pinch-in (zoom out) -> responsive iOS Safari scale-down into Workspace Overview
-  // 2) 2-Finger Hold (~190ms) or 2-Finger Vertical Slide -> Floating Workspace Switcher Deck
-  //    Slide up/down while holding to scrub across all workspaces with haptic ticks, release to switch
-  //    (or lift without sliding after hold to keep the switcher open for 1-tap selection).
+  // Tight Stage Gestures (1-Finger Hold Workspace Switcher + 60fps Pinch-to-Overview):
+  // 1) 1-Finger Hold (~340ms, anywhere on stage outside header/composer) -> pops open Floating Workspace Deck;
+  //    slide that same finger up/down to scrub workspaces with haptic ticks, release to switch (or lift to pin for 1-tap).
+  // 2) 2-Finger Pinch-in (zoom out) -> GPU-driven smooth scale+fade morph into Workspace Overview (zero per-frame re-renders).
   const multiModeRef = useRef<"none" | "pending" | "pinch" | "ws_scrub">("none");
   const multiStartDistRef = useRef<number | null>(null);
   const multiStartMidYRef = useRef<number | null>(null);
@@ -450,7 +525,13 @@ function DuetMobileInner() {
   const multiMovedDuringScrubRef = useRef(false);
   const multiOpenedByHoldRef = useRef(false);
   const multiHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const singleHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const singleHoldStartRef = useRef<{ x: number; y: number } | null>(null);
+  const singlePanCapturedRef = useRef(false);
+  const previewReadyShownRef = useRef<boolean | null>(null);
   const selectWorkspaceDirectRef = useRef<(targetWs: string, dirHint?: -1 | 1) => void>(() => {});
+  const openOverviewRef = useRef<(fromPinch?: boolean) => void>(() => {});
+  openOverviewRef.current = openOverviewAnimated;
   const activeStripWsRef = useRef("home");
   const drawerOpenRef = useRef(false);
   drawerOpenRef.current = drawerOpen;
@@ -462,6 +543,14 @@ function DuetMobileInner() {
       clearTimeout(multiHoldTimerRef.current);
       multiHoldTimerRef.current = null;
     }
+  };
+
+  const clearSingleHoldTimer = () => {
+    if (singleHoldTimerRef.current) {
+      clearTimeout(singleHoldTimerRef.current);
+      singleHoldTimerRef.current = null;
+    }
+    singleHoldStartRef.current = null;
   };
 
   const closeWsDeck = useCallback(() => {
@@ -481,6 +570,7 @@ function DuetMobileInner() {
   const enterWsScrub = (anchorY: number, fromHold: boolean) => {
     if (workspacesRef.current.length < 2) return;
     clearMultiHoldTimer();
+    clearSingleHoldTimer();
     multiModeRef.current = "ws_scrub";
     multiScrubAnchorYRef.current = anchorY;
     multiOpenedByHoldRef.current = fromHold;
@@ -504,6 +594,7 @@ function DuetMobileInner() {
   };
 
   const beginTwoFinger = (touches: ReadonlyArray<{ pageX: number; pageY: number }>) => {
+    clearSingleHoldTimer();
     const t0 = touches[0];
     const t1 = touches[1];
     const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
@@ -517,6 +608,7 @@ function DuetMobileInner() {
     multiDetentRef.current = false;
     multiMovedDuringScrubRef.current = false;
     multiOpenedByHoldRef.current = false;
+    previewReadyShownRef.current = null;
     clearMultiHoldTimer();
     if (workspacesRef.current.length >= 2) {
       multiHoldTimerRef.current = setTimeout(() => {
@@ -529,13 +621,15 @@ function DuetMobileInner() {
 
   const resetMultiTouch = (animateBack: boolean, keepDeckOpen = false) => {
     clearMultiHoldTimer();
+    clearSingleHoldTimer();
+    singlePanCapturedRef.current = false;
     multiModeRef.current = "none";
     multiStartDistRef.current = null;
     multiStartMidYRef.current = null;
     multiLastDistDeltaRef.current = 0;
     multiLastScaleRef.current = 1;
     multiDetentRef.current = false;
-    setPinchVisualActive(false);
+    previewReadyShownRef.current = null;
     setGesturePreview(null);
     if (!keepDeckOpen) {
       closeWsDeck();
@@ -546,25 +640,81 @@ function DuetMobileInner() {
           toValue: 1,
           useNativeDriver: true,
           damping: 26,
-          stiffness: 380,
+          stiffness: 340,
+        }),
+        Animated.timing(stageOpacity, {
+          toValue: 1,
+          duration: 140,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
         }),
         Animated.spring(stageSlideY, {
           toValue: 0,
           useNativeDriver: true,
           damping: 26,
-          stiffness: 380,
+          stiffness: 360,
         }),
       ]).start();
     } else {
       stageScale.setValue(1);
+      stageOpacity.setValue(1);
       stageSlideY.setValue(0);
+    }
+  };
+
+  const handleStageTouchStart = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
+    if (drawerOpenRef.current || overviewOpenRef.current || wsDeckPinnedRef.current || keyboardOpenRef.current) {
+      return;
+    }
+    const touches = evt.nativeEvent.touches;
+    if (!touches || touches.length !== 1) {
+      clearSingleHoldTimer();
+      return;
+    }
+    if (workspacesRef.current.length < 2 || multiModeRef.current !== "none") return;
+    const t = touches[0];
+    const winH = Dimensions.get("window").height;
+    // Keep top header buttons and bottom composer/input area free for normal controls & cursor dragging
+    if (t.pageY < 60 || t.pageY > winH - 120) return;
+    clearSingleHoldTimer();
+    singlePanCapturedRef.current = false;
+    singleHoldStartRef.current = { x: t.pageX, y: t.pageY };
+    const anchorY = t.pageY;
+    singleHoldTimerRef.current = setTimeout(() => {
+      if (singleHoldStartRef.current && multiModeRef.current === "none" && !drawerOpenRef.current && !overviewOpenRef.current) {
+        enterWsScrub(anchorY, true);
+      }
+    }, 340);
+  };
+
+  const handleStageTouchMove = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
+    const start = singleHoldStartRef.current;
+    if (!start) return;
+    const touches = evt.nativeEvent.touches;
+    if (!touches || touches.length !== 1) {
+      clearSingleHoldTimer();
+      return;
+    }
+    if (Math.hypot(touches[0].pageX - start.x, touches[0].pageY - start.y) > 10) {
+      clearSingleHoldTimer();
+    }
+  };
+
+  const handleStageTouchEnd = () => {
+    clearSingleHoldTimer();
+    // If 1-finger hold opened the deck and user lifted without dragging (so PanResponder never captured),
+    // pin the deck open so they can tap any workspace 1-handed.
+    if (multiModeRef.current === "ws_scrub" && !singlePanCapturedRef.current) {
+      wsDeckPinnedRef.current = true;
+      setWsDeckPinned(true);
+      resetMultiTouch(true, true);
     }
   };
 
   const multiTouchPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponderCapture: (evt) => {
-        if (drawerOpenRef.current || wsDeckPinnedRef.current) return false;
+        if (drawerOpenRef.current || overviewOpenRef.current || wsDeckPinnedRef.current) return false;
         const touches = evt.nativeEvent.touches;
         if (touches && touches.length === 2) {
           beginTwoFinger(touches);
@@ -573,7 +723,11 @@ function DuetMobileInner() {
         return false;
       },
       onMoveShouldSetPanResponderCapture: (evt) => {
-        if (drawerOpenRef.current || wsDeckPinnedRef.current) return false;
+        if (drawerOpenRef.current || overviewOpenRef.current || wsDeckPinnedRef.current) return false;
+        if (multiModeRef.current === "ws_scrub") {
+          singlePanCapturedRef.current = true;
+          return true;
+        }
         const touches = evt.nativeEvent.touches;
         if (touches && touches.length === 2) {
           if (multiModeRef.current === "none") {
@@ -586,8 +740,40 @@ function DuetMobileInner() {
       onPanResponderTerminationRequest: () => false,
       onPanResponderMove: (evt) => {
         const touches = evt.nativeEvent.touches;
-        // Freeze last valid 2-finger measurement when 1 finger lifts slightly before the other
-        if (!touches || touches.length < 2) return;
+        if (!touches || touches.length === 0) return;
+
+        // 1-finger or 2-finger Workspace Switcher scrubbing
+        if (multiModeRef.current === "ws_scrub") {
+          const midY =
+            touches.length >= 2
+              ? (touches[0].pageY + touches[1].pageY) / 2
+              : touches[0].pageY;
+          const scrubDy = midY - multiScrubAnchorYRef.current;
+          const visualDy = Math.max(-34, Math.min(34, scrubDy * 0.24));
+          stageSlideY.setValue(visualDy);
+          const list = workspacesRef.current;
+          if (list.length >= 2) {
+            const rawSteps =
+              Math.abs(scrubDy) < 18
+                ? 0
+                : Math.sign(scrubDy) * Math.floor((Math.abs(scrubDy) - 18) / 36 + 1);
+            const nextIdx = Math.max(
+              0,
+              Math.min(list.length - 1, multiStartWsIdxRef.current + rawSteps),
+            );
+            const nextWs = list[nextIdx] || list[0];
+            if (nextWs !== multiHoverWsRef.current) {
+              multiHoverWsRef.current = nextWs;
+              multiMovedDuringScrubRef.current = true;
+              setWsDeckHover(nextWs);
+              void Haptics.selectionAsync();
+            }
+          }
+          return;
+        }
+
+        // Pinch / pending 2-finger detection: freeze last value if 1 finger lifts first
+        if (touches.length < 2) return;
         const t0 = touches[0];
         const t1 = touches[1];
         const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
@@ -601,57 +787,42 @@ function DuetMobileInner() {
         const midDy = midY - multiStartMidYRef.current;
 
         if (multiModeRef.current === "pending") {
-          if (dd <= -12 && Math.abs(dd) > Math.abs(midDy) * 0.72) {
+          if (dd <= -10 && Math.abs(dd) > Math.abs(midDy) * 0.72) {
             clearMultiHoldTimer();
             multiModeRef.current = "pinch";
-            setPinchVisualActive(true);
+            previewReadyShownRef.current = false;
+            setGesturePreview({ text: "Pinch in for Overview", ready: false });
           } else if (
             workspacesRef.current.length >= 2 &&
             Math.abs(midDy) >= 16 &&
             Math.abs(dd) < Math.abs(midDy) * 0.68
           ) {
             enterWsScrub(multiStartMidYRef.current, false);
+            return;
           }
         }
 
         if (multiModeRef.current === "pinch") {
-          const sc = Math.max(0.68, Math.min(1, 1 + dd / 170));
+          // Smooth rubber-banded scale curve driven 100% on GPU native driver (zero React re-renders per frame)
+          const progress = Math.max(0, Math.min(1, -dd / 155));
+          const easedScale = 1 - 0.28 * (1 - Math.pow(1 - progress, 1.45));
           multiLastDistDeltaRef.current = dd;
-          multiLastScaleRef.current = sc;
-          stageScale.setValue(sc);
-          const ready = dd <= -30 || sc <= 0.82;
+          multiLastScaleRef.current = easedScale;
+          stageScale.setValue(easedScale);
+          stageOpacity.setValue(1 - progress * 0.18);
+          const ready = dd <= -30 || easedScale <= 0.85;
           if (ready && !multiDetentRef.current) {
             multiDetentRef.current = true;
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
           } else if (!ready) {
             multiDetentRef.current = false;
           }
-          setGesturePreview({
-            text: ready ? "Release for Overview" : "Pinch in for Overview",
-            ready,
-          });
-        } else if (multiModeRef.current === "ws_scrub") {
-          const scrubDy = midY - multiScrubAnchorYRef.current;
-          const visualDy = Math.max(-34, Math.min(34, scrubDy * 0.24));
-          stageSlideY.setValue(visualDy);
-          const list = workspacesRef.current;
-          if (list.length >= 2) {
-            // 20px deadzone around start so holding steady never jitters, then 38px per workspace row
-            const rawSteps =
-              Math.abs(scrubDy) < 20
-                ? 0
-                : Math.sign(scrubDy) * Math.floor((Math.abs(scrubDy) - 20) / 38 + 1);
-            const nextIdx = Math.max(
-              0,
-              Math.min(list.length - 1, multiStartWsIdxRef.current + rawSteps),
-            );
-            const nextWs = list[nextIdx] || list[0];
-            if (nextWs !== multiHoverWsRef.current) {
-              multiHoverWsRef.current = nextWs;
-              multiMovedDuringScrubRef.current = true;
-              setWsDeckHover(nextWs);
-              void Haptics.selectionAsync();
-            }
+          if (previewReadyShownRef.current !== ready) {
+            previewReadyShownRef.current = ready;
+            setGesturePreview({
+              text: ready ? "Release for Overview" : "Pinch in for Overview",
+              ready,
+            });
           }
         }
       },
@@ -663,22 +834,16 @@ function DuetMobileInner() {
         const fromHold = multiOpenedByHoldRef.current;
         const movedScrub = multiMovedDuringScrubRef.current;
 
-        if (mode === "pinch" && (dd <= -28 || sc <= 0.84)) {
+        if (mode === "pinch" && (dd <= -26 || sc <= 0.86)) {
           clearMultiHoldTimer();
+          clearSingleHoldTimer();
           multiModeRef.current = "none";
           multiStartDistRef.current = null;
           multiStartMidYRef.current = null;
+          previewReadyShownRef.current = null;
           setGesturePreview(null);
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          Animated.timing(stageScale, {
-            toValue: 0.68,
-            duration: 85,
-            useNativeDriver: true,
-          }).start(() => {
-            setPinchVisualActive(false);
-            stageScale.setValue(1);
-            setOverviewOpen(true);
-          });
+          openOverviewRef.current(true);
           return;
         }
 
@@ -693,7 +858,6 @@ function DuetMobileInner() {
             return;
           }
           if (fromHold && !movedScrub) {
-            // User held 2 fingers steady and released -> keep the workspace deck open for 1-tap pick
             wsDeckPinnedRef.current = true;
             setWsDeckPinned(true);
             resetMultiTouch(true, true);
@@ -2012,46 +2176,28 @@ function DuetMobileInner() {
   return (
     <SafeAreaView
       style={[styles.safe, { backgroundColor: theme.bg }]}
-      edges={overviewOpen || activeTool ? ["top", "bottom"] : ["top"]}
+      edges={activeTool ? ["top", "bottom"] : ["top"]}
     >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Main Stage: Workspace Overview OR Active Tool Overlay OR Chat-First Primary View */}
-      {overviewOpen ? (
-        <OverviewScreen
-          workspaces={workspaces}
-          runs={runs}
-          activeRunId={openRunId}
-          refreshing={refreshing}
-          onRefresh={() => {
-            setRefreshing(true);
-            void fetchHostData(activeHost).finally(() => setRefreshing(false));
-          }}
-          onSelectRun={(run) => {
-            setOverviewOpen(false);
-            void openThread(run);
-          }}
-          onNewInWorkspace={(ws) => {
-            setOverviewOpen(false);
-            startBlankChat(ws);
-          }}
-          onOpenToolForWorkspace={(ws, tool) => {
-            setSelectedWsFilter(ws);
-            setOverviewOpen(false);
-            setActiveTool(tool);
-          }}
-          onMoveRunToWorkspace={moveRunToWorkspace}
-          onClose={() => setOverviewOpen(false)}
-        />
-      ) : activeTool ? (
-        <View style={[styles.safe, { backgroundColor: "#000" }]} {...multiTouchPan.panHandlers}>
+      {/* Main Stage (stays mounted underneath Overview for silky 60fps cross-zoom) */}
+      <View
+        style={[styles.safe, { backgroundColor: "#000" }]}
+        onTouchStart={handleStageTouchStart}
+        onTouchMove={handleStageTouchMove}
+        onTouchEnd={handleStageTouchEnd}
+        onTouchCancel={handleStageTouchEnd}
+        {...multiTouchPan.panHandlers}
+      >
+      {activeTool ? (
         <Animated.View
           style={[
             styles.safe,
             {
               backgroundColor: theme.bg,
-              borderRadius: pinchVisualActive ? 22 : 0,
-              overflow: pinchVisualActive ? "hidden" : "visible",
+              borderRadius: 16,
+              overflow: "hidden",
+              opacity: stageOpacity,
               transform: [{ translateY: stageSlideY }, { scale: stageScale }],
             },
           ]}
@@ -2148,16 +2294,15 @@ function DuetMobileInner() {
             )}
           </View>
         </Animated.View>
-        </View>
       ) : (
-        <View style={[styles.safe, { backgroundColor: "#000" }]} {...multiTouchPan.panHandlers}>
         <Animated.View
           style={[
             styles.safe,
             {
               backgroundColor: theme.bg,
-              borderRadius: pinchVisualActive ? 22 : 0,
-              overflow: pinchVisualActive ? "hidden" : "visible",
+              borderRadius: 16,
+              overflow: "hidden",
+              opacity: stageOpacity,
               transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageScale }],
             },
           ]}
@@ -2195,7 +2340,7 @@ function DuetMobileInner() {
           onVerifyRace={(gid) => void handleVerifyRace(gid)}
           onAdoptRaceWinner={(gid, wid) => void handleAdoptRaceWinner(gid, wid)}
           onOpenDrawer={openDrawer}
-          onOpenOverview={() => setOverviewOpen(true)}
+          onOpenOverview={() => openOverviewAnimated(false)}
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
           onOpenDiff={() => setActiveTool("diff")}
@@ -2220,7 +2365,57 @@ function DuetMobileInner() {
           onOpenFile={openFileFromThread}
         />
         </Animated.View>
-        </View>
+      )}
+      </View>
+
+      {/* Smooth Cross-Zoom Workspace Overview Overlay */}
+      {overviewOpen && (
+        <Animated.View
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              zIndex: 25,
+              backgroundColor: theme.bg,
+              opacity: overviewAnim,
+              transform: [
+                {
+                  scale: overviewAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [1.08, 1],
+                  }),
+                },
+              ],
+            },
+          ]}
+        >
+          <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+            <OverviewScreen
+              workspaces={workspaces}
+              runs={runs}
+              activeRunId={openRunId}
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                void fetchHostData(activeHost).finally(() => setRefreshing(false));
+              }}
+              onSelectRun={(run) => {
+                void openThread(run);
+                closeOverviewAnimated();
+              }}
+              onNewInWorkspace={(ws) => {
+                startBlankChat(ws);
+                closeOverviewAnimated();
+              }}
+              onOpenToolForWorkspace={(ws, tool) => {
+                setSelectedWsFilter(ws);
+                setActiveTool(tool);
+                closeOverviewAnimated();
+              }}
+              onMoveRunToWorkspace={moveRunToWorkspace}
+              onClose={closeOverviewAnimated}
+            />
+          </SafeAreaView>
+        </Animated.View>
       )}
 
       {/* 2-Finger Hold / Scrub Floating Workspace Switcher Deck */}
@@ -2333,7 +2528,7 @@ function DuetMobileInner() {
               })}
             </ScrollView>
             <Text style={{ fontSize: 10.5, color: theme.textDim, textAlign: "center", paddingTop: 2 }}>
-              {wsDeckPinned ? "Tap outside to cancel" : "Hold steady & lift to pin · Slide to switch"}
+              {wsDeckPinned ? "Tap outside to cancel" : "Slide finger ↑↓ to pick · Release to switch"}
             </Text>
           </Animated.View>
         </View>
@@ -3117,7 +3312,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                setOverviewOpen(true);
+                openOverviewAnimated(false);
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>

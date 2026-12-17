@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Animated,
+  Easing,
   PanResponder,
   Pressable,
   RefreshControl,
@@ -323,7 +324,8 @@ export function OverviewScreen({
             );
             const dd = Math.max(0, d - pinchOutStartRef.current);
             pinchOutDeltaRef.current = dd;
-            const sc = Math.min(1.16, 1 + dd / 210);
+            const p = Math.min(1, dd / 140);
+            const sc = 1 + 0.14 * (1 - Math.pow(1 - p, 1.45));
             overviewScale.setValue(sc);
             if (dd >= 28 && !pinchOutDetentRef.current) {
               pinchOutDetentRef.current = true;
@@ -346,8 +348,9 @@ export function OverviewScreen({
           pinchOutDetentRef.current = false;
           if (shouldZoomIn) {
             Animated.timing(overviewScale, {
-              toValue: 1.14,
-              duration: 80,
+              toValue: 1.06,
+              duration: 70,
+              easing: Easing.out(Easing.cubic),
               useNativeDriver: true,
             }).start(() => {
               overviewScale.setValue(1);
@@ -358,7 +361,7 @@ export function OverviewScreen({
               toValue: 1,
               useNativeDriver: true,
               damping: 26,
-              stiffness: 380,
+              stiffness: 340,
             }).start();
           }
           return;
