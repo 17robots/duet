@@ -132,15 +132,28 @@ interface ThreadScreenProps {
 interface ParsedAttachment {
   name: string;
   url: string;
+  path?: string;
+}
+
+function uploadUrlFromSavedPath(p: string): string {
+  const m = p.match(/\.duet\/uploads\/([^/\s\]]+)$/);
+  return m ? `/api/uploads/${encodeURIComponent(m[1])}` : "";
 }
 
 function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
   const images: ParsedAttachment[] = [];
   let cleaned = (raw || "")
-    .replace(/\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
+    .replace(/!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
       images.push({ name: name.trim(), url: url.trim() });
       return "";
     })
+    .replace(/\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]/g, (_m, name: string, savedPath: string) => {
+      const p = savedPath.trim();
+      const url = uploadUrlFromSavedPath(p);
+      if (url) images.push({ name: name.trim(), url, path: p });
+      return "";
+    })
+    .replace(/\[Attached file "([^"]+)" \([^)]+\) saved at:\s*([^\]]+)\]/g, "")
     .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, "")
     .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
     // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
@@ -1655,7 +1668,13 @@ export function ThreadScreen({
   const sendReply = async () => {
     const text = reply.trim();
     if ((!text && attachments.length === 0) || sending) return;
-    const attLines = attachments.map((a) => `[Attached image: ${a.name}](${a.url})`).join("\n");
+    const attLines = attachments
+      .map((a) =>
+        a.path
+          ? `[Attached image "${a.name}" saved at: ${a.path}]`
+          : `[Attached image: ${a.name}](${a.url})`,
+      )
+      .join("\n");
     const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setReply("");
@@ -1775,7 +1794,10 @@ export function ThreadScreen({
       }
       const uploaded = await duetApi.uploadImage(host, fname, b64);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setAttachments((prev) => [...prev, { name: uploaded.name || fname, url: uploaded.url }]);
+      setAttachments((prev) => [
+        ...prev,
+        { name: uploaded.name || fname, url: uploaded.url, path: uploaded.path || undefined },
+      ]);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : "Upload failed");
     } finally {

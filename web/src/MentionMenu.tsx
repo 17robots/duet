@@ -286,6 +286,17 @@ export function parseUserMessage(raw: string): ParsedUserMessage {
       continue;
     }
 
+    // 2b. Mobile / markdown attached image marker: [Attached image: name](/api/uploads/...)
+    const mdImgMatch = rest.match(/^!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)\s*/i);
+    if (mdImgMatch) {
+      const name = mdImgMatch[1].trim();
+      const rawUrl = mdImgMatch[2].trim();
+      const url = rawUrl.startsWith("/") || /^https?:\/\//i.test(rawUrl) ? rawUrl : uploadUrlFromPath(rawUrl);
+      attachments.push({ kind: "image", name, path: rawUrl, url });
+      rest = rest.slice(mdImgMatch[0].length);
+      continue;
+    }
+
     // 3. Attached file marker: [Attached file "name" (12KB) saved at: path]
     const attMatch = rest.match(/^\[Attached file "([^"]+)" \(([^)]+)\) saved at:\s*([^\]]+)\]\s*/);
     if (attMatch) {
@@ -294,6 +305,17 @@ export function parseUserMessage(raw: string): ParsedUserMessage {
       const p = attMatch[3].trim();
       attachments.push({ kind: "attachment", name, size, path: p, url: uploadUrlFromPath(p) });
       rest = rest.slice(attMatch[0].length);
+      continue;
+    }
+
+    // 3b. Mobile / markdown attached file marker: [Attached file: name](/api/uploads/...)
+    const mdAttMatch = rest.match(/^\[Attached file:\s*([^\]]+)\]\(([^)]+)\)\s*/i);
+    if (mdAttMatch) {
+      const name = mdAttMatch[1].trim();
+      const rawUrl = mdAttMatch[2].trim();
+      const url = rawUrl.startsWith("/") || /^https?:\/\//i.test(rawUrl) ? rawUrl : uploadUrlFromPath(rawUrl);
+      attachments.push({ kind: "attachment", name, size: "", path: rawUrl, url });
+      rest = rest.slice(mdAttMatch[0].length);
       continue;
     }
 
@@ -355,6 +377,22 @@ export function parseUserMessage(raw: string): ParsedUserMessage {
 
     break;
   }
+
+  // Also extract any inline mobile/desktop image attachment markers embedded later in the message
+  rest = rest
+    .replace(/!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, rawName: string, rawUrl: string) => {
+      const name = rawName.trim();
+      const u = rawUrl.trim();
+      const url = u.startsWith("/") || /^https?:\/\//i.test(u) ? u : uploadUrlFromPath(u);
+      attachments.push({ kind: "image", name, path: u, url });
+      return "";
+    })
+    .replace(/\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]/g, (_m, name: string, rawPath: string) => {
+      const p = rawPath.trim();
+      attachments.push({ kind: "image", name, path: p, url: uploadUrlFromPath(p) });
+      return "";
+    })
+    .replace(/\n{3,}/g, "\n\n");
 
   return {
     text: rest.trim(),

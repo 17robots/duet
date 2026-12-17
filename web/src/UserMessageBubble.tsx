@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
+import { resolveAssetUrl } from "./api";
 import { IconBookmark, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
 import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
@@ -119,7 +120,7 @@ export function UserMessageBubble(props: {
                           title={`${img.name} — Click to zoom`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (img.url) props.onOpenImage?.(img.url, img.name);
+                            if (img.url) props.onOpenImage?.(resolveAssetUrl(img.url), img.name);
                           }}
                         >
                           <Show
@@ -128,7 +129,7 @@ export function UserMessageBubble(props: {
                           >
                             <img
                               class="msg-att-thumb"
-                              src={toThumbUploadUrl(img.url, 640)}
+                              src={resolveAssetUrl(toThumbUploadUrl(img.url, 640))}
                               alt={img.name}
                               loading="eager"
                               decoding="async"
