@@ -451,11 +451,36 @@ interface HtmlRenderCardItem {
   url: string;
 }
 
+function isMobileToolApprovalPrompt(p: RunPromptRecord): boolean {
+  const title = (p.title || "").trim();
+  if (/^(?:dangerous|approve)\s/i.test(title)) return true;
+  const spec = p.spec_json || "";
+  return (
+    spec.includes('"id":"decision"') &&
+    (spec.includes('"Allow once"') || spec.includes('"Deny"'))
+  );
+}
+
+function summarizeMobileApproval(p: RunPromptRecord): { badge: string; tone: "ok" | "err" | "muted" } {
+  if (p.status === "dismissed") return { badge: "Skipped", tone: "muted" };
+  try {
+    const parsed = JSON.parse(p.response_json || "{}") as { answers?: Record<string, unknown> };
+    const dec = parsed?.answers?.decision;
+    if (typeof dec === "string" && dec.trim()) {
+      const low = dec.toLowerCase();
+      const tone = low.includes("deny") || low.includes("reject") || low.includes("block") ? "err" : "ok";
+      return { badge: dec.trim(), tone };
+    }
+  } catch {}
+  return { badge: "Resolved", tone: "ok" };
+}
+
 interface TurnRowProps {
   runId: string;
   step: StepRecord;
   fallbackPrompt: string;
   acts: EventRecord[];
+  approvals: RunPromptRecord[];
   htmlRenders: HtmlRenderCardItem[];
   prs: PrReference[];
   expanded: boolean;
@@ -482,6 +507,7 @@ const TurnRow = memo(function TurnRow({
   step,
   fallbackPrompt,
   acts,
+  approvals,
   htmlRenders,
   prs,
   expanded,
@@ -614,8 +640,8 @@ const TurnRow = memo(function TurnRow({
         </View>
       )}
 
-      {/* Collapsible Thinking / Tool Drawer */}
-      {(acts.length > 0 || stepRunning) && (
+      {/* Collapsible Thinking / Tool Drawer (includes resolved tool approvals when expanded) */}
+      {(acts.length > 0 || approvals.length > 0 || stepRunning) && (
         <View style={styles.activityWrap}>
           <Pressable
             style={({ pressed }) => [styles.activityToggle, pressStyle(pressed, 0.98)]}
@@ -628,7 +654,11 @@ const TurnRow = memo(function TurnRow({
               {stepRunning
                 ? `Working${dur ? ` for ${dur}` : ""}…`
                 : `Worked${dur ? ` for ${dur}` : ""}`}
-              {acts.length > 0 ? ` · ${acts.length} steps` : ""} {expanded ? "▾" : "›"}
+              {acts.length > 0 ? ` · ${acts.length} steps` : ""}
+              {approvals.length > 0
+                ? ` · ${approvals.length} ${approvals.length === 1 ? "approval" : "approvals"}`
+                : ""}{" "}
+              {expanded ? "▾" : "›"}
             </Text>
           </Pressable>
 
@@ -647,6 +677,47 @@ const TurnRow = memo(function TurnRow({
                   {ev.text.trim()}
                 </Text>
               ))}
+              {expanded &&
+                approvals.map((prm) => {
+                  const { badge, tone } = summarizeMobileApproval(prm);
+                  const badgeCol =
+                    tone === "err" ? theme.err : tone === "muted" ? theme.textMuted : theme.ok;
+                  return (
+                    <View
+                      key={`apr-${prm.id}`}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingVertical: 2,
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 3,
+                          backgroundColor: badgeCol,
+                        }}
+                      />
+                      <Text
+                        style={[styles.activityLine, { color: theme.textSoft, flex: 1 }]}
+                        numberOfLines={2}
+                      >
+                        {(prm.description || prm.title || "Tool approval").trim()}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: "600",
+                          color: badgeCol,
+                        }}
+                      >
+                        {badge}
+                      </Text>
+                    </View>
+                  );
+                })}
             </View>
           )}
         </View>
@@ -2242,7 +2313,48 @@ export function ThreadScreen({
   );
 
   const EMPTY_ACTS = useMemo<EventRecord[]>(() => [], []);
+  const EMPTY_APPROVALS = useMemo<RunPromptRecord[]>(() => [], []);
   const EMPTY_HTML_RENDERS = useMemo<HtmlRenderCardItem[]>(() => [], []);
+
+  const resolvedApprovalsByStep = useMemo(() => {
+    const byStep: Record<string, RunPromptRecord[]> = {};
+    const stepList = detail?.steps ?? [];
+    if (stepList.length === 0) return byStep;
+    const stepIds = new Set(stepList.map((s) => s.step_id));
+    const resolved = (detail?.prompts ?? []).filter(
+      (p) => p.status && p.status !== "pending" && isMobileToolApprovalPrompt(p),
+    );
+    for (const p of resolved) {
+      let targetId = p.step_id && stepIds.has(p.step_id) ? p.step_id : "";
+      if (!targetId) {
+        const ts = p.created_at || p.answered_at || 0;
+        if (ts > 0) {
+          for (let i = stepList.length - 1; i >= 0; i--) {
+            const s = stepList[i];
+            const start = s.started_at || 0;
+            const end = s.finished_at || Number.MAX_SAFE_INTEGER;
+            if (start > 0 && ts >= start - 2000 && ts <= end + 2000) {
+              targetId = s.step_id;
+              break;
+            }
+          }
+          if (!targetId) {
+            for (let i = stepList.length - 1; i >= 0; i--) {
+              const start = stepList[i].started_at || 0;
+              if (start > 0 && start <= ts) {
+                targetId = stepList[i].step_id;
+                break;
+              }
+            }
+          }
+        }
+        if (!targetId) targetId = stepList[stepList.length - 1].step_id;
+      }
+      if (!byStep[targetId]) byStep[targetId] = [];
+      byStep[targetId].push(p);
+    }
+    return byStep;
+  }, [detail?.prompts, detail?.steps]);
 
   return (
     <View
@@ -2754,6 +2866,7 @@ export function ThreadScreen({
                     step={step}
                     fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
                     acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
+                    approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
                     htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
                     prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
                     expanded={Boolean(expandedSteps[step.step_id])}
@@ -3003,9 +3116,9 @@ export function ThreadScreen({
           );
         })()}
 
-        {/* Interactive Multi-Type Prompt Cards (pending prompts only so historical ones don't pile up at bottom) */}
+        {/* Interactive Multi-Type Prompt Cards (pending non-tool prompts; tool approvals use sticky banner above composer) */}
         {(detail.prompts ?? [])
-          .filter((prm) => prm.status === "pending")
+          .filter((prm) => prm.status === "pending" && !isMobileToolApprovalPrompt(prm))
           .map((prm) => (
           <MobilePromptCard
             key={prm.id}

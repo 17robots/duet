@@ -1710,21 +1710,67 @@ export function ThreadPane(props: ThreadPaneProps) {
     return out;
   });
 
+  const isToolApprovalPrompt = (p: RunPromptRecord): boolean => {
+    const title = (p.title || "").trim();
+    if (/^(?:dangerous|approve)\s/i.test(title)) return true;
+    const spec = p.spec_json || "";
+    return (
+      spec.includes('"id":"decision"') &&
+      (spec.includes('"Allow once"') || spec.includes('"Deny"'))
+    );
+  };
+
   const promptsByStep = createMemo(() => {
     const all = (props.detail.prompts ?? []).filter((p) => p.status && p.status !== "pending");
-    const stepIds = new Set(steps().map((s) => s.step_id));
+    const stepList = steps();
+    const stepIds = new Set(stepList.map((s) => s.step_id));
     const byStep = new Map<string, RunPromptRecord[]>();
     const orphans: RunPromptRecord[] = [];
+    const approvalsByStep = new Map<string, RunPromptRecord[]>();
+    const orphanApprovals: RunPromptRecord[] = [];
+
+    const resolveStepId = (p: RunPromptRecord): string | null => {
+      if (p.step_id && stepIds.has(p.step_id)) return p.step_id;
+      if (stepList.length === 0) return null;
+      const ts = p.created_at || p.answered_at || 0;
+      if (ts > 0) {
+        // Prefer step whose [started_at, finished_at] window contains ts
+        for (let i = stepList.length - 1; i >= 0; i--) {
+          const s = stepList[i];
+          const start = s.started_at || 0;
+          const end = s.finished_at || Number.MAX_SAFE_INTEGER;
+          if (start > 0 && ts >= start - 2000 && ts <= end + 2000) {
+            return s.step_id;
+          }
+        }
+        // Fallback: latest step that started before ts
+        for (let i = stepList.length - 1; i >= 0; i--) {
+          const start = stepList[i].started_at || 0;
+          if (start > 0 && start <= ts) return stepList[i].step_id;
+        }
+      }
+      return stepList[stepList.length - 1].step_id;
+    };
+
     for (const p of all) {
-      if (p.step_id && stepIds.has(p.step_id)) {
-        const list = byStep.get(p.step_id) ?? [];
+      const targetStepId = resolveStepId(p);
+      if (isToolApprovalPrompt(p)) {
+        if (targetStepId) {
+          const list = approvalsByStep.get(targetStepId) ?? [];
+          list.push(p);
+          approvalsByStep.set(targetStepId, list);
+        } else {
+          orphanApprovals.push(p);
+        }
+      } else if (targetStepId) {
+        const list = byStep.get(targetStepId) ?? [];
         list.push(p);
-        byStep.set(p.step_id, list);
+        byStep.set(targetStepId, list);
       } else {
         orphans.push(p);
       }
     }
-    return { byStep, orphans };
+    return { byStep, orphans, approvalsByStep, orphanApprovals };
   });
 
   const primaryTag = createMemo(() => {
@@ -4305,6 +4351,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().status !== "running"}>
                     <ActivityWindow
                       events={stepEvs()}
+                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? []}
                       running={false}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
@@ -4632,6 +4679,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().status === "running"}>
                     <ActivityWindow
                       events={stepEvs()}
+                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? []}
                       running={true}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
@@ -4779,6 +4827,13 @@ export function ThreadPane(props: ThreadPaneProps) {
                 </For>
               </div>
             </Loading>
+          </Show>
+          <Show when={promptsByStep().orphanApprovals.length > 0}>
+            <ActivityWindow
+              events={[]}
+              approvals={promptsByStep().orphanApprovals}
+              running={false}
+            />
           </Show>
           <Show when={promptsByStep().orphans.length > 0}>
             <Loading fallback={null}>

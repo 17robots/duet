@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconChevronDown, IconTerminal } from "./icons";
-import type { EventRecord } from "./types";
+import type { EventRecord, RunPromptRecord } from "./types";
 
 export type ToolVisibilityMode = "all" | "hide_ok" | "zen";
 
@@ -28,13 +28,37 @@ export function setSavedToolVisibility(mode: ToolVisibilityMode): void {
 
 interface TimelineEntry {
   key: string;
-  category: "thought" | "command" | "tool";
+  category: "thought" | "command" | "tool" | "approval";
   text: string;
   summary: string;
   ts: number;
   failed: boolean;
   exitCode: number | null;
   mcpServer: string;
+  approvalTitle?: string;
+  approvalBadge?: string;
+  approvalTone?: "ok" | "err" | "muted";
+}
+
+function summarizeApprovalPrompt(p: RunPromptRecord): {
+  badge: string;
+  tone: "ok" | "err" | "muted";
+} {
+  if (p.status === "dismissed") {
+    return { badge: "Skipped", tone: "muted" };
+  }
+  let choice = "";
+  try {
+    const parsed = JSON.parse(p.response_json || "{}") as { answers?: Record<string, unknown> };
+    const dec = parsed?.answers?.decision;
+    if (typeof dec === "string") choice = dec.trim();
+  } catch {}
+  if (!choice) return { badge: "Resolved", tone: "ok" };
+  const low = choice.toLowerCase();
+  if (low.includes("deny") || low.includes("reject") || low.includes("block")) {
+    return { badge: choice, tone: "err" };
+  }
+  return { badge: choice, tone: "ok" };
 }
 
 function parseEntryMeta(category: TimelineEntry["category"], text: string): {
@@ -71,7 +95,7 @@ function parseEntryMeta(category: TimelineEntry["category"], text: string): {
   return { summary, failed, exitCode, mcpServer };
 }
 
-function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
+function normalizeTimeline(events: EventRecord[], approvals?: RunPromptRecord[]): TimelineEntry[] {
   const out: TimelineEntry[] = [];
   for (const ev of events) {
     const isCommand =
@@ -107,6 +131,39 @@ function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
       mcpServer: meta.mcpServer,
     });
   }
+
+  if (approvals && approvals.length > 0) {
+    for (const p of approvals) {
+      const { badge, tone } = summarizeApprovalPrompt(p);
+      const rawDesc = (p.description || "").trim();
+      const firstLine = (rawDesc.split("\n")[0] || p.title || "Tool approval").trim();
+      const summary = firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
+      out.push({
+        key: `prm-${p.id}`,
+        category: "approval",
+        text: rawDesc || p.title || "Tool approval",
+        summary,
+        ts: p.created_at || p.answered_at || 0,
+        failed: tone === "err",
+        exitCode: null,
+        mcpServer: "",
+        approvalTitle: (p.title || "Tool approval").trim(),
+        approvalBadge: badge,
+        approvalTone: tone,
+      });
+    }
+    // Keep chronological order when timestamps are present
+    const hasTs = out.some((e) => e.ts > 0);
+    if (hasTs) {
+      out.sort((a, b) => {
+        if (a.ts === b.ts) return 0;
+        if (a.ts === 0) return 1;
+        if (b.ts === 0) return -1;
+        return a.ts - b.ts;
+      });
+    }
+  }
+
   return out;
 }
 
@@ -137,6 +194,7 @@ const VISIBILITY_OPTIONS: Array<{ id: ToolVisibilityMode; label: string; title: 
 
 export interface ActivityWindowProps {
   events: EventRecord[];
+  approvals?: RunPromptRecord[];
   running?: boolean;
   startedAt?: number;
   finishedAt?: number;
@@ -151,7 +209,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const [expanded, setExpanded] = createSignal(Boolean(props.defaultOpen));
   const [userToggled, setUserToggled] = createSignal(false);
   const [taller, setTaller] = createSignal(false);
-  const [filter, setFilter] = createSignal<"all" | "thought" | "command">("all");
+  const [filter, setFilter] = createSignal<"all" | "thought" | "command" | "approval">("all");
   const [localVis, setLocalVis] = createSignal<ToolVisibilityMode>(getSavedToolVisibility());
   const [expandedRowKeys, setExpandedRowKeys] = createSignal<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = createSignal("");
@@ -198,11 +256,17 @@ export function ActivityWindow(props: ActivityWindowProps) {
     },
   );
 
-  const items = createMemo(() => normalizeTimeline(props.events), {
+  const items = createMemo(() => normalizeTimeline(props.events, props.approvals), {
     equals: (a, b) => {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) {
-        if (a[i].category !== b[i].category || a[i].text !== b[i].text) return false;
+        if (
+          a[i].category !== b[i].category ||
+          a[i].text !== b[i].text ||
+          a[i].approvalBadge !== b[i].approvalBadge
+        ) {
+          return false;
+        }
       }
       return true;
     },
@@ -211,6 +275,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const thoughtCount = createMemo(() => items().filter((i) => i.category === "thought").length);
   const cmdCount = createMemo(() => items().filter((i) => i.category === "command").length);
   const toolCount = createMemo(() => items().filter((i) => i.category === "tool").length);
+  const approvalCount = createMemo(() => items().filter((i) => i.category === "approval").length);
   const failedCount = createMemo(() => items().filter((i) => i.failed).length);
 
   const visibilityFilteredItems = createMemo(() => {
@@ -230,6 +295,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
     const f = filter();
     if (f === "all") return base;
     if (f === "thought") return base.filter((i) => i.category === "thought");
+    if (f === "approval") return base.filter((i) => i.category === "approval");
     return base.filter((i) => i.category === "command" || i.category === "tool");
   });
 
@@ -264,6 +330,9 @@ export function ActivityWindow(props: ActivityWindowProps) {
     }
     if (toolCount() > 0) {
       actions.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
+    }
+    if (approvalCount() > 0) {
+      actions.push(`${approvalCount()} ${approvalCount() === 1 ? "approval" : "approvals"}`);
     }
     if (actions.length > 0) {
       return `${head} · ${actions.join(", ")}`;
@@ -416,6 +485,15 @@ export function ActivityWindow(props: ActivityWindowProps) {
                     Commands &amp; tools ({cmdCount() + toolCount()})
                   </button>
                 </Show>
+                <Show when={approvalCount() > 0}>
+                  <button
+                    type="button"
+                    class={`t3-fbtn ${filter() === "approval" ? "active" : ""}`}
+                    onClick={() => setFilter("approval")}
+                  >
+                    Approvals ({approvalCount()})
+                  </button>
+                </Show>
               </div>
               <div class="t3-think-actions" style="display:inline-flex;align-items:center;gap:4px;">
                 <div
@@ -489,7 +567,19 @@ export function ActivityWindow(props: ActivityWindowProps) {
                                 fallback={
                                   <span
                                     class="t3-step-dot"
-                                    style={item().failed ? "background:var(--err);" : undefined}
+                                    style={
+                                      item().category === "approval"
+                                        ? `background:${
+                                            item().approvalTone === "err"
+                                              ? "var(--err)"
+                                              : item().approvalTone === "muted"
+                                                ? "var(--text-dim)"
+                                                : "var(--ok)"
+                                          };`
+                                        : item().failed
+                                          ? "background:var(--err);"
+                                          : undefined
+                                    }
                                   />
                                 }
                               >
@@ -507,8 +597,16 @@ export function ActivityWindow(props: ActivityWindowProps) {
                                 </span>
                               </Show>
 
+                              <Show when={item().category === "approval" && item().approvalTitle}>
+                                <span
+                                  style="font-size:10.5px;font-weight:600;color:var(--text-soft);flex-shrink:0;"
+                                >
+                                  {item().approvalTitle}
+                                </span>
+                              </Show>
+
                               <Show
-                                when={item().category === "command"}
+                                when={item().category === "command" || item().category === "approval"}
                                 fallback={
                                   <span class="t3-step-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                                     {item().summary}
@@ -518,6 +616,26 @@ export function ActivityWindow(props: ActivityWindowProps) {
                                 <code class="t3-cmd-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                                   {item().summary}
                                 </code>
+                              </Show>
+
+                              <Show when={item().category === "approval" && item().approvalBadge}>
+                                <span
+                                  style={`font-size:10px;padding:0 6px;border-radius:999px;font-weight:600;flex-shrink:0;background:${
+                                    item().approvalTone === "err"
+                                      ? "rgba(251,113,133,0.16)"
+                                      : item().approvalTone === "muted"
+                                        ? "rgba(148,163,184,0.16)"
+                                        : "rgba(52,211,153,0.14)"
+                                  };color:${
+                                    item().approvalTone === "err"
+                                      ? "var(--err)"
+                                      : item().approvalTone === "muted"
+                                        ? "var(--text-muted)"
+                                        : "var(--ok)"
+                                  };`}
+                                >
+                                  {item().approvalBadge}
+                                </span>
                               </Show>
 
                               <Show when={item().exitCode !== null}>
