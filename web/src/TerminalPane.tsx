@@ -1,6 +1,8 @@
-import { Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { ITheme, Terminal } from "@xterm/xterm";
+import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { api, resolveStreamUrl } from "./api";
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconSearch } from "./icons";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 
@@ -155,6 +157,8 @@ function readXtermTheme(): ITheme {
 let xtermLoader: Promise<{
   Terminal: typeof import("@xterm/xterm").Terminal;
   FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+  WebLinksAddon: typeof import("@xterm/addon-web-links").WebLinksAddon;
+  SearchAddon: typeof import("@xterm/addon-search").SearchAddon;
 }> | null = null;
 
 function loadXterm() {
@@ -162,8 +166,15 @@ function loadXterm() {
     xtermLoader = Promise.all([
       import("@xterm/xterm"),
       import("@xterm/addon-fit"),
+      import("@xterm/addon-web-links"),
+      import("@xterm/addon-search"),
       import("@xterm/xterm/css/xterm.css"),
-    ]).then(([xt, fit]) => ({ Terminal: xt.Terminal, FitAddon: fit.FitAddon }));
+    ]).then(([xt, fit, webLinks, search]) => ({
+      Terminal: xt.Terminal,
+      FitAddon: fit.FitAddon,
+      WebLinksAddon: webLinks.WebLinksAddon,
+      SearchAddon: search.SearchAddon,
+    }));
   }
   return xtermLoader;
 }
@@ -174,6 +185,301 @@ const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   wide: "⅔",
   full: "1",
 };
+
+const SEARCH_DECORATIONS: NonNullable<ISearchOptions["decorations"]> = {
+  matchBackground: "#3b4252",
+  matchBorder: "#60a5fa",
+  matchOverviewRuler: "#60a5fa",
+  activeMatchBackground: "#f59e0b",
+  activeMatchBorder: "#fef08a",
+  activeMatchColorOverviewRuler: "#f59e0b",
+};
+
+interface TerminalSplitItem {
+  info: TerminalInfo;
+  isPrimary: boolean;
+  exited: boolean;
+}
+
+interface TerminalSlotHandle {
+  term: Terminal | null;
+  search: SearchAddon | null;
+  focus: () => void;
+  clear: () => void;
+  selectAll: () => void;
+  scrollToBottom: () => void;
+  getSelection: () => string;
+  extractExcerpt: () => string;
+  sendInput: (data: string) => void;
+  findNext: (query: string, opts: ISearchOptions) => boolean;
+  findPrevious: (query: string, opts: ISearchOptions) => boolean;
+  clearSearch: () => void;
+}
+
+function shouldConfirmTerminalClose(): boolean {
+  try {
+    return localStorage.getItem("duet.confirm.closeTerminal") !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function shortShellName(shell: string): string {
+  const parts = (shell || "").split("/");
+  return parts[parts.length - 1] || "shell";
+}
+
+function formatTerminalExcerpt(term: Terminal): string {
+  const buf = term.buffer.active;
+  const sel = term.getSelection().trim();
+  if (sel) {
+    const pos = term.getSelectionPosition();
+    if (pos) {
+      const startLine = Math.min(pos.start.y, pos.end.y) + 1;
+      const endLine = Math.max(pos.start.y, pos.end.y) + 1;
+      const range = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+      return `[Terminal excerpt ${range}]\n\`\`\`\n${sel}\n\`\`\``;
+    }
+    return `[Terminal excerpt]\n\`\`\`\n${sel}\n\`\`\``;
+  }
+
+  const indexed: { ln: number; text: string }[] = [];
+  for (let i = 0; i < buf.length; i++) {
+    const ln = buf.getLine(i);
+    const txt = ln ? ln.translateToString(true) : "";
+    if (txt.trim().length > 0) {
+      indexed.push({ ln: i + 1, text: txt });
+    }
+  }
+  const tail = indexed.slice(-40);
+  if (tail.length === 0) return "";
+  const firstLn = tail[0].ln;
+  const lastLn = tail[tail.length - 1].ln;
+  const range = firstLn === lastLn ? `L${firstLn}` : `L${firstLn}-L${lastLn}`;
+  return `[Terminal excerpt ${range}]\n\`\`\`\n${tail.map((x) => x.text).join("\n")}\n\`\`\``;
+}
+
+function TerminalSlot(props: {
+  split: TerminalSplitItem;
+  active: boolean;
+  multiSplit: boolean;
+  overviewMode: boolean;
+  paneFocused: boolean;
+  onActivate: () => void;
+  onExited: () => void;
+  onRequestCloseSplit?: () => void;
+  onRegister: (id: string, handle: TerminalSlotHandle | null) => void;
+  onSearchResults: (id: string, idx: number, count: number) => void;
+  onOpenContextMenu: (id: string, x: number, y: number) => void;
+}) {
+  let hostRef: HTMLDivElement | undefined;
+  let termInstance: Terminal | null = null;
+  let searchInstance: SearchAddon | null = null;
+
+  createEffect(
+    () => props.split.info.id,
+    (termId) => {
+      if (!hostRef) return;
+      let disposed = false;
+      let cleanupFn: (() => void) | null = null;
+
+      void loadXterm().then(
+        ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks, SearchAddon: XSearch }) => {
+          if (disposed || !hostRef) return;
+          const term = new XTerm({
+            cursorBlink: !props.overviewMode,
+            fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
+            fontSize: 13,
+            lineHeight: 1.0,
+            letterSpacing: 0,
+            customGlyphs: true,
+            scrollback: 3000,
+            allowProposedApi: true,
+            theme: readXtermTheme(),
+          });
+          const fit = new XFit();
+          const webLinks = new XWebLinks((_event, uri) => {
+            window.open(uri, "_blank", "noopener,noreferrer");
+          });
+          const search = new XSearch({ highlightLimit: 1000 });
+
+          term.loadAddon(fit);
+          term.loadAddon(webLinks);
+          term.loadAddon(search);
+          term.open(hostRef);
+
+          termInstance = term;
+          searchInstance = search;
+
+          const searchDisp = search.onDidChangeResults((ev) => {
+            props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
+          });
+
+          const handle: TerminalSlotHandle = {
+            get term() {
+              return termInstance;
+            },
+            get search() {
+              return searchInstance;
+            },
+            focus: () => termInstance?.focus(),
+            clear: () => termInstance?.clear(),
+            selectAll: () => termInstance?.selectAll(),
+            scrollToBottom: () => termInstance?.scrollToBottom(),
+            getSelection: () => termInstance?.getSelection() ?? "",
+            extractExcerpt: () => (termInstance ? formatTerminalExcerpt(termInstance) : ""),
+            sendInput: (data: string) => {
+              if (!props.split.exited && data) {
+                void api.terminalInput(termId, data).catch(() => {});
+              }
+            },
+            findNext: (query: string, opts: ISearchOptions) => {
+              if (!searchInstance || !query) return false;
+              return searchInstance.findNext(query, {
+                ...opts,
+                decorations: SEARCH_DECORATIONS,
+              });
+            },
+            findPrevious: (query: string, opts: ISearchOptions) => {
+              if (!searchInstance || !query) return false;
+              return searchInstance.findPrevious(query, {
+                ...opts,
+                decorations: SEARCH_DECORATIONS,
+              });
+            },
+            clearSearch: () => {
+              try {
+                searchInstance?.clearDecorations();
+              } catch {}
+            },
+          };
+          props.onRegister(termId, handle);
+
+          const themeObs = new MutationObserver(() => {
+            term.options.theme = readXtermTheme();
+          });
+          themeObs.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ["data-theme", "data-accent"],
+          });
+
+          const syncSize = () => {
+            if (props.overviewMode) return;
+            try {
+              fit.fit();
+              if (term.cols > 0 && term.rows > 0) {
+                void api.terminalResize(termId, term.cols, term.rows).catch(() => {});
+              }
+            } catch {
+              // Ignore layout race
+            }
+          };
+          requestAnimationFrame(syncSize);
+          setTimeout(syncSize, 120);
+
+          // Let Alt+... and Mod+K / Mod+O workspace shortcuts pass through to window
+          term.attachCustomKeyEventHandler((ev) => {
+            if (ev.altKey && !ev.metaKey) return false;
+            if (
+              (ev.metaKey || ev.ctrlKey) &&
+              (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "o")
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+          const dataDisp = term.onData((data) => {
+            if (props.overviewMode || props.split.exited) return;
+            void api.terminalInput(termId, data).catch(() => {});
+          });
+
+          const ro = new ResizeObserver(() => {
+            syncSize();
+          });
+          ro.observe(hostRef);
+
+          const es = new EventSource(
+            resolveStreamUrl(`/api/terminals/${encodeURIComponent(termId)}/stream`),
+          );
+          es.addEventListener("data", (msg) => {
+            try {
+              const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
+              if (parsed.data) term.write(parsed.data);
+            } catch {
+              // Ignore malformed chunk
+            }
+          });
+          es.addEventListener("exit", () => {
+            props.onExited();
+            es.close();
+          });
+
+          if (props.paneFocused && props.active && !props.overviewMode) {
+            setTimeout(() => term.focus(), 60);
+          }
+
+          cleanupFn = () => {
+            props.onRegister(termId, null);
+            searchDisp.dispose();
+            themeObs.disconnect();
+            ro.disconnect();
+            dataDisp.dispose();
+            es.close();
+            term.dispose();
+            termInstance = null;
+            searchInstance = null;
+          };
+        },
+      );
+
+      return () => {
+        disposed = true;
+        cleanupFn?.();
+      };
+    },
+  );
+
+  return (
+    <div
+      style={`position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;background:var(--surface);${props.multiSplit && props.active ? "outline:1px solid var(--focus-border);outline-offset:-1px;" : ""}`}
+      onMouseDown={() => {
+        props.onActivate();
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        props.onActivate();
+        props.onOpenContextMenu(props.split.info.id, e.clientX, e.clientY);
+      }}
+    >
+      <Show when={props.multiSplit}>
+        <div style="display:flex;align-items:center;gap:6px;padding:2px 8px;height:22px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11px;color:var(--text-muted);flex-shrink:0;">
+          <span class={props.split.exited ? "t-dot" : "t-dot ok"} />
+          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            {shortShellName(props.split.info.shell)} · {props.split.info.cwd}
+          </span>
+          <span class="spacer" />
+          <Show when={!props.split.isPrimary && props.onRequestCloseSplit}>
+            <button
+              type="button"
+              class="mini-btn"
+              title="Close split"
+              style="height:16px;padding:0 5px;font-size:11px;line-height:1;"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onRequestCloseSplit?.();
+              }}
+            >
+              ×
+            </button>
+          </Show>
+        </div>
+      </Show>
+      <div ref={hostRef} class="term-host" style="flex:1;min-height:0;" />
+    </div>
+  );
+}
 
 export interface TerminalPaneProps {
   info: TerminalInfo;
@@ -196,180 +502,230 @@ export interface TerminalPaneProps {
 }
 
 export function TerminalPane(props: TerminalPaneProps) {
-  const [exited, setExited] = createSignal(props.info.exited);
+  const [splits, setSplits] = createSignal<TerminalSplitItem[]>([
+    { info: props.info, isPrimary: true, exited: props.info.exited },
+  ]);
+  const [activeSplitId, setActiveSplitId] = createSignal<string>(props.info.id);
+  const [splitDir, setSplitDir] = createSignal<"right" | "down">("right");
+  const [splitting, setSplitting] = createSignal(false);
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
-  const [findMatches, setFindMatches] = createSignal<number[]>([]);
-  const [findIdx, setFindIdx] = createSignal(0);
-  let hostRef: HTMLDivElement | undefined;
+  const [caseSensitive, setCaseSensitive] = createSignal(false);
+  const [useRegex, setUseRegex] = createSignal(false);
+  const [findIdx, setFindIdx] = createSignal(-1);
+  const [findCount, setFindCount] = createSignal(0);
+  const [ctxMenu, setCtxMenu] = createSignal<ContextMenuState | null>(null);
+  const [confirmClose, setConfirmClose] = createSignal<null | { target: "pane" } | { target: "split"; splitId: string }>(null);
+
   let findInputRef: HTMLInputElement | undefined;
-  let termInstance: Terminal | null = null;
+  const handles = new Map<string, TerminalSlotHandle>();
 
-  const extractBufferLines = (): string[] => {
-    const term = termInstance;
-    if (!term) return [];
-    const buf = term.buffer.active;
-    const out: string[] = [];
-    for (let i = 0; i < buf.length; i++) {
-      const ln = buf.getLine(i);
-      out.push(ln ? ln.translateToString(true) : "");
-    }
-    return out;
-  };
+  const primarySplit = createMemo(
+    () => splits().find((s) => s.isPrimary) ?? splits()[0],
+  );
+  const anyRunning = createMemo(() => splits().some((s) => !s.exited));
+  const exited = createMemo(() => Boolean(primarySplit()?.exited));
 
-  const runTerminalSearch = (raw: string) => {
-    setFindQuery(raw);
-    const q = raw.trim().toLowerCase();
-    if (!q || !termInstance) {
-      setFindMatches([]);
-      setFindIdx(0);
-      return;
-    }
-    const lines = extractBufferLines();
-    const hits: number[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().includes(q)) hits.push(i);
-    }
-    setFindMatches(hits);
-    if (hits.length > 0) {
-      const last = hits.length - 1;
-      setFindIdx(last);
-      termInstance.scrollToLine(Math.max(0, hits[last] - 3));
-    } else {
-      setFindIdx(0);
-    }
-  };
+  const getActiveHandle = (): TerminalSlotHandle | undefined =>
+    handles.get(activeSplitId()) ?? handles.get(props.info.id);
 
-  const stepTerminalSearch = (delta: -1 | 1) => {
-    const hits = findMatches();
-    if (hits.length === 0 || !termInstance) return;
-    const next = (findIdx() + delta + hits.length) % hits.length;
-    setFindIdx(next);
-    termInstance.scrollToLine(Math.max(0, hits[next] - 3));
-  };
-
-  const captureForAgent = () => {
-    const term = termInstance;
-    if (!term || !props.onSendToAgent) return;
-    const sel = term.getSelection().trim();
-    if (sel) {
-      props.onSendToAgent(sel);
-      return;
-    }
-    const nonEmpty = extractBufferLines().filter((l) => l.trim().length > 0);
-    const tail = nonEmpty.slice(-40).join("\n").trim();
-    if (tail) props.onSendToAgent(tail);
-  };
-
-  const shellShort = () => {
-    const parts = props.info.shell.split("/");
-    return parts[parts.length - 1] || "shell";
+  const registerHandle = (id: string, handle: TerminalSlotHandle | null) => {
+    if (handle) handles.set(id, handle);
+    else handles.delete(id);
   };
 
   createEffect(
     () => props.info.id,
-    (termId) => {
-      if (!hostRef) return;
-      let disposed = false;
-      let cleanupFn: (() => void) | null = null;
-
-      void loadXterm().then(({ Terminal: XTerm, FitAddon: XFit }) => {
-        if (disposed || !hostRef) return;
-        const term = new XTerm({
-          cursorBlink: !props.overviewMode,
-          fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
-          fontSize: 13,
-          lineHeight: 1.0,
-          letterSpacing: 0,
-          customGlyphs: true,
-          scrollback: 3000,
-          allowProposedApi: false,
-          theme: readXtermTheme(),
-        });
-        const fit = new XFit();
-        term.loadAddon(fit);
-        term.open(hostRef);
-        termInstance = term;
-
-        // Live-sync xterm palette whenever the user switches theme or accent in Settings
-        const themeObs = new MutationObserver(() => {
-          term.options.theme = readXtermTheme();
-        });
-        themeObs.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ["data-theme", "data-accent"],
-        });
-
-        // Defer fit slightly so container layout is settled
-        const syncSize = () => {
-          if (props.overviewMode) return;
-          try {
-            fit.fit();
-            if (term.cols > 0 && term.rows > 0) {
-              void api.terminalResize(termId, term.cols, term.rows).catch(() => {});
-            }
-          } catch {
-            // Ignore layout race
-          }
-        };
-        requestAnimationFrame(syncSize);
-        setTimeout(syncSize, 120);
-
-        // Let Alt+... and Mod+K / Mod+O Niri compositor shortcuts pass through to window!
-        term.attachCustomKeyEventHandler((ev) => {
-          if (ev.altKey && !ev.metaKey) return false;
-          if ((ev.metaKey || ev.ctrlKey) && (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "o")) return false;
-          return true;
-        });
-
-        const dataDisp = term.onData((data) => {
-          if (props.overviewMode || exited()) return;
-          void api.terminalInput(termId, data).catch(() => {});
-        });
-
-        const ro = new ResizeObserver(() => {
-          syncSize();
-        });
-        ro.observe(hostRef);
-
-        // Live SSE stream from native Dyn PTY (automatically replays recent ring buffer!)
-        const es = new EventSource(
-          resolveStreamUrl(`/api/terminals/${encodeURIComponent(termId)}/stream`),
-        );
-        es.addEventListener("data", (msg) => {
-          try {
-            const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
-            if (parsed.data) term.write(parsed.data);
-          } catch {
-            // Ignore malformed chunk
-          }
-        });
-        es.addEventListener("exit", () => {
-          setExited(true);
-          props.onExited();
-          es.close();
-        });
-
-        if (props.focused && !props.overviewMode) {
-          setTimeout(() => term.focus(), 60);
-        }
-
-        cleanupFn = () => {
-          themeObs.disconnect();
-          ro.disconnect();
-          dataDisp.dispose();
-          es.close();
-          term.dispose();
-          termInstance = null;
-        };
+    (newId) => {
+      setSplits((prev) => {
+        const rest = prev.filter((s) => !s.isPrimary);
+        return [{ info: props.info, isPrimary: true, exited: props.info.exited }, ...rest];
       });
-
-      return () => {
-        disposed = true;
-        cleanupFn?.();
-      };
+      setActiveSplitId(newId);
     },
   );
+
+  const searchOpts = (): ISearchOptions => ({
+    caseSensitive: caseSensitive(),
+    regex: useRegex(),
+    incremental: true,
+  });
+
+  const runTerminalSearch = (raw: string, optsOverride?: Partial<ISearchOptions>) => {
+    setFindQuery(raw);
+    const h = getActiveHandle();
+    if (!h) return;
+    if (!raw) {
+      h.clearSearch();
+      setFindIdx(-1);
+      setFindCount(0);
+      return;
+    }
+    const opts: ISearchOptions = { ...searchOpts(), ...(optsOverride ?? {}) };
+    const matched = h.findNext(raw, opts);
+    if (!matched) {
+      setFindIdx(-1);
+      setFindCount(0);
+    }
+  };
+
+  const stepTerminalSearch = (delta: -1 | 1) => {
+    const q = findQuery();
+    const h = getActiveHandle();
+    if (!q || !h) return;
+    const opts: ISearchOptions = {
+      caseSensitive: caseSensitive(),
+      regex: useRegex(),
+      incremental: false,
+    };
+    if (delta > 0) h.findNext(q, opts);
+    else h.findPrevious(q, opts);
+  };
+
+  const closeFindBar = () => {
+    setFindOpen(false);
+    getActiveHandle()?.clearSearch();
+    getActiveHandle()?.focus();
+  };
+
+  const captureForAgent = (splitId?: string) => {
+    if (!props.onSendToAgent) return;
+    const h = (splitId ? handles.get(splitId) : getActiveHandle()) ?? getActiveHandle();
+    if (!h) return;
+    const excerpt = h.extractExcerpt();
+    if (excerpt) props.onSendToAgent(excerpt);
+  };
+
+  const spawnSplit = async (direction: "right" | "down") => {
+    if (splitting() || splits().length >= 4) return;
+    setSplitting(true);
+    try {
+      const info = await api.createTerminal({ cwd: props.info.cwd });
+      setSplitDir(direction);
+      setSplits((prev) => [...prev, { info, isPrimary: false, exited: info.exited }]);
+      setActiveSplitId(info.id);
+    } catch {
+      // Ignore transient terminal spawn error
+    } finally {
+      setSplitting(false);
+    }
+  };
+
+  const finalizeCloseSplit = (splitId: string) => {
+    setConfirmClose(null);
+    void api.closeTerminal(splitId).catch(() => {});
+    setSplits((prev) => prev.filter((s) => s.info.id !== splitId));
+    if (activeSplitId() === splitId) {
+      setActiveSplitId(props.info.id);
+    }
+  };
+
+  const requestCloseSplit = (splitId: string) => {
+    const target = splits().find((s) => s.info.id === splitId);
+    if (!target || target.isPrimary) return;
+    if (!target.exited && shouldConfirmTerminalClose()) {
+      setConfirmClose({ target: "split", splitId });
+      return;
+    }
+    finalizeCloseSplit(splitId);
+  };
+
+  const finalizeClosePane = () => {
+    setConfirmClose(null);
+    for (const s of splits()) {
+      if (!s.isPrimary) {
+        void api.closeTerminal(s.info.id).catch(() => {});
+      }
+    }
+    props.onClosePane();
+  };
+
+  const requestClosePane = () => {
+    if (anyRunning() && shouldConfirmTerminalClose()) {
+      setConfirmClose({ target: "pane" });
+      return;
+    }
+    finalizeClosePane();
+  };
+
+  const openContextMenu = (splitId: string, x: number, y: number) => {
+    const h = handles.get(splitId);
+    if (!h) return;
+    const clampedX = Math.min(x, Math.max(12, window.innerWidth - 220));
+    const clampedY = Math.min(y, Math.max(12, window.innerHeight - 250));
+    const items: ContextMenuItem[] = [];
+
+    if (props.onSendToAgent) {
+      items.push({
+        label: "Add excerpt to chat",
+        hint: "↗",
+        onSelect: () => captureForAgent(splitId),
+      });
+    }
+    items.push({
+      label: "Copy",
+      sep: Boolean(props.onSendToAgent),
+      onSelect: () => {
+        const sel = h.getSelection();
+        if (sel) void navigator.clipboard?.writeText(sel);
+      },
+    });
+    items.push({
+      label: "Paste",
+      onSelect: () => {
+        void navigator.clipboard?.readText().then((txt) => {
+          if (txt) h.sendInput(txt);
+        });
+      },
+    });
+    items.push({
+      label: "Select all",
+      onSelect: () => h.selectAll(),
+    });
+    items.push({
+      label: "Clear",
+      sep: true,
+      onSelect: () => {
+        h.clear();
+        h.focus();
+      },
+    });
+    items.push({
+      label: "Jump to latest",
+      onSelect: () => {
+        h.scrollToBottom();
+        h.focus();
+      },
+    });
+
+    setCtxMenu({
+      x: clampedX,
+      y: clampedY,
+      title: "Terminal",
+      items,
+    });
+  };
+
+  const handleGlobalCloseMenu = () => {
+    if (ctxMenu()) setCtxMenu(null);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("mousedown", handleGlobalCloseMenu);
+    onCleanup(() => window.removeEventListener("mousedown", handleGlobalCloseMenu));
+  }
+
+  const shellShort = () => shortShellName(props.info.shell);
+
+  const gridStyle = createMemo(() => {
+    const count = splits().length;
+    if (count <= 1) return "display:flex;flex:1;min-height:0;width:100%;height:100%;";
+    if (count === 2) {
+      return splitDir() === "down"
+        ? "display:grid;grid-template-rows:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;"
+        : "display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;";
+    }
+    return "display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;";
+  });
 
   return (
     <article
@@ -377,7 +733,7 @@ export function TerminalPane(props: TerminalPaneProps) {
       onMouseDown={() => {
         props.onFocus();
         if (!props.overviewMode && !findOpen()) {
-          setTimeout(() => termInstance?.focus(), 0);
+          setTimeout(() => getActiveHandle()?.focus(), 0);
         }
       }}
       onKeyDown={(e) => {
@@ -389,10 +745,15 @@ export function TerminalPane(props: TerminalPaneProps) {
             findInputRef?.focus();
             findInputRef?.select();
           });
-        } else if (e.key === "Escape" && findOpen()) {
-          e.preventDefault();
-          setFindOpen(false);
-          termInstance?.focus();
+        } else if (e.key === "Escape") {
+          if (ctxMenu()) {
+            setCtxMenu(null);
+          } else if (confirmClose()) {
+            setConfirmClose(null);
+          } else if (findOpen()) {
+            e.preventDefault();
+            closeFindBar();
+          }
         }
       }}
     >
@@ -402,7 +763,10 @@ export function TerminalPane(props: TerminalPaneProps) {
             <span class={exited() ? "t-dot" : "t-dot ok"} />
             <span>{exited() ? "Exited" : "Shell"}</span>
           </span>
-          <span class="tp-title">Terminal · {shellShort()}</span>
+          <span class="tp-title">
+            Terminal · {shellShort()}
+            <Show when={splits().length > 1}> ({splits().length})</Show>
+          </span>
           <span class="tp-tag">{props.info.cwd}</span>
         </div>
 
@@ -423,15 +787,40 @@ export function TerminalPane(props: TerminalPaneProps) {
             </Show>
             <button
               type="button"
+              class="icon-btn"
+              disabled={splitting() || splits().length >= 4}
+              title="Split terminal right (up to 4 panes)"
+              onClick={(e) => {
+                e.stopPropagation();
+                void spawnSplit("right");
+              }}
+            >
+              ◫
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              disabled={splitting() || splits().length >= 4}
+              title="Split terminal down (up to 4 panes)"
+              onClick={(e) => {
+                e.stopPropagation();
+                void spawnSplit("down");
+              }}
+            >
+              ⬓
+            </button>
+            <button
+              type="button"
               class={`icon-btn ${findOpen() ? "active" : ""}`}
               title="Search terminal output (Ctrl+Shift+F)"
               onClick={(e) => {
                 e.stopPropagation();
-                setFindOpen((v) => {
-                  const next = !v;
-                  if (next) requestAnimationFrame(() => findInputRef?.focus());
-                  return next;
-                });
+                if (findOpen()) {
+                  closeFindBar();
+                } else {
+                  setFindOpen(true);
+                  requestAnimationFrame(() => findInputRef?.focus());
+                }
               }}
             >
               <IconSearch size={12} />
@@ -439,11 +828,11 @@ export function TerminalPane(props: TerminalPaneProps) {
             <button
               type="button"
               class="icon-btn"
-              title="Clear terminal"
+              title="Clear active terminal"
               onClick={(e) => {
                 e.stopPropagation();
-                termInstance?.clear();
-                termInstance?.focus();
+                getActiveHandle()?.clear();
+                getActiveHandle()?.focus();
               }}
             >
               ⌫
@@ -527,7 +916,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 title="Close terminal (Alt+W)"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onClosePane();
+                  requestClosePane();
                 }}
               >
                 ×
@@ -536,6 +925,50 @@ export function TerminalPane(props: TerminalPaneProps) {
           </div>
         </Show>
       </header>
+
+      <Show when={confirmClose()}>
+        {(cc) => (
+          <div
+            style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--warn-border);background:var(--warn-soft);font-size:12px;"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <span style="color:var(--warn);font-weight:500;">
+              {cc().target === "pane"
+                ? "Terminal process is still running. Close terminal?"
+                : "Split shell is still running. Close split?"}
+            </span>
+            <span class="spacer" />
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => {
+                try {
+                  localStorage.setItem("duet.confirm.closeTerminal", "false");
+                } catch {}
+                const cur = cc();
+                if (cur.target === "pane") finalizeClosePane();
+                else finalizeCloseSplit(cur.splitId);
+              }}
+            >
+              Don't ask again
+            </button>
+            <button type="button" class="mini-btn" onClick={() => setConfirmClose(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="mini-btn danger-text"
+              onClick={() => {
+                const cur = cc();
+                if (cur.target === "pane") finalizeClosePane();
+                else finalizeCloseSplit(cur.splitId);
+              }}
+            >
+              Close
+            </button>
+          </div>
+        )}
+      </Show>
 
       <Show when={findOpen() && !props.overviewMode}>
         <div class="tp-find-bar term-find-bar" onMouseDown={(e) => e.stopPropagation()}>
@@ -551,37 +984,103 @@ export function TerminalPane(props: TerminalPaneProps) {
                 e.preventDefault();
                 stepTerminalSearch(e.shiftKey ? -1 : 1);
               } else if (e.key === "Escape") {
-                setFindOpen(false);
-                termInstance?.focus();
+                closeFindBar();
               }
             }}
           />
-          <span class="tp-find-count">
-            {findMatches().length > 0 ? `${findIdx() + 1}/${findMatches().length}` : findQuery().trim() ? "0" : ""}
-          </span>
-          <button type="button" class="icon-btn" title="Previous match" onClick={() => stepTerminalSearch(-1)}>
-            ↑
+          <button
+            type="button"
+            class={`icon-btn ${caseSensitive() ? "active" : ""}`}
+            title="Match case"
+            onClick={() => {
+              const next = !caseSensitive();
+              setCaseSensitive(next);
+              if (findQuery()) runTerminalSearch(findQuery(), { caseSensitive: next });
+            }}
+          >
+            Aa
           </button>
-          <button type="button" class="icon-btn" title="Next match" onClick={() => stepTerminalSearch(1)}>
-            ↓
+          <button
+            type="button"
+            class={`icon-btn ${useRegex() ? "active" : ""}`}
+            title="Use regular expression"
+            onClick={() => {
+              const next = !useRegex();
+              setUseRegex(next);
+              if (findQuery()) runTerminalSearch(findQuery(), { regex: next });
+            }}
+          >
+            .*
+          </button>
+          <span class="tp-find-count">
+            {findCount() > 0
+              ? `${Math.max(0, findIdx()) + 1}/${findCount()}`
+              : findQuery().trim()
+                ? "0"
+                : ""}
+          </span>
+          <button
+            type="button"
+            class="icon-btn"
+            title="Previous match (Shift+Enter)"
+            onClick={() => stepTerminalSearch(-1)}
+          >
+            ↑
           </button>
           <button
             type="button"
             class="icon-btn"
-            title="Close search"
-            onClick={() => {
-              setFindOpen(false);
-              termInstance?.focus();
-            }}
+            title="Next match (Enter)"
+            onClick={() => stepTerminalSearch(1)}
           >
+            ↓
+          </button>
+          <button type="button" class="icon-btn" title="Close search" onClick={closeFindBar}>
             ×
           </button>
         </div>
       </Show>
 
-      <div class="term-host-wrap">
-        <div ref={hostRef} class="term-host" />
+      <div class="term-host-wrap" style="display:flex;flex-direction:column;min-height:0;">
+        <div style={gridStyle()}>
+          <For each={splits()} keyed={(s) => s.info.id}>
+            {(split) => (
+              <TerminalSlot
+                split={split()}
+                active={activeSplitId() === split().info.id}
+                multiSplit={splits().length > 1}
+                overviewMode={props.overviewMode}
+                paneFocused={props.focused}
+                onActivate={() => setActiveSplitId(split().info.id)}
+                onExited={() => {
+                  const sid = split().info.id;
+                  setSplits((prev) =>
+                    prev.map((item) =>
+                      item.info.id === sid ? { ...item, exited: true } : item,
+                    ),
+                  );
+                  if (split().isPrimary) {
+                    props.onExited();
+                  }
+                }}
+                onRequestCloseSplit={
+                  split().isPrimary ? undefined : () => requestCloseSplit(split().info.id)
+                }
+                onRegister={registerHandle}
+                onSearchResults={(id, idx, count) => {
+                  if (id === activeSplitId()) {
+                    setFindIdx(idx);
+                    setFindCount(count);
+                  }
+                }}
+                onOpenContextMenu={openContextMenu}
+              />
+            )}
+          </For>
+        </div>
       </div>
+
+      <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
     </article>
   );
 }

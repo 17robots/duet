@@ -15,6 +15,7 @@ import type { ColumnWidthPreset } from "./types";
 export interface PrPaneProps {
   pr: PrReference;
   dir: string;
+  activeRunId?: string;
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -29,6 +30,9 @@ export interface PrPaneProps {
   onClosePane: () => void;
   onOpenDiffColumn?: (dir: string) => void;
   onFixCi?: (prompt: string) => void;
+  onAddToChat?: (prompt: string) => void;
+  onSelectPr?: (pr: PrReference) => void;
+  onCheckoutPr?: (prNumber: string, path: string, branch: string) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -177,9 +181,13 @@ export function PrPane(props: PrPaneProps) {
           embedded
           pr={props.pr}
           dir={props.dir}
+          activeRunId={props.activeRunId}
           onClose={() => props.onClosePane()}
           onOpenDiffColumn={props.onOpenDiffColumn}
           onFixCi={props.onFixCi}
+          onAddToChat={props.onAddToChat}
+          onSelectPr={props.onSelectPr}
+          onCheckoutPr={props.onCheckoutPr}
           onNotify={props.onNotify}
         />
       </div>

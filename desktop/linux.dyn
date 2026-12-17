@@ -36,6 +36,8 @@ struct DesktopWindowState {
   zoom_pct: i32,
   fullscreen: bool,
   base_host: str,
+  last_quit_press_ms: i64,
+  bg_rgba: GdkRGBA,
 }
 
 extern fn set_program_name "g_set_prgname"(name: cstr)
@@ -50,12 +52,15 @@ extern fn window_unfullscreen "gtk_window_unfullscreen"(window: rawptr)
 extern fn window_maximize "gtk_window_maximize"(window: rawptr)
 extern fn window_is_maximized "gtk_window_is_maximized"(window: rawptr) c.int
 extern fn window_present "gtk_window_present"(window: rawptr)
+extern fn window_close "gtk_window_close"(window: rawptr)
 extern fn timeout_add "g_timeout_add"(interval_ms: u32, fn_ptr: rawptr, data: rawptr) u32
+extern fn monotonic_time_us "g_get_monotonic_time"() i64
 extern fn show_uri_on_window "gtk_show_uri_on_window"(parent: rawptr, uri: cstr, timestamp: u32, err: rawptr) c.int
 extern fn signal_connect_data "g_signal_connect_data"(instance: rawptr, detailed_signal: cstr, handler: rawptr, data: rawptr, destroy_data: rawptr, connect_flags: c.int) u64
 extern fn container_add "gtk_container_add"(container: rawptr, widget: rawptr)
 extern fn widget_show_all "gtk_widget_show_all"(widget: rawptr)
 extern fn widget_visible "gtk_widget_get_visible"(widget: rawptr) c.int
+extern fn widget_destroy "gtk_widget_destroy"(widget: rawptr)
 extern fn css_provider_new "gtk_css_provider_new"() rawptr
 extern fn css_provider_load "gtk_css_provider_load_from_data"(provider: rawptr, data: cstr, length: isize, err: rawptr) c.int
 extern fn screen_default "gdk_screen_get_default"() rawptr
@@ -64,6 +69,7 @@ extern fn main_iteration "gtk_main_iteration_do"(blocking: c.int) c.int
 extern fn object_ref "g_object_ref"(object: rawptr) rawptr
 extern fn object_unref "g_object_unref"(object: rawptr)
 extern fn web_view_new "webkit_web_view_new"() rawptr
+extern fn web_view_new_with_related "webkit_web_view_new_with_related_view"(related: rawptr) rawptr
 extern fn web_view_set_bg "webkit_web_view_set_background_color"(view: rawptr, rgba: *const GdkRGBA)
 extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
@@ -75,6 +81,7 @@ extern fn web_view_set_zoom "webkit_web_view_set_zoom_level"(view: rawptr, zoom:
 extern fn nav_policy_action "webkit_navigation_policy_decision_get_navigation_action"(decision: rawptr) rawptr
 extern fn nav_action_request "webkit_navigation_action_get_request"(action: rawptr) rawptr
 extern fn uri_request_uri "webkit_uri_request_get_uri"(request: rawptr) cstr
+extern fn policy_decision_use "webkit_policy_decision_use"(decision: rawptr)
 extern fn policy_decision_ignore "webkit_policy_decision_ignore"(decision: rawptr)
 extern fn download_set_destination "webkit_download_set_destination"(download: rawptr, uri: cstr)
 extern fn download_set_overwrite "webkit_download_set_allow_overwrite"(download: rawptr, allow: c.int)
@@ -225,11 +232,22 @@ fn try_raise_existing_instance() bool {
   }
 }
 
+fn monotonic_ms() i64 {
+  return monotonic_time_us() / 1000
+}
+
 fn on_raise_poll(user_data: rawptr) c.int {
   if user_data == nil { return 0 }
   st := #cast(*DesktopWindowState, user_data)
   if widget_visible(st.window) == 0 { return 0 }
   region {
+    if st.last_quit_press_ms > 0 {
+      elapsed := monotonic_ms() - st.last_quit_press_ms
+      if elapsed < 0 || elapsed > 1500 {
+        st.last_quit_press_ms = 0
+        window_set_title(st.window, c.cstr_from_str("duet") catch nil)
+      }
+    }
     raise_path := state_file_path("desktop.raise")
     if raise_path.len > 0 && fs.exists(raise_path) {
       _ = fs.remove(raise_path) catch {}
@@ -369,6 +387,22 @@ fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawpt
     return 1
   }
 
+  // Accidental Quit Guard on Ctrl+Q: first press shows a brief title hint, second within 1,500ms quits cleanly
+  if ctrl && !alt && (kv == 0x071 || kv == 0x051) {
+    now_ms := monotonic_ms()
+    elapsed := now_ms - st.last_quit_press_ms
+    if st.last_quit_press_ms > 0 && elapsed >= 0 && elapsed <= 1500 {
+      st.last_quit_press_ms = 0
+      window_close(st.window)
+      return 1
+    }
+    st.last_quit_press_ms = now_ms
+    region {
+      window_set_title(st.window, c.cstr_from_str("Duet — press Ctrl+Q again to quit") catch nil)
+    }
+    return 1
+  }
+
   // Persisted UI Zoom: Ctrl+= / Ctrl++ / Ctrl+KP_Add, Ctrl+- / Ctrl+KP_Subtract, Ctrl+0 / Ctrl+KP_0
   if ctrl && !alt {
     if kv == 0x03d || kv == 0x02b || kv == 0xffab {
@@ -402,6 +436,26 @@ fn is_local_duet_uri(uri: str, base_host: str) bool {
   return false
 }
 
+fn is_local_duet_popup_uri(uri: str, base_host: str) bool {
+  if !is_local_duet_uri(uri, base_host) { return false }
+  return strings.contains(uri, "?popout=") ||
+    strings.contains(uri, "&popout=") ||
+    strings.contains(uri, "?guest=") ||
+    strings.contains(uri, "&guest=")
+}
+
+fn on_child_ready_to_show(_view: rawptr, user_data: rawptr) {
+  if user_data != nil {
+    widget_show_all(user_data)
+  }
+}
+
+fn on_child_close(_view: rawptr, user_data: rawptr) {
+  if user_data != nil {
+    widget_destroy(user_data)
+  }
+}
+
 fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, user_data: rawptr) c.int {
   if decision == nil || user_data == nil { return 0 }
   // 0 = NAVIGATION_ACTION, 1 = NEW_WINDOW_ACTION
@@ -417,12 +471,66 @@ fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, u
   if !strings.starts_with(uri, "http://") && !strings.starts_with(uri, "https://") {
     return 0
   }
+  if decision_type == 1 && is_local_duet_popup_uri(uri, st.base_host) {
+    policy_decision_use(decision)
+    return 1
+  }
   if decision_type == 1 || !is_local_duet_uri(uri, st.base_host) {
     _ = show_uri_on_window(st.window, raw_uri, 0, nil)
     policy_decision_ignore(decision)
     return 1
   }
   return 0
+}
+
+fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) rawptr {
+  if parent_view == nil || nav_action == nil || user_data == nil { return nil }
+  req := nav_action_request(nav_action)
+  if req == nil { return nil }
+  raw_uri := uri_request_uri(req)
+  if raw_uri == nil { return nil }
+  uri := c.str_from_cstr(raw_uri, 8192) catch { return nil }
+  st := #cast(*DesktopWindowState, user_data)
+  if !strings.starts_with(uri, "http://") && !strings.starts_with(uri, "https://") {
+    return nil
+  }
+  if !is_local_duet_popup_uri(uri, st.base_host) {
+    _ = show_uri_on_window(st.window, raw_uri, 0, nil)
+    return nil
+  }
+
+  child_win := window_new(0)
+  child_view := web_view_new_with_related(parent_view)
+  if child_win == nil || child_view == nil {
+    if child_win != nil { widget_destroy(child_win) }
+    return nil
+  }
+  region {
+    window_set_title(child_win, c.cstr_from_str("duet") catch nil)
+    window_set_icon_name(child_win, c.cstr_from_str("duet") catch nil)
+    window_set_default_size(child_win, 920, 840)
+
+    web_view_set_bg(child_view, &st.bg_rgba)
+    settings := web_view_settings(child_view)
+    settings_clipboard(settings, 1)
+    settings_smooth_scrolling(settings, 1)
+    settings_hw_accel(settings, 1)
+    if process.environment_or("DUET_DEVTOOLS", "").len > 0 {
+      settings_developer_extras(settings, 1)
+    }
+    if st.zoom_pct != 100 {
+      web_view_set_zoom(child_view, #cast(f64, st.zoom_pct) / 100.0)
+    }
+
+    container_add(child_win, child_view)
+    _ = signal_connect_data(child_view, c.cstr_from_str("ready-to-show") catch nil, #cast(rawptr, on_child_ready_to_show), child_win, nil, 0)
+    _ = signal_connect_data(child_view, c.cstr_from_str("close") catch nil, #cast(rawptr, on_child_close), child_win, nil, 0)
+    _ = signal_connect_data(child_view, c.cstr_from_str("decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), user_data, nil, 0)
+    _ = signal_connect_data(child_view, c.cstr_from_str("create") catch nil, #cast(rawptr, on_web_create), user_data, nil, 0)
+  }
+  // WebKitWebView::create transfers a full reference to its caller while child_win holds its container ref.
+  _ = object_ref(child_view)
+  return child_view
 }
 
 fn url_origin(url: str) str {
@@ -502,7 +610,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)
-  // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS (1): keeps the Niri strip GPU-composited
+  // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS (1): keeps the workspace strip GPU-composited
   // consistently instead of falling back to CPU Cairo software rasterization (ON_DEMAND is
   // deprecated in WebKitGTK 2.54 and causes compositing mode thrash on scroll/hover).
   settings_hw_accel(settings, 1)
@@ -516,12 +624,15 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
     zoom_pct: load_zoom_pct(),
     fullscreen: false,
     base_host: url_origin(url),
+    last_quit_press_ms: 0,
+    bg_rgba: bg_rgba,
   }
   if state.zoom_pct != 100 {
     web_view_set_zoom(view, #cast(f64, state.zoom_pct) / 100.0)
   }
   _ = signal_connect_data(window, c.cstr_from_str("key-press-event") catch nil, #cast(rawptr, on_window_key_press), &state, nil, 0)
   _ = signal_connect_data(view, c.cstr_from_str("decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), &state, nil, 0)
+  _ = signal_connect_data(view, c.cstr_from_str("create") catch nil, #cast(rawptr, on_web_create), &state, nil, 0)
 
   container_add(window, view)
   if problem.len > 0 {

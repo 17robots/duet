@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
+import { PrReviewView } from "./PrReviewView";
 import {
   type PrReference,
   type PrStateKind,
@@ -137,7 +138,7 @@ export function ThreadInfoModal({
   const [showAllFinishedSubs, setShowAllFinishedSubs] = useState(false);
 
   // PR Detail state
-  const [prTab, setPrTab] = useState<"checks" | "overview" | "diff">("checks");
+  const [prTab, setPrTab] = useState<"checks" | "review" | "overview" | "diff">("checks");
   const [prLoading, setPrLoading] = useState(false);
   const [prErr, setPrErr] = useState("");
   const [logsLoading, setLogsLoading] = useState(false);
@@ -444,14 +445,16 @@ export function ThreadInfoModal({
 
             {/* Segmented Tabs */}
             <View style={[styles.tabBar, { borderBottomColor: theme.border }]}>
-              {(["checks", "overview", "diff"] as const).map((t) => {
+              {(["checks", "review", "overview", "diff"] as const).map((t) => {
                 const active = prTab === t;
                 const label =
                   t === "checks"
                     ? `Checks${selectedPrInfo?.checks?.length ? ` (${selectedPrInfo.checks.length})` : ""}`
-                    : t === "overview"
-                      ? "Overview"
-                      : `Diff${selectedPrInfo?.changed_files ? ` (${selectedPrInfo.changed_files})` : ""}`;
+                    : t === "review"
+                      ? "Review"
+                      : t === "overview"
+                        ? "Overview"
+                        : `Diff${selectedPrInfo?.changed_files ? ` (${selectedPrInfo.changed_files})` : ""}`;
                 return (
                   <Pressable
                     key={t}
@@ -490,6 +493,15 @@ export function ThreadInfoModal({
               </View>
             ) : null}
 
+            {prTab === "review" && selectedPr ? (
+              <PrReviewView
+                host={host}
+                dir={dir}
+                prNumber={selectedPr.number}
+                prTitleHint={selectedPrInfo?.title || selectedPr.titleHint}
+                prUrlHint={selectedPrInfo?.url || selectedPr.url}
+              />
+            ) : (
             <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
               {prTab === "checks" && (
                 <>
@@ -728,6 +740,7 @@ export function ThreadInfoModal({
                 </View>
               )}
             </ScrollView>
+            )}
           </>
         ) : (
           /* ================= THREAD INFO OVERVIEW ================= */

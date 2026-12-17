@@ -1153,7 +1153,7 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
-[data-motion="reduced"] .niri-col,
+[data-motion="reduced"] .strip-col,
 [data-motion="reduced"] .optimistic-turn {
   animation: none;
 }
@@ -1221,7 +1221,7 @@
   cursor: zoom-out;
 }
 
-/* Dedicated Niri Image Pane */
+/* Dedicated Image Pane */
 .img-pane {
   display: flex;
   flex-direction: column;
@@ -1369,7 +1369,7 @@
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
 }
 
-/* Niri Column Layout Switcher & Settings Preset Toggles */
+/* Workspace Column Layout Switcher & Settings Preset Toggles */
 .layout-pill-btn {
   display: inline-flex;
   align-items: center;
@@ -2919,12 +2919,12 @@
 }
 
 /* Collapsed Vertical Spine Column (Alt+M) */
-.niri-col.collapsed {
+.strip-col.collapsed {
   width: 42px;
   min-width: 42px;
 }
 
-.niri-spine {
+.strip-spine {
   flex: 1 1 0;
   height: 100%;
   border-radius: var(--radius-pane, 14px);
@@ -2938,16 +2938,16 @@
   transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 
-.niri-col.collapsed.focused .niri-spine {
+.strip-col.collapsed.focused .strip-spine {
   border-color: rgba(125, 211, 252, 0.45);
 }
 
-.niri-spine:hover {
+.strip-spine:hover {
   background: rgba(255, 255, 255, 0.04);
   border-color: var(--border-strong);
 }
 
-.niri-spine-hit {
+.strip-spine-hit {
   flex: 1 1 0;
   width: 100%;
   border: none;
@@ -2962,11 +2962,11 @@
   overflow: hidden;
 }
 
-.niri-spine-hit:hover {
+.strip-spine-hit:hover {
   color: var(--text);
 }
 
-.niri-spine-dot {
+.strip-spine-dot {
   width: 7px;
   height: 7px;
   border-radius: 999px;
@@ -2974,25 +2974,25 @@
   flex-shrink: 0;
 }
 
-.niri-spine-dot.running {
+.strip-spine-dot.running {
   background: var(--accent);
   box-shadow: 0 0 8px rgba(125, 211, 252, 0.75);
 }
 
-.niri-spine-dot.warn {
+.strip-spine-dot.warn {
   background: var(--warn);
   box-shadow: 0 0 8px rgba(251, 191, 36, 0.75);
 }
 
-.niri-spine-dot.err {
+.strip-spine-dot.err {
   background: var(--err);
 }
 
-.niri-spine-dot.ok {
+.strip-spine-dot.ok {
   background: var(--ok);
 }
 
-.niri-spine-title {
+.strip-spine-title {
   writing-mode: vertical-rl;
   transform: rotate(180deg);
   font-size: 12px;
@@ -3004,7 +3004,7 @@
   max-height: calc(100% - 48px);
 }
 
-.niri-spine-count {
+.strip-spine-count {
   font-family: var(--mono);
   font-size: 10px;
   padding: 1px 5px;
@@ -3013,7 +3013,7 @@
   color: var(--text-dim);
 }
 
-.niri-spine-dock-btn {
+.strip-spine-dock-btn {
   width: 26px;
   height: 24px;
   border-radius: 6px;
@@ -3028,11 +3028,11 @@
   transition: opacity var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.niri-spine:hover .niri-spine-dock-btn {
+.strip-spine:hover .strip-spine-dock-btn {
   opacity: 1;
 }
 
-.niri-spine-dock-btn:hover {
+.strip-spine-dock-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text);
 }
@@ -3136,7 +3136,7 @@
 /* Light Paper Theme Overrides */
 [data-theme="paper"] .ws-rail-peek,
 [data-theme="paper"] .home-lp-card,
-[data-theme="paper"] .niri-spine,
+[data-theme="paper"] .strip-spine,
 [data-theme="paper"] .ql-modal {
   background: #ffffff;
   border-color: rgba(15, 23, 42, 0.12);
@@ -3571,15 +3571,15 @@
   cursor: grabbing;
 }
 
-.niri-col.dragging {
+.strip-col.dragging {
   opacity: 0.45;
 }
 
-.niri-col.drop-target {
+.strip-col.drop-target {
   position: relative;
 }
 
-.niri-col.drop-target::before {
+.strip-col.drop-target::before {
   content: "";
   position: absolute;
   left: -5px;
@@ -3602,17 +3602,17 @@
   flex-shrink: 0;
 }
 
-.niri-spine.unread {
+.strip-spine.unread {
   border-color: rgba(125, 211, 252, 0.55);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.niri-tab-pill.unread .niri-tab-label {
+.strip-tab-pill.unread .strip-tab-label {
   color: var(--text);
   font-weight: 600;
 }
 
-.niri-tab-pill.unread::after {
+.strip-tab-pill.unread::after {
   content: "";
   width: 5px;
   height: 5px;
@@ -4066,7 +4066,7 @@
    USABILITY UPGRADES: RESIZE HANDLE, CONTEXT MENU, UNREAD LINE,
    APPROVAL KEYCAP, MUTE PILL & CROSS-AGENT QUOTE PICKER
    ============================================================ */
-.niri-col.is-resizing {
+.strip-col.is-resizing {
   transition: none !important;
 }
 
@@ -4094,7 +4094,7 @@
 }
 
 .col-resize-handle:hover::after,
-.niri-col.is-resizing .col-resize-handle::after {
+.strip-col.is-resizing .col-resize-handle::after {
   opacity: 1;
   height: 72px;
   background: var(--accent);

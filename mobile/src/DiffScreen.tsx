@@ -2,7 +2,8 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
-  Linking,
+  Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -11,12 +12,16 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
+import { IssuesBrowserView } from "./IssuesBrowserView";
+import { PrReviewView } from "./PrReviewView";
 import { useTheme } from "./theme";
 import type {
   ConflictRadarResponse,
   DiffAuditResponse,
   GitOverviewResponse,
+  GitSyncStatusResponse,
   MergeWorktreeResponse,
   PairedHost,
   PrListResponse,
@@ -44,9 +49,19 @@ export function DiffScreen({
       ? initialWorkspace
       : projectList[0] || "main",
   );
-  const [subTab, setSubTab] = useState<"changes" | "prs" | "radar">("changes");
+  const [subTab, setSubTab] = useState<"changes" | "prs" | "issues" | "radar">("changes");
   const [overview, setOverview] = useState<GitOverviewResponse | null>(null);
+  const [syncStatus, setSyncStatus] = useState<GitSyncStatusResponse | null>(null);
+  const [syncBusy, setSyncBusy] = useState<"" | "fetch" | "pull" | "push" | "rebase">("");
+  const [pushGuardOpen, setPushGuardOpen] = useState(false);
+  const [pushNewBranch, setPushNewBranch] = useState("");
+  const [branchModalOpen, setBranchModalOpen] = useState(false);
+  const [branchQuery, setBranchQuery] = useState("");
+  const [newBranchName, setNewBranchName] = useState("");
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [genMsgBusy, setGenMsgBusy] = useState(false);
   const [prs, setPrs] = useState<PrListResponse | null>(null);
+  const [selectedPrNum, setSelectedPrNum] = useState<string | null>(null);
   const [radar, setRadar] = useState<ConflictRadarResponse | null>(null);
   const [mergingId, setMergingId] = useState("");
   const [mergeFb, setMergeFb] = useState<Record<string, MergeWorktreeResponse>>({});
@@ -90,22 +105,110 @@ export function DiffScreen({
     setLoading(true);
     setErrMsg("");
     try {
-      const [git, prData, radarData] = await Promise.all([
+      const [git, syncData, prData, radarData] = await Promise.all([
         duetApi.gitOverview(host, activeDir),
+        duetApi.gitSyncStatus(host, activeDir).catch(() => null),
         duetApi.prsList(host, activeDir).catch(() => null),
         duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null),
       ]);
       setOverview(git);
+      setSyncStatus(syncData);
       setPrs(prData);
       setRadar(radarData);
       setSelectedFile(null);
       setFileDiff("");
+      setPushGuardOpen(false);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Failed loading diff");
     } finally {
       setLoading(false);
     }
   }, [host, activeDir, selectedWs]);
+
+  const runGitSync = async (
+    action: "fetch" | "pull" | "push" | "rebase",
+    opts?: { bypassGuard?: boolean; newBranch?: string },
+  ) => {
+    if (syncBusy) return;
+    if (
+      action === "push" &&
+      !opts?.bypassGuard &&
+      !opts?.newBranch &&
+      (syncStatus?.is_default_branch || syncStatus?.has_pre_push_hook)
+    ) {
+      setPushGuardOpen(true);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      return;
+    }
+    setSyncBusy(action);
+    setErrMsg("");
+    setStatusMsg("");
+    setPushGuardOpen(false);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      const res = await duetApi.gitSyncAction(host, action, {
+        dir: activeDir,
+        new_branch: opts?.newBranch || "",
+        onto: syncStatus?.default_branch ? `origin/${syncStatus.default_branch}` : "origin/main",
+        approve_hooks: true,
+      });
+      if (!res.ok) {
+        setErrMsg(res.error || `Git ${action} failed`);
+      } else {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setPushNewBranch("");
+        setStatusMsg(res.output?.trim() || `Git ${action} succeeded.`);
+        void loadAll();
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : `Git ${action} failed`);
+    } finally {
+      setSyncBusy("");
+    }
+  };
+
+  const handleSwitchOrCreateBranch = async (action: "switch" | "create", name: string) => {
+    const clean = name.trim().replace(/^origin\//, "");
+    if (!clean || branchBusy) return;
+    setBranchBusy(true);
+    setErrMsg("");
+    try {
+      const res = await duetApi.gitBranchAction(host, activeDir, action, clean);
+      if (!res.ok) {
+        setErrMsg(res.error || "Branch change failed");
+      } else {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setBranchModalOpen(false);
+        setNewBranchName("");
+        setBranchQuery("");
+        setStatusMsg(`${action === "create" ? "Created & switched to" : "Switched to"} ${clean}`);
+        void loadAll();
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "Branch action failed");
+    } finally {
+      setBranchBusy(false);
+    }
+  };
+
+  const handleGenerateCommitMsg = async () => {
+    if (genMsgBusy) return;
+    setGenMsgBusy(true);
+    setErrMsg("");
+    try {
+      const res = await duetApi.gitCommitMessage(host, activeDir);
+      if (res.ok && res.message) {
+        setCommitMsg(res.message.trim());
+        void Haptics.selectionAsync();
+      } else if (res.error) {
+        setErrMsg(res.error);
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "Could not generate message");
+    } finally {
+      setGenMsgBusy(false);
+    }
+  };
 
   const handleMergeWorktree = async (runId: string) => {
     if (mergingId) return;
@@ -212,6 +315,7 @@ export function DiffScreen({
       </ScrollView>
 
       <View style={[styles.subBar, { borderBottomColor: theme.border }]}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
         <View style={[styles.segWrap, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
           <Pressable
             style={[styles.segBtn, subTab === "changes" && { backgroundColor: theme.bgElevated }]}
@@ -223,10 +327,21 @@ export function DiffScreen({
           </Pressable>
           <Pressable
             style={[styles.segBtn, subTab === "prs" && { backgroundColor: theme.bgElevated }]}
-            onPress={() => setSubTab("prs")}
+            onPress={() => {
+              setSelectedPrNum(null);
+              setSubTab("prs");
+            }}
           >
             <Text style={[styles.segTxt, { color: subTab === "prs" ? theme.text : theme.textMuted }]}>
               PRs {prs?.prs.length ? `(${prs.prs.length})` : ""}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.segBtn, subTab === "issues" && { backgroundColor: theme.bgElevated }]}
+            onPress={() => setSubTab("issues")}
+          >
+            <Text style={[styles.segTxt, { color: subTab === "issues" ? theme.text : theme.textMuted }]}>
+              Issues
             </Text>
           </Pressable>
           <Pressable
@@ -250,11 +365,7 @@ export function DiffScreen({
             </Text>
           </Pressable>
         </View>
-        {overview?.branch ? (
-          <Text style={[styles.branchTxt, { color: theme.textMuted }]} numberOfLines={1}>
-            {overview.branch}
-          </Text>
-        ) : null}
+        </ScrollView>
         {subTab === "changes" && diffToRender ? (
           <Pressable
             style={[
@@ -344,6 +455,141 @@ export function DiffScreen({
 
         {subTab === "changes" ? (
           <>
+            {/* Git Sync & Branch Controls */}
+            {overview?.is_repo && (
+              <View style={[styles.syncCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                <View style={styles.syncTopRow}>
+                  <Pressable
+                    style={[styles.branchChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setBranchModalOpen(true);
+                    }}
+                  >
+                    <Text style={[styles.branchChipTxt, { color: theme.text }]} numberOfLines={1}>
+                      ⎇ {syncStatus?.branch || overview.branch || "HEAD"} ▾
+                    </Text>
+                  </Pressable>
+                  {syncStatus && (
+                    <Text
+                      style={[
+                        styles.syncDeltaTxt,
+                        { color: syncStatus.diverged ? theme.warn : theme.textMuted },
+                      ]}
+                    >
+                      {syncStatus.diverged
+                        ? `Diverged ↑${syncStatus.ahead} ↓${syncStatus.behind}`
+                        : syncStatus.ahead || syncStatus.behind
+                          ? `↑${syncStatus.ahead} ↓${syncStatus.behind}`
+                          : "Synced"}
+                    </Text>
+                  )}
+                </View>
+                <View style={styles.syncBtnRow}>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    disabled={Boolean(syncBusy)}
+                    onPress={() => void runGitSync("fetch")}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>
+                      {syncBusy === "fetch" ? "…" : "Fetch"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    disabled={Boolean(syncBusy)}
+                    onPress={() => void runGitSync("pull")}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>
+                      {syncBusy === "pull" ? "…" : `Pull${syncStatus?.behind ? ` (${syncStatus.behind})` : ""}`}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.syncBtn,
+                      {
+                        borderColor: syncStatus?.is_default_branch ? theme.warn : theme.accentBorder,
+                        backgroundColor: syncStatus?.is_default_branch ? theme.warnBg : theme.accentBg,
+                      },
+                    ]}
+                    disabled={Boolean(syncBusy)}
+                    onPress={() => void runGitSync("push")}
+                  >
+                    <Text
+                      style={[
+                        styles.syncBtnTxt,
+                        { color: syncStatus?.is_default_branch ? theme.warn : theme.accent },
+                      ]}
+                    >
+                      {syncBusy === "push" ? "…" : `Push${syncStatus?.ahead ? ` (${syncStatus.ahead})` : ""}`}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    disabled={Boolean(syncBusy)}
+                    onPress={() => void runGitSync("rebase")}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>
+                      {syncBusy === "rebase" ? "…" : "Rebase"}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {pushGuardOpen && (
+                  <View style={[styles.guardBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
+                    <Text style={[styles.guardTitle, { color: theme.warn }]}>
+                      {syncStatus?.is_default_branch
+                        ? `Guardrail: pushing directly to ${syncStatus.branch}`
+                        : "Pre-push hook detected on repository"}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, color: theme.textSoft }}>
+                      Push to a new branch instead, or confirm pushing directly.
+                    </Text>
+                    <View style={styles.commitRow}>
+                      <TextInput
+                        style={[
+                          styles.commitInput,
+                          { height: 34, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
+                        ]}
+                        placeholder="new-feature-branch"
+                        placeholderTextColor={theme.textDim}
+                        value={pushNewBranch}
+                        onChangeText={setPushNewBranch}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+                      <Pressable
+                        style={[
+                          styles.syncBtn,
+                          { backgroundColor: theme.accent, borderColor: theme.accent, opacity: pushNewBranch.trim() ? 1 : 0.45 },
+                        ]}
+                        disabled={!pushNewBranch.trim() || Boolean(syncBusy)}
+                        onPress={() => void runGitSync("push", { bypassGuard: true, newBranch: pushNewBranch.trim() })}
+                      >
+                        <Text style={[styles.syncBtnTxt, { color: theme.accentText }]}>Push Branch</Text>
+                      </Pressable>
+                    </View>
+                    <View style={styles.syncBtnRow}>
+                      <Pressable
+                        style={[styles.syncBtn, { backgroundColor: theme.warn, borderColor: theme.warn }]}
+                        onPress={() => void runGitSync("push", { bypassGuard: true })}
+                      >
+                        <Text style={[styles.syncBtnTxt, { color: "#fff" }]}>
+                          Confirm Push to {syncStatus?.branch || "default"}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                        onPress={() => setPushGuardOpen(false)}
+                      >
+                        <Text style={[styles.syncBtnTxt, { color: theme.textMuted }]}>Cancel</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+              </View>
+            )}
+
             {(overview?.changed ?? []).length > 0 && (
               <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
                 {(overview?.changed ?? []).map((f, idx) => {
@@ -390,6 +636,18 @@ export function DiffScreen({
                   value={commitMsg}
                   onChangeText={setCommitMsg}
                 />
+                <Pressable
+                  style={[
+                    styles.syncBtn,
+                    { height: 38, justifyContent: "center", borderColor: theme.border, backgroundColor: theme.bgCard },
+                  ]}
+                  disabled={genMsgBusy}
+                  onPress={() => void handleGenerateCommitMsg()}
+                >
+                  <Text style={[styles.syncBtnTxt, { color: theme.accent }]}>
+                    {genMsgBusy ? "…" : "✨"}
+                  </Text>
+                </Pressable>
                 <Pressable
                   style={[
                     styles.commitBtn,
@@ -443,27 +701,52 @@ export function DiffScreen({
             )}
           </>
         ) : subTab === "prs" ? (
-          <View style={{ gap: 8 }}>
-            {(prs?.prs ?? []).map((pr) => (
-              <Pressable
-                key={pr.number}
-                style={[styles.prCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
-                onPress={() => void Linking.openURL(pr.url)}
-              >
-                <Text style={[styles.prTitle, { color: theme.text }]} numberOfLines={2}>
-                  #{pr.number} {pr.title}
+          selectedPrNum ? (
+            <PrReviewView
+              host={host}
+              dir={activeDir}
+              prNumber={selectedPrNum}
+              prTitleHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.title}
+              prUrlHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.url}
+              onSelectPrNumber={(num) => setSelectedPrNum(num)}
+              onBack={() => setSelectedPrNum(null)}
+            />
+          ) : (
+            <View style={{ gap: 8 }}>
+              {(prs?.prs ?? []).map((pr) => (
+                <Pressable
+                  key={pr.number}
+                  style={[styles.prCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setSelectedPrNum(String(pr.number));
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={[styles.prTitle, { color: theme.text, flex: 1 }]} numberOfLines={2}>
+                      #{pr.number} {pr.title}
+                    </Text>
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: "600" }}>Review ›</Text>
+                  </View>
+                  <Text style={[styles.prMeta, { color: theme.textMuted }]}>
+                    {pr.author} · {pr.branch} · {pr.state}
+                  </Text>
+                </Pressable>
+              ))}
+              {(prs?.prs ?? []).length === 0 && !loading && (
+                <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                  {prs?.error || "No open pull requests."}
                 </Text>
-                <Text style={[styles.prMeta, { color: theme.textMuted }]}>
-                  {pr.author} · {pr.branch} · {pr.state}
-                </Text>
-              </Pressable>
-            ))}
-            {(prs?.prs ?? []).length === 0 && !loading && (
-              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                {prs?.error || "No open pull requests."}
-              </Text>
-            )}
-          </View>
+              )}
+            </View>
+          )
+        ) : subTab === "issues" ? (
+          <IssuesBrowserView
+            host={host}
+            dir={activeDir}
+            workspace={selectedWs}
+            onStartThread={onFixInThread}
+          />
         ) : (
           <View style={{ gap: 10 }}>
             {(radar?.overlaps.length ?? 0) > 0 && (
@@ -550,6 +833,105 @@ export function DiffScreen({
           </View>
         )}
       </ScrollView>
+
+      {/* Local & Remote Branch Search / Switcher Modal */}
+      <Modal
+        visible={branchModalOpen}
+        animationType="slide"
+        presentationStyle={Platform.OS === "ios" ? "pageSheet" : "fullScreen"}
+        onRequestClose={() => setBranchModalOpen(false)}
+      >
+        <SafeAreaView style={[styles.wrap, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+          <View style={[styles.modalHead, { borderBottomColor: theme.border }]}>
+            <Text style={[styles.auditTitle, { color: theme.text }]}>Switch or Create Branch</Text>
+            <Pressable
+              style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => setBranchModalOpen(false)}
+            >
+              <Text style={[styles.syncBtnTxt, { color: theme.text }]}>Done</Text>
+            </Pressable>
+          </View>
+          <View style={{ padding: 12, gap: 9 }}>
+            <TextInput
+              style={[styles.commitInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+              placeholder="Search local & remote branches…"
+              placeholderTextColor={theme.textDim}
+              value={branchQuery}
+              onChangeText={setBranchQuery}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={styles.commitRow}>
+              <TextInput
+                style={[styles.commitInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                placeholder="New branch name…"
+                placeholderTextColor={theme.textDim}
+                value={newBranchName}
+                onChangeText={setNewBranchName}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <Pressable
+                style={[
+                  styles.commitBtn,
+                  { backgroundColor: theme.accent, opacity: newBranchName.trim() && !branchBusy ? 1 : 0.4 },
+                ]}
+                disabled={!newBranchName.trim() || branchBusy}
+                onPress={() => void handleSwitchOrCreateBranch("create", newBranchName)}
+              >
+                <Text style={[styles.commitBtnTxt, { color: theme.accentText }]}>+ Create</Text>
+              </Pressable>
+            </View>
+          </View>
+          <ScrollView contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 28, gap: 6 }}>
+            <Text style={[styles.sevTag, { color: theme.textMuted }]}>LOCAL BRANCHES</Text>
+            {(syncStatus?.local_branches ?? [])
+              .filter((b) => !branchQuery.trim() || b.toLowerCase().includes(branchQuery.trim().toLowerCase()))
+              .map((b) => {
+                const cur = b === syncStatus?.branch;
+                return (
+                  <Pressable
+                    key={`loc-${b}`}
+                    style={[
+                      styles.branchRow,
+                      {
+                        borderColor: cur ? theme.accent : theme.border,
+                        backgroundColor: cur ? theme.accentBg : theme.bgCard,
+                      },
+                    ]}
+                    disabled={branchBusy || cur}
+                    onPress={() => void handleSwitchOrCreateBranch("switch", b)}
+                  >
+                    <Text style={[styles.filePath, { color: cur ? theme.accent : theme.text }]}>
+                      {cur ? "● " : "  "}
+                      {b}
+                    </Text>
+                    {!cur && <Text style={{ fontSize: 11.5, color: theme.textMuted }}>Switch</Text>}
+                  </Pressable>
+                );
+              })}
+            {(syncStatus?.remote_branches ?? []).length > 0 && (
+              <>
+                <Text style={[styles.sevTag, { color: theme.textMuted, marginTop: 8 }]}>REMOTE BRANCHES</Text>
+                {(syncStatus?.remote_branches ?? [])
+                  .filter((b) => !branchQuery.trim() || b.toLowerCase().includes(branchQuery.trim().toLowerCase()))
+                  .slice(0, 40)
+                  .map((b) => (
+                    <Pressable
+                      key={`rem-${b}`}
+                      style={[styles.branchRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      disabled={branchBusy}
+                      onPress={() => void handleSwitchOrCreateBranch("switch", b)}
+                    >
+                      <Text style={[styles.filePath, { color: theme.textSoft }]}>{b}</Text>
+                      <Text style={{ fontSize: 11.5, color: theme.accent }}>Checkout</Text>
+                    </Pressable>
+                  ))}
+              </>
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </View>
   );
 }
@@ -621,6 +1003,77 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 7,
+    borderWidth: 1,
+  },
+  syncCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 10,
+    gap: 8,
+  },
+  syncTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  branchChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    maxWidth: "66%",
+  },
+  branchChipTxt: {
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: "monospace",
+  },
+  syncDeltaTxt: {
+    fontSize: 11.5,
+    fontFamily: "monospace",
+    fontWeight: "600",
+  },
+  syncBtnRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  syncBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  syncBtnTxt: {
+    fontSize: 11.8,
+    fontWeight: "600",
+  },
+  guardBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 10,
+    gap: 7,
+  },
+  guardTitle: {
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
+  modalHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  branchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
     borderWidth: 1,
   },
 });

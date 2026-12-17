@@ -47,7 +47,7 @@
             window.__duetBootstrapPromise = fetch("/api/bootstrap", {
               headers: { "Content-Type": "application/json" }
             }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; });
-            var layoutRaw = localStorage.getItem("duet.niri.layout.v1");
+            var layoutRaw = localStorage.getItem("duet.strip.layout.v1");
             if (layoutRaw) {
               var lay = JSON.parse(layoutRaw);
               var ws = (lay && lay.activeWorkspace) || "main";

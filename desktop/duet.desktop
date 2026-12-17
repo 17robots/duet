@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=duet
-Comment=Fluid Niri-style multi-agent orchestrator
+Comment=Fluid scrollable-tiling multi-agent orchestrator
 Exec=duet-desktop
 Icon=duet
 Terminal=false

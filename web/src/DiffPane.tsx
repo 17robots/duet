@@ -1,6 +1,15 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
-import { IconAlertTriangle, IconBranch } from "./icons";
+import {
+  IconAlertTriangle,
+  IconBranch,
+  IconCheck,
+  IconCopy,
+  IconFileCode,
+  IconFolder,
+  IconSearch,
+  IconWrapText,
+} from "./icons";
 import { RichText } from "./markdown";
 import type {
   ColumnWidthPreset,
@@ -8,7 +17,9 @@ import type {
   DiffAuditFinding,
   DiffAuditResponse,
   GitBranchesResponse,
+  GitCommitItem,
   GitOverviewResponse,
+  GitSyncStatusResponse,
   JjStatusResponse,
   MergeWorktreeResponse,
   PrChecksResponse,
@@ -24,6 +35,218 @@ const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   full: "1",
 };
 
+// Lazy shared highlight.js loader (matches markdown.tsx)
+let hlLoader: Promise<typeof import("./highlighter")> | null = null;
+let cachedHl: typeof import("./highlighter") | null = null;
+function loadHighlighter() {
+  if (!hlLoader) {
+    hlLoader = import("./highlighter").then((mod) => {
+      cachedHl = mod;
+      return mod;
+    });
+  }
+  return hlLoader;
+}
+
+const EXT_LANG_MAP: Record<string, string> = {
+  ts: "typescript",
+  tsx: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  json: "json",
+  py: "python",
+  rs: "rust",
+  go: "go",
+  c: "c",
+  h: "c",
+  cc: "cpp",
+  cpp: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  css: "css",
+  scss: "css",
+  html: "html",
+  htm: "html",
+  xml: "xml",
+  svg: "xml",
+  yaml: "yaml",
+  yml: "yaml",
+  md: "markdown",
+  markdown: "markdown",
+  sql: "sql",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  lua: "lua",
+  diff: "diff",
+  patch: "diff",
+  dyn: "rust",
+  dcf: "yaml",
+};
+
+function langFromFilePath(filePath: string): string {
+  const clean = (filePath || "").split("?")[0].split("#")[0];
+  const base = clean.split("/").pop() || "";
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return "";
+  const ext = base.slice(dot + 1).toLowerCase();
+  return EXT_LANG_MAP[ext] || "";
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function highlightTextHtml(text: string, lang: string, hlReady: boolean): string {
+  if (!text) return "";
+  if (hlReady && cachedHl && lang && text.length <= 2000) {
+    const out = cachedHl.highlightCode(text, lang);
+    if (out) return out;
+  }
+  return escapeHtml(text);
+}
+
+interface WordDiffSeg {
+  text: string;
+  changed: boolean;
+}
+
+function tokenizeWords(s: string): string[] {
+  return s.match(/[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]+/g) || [];
+}
+
+function mergeSegs(segs: WordDiffSeg[]): WordDiffSeg[] {
+  const out: WordDiffSeg[] = [];
+  for (const s of segs) {
+    if (!s.text) continue;
+    const last = out[out.length - 1];
+    if (last && last.changed === s.changed) {
+      last.text += s.text;
+    } else {
+      out.push({ text: s.text, changed: s.changed });
+    }
+  }
+  return out;
+}
+
+function computeWordDiff(oldBody: string, newBody: string): { oldSegs: WordDiffSeg[]; newSegs: WordDiffSeg[] } {
+  if (oldBody === newBody) {
+    return {
+      oldSegs: [{ text: oldBody, changed: false }],
+      newSegs: [{ text: newBody, changed: false }],
+    };
+  }
+  const a = tokenizeWords(oldBody);
+  const b = tokenizeWords(newBody);
+
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+
+  const prefixText = a.slice(0, prefix).join("");
+  const suffixText = suffix > 0 ? a.slice(a.length - suffix).join("") : "";
+
+  const oldSegs: WordDiffSeg[] = [];
+  const newSegs: WordDiffSeg[] = [];
+  if (prefixText) {
+    oldSegs.push({ text: prefixText, changed: false });
+    newSegs.push({ text: prefixText, changed: false });
+  }
+
+  if (aMid.length === 0 || bMid.length === 0 || aMid.length > 120 || bMid.length > 120) {
+    if (aMid.length > 0) oldSegs.push({ text: aMid.join(""), changed: true });
+    if (bMid.length > 0) newSegs.push({ text: bMid.join(""), changed: true });
+  } else {
+    // Compact LCS over remaining mid tokens
+    const m = aMid.length;
+    const n = bMid.length;
+    const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+    for (let r = m - 1; r >= 0; r--) {
+      for (let c = n - 1; c >= 0; c--) {
+        if (aMid[r] === bMid[c]) dp[r][c] = dp[r + 1][c + 1] + 1;
+        else dp[r][c] = dp[r + 1][c] >= dp[r][c + 1] ? dp[r + 1][c] : dp[r][c + 1];
+      }
+    }
+    let ai = 0;
+    let bi = 0;
+    while (ai < m && bi < n) {
+      if (aMid[ai] === bMid[bi]) {
+        oldSegs.push({ text: aMid[ai], changed: false });
+        newSegs.push({ text: bMid[bi], changed: false });
+        ai++;
+        bi++;
+      } else if (dp[ai + 1][bi] >= dp[ai][bi + 1]) {
+        oldSegs.push({ text: aMid[ai], changed: true });
+        ai++;
+      } else {
+        newSegs.push({ text: bMid[bi], changed: true });
+        bi++;
+      }
+    }
+    while (ai < m) oldSegs.push({ text: aMid[ai++], changed: true });
+    while (bi < n) newSegs.push({ text: bMid[bi++], changed: true });
+  }
+
+  if (suffixText) {
+    oldSegs.push({ text: suffixText, changed: false });
+    newSegs.push({ text: suffixText, changed: false });
+  }
+
+  return { oldSegs: mergeSegs(oldSegs), newSegs: mergeSegs(newSegs) };
+}
+
+function renderDiffCodeHtml(
+  rawLine: string,
+  cls: string,
+  lang: string,
+  hlReady: boolean,
+  wordSegs?: WordDiffSeg[],
+): string {
+  if (!rawLine) return " ";
+  const hasSign = (cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx") && rawLine.length > 0;
+  const sign = hasSign ? rawLine[0] : "";
+  const body = hasSign ? rawLine.slice(1) : rawLine;
+  const signHtml = sign
+    ? `<span style="opacity:0.6;user-select:none;">${escapeHtml(sign)}</span>`
+    : "";
+
+  if (wordSegs && wordSegs.length > 0) {
+    const markStyle =
+      cls === "dl-add"
+        ? "background:rgba(52,211,153,0.34);border-radius:2px;color:inherit;padding:0 1px;"
+        : "background:rgba(251,113,133,0.34);border-radius:2px;color:inherit;padding:0 1px;";
+    const inner = wordSegs
+      .map((seg) => {
+        const html = highlightTextHtml(seg.text, lang, hlReady);
+        return seg.changed ? `<mark style="${markStyle}">${html}</mark>` : html;
+      })
+      .join("");
+    return `${signHtml}${inner}`;
+  }
+
+  return `${signHtml}${highlightTextHtml(body, lang, hlReady)}`;
+}
+
 function classifyDiffLine(line: string): string {
   if (line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("commit ")) {
     return "dl-meta";
@@ -35,11 +258,119 @@ function classifyDiffLine(line: string): string {
   return "dl-ctx";
 }
 
+const GENERATED_EXTS = [
+  ".lock",
+  ".min.js",
+  ".min.css",
+  ".map",
+  ".svg",
+  ".pb.go",
+  "package-lock.json",
+  "bun.lock",
+  "yarn.lock",
+  "Cargo.lock",
+];
+
+function isGeneratedFile(filePath: string): boolean {
+  const fp = filePath || "";
+  if (GENERATED_EXTS.some((e) => fp.endsWith(e))) return true;
+  return fp.includes("/dist/") || fp.includes("/generated/") || fp.startsWith("dist/");
+}
+
+function isTestFile(filePath: string): boolean {
+  const fp = (filePath || "").toLowerCase();
+  const base = fp.split("/").pop() || "";
+  if (
+    fp.includes("/__tests__/") ||
+    fp.includes("/tests/") ||
+    fp.startsWith("tests/") ||
+    fp.includes("/test/") ||
+    fp.startsWith("test/")
+  ) {
+    return true;
+  }
+  return (
+    /\.(test|spec)\.[a-z0-9]+$/.test(base) ||
+    /_test\.[a-z0-9]+$/.test(base) ||
+    /^test_/.test(base)
+  );
+}
+
+function joinWorkspacePath(dir: string, rel: string): string {
+  const cleanRel = (rel || "").replace(/^\/+/, "");
+  if (!dir || dir === ".") return cleanRel;
+  return `${dir.replace(/\/+$/, "")}/${cleanRel}`;
+}
+
 interface QueuedReviewComment {
   id: string;
   file: string;
   lineText: string;
   note: string;
+}
+
+interface ParsedUnifiedRow {
+  idx: number;
+  text: string;
+  cls: string;
+  file: string;
+  oldNum: number;
+  newNum: number;
+  commentable: boolean;
+  wordSegs?: WordDiffSeg[];
+}
+
+function buildUnifiedRows(raw: string[]): ParsedUnifiedRow[] {
+  let currentFile = "";
+  let oldLn = 0;
+  let newLn = 0;
+  const rows: ParsedUnifiedRow[] = raw.map((text, idx) => {
+    if (text.startsWith("+++ b/")) currentFile = text.slice(6).trim();
+    else if (text.startsWith("+++ ")) currentFile = text.slice(4).trim();
+    const cls = classifyDiffLine(text);
+    let oldNum = 0;
+    let newNum = 0;
+    if (cls === "dl-hunk") {
+      const m = text.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) {
+        oldLn = Number(m[1]);
+        newLn = Number(m[2]);
+      }
+    } else if (cls === "dl-del") {
+      oldNum = oldLn++;
+    } else if (cls === "dl-add") {
+      newNum = newLn++;
+    } else if (cls === "dl-ctx") {
+      oldNum = oldLn++;
+      newNum = newLn++;
+    }
+    const commentable = cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx";
+    return { idx, text, cls, file: currentFile, oldNum, newNum, commentable };
+  });
+
+  // Compute intra-line word diffs for paired contiguous - / + blocks
+  let i = 0;
+  while (i < rows.length) {
+    if (rows[i].cls === "dl-del") {
+      const delStart = i;
+      while (i < rows.length && rows[i].cls === "dl-del") i++;
+      const addStart = i;
+      while (i < rows.length && rows[i].cls === "dl-add") i++;
+      const delCount = addStart - delStart;
+      const addCount = i - addStart;
+      const pairCount = Math.min(delCount, addCount);
+      for (let p = 0; p < pairCount; p++) {
+        const dRow = rows[delStart + p];
+        const aRow = rows[addStart + p];
+        const { oldSegs, newSegs } = computeWordDiff(dRow.text.slice(1), aRow.text.slice(1));
+        dRow.wordSegs = oldSegs;
+        aRow.wordSegs = newSegs;
+      }
+    } else {
+      i++;
+    }
+  }
+  return rows;
 }
 
 interface SplitDiffRow {
@@ -48,8 +379,8 @@ interface SplitDiffRow {
   file: string;
   metaText?: string;
   metaCls?: string;
-  left?: { text: string; cls: string; num: number };
-  right?: { text: string; cls: string; num: number };
+  left?: { text: string; cls: string; num: number; wordSegs?: WordDiffSeg[] };
+  right?: { text: string; cls: string; num: number; wordSegs?: WordDiffSeg[] };
 }
 
 function buildSplitRows(diff: string): SplitDiffRow[] {
@@ -97,18 +428,24 @@ function buildSplitRows(diff: string): SplitDiffRow[] {
       }
       const pairs = Math.max(dels.length, adds.length);
       for (let p = 0; p < pairs; p++) {
+        let oldSegs: WordDiffSeg[] | undefined;
+        let newSegs: WordDiffSeg[] | undefined;
+        if (dels[p] && adds[p]) {
+          const wd = computeWordDiff(dels[p].text.slice(1), adds[p].text.slice(1));
+          oldSegs = wd.oldSegs;
+          newSegs = wd.newSegs;
+        }
         rows.push({
           idx: seq++,
           kind: "pair",
           file: currentFile,
-          left: dels[p] ? { text: dels[p].text, cls: "dl-del", num: dels[p].num } : undefined,
-          right: adds[p] ? { text: adds[p].text, cls: "dl-add", num: adds[p].num } : undefined,
+          left: dels[p] ? { text: dels[p].text, cls: "dl-del", num: dels[p].num, wordSegs: oldSegs } : undefined,
+          right: adds[p] ? { text: adds[p].text, cls: "dl-add", num: adds[p].num, wordSegs: newSegs } : undefined,
         });
       }
       continue;
     }
 
-    // Context line
     rows.push({
       idx: seq++,
       kind: "pair",
@@ -149,7 +486,9 @@ function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
 
 function UnifiedDiffView(props: {
   diff: string;
+  fileHint?: string;
   mode?: "unified" | "split";
+  wrapLines?: boolean;
   auditFindings?: DiffAuditFinding[];
   onCommentLine?: (file: string, lineText: string, note: string) => void;
   onQueueComment?: (file: string, lineText: string, note: string) => void;
@@ -157,27 +496,20 @@ function UnifiedDiffView(props: {
 }) {
   const [activeKey, setActiveKey] = createSignal<string | null>(null);
   const [commentText, setCommentText] = createSignal("");
+  const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
+  const [rangeStartIdx, setRangeStartIdx] = createSignal<number | null>(null);
+  const [rangeEndIdx, setRangeEndIdx] = createSignal<number | null>(null);
+
+  createEffect(
+    () => hlReady(),
+    (ready) => {
+      if (ready) return;
+      void loadHighlighter().then(() => setHlReady(true));
+    },
+  );
 
   const rawLines = createMemo(() => (props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : []));
-  const parsedLines = createMemo(() => {
-    const raw = rawLines();
-    let currentFile = "";
-    let newLn = 0;
-    return raw.map((text, idx) => {
-      if (text.startsWith("+++ b/")) currentFile = text.slice(6).trim();
-      else if (text.startsWith("+++ ")) currentFile = text.slice(4).trim();
-      const cls = classifyDiffLine(text);
-      let lineNum = 0;
-      if (cls === "dl-hunk") {
-        const m = text.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-        if (m) newLn = Number(m[1]);
-      } else if (cls === "dl-add" || cls === "dl-ctx") {
-        lineNum = newLn++;
-      }
-      const commentable = cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx";
-      return { idx, text, cls, file: currentFile, lineNum, commentable };
-    });
-  });
+  const parsedLines = createMemo(() => buildUnifiedRows(rawLines()));
 
   const findingsByFileLine = createMemo(() => {
     const map = new Map<string, DiffAuditFinding[]>();
@@ -194,6 +526,22 @@ function UnifiedDiffView(props: {
 
   const splitRows = createMemo(() => (props.mode === "split" ? buildSplitRows(props.diff) : []));
 
+  const selectedRangeBounds = createMemo(() => {
+    const s = rangeStartIdx();
+    const e = rangeEndIdx();
+    if (s === null) return null;
+    const hi = e !== null ? Math.max(s, e) : s;
+    const lo = e !== null ? Math.min(s, e) : s;
+    return { lo, hi };
+  });
+
+  const clearCommentState = () => {
+    setCommentText("");
+    setActiveKey(null);
+    setRangeStartIdx(null);
+    setRangeEndIdx(null);
+  };
+
   const submitComment = (file: string, lineText: string, sendNow = false) => {
     const note = commentText().trim();
     if (!note) return;
@@ -202,11 +550,63 @@ function UnifiedDiffView(props: {
     } else if (props.onCommentLine) {
       props.onCommentLine(file, lineText, note);
     }
-    setCommentText("");
-    setActiveKey(null);
+    clearCommentState();
+  };
+
+  const handleUnifiedLineSelect = (row: ParsedUnifiedRow, shiftKey: boolean) => {
+    const key = `u-${row.idx}`;
+    if (shiftKey && rangeStartIdx() !== null) {
+      const rows = parsedLines();
+      const anchor = rows[rangeStartIdx()!];
+      if (anchor && anchor.file === row.file) {
+        const hi = Math.max(rangeStartIdx()!, row.idx);
+        setRangeEndIdx(row.idx);
+        setActiveKey(`u-${hi}`);
+        return;
+      }
+    }
+    if (activeKey() === key && rangeEndIdx() === null) {
+      clearCommentState();
+    } else {
+      setRangeStartIdx(row.idx);
+      setRangeEndIdx(null);
+      setActiveKey(key);
+      setCommentText("");
+    }
+  };
+
+  const buildRangeContext = (fallbackRow: ParsedUnifiedRow): { loc: string; snippet: string; count: number } => {
+    const bounds = selectedRangeBounds();
+    const rows = parsedLines();
+    if (!bounds || bounds.lo === bounds.hi) {
+      const f = fallbackRow.file || props.fileHint || "";
+      const ln = fallbackRow.newNum || fallbackRow.oldNum;
+      return {
+        loc: ln ? `${f}:L${ln}` : f,
+        snippet: fallbackRow.text,
+        count: 1,
+      };
+    }
+    const slice = rows.slice(bounds.lo, bounds.hi + 1).filter((r) => r.commentable);
+    if (slice.length === 0) {
+      return { loc: fallbackRow.file || props.fileHint || "", snippet: fallbackRow.text, count: 1 };
+    }
+    const f = slice[0].file || fallbackRow.file || props.fileHint || "";
+    const firstLn = slice[0].newNum || slice[0].oldNum;
+    const lastLn = slice[slice.length - 1].newNum || slice[slice.length - 1].oldNum;
+    const loc = firstLn && lastLn && lastLn !== firstLn ? `${f}:L${firstLn}-L${lastLn}` : firstLn ? `${f}:L${firstLn}` : f;
+    return {
+      loc,
+      snippet: slice.map((r) => r.text).join("\n"),
+      count: slice.length,
+    };
   };
 
   const canComment = () => Boolean(props.onCommentLine || props.onQueueComment);
+  const lineWrapStyle = () =>
+    props.wrapLines
+      ? "white-space:pre-wrap;word-break:break-word;min-width:0;flex:1;"
+      : "white-space:pre;flex:1;";
 
   return (
     <Show
@@ -216,31 +616,74 @@ function UnifiedDiffView(props: {
       <Show
         when={props.mode === "split"}
         fallback={
-          <div class="diff-scroll">
+          <div class="diff-scroll" style={props.wrapLines ? "overflow-x:hidden;" : undefined}>
             <For each={parsedLines()}>
               {(row) => {
                 const key = `u-${row.idx}`;
+                const filePath = () => row.file || props.fileHint || "";
+                const lang = () => langFromFilePath(filePath());
+                const inRange = () => {
+                  const b = selectedRangeBounds();
+                  return Boolean(b && row.idx >= b.lo && row.idx <= b.hi && row.commentable);
+                };
+                const html = createMemo(() => {
+                  if (row.cls === "dl-meta" || row.cls === "dl-file" || row.cls === "dl-hunk") return "";
+                  return renderDiffCodeHtml(row.text, row.cls, lang(), hlReady(), row.wordSegs);
+                });
                 return (
                   <>
-                    <div class={`diff-line ${row.cls} ${row.commentable && canComment() ? "commentable" : ""}`}>
+                    <div
+                      class={`diff-line ${row.cls} ${row.commentable && canComment() ? "commentable" : ""}`}
+                      style={
+                        inRange()
+                          ? "background:rgba(125,211,252,0.16);outline:1px solid rgba(125,211,252,0.32);"
+                          : props.wrapLines
+                            ? "white-space:pre-wrap;min-width:0;"
+                            : undefined
+                      }
+                    >
                       <Show when={row.commentable && canComment()}>
                         <button
                           type="button"
                           class="diff-comment-btn"
-                          title="Add review comment on this line"
-                          onClick={() => {
-                            if (activeKey() === key) {
-                              setActiveKey(null);
-                            } else {
-                              setActiveKey(key);
-                              setCommentText("");
-                            }
-                          }}
+                          title="Click to comment · Shift+click another line for a multi-line range"
+                          onClick={(e) => handleUnifiedLineSelect(row, e.shiftKey)}
                         >
                           +
                         </button>
                       </Show>
-                      <span class="diff-line-text">{row.text || " "}</span>
+                      <Show when={row.commentable}>
+                        <span
+                          class="diff-ln diff-ln-old"
+                          title={canComment() ? "Click or Shift+click for range comment" : undefined}
+                          style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:6px;color:var(--text-dim);opacity:0.62;user-select:none;cursor:pointer;font-size:10.5px;"
+                          onClick={(e) => {
+                            if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
+                          }}
+                        >
+                          {row.oldNum || ""}
+                        </span>
+                        <span
+                          class="diff-ln diff-ln-new"
+                          title={canComment() ? "Click or Shift+click for range comment" : undefined}
+                          style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:8px;margin-right:6px;border-right:1px solid var(--border);color:var(--text-dim);opacity:0.72;user-select:none;cursor:pointer;font-size:10.5px;"
+                          onClick={(e) => {
+                            if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
+                          }}
+                        >
+                          {row.newNum || ""}
+                        </span>
+                      </Show>
+                      <Show
+                        when={html()}
+                        fallback={
+                          <span class="diff-line-text" style={lineWrapStyle()}>
+                            {row.text || " "}
+                          </span>
+                        }
+                      >
+                        <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={html()} />
+                      </Show>
                       <Show when={row.cls === "dl-hunk" && props.onHunkAction}>
                         <span class="diff-hunk-acts">
                           <button
@@ -272,8 +715,8 @@ function UnifiedDiffView(props: {
                     </div>
                     <Show
                       when={
-                        row.lineNum > 0 &&
-                        findingsByFileLine().get(`${row.file.replace(/^\.?\//, "")}:${row.lineNum}`)
+                        row.newNum > 0 &&
+                        findingsByFileLine().get(`${filePath().replace(/^\.?\//, "")}:${row.newNum}`)
                       }
                     >
                       {(matches) => (
@@ -291,7 +734,7 @@ function UnifiedDiffView(props: {
                                   class="mini-btn"
                                   onClick={() =>
                                     props.onQueueComment?.(
-                                      f.file || row.file,
+                                      f.file || filePath(),
                                       row.text,
                                       `[${(f.severity || "nit").toUpperCase()}] ${f.title}: ${f.comment}`,
                                     )
@@ -306,43 +749,57 @@ function UnifiedDiffView(props: {
                       )}
                     </Show>
                     <Show when={activeKey() === key}>
-                      <form
-                        class="diff-inline-comment"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          submitComment(row.file, row.text, false);
-                        }}
-                      >
-                        <input
-                          class="settings-path-input slim"
-                          type="text"
-                          autofocus
-                          placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
-                          value={commentText()}
-                          onInput={(e) => setCommentText(e.currentTarget.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") setActiveKey(null);
-                          }}
-                        />
-                        <button type="button" class="mini-btn" onClick={() => setActiveKey(null)}>
-                          Cancel
-                        </button>
-                        <Show when={props.onQueueComment}>
-                          <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
-                            + Queue
-                          </button>
-                        </Show>
-                        <Show when={props.onCommentLine}>
-                          <button
-                            type="button"
-                            class={props.onQueueComment ? "mini-btn" : "primary-btn"}
-                            disabled={!commentText().trim()}
-                            onClick={() => submitComment(row.file, row.text, true)}
+                      {(() => {
+                        const ctx = () => buildRangeContext(row);
+                        return (
+                          <form
+                            class="diff-inline-comment"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const c = ctx();
+                              submitComment(c.loc, c.snippet, false);
+                            }}
                           >
-                            Send now
-                          </button>
-                        </Show>
-                      </form>
+                            <Show when={ctx().count > 1}>
+                              <span class="tp-tag" title="Multi-line range selected (Shift+click)">
+                                {ctx().loc} ({ctx().count}L)
+                              </span>
+                            </Show>
+                            <input
+                              class="settings-path-input slim"
+                              type="text"
+                              autofocus
+                              placeholder={`Review note on ${ctx().loc || "line"}… (Shift+click another line for range)`}
+                              value={commentText()}
+                              onInput={(e) => setCommentText(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") clearCommentState();
+                              }}
+                            />
+                            <button type="button" class="mini-btn" onClick={clearCommentState}>
+                              Cancel
+                            </button>
+                            <Show when={props.onQueueComment}>
+                              <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
+                                + Queue
+                              </button>
+                            </Show>
+                            <Show when={props.onCommentLine}>
+                              <button
+                                type="button"
+                                class={props.onQueueComment ? "mini-btn" : "primary-btn"}
+                                disabled={!commentText().trim()}
+                                onClick={() => {
+                                  const c = ctx();
+                                  submitComment(c.loc, c.snippet, true);
+                                }}
+                              >
+                                Send now
+                              </button>
+                            </Show>
+                          </form>
+                        );
+                      })()}
                     </Show>
                   </>
                 );
@@ -355,7 +812,17 @@ function UnifiedDiffView(props: {
           <For each={splitRows()}>
             {(row) => {
               const key = `s-${row.idx}`;
+              const filePath = () => row.file || props.fileHint || "";
+              const lang = () => langFromFilePath(filePath());
               const commentLineText = () => row.right?.text ?? row.left?.text ?? "";
+              const leftHtml = createMemo(() =>
+                row.left ? renderDiffCodeHtml(row.left.text, row.left.cls, lang(), hlReady(), row.left.wordSegs) : "",
+              );
+              const rightHtml = createMemo(() =>
+                row.right
+                  ? renderDiffCodeHtml(row.right.text, row.right.cls, lang(), hlReady(), row.right.wordSegs)
+                  : "",
+              );
               return (
                 <>
                   <Show
@@ -369,9 +836,16 @@ function UnifiedDiffView(props: {
                     <div class="diff-split-row">
                       <div class={`diff-split-cell ${row.left?.cls || "dl-empty"}`}>
                         <span class="diff-ln">{row.left?.num ? row.left.num : ""}</span>
-                        <span class="diff-line-text">{row.left?.text ?? ""}</span>
+                        <Show
+                          when={leftHtml()}
+                          fallback={<span class="diff-line-text" style={lineWrapStyle()}>{row.left?.text ?? ""}</span>}
+                        >
+                          <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={leftHtml()} />
+                        </Show>
                       </div>
-                      <div class={`diff-split-cell right ${row.right?.cls || "dl-empty"} ${canComment() ? "commentable" : ""}`}>
+                      <div
+                        class={`diff-split-cell right ${row.right?.cls || "dl-empty"} ${canComment() ? "commentable" : ""}`}
+                      >
                         <Show when={canComment()}>
                           <button
                             type="button"
@@ -389,7 +863,12 @@ function UnifiedDiffView(props: {
                           </button>
                         </Show>
                         <span class="diff-ln">{row.right?.num ? row.right.num : ""}</span>
-                        <span class="diff-line-text">{row.right?.text ?? ""}</span>
+                        <Show
+                          when={rightHtml()}
+                          fallback={<span class="diff-line-text" style={lineWrapStyle()}>{row.right?.text ?? ""}</span>}
+                        >
+                          <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={rightHtml()} />
+                        </Show>
                       </div>
                     </div>
                     <Show when={activeKey() === key}>
@@ -397,14 +876,16 @@ function UnifiedDiffView(props: {
                         class="diff-inline-comment"
                         onSubmit={(e) => {
                           e.preventDefault();
-                          submitComment(row.file, commentLineText(), false);
+                          const ln = row.right?.num || row.left?.num;
+                          const loc = ln ? `${filePath()}:L${ln}` : filePath();
+                          submitComment(loc, commentLineText(), false);
                         }}
                       >
                         <input
                           class="settings-path-input slim"
                           type="text"
                           autofocus
-                          placeholder={`Review note${row.file ? ` on ${row.file}` : ""}…`}
+                          placeholder={`Review note${filePath() ? ` on ${filePath()}` : ""}…`}
                           value={commentText()}
                           onInput={(e) => setCommentText(e.currentTarget.value)}
                           onKeyDown={(e) => {
@@ -424,7 +905,11 @@ function UnifiedDiffView(props: {
                             type="button"
                             class={props.onQueueComment ? "mini-btn" : "primary-btn"}
                             disabled={!commentText().trim()}
-                            onClick={() => submitComment(row.file, commentLineText(), true)}
+                            onClick={() => {
+                              const ln = row.right?.num || row.left?.num;
+                              const loc = ln ? `${filePath()}:L${ln}` : filePath();
+                              submitComment(loc, commentLineText(), true);
+                            }}
                           >
                             Send now
                           </button>
@@ -442,16 +927,37 @@ function UnifiedDiffView(props: {
   );
 }
 
-function splitDiffByFile(rawDiff: string): Array<{ file: string; diff: string }> {
+interface DiffFileChunk {
+  file: string;
+  diff: string;
+  additions: number;
+  deletions: number;
+  isTest: boolean;
+  isGenerated: boolean;
+}
+
+function splitDiffByFile(rawDiff: string): DiffFileChunk[] {
   if (!rawDiff.trim()) return [];
-  const lines = rawDiff.split("\n");
-  const out: Array<{ file: string; diff: string }> = [];
+  const lines = rawDiff.replace(/\r\n/g, "\n").split("\n");
+  const out: DiffFileChunk[] = [];
   let curFile = "";
   let buf: string[] = [];
+  let adds = 0;
+  let dels = 0;
   const flush = () => {
     if (buf.length > 0) {
-      out.push({ file: curFile || "diff", diff: buf.join("\n") });
+      const f = curFile || "diff";
+      out.push({
+        file: f,
+        diff: buf.join("\n"),
+        additions: adds,
+        deletions: dels,
+        isTest: isTestFile(f),
+        isGenerated: isGeneratedFile(f),
+      });
       buf = [];
+      adds = 0;
+      dels = 0;
     }
   };
   for (const ln of lines) {
@@ -461,11 +967,33 @@ function splitDiffByFile(rawDiff: string): Array<{ file: string; diff: string }>
       curFile = m ? m[1] : ln;
       buf.push(ln);
     } else {
+      if (ln.startsWith("+++ b/")) curFile = ln.slice(6).trim();
+      else if (ln.startsWith("+") && !ln.startsWith("+++")) adds++;
+      else if (ln.startsWith("-") && !ln.startsWith("---")) dels++;
       buf.push(ln);
     }
   }
   flush();
   return out;
+}
+
+interface FileTreeGroup {
+  dir: string;
+  files: DiffFileChunk[];
+}
+
+function groupChunksByDir(chunks: DiffFileChunk[]): FileTreeGroup[] {
+  const map = new Map<string, DiffFileChunk[]>();
+  for (const ch of chunks) {
+    const slash = ch.file.lastIndexOf("/");
+    const dir = slash >= 0 ? ch.file.slice(0, slash) : ".";
+    const list = map.get(dir);
+    if (list) list.push(ch);
+    else map.set(dir, [ch]);
+  }
+  return [...map.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([dir, files]) => ({ dir, files }));
 }
 
 export interface TurnCheckpointItem {
@@ -497,6 +1025,8 @@ export interface DiffPaneProps {
   onClosePane: () => void;
 }
 
+type DiffScope = "uncommitted" | "commits" | "base_vs_head";
+
 export function DiffPane(props: DiffPaneProps) {
   const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints" | "radar">("diff");
   const [radar, setRadar] = createSignal<ConflictRadarResponse | null>(null);
@@ -525,16 +1055,146 @@ export function DiffPane(props: DiffPaneProps) {
   const [fileActMsg, setFileActMsg] = createSignal("");
   const [branchesOpen, setBranchesOpen] = createSignal(false);
   const [branchesData, setBranchesData] = createSignal<GitBranchesResponse | null>(null);
+  const [branchSearch, setBranchSearch] = createSignal("");
   const [branchBusy, setBranchBusy] = createSignal(false);
   const [branchMsg, setBranchMsg] = createSignal("");
   const [newBranchName, setNewBranchName] = createSignal("");
   const [stashMsg, setStashMsg] = createSignal("");
   const [suggestingMsg, setSuggestingMsg] = createSignal(false);
 
+  // Git Sync state & guardrails
+  const [syncStatus, setSyncStatus] = createSignal<GitSyncStatusResponse | null>(null);
+  const [syncBusy, setSyncBusy] = createSignal<"" | "fetch" | "pull" | "push" | "rebase">("");
+  const [syncFeedback, setSyncFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [pushDefaultGuardOpen, setPushDefaultGuardOpen] = createSignal(false);
+  const [pushFeatureBranch, setPushFeatureBranch] = createSignal("");
+  const [pushHookGuardOpen, setPushHookGuardOpen] = createSignal(false);
+  const [pendingPushNewBranch, setPendingPushNewBranch] = createSignal("");
+
+  // Upgraded Diff Viewer toolbar state
+  const [diffScope, setDiffScope] = createSignal<DiffScope>("uncommitted");
+  const [commitsList, setCommitsList] = createSignal<GitCommitItem[]>([]);
+  const [selectedCommitSha, setSelectedCommitSha] = createSignal("");
+  const [scopedDiff, setScopedDiff] = createSignal("");
+  const [scopedDiffLoading, setScopedDiffLoading] = createSignal(false);
+  const [ignoreWs, setIgnoreWs] = createSignal(false);
+  const [wrapLines, setWrapLines] = createSignal(false);
+  const [hideTests, setHideTests] = createSignal(false);
+  const [showFileTree, setShowFileTree] = createSignal(true);
+  const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(new Set());
+  const [fileCommentOpen, setFileCommentOpen] = createSignal<string | null>(null);
+  const [fileCommentNote, setFileCommentNote] = createSignal("");
+  const [copiedPath, setCopiedPath] = createSignal("");
+
+  // Ship / review / audit state
+  const [shipOpen, setShipOpen] = createSignal(false);
+  const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
+  const [shipCommitMsg, setShipCommitMsg] = createSignal("");
+  const [shipPrTitle, setShipPrTitle] = createSignal("");
+  const [shipPrDraft, setShipPrDraft] = createSignal(false);
+  const [shipBusy, setShipBusy] = createSignal(false);
+  const [shipFeedback, setShipFeedback] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+  const [diffMode, setDiffMode] = createSignal<"unified" | "split">(
+    localStorage.getItem("duet.diff.mode") === "split" ? "split" : "unified",
+  );
+  const [reviewQueue, setReviewQueue] = createSignal<QueuedReviewComment[]>([]);
+  const [reviewedFiles, setReviewedFiles] = createSignal<Record<string, boolean>>({});
+  const [auditBusy, setAuditBusy] = createSignal(false);
+  const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
+  const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
+
+  const loadSyncStatus = async () => {
+    try {
+      const st = await api.gitSyncStatus(props.dir);
+      setSyncStatus(st);
+    } catch {
+      setSyncStatus(null);
+    }
+  };
+
+  const loadCommitsList = async () => {
+    try {
+      const res = await api.gitCommits(props.dir);
+      const list = res.commits || [];
+      setCommitsList(list);
+      if (list.length > 0 && !selectedCommitSha()) {
+        setSelectedCommitSha(list[0].sha);
+      }
+      return list;
+    } catch {
+      setCommitsList([]);
+      return [] as GitCommitItem[];
+    }
+  };
+
+  const loadScopedDiff = async (scope = diffScope(), sha = selectedCommitSha(), ws = ignoreWs()) => {
+    if (scope === "uncommitted" && !ws) {
+      setScopedDiff("");
+      return;
+    }
+    setScopedDiffLoading(true);
+    try {
+      if (scope === "commits") {
+        let targetSha = sha;
+        if (!targetSha) {
+          const list = await loadCommitsList();
+          targetSha = list[0]?.sha || "";
+        }
+        if (!targetSha) {
+          setScopedDiff("");
+          return;
+        }
+        const res = await api.gitCommitDiff({ dir: props.dir, sha: targetSha, ignoreWs: ws });
+        setScopedDiff(res.ok ? res.diff : "");
+      } else if (scope === "base_vs_head") {
+        const base = syncStatus()?.default_branch || "main";
+        const res = await api.gitCommitDiff({ dir: props.dir, base, ignoreWs: ws });
+        setScopedDiff(res.ok ? res.diff : "");
+      } else {
+        const res = await api.gitCommitDiff({ dir: props.dir, ignoreWs: ws });
+        setScopedDiff(res.ok ? res.diff : "");
+      }
+    } catch {
+      setScopedDiff("");
+    } finally {
+      setScopedDiffLoading(false);
+    }
+  };
+
+  const loadShip = async () => {
+    try {
+      setShipStatus(await api.vcsShipStatus(props.dir));
+    } catch {
+      setShipStatus(null);
+    }
+  };
+
+  const loadGit = async () => {
+    setLoading(true);
+    try {
+      const ov = await api.gitOverview(props.dir);
+      setGit(ov);
+      setSelectedFile("");
+      setFileDiff("");
+    } catch {
+      setGit(null);
+    } finally {
+      setLoading(false);
+    }
+    void loadSyncStatus();
+    if (diffScope() !== "uncommitted" || ignoreWs()) {
+      void loadScopedDiff(diffScope(), selectedCommitSha(), ignoreWs());
+    }
+  };
+
   const loadBranches = async () => {
     try {
-      const res = await api.gitBranches(props.dir);
-      setBranchesData(res);
+      const [br, sync] = await Promise.all([
+        api.gitBranches(props.dir).catch(() => null),
+        api.gitSyncStatus(props.dir).catch(() => null),
+      ]);
+      setBranchesData(br);
+      if (sync) setSyncStatus(sync);
     } catch {
       setBranchesData(null);
     }
@@ -579,6 +1239,64 @@ export function DiffPane(props: DiffPaneProps) {
     } finally {
       setBranchBusy(false);
     }
+  };
+
+  const executeSyncAction = async (
+    action: "fetch" | "pull" | "push" | "rebase",
+    opts?: { new_branch?: string; approve_hooks?: boolean; onto?: string },
+  ) => {
+    if (syncBusy()) return;
+    setSyncBusy(action);
+    setSyncFeedback(null);
+    setPushDefaultGuardOpen(false);
+    setPushHookGuardOpen(false);
+    try {
+      const res = await api.gitSyncAction(action, {
+        dir: props.dir,
+        new_branch: opts?.new_branch || "",
+        approve_hooks: opts?.approve_hooks ?? true,
+        onto: opts?.onto || `origin/${syncStatus()?.default_branch || "main"}`,
+      });
+      setSyncFeedback({
+        ok: res.ok,
+        text: res.ok ? res.output || `git ${action} succeeded` : res.error || `git ${action} failed`,
+      });
+      await Promise.all([loadSyncStatus(), loadGit(), loadShip()]);
+    } catch (err) {
+      setSyncFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : `git ${action} failed`,
+      });
+    } finally {
+      setSyncBusy("");
+    }
+  };
+
+  const triggerPushWithGuardrails = () => {
+    const st = syncStatus();
+    if (st?.is_default_branch) {
+      setPushFeatureBranch(`feat/${Date.now().toString(36).slice(-4)}`);
+      setPushDefaultGuardOpen(true);
+      setPushHookGuardOpen(false);
+      return;
+    }
+    if (st?.has_pre_push_hook) {
+      setPendingPushNewBranch("");
+      setPushHookGuardOpen(true);
+      return;
+    }
+    void executeSyncAction("push", { approve_hooks: true });
+  };
+
+  const proceedPushAfterDefaultGuard = (newBranch = "") => {
+    const st = syncStatus();
+    setPushDefaultGuardOpen(false);
+    if (st?.has_pre_push_hook) {
+      setPendingPushNewBranch(newBranch);
+      setPushHookGuardOpen(true);
+      return;
+    }
+    void executeSyncAction("push", { new_branch: newBranch, approve_hooks: true });
   };
 
   const runHunkAction = async (patch: string, action: "stage" | "discard") => {
@@ -655,28 +1373,127 @@ export function DiffPane(props: DiffPaneProps) {
       setFileActBusy(false);
     }
   };
-  const [shipOpen, setShipOpen] = createSignal(false);
-  const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
-  const [shipCommitMsg, setShipCommitMsg] = createSignal("");
-  const [shipPrTitle, setShipPrTitle] = createSignal("");
-  const [shipPrDraft, setShipPrDraft] = createSignal(false);
-  const [shipBusy, setShipBusy] = createSignal(false);
-  const [shipFeedback, setShipFeedback] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
-  const [diffMode, setDiffMode] = createSignal<"unified" | "split">(
-    localStorage.getItem("duet.diff.mode") === "split" ? "split" : "unified",
+
+  const activeDiffText = createMemo(() => {
+    if (tab() === "jj") return jj()?.diff ?? "";
+    if (diffScope() !== "uncommitted") return scopedDiff();
+    if (selectedFile()) return fileDiff();
+    if (ignoreWs()) return scopedDiff();
+    return git()?.diff ?? "";
+  });
+
+  const allDiffChunks = createMemo(() => splitDiffByFile(activeDiffText()));
+  const hiddenTestCount = createMemo(() => allDiffChunks().filter((c) => c.isTest).length);
+  const visibleDiffChunks = createMemo(() =>
+    hideTests() ? allDiffChunks().filter((c) => !c.isTest) : allDiffChunks(),
   );
-  const [reviewQueue, setReviewQueue] = createSignal<QueuedReviewComment[]>([]);
-  const [reviewedFiles, setReviewedFiles] = createSignal<Record<string, boolean>>({});
-  const [auditBusy, setAuditBusy] = createSignal(false);
-  const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
-  const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
+  const fileTreeGroups = createMemo(() => groupChunksByDir(visibleDiffChunks()));
+
+  const locBreakdown = createMemo(() => {
+    let codeAdd = 0;
+    let codeDel = 0;
+    let genAdd = 0;
+    let genDel = 0;
+    for (const c of allDiffChunks()) {
+      if (c.isGenerated) {
+        genAdd += c.additions;
+        genDel += c.deletions;
+      } else {
+        codeAdd += c.additions;
+        codeDel += c.deletions;
+      }
+    }
+    return { codeAdd, codeDel, genAdd, genDel };
+  });
+
+  const filteredLocalBranches = createMemo(() => {
+    const q = branchSearch().trim().toLowerCase();
+    const rich = branchesData()?.branches ?? [];
+    if (rich.length > 0) {
+      return q ? rich.filter((b) => b.name.toLowerCase().includes(q) || b.subject.toLowerCase().includes(q)) : rich;
+    }
+    const fallback = (syncStatus()?.local_branches ?? []).map((name) => ({
+      name,
+      current: name === syncStatus()?.branch,
+      upstream: "",
+      subject: "",
+    }));
+    return q ? fallback.filter((b) => b.name.toLowerCase().includes(q)) : fallback;
+  });
+
+  const filteredRemoteBranches = createMemo(() => {
+    const q = branchSearch().trim().toLowerCase();
+    const list = syncStatus()?.remote_branches ?? [];
+    return q ? list.filter((b) => b.toLowerCase().includes(q)) : list;
+  });
+
+  const handleLineComment = (file: string, lineText: string, note: string) => {
+    const loc = file || selectedFile() || git()?.branch || "diff";
+    props.onSpawnChatWithPrompt(
+      `Review comment on \`${loc}\`:\n\`\`\`diff\n${lineText}\n\`\`\`\n\n${note}`,
+    );
+  };
+
+  const handleQueueComment = (file: string, lineText: string, note: string) => {
+    const loc = file || selectedFile() || git()?.branch || "diff";
+    setReviewQueue((prev) => [
+      ...prev,
+      {
+        id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        file: loc,
+        lineText,
+        note,
+      },
+    ]);
+  };
+
+  const submitFileComment = (file: string, sendNow = false) => {
+    const note = fileCommentNote().trim();
+    if (!note) return;
+    if (sendNow) {
+      props.onSpawnChatWithPrompt(`File-level review comment on \`${file}\`:\n\n${note}`);
+    } else {
+      handleQueueComment(file, "(file-level comment)", note);
+    }
+    setFileCommentNote("");
+    setFileCommentOpen(null);
+  };
+
+  const copyFilePath = (file: string) => {
+    void navigator.clipboard?.writeText(file).then(() => {
+      setCopiedPath(file);
+      window.setTimeout(() => {
+        if (copiedPath() === file) setCopiedPath("");
+      }, 1500);
+    });
+  };
+
+  const openFileInEditor = (file: string) => {
+    void api.editorsOpen(joinWorkspacePath(props.dir, file), "auto", 0, 0).catch(() => {});
+  };
+
+  const toggleCollapseFile = (file: string) => {
+    setCollapsedFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(file)) next.delete(file);
+      else next.add(file);
+      return next;
+    });
+  };
+
+  const collapseAllFiles = () => {
+    setCollapsedFiles(new Set(visibleDiffChunks().map((c) => c.file)));
+  };
+
+  const expandAllFiles = () => {
+    setCollapsedFiles(new Set<string>());
+  };
 
   const runAiAudit = async () => {
     if (auditBusy()) return;
     setAuditBusy(true);
     try {
-      const diffText =
-        tab() === "prs" && selectedPr() ? selectedPr()!.diff : activeDiffText();
+      const diffText = tab() === "prs" && selectedPr() ? selectedPr()!.diff : activeDiffText();
       const res = await api.diffAudit({ dir: props.dir, diff: diffText });
       setAuditRes(res);
       const initChecked: Record<number, boolean> = {};
@@ -719,8 +1536,7 @@ export function DiffPane(props: DiffPaneProps) {
     });
   };
 
-  const reviewedStorageKey = () =>
-    `duet.diff.reviewed.${props.dir}::${git()?.branch || "HEAD"}`;
+  const reviewedStorageKey = () => `duet.diff.reviewed.${props.dir}::${git()?.branch || "HEAD"}`;
 
   createEffect(
     () => reviewedStorageKey(),
@@ -757,34 +1573,6 @@ export function DiffPane(props: DiffPaneProps) {
     } catch {}
   };
 
-  const loadShip = async () => {
-    try {
-      setShipStatus(await api.vcsShipStatus(props.dir));
-    } catch {
-      setShipStatus(null);
-    }
-  };
-
-  const handleLineComment = (file: string, lineText: string, note: string) => {
-    const loc = file || selectedFile() || git()?.branch || "diff";
-    props.onSpawnChatWithPrompt(
-      `Review comment on \`${loc}\`:\n\`\`\`diff\n${lineText}\n\`\`\`\n\n${note}`,
-    );
-  };
-
-  const handleQueueComment = (file: string, lineText: string, note: string) => {
-    const loc = file || selectedFile() || git()?.branch || "diff";
-    setReviewQueue((prev) => [
-      ...prev,
-      {
-        id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        file: loc,
-        lineText,
-        note,
-      },
-    ]);
-  };
-
   const sendQueuedReviewBatch = () => {
     const items = reviewQueue();
     if (items.length === 0) return;
@@ -809,20 +1597,6 @@ export function DiffPane(props: DiffPaneProps) {
       }
     } catch {
       setJj(null);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadGit = async () => {
-    setLoading(true);
-    try {
-      const ov = await api.gitOverview(props.dir);
-      setGit(ov);
-      setSelectedFile("");
-      setFileDiff("");
-    } catch {
-      setGit(null);
     } finally {
       setLoading(false);
     }
@@ -897,6 +1671,7 @@ export function DiffPane(props: DiffPaneProps) {
       return;
     }
     setSelectedFile(path);
+    setDiffScope("uncommitted");
     try {
       const res = await api.gitFileDiff(path, props.dir);
       setFileDiff(res.diff);
@@ -980,17 +1755,15 @@ export function DiffPane(props: DiffPaneProps) {
     () => {
       setSelectedRev("@");
       setJjFeedback(null);
+      setSyncFeedback(null);
+      setDiffScope("uncommitted");
+      setSelectedCommitSha("");
+      setScopedDiff("");
       void loadJj("@", true);
       void loadGit();
       void loadRadar();
     },
   );
-
-  const activeDiffText = () => {
-    if (tab() === "jj") return jj()?.diff ?? "";
-    if (selectedFile()) return fileDiff();
-    return git()?.diff ?? "";
-  };
 
   const reviewInChat = () => {
     if (tab() === "prs" && selectedPr()) {
@@ -1010,6 +1783,38 @@ export function DiffPane(props: DiffPaneProps) {
     props.onSpawnChatWithPrompt(
       `Review these git changes on branch \`${git()?.branch || "HEAD"}\` for bugs, edge cases, and improvements:\n\n\`\`\`diff\n${diff}\n\`\`\``,
     );
+  };
+
+  const handleScopeChange = (next: DiffScope) => {
+    setDiffScope(next);
+    setSelectedFile("");
+    setFileDiff("");
+    setCollapsedFiles(new Set<string>());
+    if (next === "commits") {
+      void loadCommitsList().then((list) => {
+        const sha = selectedCommitSha() || list[0]?.sha || "";
+        if (sha) {
+          setSelectedCommitSha(sha);
+          void loadScopedDiff("commits", sha, ignoreWs());
+        }
+      });
+    } else if (next === "base_vs_head") {
+      void loadScopedDiff("base_vs_head", "", ignoreWs());
+    } else if (ignoreWs()) {
+      void loadScopedDiff("uncommitted", "", true);
+    } else {
+      setScopedDiff("");
+    }
+  };
+
+  const handleToggleIgnoreWs = () => {
+    const next = !ignoreWs();
+    setIgnoreWs(next);
+    if (next || diffScope() !== "uncommitted") {
+      void loadScopedDiff(diffScope(), selectedCommitSha(), next);
+    } else {
+      setScopedDiff("");
+    }
   };
 
   return (
@@ -1259,24 +2064,20 @@ export function DiffPane(props: DiffPaneProps) {
           </span>
         </Show>
         <Show when={tab() === "prs" && selectedPr()}>
-          <button
-            type="button"
-            class="mini-btn"
-            onClick={() => setSelectedPr(null)}
-          >
+          <button type="button" class="mini-btn" onClick={() => setSelectedPr(null)}>
             ← All PRs
           </button>
         </Show>
       </div>
 
-      {/* Inline Branch Switcher & Stash Drawer */}
+      {/* Inline Searchable Branch Switcher (Local + Remote) & Stash Drawer */}
       <Show when={branchesOpen() && !props.overviewMode}>
         <div class="ship-drawer branch-drawer">
           <div class="ship-drawer-head">
             <div class="ship-head-left">
               <strong>Branches &amp; Stash</strong>
-              <Show when={branchesData()?.current}>
-                <span class="tp-tag">{branchesData()!.current}</span>
+              <Show when={syncStatus()?.branch || branchesData()?.current}>
+                <span class="tp-tag">{syncStatus()?.branch || branchesData()!.current}</span>
               </Show>
               <Show when={branchMsg()}>
                 <span class="tp-tag">{branchMsg()}</span>
@@ -1287,6 +2088,19 @@ export function DiffPane(props: DiffPaneProps) {
             </button>
           </div>
           <div class="ship-row">
+            <div style="position:relative;flex:1;display:flex;align-items:center;">
+              <span style="position:absolute;left:8px;opacity:0.55;pointer-events:none;display:inline-flex;">
+                <IconSearch size={12} />
+              </span>
+              <input
+                class="settings-path-input slim"
+                style="padding-left:26px;width:100%;"
+                type="text"
+                placeholder="Search local & remote branches…"
+                value={branchSearch()}
+                onInput={(e) => setBranchSearch(e.currentTarget.value)}
+              />
+            </div>
             <input
               class="settings-path-input slim"
               type="text"
@@ -1308,9 +2122,12 @@ export function DiffPane(props: DiffPaneProps) {
               + Create
             </button>
           </div>
-          <Show when={(branchesData()?.branches.length ?? 0) > 0}>
+          <Show when={filteredLocalBranches().length > 0}>
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-dim);margin-top:2px;">
+              Local ({filteredLocalBranches().length})
+            </div>
             <div class="branch-chips-row">
-              <For each={branchesData()!.branches.slice(0, 14)} keyed={(b) => b.name}>
+              <For each={filteredLocalBranches().slice(0, 24)} keyed={(b) => b.name}>
                 {(b) => (
                   <button
                     type="button"
@@ -1321,6 +2138,30 @@ export function DiffPane(props: DiffPaneProps) {
                   >
                     {b().current ? "● " : ""}
                     {b().name}
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={filteredRemoteBranches().length > 0}>
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-dim);margin-top:4px;">
+              Remote ({filteredRemoteBranches().length})
+            </div>
+            <div class="branch-chips-row">
+              <For each={filteredRemoteBranches().slice(0, 20)} keyed={(rb) => rb}>
+                {(rb) => (
+                  <button
+                    type="button"
+                    class="mini-btn branch-chip"
+                    style="opacity:0.85;"
+                    disabled={branchBusy()}
+                    title={`Switch / track remote branch ${rb()}`}
+                    onClick={() => {
+                      const localName = rb().replace(/^origin\//, "");
+                      void runBranchAction("switch", localName);
+                    }}
+                  >
+                    ☁ {rb()}
                   </button>
                 )}
               </For>
@@ -1407,9 +2248,7 @@ export function DiffPane(props: DiffPaneProps) {
                 class="settings-path-input slim"
                 type="text"
                 placeholder={
-                  shipStatus()?.vcs_kind === "jj"
-                    ? "Describe jj change…"
-                    : "Commit message…"
+                  shipStatus()?.vcs_kind === "jj" ? "Describe jj change…" : "Commit message…"
                 }
                 value={shipCommitMsg()}
                 onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
@@ -1533,7 +2372,6 @@ export function DiffPane(props: DiffPaneProps) {
           }
         >
           <div class="diff-body">
-            {/* Quick jj action bar */}
             <div class="jj-action-bar">
               <button
                 type="button"
@@ -1613,7 +2451,6 @@ export function DiffPane(props: DiffPaneProps) {
               )}
             </Show>
 
-            {/* Change Graph */}
             <div class="jj-graph-list">
               <For each={jj()?.changes ?? []} keyed={(c) => c.change_id + c.commit_id}>
                 {(ch) => {
@@ -1656,6 +2493,7 @@ export function DiffPane(props: DiffPaneProps) {
             <UnifiedDiffView
               diff={jj()?.diff ?? ""}
               mode={diffMode()}
+              wrapLines={wrapLines()}
               onCommentLine={handleLineComment}
               onQueueComment={handleQueueComment}
             />
@@ -1765,7 +2603,7 @@ export function DiffPane(props: DiffPaneProps) {
         )}
       </Show>
 
-      {/* Tab 1: Local Git Diff + Changed Files + Recent Commits */}
+      {/* Tab 1: Local Git Diff + Sync Bar + Diff Toolbar + File Tree + Syntax-Highlighted Diff */}
       <Show when={tab() === "diff"}>
         <Show
           when={git()?.is_repo}
@@ -1776,7 +2614,326 @@ export function DiffPane(props: DiffPaneProps) {
           }
         >
           <div class="diff-body">
-            <Show when={(git()?.changed.length ?? 0) > 0}>
+            {/* Git Sync Bar */}
+            <Show when={!props.overviewMode && syncStatus()?.ok ? syncStatus() : null}>
+              {(st) => (
+                <div
+                  class="git-sync-bar"
+                  style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface);font-size:11.5px;"
+                >
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    style="display:inline-flex;align-items:center;gap:4px;"
+                    title="Open searchable branch picker"
+                    onClick={() => {
+                      const next = !branchesOpen();
+                      setBranchesOpen(next);
+                      if (next) void loadBranches();
+                    }}
+                  >
+                    <IconBranch size={11} />
+                    <span>{st().branch || "HEAD"}</span>
+                  </button>
+                  <Show when={st().detached_head}>
+                    <span class="conn-badge warn" title="HEAD is detached from any branch">
+                      Detached HEAD
+                    </span>
+                  </Show>
+                  <Show when={st().diverged}>
+                    <span class="conn-badge err" title={`Ahead ${st().ahead}, behind ${st().behind}`}>
+                      ⇅ Diverged (↑{st().ahead} ↓{st().behind})
+                    </span>
+                  </Show>
+                  <Show when={!st().diverged && st().ahead > 0}>
+                    <span class="conn-badge ok" title={`${st().ahead} commit(s) ahead of ${st().upstream}`}>
+                      ↑{st().ahead} ahead
+                    </span>
+                  </Show>
+                  <Show when={!st().diverged && st().behind > 0}>
+                    <span class="conn-badge warn" title={`${st().behind} commit(s) behind ${st().upstream}`}>
+                      ↓{st().behind} behind
+                    </span>
+                  </Show>
+                  <Show when={!st().upstream && !st().detached_head}>
+                    <span class="conn-badge muted" title="No upstream branch configured yet">
+                      No upstream
+                    </span>
+                  </Show>
+                  <span class="spacer" />
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={Boolean(syncBusy())}
+                    title="git fetch --all --prune"
+                    onClick={() => void executeSyncAction("fetch")}
+                  >
+                    {syncBusy() === "fetch" ? "Fetching…" : "Fetch"}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={Boolean(syncBusy())}
+                    title="git pull --rebase --autostash"
+                    onClick={() => void executeSyncAction("pull")}
+                  >
+                    {syncBusy() === "pull" ? "Pulling…" : `Pull${st().behind > 0 ? ` (${st().behind})` : ""}`}
+                  </button>
+                  <button
+                    type="button"
+                    class={`mini-btn ${st().ahead > 0 ? "active-pill" : ""}`}
+                    disabled={Boolean(syncBusy())}
+                    title={
+                      st().is_default_branch
+                        ? `Push (guardrail active for default branch ${st().default_branch})`
+                        : "git push -u origin HEAD"
+                    }
+                    onClick={triggerPushWithGuardrails}
+                  >
+                    {syncBusy() === "push" ? "Pushing…" : `Push${st().ahead > 0 ? ` (${st().ahead})` : ""}`}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={Boolean(syncBusy())}
+                    title={`git rebase origin/${st().default_branch || "main"}`}
+                    onClick={() =>
+                      void executeSyncAction("rebase", {
+                        onto: `origin/${st().default_branch || "main"}`,
+                      })
+                    }
+                  >
+                    {syncBusy() === "rebase" ? "Rebasing…" : `Rebase ${st().default_branch || "main"}`}
+                  </button>
+                </div>
+              )}
+            </Show>
+
+            {/* Default Branch Push Guardrail */}
+            <Show when={pushDefaultGuardOpen()}>
+              <div
+                style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid rgba(251,191,36,0.35);background:rgba(251,191,36,0.08);font-size:11.5px;"
+              >
+                <IconAlertTriangle size={13} />
+                <strong>
+                  Commit &amp; push to default branch ({syncStatus()?.branch || "main"})?
+                </strong>
+                <input
+                  class="settings-path-input slim"
+                  style="width:170px;"
+                  type="text"
+                  placeholder="New feature branch…"
+                  value={pushFeatureBranch()}
+                  onInput={(e) => setPushFeatureBranch(e.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:24px;padding:0 9px;font-size:11px;"
+                  disabled={!pushFeatureBranch().trim()}
+                  onClick={() => proceedPushAfterDefaultGuard(pushFeatureBranch().trim())}
+                >
+                  Create branch &amp; Push
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => proceedPushAfterDefaultGuard("")}
+                >
+                  Push to {syncStatus()?.branch || "main"} anyway
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setPushDefaultGuardOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </Show>
+
+            {/* Pre-push Hook Trust Confirmation */}
+            <Show when={pushHookGuardOpen()}>
+              <div
+                style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid rgba(125,211,252,0.35);background:rgba(125,211,252,0.08);font-size:11.5px;"
+              >
+                <IconAlertTriangle size={13} />
+                <span>
+                  Executable <code>pre-push</code> git hook detected in this repo. Trust &amp; run it?
+                </span>
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:24px;padding:0 9px;font-size:11px;"
+                  onClick={() =>
+                    void executeSyncAction("push", {
+                      new_branch: pendingPushNewBranch(),
+                      approve_hooks: true,
+                    })
+                  }
+                >
+                  Run hook &amp; Push
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() =>
+                    void executeSyncAction("push", {
+                      new_branch: pendingPushNewBranch(),
+                      approve_hooks: false,
+                    })
+                  }
+                >
+                  Skip hook (--no-verify)
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setPushHookGuardOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </Show>
+
+            <Show when={syncFeedback()}>
+              {(fb) => (
+                <div
+                  class={`ship-feedback ${fb().ok ? "ok" : "err"}`}
+                  style="margin:0;border-radius:0;padding:5px 10px;display:flex;align-items:center;gap:8px;"
+                >
+                  <span style="flex:1;white-space:pre-wrap;font-size:11px;">{fb().text}</span>
+                  <button type="button" class="icon-btn" onClick={() => setSyncFeedback(null)}>
+                    ×
+                  </button>
+                </div>
+              )}
+            </Show>
+
+            {/* Diff Viewer Toolbar: Scope, File Tree, Expand/Collapse, Ignore WS, Wrap, Hide Tests, Code vs Gen LOC */}
+            <div
+              class="diff-viewer-toolbar"
+              style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface-elevated, var(--surface));font-size:11px;"
+            >
+              <div class="diff-mode-toggle" title="Diff scope">
+                <button
+                  type="button"
+                  class={`diff-mode-btn ${diffScope() === "uncommitted" ? "active" : ""}`}
+                  onClick={() => handleScopeChange("uncommitted")}
+                >
+                  Uncommitted
+                </button>
+                <button
+                  type="button"
+                  class={`diff-mode-btn ${diffScope() === "commits" ? "active" : ""}`}
+                  onClick={() => handleScopeChange("commits")}
+                >
+                  Commits
+                </button>
+                <button
+                  type="button"
+                  class={`diff-mode-btn ${diffScope() === "base_vs_head" ? "active" : ""}`}
+                  onClick={() => handleScopeChange("base_vs_head")}
+                >
+                  Base vs Head
+                </button>
+              </div>
+
+              <Show when={diffScope() === "commits"}>
+                <select
+                  class="settings-path-input slim"
+                  style="max-width:240px;height:24px;font-size:11px;padding:0 6px;"
+                  value={selectedCommitSha()}
+                  onChange={(e) => {
+                    const sha = e.currentTarget.value;
+                    setSelectedCommitSha(sha);
+                    void loadScopedDiff("commits", sha, ignoreWs());
+                  }}
+                >
+                  <For each={commitsList()}>
+                    {(c) => (
+                      <option value={c.sha}>
+                        {c.short} · {c.subject.slice(0, 48)} ({c.ago})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </Show>
+
+              <button
+                type="button"
+                class={`mini-btn ${showFileTree() ? "active-pill" : ""}`}
+                title="Toggle file tree sidebar"
+                onClick={() => setShowFileTree((v) => !v)}
+              >
+                {showFileTree() ? "Hide tree" : "Show tree"}
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                title="Expand all file diffs"
+                onClick={expandAllFiles}
+              >
+                Expand all
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                title="Collapse all file diffs"
+                onClick={collapseAllFiles}
+              >
+                Collapse all
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${ignoreWs() ? "active-pill" : ""}`}
+                title="Hide whitespace-only changes (git diff -w)"
+                onClick={handleToggleIgnoreWs}
+              >
+                Hide whitespace
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${wrapLines() ? "active-pill" : ""}`}
+                title="Toggle soft line wrapping"
+                style="display:inline-flex;align-items:center;gap:4px;"
+                onClick={() => setWrapLines((v) => !v)}
+              >
+                <IconWrapText size={11} />
+                <span>Wrap</span>
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${hideTests() ? "active-pill" : ""}`}
+                title="Hide test files from diff"
+                onClick={() => setHideTests((v) => !v)}
+              >
+                Hide tests ({hiddenTestCount()})
+              </button>
+
+              <span class="spacer" />
+
+              {/* Code vs Generated LOC breakdown badge */}
+              <Show when={allDiffChunks().length > 0}>
+                <span
+                  class="tp-tag"
+                  title="Code vs Generated lines of code"
+                  style="display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10.5px;"
+                >
+                  <span>Code</span>
+                  <span style="color:#86efac;">+{locBreakdown().codeAdd}</span>
+                  <span style="color:#fda4af;">-{locBreakdown().codeDel}</span>
+                  <Show when={locBreakdown().genAdd > 0 || locBreakdown().genDel > 0}>
+                    <span style="opacity:0.6;">
+                      · Gen +{locBreakdown().genAdd} -{locBreakdown().genDel}
+                    </span>
+                  </Show>
+                </span>
+              </Show>
+            </div>
+
+            {/* Changed files strip for Uncommitted scope */}
+            <Show when={diffScope() === "uncommitted" && (git()?.changed.length ?? 0) > 0}>
               <div class="diff-chip-strip">
                 <For each={git()!.changed} keyed={(c) => c.path}>
                   {(ch) => {
@@ -1847,21 +3004,256 @@ export function DiffPane(props: DiffPaneProps) {
               </Show>
             </Show>
 
-            <UnifiedDiffView
-              diff={activeDiffText()}
-              mode={diffMode()}
-              auditFindings={auditRes()?.findings}
-              onCommentLine={handleLineComment}
-              onQueueComment={handleQueueComment}
-              onHunkAction={(patch, action) => void runHunkAction(patch, action)}
-            />
+            {/* Main Diff Split: Collapsible File Tree + Per-File Collapsible Syntax-Highlighted Cards */}
+            <Show
+              when={!scopedDiffLoading()}
+              fallback={<div class="files-empty">Loading diff…</div>}
+            >
+              <div style="display:flex;flex:1;min-height:0;overflow:hidden;">
+                {/* Collapsible File Tree Sidebar */}
+                <Show when={showFileTree() && visibleDiffChunks().length > 1}>
+                  <aside
+                    class="diff-file-tree"
+                    style="width:210px;flex-shrink:0;border-right:1px solid var(--border);overflow:auto;padding:6px;background:var(--surface);font-size:11.5px;display:flex;flex-direction:column;gap:6px;"
+                  >
+                    <For each={fileTreeGroups()}>
+                      {(grp) => (
+                        <div>
+                          <div
+                            style="display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--text-dim);padding:2px 4px;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                            title={grp.dir}
+                          >
+                            <IconFolder size={11} />
+                            <span>{grp.dir}</span>
+                          </div>
+                          <For each={grp.files}>
+                            {(f) => {
+                              const base = () => f.file.split("/").pop() || f.file;
+                              const isRev = () => Boolean(reviewedFiles()[f.file]);
+                              const isCollapsed = () => collapsedFiles().has(f.file);
+                              return (
+                                <button
+                                  type="button"
+                                  class={`mini-btn ${selectedFile() === f.file ? "active-pill" : ""}`}
+                                  style={`width:100%;justify-content:space-between;text-align:left;padding:3px 6px;margin-top:2px;font-family:var(--mono);font-size:11px;opacity:${isRev() ? 0.6 : 1};`}
+                                  title={f.file}
+                                  onClick={() => {
+                                    if (isCollapsed()) toggleCollapseFile(f.file);
+                                    const el = document.getElementById(`diff-card-${encodeURIComponent(f.file)}`);
+                                    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                  }}
+                                >
+                                  <span style="display:inline-flex;align-items:center;gap:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                    <IconFileCode size={11} />
+                                    <span style="overflow:hidden;text-overflow:ellipsis;">{base()}</span>
+                                  </span>
+                                  <span style="flex-shrink:0;font-size:10px;display:inline-flex;gap:3px;">
+                                    <span style="color:#86efac;">+{f.additions}</span>
+                                    <span style="color:#fda4af;">-{f.deletions}</span>
+                                  </span>
+                                </button>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      )}
+                    </For>
+                  </aside>
+                </Show>
+
+                {/* File Diff Cards Container */}
+                <div style="flex:1;min-width:0;overflow:auto;display:flex;flex-direction:column;">
+                  <Show
+                    when={visibleDiffChunks().length > 0}
+                    fallback={
+                      <UnifiedDiffView
+                        diff={activeDiffText()}
+                        fileHint={selectedFile()}
+                        mode={diffMode()}
+                        wrapLines={wrapLines()}
+                        auditFindings={auditRes()?.findings}
+                        onCommentLine={handleLineComment}
+                        onQueueComment={handleQueueComment}
+                        onHunkAction={
+                          diffScope() === "uncommitted"
+                            ? (patch, action) => void runHunkAction(patch, action)
+                            : undefined
+                        }
+                      />
+                    }
+                  >
+                    <For each={visibleDiffChunks()} keyed={(c) => c.file}>
+                      {(chunk) => {
+                        const isCollapsed = () => collapsedFiles().has(chunk().file);
+                        const isRev = () => Boolean(reviewedFiles()[chunk().file]);
+                        return (
+                          <div
+                            id={`diff-card-${encodeURIComponent(chunk().file)}`}
+                            class="pr-file-card"
+                            style="margin:6px 8px;border:1px solid var(--border);border-radius:8px;overflow:hidden;flex-shrink:0;"
+                          >
+                            <div
+                              class="pr-file-head"
+                              style="display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--surface);border-bottom:1px solid var(--border);font-size:11.5px;flex-wrap:wrap;"
+                            >
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                style="width:20px;height:20px;font-size:10px;"
+                                title={isCollapsed() ? "Expand file" : "Collapse file"}
+                                onClick={() => toggleCollapseFile(chunk().file)}
+                              >
+                                {isCollapsed() ? "▸" : "▾"}
+                              </button>
+                              <span
+                                class="pr-file-name"
+                                style="font-family:var(--mono);font-size:11.5px;font-weight:500;cursor:pointer;"
+                                onClick={() => toggleCollapseFile(chunk().file)}
+                              >
+                                {chunk().file}
+                              </span>
+                              <span style="font-family:var(--mono);font-size:10.5px;display:inline-flex;gap:4px;">
+                                <span style="color:#86efac;">+{chunk().additions}</span>
+                                <span style="color:#fda4af;">-{chunk().deletions}</span>
+                              </span>
+                              <Show when={chunk().isTest}>
+                                <span class="tp-tag">test</span>
+                              </Show>
+                              <Show when={chunk().isGenerated}>
+                                <span class="tp-tag">generated</span>
+                              </Show>
+                              <span class="spacer" />
+                              <button
+                                type="button"
+                                class={`mini-btn ${fileCommentOpen() === chunk().file ? "active-pill" : ""}`}
+                                title="Add file-level review comment"
+                                onClick={() => {
+                                  if (fileCommentOpen() === chunk().file) {
+                                    setFileCommentOpen(null);
+                                  } else {
+                                    setFileCommentOpen(chunk().file);
+                                    setFileCommentNote("");
+                                  }
+                                }}
+                              >
+                                File comment
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                style="display:inline-flex;align-items:center;gap:3px;"
+                                title="Copy relative file path"
+                                onClick={() => copyFilePath(chunk().file)}
+                              >
+                                <Show when={copiedPath() === chunk().file} fallback={<IconCopy size={11} />}>
+                                  <IconCheck size={11} />
+                                </Show>
+                                <span>{copiedPath() === chunk().file ? "Copied" : "Copy path"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                title={`Open ${chunk().file} in external editor`}
+                                onClick={() => openFileInEditor(chunk().file)}
+                              >
+                                Open in Editor ↗
+                              </button>
+                              <label class="pr-viewed-check" style="margin-left:2px;">
+                                <input
+                                  type="checkbox"
+                                  checked={isRev()}
+                                  onChange={() => toggleReviewedFile(chunk().file)}
+                                />
+                                <span>Reviewed</span>
+                              </label>
+                            </div>
+
+                            {/* Inline File-Level Comment Form */}
+                            <Show when={fileCommentOpen() === chunk().file}>
+                              <form
+                                class="diff-inline-comment"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  submitFileComment(chunk().file, false);
+                                }}
+                              >
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  autofocus
+                                  placeholder={`File-level review note for ${chunk().file}…`}
+                                  value={fileCommentNote()}
+                                  onInput={(e) => setFileCommentNote(e.currentTarget.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Escape") setFileCommentOpen(null);
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => setFileCommentOpen(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  class="primary-btn"
+                                  disabled={!fileCommentNote().trim()}
+                                >
+                                  + Queue
+                                </button>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  disabled={!fileCommentNote().trim()}
+                                  onClick={() => submitFileComment(chunk().file, true)}
+                                >
+                                  Send now
+                                </button>
+                              </form>
+                            </Show>
+
+                            <Show when={!isCollapsed()}>
+                              <UnifiedDiffView
+                                diff={chunk().diff}
+                                fileHint={chunk().file}
+                                mode={diffMode()}
+                                wrapLines={wrapLines()}
+                                auditFindings={auditRes()?.findings}
+                                onCommentLine={handleLineComment}
+                                onQueueComment={handleQueueComment}
+                                onHunkAction={
+                                  diffScope() === "uncommitted"
+                                    ? (patch, action) => void runHunkAction(patch, action)
+                                    : undefined
+                                }
+                              />
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </Show>
+                </div>
+              </div>
+            </Show>
 
             <Show when={(git()?.commits.length ?? 0) > 0}>
               <div class="commits-strip">
                 <div class="commits-label">Recent Commits</div>
                 <For each={git()!.commits.slice(0, 5)} keyed={(c) => c.hash}>
                   {(c) => (
-                    <div class="commit-row">
+                    <div
+                      class="commit-row"
+                      style="cursor:pointer;"
+                      title="Click to inspect this commit's diff"
+                      onClick={() => {
+                        setDiffScope("commits");
+                        setSelectedCommitSha(c().hash);
+                        void loadCommitsList();
+                        void loadScopedDiff("commits", c().hash, ignoreWs());
+                      }}
+                    >
                       <span class="commit-hash">{c().hash}</span>
                       <span class="commit-subj">{c().subject}</span>
                       <span class="commit-when">{c().when}</span>
@@ -1911,7 +3303,6 @@ export function DiffPane(props: DiffPaneProps) {
                       </div>
                     </Show>
 
-                    {/* PR CI Checks, Failed Logs & AI Review Guide */}
                     <div class="pr-review-bar">
                       <button
                         type="button"
@@ -1977,7 +3368,6 @@ export function DiffPane(props: DiffPaneProps) {
                       <pre class="pr-failed-logs">{prChecks()!.failed_logs}</pre>
                     </Show>
 
-                    {/* Per-File Viewed Progress & Collapsible File Diffs */}
                     {(() => {
                       const chunks = createMemo(() => splitDiffByFile(pr().diff));
                       const viewedCnt = createMemo(() =>
@@ -1990,6 +3380,7 @@ export function DiffPane(props: DiffPaneProps) {
                             <UnifiedDiffView
                               diff={pr().diff}
                               mode={diffMode()}
+                              wrapLines={wrapLines()}
                               onCommentLine={handleLineComment}
                               onQueueComment={handleQueueComment}
                             />
@@ -2016,7 +3407,25 @@ export function DiffPane(props: DiffPaneProps) {
                                   <div class={`pr-file-card ${isViewed() ? "viewed" : ""}`}>
                                     <div class="pr-file-head">
                                       <span class="pr-file-name">{chunk().file}</span>
+                                      <span style="font-family:var(--mono);font-size:10.5px;display:inline-flex;gap:4px;">
+                                        <span style="color:#86efac;">+{chunk().additions}</span>
+                                        <span style="color:#fda4af;">-{chunk().deletions}</span>
+                                      </span>
                                       <span class="spacer" />
+                                      <button
+                                        type="button"
+                                        class="mini-btn"
+                                        onClick={() => copyFilePath(chunk().file)}
+                                      >
+                                        {copiedPath() === chunk().file ? "Copied" : "Copy path"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="mini-btn"
+                                        onClick={() => openFileInEditor(chunk().file)}
+                                      >
+                                        Editor ↗
+                                      </button>
                                       <label class="pr-viewed-check">
                                         <input
                                           type="checkbox"
@@ -2031,7 +3440,9 @@ export function DiffPane(props: DiffPaneProps) {
                                     <Show when={!isViewed()}>
                                       <UnifiedDiffView
                                         diff={chunk().diff}
+                                        fileHint={chunk().file}
                                         mode={diffMode()}
+                                        wrapLines={wrapLines()}
                                         onCommentLine={handleLineComment}
                                         onQueueComment={handleQueueComment}
                                       />
@@ -2159,6 +3570,7 @@ export function DiffPane(props: DiffPaneProps) {
                 <UnifiedDiffView
                   diff={cur()!.diff}
                   mode={diffMode()}
+                  wrapLines={wrapLines()}
                   onCommentLine={handleLineComment}
                   onQueueComment={handleQueueComment}
                 />
@@ -2172,9 +3584,7 @@ export function DiffPane(props: DiffPaneProps) {
       <Show when={tab() === "radar"}>
         <div class="diff-body radar-body">
           <div class="radar-head-bar">
-            <span class="radar-head-title">
-              File Conflict Radar & Worktree Merge Queue
-            </span>
+            <span class="radar-head-title">File Conflict Radar &amp; Worktree Merge Queue</span>
             <button
               type="button"
               class="mini-btn"
@@ -2190,7 +3600,8 @@ export function DiffPane(props: DiffPaneProps) {
               <div class="radar-section-title warn" style="display:flex;align-items:center;gap:6px;">
                 <IconAlertTriangle size={13} />
                 <span>
-                  {radar()!.overlaps.length} Overlapping {radar()!.overlaps.length === 1 ? "File" : "Files"} Across Active Worktrees
+                  {radar()!.overlaps.length} Overlapping{" "}
+                  {radar()!.overlaps.length === 1 ? "File" : "Files"} Across Active Worktrees
                 </span>
               </div>
               <div class="radar-overlap-list">
@@ -2203,7 +3614,9 @@ export function DiffPane(props: DiffPaneProps) {
                           {(rid, idx) => (
                             <span class="radar-branch-chip">
                               <IconBranch size={10} />
-                              <span>{ov().branches[idx()] || rid()} · {ov().titles[idx()] || "thread"}</span>
+                              <span>
+                                {ov().branches[idx()] || rid()} · {ov().titles[idx()] || "thread"}
+                              </span>
                             </span>
                           )}
                         </For>
@@ -2223,7 +3636,9 @@ export function DiffPane(props: DiffPaneProps) {
               when={(radar()?.worktrees.length ?? 0) > 0}
               fallback={
                 <div class="radar-empty">
-                  No isolated worktree threads active in this workspace. Launch a Race Arena run or delegate with worktree isolation to see live overlap detection and 1-click Verify & Merge here.
+                  No isolated worktree threads active in this workspace. Launch a Race Arena run or
+                  delegate with worktree isolation to see live overlap detection and 1-click Verify
+                  &amp; Merge here.
                 </div>
               }
             >

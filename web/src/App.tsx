@@ -93,6 +93,16 @@ const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export
 const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
 const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
 const CheatsheetModal = lazy(() => import("./CheatsheetModal"), { export: "CheatsheetModal" });
+const UsageDashboardModal = lazy(() => import("./UsageDashboardModal"), { export: "UsageDashboardModal" });
+const PullRequestsModal = lazy(() => import("./PullRequestsModal"), { export: "PullRequestsModal" });
+const IssuesModal = lazy(() => import("./IssuesModal"), { export: "IssuesModal" });
+const ThemeEditorModal = lazy(() => import("./ThemeEditorModal"), { export: "ThemeEditorModal" });
+const GuestShareModal = lazy(() => import("./GuestView"), { export: "GuestShareModal" });
+const GuestThreadPage = lazy(() => import("./GuestView"), { export: "GuestThreadPage" });
+const WelcomeWizard = lazy(() => import("./WelcomeWizard"), { export: "WelcomeWizard" });
+const RecentThreadsOverlay = lazy(() => import("./RecentThreadsOverlay"), { export: "RecentThreadsOverlay" });
+const DevicePane = lazy(() => import("./DevicePane"), { export: "DevicePane" });
+import { ReadAloudBar } from "./VoiceInput";
 const ImageLightboxModal = lazy(() => import("./ImageLightboxModal"), { export: "ImageLightboxModal" });
 const QuickLaunchModal = lazy(() => import("./QuickLaunchModal"), { export: "QuickLaunchModal" });
 const BroadcastModal = lazy(() => import("./BroadcastModal"), { export: "BroadcastModal" });
@@ -107,7 +117,7 @@ import {
   EventRecord,
   type IssueSummary,
   type LinkedRemoteHost,
-  NiriColumn,
+  StripColumn,
   ProviderStatus,
   type RaceEntryResult,
   type RepoDuetConfig,
@@ -178,7 +188,7 @@ export function App() {
 
   const savedLayout = loadSavedLayout();
 
-  // Niri workspaces (vertical) -> horizontal strip of columns (restored from localStorage)
+  // Workspaces (vertical) -> horizontal strip of columns (restored from localStorage)
   // "home" is always pinned at index 0 as a project-free row for general & scratch chats.
   const [workspaces, setWorkspaces] = createSignal<string[]>(
     ensureHomeAtTop(savedLayout?.workspaces?.length ? savedLayout.workspaces : BASE_WORKSPACES),
@@ -226,7 +236,7 @@ export function App() {
     }
     _setActiveWorkspace(target);
   };
-  const [columnsByWs, setColumnsByWs] = createSignal<Record<string, NiriColumn[]>>(
+  const [columnsByWs, setColumnsByWs] = createSignal<Record<string, StripColumn[]>>(
     { [HOME_WS]: [], ...(savedLayout?.columnsByWs ?? { main: [], review: [] }) },
   );
   const [focusedColByWs, setFocusedColByWs] = createSignal<Record<string, string>>(
@@ -373,6 +383,24 @@ export function App() {
     undefined,
   );
   const [connectModalOpen, setConnectModalOpen] = createSignal(false);
+  const [usageDashOpen, setUsageDashOpen] = createSignal(false);
+  const [prInboxOpen, setPrInboxOpen] = createSignal(false);
+  const [issuesOpen, setIssuesOpen] = createSignal(false);
+  const [themeEditorOpen, setThemeEditorOpen] = createSignal(false);
+  const [welcomeOpen, setWelcomeOpen] = createSignal(false);
+  const [deviceHubOpen, setDeviceHubOpen] = createSignal(false);
+  const [guestShareTarget, setGuestShareTarget] = createSignal<{ runId: string; title: string } | null>(null);
+  const [floatingPreviewUrl, setFloatingPreviewUrl] = createSignal<string | null>(null);
+  const [recentOverlayOpen, setRecentOverlayOpen] = createSignal(false);
+  const [recentSelectedIdx, setRecentSelectedIdx] = createSignal(0);
+  const [recentRunIds, setRecentRunIds] = createSignal<string[]>([]);
+  const guestUrlToken = (() => {
+    try {
+      return new URLSearchParams(window.location.search).get("guest") || "";
+    } catch {
+      return "";
+    }
+  })();
   const [linkedRemotes, setLinkedRemotes] = createSignal<LinkedRemoteHost[]>([]);
   const [activeRemote, setActiveRemote] = createSignal<{
     id: string;
@@ -470,7 +498,7 @@ export function App() {
         setWorkspaceDirs(nextDirs);
         setColumnsByWs((prev) => {
           let changed = false;
-          const next: Record<string, NiriColumn[]> = {};
+          const next: Record<string, StripColumn[]> = {};
           for (const w of nextWs) {
             if (prev[w]) {
               next[w] = prev[w];
@@ -749,6 +777,7 @@ export function App() {
     }
     if (runId && !isVirtualPaneId(runId)) {
       prevViewedRunId = runId;
+      setRecentRunIds((prev) => [runId, ...prev.filter((x) => x !== runId)].slice(0, 20));
     }
   };
 
@@ -823,7 +852,7 @@ export function App() {
     setCtxMenu({ x, y, title, items });
   };
 
-  const colHasUnread = (col: NiriColumn) => {
+  const colHasUnread = (col: StripColumn) => {
     const u = unreadRunIds();
     if (u.length === 0) return false;
     return col.runIds.some((id) => u.includes(id));
@@ -897,7 +926,7 @@ export function App() {
   const [soundEnabled, setSoundEnabled] = createSignal(true);
   const [lightboxImage, setLightboxImage] = createSignal<{ url: string; name: string } | null>(null);
 
-  // Modes: Normal Niri Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
+  // Modes: Normal Workspace Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
   const [overviewMounted, setOverviewMounted] = createSignal(false);
   const [overviewClosing, setOverviewClosing] = createSignal(false);
@@ -912,7 +941,7 @@ export function App() {
   const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
 
-  // Sleek "+ New" split dropdown menu, Niri Layout menu, & Attention Inbox
+  // Sleek "+ New" split dropdown menu, Column Layout menu, & Attention Inbox
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
   const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
   const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
@@ -1050,7 +1079,7 @@ export function App() {
   const blurStaleColumnInput = (targetColId: string) => {
     const ae = document.activeElement as HTMLElement | null;
     if (!ae || ae === document.body) return;
-    const aeCol = ae.closest(".niri-col, .niri-col-warm");
+    const aeCol = ae.closest(".strip-col, .strip-col-warm");
     if (!aeCol) return;
     const targetEl = colElementRefs.get(targetColId);
     if (targetEl && aeCol === targetEl) return;
@@ -1085,10 +1114,10 @@ export function App() {
       ) {
         return;
       }
-      const ta = (rootEl.querySelector(".niri-pane-slot.pane-focused textarea.tp-input") ??
-        rootEl.querySelector(".niri-pane-slot:not(.tab-hidden) textarea.tp-input") ??
+      const ta = (rootEl.querySelector(".strip-pane-slot.pane-focused textarea.tp-input") ??
+        rootEl.querySelector(".strip-pane-slot:not(.tab-hidden) textarea.tp-input") ??
         rootEl.querySelector("textarea.tp-input") ??
-        rootEl.querySelector(".niri-pane-slot.pane-focused .xterm-helper-textarea")) as HTMLElement | null;
+        rootEl.querySelector(".strip-pane-slot.pane-focused .xterm-helper-textarea")) as HTMLElement | null;
       if (ta) {
         ta.focus({ preventScroll: true });
         return;
@@ -1213,7 +1242,7 @@ export function App() {
   };
   const showError = (msg: string) => showToast(msg);
 
-  // Niri dynamic workspace list: always ensures one empty workspace at the bottom
+  // Dynamic workspace list: always ensures one empty workspace at the bottom
   const visibleWorkspaces = createMemo(() => {
     const list = [...workspaces()];
     const last = list[list.length - 1];
@@ -1347,7 +1376,7 @@ export function App() {
 
   const liveActiveCount = createMemo(() => liveRunEntries().activeCount);
 
-  const homeCombinedColumns = createMemo<NiriColumn[]>(() => {
+  const homeCombinedColumns = createMemo<StripColumn[]>(() => {
     const nativeCols = columnsByWs()[HOME_WS] ?? [];
     const seenIds = new Set<string>();
     for (const c of nativeCols) {
@@ -1355,7 +1384,7 @@ export function App() {
     }
     const widths = liveColWidths();
     const defW = appearance().defaultChatWidth;
-    const liveCols: NiriColumn[] = [];
+    const liveCols: StripColumn[] = [];
     for (const r of liveRunEntries().runs) {
       if (seenIds.has(r.id)) continue;
       seenIds.add(r.id);
@@ -1370,7 +1399,7 @@ export function App() {
     return [...nativeCols, ...liveCols];
   });
 
-  const columnsForWorkspace = (ws: string): NiriColumn[] =>
+  const columnsForWorkspace = (ws: string): StripColumn[] =>
     ws === HOME_WS ? homeCombinedColumns() : (columnsByWs()[ws] ?? []);
 
   const activeColumns = createMemo(() => columnsForWorkspace(activeWorkspace()));
@@ -1394,10 +1423,10 @@ export function App() {
     return { cols: all.slice(start, start + maxPills), focusedPos: fIdx, total: all.length, windowed: true };
   });
 
-  // Determine the Niri insertion index immediately to the right of the currently viewed/focused thread.
+  // Determine the Column insertion index immediately to the right of the currently viewed/focused thread.
   // If the user horizontally scrolled away from the previously focused column, anchor to the column
   // currently centered in the viewport so "+ New" always opens right beside what you're looking at.
-  const resolveInsertIndex = (ws: string, list: NiriColumn[]): number => {
+  const resolveInsertIndex = (ws: string, list: StripColumn[]): number => {
     if (list.length === 0) return 0;
     const curId = focusedColByWs()[ws];
     const curIdx = curId ? list.findIndex((c) => c.id === curId) : -1;
@@ -1435,7 +1464,7 @@ export function App() {
     return curIdx >= 0 ? curIdx + 1 : list.length;
   };
 
-  const insertColumnsAfterFocused = (ws: string, newCols: NiriColumn[]) => {
+  const insertColumnsAfterFocused = (ws: string, newCols: StripColumn[]) => {
     if (newCols.length === 0) return;
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
@@ -1445,7 +1474,7 @@ export function App() {
     });
   };
 
-  // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the Niri strip
+  // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the workspace strip
   // while only mounting full <ThreadPane> DOM trees + fetching details for visible & nearby columns.
   // Keeps a small sticky LRU per workspace so gently scrolling never unmounts/remounts columns (0 flicker).
   const stickyHydratedByWs = new Map<string, string[]>();
@@ -1648,7 +1677,7 @@ export function App() {
       const cs = getComputedStyle(container);
       const padL = parseFloat(cs.paddingLeft) || 8;
       const padR = parseFloat(cs.paddingRight) || 8;
-      // Untransformed layout geometry stays exact even while .niri-main-view scales out of Overview
+      // Untransformed layout geometry stays exact even while .strip-main-view scales out of Overview
       const relLeft = offsetLeftIn(el, container);
       const colW = el.offsetWidth;
       const viewW = container.clientWidth;
@@ -1791,9 +1820,9 @@ export function App() {
   );
 
   // Smooth GPU-composited Overview open/close lifecycle:
-  // - Keeps .niri-main-view mounted & laid out underneath (no display:none teardown/recalc)
+  // - Keeps .strip-main-view mounted & laid out underneath (no display:none teardown/recalc)
   // - Pre-positions scrollLeft synchronously using untransformed offsets before Frame 0 paint
-  // - Runs a brief 175ms dissolve/zoom-out on .niri-overview so exiting never hard-cuts
+  // - Runs a brief 175ms dissolve/zoom-out on .strip-overview so exiting never hard-cuts
   createEffect(
     () => overviewMode(),
     (isOv, prevOv) => {
@@ -1827,7 +1856,7 @@ export function App() {
     },
   );
 
-  // When returning from Zen Focus Mode to the Niri strip, immediately snap to the focused column
+  // When returning from Zen Focus Mode to the workspace strip, immediately snap to the focused column
   createEffect(
     () => zenFocusMode(),
     (isZen, prevZen) => {
@@ -2618,7 +2647,7 @@ export function App() {
     const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
-    const newCol: NiriColumn = {
+    const newCol: StripColumn = {
       id: colId,
       runIds: [paneId],
       activePane: 0,
@@ -2669,7 +2698,7 @@ export function App() {
     const paneId = `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     setPrPanesMap((prev) => ({ ...prev, [paneId]: { pr, dir: resolvedDir, sourceRunId } }));
-    const newCol: NiriColumn = {
+    const newCol: StripColumn = {
       id: colId,
       runIds: [paneId],
       activePane: 0,
@@ -3098,7 +3127,7 @@ export function App() {
     }
   };
 
-  const syncRunsIntoColumns = (allRuns: RunRecord[]): Record<string, NiriColumn[]> => {
+  const syncRunsIntoColumns = (allRuns: RunRecord[]): Record<string, StripColumn[]> => {
     const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
     // Auto-place only primary & side threads, but retain any non-archived subagent columns
     // the user explicitly opened beside their parent thread.
@@ -3137,10 +3166,10 @@ export function App() {
       setWorkspaces(wsList);
     }
 
-    let computedCols: Record<string, NiriColumn[]> = {};
+    let computedCols: Record<string, StripColumn[]> = {};
     setColumnsByWs((prev) => {
       let anyChanged = false;
-      const next: Record<string, NiriColumn[]> = {};
+      const next: Record<string, StripColumn[]> = {};
       for (const ws of wsList) {
         const prevList = prev[ws];
         if (!prevList) {
@@ -3149,7 +3178,7 @@ export function App() {
           continue;
         }
         let wsChanged = false;
-        const cleanedCols: NiriColumn[] = [];
+        const cleanedCols: StripColumn[] = [];
         for (const col of prevList) {
           let colChanged = false;
           for (const id of col.runIds) {
@@ -3186,7 +3215,7 @@ export function App() {
       // Place ALL non-archived, non-minimized runs (including all imported threads) onto their workspace strip;
       // horizontal viewport virtualization keeps 100+ columns smooth at 60fps.
       const ordered = [...activeRuns].reverse();
-      const addedByWs = new Map<string, NiriColumn[]>();
+      const addedByWs = new Map<string, StripColumn[]>();
       for (const r of ordered) {
         if (placed.has(r.id) || minSet.has(r.id)) continue;
         const ws = r.workspace || "main";
@@ -3217,7 +3246,7 @@ export function App() {
     setMinimizedSideIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
     setColumnsByWs((prev) => {
       const list = [...(prev[ws] ?? [])];
-      const nextList: NiriColumn[] = [];
+      const nextList: StripColumn[] = [];
       for (const c of list) {
         const rem = c.runIds.filter((id) => id !== paneId);
         if (rem.length > 0) {
@@ -3575,11 +3604,11 @@ export function App() {
     }
     setMinimizedThreadIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
     setColumnsByWs((prev) => {
-      const next: Record<string, NiriColumn[]> = { ...prev };
+      const next: Record<string, StripColumn[]> = { ...prev };
       for (const k of Object.keys(next)) {
         const list = next[k] ?? [];
         if (!list.some((c) => c.runIds.includes(paneId))) continue;
-        const nextList: NiriColumn[] = [];
+        const nextList: StripColumn[] = [];
         for (const c of list) {
           const rem = c.runIds.filter((id) => id !== paneId);
           if (rem.length > 0) {
@@ -3871,7 +3900,7 @@ export function App() {
               const rem = c.runIds.filter((id) => !loserSet.has(id));
               return rem.length > 0 ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) } : null;
             })
-            .filter((c): c is NiriColumn => c !== null);
+            .filter((c): c is StripColumn => c !== null);
           return { ...prev, [ws]: list };
         });
       }
@@ -4238,7 +4267,7 @@ export function App() {
           ),
         );
         const colW: ColumnWidthPreset = created.length >= 3 ? "narrow" : "half";
-        const newCols: NiriColumn[] = [];
+        const newCols: StripColumn[] = [];
         setDetailsMap((prev) => {
           const next = { ...prev };
           for (const r of created) next[r.run.id] = r;
@@ -4383,7 +4412,7 @@ export function App() {
     void launchHomeQuickChat(prompt, true);
   };
 
-  // Debounced Niri layout persistence so focusing/spawning/gliding never blocks a paint frame.
+  // Debounced Workspace layout persistence so focusing/spawning/gliding never blocks a paint frame.
   let layoutPersistTimer: ReturnType<typeof setTimeout> | null = null;
   createEffect(
     () => ({
@@ -4411,7 +4440,7 @@ export function App() {
           }
           localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(persistedDrafts));
 
-          const sanitizedCols: Record<string, NiriColumn[]> = {};
+          const sanitizedCols: Record<string, StripColumn[]> = {};
           for (const [ws, cols] of Object.entries(state.columnsByWs)) {
             const persisted = cols
               .map((c) => ({
@@ -4515,12 +4544,16 @@ export function App() {
       // Honor deep-link query params (?run=<id>&turn=<stepId>) copied via Copy Link buttons
       try {
         const qs = new URLSearchParams(window.location.search);
-        const linkRunId = (qs.get("run") || "").trim();
+        const popoutRunId = (qs.get("popout") || "").trim();
+        const linkRunId = (qs.get("run") || popoutRunId).trim();
         const linkTurnId = (qs.get("turn") || "").trim();
         if (linkRunId) {
           const targetRun = runs().find((r) => r.id === linkRunId);
           if (targetRun) {
             jumpToRun(targetRun);
+            if (popoutRunId) {
+              setZenFocusMode(true);
+            }
             if (linkTurnId) {
               const scrollTurn = (tries = 0) => {
                 const el = document.querySelector(`[data-turn-id="${CSS.escape(linkTurnId)}"]`);
@@ -5496,7 +5529,7 @@ export function App() {
     },
   );
 
-  // Mount: bootstrap + clock + global Niri shortcuts
+  // Mount: bootstrap + clock + global Workspace shortcuts
   createEffect(
     () => true,
     () => {
@@ -6206,7 +6239,7 @@ export function App() {
     }
   };
 
-  /** Niri focus-window-or-workspace-down/up: step inside a stacked/tabbed column, then cross workspaces at edges. */
+  /** Workspace focus-window-or-workspace-down/up: step inside a stacked/tabbed column, then cross workspaces at edges. */
   const focusWindowOrWorkspace = (delta: -1 | 1) => {
     const ws = activeWorkspace();
     const col = focusedCol();
@@ -6241,7 +6274,7 @@ export function App() {
   };
 
   /**
-   * Niri consume-or-expel-window-left / -right (Alt+[ / Alt+]):
+   * Workspace consume-or-expel-window-left / -right (Alt+[ / Alt+]):
    * - Single-window column -> consume into neighbor column (stacked underneath).
    * - Multi-window column -> expel focused window out into its own column on that side.
    */
@@ -6297,7 +6330,7 @@ export function App() {
     }
   };
 
-  /** Niri toggle-column-tabbed-display (Alt+G): switch between vertical stack & overlapping tabs. */
+  /** Workspace toggle-column-tabbed-display (Alt+G): switch between vertical stack & overlapping tabs. */
   const toggleColumnTabbed = (colId: string, ws = activeWorkspace()) => {
     setColumnsByWs((prev) => ({
       ...prev,
@@ -6483,7 +6516,7 @@ export function App() {
         onSelect: () => void settleAllAction(isHome ? "" : ws),
       },
       {
-        label: "Open Niri Overview",
+        label: "Open Workspace Overview",
         hint: formatChord(keybinds().toggleOverview),
         sep: true,
         onSelect: () => {
@@ -6633,7 +6666,7 @@ export function App() {
 
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
     setColumnsByWs((prev) => {
-      const next: Record<string, NiriColumn[]> = {};
+      const next: Record<string, StripColumn[]> = {};
       for (const [ws, cols] of Object.entries(prev)) {
         next[ws] = cols.map((c) => {
           const first = c.runIds[0] || "";
@@ -6650,7 +6683,7 @@ export function App() {
 
   const applyWidthToOpenTools = (width: ColumnWidthPreset) => {
     setColumnsByWs((prev) => {
-      const next: Record<string, NiriColumn[]> = {};
+      const next: Record<string, StripColumn[]> = {};
       for (const [ws, cols] of Object.entries(prev)) {
         next[ws] = cols.map((c) => {
           const first = c.runIds[0] || "";
@@ -6781,11 +6814,11 @@ export function App() {
       if (realFromWs === targetWs && !beforeColId) return;
       let dstColId = "";
       setColumnsByWs((prev) => {
-        const next: Record<string, NiriColumn[]> = { ...prev };
-        let movedItem: NiriColumn | null = null;
+        const next: Record<string, StripColumn[]> = { ...prev };
+        let movedItem: StripColumn | null = null;
         if (realFromWs !== targetWs) {
           const srcList = [...(next[realFromWs] ?? [])];
-          const nextSrc: NiriColumn[] = [];
+          const nextSrc: StripColumn[] = [];
           for (const c of srcList) {
             if (c.runIds.includes(liveRunId)) {
               if (c.runIds.length === 1) {
@@ -6846,9 +6879,9 @@ export function App() {
       return;
     }
 
-    let movedCol: NiriColumn | null = null;
+    let movedCol: StripColumn | null = null;
     setColumnsByWs((prev) => {
-      const next: Record<string, NiriColumn[]> = { ...prev };
+      const next: Record<string, StripColumn[]> = { ...prev };
       const srcList = [...(next[drag.fromWs] ?? [])];
       const srcIdx = srcList.findIndex((c) => c.id === drag.colId);
       if (srcIdx < 0) return prev;
@@ -6869,7 +6902,7 @@ export function App() {
     });
 
     if (movedCol && drag.fromWs !== targetWs) {
-      const col = movedCol as NiriColumn;
+      const col = movedCol as StripColumn;
       for (const rid of col.runIds) {
         if (!isVirtualPaneId(rid)) {
           syncMovedRunWorkspace(rid, targetWs);
@@ -6977,7 +7010,7 @@ export function App() {
     setColumnsByWs((prev) => {
       const src = [...(prev[effFromWs] ?? [])];
       let foundInSrc = false;
-      const nextSrc: NiriColumn[] = [];
+      const nextSrc: StripColumn[] = [];
       for (const c of src) {
         const matchCol = colId ? c.id === colId && c.runIds.includes(runId) : c.runIds.includes(runId);
         if (matchCol) {
@@ -7029,7 +7062,7 @@ export function App() {
     const newColId = makeColId();
     setColumnsByWs((prev) => {
       const src = [...(prev[fromWs] ?? [])];
-      const nextSrc: NiriColumn[] = [];
+      const nextSrc: StripColumn[] = [];
       let w: ColumnWidthPreset = appearance().defaultChatWidth;
       for (const c of src) {
         if (c.id === colId && c.runIds.includes(draftId)) {
@@ -7855,7 +7888,7 @@ export function App() {
     void ensureRunDetail(run.id, false);
     const targetColId = curCol.id;
     setColumnsByWs((prev) => {
-      const next: Record<string, NiriColumn[]> = {};
+      const next: Record<string, StripColumn[]> = {};
       for (const [k, list] of Object.entries(prev)) {
         next[k] = list
           .map((c) => {
@@ -7872,7 +7905,7 @@ export function App() {
             }
             return c;
           })
-          .filter((c): c is NiriColumn => c !== null);
+          .filter((c): c is StripColumn => c !== null);
       }
       return next;
     });
@@ -7882,7 +7915,7 @@ export function App() {
     focusColumnComposer(targetColId, ws);
   };
 
-  const columnPrimaryStatus = (col: NiriColumn): string => {
+  const columnPrimaryStatus = (col: StripColumn): string => {
     let hasRunning = false;
     let hasDone = false;
     let hasShell = false;
@@ -7969,7 +8002,7 @@ export function App() {
   // Ultra-lightweight native card for Overview mode (~12 DOM nodes vs ~1,750 for a scaled ThreadPane).
   // Renders directly at native card size with zero markdown parsing, zero xterm/diff/iframe cloning,
   // and zero 860x760 transform:scale offscreen GPU textures.
-  const renderOverviewCard = (col: () => NiriColumn, ws: () => string) => {
+  const renderOverviewCard = (col: () => StripColumn, ws: () => string) => {
     const activeRid = () => col().runIds[col().activePane] ?? col().runIds[0] ?? "";
     const extraCount = () => Math.max(0, col().runIds.length - 1);
     const info = createMemo(() => {
@@ -8194,7 +8227,7 @@ export function App() {
   };
 
   const renderColumnInner = (
-    col: () => NiriColumn,
+    col: () => StripColumn,
     ws: () => string,
     colIndex: () => number,
     totalCols: () => number,
@@ -8208,17 +8241,17 @@ export function App() {
 
     return (
       <>
-        {/* Niri Overlapping (Tabbed) Column Header + Left Indicator Rail */}
+        {/* Workspace Overlapping (Tabbed) Column Header + Left Indicator Rail */}
         <Show when={isTabbed()}>
-          <div class="niri-tab-bar" onMouseDown={(e) => e.stopPropagation()}>
-            <div class="niri-tab-pills">
+          <div class="strip-tab-bar" onMouseDown={(e) => e.stopPropagation()}>
+            <div class="strip-tab-pills">
               <For each={col().runIds} keyed={(id) => id}>
                 {(rid, idx) => {
                   const info = () => paneSummary(rid());
                   const active = () => activeIdx() === idx();
                   return (
                     <div
-                      class={`niri-tab-pill ${active() ? "active" : ""} ${isRunUnread(rid()) ? "unread" : ""}`}
+                      class={`strip-tab-pill ${active() ? "active" : ""} ${isRunUnread(rid()) ? "unread" : ""}`}
                       onMouseDown={(e) => {
                         if (e.button === 1) e.preventDefault();
                       }}
@@ -8233,18 +8266,18 @@ export function App() {
                     >
                       <button
                         type="button"
-                        class="niri-tab-hit"
+                        class="strip-tab-hit"
                         onClick={() => focusPane(col().id, idx(), ws())}
                         title={info().label}
                       >
                         <span
-                          class={`niri-tab-dot st-${info().status}`}
+                          class={`strip-tab-dot st-${info().status}`}
                         />
-                        <span class="niri-tab-label">{info().label}</span>
+                        <span class="strip-tab-label">{info().label}</span>
                       </button>
                       <button
                         type="button"
-                        class="niri-tab-close"
+                        class="strip-tab-close"
                         title="Close window (Alt+W)"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -8258,10 +8291,10 @@ export function App() {
                 }}
               </For>
             </div>
-            <div class="niri-tab-bar-actions">
+            <div class="strip-tab-bar-actions">
               <button
                 type="button"
-                class="niri-tab-act"
+                class="strip-tab-act"
                 title="Stack new chat in this column (Alt+Shift+N)"
                 onClick={() => spawnStackedDraftBelow(col().id, ws())}
               >
@@ -8269,7 +8302,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                class="niri-tab-act"
+                class="strip-tab-act"
                 title="Un-overlap into vertical split (Alt+G)"
                 onClick={() => toggleColumnTabbed(col().id, ws())}
               >
@@ -8279,14 +8312,14 @@ export function App() {
           </div>
         </Show>
 
-        <div class={`niri-col-body ${isTabbed() ? "tabbed" : ""}`}>
+        <div class={`strip-col-body ${isTabbed() ? "tabbed" : ""}`}>
           <Show when={isTabbed() && col().runIds.length > 1}>
-            <div class="niri-tab-rail" aria-hidden="true">
+            <div class="strip-tab-rail" aria-hidden="true">
               <For each={col().runIds} keyed={(id) => id}>
                 {(rid, idx) => (
                   <button
                     type="button"
-                    class={`niri-tab-rail-seg ${activeIdx() === idx() ? "active" : ""}`}
+                    class={`strip-tab-rail-seg ${activeIdx() === idx() ? "active" : ""}`}
                     title={paneSummary(rid()).label}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -8298,7 +8331,7 @@ export function App() {
             </div>
           </Show>
 
-          <div class="niri-pane-stack">
+          <div class="strip-pane-stack">
             <For each={col().runIds} keyed={(id) => id}>
               {(rid, paneIdx) => {
                 const isDraft = () => rid().startsWith("draft-");
@@ -8314,7 +8347,7 @@ export function App() {
                 const hiddenByTab = () => isTabbed() && !isActiveInCol();
                 return (
                   <div
-                    class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
+                    class={`strip-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
                     onMouseDown={() => focusPane(col().id, paneIdx(), ws(), false, false)}
                   >
                     <Show
@@ -8444,6 +8477,7 @@ export function App() {
                               <PreviewPane
                                 initialUrl={pinfo().url}
                                 sharedBrowser={sharedBrowser()}
+                                onFloatPreview={(url) => setFloatingPreviewUrl(url)}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
                                 overviewMode={overviewMode()}
@@ -9205,6 +9239,10 @@ export function App() {
                     {(detail) => (
                       <ThreadPane
                     detail={detail()}
+                    onOpenGuestShare={(runId, title) => setGuestShareTarget({ runId, title })}
+                    onMarkUnread={(runId) => markRunUnread(runId)}
+                    onMoveWorkspace={(runId, targetWs) => moveRunToWorkspaceAction(runId, col().id, ws(), targetWs)}
+                    onRefreshRuns={() => void refreshRunsAndUsage()}
                     providers={pickerProviders()}
                     workflows={workflows()}
                     focused={isFocusedPane() && isVisibleWs()}
@@ -9702,6 +9740,14 @@ export function App() {
       .replace(/^Alt\+/i, "")
       .replace(/^Shift\+/i, "⇧");
 
+  if (guestUrlToken) {
+    return (
+      <Loading fallback={<div class="parity-modal-backdrop"><span class="mini-spinner" /></div>}>
+        <GuestThreadPage token={guestUrlToken} />
+      </Loading>
+    );
+  }
+
   return (
     <div
       class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
@@ -10162,6 +10208,38 @@ export function App() {
         </div>
 
         <div class="chrome-right">
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => setPrInboxOpen(true)}
+            title="Pull Requests Inbox (All Projects)"
+          >
+            PRs
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => setIssuesOpen(true)}
+            title="Issues Browser & Tracker"
+          >
+            Issues
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => setUsageDashOpen(true)}
+            title="Usage & 5h/7d Rate-Limits Dashboard"
+          >
+            Usage
+          </button>
+          <button
+            type="button"
+            class="chrome-btn"
+            onClick={() => setDeviceHubOpen(true)}
+            title="Mobile Device Hub (Emulators & ADB)"
+          >
+            Devices
+          </button>
           <Show when={serverUpdated()}>
             <button
               type="button"
@@ -10177,7 +10255,7 @@ export function App() {
               type="button"
               class="chrome-btn has-alt-hint active"
               onClick={() => setZenFocusMode(false)}
-              title="Back to horizontal Niri strip (Alt+F / Esc)"
+              title="Back to horizontal workspace strip (Alt+F / Esc)"
             >
               ← Strip
               <span class="alt-kbd-hint" aria-hidden="true">
@@ -10380,7 +10458,7 @@ export function App() {
             </Show>
           </div>
 
-          {/* Niri Column Layout Switcher (toggle focused width or preset layouts) */}
+          {/* Workspace Column Layout Switcher (toggle focused width or preset layouts) */}
           <Show when={focusedCol()}>
             {(col) => {
               const curMeta = () =>
@@ -10704,7 +10782,7 @@ export function App() {
                           }}
                         >
                           <IconSettings size={12} class="menu-ico" />
-                          <span class="menu-row-label">Configure Niri defaults…</span>
+                          <span class="menu-row-label">Configure Workspace defaults…</span>
                         </button>
                       </div>
                     </div>
@@ -10746,7 +10824,7 @@ export function App() {
               setZenFocusMode(false);
               setOverviewMode((v) => !v);
             }}
-            title="Expanded-out Niri Overview (Alt+O)"
+            title="Expanded-out Workspace Overview (Alt+O)"
           >
             <IconGrid size={14} />
             <span class="alt-kbd-hint" aria-hidden="true">
@@ -10816,9 +10894,9 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Niri Canvas */}
+      {/* Main Workspace Canvas */}
       <main
-        class={`niri-stage ${railHidden() ? "rail-hidden" : ""} ${settledDrawerOpen() && vtabsPinned() ? "vtabs-pinned" : ""}`}
+        class={`strip-stage ${railHidden() ? "rail-hidden" : ""} ${settledDrawerOpen() && vtabsPinned() ? "vtabs-pinned" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
           if (machineMenuOpen()) {
@@ -10837,7 +10915,7 @@ export function App() {
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
-        {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
+        {/* Far-left minimal Workspace workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
         <nav
           class={`ws-dots-rail ${railPeekOpen() || Boolean(railDropWs()) || Boolean(stripDragColId()) || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
           aria-label="Workspaces"
@@ -11083,6 +11161,14 @@ export function App() {
           onDeleteRun={(id) =>
             void api.deleteRun(id).then(() => refreshRunsAndUsage())
           }
+          onRefreshRuns={() => void refreshRunsAndUsage()}
+          onMarkUnread={(id) => markRunUnread(id)}
+          onNewThreadInWorkspace={(ws) => {
+            setZenFocusMode(false);
+            spawnDraftColumn("quick", ws);
+          }}
+          workspaceDirs={workspaceDirs()}
+          onToast={(msg) => showToast(msg)}
           onReorderRunColumns={(dragRunId, targetRunId) => {
             const ws = activeWorkspace();
             setColumnsByWs((prev) => {
@@ -11130,11 +11216,11 @@ export function App() {
           }}
         />
 
-        {/* View 1: Frameless Niri Expanded-Out Overview (layered smoothly over kept-warm strip) */}
+        {/* View 1: Frameless Workspace Expanded-Out Overview (layered smoothly over kept-warm strip) */}
         <Show when={overviewMounted()}>
           <div
             ref={(el) => (ovContainerRef = el)}
-            class={`niri-overview ${overviewClosing() ? "is-closing" : ""}`}
+            class={`strip-overview ${overviewClosing() ? "is-closing" : ""}`}
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) setOverviewMode(false);
             }}
@@ -11441,8 +11527,8 @@ export function App() {
             </div>
         </Show>
 
-        <div class={`niri-main-view ${overviewMode() ? "overview-behind" : ""}`}>
-          {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Niri Strip */}
+        <div class={`strip-main-view ${overviewMode() ? "overview-behind" : ""}`}>
+          {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Workspace Strip */}
           <Show
             when={!zenFocusMode() || !focusedCol()}
             fallback={
@@ -11457,7 +11543,7 @@ export function App() {
               </div>
             }
           >
-            <div class="niri-strip-shell" ref={(el) => (stripShellRef = el)}>
+            <div class="ws-strip-shell" ref={(el) => (stripShellRef = el)}>
             <Show when={activeRaceGroup()}>
               {(race) => {
                 const entries = () => raceScorecards()[race().gid] ?? [];
@@ -11575,7 +11661,7 @@ export function App() {
                   appearance().centerFocused !== "never";
                 return (
             <div
-              class={`${isWsActive() ? "niri-strip" : "niri-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""} ${isCenterSingle() ? "center-single" : ""}`}
+              class={`${isWsActive() ? "ws-strip" : "ws-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""} ${isCenterSingle() ? "center-single" : ""}`}
               data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => {
                 stripRefs.set(stripWs(), el);
@@ -11948,7 +12034,7 @@ export function App() {
                       ref={(el) => colElementRefs.set(col().id, el)}
                       data-strip-drop-col={col().id}
                       data-strip-drop-ws={stripWs()}
-                      class={`${isWsActive() ? "niri-col" : "niri-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
+                      class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
                       style={!isCollapsed() && customW() ? `width: ${customW()}px;` : undefined}
                       onMouseDown={() => focusColumn(col().id, stripWs(), false, false)}
                       onClick={(e) => {
@@ -11970,10 +12056,10 @@ export function App() {
                         when={!isCollapsed()}
                         fallback={
                           <div
-                            class={`niri-spine st-${spineStatus()} ${hasUnread() ? "unread" : ""}`}
+                            class={`strip-spine st-${spineStatus()} ${hasUnread() ? "unread" : ""}`}
                             onPointerDown={(e) => {
                               const target = e.target as HTMLElement | null;
-                              if (target?.closest(".niri-spine-dock-btn")) return;
+                              if (target?.closest(".strip-spine-dock-btn")) return;
                               startDesktopPointerDrag(e, {
                                 kind: "strip-col",
                                 colId: col().id,
@@ -11984,7 +12070,7 @@ export function App() {
                           >
                             <button
                               type="button"
-                              class="niri-spine-hit"
+                              class="strip-spine-hit"
                               title={`Expand "${spineInfo().label}" (${formatChord(keybinds().toggleCollapse)})`}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -11992,7 +12078,7 @@ export function App() {
                               }}
                             >
                               <span
-                                class={`niri-spine-dot ${
+                                class={`strip-spine-dot ${
                                   spineStatus() === "running"
                                     ? "running"
                                     : spineStatus() === "warn" || spineStatus() === "waiting_approval"
@@ -12002,14 +12088,14 @@ export function App() {
                                         : "ok"
                                 }`}
                               />
-                              <span class="niri-spine-title">{spineInfo().label}</span>
+                              <span class="strip-spine-title">{spineInfo().label}</span>
                               <Show when={col().runIds.length > 1}>
-                                <span class="niri-spine-count">{col().runIds.length}</span>
+                                <span class="strip-spine-count">{col().runIds.length}</span>
                               </Show>
                             </button>
                             <button
                               type="button"
-                              class="niri-spine-dock-btn"
+                              class="strip-spine-dock-btn"
                               title={`Send to bottom dock (${formatChord(keybinds().minimizeToDock)})`}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -12480,6 +12566,42 @@ export function App() {
               setSettingsTab("schedules");
               setSettingsOpen(true);
             }}
+            onOpenUsageDashboard={() => setUsageDashOpen(true)}
+            onOpenPrInbox={() => setPrInboxOpen(true)}
+            onOpenIssues={() => setIssuesOpen(true)}
+            onOpenDevices={() => setDeviceHubOpen(true)}
+            onOpenThemeEditor={() => setThemeEditorOpen(true)}
+            onOpenDiagnostics={() => {
+              setSettingsTab("diagnostics" as SettingsTabId);
+              setSettingsOpen(true);
+            }}
+            onOpenSecrets={() => {
+              setSettingsTab("secrets" as SettingsTabId);
+              setSettingsOpen(true);
+            }}
+            onOpenArchiveVault={() => {
+              setSettingsTab("vault" as SettingsTabId);
+              setSettingsOpen(true);
+            }}
+            onOpenGuestShare={() => {
+              const c = focusedCol();
+              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              if (pid && !isVirtualPaneId(pid)) {
+                const r = runsById().get(pid);
+                setGuestShareTarget({ runId: pid, title: r?.title || r?.prompt || pid });
+              } else {
+                showToast("Focus a thread to share it with a guest.");
+              }
+            }}
+            onCloneRepo={() => {
+              setProjectCreatorTab("clone" as any);
+              setProjectCreatorOpen(true);
+            }}
+            onOpenRecentSwitcher={() => {
+              setRecentSelectedIdx(0);
+              setRecentOverlayOpen(true);
+            }}
+            onOpenWelcome={() => setWelcomeOpen(true)}
             onSpawnDraft={(wf, prefill) => {
               setZenFocusMode(false);
               spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
@@ -12621,6 +12743,20 @@ export function App() {
             appearance={appearance()}
             notifyEnabled={notifyEnabled()}
             onOpenImport={(cat) => openImportModal(cat)}
+            onOpenThemeEditor={() => {
+              setSettingsOpen(false);
+              setThemeEditorOpen(true);
+            }}
+            onOpenUsageDashboard={() => {
+              setSettingsOpen(false);
+              setUsageDashOpen(true);
+            }}
+            onOpenWelcome={() => {
+              setSettingsOpen(false);
+              setWelcomeOpen(true);
+            }}
+            onToast={(msg) => showToast(msg)}
+            onRefreshRuns={() => void refreshRunsAndUsage()}
             onUpdateAppearance={(patch) => updateAppearance(patch)}
             onToggleNotify={(enabled) => {
               setNotifyEnabled(enabled);
@@ -12716,6 +12852,178 @@ export function App() {
           </Loading>
         )}
       </Show>
+
+      {/* Usage & Rate-Limits Dashboard */}
+      <Show when={usageDashOpen()}>
+        <Loading fallback={null}>
+          <UsageDashboardModal
+            open={usageDashOpen()}
+            onClose={() => setUsageDashOpen(false)}
+            providers={providers()}
+            onToast={(msg) => showToast(msg)}
+          />
+        </Loading>
+      </Show>
+
+      {/* Cross-Project Pull Requests Inbox */}
+      <Show when={prInboxOpen()}>
+        <Loading fallback={null}>
+          <PullRequestsModal
+            open={prInboxOpen()}
+            workspaces={workspaces()}
+            workspaceDirs={workspaceDirs()}
+            activeWorkspace={activeWorkspace()}
+            onClose={() => setPrInboxOpen(false)}
+            onOpenPr={(prNum, dir) => {
+              setPrInboxOpen(false);
+              spawnDiffColumn(activeWorkspace(), dir);
+              showToast(`Opened PR #${prNum}`);
+            }}
+            onCheckoutPr={(prNum, dir) => {
+              setPrInboxOpen(false);
+              void api.gitCheckoutPr(dir, String(prNum), true).then((res) => {
+                if (res.ok && res.path) {
+                  spawnDraftColumn("quick", activeWorkspace(), `Review and work on PR #${prNum} checked out at ${res.path}`);
+                  showToast(`Checked out PR #${prNum} into worktree`);
+                } else {
+                  showError(res.error || "Checkout failed");
+                }
+              });
+            }}
+            onSendPrompt={(prompt) => {
+              setPrInboxOpen(false);
+              spawnDraftColumn("quick", activeWorkspace(), prompt);
+            }}
+          />
+        </Loading>
+      </Show>
+
+      {/* Full Issues Browser & Detail Panel */}
+      <Show when={issuesOpen()}>
+        <Loading fallback={null}>
+          <IssuesModal
+            open={issuesOpen()}
+            dir={workspaceDirOf(activeWorkspace())}
+            activeRunId={(() => {
+              const c = focusedCol();
+              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              return pid && !isVirtualPaneId(pid) ? pid : undefined;
+            })()}
+            onClose={() => setIssuesOpen(false)}
+            onStartThreadWithIssue={(prompt) => {
+              setIssuesOpen(false);
+              spawnDraftColumn("quick", activeWorkspace(), prompt);
+            }}
+          />
+        </Loading>
+      </Show>
+
+      {/* Visual Theme Studio & Typography */}
+      <Show when={themeEditorOpen()}>
+        <Loading fallback={null}>
+          <ThemeEditorModal
+            open={themeEditorOpen()}
+            onClose={() => setThemeEditorOpen(false)}
+            prefs={appearance()}
+            onUpdatePrefs={(patch) => updateAppearance(patch)}
+            onToast={(msg) => showToast(msg)}
+          />
+        </Loading>
+      </Show>
+
+      {/* Guest Thread Share Modal */}
+      <Show when={guestShareTarget()}>
+        {(target) => (
+          <Loading fallback={null}>
+            <GuestShareModal
+              open={true}
+              runId={target().runId}
+              runTitle={target().title}
+              onClose={() => setGuestShareTarget(null)}
+              onToast={(msg) => showToast(msg)}
+            />
+          </Loading>
+        )}
+      </Show>
+
+      {/* First-Run Onboarding / Welcome Wizard */}
+      <Show when={welcomeOpen()}>
+        <Loading fallback={null}>
+          <WelcomeWizard
+            open={welcomeOpen()}
+            onClose={() => setWelcomeOpen(false)}
+            onAddProject={(name, dir) => createAndSwitchWorkspace(name, dir)}
+            onOpenImport={() => {
+              setWelcomeOpen(false);
+              openImportModal();
+            }}
+            prefs={appearance()}
+            onUpdatePrefs={(patch) => updateAppearance(patch)}
+            onToast={(msg) => showToast(msg)}
+          />
+        </Loading>
+      </Show>
+
+      {/* Recent Threads MRU Switcher Overlay */}
+      <Show when={recentOverlayOpen()}>
+        <Loading fallback={null}>
+          <RecentThreadsOverlay
+            open={recentOverlayOpen()}
+            runs={runs()}
+            recentIds={recentRunIds()}
+            selectedIdx={recentSelectedIdx()}
+            liveStatusById={liveStatusById()}
+            onSelect={(r) => {
+              setRecentOverlayOpen(false);
+              jumpToRun(r);
+            }}
+            onClose={() => setRecentOverlayOpen(false)}
+          />
+        </Loading>
+      </Show>
+
+      {/* Mobile Device Hub Modal */}
+      <Show when={deviceHubOpen()}>
+        <div class="parity-modal-backdrop" onClick={() => setDeviceHubOpen(false)}>
+          <div class="parity-modal" onClick={(e) => e.stopPropagation()} style="height: 82vh;">
+            <Loading fallback={<div class="parity-modal-body">Loading Device Hub…</div>}>
+              <DevicePane
+                onClose={() => setDeviceHubOpen(false)}
+                onSendPrompt={(prompt) => {
+                  setDeviceHubOpen(false);
+                  spawnDraftColumn("quick", activeWorkspace(), prompt);
+                }}
+              />
+            </Loading>
+          </div>
+        </div>
+      </Show>
+
+      {/* Floating Preview Mini-Player (PiP over chat) */}
+      <Show when={floatingPreviewUrl()}>
+        {(url) => (
+          <div class="floating-mini-player">
+            <div class="floating-mini-head">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">{url()}</span>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => window.open(url(), "_blank", "width=1024,height=760")}
+                title="Pop into separate window"
+              >
+                ↗
+              </button>
+              <button type="button" class="mini-btn" onClick={() => setFloatingPreviewUrl(null)} title="Close mini-player">
+                ×
+              </button>
+            </div>
+            <iframe src={url()} style="flex:1;border:0;width:100%;background:#fff;" />
+          </div>
+        )}
+      </Show>
+
+      {/* Global Floating Read-Aloud TTS Bar */}
+      <ReadAloudBar />
 
       {/* Graceful Reconnect Banner + Queued Prompt Auto-Retry */}
       <ReconnectBanner

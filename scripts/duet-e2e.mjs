@@ -209,7 +209,7 @@ async function run() {
     // 3. Initial mount & zero page errors
     const boot = await cdp.eval(`
       const topbar = document.querySelector(".chrome-bar");
-      const cols = document.querySelectorAll(".thread-col, .col-wrap, .strip-shell, .niri-strip");
+      const cols = document.querySelectorAll(".thread-col, .col-wrap, .strip-shell, .ws-strip");
       return { hasTopbar: !!topbar, cols: cols.length, title: document.title };
     `);
     record(
@@ -341,8 +341,8 @@ async function run() {
       const lastIdx = slots2.length - 1;
       slots2[lastIdx]?.click();
       await new Promise((r) => setTimeout(r, 400));
-      const strip = document.querySelector(".niri-strip");
-      const focusedCol = document.querySelector(".niri-col.focused");
+      const strip = document.querySelector(".ws-strip");
+      const focusedCol = document.querySelector(".strip-col.focused");
       const sRect = strip?.getBoundingClientRect();
       const fRect = focusedCol?.getBoundingClientRect();
       const inView = !!(sRect && fRect && fRect.right > sRect.left + 80 && fRect.left < sRect.right - 80);
@@ -433,8 +433,8 @@ async function run() {
       },
     };
     await cdp.eval(`
-      localStorage.setItem("duet.niri.layout.v1", ${JSON.stringify(JSON.stringify(seededLayout))});
-      localStorage.setItem("duet.niri.drafts.v1", ${JSON.stringify(JSON.stringify(seededDrafts))});
+      localStorage.setItem("duet.strip.layout.v1", ${JSON.stringify(JSON.stringify(seededLayout))});
+      localStorage.setItem("duet.strip.drafts.v1", ${JSON.stringify(JSON.stringify(seededDrafts))});
       localStorage.setItem("duet.ui.vtabsPinned", "1");
     `);
     await cdp.send("Page.reload", { ignoreCache: true });
@@ -442,16 +442,16 @@ async function run() {
 
     const savedBoot = await cdp.eval(`
       const crashFallback = !!document.querySelector('[data-crash-fallback="1"]');
-      const strip = document.querySelector(".niri-strip");
+      const strip = document.querySelector(".ws-strip");
       const stripRect = strip?.getBoundingClientRect();
       const filterBar = document.querySelector(".home-repo-filter-bar");
       const filterBarHeight = filterBar ? Math.round(filterBar.getBoundingClientRect().height) : 0;
-      const cols = document.querySelectorAll(".niri-col").length;
+      const cols = document.querySelectorAll(".strip-col").length;
       const activeRailTab = document.querySelector(".vtabs-sidebar .seg-btn.active")?.textContent?.trim() || "";
       // Also step down one workspace row (Alt+J) to verify project-row hydration after saved-layout boot
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 700));
-      const stripAfterSwitch = Math.round(document.querySelector(".niri-strip")?.getBoundingClientRect()?.height ?? 0);
+      const stripAfterSwitch = Math.round(document.querySelector(".ws-strip")?.getBoundingClientRect()?.height ?? 0);
       return {
         crashFallback,
         stripHeight: Math.round(stripRect?.height ?? 0),
@@ -530,7 +530,7 @@ async function run() {
       await new Promise((r) => setTimeout(r, 200));
 
       // Right-click a workspace or column header to verify context menu opens & Escape closes it
-      const ctxTarget = document.querySelector(".niri-col .tp-head, .ws-dot-btn, .ws-rail-item, .vtabs-ws-row");
+      const ctxTarget = document.querySelector(".strip-col .tp-head, .ws-dot-btn, .ws-rail-item, .vtabs-ws-row");
       let ctxOpened = false;
       let ctxClosed = false;
       if (ctxTarget) {
@@ -648,11 +648,11 @@ async function run() {
       }),
     );
 
-    // 13. Desktop pointer drag-and-drop in Niri Overview (Wayland/WebKitGTK-safe pointer engine)
+    // 13. Desktop pointer drag-and-drop in Workspace Overview (Wayland/WebKitGTK-safe pointer engine)
     const dndErrBefore = pageErrors.length;
     const dndConsoleBefore = consoleErrors.length;
     const dndResult = await cdp.eval(`
-      // Open Niri Overview (Alt+O)
+      // Open Workspace Overview (Alt+O)
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 350));
 
@@ -904,7 +904,7 @@ async function run() {
       const ov = document.querySelector('.chrome-btn.active[title*="Overview"]');
       if (ov) ov.click();
       await new Promise((r) => setTimeout(r, 200));
-      const activePane = document.querySelector('.niri-strip .thread-pane:not(.draft-pane)');
+      const activePane = document.querySelector('.ws-strip .thread-pane:not(.draft-pane)');
       if (activePane) activePane.click();
       await new Promise((r) => setTimeout(r, 150));
       let infoBtn = document.querySelector('.chrome-info-btn');
@@ -943,13 +943,13 @@ async function run() {
       const openedViaHotkey = Boolean(document.querySelector('.thread-info-drawer'));
 
       // If a PR or subagent or side chat row exists in Thread Info, verify clicking opens a new column to the right
-      const colsBefore = document.querySelectorAll('.niri-strip .niri-col').length;
+      const colsBefore = document.querySelectorAll('.ws-strip .strip-col').length;
       const firstRow = document.querySelector('.thread-info-drawer .tinfo-row');
       let openedRight = null;
       if (firstRow) {
         firstRow.click();
         await new Promise((r) => setTimeout(r, 350));
-        const colsAfter = document.querySelectorAll('.niri-strip .niri-col').length;
+        const colsAfter = document.querySelectorAll('.ws-strip .strip-col').length;
         openedRight = colsAfter >= colsBefore && !document.querySelector('.thread-info-drawer');
       } else {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));

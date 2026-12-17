@@ -81,6 +81,14 @@ export interface RunRecord {
   verify_loop_max?: number;
   verify_loop_cmd?: string;
   context_tokens?: number;
+  snoozed_until?: number;
+  woke_from_snooze?: boolean;
+  thread_group_id?: string;
+  vault_archived_at?: number;
+  auto_settle_disabled?: boolean;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
 }
 
 export function importSourceLabel(externalRef?: string, workflowName?: string): string {
@@ -817,16 +825,16 @@ export interface CreateProjectResponse {
   error: string;
 }
 
-export interface NiriColumn {
+export interface StripColumn {
   id: string;
   /** One or more stacked pane IDs: run IDs (`run-*`), drafts (`draft-*`), terminals (`term-*`), files (`files-*`), diffs (`diff-*`), or previews (`preview-*`). */
   runIds: string[];
   /** Focused pane index inside this column. */
   activePane: number;
   width: ColumnWidthPreset;
-  /** Niri toggle-column-tabbed-display: overlap windows in this column with a tab rail. */
+  /** Column tabbed display: overlap windows in this column with a tab rail. */
   tabbed?: boolean;
-  /** Collapsed in-place on the Niri strip as a slim vertical spine. */
+  /** Collapsed in-place on the workspace strip as a slim vertical spine. */
   collapsed?: boolean;
   /** Optional custom pixel width set by dragging the right column edge (cleared on preset switch or double-click). */
   customWidthPx?: number;
@@ -1285,4 +1293,323 @@ export interface BudgetStatusResponse {
   daily_limit_usd: string;
   thread_limit_usd: string;
   over_daily: boolean;
+}
+
+// ============================================================
+// PARITY EXTENSIONS: SECRETS, DIAGNOSTICS, GIT/PR/ISSUES, USAGE, TRIAGE, DEVICES
+// ============================================================
+
+export interface SecretSummaryItem {
+  key: string;
+  source: "stored" | "one_password" | string;
+  op_ref: string;
+  has_value: boolean;
+  updated_at: number;
+}
+
+export interface SecretListResponse {
+  secrets: SecretSummaryItem[];
+  op_available: boolean;
+  vault_dir: string;
+}
+
+export interface SecretTestResponse {
+  ok: boolean;
+  resolved: boolean;
+  source: string;
+  detail: string;
+}
+
+export interface DiagnosticProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  category: string;
+  command: string;
+  rss_mb: number;
+  cpu_pct: number;
+  cpu_secs: number;
+  io_read_bytes: number;
+  io_write_bytes: number;
+  killable: boolean;
+}
+
+export interface DiagnosticsResourcesResponse {
+  ok: boolean;
+  sampled_at: number;
+  total_rss_mb: number;
+  total_cpu_pct: number;
+  process_count: number;
+  processes: DiagnosticProcess[];
+  host: {
+    load_1m?: number;
+    load_5m?: number;
+    load_15m?: number;
+    mem_total_mb?: number;
+    mem_avail_mb?: number;
+    disk_total_gb?: number;
+    disk_free_gb?: number;
+    disk_used_pct?: number;
+    low_disk?: boolean;
+  };
+}
+
+export interface StorageMaintenanceResponse {
+  ok: boolean;
+  db_path: string;
+  db_bytes: number;
+  wal_bytes: number;
+  reclaimable_bytes: number;
+  worktrees_bytes: number;
+  worktrees_count: number;
+  uploads_bytes: number;
+  uploads_count: number;
+  browser_bytes: number;
+  logs_bytes: number;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+}
+
+export interface ExternalEditorItem {
+  id: string;
+  label: string;
+  command: string;
+  path: string;
+  mode: string;
+}
+
+export interface DiscoveredPortItem {
+  port: number;
+  url: string;
+  pid: number;
+  command: string;
+  cwd: string;
+  run_id: string;
+  label: string;
+}
+
+export interface SshHostItem {
+  alias: string;
+  hostname: string;
+  user: string;
+  port: number;
+}
+
+export interface GuestShareItem {
+  token: string;
+  run_id: string;
+  label: string;
+  allow_messages: boolean;
+  created_at: number;
+}
+
+export interface GuestMessageItem {
+  id: number;
+  token: string;
+  run_id: string;
+  guest_name: string;
+  text: string;
+  status: string;
+  created_at: number;
+}
+
+export interface AboutInfoResponse {
+  version: string;
+  channel: string;
+  db_path: string;
+  cli_in_path: string;
+  local_bin: string;
+  cli_shadowed: boolean;
+  port: number;
+  os: string;
+}
+
+export interface GitSyncStatusResponse {
+  ok: boolean;
+  branch: string;
+  detached_head: boolean;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  diverged: boolean;
+  default_branch: string;
+  is_default_branch: boolean;
+  has_pre_push_hook: boolean;
+  local_branches: string[];
+  remote_branches: string[];
+  has_pr_template: boolean;
+  pr_template: string;
+}
+
+export interface GitCommitItem {
+  sha: string;
+  short: string;
+  subject: string;
+  author: string;
+  ago: string;
+}
+
+export interface PrReviewThreadComment {
+  id: string;
+  database_id: number;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+  reactions: Record<string, number>;
+}
+
+export interface PrReviewThread {
+  id: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  path: string;
+  line: number;
+  comments: PrReviewThreadComment[];
+}
+
+export interface PrStackLayer {
+  number: number;
+  title: string;
+  head: string;
+  base: string;
+  layer: number;
+  total: number;
+  current: boolean;
+}
+
+export interface PrFullResponse {
+  ok: boolean;
+  error?: string;
+  pr?: any;
+  owner_repo?: string;
+  review_threads?: PrReviewThread[];
+  stack?: PrStackLayer[];
+  linked_threads?: { run_id: string; title: string }[];
+  viewed_files?: string[];
+  stale_viewed_files?: string[];
+  guide_json?: string;
+  loc_breakdown?: { code_add: number; code_del: number; gen_add: number; gen_del: number };
+}
+
+export interface LazyFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  git_status: string;
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: string;
+  kind: string;
+  state: string;
+  source: string;
+}
+
+export interface ThreadGroupRecord {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  tint: boolean;
+  created_at: number;
+}
+
+export interface SavedViewRecord {
+  id: string;
+  kind: string;
+  name: string;
+  filters_json: string;
+  updated_at: number;
+}
+
+export interface ProjectMetaRecord {
+  workspace: string;
+  icon: string;
+  color: string;
+  favicon: string;
+  pinned: boolean;
+  archived: boolean;
+  custom_title: string;
+  scripts_json: string;
+  defaults_json: string;
+  worktree_root: string;
+}
+
+export interface UsageQuotaWindow {
+  name: string;
+  used_pct: number;
+  pace_pct: number;
+  ahead_of_pace: boolean;
+  resets_at: number;
+  tokens: number;
+}
+
+export interface UsageProviderQuota {
+  provider: string;
+  label: string;
+  rate_limited: boolean;
+  rate_limit_msg: string;
+  windows: UsageQuotaWindow[];
+}
+
+export interface UsageDashboardResponse {
+  ok: boolean;
+  period: string;
+  totals: {
+    cost_usd: number;
+    cache_savings_usd: number;
+    cache_hit_pct: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    reasoning_tokens: number;
+    runs: number;
+  };
+  series: { ts: number; cost: number; tokens: number; by_provider: Record<string, number> }[];
+  by_provider: { provider: string; cost: number; tokens: number; runs: number; input: number; output: number; cache_read: number }[];
+  by_model: { model: string; provider: string; cost: number; input: number; output: number; cache_read: number; reasoning: number; runs: number; priced: boolean }[];
+  unpriced_models: string[];
+  quotas: UsageProviderQuota[];
+  custom_prices: { model_id: string; map_to: string; in: number; out: number; cr: number; cw: number }[];
+}
+
+export interface ProviderInstanceRecord {
+  id: string;
+  driver: string;
+  display_name: string;
+  instance_label: string;
+  accent_color: string;
+  shadow_home: string;
+  cli_args: string;
+  env_json: string;
+  model: string;
+  created_at: number;
+}
+
+export interface DiscoveredMcpServer {
+  source: string;
+  name: string;
+  command: string;
+  args: string;
+  endpoint: string;
+  transport: string;
+}
+
+export interface WorkflowQuestionRecord {
+  id: string;
+  run_id: string;
+  workflow_name: string;
+  kind: string;
+  title: string;
+  body: string;
+  choices_json: string;
+  status: string;
+  answer_choice: string;
+  answer_reason: string;
+  created_at: number;
 }

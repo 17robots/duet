@@ -1,0 +1,1329 @@
+// Core Git Sync/Clone/Commits, Full Multi-Host PR Code Review/Stacks/Guided Tours,
+// Full Issues Detail & Mutations, Lazy Git-Badged File Explorer + Raw/Archive/SQLite Previewers,
+// and Mobile Device Hub (ADB/Emulators/Simulators).
+
+use "core/io"
+use "heap/encoding/json"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/sync"
+use "vendor/sqlite"
+
+// ============================================================
+// CORE GIT SYNC, CLONE, COMMITS & CHECKOUT-PR
+// ============================================================
+
+struct GitSyncActionRequest {
+  dir: str,
+  branch: str,
+  new_branch: str,
+  remote: str,
+  approve_hooks: bool,
+  strip_agent_credits: bool,
+  onto: str,
+}
+
+struct GitCloneRequest {
+  url: str,
+  dest_dir: str,
+  workspace_name: str,
+}
+
+struct GitCheckoutPrRequest {
+  dir: str,
+  pr_number: str,
+  use_worktree: bool,
+}
+
+fn api_git_sync_status(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"ok":false}`)
+      return
+    }
+    script := `
+import sys, os, subprocess, json
+d = sys.argv[1] or "."
+def git(*args):
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=8)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+rc, branch, _ = git("symbolic-ref", "--short", "HEAD")
+detached = (rc != 0)
+if detached:
+    _, branch, _ = git("rev-parse", "--short", "HEAD")
+_, upstream, _ = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+ahead, behind = 0, 0
+if upstream:
+    rc_ab, ab, _ = git("rev-list", "--left-right", "--count", f"HEAD...{upstream}")
+    if rc_ab == 0 and len(ab.split()) == 2:
+        ahead, behind = map(int, ab.split())
+_, def_ref, _ = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+default_branch = def_ref.split("/")[-1] if def_ref else "main"
+_, git_dir, _ = git("rev-parse", "--git-dir")
+hook_path = os.path.join(d, git_dir, "hooks", "pre-push") if git_dir else ""
+has_pre_push_hook = bool(hook_path and os.path.isfile(hook_path) and os.access(hook_path, os.X_OK))
+_, r_out, _ = git("branch", "-r", "--format=%(refname:short)")
+remote_branches = [b for b in r_out.splitlines() if b and not b.endswith("/HEAD")][:80]
+_, l_out, _ = git("branch", "--format=%(refname:short)")
+local_branches = [b for b in l_out.splitlines() if b][:80]
+_, tpl_path, _ = git("rev-parse", "--show-toplevel")
+pr_template = ""
+if tpl_path:
+    for cand in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "docs/pull_request_template.md"):
+        p = os.path.join(tpl_path, cand)
+        if os.path.isfile(p):
+            try: pr_template = open(p).read()[:4000]
+            except Exception: pass
+            break
+print(json.dumps({
+    "ok": True,
+    "branch": branch,
+    "detached_head": detached,
+    "upstream": upstream,
+    "ahead": ahead,
+    "behind": behind,
+    "diverged": ahead > 0 and behind > 0,
+    "default_branch": default_branch,
+    "is_default_branch": branch in (default_branch, "main", "master"),
+    "has_pre_push_hook": has_pre_push_hook,
+    "local_branches": local_branches,
+    "remote_branches": remote_branches,
+    "has_pr_template": bool(pr_template),
+    "pr_template": pr_template,
+}))
+`
+    argv: [4]str = [py, "-c", script, dir]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"ok":false}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_git_sync_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitSyncActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    action := "fetch"
+    if strings.ends_with(request.path, "/push") { action = "push" } else if strings.ends_with(request.path, "/pull") { action = "pull" } else if strings.ends_with(request.path, "/rebase") { action = "rebase" }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    remote := if req.remote.len > 0 { req.remote } else { "origin" }
+    onto := if req.onto.len > 0 { req.onto } else { "origin/main" }
+    hooks_flag := if req.approve_hooks { "1" } else { "0" }
+    script := `
+import sys, subprocess, json
+d, action, new_br, remote, onto, approve_hooks = sys.argv[1:7]
+def run_git(*args):
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=45)
+    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
+
+if action == "push":
+    if new_br:
+        rc, out = run_git("checkout", "-b", new_br)
+        if rc != 0:
+            print(json.dumps({"ok": False, "error": out}))
+            sys.exit(0)
+    args = ["push", "-u", remote, "HEAD"]
+    if approve_hooks == "0":
+        args.insert(1, "--no-verify")
+    rc, out = run_git(*args)
+    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
+elif action == "pull":
+    rc, out = run_git("pull", "--rebase", "--autostash")
+    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
+elif action == "fetch":
+    rc, out = run_git("fetch", "--all", "--prune")
+    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
+elif action == "rebase":
+    rc, out = run_git("rebase", onto)
+    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
+`
+    argv: [9]str = [py, "-c", script, dir, action, req.new_branch, remote, onto, hooks_flag]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "git action failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false,"error":"empty git response"}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitCloneRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    if strings.trim(req.url).len == 0 {
+      try send_api_error(response, 400, "url required")
+      return
+    }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    script := `
+import sys, os, subprocess, json
+url, dest, ws_name = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3].strip()
+repo_slug = url.rstrip("/").split("/")[-1]
+if repo_slug.endswith(".git"): repo_slug = repo_slug[:-4]
+if not dest:
+    dest = os.path.expanduser(f"~/projects/{repo_slug}")
+else:
+    dest = os.path.expanduser(dest)
+    if os.path.isdir(dest) and not os.path.isdir(os.path.join(dest, ".git")):
+        dest = os.path.join(dest, repo_slug)
+os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+r = subprocess.run(["git", "clone", "--recurse-submodules", url, dest], capture_output=True, text=True, timeout=180)
+print(json.dumps({
+    "ok": r.returncode == 0,
+    "path": os.path.abspath(dest),
+    "workspace": ws_name or repo_slug,
+    "output": (r.stdout + "\n" + r.stderr).strip()[:2000],
+    "error": "" if r.returncode == 0 else (r.stderr or r.stdout).strip()[:1000],
+}))
+`
+    argv: [6]str = [py, "-c", script, req.url, req.dest_dir, req.workspace_name]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "git clone failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false,"error":"clone failed"}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_git_commits(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"commits":[]}`)
+      return
+    }
+    script := `
+import sys, subprocess, json
+d = sys.argv[1] or "."
+r = subprocess.run(
+    ["git", "-C", d, "log", "-n", "30", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar"],
+    capture_output=True, text=True, timeout=8,
+)
+commits = []
+if r.returncode == 0:
+    for ln in r.stdout.splitlines():
+        parts = ln.split("\x1f")
+        if len(parts) == 5:
+            commits.append({"sha": parts[0], "short": parts[1], "subject": parts[2], "author": parts[3], "ago": parts[4]})
+print(json.dumps({"commits": commits}))
+`
+    argv: [4]str = [py, "-c", script, dir]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"commits":[]}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"commits":[]}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_git_commit_diff(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    sha := qparam(request, "sha", "")
+    base_ref := qparam(request, "base", "")
+    ignore_ws := qparam(request, "ignore_ws", "0")
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"ok":false,"diff":""}`)
+      return
+    }
+    script := `
+import sys, subprocess, json
+d, sha, base_ref, ignore_ws = sys.argv[1:5]
+args = ["git", "-C", d]
+if sha:
+    args += ["show", "--format=", "--patch"]
+    if ignore_ws == "1": args.append("-w")
+    args.append(sha)
+elif base_ref:
+    args += ["diff"]
+    if ignore_ws == "1": args.append("-w")
+    args.append(f"{base_ref}...HEAD")
+else:
+    args += ["diff"]
+    if ignore_ws == "1": args.append("-w")
+    args.append("HEAD")
+r = subprocess.run(args, capture_output=True, text=True, timeout=15)
+print(json.dumps({"ok": r.returncode == 0, "diff": r.stdout[:300000], "error": r.stderr[:1000]}))
+`
+    argv: [7]str = [py, "-c", script, dir, sha, base_ref, ignore_ws]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"ok":false,"diff":""}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false,"diff":""}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitCheckoutPrRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    wt_flag := if req.use_worktree { "1" } else { "0" }
+    script := `
+import sys, os, subprocess, json
+d, num, use_wt = sys.argv[1], sys.argv[2].lstrip("#"), sys.argv[3]
+if use_wt == "1":
+    br = f"pr-{num}"
+    subprocess.run(["git", "-C", d, "fetch", "origin", f"pull/{num}/head:{br}"], capture_output=True, text=True, timeout=30)
+    wt = os.path.join(d, ".duet", "worktrees", br)
+    os.makedirs(os.path.dirname(wt), exist_ok=True)
+    if not os.path.isdir(wt):
+        r = subprocess.run(["git", "-C", d, "worktree", "add", wt, br], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            print(json.dumps({"ok": False, "error": (r.stderr or r.stdout).strip()}))
+            sys.exit(0)
+    print(json.dumps({"ok": True, "path": os.path.abspath(wt), "branch": br}))
+else:
+    r = subprocess.run(["gh", "pr", "checkout", num], cwd=d, capture_output=True, text=True, timeout=30)
+    print(json.dumps({"ok": r.returncode == 0, "path": os.path.abspath(d), "branch": f"pr-{num}", "error": "" if r.returncode == 0 else (r.stderr or r.stdout).strip()}))
+`
+    argv: [6]str = [py, "-c", script, dir, req.pr_number, wt_flag]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "PR checkout failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+// ============================================================
+// FULL PR CODE REVIEW ENGINE, STACKS, LINKING & GUIDED TOURS
+// ============================================================
+
+struct PrCommentRequest {
+  dir: str,
+  body: str,
+  event: str, // "APPROVE" | "COMMENT" | "REQUEST_CHANGES"
+  thread_id: str,
+  comment_id: str,
+  reaction: str,
+  resolved: bool,
+  path: str,
+  line: i64,
+}
+
+struct PrMutateRequest {
+  dir: str,
+  action: str, // "close"|"reopen"|"draft"|"ready"|"auto_merge"|"disable_auto_merge"|"update_branch"|"add_label"|"remove_label"|"add_reviewer"|"remove_reviewer"|"add_assignee"|"remove_assignee"|"approve_workflows"|"revert"|"merge_stack"|"rebase_stack"
+  value: str,
+  comment: str,
+  method: str,
+  strip_agent_credits: bool,
+}
+
+struct PrLinkRequest {
+  run_id: str,
+  pr_url: str,
+  pr_number: str,
+  repo_dir: str,
+  title: str,
+}
+
+struct PrGuideSaveRequest {
+  repo_dir: str,
+  guide_json: str,
+}
+
+fn api_prs_full(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    num := try http.param(request, "number")
+    dir := qparam(request, "dir", ".")
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    script := `
+import sys, os, subprocess, json, sqlite3
+d, num, db_path = sys.argv[1] or ".", sys.argv[2].lstrip("#"), sys.argv[3]
+def gh(*args):
+    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+rc, out, err = gh(
+    "pr", "view", num, "--json",
+    "number,title,body,state,isDraft,url,headRefName,baseRefName,headRefOid,author,labels,assignees,reviewRequests,reviews,comments,commits,additions,deletions,changedFiles,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files"
+)
+if rc != 0 or not out:
+    print(json.dumps({"ok": False, "error": err or "gh pr view failed"}))
+    sys.exit(0)
+pr = json.loads(out)
+
+# GraphQL review threads with outdated/resolved state + reactions
+owner_repo = ""
+rc_r, repo_out, _ = gh("repo", "view", "--json", "nameWithOwner")
+if rc_r == 0 and repo_out:
+    try: owner_repo = json.loads(repo_out).get("nameWithOwner", "")
+    except Exception: pass
+
+review_threads = []
+if "/" in owner_repo:
+    owner, repo = owner_repo.split("/", 1)
+    q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:60){nodes{id isResolved isOutdated path line originalLine comments(first:30){nodes{id databaseId body createdAt url author{login} reactionGroups{content users{totalCount}}}}}}}}"""
+    rc_g, gout, _ = gh("api", "graphql", "-f", f"query={q}", "-F", f"o={owner}", "-F", f"r={repo}", "-F", f"n={int(num)}")
+    if rc_g == 0 and gout:
+        try:
+            nodes = json.loads(gout)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+            for th in nodes:
+                review_threads.append({
+                    "id": th.get("id", ""),
+                    "is_resolved": bool(th.get("isResolved")),
+                    "is_outdated": bool(th.get("isOutdated")),
+                    "path": th.get("path", ""),
+                    "line": th.get("line") or th.get("originalLine") or 0,
+                    "comments": [{
+                        "id": c.get("id", ""),
+                        "database_id": c.get("databaseId", 0),
+                        "author": (c.get("author") or {}).get("login", "ghost"),
+                        "body": c.get("body", ""),
+                        "created_at": c.get("createdAt", ""),
+                        "url": c.get("url", ""),
+                        "reactions": {rg["content"]: rg["users"]["totalCount"] for rg in (c.get("reactionGroups") or []) if rg["users"]["totalCount"] > 0},
+                    } for c in (th.get("comments", {}).get("nodes") or [])],
+                })
+        except Exception:
+            pass
+
+# Detect stacked PRs (check if baseRefName is another open PR's headRefName, or another open PR bases on headRefName)
+stack_prs = []
+rc_s, sout, _ = gh("pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,headRefName,baseRefName,state,isDraft")
+if rc_s == 0 and sout:
+    try:
+        all_open = json.loads(sout)
+        by_head = {p["headRefName"]: p for p in all_open}
+        by_base = {}
+        for p in all_open:
+            by_base.setdefault(p["baseRefName"], []).append(p)
+        # Walk down to root
+        cur = pr
+        chain = [pr]
+        seen = {pr["number"]}
+        while cur.get("baseRefName") in by_head:
+            parent = by_head[cur["baseRefName"]]
+            if parent["number"] in seen: break
+            seen.add(parent["number"])
+            chain.insert(0, parent)
+            cur = parent
+        # Walk up
+        cur = pr
+        while cur.get("headRefName") in by_base:
+            kids = [k for k in by_base[cur["headRefName"]] if k["number"] not in seen]
+            if not kids: break
+            nxt = kids[0]
+            seen.add(nxt["number"])
+            chain.append(nxt)
+            cur = nxt
+        if len(chain) > 1:
+            for idx, p in enumerate(chain):
+                stack_prs.append({
+                    "number": p["number"],
+                    "title": p.get("title", ""),
+                    "head": p.get("headRefName", ""),
+                    "base": p.get("baseRefName", ""),
+                    "layer": idx + 1,
+                    "total": len(chain),
+                    "current": p["number"] == pr["number"],
+                })
+    except Exception:
+        pass
+
+# Check linked threads & stale viewed files in SQLite
+linked_threads = []
+viewed_files = {}
+guide_json = ""
+try:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    for r in con.execute("SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?", (num,)):
+        linked_threads.append({"run_id": r[0], "title": r[1]})
+    for r in con.execute("SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?", (num,)):
+        viewed_files[r[0]] = r[1] or ""
+    row = con.execute("SELECT guide_json FROM pr_review_guides WHERE pr_number = ? ORDER BY updated_at DESC LIMIT 1", (num,)).fetchone()
+    if row: guide_json = row[0]
+    con.close()
+except Exception:
+    pass
+
+# Code vs Generated LOC breakdown
+gen_exts = (".lock", ".min.js", ".min.css", ".map", ".svg", ".pb.go", "package-lock.json", "bun.lock", "yarn.lock", "Cargo.lock")
+code_add, code_del, gen_add, gen_del = 0, 0, 0, 0
+for f in (pr.get("files") or []):
+    fp = f.get("path", "")
+    a, dl = int(f.get("additions") or 0), int(f.get("deletions") or 0)
+    if any(fp.endswith(e) for e in gen_exts) or "/dist/" in fp or "/generated/" in fp:
+        gen_add += a; gen_del += dl
+    else:
+        code_add += a; code_del += dl
+
+head_sha = pr.get("headRefOid", "")
+stale_viewed = [fp for fp, sha in viewed_files.items() if sha and head_sha and sha != head_sha]
+
+print(json.dumps({
+    "ok": True,
+    "pr": pr,
+    "owner_repo": owner_repo,
+    "review_threads": review_threads,
+    "stack": stack_prs,
+    "linked_threads": linked_threads,
+    "viewed_files": list(viewed_files.keys()),
+    "stale_viewed_files": stale_viewed,
+    "guide_json": guide_json,
+    "loc_breakdown": {"code_add": code_add, "code_del": code_del, "gen_add": gen_add, "gen_del": gen_del},
+}))
+`
+    argv: [6]str = [py, "-c", script, dir, num, db_path]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "failed to load PR details")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false,"error":"empty PR response"}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_prs_review_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    num := try http.param(request, "number")
+    req := json.unmarshal_bytes<PrCommentRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    mode := "comment"
+    if strings.ends_with(request.path, "/review") { mode = "review" } else if strings.ends_with(request.path, "/reply") { mode = "reply" } else if strings.ends_with(request.path, "/resolve") { mode = "resolve" } else if strings.ends_with(request.path, "/react") { mode = "react" }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    res_flag := if req.resolved { "1" } else { "0" }
+    script := `
+import sys, subprocess, json
+d, num, mode, body, event, tid, cid, react, res_flag = sys.argv[1:10]
+def gh(*args):
+    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
+    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
+
+if mode == "comment":
+    rc, out = gh("pr", "comment", num, "--body", body)
+elif mode == "review":
+    flag = "--comment"
+    if event == "APPROVE": flag = "--approve"
+    elif event == "REQUEST_CHANGES": flag = "--request-changes"
+    args = ["pr", "review", num, flag]
+    if body: args += ["--body", body]
+    rc, out = gh(*args)
+elif mode == "reply":
+    q = "mutation($tid:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$tid,body:$body}){comment{id}}}"
+    rc, out = gh("api", "graphql", "-f", f"query={q}", "-F", f"tid={tid}", "-F", f"body={body}")
+elif mode == "resolve":
+    mut = "resolveReviewThread" if res_flag == "1" else "unresolveReviewThread"
+    q = f"mutation($tid:ID!){{{mut}(input:{{threadId:$tid}}){{thread{{id isResolved}}}}}}"
+    rc, out = gh("api", "graphql", "-f", f"query={q}", "-F", f"tid={tid}")
+elif mode == "react":
+    q = "mutation($sid:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$sid,content:$c}){reaction{content}}}"
+    rc, out = gh("api", "graphql", "-f", f"query={q}", "-F", f"sid={cid}", "-F", f"c={react or 'THUMBS_UP'}")
+else:
+    rc, out = 1, "unknown mode"
+print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
+`
+    argv: [12]str = [py, "-c", script, dir, num, mode, req.body, req.event, req.thread_id, req.comment_id, req.reaction, res_flag]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "PR review action failed")
+      return
+    }
+    out_body := strings.trim(cap.output)
+    if out_body.len == 0 { out_body = `{"ok":false}` }
+    try http.json(response, 200, out_body)
+  }
+}
+
+fn api_prs_mutate(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    num := try http.param(request, "number")
+    req := json.unmarshal_bytes<PrMutateRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    strip_f := if req.strip_agent_credits { "1" } else { "0" }
+    script := `
+import sys, subprocess, json, re
+d, num, action, val, comment, method, strip_f = sys.argv[1:8]
+def gh(*args):
+    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=30)
+    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
+
+if action == "close":
+    args = ["pr", "close", num]
+    if comment: args += ["--comment", comment]
+    rc, out = gh(*args)
+elif action == "reopen":
+    rc, out = gh("pr", "reopen", num)
+elif action == "draft":
+    rc, out = gh("pr", "ready", num, "--undo")
+elif action == "ready":
+    rc, out = gh("pr", "ready", num)
+elif action == "auto_merge":
+    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
+    rc, out = gh("pr", "merge", num, "--auto", mflag)
+elif action == "disable_auto_merge":
+    rc, out = gh("pr", "merge", num, "--disable-auto")
+elif action == "update_branch":
+    rc, out = gh("pr", "update-branch", num)
+elif action == "add_label":
+    rc, out = gh("pr", "edit", num, "--add-label", val)
+elif action == "remove_label":
+    rc, out = gh("pr", "edit", num, "--remove-label", val)
+elif action == "add_reviewer":
+    rc, out = gh("pr", "edit", num, "--add-reviewer", val)
+elif action == "remove_reviewer":
+    rc, out = gh("pr", "edit", num, "--remove-reviewer", val)
+elif action == "add_assignee":
+    rc, out = gh("pr", "edit", num, "--add-assignee", val)
+elif action == "remove_assignee":
+    rc, out = gh("pr", "edit", num, "--remove-assignee", val)
+elif action == "merge_clean":
+    # Strip recognized AI agent co-author trailers if requested
+    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
+    args = ["pr", "merge", num, mflag]
+    if strip_f == "1":
+        rc_b, body_j = gh("pr", "view", num, "--json", "body")
+        if rc_b == 0:
+            try:
+                b = json.loads(body_j).get("body", "")
+                lines = [l for l in b.splitlines() if not re.match(r"^\s*(Co-Authored-By:\s*(Claude|Codex|Cursor|Copilot|OpenCode|Antigravity|Gemini|Grok)|🤖\s*Generated with)", l, re.I)]
+                args += ["--body", "\n".join(lines).strip()]
+            except Exception:
+                pass
+    rc, out = gh(*args)
+elif action == "merge_stack":
+    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
+    nums = [n.strip() for n in val.split(",") if n.strip()] or [num]
+    outs = []
+    rc = 0
+    for pn in nums:
+        r1, o1 = gh("pr", "merge", pn, "--auto", mflag)
+        outs.append(f"#{pn}: {o1}")
+        if r1 != 0: rc = r1
+    out = "\n".join(outs)
+elif action == "rebase_stack":
+    nums = [n.strip() for n in val.split(",") if n.strip()] or [num]
+    outs = []
+    rc = 0
+    for pn in nums:
+        r1, o1 = gh("pr", "update-branch", pn, "--rebase")
+        outs.append(f"#{pn}: {o1}")
+        if r1 != 0: rc = r1
+    out = "\n".join(outs)
+else:
+    rc, out = 1, f"unsupported action {action}"
+print(json.dumps({"ok": rc == 0, "output": out[:1500], "error": "" if rc == 0 else out[:1000]}))
+`
+    argv: [10]str = [py, "-c", script, dir, num, req.action, req.value, req.comment, req.method, strip_f]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "PR mutation failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_prs_link(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<PrLinkRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    if req.run_id.len == 0 || req.pr_number.len == 0 {
+      try send_api_error(response, 400, "run_id and pr_number required")
+      return
+    }
+    now := unix_ms()
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO thread_pr_links(run_id, pr_number, pr_url, repo_dir, title, created_at)
+       VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(run_id, pr_number) DO UPDATE SET pr_url=excluded.pr_url, title=excluded.title`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "link failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, req.run_id, req.pr_number, req.pr_url, req.repo_dir, req.title, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
+  }
+}
+
+fn api_prs_guide_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    num := try http.param(request, "number")
+    req := json.unmarshal_bytes<PrGuideSaveRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    now := unix_ms()
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO pr_review_guides(repo_dir, pr_number, guide_json, updated_at)
+       VALUES(?1, ?2, ?3, ?4)
+       ON CONFLICT(repo_dir, pr_number) DO UPDATE SET guide_json=excluded.guide_json, updated_at=excluded.updated_at`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "failed to save guide")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, req.repo_dir, num, req.guide_json, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: num })
+  }
+}
+
+// ============================================================
+// FULL ISSUES DETAIL, COMMENTS, MUTATIONS & THREAD LINKING
+// ============================================================
+
+struct IssueMutateRequest {
+  dir: str,
+  number: str,
+  action: str, // "comment"|"close"|"reopen"|"add_label"|"remove_label"|"add_assignee"|"remove_assignee"|"link"
+  body: str,
+  value: str,
+  run_id: str,
+  title: str,
+  url: str,
+}
+
+fn api_issues_detail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    num := qparam(request, "number", "")
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 || num.len == 0 {
+      try http.json(response, 200, `{"ok":false,"error":"number required"}`)
+      return
+    }
+    script := `
+import sys, subprocess, json, sqlite3
+d, num, db_path = sys.argv[1] or ".", sys.argv[2].lstrip("#"), sys.argv[3]
+r = subprocess.run(
+    ["gh", "issue", "view", num, "--json", "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt,closedAt"],
+    cwd=d, capture_output=True, text=True, timeout=15,
+)
+if r.returncode != 0 or not r.stdout.strip():
+    print(json.dumps({"ok": False, "error": r.stderr.strip() or "gh issue view failed"}))
+    sys.exit(0)
+issue = json.loads(r.stdout)
+linked_threads = []
+try:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    for row in con.execute("SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?", (num,)):
+        linked_threads.append({"run_id": row[0], "title": row[1]})
+    con.close()
+except Exception:
+    pass
+print(json.dumps({"ok": True, "issue": issue, "linked_threads": linked_threads}))
+`
+    argv: [6]str = [py, "-c", script, dir, num, db_path]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"ok":false}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_issues_mutate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<IssueMutateRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    if req.action == "link" {
+      now := unix_ms()
+      sync.lock(&app.eng.lock)
+      prep := sq_prepare(
+        app.eng.db,
+        `INSERT INTO thread_issue_links(run_id, issue_key, issue_url, title, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(run_id, issue_key) DO UPDATE SET title=excluded.title`,
+      ) catch {
+        sync.unlock(&app.eng.lock)
+        try send_api_error(response, 500, "link failed")
+        return
+      }
+      stmt := prep.statement
+      sqlite.run(&stmt, req.run_id, req.number, req.url, req.title, now) catch {}
+      sqlite.finalize(&stmt)
+      sync.unlock(&app.eng.lock)
+      try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    script := `
+import sys, subprocess, json
+d, num, action, body, val = sys.argv[1:6]
+def gh(*args):
+    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
+    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
+
+if action == "comment":
+    rc, out = gh("issue", "comment", num, "--body", body)
+elif action == "close":
+    args = ["issue", "close", num]
+    if body: args += ["--comment", body]
+    rc, out = gh(*args)
+elif action == "reopen":
+    rc, out = gh("issue", "reopen", num)
+elif action == "add_label":
+    rc, out = gh("issue", "edit", num, "--add-label", val)
+elif action == "remove_label":
+    rc, out = gh("issue", "edit", num, "--remove-label", val)
+elif action == "add_assignee":
+    rc, out = gh("issue", "edit", num, "--add-assignee", val)
+elif action == "remove_assignee":
+    rc, out = gh("issue", "edit", num, "--remove-assignee", val)
+else:
+    rc, out = 1, "unknown action"
+print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
+`
+    argv: [8]str = [py, "-c", script, dir, req.number, req.action, req.body, req.value]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "issue mutation failed")
+      return
+    }
+    out_body := strings.trim(cap.output)
+    if out_body.len == 0 { out_body = `{"ok":false}` }
+    try http.json(response, 200, out_body)
+  }
+}
+
+// ============================================================
+// RICH FILE EXPLORER (LAZY + GIT STATUS + OPS) & MEDIA/ARCHIVE/SQLITE PREVIEWERS
+// ============================================================
+
+struct FileOpRequest {
+  dir: str,
+  action: str, // "create_file"|"create_dir"|"rename"|"delete"
+  path: str,
+  new_path: str,
+}
+
+fn api_files_tree_dir(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    sub := qparam(request, "sub", "")
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"entries":[]}`)
+      return
+    }
+    script := `
+import sys, os, subprocess, json
+root = os.path.abspath(sys.argv[1] or ".")
+sub = sys.argv[2].strip("/")
+target = os.path.abspath(os.path.join(root, sub)) if sub else root
+if not target.startswith(root) or not os.path.isdir(target):
+    print(json.dumps({"entries": [], "error": "invalid directory"}))
+    sys.exit(0)
+
+# Git status map (relative to root)
+git_status = {}
+try:
+    r = subprocess.run(["git", "-C", root, "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
+    if r.returncode == 0:
+        for ln in r.stdout.splitlines():
+            if len(ln) < 4: continue
+            code = ln[:2].strip()
+            fp = ln[3:].strip().strip('"')
+            if " -> " in fp: fp = fp.split(" -> ")[-1]
+            git_status[fp] = code
+            # Mark ancestor directories
+            parts = fp.split("/")
+            for i in range(1, len(parts)):
+                dp = "/".join(parts[:i])
+                if dp not in git_status:
+                    git_status[dp] = "M"
+except Exception:
+    pass
+
+skip = {".git", "node_modules", ".duet"}
+entries = []
+for name in sorted(os.listdir(target), key=lambda n: (not os.path.isdir(os.path.join(target, n)), n.lower())):
+    if name in skip: continue
+    full = os.path.join(target, name)
+    rel = os.path.relpath(full, root).replace("\\", "/")
+    is_dir = os.path.isdir(full)
+    sz = 0
+    try:
+        if not is_dir: sz = os.path.getsize(full)
+    except Exception:
+        pass
+    entries.append({
+        "name": name,
+        "path": rel,
+        "is_dir": is_dir,
+        "size": sz,
+        "git_status": git_status.get(rel, ""),
+    })
+print(json.dumps({"entries": entries, "dir": sub, "total": len(entries)}))
+`
+    argv: [5]str = [py, "-c", script, dir, sub]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"entries":[]}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"entries":[]}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_files_ops(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<FileOpRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    dir := if req.dir.len > 0 { req.dir } else { "." }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    script := `
+import sys, os, shutil, json
+root = os.path.abspath(sys.argv[1] or ".")
+action, p1, p2 = sys.argv[2], sys.argv[3].lstrip("/"), sys.argv[4].lstrip("/")
+full1 = os.path.abspath(os.path.join(root, p1))
+if not full1.startswith(root + os.sep):
+    print(json.dumps({"ok": False, "error": "path outside workspace"}))
+    sys.exit(0)
+try:
+    if action == "create_file":
+        os.makedirs(os.path.dirname(full1), exist_ok=True)
+        with open(full1, "a"): pass
+    elif action == "create_dir":
+        os.makedirs(full1, exist_ok=True)
+    elif action == "rename":
+        full2 = os.path.abspath(os.path.join(root, p2))
+        if not full2.startswith(root + os.sep):
+            print(json.dumps({"ok": False, "error": "new_path outside workspace"}))
+            sys.exit(0)
+        os.makedirs(os.path.dirname(full2), exist_ok=True)
+        os.rename(full1, full2)
+    elif action == "delete":
+        if os.path.isdir(full1): shutil.rmtree(full1)
+        elif os.path.exists(full1): os.remove(full1)
+    print(json.dumps({"ok": True}))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+`
+    argv: [7]str = [py, "-c", script, dir, req.action, req.path, req.new_path]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "file op failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn guess_mime_type(path: str) str {
+  if strings.ends_with(path, ".png") { return "image/png" }
+  if strings.ends_with(path, ".jpg") || strings.ends_with(path, ".jpeg") { return "image/jpeg" }
+  if strings.ends_with(path, ".webp") { return "image/webp" }
+  if strings.ends_with(path, ".gif") { return "image/gif" }
+  if strings.ends_with(path, ".svg") { return "image/svg+xml" }
+  if strings.ends_with(path, ".ico") { return "image/x-icon" }
+  if strings.ends_with(path, ".avif") { return "image/avif" }
+  if strings.ends_with(path, ".pdf") { return "application/pdf" }
+  if strings.ends_with(path, ".mp4") || strings.ends_with(path, ".m4v") { return "video/mp4" }
+  if strings.ends_with(path, ".webm") { return "video/webm" }
+  if strings.ends_with(path, ".mov") { return "video/quicktime" }
+  if strings.ends_with(path, ".mp3") { return "audio/mpeg" }
+  if strings.ends_with(path, ".wav") { return "audio/wav" }
+  if strings.ends_with(path, ".ogg") || strings.ends_with(path, ".opus") { return "audio/ogg" }
+  if strings.ends_with(path, ".flac") { return "audio/flac" }
+  if strings.ends_with(path, ".m4a") { return "audio/mp4" }
+  if strings.ends_with(path, ".woff2") { return "font/woff2" }
+  if strings.ends_with(path, ".woff") { return "font/woff" }
+  if strings.ends_with(path, ".ttf") { return "font/ttf" }
+  if strings.ends_with(path, ".otf") { return "font/otf" }
+  if strings.ends_with(path, ".html") || strings.ends_with(path, ".htm") { return "text/html; charset=utf-8" }
+  if strings.ends_with(path, ".csv") { return "text/csv; charset=utf-8" }
+  return "application/octet-stream"
+}
+
+fn api_files_raw(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    rel := qparam(request, "path", "")
+    if rel.len == 0 || strings.contains(rel, "..") {
+      try send_api_error(response, 400, "invalid path")
+      return
+    }
+    full := strings.format("{}/{}", dir, rel)
+    if !fs.exists(full) {
+      try send_api_error(response, 404, "file not found")
+      return
+    }
+    raw := fs.read_all(full, 64 * 1024 * 1024) catch {
+      try send_api_error(response, 500, "failed to read file")
+      return
+    }
+    mime := guess_mime_type(strings.ascii_lower(rel))
+    headers: [2]http.Header = [
+      http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+      http.Header{ name: "Cache-Control", value: "no-store" },
+    ]
+    try http.respond(
+      response,
+      strings.from_bytes(raw),
+      http.ResponseOptions{
+        status: 200,
+        content_type: mime,
+        headers: headers[..],
+      },
+    )
+  }
+}
+
+fn api_files_inspect(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    rel := qparam(request, "path", "")
+    kind := qparam(request, "kind", "auto") // "archive"|"sqlite"|"office"|"notebook"|"epub"|"csv"
+    entry := qparam(request, "entry", "")
+    table := qparam(request, "table", "")
+    offset_s := qparam(request, "offset", "0")
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 || rel.len == 0 {
+      try send_api_error(response, 400, "path required")
+      return
+    }
+    script := `
+import sys, os, json, zipfile, tarfile, sqlite3, csv, xml.etree.ElementTree as ET
+root = os.path.abspath(sys.argv[1] or ".")
+rel, kind, entry, table, offset = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6] or "0")
+full = os.path.abspath(os.path.join(root, rel.lstrip("/")))
+if not full.startswith(root) or not os.path.isfile(full):
+    print(json.dumps({"ok": False, "error": "file not found"}))
+    sys.exit(0)
+ext = os.path.splitext(full)[1].lower()
+
+try:
+    if kind == "sqlite" or ext in (".sqlite", ".sqlite3", ".db"):
+        con = sqlite3.connect(f"file:{full}?mode=ro", uri=True)
+        tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        cur_t = table if table in tables else (tables[0] if tables else "")
+        cols, rows, total = [], [], 0
+        if cur_t:
+            total = con.execute(f'SELECT COUNT(*) FROM "{cur_t}"').fetchone()[0]
+            cur = con.execute(f'SELECT * FROM "{cur_t}" LIMIT 100 OFFSET ?', (offset,))
+            cols = [d[0] for d in cur.description][:50]
+            for r in cur.fetchall():
+                rows.append([str(v)[:512] if v is not None else "NULL" for v in r[:50]])
+        con.close()
+        print(json.dumps({"ok": True, "kind": "sqlite", "tables": tables, "table": cur_t, "columns": cols, "rows": rows, "total": total, "offset": offset}))
+    elif kind == "archive" or ext in (".zip", ".jar", ".tar", ".gz", ".tgz"):
+        if ext in (".zip", ".jar"):
+            with zipfile.ZipFile(full, "r") as zf:
+                if entry:
+                    data = zf.read(entry)[:200000]
+                    print(json.dumps({"ok": True, "kind": "archive_entry", "entry": entry, "text": data.decode("utf-8", "replace")}))
+                else:
+                    items = [{"name": i.filename, "size": i.file_size, "is_dir": i.is_dir()} for i in zf.infolist()[:500]]
+                    print(json.dumps({"ok": True, "kind": "archive", "entries": items}))
+        else:
+            with tarfile.open(full, "r:*") as tf:
+                if entry:
+                    f = tf.extractfile(entry)
+                    data = f.read(200000) if f else b""
+                    print(json.dumps({"ok": True, "kind": "archive_entry", "entry": entry, "text": data.decode("utf-8", "replace")}))
+                else:
+                    items = [{"name": m.name, "size": m.size, "is_dir": m.isdir()} for m in tf.getmembers()[:500]]
+                    print(json.dumps({"ok": True, "kind": "archive", "entries": items}))
+    elif ext in (".docx", ".odt"):
+        with zipfile.ZipFile(full, "r") as zf:
+            xml_name = "word/document.xml" if ext == ".docx" else "content.xml"
+            root_el = ET.fromstring(zf.read(xml_name))
+            paras = []
+            for p in root_el.iter():
+                if p.tag.endswith("}p") or p.tag == "p":
+                    t = "".join(p.itertext()).strip()
+                    if t: paras.append(t)
+        print(json.dumps({"ok": True, "kind": "document", "paragraphs": paras[:1000]}))
+    elif ext == ".pptx":
+        slides = []
+        with zipfile.ZipFile(full, "r") as zf:
+            names = sorted([n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")])
+            for idx, nm in enumerate(names[:100]):
+                root_el = ET.fromstring(zf.read(nm))
+                txt = "\n".join(t.strip() for t in root_el.itertext() if t.strip())
+                slides.append({"slide": idx + 1, "text": txt})
+        print(json.dumps({"ok": True, "kind": "slides", "slides": slides}))
+    elif ext == ".xlsx":
+        with zipfile.ZipFile(full, "r") as zf:
+            shared = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                sr = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in sr:
+                    shared.append("".join(si.itertext()))
+            sheet_names = sorted([n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")])
+            sel = sheet_names[0] if sheet_names else ""
+            if table and table in sheet_names: sel = table
+            rows = []
+            if sel:
+                sh = ET.fromstring(zf.read(sel))
+                for row in sh.iter():
+                    if row.tag.endswith("}row"):
+                        vals = []
+                        for c in row:
+                            t = c.attrib.get("t", "")
+                            v_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
+                            v = v_el.text if v_el is not None and v_el.text else ""
+                            if t == "s" and v.isdigit() and int(v) < len(shared):
+                                v = shared[int(v)]
+                            vals.append(v[:300])
+                        if vals: rows.append(vals[:100])
+                        if len(rows) >= 500: break
+        print(json.dumps({"ok": True, "kind": "spreadsheet", "sheets": sheet_names, "sheet": sel, "rows": rows}))
+    elif ext == ".epub":
+        chapters = []
+        with zipfile.ZipFile(full, "r") as zf:
+            htmls = sorted([n for n in zf.namelist() if n.endswith((".xhtml", ".html", ".htm"))])
+            for nm in htmls[:80]:
+                raw = zf.read(nm).decode("utf-8", "replace")
+                import re
+                txt = re.sub(r"<[^>]+>", " ", raw)
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if txt: chapters.append({"name": os.path.basename(nm), "text": txt[:25000]})
+        print(json.dumps({"ok": True, "kind": "epub", "chapters": chapters}))
+    elif ext == ".ipynb":
+        nb = json.load(open(full))
+        cells = []
+        for idx, c in enumerate(nb.get("cells", [])[:200]):
+            src = "".join(c.get("source", [])) if isinstance(c.get("source"), list) else str(c.get("source", ""))
+            outs = []
+            for o in c.get("outputs", []):
+                if "text" in o: outs.append("".join(o["text"]) if isinstance(o["text"], list) else str(o["text"]))
+                elif "data" in o and "text/plain" in o["data"]:
+                    tp = o["data"]["text/plain"]
+                    outs.append("".join(tp) if isinstance(tp, list) else str(tp))
+            cells.append({"index": idx + 1, "cell_type": c.get("cell_type", "code"), "source": src, "outputs": outs})
+        print(json.dumps({"ok": True, "kind": "notebook", "cells": cells}))
+    elif ext in (".csv", ".tsv"):
+        delim = "\t" if ext == ".tsv" else ","
+        with open(full, newline="", encoding="utf-8", errors="replace") as f:
+            rows = [r[:100] for _, r in zip(range(500), csv.reader(f, delimiter=delim))]
+        print(json.dumps({"ok": True, "kind": "spreadsheet", "sheets": [os.path.basename(full)], "sheet": os.path.basename(full), "rows": rows}))
+    else:
+        print(json.dumps({"ok": False, "error": f"unsupported inspect format {ext}"}))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+`
+    argv: [9]str = [py, "-c", script, dir, rel, kind, entry, table, offset_s]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "inspect failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+// ============================================================
+// MOBILE DEVICE HUB (ADB / ANDROID EMULATORS / IOS SIMULATORS)
+// ============================================================
+
+struct DeviceActionRequest {
+  serial: str,
+  action: str, // "screenshot"|"tap"|"swipe"|"key"|"url"|"launch"|"stop"|"dark"|"light"|"gps"|"logcat"|"permission"
+  x: i64,
+  y: i64,
+  x2: i64,
+  y2: i64,
+  value: str,
+  package_id: str,
+}
+
+fn api_devices_list(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"devices":[],"adb_available":false}`)
+      return
+    }
+    script := `
+import shutil, subprocess, json
+adb = shutil.which("adb")
+em = shutil.which("emulator")
+devices = []
+if adb:
+    r = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=5)
+    for ln in r.stdout.splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) >= 2 and parts[1] in ("device", "offline", "unauthorized"):
+            serial, state = parts[0], parts[1]
+            model = next((p.split(":",1)[1] for p in parts[2:] if p.startswith("model:")), serial)
+            devices.append({
+                "id": serial,
+                "name": model.replace("_", " "),
+                "platform": "android",
+                "kind": "emulator" if serial.startswith("emulator-") else "physical",
+                "state": "running" if state == "device" else state,
+                "source": "local",
+            })
+avds = []
+if em:
+    r = subprocess.run([em, "-list-avds"], capture_output=True, text=True, timeout=5)
+    avds = [a.strip() for a in r.stdout.splitlines() if a.strip()]
+print(json.dumps({"devices": devices, "avds": avds, "adb_available": bool(adb), "emulator_available": bool(em)}))
+`
+    argv: [3]str = [py, "-c", script]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"devices":[],"adb_available":false}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"devices":[],"adb_available":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_devices_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<DeviceActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    xs := strings.format("{}", req.x)
+    ys := strings.format("{}", req.y)
+    x2s := strings.format("{}", req.x2)
+    y2s := strings.format("{}", req.y2)
+    script := `
+import sys, shutil, subprocess, json, base64
+serial, action, x, y, x2, y2, val, pkg = sys.argv[1:9]
+adb = shutil.which("adb")
+if not adb:
+    print(json.dumps({"ok": False, "error": "adb not installed"}))
+    sys.exit(0)
+base = [adb] + (["-s", serial] if serial else [])
+if action == "screenshot":
+    r = subprocess.run(base + ["exec-out", "screencap", "-p"], capture_output=True, timeout=10)
+    if r.returncode == 0 and r.stdout:
+        print(json.dumps({"ok": True, "image_b64": base64.b64encode(r.stdout).decode("ascii")}))
+    else:
+        print(json.dumps({"ok": False, "error": r.stderr.decode("utf-8", "ignore")}))
+elif action == "tap":
+    r = subprocess.run(base + ["shell", "input", "tap", x, y], capture_output=True, text=True, timeout=8)
+    print(json.dumps({"ok": r.returncode == 0}))
+elif action == "swipe":
+    r = subprocess.run(base + ["shell", "input", "swipe", x, y, x2, y2, "250"], capture_output=True, text=True, timeout=8)
+    print(json.dumps({"ok": r.returncode == 0}))
+elif action == "key":
+    kmap = {"home": "3", "back": "4", "recents": "187", "power": "26", "rotate": "26"}
+    r = subprocess.run(base + ["shell", "input", "keyevent", kmap.get(val, val or "3")], capture_output=True, text=True, timeout=8)
+    print(json.dumps({"ok": r.returncode == 0}))
+elif action == "url":
+    r = subprocess.run(base + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", val], capture_output=True, text=True, timeout=10)
+    print(json.dumps({"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()}))
+elif action == "launch":
+    r = subprocess.run(base + ["shell", "monkey", "-p", pkg or val, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, timeout=10)
+    print(json.dumps({"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()}))
+elif action == "stop":
+    r = subprocess.run(base + ["shell", "am", "force-stop", pkg or val], capture_output=True, text=True, timeout=10)
+    print(json.dumps({"ok": r.returncode == 0}))
+elif action in ("dark", "light"):
+    mode = "yes" if action == "dark" else "no"
+    r = subprocess.run(base + ["shell", "cmd", "uimode", "night", mode], capture_output=True, text=True, timeout=8)
+    print(json.dumps({"ok": r.returncode == 0}))
+elif action == "logcat":
+    r = subprocess.run(base + ["logcat", "-d", "-t", "80"], capture_output=True, text=True, timeout=8)
+    print(json.dumps({"ok": r.returncode == 0, "output": r.stdout[-12000:]}))
+else:
+    print(json.dumps({"ok": False, "error": f"unknown action {action}"}))
+`
+    argv: [11]str = [py, "-c", script, req.serial, req.action, xs, ys, x2s, y2s, req.value, req.package_id]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "device action failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}

@@ -1,6 +1,8 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
+import katex from "katex";
+import "katex/dist/katex.min.css";
 import { api } from "./api";
 import {
   IconCheck,
@@ -9,6 +11,7 @@ import {
   IconCode,
   IconCopy,
   IconEye,
+  IconFocus,
   IconPlay,
   IconTerminal,
   IconWrapText,
@@ -99,6 +102,7 @@ function splitSegments(source: string): Segment[] {
     // every finished paragraph hits proseHtmlCache in O(1) while only the final
     // growing paragraph re-parses (eliminates O(N^2) marked + DOMPurify work).
     let chunk: string[] = [];
+    let inMathBlock = false;
     const emitChunk = () => {
       const joined = chunk.join("\n").trim();
       if (joined.length > 0) {
@@ -108,7 +112,15 @@ function splitSegments(source: string): Segment[] {
     };
     for (let j = 0; j < prose.length; j++) {
       const line = prose[j];
-      if (line.trim().length === 0) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("$$")) {
+        // Toggle math block if $$ opens/closes on its own line (not single-line $$...$$)
+        const endsWithDouble = trimmed.length > 2 && trimmed.endsWith("$$");
+        if (!endsWithDouble) {
+          inMathBlock = !inMathBlock;
+        }
+      }
+      if (!inMathBlock && trimmed.length === 0) {
         // Keep loose lists/indented continuations inside the same markdown block
         let k = j + 1;
         while (k < prose.length && prose[k].trim().length === 0) k++;
@@ -166,6 +178,18 @@ function splitSegments(source: string): Segment[] {
 
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
+
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov)(?:[?#][^\s"<>]*)?$/i;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a)(?:[?#][^\s"<>]*)?$/i;
+
+function isAllowedMediaHref(href: string): boolean {
+  const h = href.trim();
+  return (
+    /^https?:\/\//i.test(h) ||
+    h.startsWith("/api/uploads/") ||
+    h.startsWith("/api/files/raw")
+  );
+}
 
 /** Parses a markdown link href pointing to a subagent/thread (t3://thread/..., duet://thread/..., conversation://..., thread:..., or Duet /?run=<id>&turn=<stepId>). */
 function parseThreadRefHref(rawHref: string): string | null {
@@ -259,18 +283,267 @@ function escapeHtmlAttr(val: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function isMathEnabled(): boolean {
+  try {
+    return typeof localStorage === "undefined" || localStorage.getItem("duet.renderMath") !== "false";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Extracts $$...$$ display math and $...$ inline math outside of inline code spans,
+ * returning tokenized markdown plus a map of placeholder -> KaTeX-rendered HTML.
+ */
+function extractMathTokens(md: string): { text: string; tokens: Map<string, string> } {
+  const tokens = new Map<string, string>();
+  if (!md.includes("$") || !isMathEnabled()) {
+    return { text: md, tokens };
+  }
+
+  // First protect inline code spans (`...`, ``...``, etc.) so $ inside code is never touched
+  const codeSpans: string[] = [];
+  const shielded = md.replace(/(`+)([\s\S]*?)\1/g, (m) => {
+    const idx = codeSpans.length;
+    codeSpans.push(m);
+    return `DUETCODESPAN${idx}END`;
+  });
+
+  let seq = 0;
+  const putMath = (expr: string, displayMode: boolean): string => {
+    const cleaned = expr.trim();
+    if (!cleaned) return displayMode ? `$$${expr}$$` : `$${expr}$`;
+    try {
+      const rendered = katex.renderToString(cleaned, {
+        displayMode,
+        throwOnError: false,
+        strict: "ignore",
+        trust: false,
+        maxExpand: 200,
+      });
+      const key = `DUETMATHTOKEN${seq++}END`;
+      const wrapped = displayMode
+        ? `<div class="md-math-block" style="overflow-x:auto;margin:10px 0;text-align:center;">${rendered}</div>`
+        : `<span class="md-math-inline">${rendered}</span>`;
+      tokens.set(key, wrapped);
+      return key;
+    } catch {
+      return displayMode ? `$$${expr}$$` : `$${expr}$`;
+    }
+  };
+
+  // 1. Display math: $$...$$ (allows newlines)
+  let out = shielded.replace(/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$/g, (_m, expr: string) =>
+    putMath(expr, true),
+  );
+
+  // 2. Inline math: $...$ (single line, no leading/trailing space, avoids plain currency like $5 and $10)
+  out = out.replace(
+    /(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\d)/g,
+    (full, expr: string) => {
+      // Avoid accidental matches like "$5 to $10" where the inside starts with digits and has plain prose
+      if (/^\d[\d,.\s]*(?:to|and|or|-|–)\s*$/i.test(expr)) return full;
+      return putMath(expr, false);
+    },
+  );
+
+  // Restore inline code spans before marked parses them
+  if (codeSpans.length > 0) {
+    out = out.replace(/DUETCODESPAN(\d+)END/g, (_m, i: string) => codeSpans[Number(i)] ?? "");
+  }
+  return { text: out, tokens };
+}
+
+function buildTableToolbarHtml(): string {
+  const btnStyle =
+    "background:transparent;border:1px solid var(--border);color:var(--text-muted);font-size:10.5px;padding:1px 6px;border-radius:4px;cursor:pointer;line-height:1.4;";
+  return (
+    `<div class="md-table-toolbar" style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;background:var(--surface-2);border-bottom:1px solid var(--border);font-size:11px;color:var(--text-muted);">` +
+    `<span class="md-table-label" style="font-weight:500;letter-spacing:0.01em;">Table</span>` +
+    `<div class="md-table-acts" style="display:flex;align-items:center;gap:4px;">` +
+    `<button type="button" class="md-table-btn" data-table-fmt="md" data-orig="MD" title="Copy table as Markdown" style="${btnStyle}">MD</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="csv" data-orig="CSV" title="Copy table as CSV" style="${btnStyle}">CSV</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="html" data-orig="HTML" title="Copy table as HTML" style="${btnStyle}">HTML</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="chat" data-orig="Chat" title="Copy table as aligned plain text / Slack" style="${btnStyle}">Chat</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="png" data-orig="PNG" title="Copy table as PNG image" style="${btnStyle}">PNG</button>` +
+    `</div></div>`
+  );
+}
+
+function extractTableMatrix(table: HTMLTableElement): { headers: string[]; rows: string[][] } {
+  const headers: string[] = [];
+  const rows: string[][] = [];
+  const theadRow = table.querySelector("thead tr");
+  if (theadRow) {
+    for (const cell of Array.from(theadRow.children)) {
+      headers.push((cell.textContent || "").replace(/\s+/g, " ").trim());
+    }
+  }
+  const bodyRows = Array.from(table.querySelectorAll("tbody tr"));
+  const sourceRows = bodyRows.length > 0 ? bodyRows : Array.from(table.querySelectorAll("tr"));
+  for (let i = 0; i < sourceRows.length; i++) {
+    const tr = sourceRows[i];
+    if (theadRow && tr === theadRow) continue;
+    const cells = Array.from(tr.children).map((c) => (c.textContent || "").replace(/\s+/g, " ").trim());
+    if (headers.length === 0 && i === 0) {
+      headers.push(...cells);
+    } else {
+      rows.push(cells);
+    }
+  }
+  return { headers, rows };
+}
+
+function tableToMarkdown(table: HTMLTableElement): string {
+  const { headers, rows } = extractTableMatrix(table);
+  const cols = Math.max(headers.length, ...rows.map((r) => r.length), 0);
+  if (cols === 0) return "";
+  const esc = (s: string) => s.replace(/\|/g, "\\|");
+  const padRow = (r: string[]) =>
+    `| ${Array.from({ length: cols }, (_, i) => esc(r[i] ?? "")).join(" | ")} |`;
+  const lines = [
+    padRow(headers),
+    `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`,
+    ...rows.map(padRow),
+  ];
+  return lines.join("\n");
+}
+
+function tableToCsv(table: HTMLTableElement): string {
+  const { headers, rows } = extractTableMatrix(table);
+  const esc = (s: string) =>
+    /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  const all = headers.length > 0 ? [headers, ...rows] : rows;
+  return all.map((r) => r.map(esc).join(",")).join("\n");
+}
+
+function tableToChat(table: HTMLTableElement): string {
+  const { headers, rows } = extractTableMatrix(table);
+  const all = headers.length > 0 ? [headers, ...rows] : rows;
+  const cols = Math.max(...all.map((r) => r.length), 0);
+  if (cols === 0) return "";
+  const widths = Array.from({ length: cols }, (_, c) =>
+    Math.max(3, ...all.map((r) => (r[c] ?? "").length)),
+  );
+  const fmtRow = (r: string[]) =>
+    widths.map((w, i) => (r[i] ?? "").padEnd(w, " ")).join(" | ");
+  const lines: string[] = [];
+  if (headers.length > 0) {
+    lines.push(fmtRow(headers));
+    lines.push(widths.map((w) => "-".repeat(w)).join("-+-"));
+  }
+  for (const r of rows) lines.push(fmtRow(r));
+  return lines.join("\n");
+}
+
+async function copyTableAsPng(table: HTMLTableElement): Promise<void> {
+  const { headers, rows } = extractTableMatrix(table);
+  const all = headers.length > 0 ? [headers, ...rows] : rows;
+  const cols = Math.max(...all.map((r) => r.length), 0);
+  if (cols === 0) return;
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const padX = 14;
+  const padY = 10;
+  const rowH = 34;
+  const outerPad = 16;
+  const font = '13px "Inter", -apple-system, BlinkMacSystemFont, sans-serif';
+  const boldFont = '600 13px "Inter", -apple-system, BlinkMacSystemFont, sans-serif';
+
+  const measureCanvas = document.createElement("canvas");
+  const mctx = measureCanvas.getContext("2d");
+  if (!mctx) return;
+
+  const colWidths = Array.from({ length: cols }, () => 72);
+  all.forEach((row, rIdx) => {
+    mctx.font = rIdx === 0 && headers.length > 0 ? boldFont : font;
+    for (let c = 0; c < cols; c++) {
+      const txt = row[c] ?? "";
+      const w = Math.ceil(mctx.measureText(txt).width) + padX * 2;
+      colWidths[c] = Math.min(360, Math.max(colWidths[c], w));
+    }
+  });
+
+  const totalW = colWidths.reduce((a, b) => a + b, 0) + outerPad * 2;
+  const totalH = all.length * rowH + outerPad * 2;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = totalW * dpr;
+  canvas.height = totalH * dpr;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.scale(dpr, dpr);
+
+  // Dark canvas background matching Duet
+  ctx.fillStyle = "#0f1012";
+  ctx.fillRect(0, 0, totalW, totalH);
+
+  let y = outerPad;
+  all.forEach((row, rIdx) => {
+    const isHead = rIdx === 0 && headers.length > 0;
+    ctx.fillStyle = isHead ? "#1a1d24" : rIdx % 2 === 0 ? "#13151a" : "#0f1012";
+    ctx.fillRect(outerPad, y, totalW - outerPad * 2, rowH);
+
+    let x = outerPad;
+    ctx.font = isHead ? boldFont : font;
+    ctx.textBaseline = "middle";
+    for (let c = 0; c < cols; c++) {
+      const cw = colWidths[c];
+      ctx.strokeStyle = "rgba(255,255,255,0.1)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, cw, rowH);
+
+      ctx.fillStyle = isHead ? "#f0f1f4" : "#d0d4dd";
+      const rawText = row[c] ?? "";
+      let clipped = rawText;
+      while (clipped.length > 1 && ctx.measureText(clipped).width > cw - padX * 2) {
+        clipped = `${clipped.slice(0, -2)}…`;
+      }
+      ctx.fillText(clipped, x + padX, y + rowH / 2 + (padY - 10));
+      x += cw;
+    }
+    y += rowH;
+  });
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+  if (!blob) return;
+
+  const ClipboardItemCtor = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
+  if (navigator.clipboard?.write && ClipboardItemCtor) {
+    try {
+      await navigator.clipboard.write([new ClipboardItemCtor({ "image/png": blob })]);
+      return;
+    } catch {
+      // Fall through to PNG download
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "table.png";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 const MAX_PROSE_CACHE = 160;
 const proseHtmlCache = new Map<string, string>();
 
 function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = false): string {
-  const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1:" : "0:") + md;
+  const mathOn = isMathEnabled();
+  const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1" : "0") + (mathOn ? "1:" : "0:") + md;
   const cached = proseHtmlCache.get(key);
   if (cached !== undefined) {
     proseHtmlCache.delete(key);
     proseHtmlCache.set(key, cached);
     return cached;
   }
-  let raw = marked.parse(md, { async: false }) as string;
+
+  const { text: mdWithMathTokens, tokens: mathTokens } = mathOn
+    ? extractMathTokens(md)
+    : { text: md, tokens: new Map<string, string>() };
+
+  let raw = marked.parse(mdWithMathTokens, { async: false }) as string;
+
   // Convert markdown thread/subagent links (t3://thread/..., duet://thread/..., conversation://...)
   // and local file links BEFORE DOMPurify strips non-http(s) custom schemes.
   if (linkifyFiles || linkifyThreads) {
@@ -285,7 +558,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
             return `<button type="button" class="md-thread-ref" data-thread-ref="${safeRef}" title="Open thread in the next chat column">${cleanInner}<span class="md-thread-ref-arrow" aria-hidden="true">↗</span></button>`;
           }
         }
-        if (linkifyFiles) {
+        if (linkifyFiles && !VIDEO_EXT_RE.test(href) && !AUDIO_EXT_RE.test(href)) {
           const parsed = parseLocalFileHref(href);
           if (!parsed) return full;
           const safePath = escapeHtmlAttr(parsed.path);
@@ -298,6 +571,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
       },
     );
   }
+
   let html = DOMPurify.sanitize(raw, {
     ADD_ATTR: [
       "target",
@@ -310,12 +584,74 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
       "data-thread-ref",
     ],
   });
+
+  // Restore trusted KaTeX-rendered math HTML (katex runs with trust: false)
+  if (mathTokens.size > 0) {
+    html = html.replace(/DUETMATHTOKEN(\d+)END/g, (m) => mathTokens.get(m) ?? m);
+  }
+
+  // Upgrade media links (<a href="...mp4|webm|mov|mp3|wav|ogg|m4a">) into inline <video>/<audio> players
+  html = html.replace(
+    /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
+    (full, href: string, inner: string) => {
+      if (!isAllowedMediaHref(href)) return full;
+      const safeHref = escapeHtmlAttr(href);
+      if (VIDEO_EXT_RE.test(href)) {
+        return `<div class="md-media-wrap" style="margin:8px 0;"><video controls preload="metadata" playsinline src="${safeHref}" style="max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;"></video></div>`;
+      }
+      if (AUDIO_EXT_RE.test(href)) {
+        const label = inner.replace(/<[^>]+>/g, "").trim();
+        return `<div class="md-media-wrap" style="margin:6px 0;display:flex;flex-direction:column;gap:4px;"><audio controls preload="metadata" src="${safeHref}" style="max-width:100%;height:34px;"></audio>${label && label !== href ? `<span style="font-size:11px;color:var(--text-muted);">${escapeHtmlAttr(label)}</span>` : ""}</div>`;
+      }
+      return full;
+    },
+  );
+
+  // Also detect bare local upload media URLs in paragraphs (e.g. /api/uploads/clip.mp4 or /api/uploads/voice.m4a)
+  html = html.replace(
+    /(^|[\s>])(\/api\/uploads\/[^\s<"']+\.(?:mp4|webm|mov|mp3|wav|ogg|m4a)(?:\?[^\s<"']*)?)/gi,
+    (full, pre: string, url: string) => {
+      const safeUrl = escapeHtmlAttr(url);
+      if (VIDEO_EXT_RE.test(url)) {
+        return `${pre}<div class="md-media-wrap" style="margin:8px 0;"><video controls preload="metadata" playsinline src="${safeUrl}" style="max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;"></video></div>`;
+      }
+      if (AUDIO_EXT_RE.test(url)) {
+        return `${pre}<div class="md-media-wrap" style="margin:6px 0;"><audio controls preload="metadata" src="${safeUrl}" style="max-width:100%;height:34px;"></audio></div>`;
+      }
+      return full;
+    },
+  );
+
+  // Make task-list checkboxes interactive (remove disabled attribute and annotate index)
+  let taskIdx = 0;
+  html = html.replace(
+    /<input\b([^>]*?)type="checkbox"([^>]*?)>/gi,
+    (_m, pre: string, post: string) => {
+      const combined = `${pre} ${post}`.replace(/\bdisabled(?:="[^"]*")?/gi, "").trim();
+      const idx = taskIdx++;
+      return `<input type="checkbox" class="md-task-cb" data-task-idx="${idx}" style="cursor:pointer;accent-color:var(--accent);vertical-align:middle;margin-right:6px;" ${combined}>`;
+    },
+  );
+
+  // Attach 5-format table copy toolbar to every rendered <table>
+  if (html.includes("<table")) {
+    html = html.replace(
+      /<table\b([^>]*)>([\s\S]*?)<\/table>/gi,
+      (_m, attrs: string, inner: string) =>
+        `<div class="md-table-wrap" style="margin:10px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface);">` +
+        buildTableToolbarHtml() +
+        `<div class="md-table-scroll" style="overflow-x:auto;"><table${attrs}>${inner}</table></div>` +
+        `</div>`,
+    );
+  }
+
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
   html = html.replace(
     /<img\s+([^>]*?)src="(\/api\/uploads\/[^"?]+\.(?:png|jpe?g|webp))"/gi,
     (_m, pre: string, src: string) =>
       `<img ${pre}src="${src}?w=800" data-full-src="${src}" loading="lazy" decoding="async"`,
   );
+
   if (linkifyFiles) {
     html = html.replace(/<code>([^<]+)<\/code>/g, (full, inner: string) => {
       const trimmed = inner.trim();
@@ -326,6 +662,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
       return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
     });
   }
+
   if (md.length <= 24576) {
     if (proseHtmlCache.size >= MAX_PROSE_CACHE) {
       const oldest = proseHtmlCache.keys().next().value;
@@ -338,6 +675,20 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
 
 let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
 let mermaidSeq = 0;
+
+/** Rejects dangerous scripting/click-href directives before passing Mermaid code to the renderer. */
+function isUnsafeMermaid(code: string): string | null {
+  if (/javascript\s*:/i.test(code)) return "Blocked unsafe Mermaid directive: javascript: URLs are not allowed.";
+  if (/<\s*script\b/i.test(code)) return "Blocked unsafe Mermaid directive: <script> tags are not allowed.";
+  if (/\bdata\s*:\s*text\/html/i.test(code)) return "Blocked unsafe Mermaid directive: data:text/html is not allowed.";
+  if (/^\s*click\s+\S+[^\n]*\b(?:href|call)\b/im.test(code)) {
+    return "Blocked unsafe Mermaid directive: click href/call handlers are not allowed.";
+  }
+  if (/\bon(?:click|load|error|mouseover|focus)\s*=/i.test(code)) {
+    return "Blocked unsafe Mermaid directive: inline event handlers are not allowed.";
+  }
+  return null;
+}
 
 function getMermaid() {
   if (!mermaidLoader) {
@@ -377,16 +728,141 @@ function getMermaid() {
   return mermaidLoader;
 }
 
+function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
+  const [scale, setScale] = createSignal(1);
+  const [offset, setOffset] = createSignal({ x: 0, y: 0 });
+  const [dragging, setDragging] = createSignal(false);
+  let dragStart = { x: 0, y: 0, ox: 0, oy: 0 };
+
+  const clampScale = (s: number) => Math.max(0.25, Math.min(4, Math.round(s * 100) / 100));
+  const resetView = () => {
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+  };
+
+  createEffect(
+    () => true,
+    () => {
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          props.onClose();
+        } else if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          setScale((s) => clampScale(s * 1.2));
+        } else if (e.key === "-") {
+          e.preventDefault();
+          setScale((s) => clampScale(s / 1.2));
+        } else if (e.key === "0") {
+          e.preventDefault();
+          resetView();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    },
+  );
+
+  return (
+    <div
+      class="modal-backdrop lightbox-backdrop"
+      style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.88);display:flex;align-items:center;justify-content:center;padding:20px;"
+      onMouseDown={() => props.onClose()}
+    >
+      <div
+        class="lightbox-frame"
+        style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div
+          class="lightbox-head"
+          style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
+        >
+          <span class="lightbox-title" style="font-weight:600;font-size:13px;">
+            Mermaid Diagram
+          </span>
+          <span class="spacer" />
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setScale((s) => clampScale(s / 1.2))}
+            title="Zoom out (-)"
+          >
+            −
+          </button>
+          <span style="font-size:11.5px;min-width:44px;text-align:center;color:var(--text-soft);">
+            {Math.round(scale() * 100)}%
+          </span>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setScale((s) => clampScale(s * 1.2))}
+            title="Zoom in (+)"
+          >
+            +
+          </button>
+          <button type="button" class="mini-btn" onClick={resetView} title="Reset zoom & pan (0)">
+            Reset
+          </button>
+          <button type="button" class="settings-close-btn" onClick={() => props.onClose()} title="Close (Esc)">
+            ×
+          </button>
+        </div>
+        <div
+          style={`flex:1;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background:#0c0e13;`}
+          onWheel={(e) => {
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+            setScale((s) => clampScale(s * factor));
+          }}
+          onPointerDown={(e) => {
+            setDragging(true);
+            const cur = offset();
+            dragStart = { x: e.clientX, y: e.clientY, ox: cur.x, oy: cur.y };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!dragging()) return;
+            setOffset({
+              x: dragStart.ox + (e.clientX - dragStart.x),
+              y: dragStart.oy + (e.clientY - dragStart.y),
+            });
+          }}
+          onPointerUp={(e) => {
+            setDragging(false);
+            try {
+              (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+            } catch {}
+          }}
+        >
+          <div
+            class="md-diagram-svg"
+            style={`transform:translate(${offset().x}px, ${offset().y}px) scale(${scale()});transform-origin:center center;`}
+            innerHTML={props.svg}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MermaidDiagram(props: { code: string; closed: boolean }) {
   const [svg, setSvg] = createSignal("");
   const [error, setError] = createSignal("");
   const [view, setView] = createSignal<"diagram" | "source">("diagram");
   const [copied, setCopied] = createSignal(false);
+  const [fullscreen, setFullscreen] = createSignal(false);
 
   createEffect(
     () => ({ code: props.code.trim(), closed: props.closed }),
     ({ code, closed }) => {
       if (!code || !closed) return;
+      const unsafeMsg = isUnsafeMermaid(code);
+      if (unsafeMsg) {
+        setSvg("");
+        setError(unsafeMsg);
+        return;
+      }
       let cancelled = false;
       const renderId = `duet-mmd-${++mermaidSeq}`;
       void getMermaid()
@@ -438,6 +914,16 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
           >
             Source
           </button>
+          <Show when={svg()}>
+            <button
+              type="button"
+              class="md-copy-btn"
+              title="Open fullscreen zoom & pan viewer"
+              onClick={() => setFullscreen(true)}
+            >
+              <IconFocus size={11} /> Expand
+            </button>
+          </Show>
           <button type="button" class="md-copy-btn" onClick={copy}>
             {copied() ? "Copied ✓" : "Copy"}
           </button>
@@ -464,6 +950,10 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
         >
           <div class="md-diagram-svg" innerHTML={svg()} />
         </Show>
+      </Show>
+
+      <Show when={fullscreen() && svg()}>
+        <MermaidFullscreenModal svg={svg()} onClose={() => setFullscreen(false)} />
       </Show>
     </div>
   );
@@ -596,6 +1086,8 @@ function CodeBlock(props: {
 
   const useVerticalActs = () => htmlPreviewOpen() || lineCount() >= Math.max(3, actionCount());
   const isFullWidth = () => useVerticalActs() || Boolean(runResult());
+  const wrapStyle = () =>
+    wrapped() ? "white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;" : undefined;
 
   return (
     <div
@@ -622,12 +1114,12 @@ function CodeBlock(props: {
             <Show
               when={highlightedHtml()}
               fallback={
-                <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+                <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
                   <code>{props.text}</code>
                 </pre>
               }
             >
-              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
                 <code class="hljs" innerHTML={highlightedHtml()} />
               </pre>
             </Show>
@@ -724,8 +1216,8 @@ function CodeBlock(props: {
           type="button"
           class={`md-code-icon-btn md-code-icon-hover ${wrapped() ? "active" : ""}`}
           onClick={() => setWrapped((v) => !v)}
-          title={wrapped() ? "Disable line wrapping" : "Toggle line wrapping"}
-          aria-label="Toggle line wrapping"
+          title={wrapped() ? "Disable wrap lines" : "Wrap lines"}
+          aria-label={wrapped() ? "Disable wrap lines" : "Wrap lines"}
         >
           <IconWrapText size={12} />
         </button>
@@ -771,14 +1263,14 @@ export function RichText(props: {
   onPreviewImage?: (url: string, alt: string) => void;
   onRunInTerminal?: (cmd: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void;
+  onToggleCheckbox?: (index: number, checked: boolean, text: string) => void;
+  showSourceToggle?: boolean;
+  defaultShowSource?: boolean;
 }) {
-  if (props.mono) {
-    return (
-      <pre class="md-shell-pre">
-        <code>{props.text}</code>
-      </pre>
-    );
-  }
+  const [showSource, setShowSource] = createSignal(Boolean(props.defaultShowSource));
+  const [hovered, setHovered] = createSignal(false);
+  const [sourceCopied, setSourceCopied] = createSignal(false);
+
   const segments = createMemo(() => splitSegments(props.text));
   // Anchor each PR owned by this turn right below the exact markdown paragraph where it first appears
   const prPlacementBySegIdx = createMemo(() => {
@@ -799,9 +1291,69 @@ export function RichText(props: {
     }
     return map;
   });
+
+  const allowToggle = () => {
+    if (props.mono) return false;
+    if (props.showSourceToggle === false) return false;
+    if (props.showSourceToggle === true) return true;
+    return props.text.length >= 60;
+  };
+
   const handleProseClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+
+    // 5-format table copy toolbar buttons
+    const tableBtn = target.closest(".md-table-btn") as HTMLButtonElement | null;
+    if (tableBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrap = tableBtn.closest(".md-table-wrap");
+      const table = wrap?.querySelector("table") as HTMLTableElement | null;
+      const fmt = tableBtn.getAttribute("data-table-fmt") || "";
+      if (table && fmt) {
+        const orig = tableBtn.getAttribute("data-orig") || fmt.toUpperCase();
+        const flashCopied = () => {
+          tableBtn.textContent = "Copied!";
+          tableBtn.style.color = "var(--ok)";
+          tableBtn.style.borderColor = "var(--ok)";
+          window.setTimeout(() => {
+            tableBtn.textContent = orig;
+            tableBtn.style.color = "var(--text-muted)";
+            tableBtn.style.borderColor = "var(--border)";
+          }, 1300);
+        };
+        if (fmt === "png") {
+          void copyTableAsPng(table).then(flashCopied);
+        } else {
+          let payload = "";
+          if (fmt === "md") payload = tableToMarkdown(table);
+          else if (fmt === "csv") payload = tableToCsv(table);
+          else if (fmt === "html") payload = table.outerHTML;
+          else if (fmt === "chat") payload = tableToChat(table);
+          if (payload) {
+            void navigator.clipboard?.writeText(payload).then(flashCopied);
+          }
+        }
+      }
+      return;
+    }
+
+    // Interactive markdown task-list checkboxes
+    if (target instanceof HTMLInputElement && target.type === "checkbox" && target.classList.contains("md-task-cb")) {
+      const checked = target.checked;
+      const li = target.closest("li");
+      if (li) {
+        li.classList.toggle("md-task-done", checked);
+        li.style.opacity = checked ? "0.68" : "";
+        li.style.textDecoration = checked ? "line-through" : "";
+      }
+      const idx = Number(target.getAttribute("data-task-idx") ?? "0");
+      const lineText = (li?.textContent || "").trim();
+      props.onToggleCheckbox?.(idx, checked, lineText);
+      return;
+    }
+
     const threadBtn = target.closest(".md-thread-ref") as HTMLElement | null;
     if (threadBtn && props.onOpenThreadRef) {
       e.preventDefault();
@@ -843,104 +1395,165 @@ export function RichText(props: {
       }
     }
   };
+
+  if (props.mono) {
+    return (
+      <pre class="md-shell-pre">
+        <code>{props.text}</code>
+      </pre>
+    );
+  }
+
   return (
-    <div class="md-prose">
-      <For each={segments()} keyed={false}>
-        {(seg, idx) => {
-          const codeSeg = () => {
-            const s = seg();
-            return s.kind === "code" ? s : null;
-          };
-          const segPrs = () => prPlacementBySegIdx().get(idx) ?? [];
-          return (
-            <>
-              <Show
-                when={codeSeg()}
-                fallback={
-                  <ProseSegment
-                    text={seg().text}
-                    hasFileOpener={Boolean(props.onOpenFile)}
-                    hasThreadOpener={Boolean(props.onOpenThreadRef)}
-                    onClick={handleProseClick}
-                  />
-                }
-              >
-              {(cs) => (
+    <div
+      class="md-prose"
+      style="position:relative;"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <Show when={allowToggle() && (hovered() || showSource() || props.showSourceToggle === true)}>
+        <div
+          class="md-source-toggle-bar"
+          style="position:absolute;top:0;right:0;z-index:4;display:flex;align-items:center;gap:4px;"
+        >
+          <Show when={showSource()}>
+            <button
+              type="button"
+              class="md-copy-btn"
+              style="font-size:10.5px;padding:2px 7px;background:var(--surface-elevated);border:1px solid var(--border-strong);border-radius:5px;color:var(--text-soft);cursor:pointer;"
+              onClick={() => {
+                void navigator.clipboard?.writeText(props.text).then(() => {
+                  setSourceCopied(true);
+                  setTimeout(() => setSourceCopied(false), 1200);
+                });
+              }}
+            >
+              {sourceCopied() ? "Copied!" : "Copy md"}
+            </button>
+          </Show>
+          <button
+            type="button"
+            class={`md-copy-btn ${showSource() ? "active" : ""}`}
+            style="font-size:10.5px;padding:2px 7px;background:var(--surface-elevated);border:1px solid var(--border-strong);border-radius:5px;color:var(--text-soft);cursor:pointer;display:inline-flex;align-items:center;gap:4px;"
+            title={showSource() ? "Show rendered markdown" : "Show markdown source"}
+            onClick={() => setShowSource((v) => !v)}
+          >
+            <Show when={showSource()} fallback={<IconCode size={11} />}>
+              <IconEye size={11} />
+            </Show>
+            <span>{showSource() ? "Show rendered" : "Show markdown source"}</span>
+          </button>
+        </div>
+      </Show>
+
+      <Show
+        when={!showSource()}
+        fallback={
+          <pre
+            class="md-code-pre is-wrapped"
+            style="white-space:pre-wrap;overflow-wrap:anywhere;padding:26px 12px 12px;margin:0;border:1px solid var(--border);border-radius:8px;background:var(--surface);font-family:var(--mono);font-size:12px;line-height:1.55;"
+          >
+            <code>{props.text}</code>
+          </pre>
+        }
+      >
+        <For each={segments()} keyed={false}>
+          {(seg, idx) => {
+            const codeSeg = () => {
+              const s = seg();
+              return s.kind === "code" ? s : null;
+            };
+            const segPrs = () => prPlacementBySegIdx().get(idx) ?? [];
+            return (
+              <>
                 <Show
-                  when={cs().lang === "mermaid"}
+                  when={codeSeg()}
                   fallback={
+                    <ProseSegment
+                      text={seg().text}
+                      hasFileOpener={Boolean(props.onOpenFile)}
+                      hasThreadOpener={Boolean(props.onOpenThreadRef)}
+                      onClick={handleProseClick}
+                    />
+                  }
+                >
+                  {(cs) => (
                     <Show
-                      when={cs().lang === "svg" && cs().closed}
+                      when={cs().lang === "mermaid"}
                       fallback={
                         <Show
-                          when={
-                            (cs().lang === "html-render" ||
-                              cs().lang === "html-preview" ||
-                              cs().lang === "duet-html") &&
-                            cs().closed
-                          }
+                          when={cs().lang === "svg" && cs().closed}
                           fallback={
                             <Show
                               when={
-                                (cs().lang === "duet-ask" ||
-                                  cs().lang === "question" ||
-                                  cs().lang === "ask-question") &&
-                                cs().closed &&
-                                looksLikePromptSpec(cs().text)
+                                (cs().lang === "html-render" ||
+                                  cs().lang === "html-preview" ||
+                                  cs().lang === "duet-html") &&
+                                cs().closed
                               }
                               fallback={
-                                <CodeBlock
-                                  lang={cs().lang}
-                                  text={cs().text}
-                                  closed={cs().closed}
-                                  onRunInTerminal={props.onRunInTerminal}
-                                />
+                                <Show
+                                  when={
+                                    (cs().lang === "duet-ask" ||
+                                      cs().lang === "question" ||
+                                      cs().lang === "ask-question") &&
+                                    cs().closed &&
+                                    looksLikePromptSpec(cs().text)
+                                  }
+                                  fallback={
+                                    <CodeBlock
+                                      lang={cs().lang}
+                                      text={cs().text}
+                                      closed={cs().closed}
+                                      onRunInTerminal={props.onRunInTerminal}
+                                    />
+                                  }
+                                >
+                                  <Loading fallback={null}>
+                                    <PromptInputCard
+                                      specJson={cs().text}
+                                      inlineMode
+                                      onSubmit={(_, formatted) => {
+                                        props.onSubmitInlinePrompt?.(formatted);
+                                      }}
+                                    />
+                                  </Loading>
+                                </Show>
                               }
                             >
                               <Loading fallback={null}>
-                                <PromptInputCard
-                                  specJson={cs().text}
-                                  inlineMode
-                                  onSubmit={(_, formatted) => {
-                                    props.onSubmitInlinePrompt?.(formatted);
-                                  }}
-                                />
+                                <HtmlRenderCard title="Interactive HTML" html={cs().text} />
                               </Loading>
                             </Show>
                           }
                         >
-                          <Loading fallback={null}>
-                            <HtmlRenderCard title="Interactive HTML" html={cs().text} />
-                          </Loading>
+                          <SvgPreview code={cs().text} />
                         </Show>
                       }
                     >
-                      <SvgPreview code={cs().text} />
+                      <MermaidDiagram code={cs().text} closed={cs().closed} />
                     </Show>
-                  }
-                >
-                  <MermaidDiagram code={cs().text} closed={cs().closed} />
+                  )}
                 </Show>
-              )}
-              </Show>
-              <Show when={segPrs().length > 0 && props.onOpenPr}>
-                <div class="md-inline-pr-wrap">
-                  <For each={segPrs()} keyed={(p) => prCacheKey(p)}>
-                    {(pr) => (
-                      <InlinePrCard
-                        pr={pr()}
-                        dir={props.embedPrDir || "."}
-                        active={Boolean(props.activePrKey && props.activePrKey === prCacheKey(pr()))}
-                        onPeek={(p) => props.onOpenPr?.(p)}
-                      />
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </>
-          );
-        }}
-      </For>
+                <Show when={segPrs().length > 0 && props.onOpenPr}>
+                  <div class="md-inline-pr-wrap">
+                    <For each={segPrs()} keyed={(p) => prCacheKey(p)}>
+                      {(pr) => (
+                        <InlinePrCard
+                          pr={pr()}
+                          dir={props.embedPrDir || "."}
+                          active={Boolean(props.activePrKey && props.activePrKey === prCacheKey(pr()))}
+                          onPeek={(p) => props.onOpenPr?.(p)}
+                        />
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </>
+            );
+          }}
+        </For>
+      </Show>
     </div>
   );
 }

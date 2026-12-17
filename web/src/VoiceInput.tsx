@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { formatChord, matchChord } from "./keybinds";
-import { IconMic } from "./icons";
+import { IconMic, IconSettings } from "./icons";
 import { playVoiceTick } from "./sound";
 
 interface SpeechRecognitionEventLike {
@@ -34,35 +34,548 @@ function getSpeechCtor(): SpeechCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-/** Strips markdown/code fences for clean, natural spoken TTS replies. */
-export function speakAssistantReply(raw: string): void {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-  const cleaned = raw
-    .replace(/```[\s\S]*?```/g, " code block omitted. ")
+// ---------------------------------------------------------------------------
+// Custom Dictionary & Transcript Post-Processing (STT)
+// ---------------------------------------------------------------------------
+
+const VOICE_DICT_KEY = "duet.voice.dict.v1";
+const VOICE_MIC_KEY = "duet.voice.micId";
+const VOICE_FILLERS_KEY = "duet.voice.cleanFillers";
+
+export interface VoiceDictEntry {
+  from: string;
+  to: string;
+}
+
+export function loadVoiceDictionary(): VoiceDictEntry[] {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(VOICE_DICT_KEY) : null;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((e): e is VoiceDictEntry => Boolean(e && typeof e.from === "string" && typeof e.to === "string"))
+        .map((e) => ({ from: e.from.trim(), to: e.to }))
+        .filter((e) => e.from.length > 0);
+    }
+    if (parsed && typeof parsed === "object") {
+      return Object.entries(parsed as Record<string, unknown>)
+        .filter(([k, v]) => k.trim().length > 0 && typeof v === "string")
+        .map(([from, to]) => ({ from: from.trim(), to: to as string }));
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return [];
+}
+
+export function saveVoiceDictionary(entries: VoiceDictEntry[]): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(VOICE_DICT_KEY, JSON.stringify(entries));
+    }
+  } catch {}
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Applies spoken "scratch that" correction cue, filler-word cleanup (um/uh/like),
+ * and user custom dictionary replacements from duet.voice.dict.v1.
+ */
+export function postProcessTranscript(
+  raw: string,
+  opts?: { cleanFillers?: boolean; applyScratchThat?: boolean; dictionary?: VoiceDictEntry[] },
+): string {
+  let text = raw.trim();
+  if (!text) return "";
+
+  // 1. Spoken "scratch that" cue: erase the previous clause/sentence before each occurrence
+  if (opts?.applyScratchThat !== false) {
+    const scratchRe = /\bscratch\s+that\b[.,!?]*/i;
+    while (scratchRe.test(text)) {
+      const m = scratchRe.exec(text);
+      if (!m) break;
+      const before = text.slice(0, m.index).trimEnd();
+      const after = text.slice(m.index + m[0].length).trimStart();
+      // Remove back to the previous sentence/clause boundary (. ! ? ; ,) or erase the whole preceding clause
+      const boundaryIdx = Math.max(
+        before.lastIndexOf(". "),
+        before.lastIndexOf("! "),
+        before.lastIndexOf("? "),
+        before.lastIndexOf("; "),
+        before.lastIndexOf("\n"),
+      );
+      const keptBefore = boundaryIdx >= 0 ? before.slice(0, boundaryIdx + 1).trimEnd() : "";
+      text = [keptBefore, after].filter(Boolean).join(" ").trim();
+    }
+  }
+
+  // 2. Filler-word cleanup ("um", "uh", conversational filler "like")
+  if (opts?.cleanFillers !== false) {
+    text = text
+      .replace(/(?:^|(?<=[\s,.;:!?]))(?:u+m+|u+h+|e+r+|h+m+)(?=$|[\s,.;:!?])/gi, "")
+      .replace(/(?:^|,\s*)\blike,\s*/gi, (m) => (m.startsWith(",") ? ", " : ""))
+      .replace(/\s+\blike\s+(?=(?:um|uh|you know|so|well|basically|actually)\b)/gi, " ");
+  }
+
+  // 3. Custom dictionary replacements
+  const dict = opts?.dictionary ?? loadVoiceDictionary();
+  for (const entry of dict) {
+    if (!entry.from) continue;
+    try {
+      const re = new RegExp(`\\b${escapeRegExp(entry.from)}\\b`, "gi");
+      text = text.replace(re, entry.to);
+    } catch {
+      // skip invalid pattern
+    }
+  }
+
+  return text
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Rich Read-Aloud TTS Engine (chunked by sentences, zero 700-char truncation)
+// ---------------------------------------------------------------------------
+
+const TTS_RATE_KEY = "duet.tts.rate";
+const TTS_SKIP_CODE_KEY = "duet.tts.skipCode";
+const TTS_VOICE_KEY = "duet.tts.voice";
+
+export const TTS_SPEEDS = [0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0];
+
+export interface SpeakTextRichOptions {
+  rate?: number;
+  pitch?: number;
+  skipCode?: boolean;
+  voiceURI?: string;
+  onEnd?: () => void;
+}
+
+export interface ReadAloudState {
+  active: boolean;
+  paused: boolean;
+  sentenceIndex: number;
+  totalSentences: number;
+  currentSentence: string;
+  currentWord: string;
+  rawText: string;
+  rate: number;
+  skipCode: boolean;
+  voiceURI: string;
+}
+
+function loadSavedRate(): number {
+  try {
+    const v = Number(typeof localStorage !== "undefined" ? localStorage.getItem(TTS_RATE_KEY) : "");
+    if (Number.isFinite(v) && v >= 0.8 && v <= 2.0) return v;
+  } catch {}
+  return 1.06;
+}
+
+function loadSavedSkipCode(): boolean {
+  try {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem(TTS_SKIP_CODE_KEY) !== "0";
+    }
+  } catch {}
+  return true;
+}
+
+function loadSavedVoice(): string {
+  try {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem(TTS_VOICE_KEY) || "";
+    }
+  } catch {}
+  return "";
+}
+
+const [ttsState, setTtsState] = createSignal<ReadAloudState>({
+  active: false,
+  paused: false,
+  sentenceIndex: 0,
+  totalSentences: 0,
+  currentSentence: "",
+  currentWord: "",
+  rawText: "",
+  rate: loadSavedRate(),
+  skipCode: loadSavedSkipCode(),
+  voiceURI: loadSavedVoice(),
+});
+
+let ttsSessionId = 0;
+let ttsChunks: string[] = [];
+let ttsCurrentIdx = 0;
+let ttsOnEndCb: (() => void) | undefined;
+
+function cleanForSpeech(raw: string, skipCode: boolean): string {
+  let out = raw;
+  if (skipCode) {
+    out = out.replace(/```[\s\S]*?```/g, " Code block skipped. ");
+  } else {
+    out = out.replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, " $1 ");
+  }
+  return out
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[#>*_~|-]+/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[*_~|>]+/g, " ")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{2,}/g, ". ")
+    .replace(/\n/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!cleaned) return;
+}
+
+function splitIntoSpeechChunks(cleaned: string): string[] {
+  if (!cleaned) return [];
+  const rawSentences = cleaned.split(/(?<=[.!?])\s+(?=[A-Z0-9"'(])|(?<=[.!?])$/g);
+  const chunks: string[] = [];
+  for (const s of rawSentences) {
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    if (trimmed.length <= 220) {
+      chunks.push(trimmed);
+      continue;
+    }
+    // Break very long sentences cleanly at commas/spaces so Web Speech never drops audio
+    let rest = trimmed;
+    while (rest.length > 220) {
+      let cut = rest.lastIndexOf(", ", 220);
+      if (cut < 80) cut = rest.lastIndexOf(" ", 220);
+      if (cut < 40) cut = 220;
+      chunks.push(rest.slice(0, cut + 1).trim());
+      rest = rest.slice(cut + 1).trim();
+    }
+    if (rest) chunks.push(rest);
+  }
+  return chunks;
+}
+
+function findVoiceByUri(uri: string): SpeechSynthesisVoice | null {
+  if (!uri || typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  return voices.find((v) => v.voiceURI === uri || v.name === uri) ?? null;
+}
+
+function speakChunkAt(sessionId: number, idx: number): void {
+  if (sessionId !== ttsSessionId) return;
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  if (idx >= ttsChunks.length) {
+    setTtsState((prev) => ({
+      ...prev,
+      active: false,
+      paused: false,
+      sentenceIndex: ttsChunks.length,
+      currentWord: "",
+    }));
+    const cb = ttsOnEndCb;
+    ttsOnEndCb = undefined;
+    cb?.();
+    return;
+  }
+
+  ttsCurrentIdx = idx;
+  const sentence = ttsChunks[idx];
+  const st = ttsState();
+  setTtsState((prev) => ({
+    ...prev,
+    active: true,
+    paused: false,
+    sentenceIndex: idx,
+    totalSentences: ttsChunks.length,
+    currentSentence: sentence,
+    currentWord: "",
+  }));
+
   try {
-    window.speechSynthesis.cancel();
-    const utt = new SpeechSynthesisUtterance(cleaned.slice(0, 700));
-    utt.rate = 1.06;
+    const utt = new SpeechSynthesisUtterance(sentence);
+    utt.rate = Math.max(0.5, Math.min(2.5, st.rate || 1.0));
     utt.pitch = 1.0;
+    const voice = findVoiceByUri(st.voiceURI);
+    if (voice) utt.voice = voice;
+
+    utt.onboundary = (ev) => {
+      if (sessionId !== ttsSessionId) return;
+      if (ev.name === "word" || typeof ev.charIndex === "number") {
+        const start = ev.charIndex ?? 0;
+        const len = ev.charLength && ev.charLength > 0
+          ? ev.charLength
+          : (sentence.slice(start).match(/^\S+/)?.[0]?.length ?? 0);
+        const word = sentence.slice(start, start + len).trim();
+        if (word) {
+          setTtsState((prev) => ({ ...prev, currentWord: word }));
+        }
+      }
+    };
+    utt.onend = () => {
+      if (sessionId !== ttsSessionId) return;
+      speakChunkAt(sessionId, idx + 1);
+    };
+    utt.onerror = () => {
+      if (sessionId !== ttsSessionId) return;
+      // Advance past a single broken chunk rather than hanging
+      speakChunkAt(sessionId, idx + 1);
+    };
     window.speechSynthesis.speak(utt);
   } catch {
-    // Ignore speech synthesis failures on headless platforms
+    setTtsState((prev) => ({ ...prev, active: false, paused: false }));
   }
 }
 
+export function speakTextRich(text: string, opts?: SpeakTextRichOptions): void {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const cur = ttsState();
+  const rate = opts?.rate ?? cur.rate;
+  const skipCode = opts?.skipCode ?? cur.skipCode;
+  const voiceURI = opts?.voiceURI ?? cur.voiceURI;
+
+  const cleaned = cleanForSpeech(text, skipCode);
+  const chunks = splitIntoSpeechChunks(cleaned);
+  if (chunks.length === 0) return;
+
+  ttsSessionId += 1;
+  const mySession = ttsSessionId;
+  ttsChunks = chunks;
+  ttsCurrentIdx = 0;
+  ttsOnEndCb = opts?.onEnd;
+
+  setTtsState({
+    active: true,
+    paused: false,
+    sentenceIndex: 0,
+    totalSentences: chunks.length,
+    currentSentence: chunks[0],
+    currentWord: "",
+    rawText: text,
+    rate,
+    skipCode,
+    voiceURI,
+  });
+
+  try {
+    window.speechSynthesis.cancel();
+  } catch {}
+  speakChunkAt(mySession, 0);
+}
+
+/** Strips markdown/code fences and reads the entire reply smoothly via sentence chunking. */
+export function speakAssistantReply(raw: string): void {
+  speakTextRich(raw);
+}
+
 export function stopSpeakingReply(): void {
+  ttsSessionId += 1;
+  ttsChunks = [];
+  ttsCurrentIdx = 0;
+  ttsOnEndCb = undefined;
+  setTtsState((prev) => ({
+    ...prev,
+    active: false,
+    paused: false,
+    currentWord: "",
+  }));
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
   try {
     window.speechSynthesis.cancel();
   } catch {}
 }
+
+export function pauseOrResumeSpeaking(): void {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const st = ttsState();
+  if (!st.active) return;
+  try {
+    if (st.paused) {
+      window.speechSynthesis.resume();
+      setTtsState((prev) => ({ ...prev, paused: false }));
+    } else {
+      window.speechSynthesis.pause();
+      setTtsState((prev) => ({ ...prev, paused: true }));
+    }
+  } catch {}
+}
+
+function restartFromCurrentChunk(patch: Partial<Pick<ReadAloudState, "rate" | "skipCode" | "voiceURI">>) {
+  const prev = ttsState();
+  const nextRate = patch.rate ?? prev.rate;
+  const nextSkip = patch.skipCode ?? prev.skipCode;
+  const nextVoice = patch.voiceURI ?? prev.voiceURI;
+  try {
+    if (patch.rate !== undefined) localStorage.setItem(TTS_RATE_KEY, String(nextRate));
+    if (patch.skipCode !== undefined) localStorage.setItem(TTS_SKIP_CODE_KEY, nextSkip ? "1" : "0");
+    if (patch.voiceURI !== undefined) localStorage.setItem(TTS_VOICE_KEY, nextVoice);
+  } catch {}
+
+  setTtsState((s) => ({ ...s, rate: nextRate, skipCode: nextSkip, voiceURI: nextVoice }));
+
+  if (!prev.active || !prev.rawText) return;
+  const resumeAt = patch.skipCode !== undefined ? 0 : ttsCurrentIdx;
+  const cleaned = cleanForSpeech(prev.rawText, nextSkip);
+  const chunks = splitIntoSpeechChunks(cleaned);
+  if (chunks.length === 0) {
+    stopSpeakingReply();
+    return;
+  }
+  ttsSessionId += 1;
+  const mySession = ttsSessionId;
+  ttsChunks = chunks;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {}
+  speakChunkAt(mySession, Math.min(resumeAt, chunks.length - 1));
+}
+
+export function useReadAloudState() {
+  return ttsState;
+}
+
+export interface ReadAloudBarProps {
+  alwaysShow?: boolean;
+  class?: string;
+}
+
+/** Floating Read-Aloud controller bar with Pause/Resume, Stop, Speed, Skip-code, Voice picker, and progress. */
+export function ReadAloudBar(props: ReadAloudBarProps) {
+  const [voices, setVoices] = createSignal<SpeechSynthesisVoice[]>([]);
+
+  createEffect(
+    () => true,
+    () => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      const refresh = () => {
+        try {
+          setVoices(window.speechSynthesis.getVoices() || []);
+        } catch {}
+      };
+      refresh();
+      window.speechSynthesis.addEventListener?.("voiceschanged", refresh);
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", refresh);
+      };
+    },
+  );
+
+  const progressPct = () => {
+    const st = ttsState();
+    if (st.totalSentences <= 0) return 0;
+    return Math.min(100, Math.round(((st.sentenceIndex + 1) / st.totalSentences) * 100));
+  };
+
+  return (
+    <Show when={ttsState().active || props.alwaysShow}>
+      <div
+        class={`read-aloud-bar ${props.class ?? ""}`}
+        style="position:fixed;bottom:18px;right:20px;z-index:950;max-width:520px;width:calc(100vw - 36px);background:var(--surface-elevated);border:1px solid var(--border-strong);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:9px 12px;display:flex;flex-direction:column;gap:7px;font-size:12px;color:var(--text);"
+      >
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span
+            style={`width:7px;height:7px;border-radius:999px;background:${
+              ttsState().active ? (ttsState().paused ? "var(--warn)" : "var(--ok)") : "var(--text-dim)"
+            };flex-shrink:0;`}
+          />
+          <strong style="font-size:11.5px;font-weight:600;">Read Aloud</strong>
+          <Show when={ttsState().totalSentences > 0}>
+            <span style="font-size:11px;color:var(--text-muted);">
+              {Math.min(ttsState().sentenceIndex + 1, ttsState().totalSentences)} / {ttsState().totalSentences}
+            </span>
+          </Show>
+          <span class="spacer" />
+
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={!ttsState().active}
+            onClick={() => pauseOrResumeSpeaking()}
+          >
+            {ttsState().paused ? "Resume" : "Pause"}
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={!ttsState().active}
+            onClick={() => stopSpeakingReply()}
+          >
+            Stop
+          </button>
+
+          <select
+            aria-label="Speech speed"
+            title="Playback speed"
+            value={String(ttsState().rate)}
+            onChange={(e) => {
+              const r = Number(e.currentTarget.value);
+              if (Number.isFinite(r)) restartFromCurrentChunk({ rate: r });
+            }}
+            style="background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:2px 5px;font-size:11px;color:var(--text-soft);"
+          >
+            <For each={TTS_SPEEDS}>
+              {(spd) => <option value={String(spd)}>{spd.toFixed(1)}x</option>}
+            </For>
+          </select>
+
+          <button
+            type="button"
+            class={`mini-btn ${ttsState().skipCode ? "active" : ""}`}
+            title="Skip fenced code blocks while reading aloud"
+            onClick={() => restartFromCurrentChunk({ skipCode: !ttsState().skipCode })}
+          >
+            Skip code
+          </button>
+        </div>
+
+        <Show when={voices().length > 0}>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span style="font-size:11px;color:var(--text-muted);flex-shrink:0;">Voice:</span>
+            <select
+              aria-label="TTS voice"
+              value={ttsState().voiceURI}
+              onChange={(e) => restartFromCurrentChunk({ voiceURI: e.currentTarget.value })}
+              style="flex:1;min-width:0;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:2px 6px;font-size:11px;color:var(--text-soft);"
+            >
+              <option value="">System Default</option>
+              <For each={voices()}>
+                {(v) => (
+                  <option value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                )}
+              </For>
+            </select>
+          </div>
+        </Show>
+
+        <Show when={ttsState().currentSentence}>
+          <div
+            style="font-size:11.5px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
+            title={ttsState().currentSentence}
+          >
+            <Show when={ttsState().currentWord}>
+              <span style="color:var(--accent);font-weight:600;margin-right:6px;">
+                [{ttsState().currentWord}]
+              </span>
+            </Show>
+            {ttsState().currentSentence}
+          </div>
+          <div style="height:3px;width:100%;background:var(--surface-3);border-radius:999px;overflow:hidden;">
+            <div style={`height:100%;width:${progressPct()}%;background:var(--accent);border-radius:999px;`} />
+          </div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// VoiceInputButton (STT + Mic Picker + Mic Test + Dictionary + Raw Audio)
+// ---------------------------------------------------------------------------
 
 export interface VoiceInputButtonProps {
   soundEnabled?: boolean;
@@ -72,6 +585,7 @@ export interface VoiceInputButtonProps {
   onAutoSend?: (text: string) => void;
   onSpeakToggle?: (enabled: boolean) => void;
   speakEnabled?: boolean;
+  onAttachAudio?: (blob: Blob, filename: string) => void;
   onStatusChange?: (status: {
     recording: boolean;
     interim: string;
@@ -102,7 +616,27 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   const [autoSend, setAutoSend] = createSignal(
     typeof localStorage !== "undefined" && localStorage.getItem("duet.voice.autosend") === "1",
   );
+  const [attachAudioMode, setAttachAudioMode] = createSignal(false);
+  const [cleanFillers, setCleanFillers] = createSignal(
+    typeof localStorage === "undefined" || localStorage.getItem(VOICE_FILLERS_KEY) !== "0",
+  );
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [mics, setMics] = createSignal<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = createSignal(
+    typeof localStorage !== "undefined" ? localStorage.getItem(VOICE_MIC_KEY) || "" : "",
+  );
+  const [dictEntries, setDictEntries] = createSignal<VoiceDictEntry[]>(loadVoiceDictionary());
+  const [dictFrom, setDictFrom] = createSignal("");
+  const [dictTo, setDictTo] = createSignal("");
 
+  // Mic test state (5s or 10s test recording + playback)
+  const [micTestSecLeft, setMicTestSecLeft] = createSignal(0);
+  const [micTestUrl, setMicTestUrl] = createSignal("");
+  let micTestRecorder: MediaRecorder | null = null;
+  let micTestStream: MediaStream | null = null;
+  let micTestTimer = 0;
+
+  let rootRef: HTMLDivElement | undefined;
   let recognition: SpeechRecognitionLike | null = null;
   let mediaRecorder: MediaRecorder | null = null;
   let mediaStream: MediaStream | null = null;
@@ -114,6 +648,81 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   let cancelled = false;
   let chunks: Blob[] = [];
   let holdStartedAt = 0;
+
+  const refreshMics = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setMics(devices.filter((d) => d.kind === "audioinput"));
+    } catch {}
+  };
+
+  const audioConstraints = (): MediaTrackConstraints | boolean => {
+    const id = selectedMicId();
+    return id ? { deviceId: { exact: id } } : true;
+  };
+
+  const stopMicTest = () => {
+    if (micTestTimer) {
+      window.clearInterval(micTestTimer);
+      micTestTimer = 0;
+    }
+    if (micTestRecorder && micTestRecorder.state !== "inactive") {
+      try {
+        micTestRecorder.stop();
+      } catch {}
+    }
+    if (micTestStream) {
+      for (const tr of micTestStream.getTracks()) tr.stop();
+      micTestStream = null;
+    }
+    setMicTestSecLeft(0);
+  };
+
+  const runMicTest = async (durationSec: 5 | 10) => {
+    stopMicTest();
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      props.onError?.("Microphone capture is not supported in this browser.");
+      return;
+    }
+    if (micTestUrl()) {
+      URL.revokeObjectURL(micTestUrl());
+      setMicTestUrl("");
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+      micTestStream = stream;
+      void refreshMics();
+      const testChunks: Blob[] = [];
+      const mr = new MediaRecorder(stream);
+      micTestRecorder = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) testChunks.push(ev.data);
+      };
+      mr.onstop = () => {
+        for (const tr of stream.getTracks()) tr.stop();
+        micTestStream = null;
+        micTestRecorder = null;
+        const blob = new Blob(testChunks, { type: mr.mimeType || "audio/webm" });
+        if (blob.size > 0) {
+          setMicTestUrl(URL.createObjectURL(blob));
+        }
+        setMicTestSecLeft(0);
+      };
+      mr.start();
+      let left = durationSec;
+      setMicTestSecLeft(left);
+      micTestTimer = window.setInterval(() => {
+        left -= 1;
+        setMicTestSecLeft(left);
+        if (left <= 0) {
+          stopMicTest();
+        }
+      }, 1000);
+    } catch (err) {
+      props.onError?.(err instanceof Error ? err.message : "Could not access microphone for test");
+    }
+  };
 
   const emitStatus = (rec: boolean, interim: string, trans: boolean) => {
     props.onStatusChange?.({
@@ -199,6 +808,20 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     waveRaf = requestAnimationFrame(loopFallback);
   };
 
+  const deliverTranscript = (raw: string, forceSubmit = false) => {
+    const processed = postProcessTranscript(raw, {
+      cleanFillers: cleanFillers(),
+      applyScratchThat: true,
+      dictionary: dictEntries(),
+    });
+    if (!processed) return;
+    if ((forceSubmit || autoSend()) && props.onAutoSend) {
+      props.onAutoSend(processed);
+    } else {
+      props.onTranscript(processed);
+    }
+  };
+
   const flushAndStop = (shouldCancel = false, forceSubmit = false) => {
     cancelled = shouldCancel;
     const accumulated = [bufferedFinal(), interimText()].filter(Boolean).join(" ").trim();
@@ -226,23 +849,23 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     emitStatus(false, "", transcribing());
 
     if (!shouldCancel && accumulated) {
-      if ((forceSubmit || autoSend()) && props.onAutoSend) {
-        props.onAutoSend(accumulated);
-      } else {
-        props.onTranscript(accumulated);
-      }
+      deliverTranscript(accumulated, forceSubmit);
     }
   };
 
-  onCleanup(() => flushAndStop(true));
+  onCleanup(() => {
+    stopMicTest();
+    if (micTestUrl()) URL.revokeObjectURL(micTestUrl());
+    flushAndStop(true);
+  });
 
-  const startMediaFallback = async () => {
+  const startMediaFallback = async (rawAttachOnly = false) => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       props.onError?.("Microphone capture is not supported in this browser.");
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
       mediaStream = stream;
       chunks = [];
       cancelled = false;
@@ -267,6 +890,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
           emitStatus(false, "", false);
           return;
         }
+        if (rawAttachOnly && props.onAttachAudio) {
+          const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
+          const fname = `voice-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.${ext}`;
+          props.onAttachAudio(blob, fname);
+          emitStatus(false, "", false);
+          return;
+        }
         setTranscribing(true);
         emitStatus(false, "", true);
         const reader = new FileReader();
@@ -276,9 +906,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             .transcribeVoice(blob.type || "audio/webm", dataUrl)
             .then((res) => {
               if (res.ok && res.text.trim()) {
-                const clean = res.text.trim();
-                if (autoSend() && props.onAutoSend) props.onAutoSend(clean);
-                else props.onTranscript(clean);
+                deliverTranscript(res.text.trim(), false);
               } else if (res.error) {
                 props.onError?.(res.error);
               }
@@ -297,7 +925,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       setRecording(true);
       startWaveform(stream);
       if (props.soundEnabled !== false) playVoiceTick(true);
-      emitStatus(true, "Listening…", false);
+      emitStatus(true, rawAttachOnly ? "Recording audio clip…" : "Listening…", false);
     } catch (err) {
       props.onError?.(err instanceof Error ? err.message : "Microphone permission denied");
     }
@@ -306,9 +934,15 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   const startVoice = () => {
     if (recording() || transcribing()) return;
     stopSpeakingReply();
+    setSettingsOpen(false);
     cancelled = false;
     setBufferedFinal("");
     setInterimText("");
+
+    if (attachAudioMode() && props.onAttachAudio) {
+      void startMediaFallback(true);
+      return;
+    }
 
     const Speech = getSpeechCtor();
     if (Speech) {
@@ -351,7 +985,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             recognition = null;
             setRecording(false);
             stopWaveform();
-            void startMediaFallback();
+            void startMediaFallback(false);
           }
         };
         rec.onend = () => {
@@ -364,18 +998,17 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             setBufferedFinal("");
             emitStatus(false, "", false);
             if (!cancelled && pending) {
-              if (autoSend() && props.onAutoSend) props.onAutoSend(pending);
-              else props.onTranscript(pending);
+              deliverTranscript(pending, false);
             }
           }
         };
         recognition = rec;
         rec.start();
         setRecording(true);
-        // Try grabbing mic stream purely for real-time audio waveform visualization
+        // Grab selected mic stream for real-time audio waveform visualization
         if (navigator.mediaDevices?.getUserMedia) {
           void navigator.mediaDevices
-            .getUserMedia({ audio: true })
+            .getUserMedia({ audio: audioConstraints() })
             .then((s) => {
               if (!recording()) {
                 for (const tr of s.getTracks()) tr.stop();
@@ -396,7 +1029,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       }
     }
 
-    void startMediaFallback();
+    void startMediaFallback(false);
   };
 
   const toggleVoice = () => {
@@ -404,7 +1037,28 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     else startVoice();
   };
 
-  // Voice shortcut when focused (default Alt+Space): toggle Codex Voice Mode, Esc cancels while recording
+  // Close settings popover on outside click / Esc
+  createEffect(
+    () => settingsOpen(),
+    (isOpen) => {
+      if (!isOpen) return;
+      void refreshMics();
+      const onDocClick = (e: MouseEvent) => {
+        if (rootRef && !rootRef.contains(e.target as Node)) setSettingsOpen(false);
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") setSettingsOpen(false);
+      };
+      window.addEventListener("mousedown", onDocClick);
+      window.addEventListener("keydown", onKey);
+      return () => {
+        window.removeEventListener("mousedown", onDocClick);
+        window.removeEventListener("keydown", onKey);
+      };
+    },
+  );
+
+  // Voice shortcut when focused (default Alt+Space): toggle Voice Mode, Esc cancels while recording
   createEffect(
     () => Boolean(props.activeShortcut),
     (enabled) => {
@@ -441,28 +1095,69 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     } catch {}
   };
 
+  const toggleFillers = () => {
+    const next = !cleanFillers();
+    setCleanFillers(next);
+    try {
+      localStorage.setItem(VOICE_FILLERS_KEY, next ? "1" : "0");
+    } catch {}
+  };
+
+  const addDictEntry = () => {
+    const from = dictFrom().trim();
+    const to = dictTo().trim();
+    if (!from || !to) return;
+    const next = [...dictEntries().filter((e) => e.from.toLowerCase() !== from.toLowerCase()), { from, to }];
+    setDictEntries(next);
+    saveVoiceDictionary(next);
+    setDictFrom("");
+    setDictTo("");
+  };
+
+  const removeDictEntry = (from: string) => {
+    const next = dictEntries().filter((e) => e.from !== from);
+    setDictEntries(next);
+    saveVoiceDictionary(next);
+  };
+
   return (
-    <div class="codex-voice-wrap">
+    <div ref={rootRef} class="codex-voice-wrap" style="position:relative;display:inline-flex;align-items:center;gap:2px;">
       <Show
         when={recording() || transcribing()}
         fallback={
-          <button
-            type="button"
-            class="composer-pill quiet voice-btn"
-            title={`Codex Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Space")} (hold to push-to-talk)`}
-            onPointerDown={() => {
-              holdStartedAt = Date.now();
-            }}
-            onPointerUp={() => {
-              const heldMs = Date.now() - holdStartedAt;
-              if (heldMs > 380 && recording()) {
-                flushAndStop(false, true);
-              }
-            }}
-            onClick={() => toggleVoice()}
-          >
-            <IconMic size={12} />
-          </button>
+          <>
+            <button
+              type="button"
+              class="composer-pill quiet voice-btn"
+              title={`Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Space")} (hold to push-to-talk; right-click for mic settings)`}
+              onPointerDown={() => {
+                holdStartedAt = Date.now();
+              }}
+              onPointerUp={() => {
+                const heldMs = Date.now() - holdStartedAt;
+                if (heldMs > 380 && recording()) {
+                  flushAndStop(false, true);
+                }
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setSettingsOpen((v) => !v);
+              }}
+              onClick={() => toggleVoice()}
+            >
+              <IconMic size={12} />
+            </button>
+            <button
+              type="button"
+              class={`composer-pill quiet ${settingsOpen() ? "open" : ""}`}
+              title="Voice & Microphone Settings (mic device, 5s/10s mic test, dictionary, raw audio)"
+              aria-label="Voice & Microphone Settings"
+              style="padding:0 5px;min-width:22px;"
+              onClick={() => setSettingsOpen((v) => !v)}
+            >
+              <IconSettings size={11} />
+            </button>
+          </>
         }
       >
         <div class={`codex-voice-bar ${transcribing() ? "transcribing" : ""}`}>
@@ -485,7 +1180,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               {[bufferedFinal(), interimText()].filter(Boolean).join(" ")}
             </span>
           </Show>
-          <Show when={props.onAutoSend}>
+          <Show when={props.onAutoSend && !attachAudioMode()}>
             <button
               type="button"
               class={`codex-voice-opt ${autoSend() ? "active" : ""}`}
@@ -520,8 +1215,147 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             title="Finish & insert/send (Enter)"
             onClick={() => flushAndStop(false, Boolean(props.onAutoSend && autoSend()))}
           >
-            Done
+            {attachAudioMode() ? "Attach" : "Done"}
           </button>
+        </div>
+      </Show>
+
+      <Show when={settingsOpen()}>
+        <div
+          class="glass-menu"
+          style="position:absolute;bottom:calc(100% + 8px);right:0;z-index:900;width:320px;max-height:460px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;"
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <strong style="font-size:12.5px;">Voice &amp; Microphone</strong>
+            <button type="button" class="mini-btn" onClick={() => setSettingsOpen(false)}>
+              Done
+            </button>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <label style="font-size:11px;color:var(--text-muted);">Input Microphone</label>
+            <select
+              value={selectedMicId()}
+              onChange={(e) => {
+                const v = e.currentTarget.value;
+                setSelectedMicId(v);
+                try {
+                  localStorage.setItem(VOICE_MIC_KEY, v);
+                } catch {}
+              }}
+              style="width:100%;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:11.5px;color:var(--text);"
+            >
+              <option value="">System Default Microphone</option>
+              <For each={mics()}>
+                {(d, idx) => (
+                  <option value={d.deviceId}>
+                    {d.label || `Microphone ${idx() + 1}`}
+                  </option>
+                )}
+              </For>
+            </select>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:5px;">
+            <span style="font-size:11px;color:var(--text-muted);">Test Microphone</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={micTestSecLeft() > 0}
+                onClick={() => void runMicTest(5)}
+              >
+                {micTestSecLeft() > 0 ? `Recording (${micTestSecLeft()}s)…` : "Test 5s"}
+              </button>
+              <button
+                type="button"
+                class="mini-btn"
+                disabled={micTestSecLeft() > 0}
+                onClick={() => void runMicTest(10)}
+              >
+                Test 10s
+              </button>
+              <Show when={micTestSecLeft() > 0}>
+                <button type="button" class="mini-btn" onClick={stopMicTest}>
+                  Stop
+                </button>
+              </Show>
+            </div>
+            <Show when={micTestUrl()}>
+              <audio controls src={micTestUrl()} style="width:100%;height:30px;margin-top:2px;" />
+            </Show>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border);padding-top:8px;">
+            <label style="display:flex;align-items:center;gap:7px;cursor:pointer;font-size:11.5px;">
+              <input type="checkbox" checked={cleanFillers()} onChange={toggleFillers} />
+              <span>Clean filler words (“um”, “uh”, “like”)</span>
+            </label>
+            <div style="font-size:11px;color:var(--text-muted);">
+              Tip: Say <code>“scratch that”</code> to erase the previous clause.
+            </div>
+            <Show when={props.onAttachAudio}>
+              <label style="display:flex;align-items:center;gap:7px;cursor:pointer;font-size:11.5px;">
+                <input
+                  type="checkbox"
+                  checked={attachAudioMode()}
+                  onChange={(e) => setAttachAudioMode(e.currentTarget.checked)}
+                />
+                <span>Attach raw audio clip instead of transcribing</span>
+              </label>
+            </Show>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:5px;border-top:1px solid var(--border);padding-top:8px;">
+            <span style="font-size:11px;color:var(--text-muted);">Custom Dictionary Replacements</span>
+            <div style="display:flex;gap:4px;">
+              <input
+                type="text"
+                placeholder="Spoken…"
+                value={dictFrom()}
+                onInput={(e) => setDictFrom(e.currentTarget.value)}
+                style="flex:1;min-width:0;background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:11.5px;"
+              />
+              <input
+                type="text"
+                placeholder="Replace with…"
+                value={dictTo()}
+                onInput={(e) => setDictTo(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addDictEntry();
+                  }
+                }}
+                style="flex:1;min-width:0;background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:11.5px;"
+              />
+              <button type="button" class="mini-btn" onClick={addDictEntry}>
+                Add
+              </button>
+            </div>
+            <Show when={dictEntries().length > 0}>
+              <div style="display:flex;flex-direction:column;gap:3px;max-height:110px;overflow-y:auto;">
+                <For each={dictEntries()}>
+                  {(entry) => (
+                    <div style="display:flex;align-items:center;gap:6px;padding:2px 6px;border-radius:5px;background:var(--surface-2);font-size:11px;">
+                      <span style="color:var(--text-muted);">{entry.from}</span>
+                      <span style="color:var(--text-dim);">→</span>
+                      <span style="color:var(--text);font-weight:500;">{entry.to}</span>
+                      <span class="spacer" />
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        style="padding:0 5px;"
+                        onClick={() => removeDictEntry(entry.from)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
         </div>
       </Show>
     </div>

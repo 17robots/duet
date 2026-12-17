@@ -4074,7 +4074,7 @@ button.msg-att-chip:hover,
   background: rgba(15, 23, 42, 0.08);
 }
 
-/* Full Niri Column PR Window (opened to the right from Thread Info / inline PR strip) */
+/* Full Workspace Column PR Window (opened to the right from Thread Info / inline PR strip) */
 .pr-pane-title {
   font-family: var(--mono);
   font-size: 12px;

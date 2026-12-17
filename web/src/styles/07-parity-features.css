@@ -1,0 +1,409 @@
+/* Parity feature surfaces: Snooze, Bulk Triage, Selection Cite Popover, Proposed Plan Cards,
+   Composer Stash, Ghost Suggestions, Substring Find, Syntax/Word Diffs, PR Reviews/Stacks/Guides,
+   Issues/PR Inbox, Rich File Previewers, Split Terminals, Floating Mini-Player, Device Hub,
+   Usage/Quota Even-Pace Dashboard, Diagnostics Resource Monitor, Theme Studio, Guest View, Welcome Wizard.
+   Guardrails: 0 backdrop-filter, 0 :has(), 0 transition: all. */
+
+/* === Generic parity modal & panel utilities === */
+.parity-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.64);
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.parity-modal {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  color: var(--text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  max-height: 88vh;
+  width: min(980px, 94vw);
+  overflow: hidden;
+}
+
+.parity-modal.narrow {
+  width: min(520px, 94vw);
+}
+
+.parity-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.parity-modal-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.parity-modal-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.parity-modal-body {
+  padding: 14px 16px;
+  overflow: auto;
+  flex: 1;
+}
+
+.parity-modal-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* === Substring Find highlight marks === */
+mark.duet-find-mark {
+  background: rgba(251, 191, 36, 0.28);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.duet-find-mark.active {
+  background: rgba(251, 191, 36, 0.72);
+  color: #111;
+  outline: 1px solid var(--warn);
+}
+
+/* === Floating Selection Actions Popover (Cite / Side chat / Read from here) === */
+.selection-popover {
+  position: fixed;
+  z-index: 860;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+}
+
+.selection-popover button {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.selection-popover button:hover {
+  background: var(--surface-3);
+  border-color: var(--border);
+}
+
+/* === Proposed Plan Card === */
+.proposed-plan-card {
+  margin: 10px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.proposed-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.plan-ready-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--focus-border);
+}
+
+.proposed-plan-body {
+  padding: 10px 14px;
+  position: relative;
+}
+
+.proposed-plan-body.collapsed {
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.proposed-plan-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 54px;
+  background: linear-gradient(transparent, var(--surface));
+  pointer-events: none;
+}
+
+/* === Composer Stash, Reply-To Bar, Predictive Ghost Suggestion === */
+.composer-reply-bar,
+.composer-stash-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.composer-ghost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  margin-bottom: 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.composer-ghost-pill:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* === Markdown Table Copy Toolbar === */
+.md-table-wrap {
+  position: relative;
+  margin: 10px 0;
+}
+
+.md-table-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.md-table-tools button {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.md-table-tools button:hover {
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+/* === Read-Aloud Floating Player & Preview Mini-Player === */
+.floating-mini-player {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 820;
+  width: 420px;
+  height: 280px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.floating-mini-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.read-aloud-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 18px;
+  z-index: 840;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+}
+
+/* === Redacted Sensitive Text === */
+.redacted-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 0 3px;
+}
+
+.redacted-text.masked {
+  filter: blur(4px);
+  user-select: none;
+}
+
+/* === Diff Word Highlighting & Dual Line Gutters === */
+.diff-ln-gutter {
+  display: inline-flex;
+  gap: 4px;
+  min-width: 72px;
+  padding-right: 8px;
+  color: var(--text-dim);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.diff-ln-old,
+.diff-ln-new {
+  width: 32px;
+  text-align: right;
+  display: inline-block;
+}
+
+.diff-word-add {
+  background: rgba(52, 211, 153, 0.34);
+  border-radius: 2px;
+}
+
+.diff-word-del {
+  background: rgba(251, 113, 133, 0.34);
+  border-radius: 2px;
+}
+
+/* === Usage Quota Even-Pace Bar === */
+.quota-bar-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: visible;
+}
+
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.quota-bar-fill.warn {
+  background: var(--warn);
+}
+
+.quota-bar-fill.err {
+  background: var(--err);
+}
+
+.quota-pace-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: var(--text);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+/* === Context Auto-Compaction Threshold Tick === */
+.ctx-bar-wrap {
+  position: relative;
+}
+
+.ctx-compact-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--warn);
+  pointer-events: none;
+}
+
+/* === Bulk Triage Bar in Sidebar === */
+.sidebar-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  margin: 4px 6px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--focus-border);
+  font-size: 11px;
+}
+
+/* === Device Hub 3D Frame === */
+.device-frame-3d {
+  transform: perspective(900px) rotateY(-10deg) rotateX(4deg);
+  border-radius: 28px;
+  border: 6px solid #22252b;
+  box-shadow: 18px 22px 44px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+.device-frame-flat {
+  border-radius: 12px;
+  border: 2px solid var(--border-strong);
+  overflow: hidden;
+}
+
+/* === Settings Search & Scope Bar === */
+.settings-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-soft);
+}

@@ -130,6 +130,14 @@ struct RunRecord {
   verify_loop_max: i64,
   verify_loop_cmd: str,
   context_tokens: i64,
+  snoozed_until: i64,
+  woke_from_snooze: bool,
+  thread_group_id: str,
+  vault_archived_at: i64,
+  auto_settle_disabled: bool,
+  cache_read_tokens: i64,
+  cache_write_tokens: i64,
+  reasoning_tokens: i64,
 }
 
 struct StepRecord {
@@ -182,6 +190,14 @@ struct CreateRunRequest {
   verify_loop_max: i64,
   verify_loop_cmd: str,
   context_tokens: i64,
+  snoozed_until: i64,
+  woke_from_snooze: bool,
+  thread_group_id: str,
+  vault_archived_at: i64,
+  auto_settle_disabled: bool,
+  cache_read_tokens: i64,
+  cache_write_tokens: i64,
+  reasoning_tokens: i64,
 }
 
 struct RunLoopRequest {

@@ -81,7 +81,7 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
               <kbd class="kbd">Hold Ctrl</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Horizontal pan on Niri strip</span>
+              <span class="shortcuts-label">Horizontal pan on workspace strip</span>
               <kbd class="kbd">Shift+Wheel</kbd>
             </div>
             <div class="shortcuts-row">

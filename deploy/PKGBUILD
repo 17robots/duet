@@ -2,7 +2,7 @@
 pkgname=duet-git
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Local-first Niri-style multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
+pkgdesc="Local-first scrollable-tiling multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
 arch=('x86_64' 'aarch64')
 url="https://github.com/17robots/duet"
 license=('MIT')

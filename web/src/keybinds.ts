@@ -71,6 +71,7 @@ export interface KeybindMeta {
   group: KeybindGroup;
   label: string;
   defaultChord: string;
+  defaultWhen?: string;
 }
 
 export const KEYBIND_DEFS: KeybindMeta[] = [
@@ -128,7 +129,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "toggleTopbar", group: "Open & Views", label: "Toggle Top Chrome Bar", defaultChord: "Alt+Shift+B" },
   { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
-  { id: "toggleOverview", group: "Open & Views", label: "Toggle Niri Overview", defaultChord: "Alt+O" },
+  { id: "toggleOverview", group: "Open & Views", label: "Toggle Workspace Overview", defaultChord: "Alt+O" },
   { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },
   { id: "showShortcuts", group: "Open & Views", label: "Keyboard Shortcuts Cheatsheet", defaultChord: "Alt+/" },
   { id: "openSettings", group: "Open & Views", label: "Open Settings", defaultChord: "Alt+," },
@@ -142,7 +143,31 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
 
 export type KeybindMap = Record<KeybindActionId, string>;
 
+export interface KeybindConfigV2 {
+  version: 2;
+  bindings: KeybindMap;
+  extraBindings?: Record<string, string[]>;
+  whenClauses?: Record<string, string>;
+}
+
+export interface KeybindWhenContext {
+  inInput?: boolean;
+  hasFocusedThread?: boolean;
+  hasModal?: boolean;
+  inTerminal?: boolean;
+  inDiff?: boolean;
+  overviewOpen?: boolean;
+  view?: string;
+  [key: string]: boolean | string | undefined;
+}
+
 const KEYBINDS_STORAGE_KEY = "duet.keybinds.v1";
+const KEYBINDS_V2_STORAGE_KEY = "duet.keybinds.v2";
+const VALID_ACTION_IDS = new Set<string>(KEYBIND_DEFS.map((d) => d.id));
+
+let cachedV2Extras: Record<string, string[]> = {};
+let cachedV2When: Record<string, string> = {};
+let v2Loaded = false;
 
 export function defaultKeybinds(): KeybindMap {
   const out = {} as KeybindMap;
@@ -152,14 +177,66 @@ export function defaultKeybinds(): KeybindMap {
   return out;
 }
 
+function sanitizeExtras(raw: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!VALID_ACTION_IDS.has(k) || !Array.isArray(v)) continue;
+    const cleaned = Array.from(
+      new Set(v.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())),
+    );
+    if (cleaned.length > 0) out[k] = cleaned;
+  }
+  return out;
+}
+
+function sanitizeWhenClauses(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!VALID_ACTION_IDS.has(k) || typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (trimmed) out[k] = trimmed;
+  }
+  return out;
+}
+
+function ensureV2Cache(): void {
+  if (v2Loaded) return;
+  v2Loaded = true;
+  try {
+    const raw = localStorage.getItem(KEYBINDS_V2_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<KeybindConfigV2>;
+    cachedV2Extras = sanitizeExtras(parsed.extraBindings);
+    cachedV2When = sanitizeWhenClauses(parsed.whenClauses);
+  } catch {
+    // ignore invalid storage
+  }
+}
+
 export function loadKeybinds(): KeybindMap {
+  ensureV2Cache();
   const base = defaultKeybinds();
   try {
+    const rawV2 = localStorage.getItem(KEYBINDS_V2_STORAGE_KEY);
+    if (rawV2) {
+      const parsedV2 = JSON.parse(rawV2) as Partial<KeybindConfigV2>;
+      if (parsedV2.bindings && typeof parsedV2.bindings === "object") {
+        for (const def of KEYBIND_DEFS) {
+          const val = parsedV2.bindings[def.id];
+          if (typeof val === "string") {
+            base[def.id] = val.trim(); // "" explicitly means unassigned
+          }
+        }
+        return base;
+      }
+    }
     const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
     if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<KeybindMap>;
     for (const def of KEYBIND_DEFS) {
-      if (typeof parsed[def.id] === "string" && parsed[def.id]!.trim()) {
+      if (typeof parsed[def.id] === "string") {
         base[def.id] = parsed[def.id]!.trim();
       }
     }
@@ -170,11 +247,173 @@ export function loadKeybinds(): KeybindMap {
 }
 
 export function saveKeybinds(map: KeybindMap): void {
+  ensureV2Cache();
   try {
     localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(map));
+    const v2: KeybindConfigV2 = {
+      version: 2,
+      bindings: map,
+      extraBindings: cachedV2Extras,
+      whenClauses: cachedV2When,
+    };
+    localStorage.setItem(KEYBINDS_V2_STORAGE_KEY, JSON.stringify(v2));
   } catch {
     // Ignore storage errors
   }
+}
+
+export function loadKeybindsV2(): KeybindConfigV2 {
+  ensureV2Cache();
+  return {
+    version: 2,
+    bindings: loadKeybinds(),
+    extraBindings: { ...cachedV2Extras },
+    whenClauses: { ...cachedV2When },
+  };
+}
+
+export function saveKeybindsV2(config: KeybindConfigV2): void {
+  cachedV2Extras = sanitizeExtras(config.extraBindings);
+  cachedV2When = sanitizeWhenClauses(config.whenClauses);
+  v2Loaded = true;
+  saveKeybinds(config.bindings);
+}
+
+export function getChord(action: KeybindActionId, map?: KeybindMap): string {
+  const m = map ?? loadKeybinds();
+  if (typeof m[action] === "string") return m[action];
+  return KEYBIND_DEFS.find((d) => d.id === action)?.defaultChord ?? "";
+}
+
+export function getChordsForAction(
+  action: KeybindActionId,
+  map?: KeybindMap,
+  extraBindings?: Record<string, string[]>,
+): string[] {
+  ensureV2Cache();
+  const primary = getChord(action, map).trim();
+  const extras = (extraBindings ?? cachedV2Extras)[action] ?? [];
+  const all: string[] = [];
+  if (primary) all.push(primary);
+  for (const ch of extras) {
+    const trimmed = ch.trim();
+    if (trimmed && !all.includes(trimmed)) all.push(trimmed);
+  }
+  return all;
+}
+
+export function getWhenClause(
+  action: KeybindActionId,
+  whenClauses?: Record<string, string>,
+): string {
+  ensureV2Cache();
+  const custom = (whenClauses ?? cachedV2When)[action];
+  if (typeof custom === "string") return custom;
+  return KEYBIND_DEFS.find((d) => d.id === action)?.defaultWhen ?? "";
+}
+
+/** Sets a custom chord (pass "" to unassign the action). Returns the updated KeybindMap. */
+export function setCustomChord(
+  action: KeybindActionId,
+  chord: string,
+  map?: KeybindMap,
+): KeybindMap {
+  const next: KeybindMap = { ...(map ?? loadKeybinds()), [action]: chord.trim() };
+  saveKeybinds(next);
+  return next;
+}
+
+export function unassignAction(action: KeybindActionId, map?: KeybindMap): KeybindMap {
+  const cfg = loadKeybindsV2();
+  const nextBindings: KeybindMap = { ...(map ?? cfg.bindings), [action]: "" };
+  const nextExtras = { ...(cfg.extraBindings ?? {}) };
+  delete nextExtras[action];
+  saveKeybindsV2({ ...cfg, bindings: nextBindings, extraBindings: nextExtras });
+  return nextBindings;
+}
+
+export function addExtraBinding(action: KeybindActionId, chord: string): KeybindConfigV2 {
+  const clean = chord.trim();
+  const cfg = loadKeybindsV2();
+  if (!clean) return cfg;
+  const current = cfg.extraBindings?.[action] ?? [];
+  if (cfg.bindings[action] === clean || current.includes(clean)) return cfg;
+  const next: KeybindConfigV2 = {
+    ...cfg,
+    extraBindings: { ...(cfg.extraBindings ?? {}), [action]: [...current, clean] },
+  };
+  saveKeybindsV2(next);
+  return next;
+}
+
+export function removeExtraBinding(action: KeybindActionId, chord: string): KeybindConfigV2 {
+  const cfg = loadKeybindsV2();
+  const current = cfg.extraBindings?.[action] ?? [];
+  const filtered = current.filter((c) => c !== chord);
+  const nextExtras = { ...(cfg.extraBindings ?? {}) };
+  if (filtered.length > 0) nextExtras[action] = filtered;
+  else delete nextExtras[action];
+  const next: KeybindConfigV2 = { ...cfg, extraBindings: nextExtras };
+  saveKeybindsV2(next);
+  return next;
+}
+
+export function setWhenClause(action: KeybindActionId, clause: string): KeybindConfigV2 {
+  const cfg = loadKeybindsV2();
+  const nextWhen = { ...(cfg.whenClauses ?? {}) };
+  const trimmed = clause.trim();
+  if (trimmed) nextWhen[action] = trimmed;
+  else delete nextWhen[action];
+  const next: KeybindConfigV2 = { ...cfg, whenClauses: nextWhen };
+  saveKeybindsV2(next);
+  return next;
+}
+
+/**
+ * Evaluates a lightweight VS Code-style `when` expression safely without eval().
+ * Supports `!flag`, `flag`, `key == value`, `key != value`, `&&`, and `||`.
+ */
+export function evaluateWhenClause(
+  clause: string | undefined,
+  ctx?: KeybindWhenContext,
+): boolean {
+  if (!clause || !clause.trim()) return true;
+  const env: KeybindWhenContext = ctx ?? {};
+  const orBranches = clause.split("||");
+  for (const branch of orBranches) {
+    const andTerms = branch.split("&&");
+    let branchOk = true;
+    for (const rawTerm of andTerms) {
+      const term = rawTerm.trim();
+      if (!term) continue;
+      if (term.includes("!=")) {
+        const [lhs, rhs] = term.split("!=").map((s) => s.trim().replace(/^['"]|['"]$/g, ""));
+        if (String(env[lhs] ?? "") === rhs) {
+          branchOk = false;
+          break;
+        }
+      } else if (term.includes("==")) {
+        const [lhs, rhs] = term.split("==").map((s) => s.trim().replace(/^['"]|['"]$/g, ""));
+        if (String(env[lhs] ?? "") !== rhs) {
+          branchOk = false;
+          break;
+        }
+      } else if (term.startsWith("!")) {
+        const key = term.slice(1).trim();
+        if (Boolean(env[key])) {
+          branchOk = false;
+          break;
+        }
+      } else {
+        if (!Boolean(env[term])) {
+          branchOk = false;
+          break;
+        }
+      }
+    }
+    if (branchOk) return true;
+  }
+  return false;
 }
 
 function normalizeKeyName(key: string, code?: string): string {
@@ -212,26 +451,48 @@ export function eventToChord(e: KeyboardEvent): string | null {
   return parts.join("+");
 }
 
-/** Returns canonical chord strings that are bound to more than one action. */
-export function findKeybindConflicts(map: KeybindMap): Map<string, KeybindActionId[]> {
+function canonicalChordKey(raw: string): string {
+  return raw
+    .split("+")
+    .map((t) => t.trim().toLowerCase())
+    .map((t) => (t === "ctrl" || t === "meta" || t === "cmd" ? "mod" : t))
+    .sort()
+    .join("+");
+}
+
+/** Returns action IDs whose chords collide with another action (including extra bindings). */
+export function findKeybindConflicts(
+  map: KeybindMap,
+  extraBindings?: Record<string, string[]>,
+): Map<string, KeybindActionId[]> {
+  ensureV2Cache();
+  const extras = extraBindings ?? cachedV2Extras;
   const buckets = new Map<string, KeybindActionId[]>();
   for (const def of KEYBIND_DEFS) {
-    const raw = (map[def.id] ?? def.defaultChord).trim();
-    if (!raw) continue;
-    const norm = raw
-      .split("+")
-      .map((t) => t.trim().toLowerCase())
-      .map((t) => (t === "ctrl" || t === "meta" || t === "cmd" ? "mod" : t))
-      .sort()
-      .join("+");
-    const list = buckets.get(norm);
-    if (list) list.push(def.id);
-    else buckets.set(norm, [def.id]);
+    const primary = typeof map[def.id] === "string" ? map[def.id].trim() : def.defaultChord;
+    const chords = [
+      ...(primary ? [primary] : []),
+      ...(extras[def.id] ?? []),
+    ];
+    for (const raw of chords) {
+      if (!raw.trim()) continue;
+      const norm = canonicalChordKey(raw);
+      const list = buckets.get(norm);
+      if (list) {
+        if (!list.includes(def.id)) list.push(def.id);
+      } else {
+        buckets.set(norm, [def.id]);
+      }
+    }
   }
   const conflicts = new Map<string, KeybindActionId[]>();
   for (const ids of buckets.values()) {
     if (ids.length > 1) {
-      for (const id of ids) conflicts.set(id, ids.filter((x) => x !== id));
+      for (const id of ids) {
+        const prev = conflicts.get(id) ?? [];
+        const merged = Array.from(new Set([...prev, ...ids.filter((x) => x !== id)]));
+        conflicts.set(id, merged);
+      }
     }
   }
   return conflicts;
@@ -286,7 +547,73 @@ export function matchChord(e: KeyboardEvent, chord: string): boolean {
   return false;
 }
 
+/** Matches primary chord OR any extra chord for an action, respecting any configured `when` clause. */
+export function matchesAction(
+  e: KeyboardEvent,
+  action: KeybindActionId,
+  map?: KeybindMap,
+  ctx?: KeybindWhenContext,
+  cfg?: Partial<KeybindConfigV2>,
+): boolean {
+  const clause = getWhenClause(action, cfg?.whenClauses);
+  if (clause && !evaluateWhenClause(clause, ctx)) return false;
+  const chords = getChordsForAction(action, map ?? cfg?.bindings, cfg?.extraBindings);
+  for (const ch of chords) {
+    if (matchChord(e, ch)) return true;
+  }
+  return false;
+}
+
+export function exportKeybindsJson(
+  map?: KeybindMap,
+  cfg?: Partial<KeybindConfigV2>,
+): string {
+  const current = loadKeybindsV2();
+  const payload: KeybindConfigV2 = {
+    version: 2,
+    bindings: map ?? cfg?.bindings ?? current.bindings,
+    extraBindings: cfg?.extraBindings ?? current.extraBindings ?? {},
+    whenClauses: cfg?.whenClauses ?? current.whenClauses ?? {},
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function importKeybindsJson(
+  jsonText: string,
+): { ok: boolean; config?: KeybindConfigV2; error?: string } {
+  try {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Invalid keybinds JSON object" };
+    }
+    const base = defaultKeybinds();
+    const rawBindings =
+      parsed.bindings && typeof parsed.bindings === "object" && !Array.isArray(parsed.bindings)
+        ? (parsed.bindings as Record<string, unknown>)
+        : parsed;
+    for (const def of KEYBIND_DEFS) {
+      if (typeof rawBindings[def.id] === "string") {
+        base[def.id] = (rawBindings[def.id] as string).trim();
+      }
+    }
+    const config: KeybindConfigV2 = {
+      version: 2,
+      bindings: base,
+      extraBindings: sanitizeExtras(parsed.extraBindings),
+      whenClauses: sanitizeWhenClauses(parsed.whenClauses),
+    };
+    saveKeybindsV2(config);
+    return { ok: true, config };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not parse keybinds JSON",
+    };
+  }
+}
+
 export function formatChord(chord: string): string {
+  if (!chord || !chord.trim()) return "Unassigned";
   return chord
     .replace(/\bMod\b/g, "⌘/Ctrl")
     .replace(/\bUp\b/g, "↑")

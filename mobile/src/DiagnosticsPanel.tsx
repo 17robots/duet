@@ -1,0 +1,283 @@
+import * as Haptics from "expo-haptics";
+import React, { useCallback, useEffect, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { duetApi } from "./api";
+import { useTheme } from "./theme";
+import type {
+  DiagnosticsResourcesResponse,
+  PairedHost,
+  StorageMaintenanceResponse,
+} from "./types";
+
+function fmtBytes(b: number): string {
+  if (!b || b <= 0) return "0 B";
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${Math.round(b)} B`;
+}
+
+export function DiagnosticsPanel({ host }: { host: PairedHost }) {
+  const { theme } = useTheme();
+  const [res, setRes] = useState<DiagnosticsResourcesResponse | null>(null);
+  const [storage, setStorage] = useState<StorageMaintenanceResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busyMsg, setBusyMsg] = useState("");
+  const [err, setErr] = useState("");
+  const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const [r, s] = await Promise.all([
+        duetApi.diagnosticsResources(host),
+        duetApi.maintenanceStorage(host).catch(() => null),
+      ]);
+      setRes(r);
+      if (s) setStorage(s);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Diagnostics unavailable");
+    } finally {
+      setLoading(false);
+    }
+  }, [host]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleKill = async (pid: number) => {
+    if (confirmKillPid !== pid) {
+      setConfirmKillPid(pid);
+      void Haptics.selectionAsync();
+      return;
+    }
+    setConfirmKillPid(null);
+    setBusyMsg(`Stopping PID ${pid}…`);
+    try {
+      await duetApi.diagnosticsKill(host, pid, "SIGTERM");
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setBusyMsg(`Sent SIGTERM to PID ${pid}`);
+      setTimeout(() => void load(), 600);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Kill failed");
+      setBusyMsg("");
+    }
+  };
+
+  const handleVacuum = async () => {
+    setBusyMsg("Vacuuming SQLite DB…");
+    try {
+      await duetApi.maintenanceVacuum(host);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setBusyMsg("Database vacuum complete.");
+      void load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Vacuum failed");
+      setBusyMsg("");
+    }
+  };
+
+  const handleCleanup = async (target: "worktrees" | "logs" | "browser" | "all") => {
+    setBusyMsg(`Cleaning ${target}…`);
+    try {
+      const out = await duetApi.maintenanceCleanup(host, target, 7);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setBusyMsg(`Freed ${fmtBytes(out.freed_bytes || 0)} (${(out.removed ?? []).length} items).`);
+      void load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Cleanup failed");
+      setBusyMsg("");
+    }
+  };
+
+  const hostInfo = res?.host;
+  const memUsedMb =
+    hostInfo?.mem_total_mb && hostInfo?.mem_avail_mb !== undefined
+      ? Math.max(0, hostInfo.mem_total_mb - hostInfo.mem_avail_mb)
+      : 0;
+
+  return (
+    <ScrollView contentContainerStyle={styles.body}>
+      <View style={styles.topBar}>
+        <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0 }]}>
+          HOST RESOURCES &amp; MONITOR
+        </Text>
+        <Pressable
+          style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+          onPress={() => void load()}
+        >
+          <Text style={[styles.smallTxt, { color: theme.textSoft }]}>↻ Refresh</Text>
+        </Pressable>
+      </View>
+
+      {busyMsg ? <Text style={[styles.okTxt, { color: theme.ok }]}>{busyMsg}</Text> : null}
+      {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
+
+      {loading && !res ? (
+        <View style={styles.center}>
+          <ActivityIndicator color={theme.accent} />
+        </View>
+      ) : (
+        <>
+          {hostInfo && (
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: hostInfo.low_disk ? theme.err : theme.border }]}>
+              <View style={styles.hostGrid}>
+                <View style={styles.hostStat}>
+                  <Text style={[styles.statLbl, { color: theme.textMuted }]}>Load Avg</Text>
+                  <Text style={[styles.statVal, { color: theme.text }]}>
+                    {(hostInfo.load_1m ?? 0).toFixed(2)} · {(hostInfo.load_5m ?? 0).toFixed(2)}
+                  </Text>
+                </View>
+                <View style={styles.hostStat}>
+                  <Text style={[styles.statLbl, { color: theme.textMuted }]}>Memory</Text>
+                  <Text style={[styles.statVal, { color: theme.text }]}>
+                    {(memUsedMb / 1024).toFixed(1)} / {((hostInfo.mem_total_mb ?? 0) / 1024).toFixed(1)} GB
+                  </Text>
+                </View>
+                <View style={styles.hostStat}>
+                  <Text style={[styles.statLbl, { color: theme.textMuted }]}>Disk Free</Text>
+                  <Text style={[styles.statVal, { color: hostInfo.low_disk ? theme.err : theme.text }]}>
+                    {(hostInfo.disk_free_gb ?? 0).toFixed(1)} GB ({Math.round(hostInfo.disk_used_pct ?? 0)}% used)
+                  </Text>
+                </View>
+                <View style={styles.hostStat}>
+                  <Text style={[styles.statLbl, { color: theme.textMuted }]}>Duet Footprint</Text>
+                  <Text style={[styles.statVal, { color: theme.accent }]}>
+                    {Math.round(res?.total_rss_mb ?? 0)} MB · {(res?.total_cpu_pct ?? 0).toFixed(1)}% CPU
+                  </Text>
+                </View>
+              </View>
+            </View>
+          )}
+
+          {/* Processes */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+            MANAGED PROCESSES ({res?.process_count ?? 0})
+          </Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+            {(res?.processes ?? []).length === 0 ? (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>No child processes running.</Text>
+            ) : (
+              (res?.processes ?? []).slice(0, 20).map((p, idx) => (
+                <View
+                  key={p.pid}
+                  style={[
+                    styles.procRow,
+                    idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                  ]}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={[styles.procTitle, { color: theme.text }]} numberOfLines={1}>
+                      {p.name}{" "}
+                      <Text style={{ color: theme.textDim, fontFamily: "monospace", fontSize: 11 }}>
+                        #{p.pid}
+                      </Text>
+                    </Text>
+                    <Text style={[styles.subTxt, { color: theme.textMuted }]} numberOfLines={1}>
+                      {p.category} · {Math.round(p.rss_mb)} MB · {p.cpu_pct.toFixed(1)}% CPU
+                    </Text>
+                  </View>
+                  {p.killable && (
+                    <Pressable
+                      style={[
+                        styles.killBtn,
+                        {
+                          borderColor: theme.err,
+                          backgroundColor: confirmKillPid === p.pid ? theme.err : "transparent",
+                        },
+                      ]}
+                      onPress={() => void handleKill(p.pid)}
+                    >
+                      <Text
+                        style={[
+                          styles.smallTxt,
+                          { color: confirmKillPid === p.pid ? "#fff" : theme.err },
+                        ]}
+                      >
+                        {confirmKillPid === p.pid ? "Confirm" : "Stop"}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              ))
+            )}
+          </View>
+
+          {/* Storage Maintenance */}
+          {storage && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>STORAGE &amp; MAINTENANCE</Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                <View style={styles.storageGrid}>
+                  <Text style={[styles.subTxt, { color: theme.textSoft }]}>
+                    SQLite DB: {fmtBytes(storage.db_bytes)} (WAL {fmtBytes(storage.wal_bytes)})
+                  </Text>
+                  <Text style={[styles.subTxt, { color: theme.textSoft }]}>
+                    Worktrees ({storage.worktrees_count}): {fmtBytes(storage.worktrees_bytes)}
+                  </Text>
+                  <Text style={[styles.subTxt, { color: theme.textSoft }]}>
+                    Uploads ({storage.uploads_count}): {fmtBytes(storage.uploads_bytes)}
+                  </Text>
+                  <Text style={[styles.subTxt, { color: theme.textSoft }]}>
+                    Browser / Logs: {fmtBytes(storage.browser_bytes)} / {fmtBytes(storage.logs_bytes)}
+                  </Text>
+                </View>
+                <View style={[styles.maintBtns, { borderTopColor: theme.border }]}>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+                    onPress={() => void handleVacuum()}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.accent }]}>Vacuum DB</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => void handleCleanup("worktrees")}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Worktrees</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => void handleCleanup("logs")}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Logs</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </>
+          )}
+        </>
+      )}
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  body: { padding: 14, paddingBottom: 32, gap: 10 },
+  center: { paddingVertical: 40, alignItems: "center" },
+  topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  secLabel: { fontSize: 10.5, fontWeight: "700", letterSpacing: 0.7, marginTop: 4 },
+  card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
+  hostGrid: { flexDirection: "row", flexWrap: "wrap", padding: 12, gap: 10 },
+  hostStat: { width: "47%", gap: 2 },
+  statLbl: { fontSize: 11 },
+  statVal: { fontSize: 13.5, fontWeight: "700", fontFamily: "monospace" },
+  procRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10 },
+  procTitle: { fontSize: 13, fontWeight: "600" },
+  subTxt: { fontSize: 11.5 },
+  emptyTxt: { padding: 14, fontSize: 12.5 },
+  smallBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
+  smallTxt: { fontSize: 11.5, fontWeight: "600" },
+  killBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  storageGrid: { padding: 12, gap: 5 },
+  maintBtns: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    padding: 11,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  okTxt: { fontSize: 12, fontWeight: "600" },
+  errTxt: { fontSize: 12 },
+});

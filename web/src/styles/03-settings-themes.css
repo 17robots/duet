@@ -2281,7 +2281,7 @@ button.conn-badge.clickable:hover {
 }
 
 /* ============================================================
-   SILKY NIRI ANIMATIONS (respecting data-motion & prefers-reduced-motion)
+   SILKY WORKSPACE ANIMATIONS (respecting data-motion & prefers-reduced-motion)
    ============================================================ */
 @keyframes backdropIn {
   from {

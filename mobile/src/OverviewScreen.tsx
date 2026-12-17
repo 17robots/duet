@@ -87,6 +87,13 @@ export function OverviewScreen({
 
   const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const dragScale = useRef(new Animated.Value(1)).current;
+  const overviewScale = useRef(new Animated.Value(1)).current;
+  const pinchOutStartRef = useRef<number | null>(null);
+  const pinchOutActiveRef = useRef(false);
+  const pinchOutDeltaRef = useRef(0);
+  const pinchOutDetentRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const clearPendingHold = useCallback(() => {
     if (pendingTimerRef.current) {
@@ -257,6 +264,28 @@ export function OverviewScreen({
       onStartShouldSetPanResponderCapture: () => Boolean(draggingRef.current),
       onMoveShouldSetPanResponderCapture: (evt, gs) => {
         if (draggingRef.current) return true;
+        const touches = evt.nativeEvent.touches;
+        if (touches && touches.length === 2) {
+          const d = Math.hypot(
+            touches[0].pageX - touches[1].pageX,
+            touches[0].pageY - touches[1].pageY,
+          );
+          if (pinchOutStartRef.current === null) {
+            pinchOutStartRef.current = d;
+            pinchOutDeltaRef.current = 0;
+            pinchOutDetentRef.current = false;
+            return false;
+          }
+          const dd = d - pinchOutStartRef.current;
+          pinchOutDeltaRef.current = dd;
+          if (dd > 24) {
+            clearPendingHold();
+            pinchOutActiveRef.current = true;
+            return true;
+          }
+          return false;
+        }
+        pinchOutStartRef.current = null;
         if (pendingStartRef.current) {
           const dx = evt.nativeEvent.pageX - pendingStartRef.current.x;
           const dy = evt.nativeEvent.pageY - pendingStartRef.current.y;
@@ -267,27 +296,89 @@ export function OverviewScreen({
         return false;
       },
       onPanResponderGrant: (evt) => {
+        if (pinchOutActiveRef.current) return;
         panClaimedRef.current = true;
         measureDropTargets();
         updateDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
       },
       onPanResponderMove: (evt) => {
+        if (pinchOutActiveRef.current) {
+          const touches = evt.nativeEvent.touches;
+          if (touches && touches.length >= 2 && pinchOutStartRef.current !== null) {
+            const d = Math.hypot(
+              touches[0].pageX - touches[1].pageX,
+              touches[0].pageY - touches[1].pageY,
+            );
+            const dd = Math.max(0, d - pinchOutStartRef.current);
+            pinchOutDeltaRef.current = dd;
+            const sc = Math.min(1.16, 1 + dd / 340);
+            overviewScale.setValue(sc);
+            if (dd >= 44 && !pinchOutDetentRef.current) {
+              pinchOutDetentRef.current = true;
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            } else if (dd < 44) {
+              pinchOutDetentRef.current = false;
+            }
+          }
+          return;
+        }
         if (!draggingRef.current) return;
         updateDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
       },
       onPanResponderRelease: () => {
+        if (pinchOutActiveRef.current) {
+          const shouldZoomIn = pinchOutDeltaRef.current >= 42;
+          pinchOutActiveRef.current = false;
+          pinchOutStartRef.current = null;
+          pinchOutDeltaRef.current = 0;
+          pinchOutDetentRef.current = false;
+          if (shouldZoomIn) {
+            Animated.timing(overviewScale, {
+              toValue: 1.14,
+              duration: 90,
+              useNativeDriver: true,
+            }).start(() => {
+              overviewScale.setValue(1);
+              onCloseRef.current();
+            });
+          } else {
+            Animated.spring(overviewScale, {
+              toValue: 1,
+              useNativeDriver: true,
+              damping: 22,
+              stiffness: 300,
+            }).start();
+          }
+          return;
+        }
         endDrag(true);
       },
       onPanResponderTerminate: () => {
+        if (pinchOutActiveRef.current) {
+          pinchOutActiveRef.current = false;
+          pinchOutStartRef.current = null;
+          pinchOutDeltaRef.current = 0;
+          pinchOutDetentRef.current = false;
+          Animated.spring(overviewScale, {
+            toValue: 1,
+            useNativeDriver: true,
+            damping: 22,
+            stiffness: 300,
+          }).start();
+          return;
+        }
         endDrag(false);
       },
     }),
   ).current;
 
   return (
-    <View
+    <Animated.View
       ref={rootRef}
-      style={[styles.wrap, { backgroundColor: theme.bg }]}
+      style={[
+        styles.wrap,
+        { backgroundColor: theme.bg, transform: [{ scale: overviewScale }] },
+      ]}
       onLayout={() => {
         rootRef.current?.measureInWindow((x, y, width, height) => {
           rootRectRef.current = { x, y, width, height };
@@ -298,7 +389,7 @@ export function OverviewScreen({
       {/* Slim Overview Header */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>Niri Overview</Text>
+          <Text style={[styles.title, { color: theme.text }]}>Workspace Overview</Text>
           <Text
             style={[
               styles.sub,
@@ -310,9 +401,7 @@ export function OverviewScreen({
               ? hoverWs && hoverWs !== dragging.sourceWs
                 ? `Release to move to ${hoverWs === "home" ? "Home" : `/${hoverWs}`}`
                 : "Drag onto any workspace row to move"
-              : `${workspaces.length} workspaces · ${activeRuns.length} active${
-                  canMoveWorkspaces ? " · Hold card to move" : ""
-                }`}
+              : `${workspaces.length} workspaces · ${activeRuns.length} active · Pinch out to return`}
           </Text>
         </View>
         <Pressable
@@ -525,7 +614,7 @@ export function OverviewScreen({
                   );
                 })}
 
-                {/* + New Column Slot at the end of every Niri workspace row */}
+                {/* + New Column Slot at the end of every workspace row */}
                 <Pressable
                   style={[
                     styles.addSlot,
@@ -586,7 +675,7 @@ export function OverviewScreen({
           </View>
         </Animated.View>
       )}
-    </View>
+    </Animated.View>
   );
 }
 

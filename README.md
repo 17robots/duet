@@ -1,6 +1,6 @@
 # duet
 
-A fluid, local-first multi-agent orchestrator built with **Dyn**, **DCF**, and **Solid 2.0** — styled after **niri**'s scrollable-tiling workspaces and **T3 Code**'s calm conversational threads.
+A fluid, local-first multi-agent orchestrator built with **Dyn**, **DCF**, and **Solid 2.0** — featuring fluid scrollable-tiling workspaces and **T3 Code**'s calm conversational threads.
 
 `duet` wraps your subscription-backed CLI agents (`claude`, `codex`, `gemini`, `opencode`, `antigravity`), local/API HTTP models (`ollama` / OpenAI-compatible), native interactive PTY terminals, and an Expo iOS/Android companion app behind a single compiled Dyn binary.
 
@@ -35,7 +35,7 @@ deck run e2e
 
 ## Features
 
-### Niri Scrollable-Tiling Compositor & Power-User Ergonomics
+### Scrollable-Tiling Workspace Strip & Power-User Ergonomics
 - **Infinite Horizontal Thread Strip & Vertical Workspaces (`web/src/App.tsx`)**: Full-height columns that never squish, organized into a pinned **Home** row (with live cross-repo filter chips) plus per-project workspaces (`Alt+J/K` or `Alt+1`–`9`).
 - **Hold-`Alt` Spatial HUD & Topbar Auto-Peek**: Hold `Alt` to peek the auto-hidden top bar and reveal floating shortcut keycap badges across columns, sidebar rails, and topbar actions.
 - **MRU Back / Forward (`Alt+-` / `Alt+=`) & One-Key Approval (`Alt+Y` / `Alt+Shift+Y`)**: Jump across recently focused threads like an IDE, approve the next pending step or live tool-approval card in a single keystroke, and track new replies via the unread `New` hairline divider.
@@ -56,7 +56,7 @@ deck run e2e
 
 ### Native Desktop Shell & Mobile Companion App
 - **Native Linux Desktop (`desktop/linux.dyn`)**: Zero-Electron GTK 3 + WebKitGTK shell with persisted zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), `F11` fullscreen, `Ctrl+R`/`F5` reload, and automatic external-browser link interception.
-- **Expo Mobile Companion (`mobile/`)**: QR-paired iOS/Android client with live SSE streaming, Niri workspace switching & overview, quick copy chips, `Approve & Next`, and a dedicated **Controls & Schedules** sheet for changing permission policies, running/pausing scheduled jobs, and broadcasting prompts across active threads.
+- **Expo Mobile Companion (`mobile/`)**: QR-paired iOS/Android client with live SSE streaming, workspace switching & overview, quick copy chips, `Approve & Next`, and a dedicated **Controls & Schedules** sheet for changing permission policies, running/pausing scheduled jobs, and broadcasting prompts across active threads.
 
 ## Installation & Packaging
 
@@ -96,7 +96,7 @@ cd deploy && makepkg -si
 | Open new chat / side chat column right | `Alt+N` / `Alt+S` |
 | Open Terminal / Files / PR & Diff / Preview / Code Lab | `Alt+T` / `Alt+P` / `Alt+D` / `Alt+V` / `Alt+B` |
 | Terminal in-buffer search | `Ctrl+Shift+F` |
-| Toggle single-thread Focus Mode / Niri Overview | `Alt+F` / `Alt+O` (`Esc` to exit) |
+| Toggle single-thread Focus Mode / Workspace Overview | `Alt+F` / `Alt+O` (`Esc` to exit) |
 | Cycle column width (`⅓` · `½` · `⅔` · `1`) | `Alt+R` |
 | Stack right column into current / expel pane | `Alt+C` / `Alt+E` |
 | Archive / close focused pane | `Alt+W` |

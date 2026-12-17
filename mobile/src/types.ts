@@ -38,6 +38,9 @@ export interface RunRecord {
   archived?: boolean;
   pinned?: boolean;
   settled_at?: number;
+  snoozed_until?: number;
+  thread_group_id?: string;
+  vault_archived_at?: number;
   parent_run_id?: string;
   thread_kind?: string;
   role?: string;
@@ -457,4 +460,263 @@ export interface ActiveThreadAllowlist {
 export interface PermissionAuditResponse {
   entries: ApprovalAuditEntry[];
   allowlists: ActiveThreadAllowlist[];
+}
+
+export interface RunSearchHit {
+  run: RunRecord;
+  snippet: string;
+  match_source: string;
+}
+
+export interface UsageQuotaWindow {
+  name: string;
+  used_pct: number;
+  pace_pct: number;
+  ahead_of_pace: boolean;
+  resets_at: number;
+  tokens: number;
+}
+
+export interface UsageProviderQuota {
+  provider: string;
+  label: string;
+  rate_limited: boolean;
+  rate_limit_msg: string;
+  windows: UsageQuotaWindow[];
+}
+
+export interface UsageDashboardResponse {
+  ok: boolean;
+  period: string;
+  totals: {
+    cost_usd: number;
+    cache_savings_usd: number;
+    cache_hit_pct: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    reasoning_tokens: number;
+    runs: number;
+  };
+  series: { ts: number; cost: number; tokens: number; by_provider: Record<string, number> }[];
+  by_provider: {
+    provider: string;
+    cost: number;
+    tokens: number;
+    runs: number;
+    input: number;
+    output: number;
+    cache_read: number;
+  }[];
+  by_model: {
+    model: string;
+    provider: string;
+    cost: number;
+    input: number;
+    output: number;
+    cache_read: number;
+    reasoning: number;
+    runs: number;
+    priced: boolean;
+  }[];
+  unpriced_models: string[];
+  quotas: UsageProviderQuota[];
+}
+
+export interface GitSyncStatusResponse {
+  ok: boolean;
+  branch: string;
+  detached_head: boolean;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  diverged: boolean;
+  default_branch: string;
+  is_default_branch: boolean;
+  has_pre_push_hook: boolean;
+  local_branches: string[];
+  remote_branches: string[];
+  has_pr_template: boolean;
+  pr_template: string;
+}
+
+export interface GitCommitMsgResponse {
+  ok: boolean;
+  message: string;
+  provider: string;
+  error: string;
+}
+
+export interface PrReviewThreadComment {
+  id: string;
+  database_id: number;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+  reactions: Record<string, number>;
+}
+
+export interface PrReviewThread {
+  id: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  path: string;
+  line: number;
+  comments: PrReviewThreadComment[];
+}
+
+export interface PrStackLayer {
+  number: number;
+  title: string;
+  head: string;
+  base: string;
+  layer: number;
+  total: number;
+  current: boolean;
+}
+
+export interface PrFullResponse {
+  ok: boolean;
+  error?: string;
+  pr?: {
+    number?: number;
+    title?: string;
+    body?: string;
+    state?: string;
+    isDraft?: boolean;
+    author?: { login?: string } | string;
+    headRefName?: string;
+    baseRefName?: string;
+    url?: string;
+    reviewDecision?: string;
+    mergeable?: string;
+    autoMergeRequest?: unknown;
+    labels?: Array<{ name?: string; color?: string } | string>;
+    reviewRequests?: Array<{ login?: string; name?: string } | string>;
+    comments?: Array<{
+      id?: string;
+      author?: { login?: string } | string;
+      body?: string;
+      createdAt?: string;
+    }>;
+  };
+  owner_repo?: string;
+  review_threads?: PrReviewThread[];
+  stack?: PrStackLayer[];
+  linked_threads?: { run_id: string; title: string }[];
+  viewed_files?: string[];
+  stale_viewed_files?: string[];
+  loc_breakdown?: { code_add: number; code_del: number; gen_add: number; gen_del: number };
+}
+
+export interface IssueDetailResponse {
+  ok: boolean;
+  issue?: {
+    number?: number;
+    title?: string;
+    body?: string;
+    state?: string;
+    author?: { login?: string } | string;
+    url?: string;
+    labels?: Array<{ name?: string; color?: string } | string>;
+    comments?: Array<{
+      id?: string;
+      author?: { login?: string } | string;
+      body?: string;
+      createdAt?: string;
+    }>;
+  };
+  linked_threads?: { run_id: string; title: string }[];
+  error?: string;
+}
+
+export interface SecretSummaryItem {
+  key: string;
+  source: "stored" | "one_password" | string;
+  op_ref: string;
+  has_value: boolean;
+  updated_at: number;
+}
+
+export interface SecretListResponse {
+  secrets: SecretSummaryItem[];
+  op_available: boolean;
+  vault_dir: string;
+}
+
+export interface SecretTestResponse {
+  ok: boolean;
+  resolved: boolean;
+  source: string;
+  detail: string;
+}
+
+export interface DiagnosticProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  category: string;
+  command: string;
+  rss_mb: number;
+  cpu_pct: number;
+  cpu_secs: number;
+  io_read_bytes: number;
+  io_write_bytes: number;
+  killable: boolean;
+}
+
+export interface DiagnosticsResourcesResponse {
+  ok: boolean;
+  sampled_at: number;
+  total_rss_mb: number;
+  total_cpu_pct: number;
+  process_count: number;
+  processes: DiagnosticProcess[];
+  host: {
+    load_1m?: number;
+    load_5m?: number;
+    load_15m?: number;
+    mem_total_mb?: number;
+    mem_avail_mb?: number;
+    disk_total_gb?: number;
+    disk_free_gb?: number;
+    disk_used_pct?: number;
+    low_disk?: boolean;
+  };
+}
+
+export interface StorageMaintenanceResponse {
+  ok: boolean;
+  db_path: string;
+  db_bytes: number;
+  wal_bytes: number;
+  reclaimable_bytes: number;
+  worktrees_bytes: number;
+  worktrees_count: number;
+  uploads_bytes: number;
+  uploads_count: number;
+  browser_bytes: number;
+  logs_bytes: number;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+}
+
+export interface GuestShareItem {
+  token: string;
+  run_id: string;
+  label: string;
+  allow_messages: boolean;
+  created_at: number;
+}
+
+export interface GuestMessageItem {
+  id: number;
+  token: string;
+  run_id: string;
+  guest_name: string;
+  text: string;
+  status: string;
+  created_at: number;
 }

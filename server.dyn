@@ -2573,7 +2573,7 @@ fn api_connections_delete(response: *http.Response, request: *const http.Request
 
 fn api_settings_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    s := load_app_settings(app.eng)
+    s := mask_app_settings(load_app_settings(app.eng))
     try send_json_value<AppSettings>(response, 200, s)
   }
 }
@@ -2585,7 +2585,7 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
       return
     }
     save_app_settings(app.eng, &req)
-    saved := load_app_settings(app.eng)
+    saved := mask_app_settings(load_app_settings(app.eng))
     try send_json_value<AppSettings>(response, 200, saved)
   }
 }
@@ -4371,7 +4371,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     app.bind_all = true
     app.conn_lock = sync.mutex()
 
-  routes: [168]http.Route<ServerApp> = [
+  routes: [243]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -4540,6 +4540,84 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
     http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),
     http.delete<ServerApp>("/api/terminals/:id", api_terminals_delete),
+    // Secrets Vault (0600 + 1Password), Diagnostics, Maintenance, Editors, PortScanner, SSH, Guest, About
+    http.get<ServerApp>("/api/secrets", api_secrets_list),
+    http.put<ServerApp>("/api/secrets", api_secrets_upsert),
+    http.delete<ServerApp>("/api/secrets/:key", api_secrets_delete),
+    http.post<ServerApp>("/api/secrets/test", api_secrets_test),
+    http.get<ServerApp>("/api/diagnostics/resources", api_diagnostics_resources),
+    http.post<ServerApp>("/api/diagnostics/kill", api_diagnostics_kill),
+    http.get<ServerApp>("/api/maintenance/storage", api_maintenance_storage),
+    http.post<ServerApp>("/api/maintenance/vacuum", api_maintenance_vacuum),
+    http.post<ServerApp>("/api/maintenance/cleanup", api_maintenance_cleanup),
+    http.get<ServerApp>("/api/editors", api_editors_list),
+    http.post<ServerApp>("/api/editors/open", api_editors_open),
+    http.get<ServerApp>("/api/ports", api_ports_scan),
+    http.get<ServerApp>("/api/ssh-hosts", api_ssh_hosts_list),
+    http.get<ServerApp>("/api/guest/shares", api_guest_shares_list),
+    http.post<ServerApp>("/api/guest/shares", api_guest_share_create),
+    http.delete<ServerApp>("/api/guest/shares/:token", api_guest_share_revoke),
+    http.get<ServerApp>("/api/guest/:token/state", api_guest_state),
+    http.post<ServerApp>("/api/guest/:token/message", api_guest_message_post),
+    http.post<ServerApp>("/api/guest/messages/:mid/approve", api_guest_message_decide),
+    http.post<ServerApp>("/api/guest/messages/:mid/deny", api_guest_message_decide),
+    http.get<ServerApp>("/api/about", api_about_get),
+    http.post<ServerApp>("/api/cli/install-path", api_cli_install_path),
+    // Git Sync, Clone, Commits, Full PR Reviews, Stacks, Guides, Issues, Rich File Previewers, Devices
+    http.get<ServerApp>("/api/git/sync-status", api_git_sync_status),
+    http.post<ServerApp>("/api/git/push", api_git_sync_action),
+    http.post<ServerApp>("/api/git/pull", api_git_sync_action),
+    http.post<ServerApp>("/api/git/fetch", api_git_sync_action),
+    http.post<ServerApp>("/api/git/rebase", api_git_sync_action),
+    http.post<ServerApp>("/api/git/clone", api_git_clone),
+    http.get<ServerApp>("/api/git/commits", api_git_commits),
+    http.get<ServerApp>("/api/git/commit-diff", api_git_commit_diff),
+    http.post<ServerApp>("/api/git/checkout-pr", api_git_checkout_pr),
+    http.get<ServerApp>("/api/prs/:number/full", api_prs_full),
+    http.post<ServerApp>("/api/prs/:number/comment", api_prs_review_action),
+    http.post<ServerApp>("/api/prs/:number/review", api_prs_review_action),
+    http.post<ServerApp>("/api/prs/:number/reply", api_prs_review_action),
+    http.post<ServerApp>("/api/prs/:number/resolve", api_prs_review_action),
+    http.post<ServerApp>("/api/prs/:number/react", api_prs_review_action),
+    http.post<ServerApp>("/api/prs/:number/mutate", api_prs_mutate),
+    http.post<ServerApp>("/api/prs/link", api_prs_link),
+    http.post<ServerApp>("/api/prs/:number/guide", api_prs_guide_save),
+    http.get<ServerApp>("/api/issues/detail", api_issues_detail),
+    http.post<ServerApp>("/api/issues/mutate", api_issues_mutate),
+    http.get<ServerApp>("/api/files/tree-dir", api_files_tree_dir),
+    http.post<ServerApp>("/api/files/ops", api_files_ops),
+    http.get<ServerApp>("/api/files/raw", api_files_raw),
+    http.get<ServerApp>("/api/files/inspect", api_files_inspect),
+    http.get<ServerApp>("/api/devices", api_devices_list),
+    http.post<ServerApp>("/api/devices/action", api_devices_action),
+    // Triage, Snooze, Archive Vault, Bulk Actions, Groups, Saved Views, Project Meta, Usage Dashboard, Providers, Schedules, Workflow Queue
+    http.post<ServerApp>("/api/runs/:id/snooze", api_run_snooze),
+    http.post<ServerApp>("/api/runs/:id/wake", api_run_wake),
+    http.post<ServerApp>("/api/runs/:id/vault-archive", api_run_vault_archive),
+    http.post<ServerApp>("/api/runs/:id/vault-unarchive", api_run_vault_archive),
+    http.get<ServerApp>("/api/vault/archived", api_vault_archived_list),
+    http.post<ServerApp>("/api/runs/bulk", api_runs_bulk),
+    http.post<ServerApp>("/api/runs/:id/regenerate-title", api_run_regenerate_title),
+    http.post<ServerApp>("/api/runs/:id/suggest-prompt", api_run_suggest_prompt),
+    http.post<ServerApp>("/api/runs/:id/plans/save-file", api_run_plans_save_file),
+    http.get<ServerApp>("/api/thread-groups", api_thread_groups_list),
+    http.post<ServerApp>("/api/thread-groups", api_thread_groups_upsert),
+    http.delete<ServerApp>("/api/thread-groups/:id", api_thread_groups_delete),
+    http.get<ServerApp>("/api/saved-views", api_saved_views_list),
+    http.post<ServerApp>("/api/saved-views", api_saved_views_upsert),
+    http.delete<ServerApp>("/api/saved-views/:id", api_saved_views_delete),
+    http.get<ServerApp>("/api/projects/meta", api_project_meta_list),
+    http.put<ServerApp>("/api/projects/meta", api_project_meta_upsert),
+    http.get<ServerApp>("/api/usage/dashboard", api_usage_dashboard),
+    http.put<ServerApp>("/api/usage/pricing", api_usage_pricing_save),
+    http.get<ServerApp>("/api/provider-instances", api_provider_instances_list),
+    http.post<ServerApp>("/api/provider-instances", api_provider_instances_upsert),
+    http.delete<ServerApp>("/api/provider-instances/:id", api_provider_instances_delete),
+    http.get<ServerApp>("/api/mcp/discovered", api_mcp_discovered),
+    http.put<ServerApp>("/api/schedules/:id", api_schedules_update),
+    http.get<ServerApp>("/api/schedules/:id/deliveries", api_schedules_deliveries),
+    http.get<ServerApp>("/api/workflows/questions", api_workflow_questions_list),
+    http.post<ServerApp>("/api/workflows/questions/:id/answer", api_workflow_question_answer),
   ]
   app.router = http.router<ServerApp>(routes[..], app)
   app.router.fallback = serve_static_fallback

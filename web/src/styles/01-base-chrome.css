@@ -543,7 +543,7 @@ select {
 }
 
 /* Main Stage */
-.niri-stage {
+.strip-stage {
   position: relative;
   min-height: 0;
   display: grid;
@@ -553,19 +553,19 @@ select {
   background: var(--canvas);
 }
 
-.niri-stage.rail-hidden {
+.strip-stage.rail-hidden {
   grid-template-columns: 1fr;
 }
 
-.niri-stage.vtabs-pinned {
+.strip-stage.vtabs-pinned {
   grid-template-columns: 22px 268px 1fr;
 }
 
-.niri-stage.rail-hidden.vtabs-pinned {
+.strip-stage.rail-hidden.vtabs-pinned {
   grid-template-columns: 268px 1fr;
 }
 
-/* Far-Left Minimal Niri Workspace Dots Gutter (quiet auto-fade at rest) */
+/* Far-Left Minimal Workspace Workspace Dots Gutter (quiet auto-fade at rest) */
 .ws-dots-rail {
   display: flex;
   flex-direction: column;
@@ -790,7 +790,7 @@ body.is-pointer-dragging * {
 }
 
 /* Normal Mode: Full-Bleed Horizontal Scrollable Strip (hidden native scrollbar) */
-.niri-main-view {
+.strip-main-view {
   grid-column: -2 / -1;
   grid-row: 1;
   display: flex;
@@ -810,7 +810,7 @@ body.is-pointer-dragging * {
     visibility 0s linear 0s;
 }
 
-.niri-main-view.overview-behind {
+.strip-main-view.overview-behind {
   opacity: 0;
   transform: scale3d(0.965, 0.965, 1);
   pointer-events: none;
@@ -821,7 +821,7 @@ body.is-pointer-dragging * {
     visibility 0s linear 170ms;
 }
 
-.niri-strip-shell {
+.ws-strip-shell {
   position: relative;
   display: flex;
   flex-direction: column;
@@ -831,8 +831,8 @@ body.is-pointer-dragging * {
   overflow: hidden;
 }
 
-.niri-strip,
-.niri-strip-warm {
+.ws-strip,
+.ws-strip-warm {
   --strip-gap: 8px;
   flex: 1 1 0;
   min-height: 0;
@@ -847,22 +847,22 @@ body.is-pointer-dragging * {
   contain: strict;
 }
 
-.niri-strip.single-col {
+.ws-strip.single-col {
   padding: 4px 6px 6px 6px;
 }
 
-.niri-strip.single-col.center-single > .niri-col {
+.ws-strip.single-col.center-single > .strip-col {
   margin-left: auto;
   margin-right: auto;
 }
 
-.niri-strip {
+.ws-strip {
   position: relative;
   z-index: 1;
 }
 
 /* Keep-alive previous workspace preserves full layout tree & scroll offsets without painting */
-.niri-strip-warm {
+.ws-strip-warm {
   position: absolute;
   inset: 0;
   visibility: hidden;
@@ -870,21 +870,21 @@ body.is-pointer-dragging * {
   z-index: -1;
 }
 
-.niri-strip-warm *,
-.niri-strip-warm *::before,
-.niri-strip-warm *::after {
+.ws-strip-warm *,
+.ws-strip-warm *::before,
+.ws-strip-warm *::after {
   animation-play-state: paused !important;
 }
 
-.niri-strip::-webkit-scrollbar,
-.niri-strip-warm::-webkit-scrollbar {
+.ws-strip::-webkit-scrollbar,
+.ws-strip-warm::-webkit-scrollbar {
   display: none;
   width: 0;
   height: 0;
 }
 
-.niri-col,
-.niri-col-warm {
+.strip-col,
+.strip-col-warm {
   position: relative;
   flex: 0 0 auto;
   height: 100%;
@@ -896,7 +896,7 @@ body.is-pointer-dragging * {
   transition: width var(--dur-layout) var(--ease-snap), opacity var(--dur-ui) var(--ease-snap);
 }
 
-.niri-col-body {
+.strip-col-body {
   flex: 1 1 0;
   min-height: 0;
   display: flex;
@@ -904,7 +904,7 @@ body.is-pointer-dragging * {
   gap: 6px;
 }
 
-.niri-pane-stack {
+.strip-pane-stack {
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -913,15 +913,15 @@ body.is-pointer-dragging * {
   gap: 10px;
 }
 
-[data-gaps="compact"] .niri-pane-stack {
+[data-gaps="compact"] .strip-pane-stack {
   gap: 6px;
 }
 
-[data-gaps="none"] .niri-pane-stack {
+[data-gaps="none"] .strip-pane-stack {
   gap: 2px;
 }
 
-.niri-pane-slot {
+.strip-pane-slot {
   flex: 1 1 0;
   min-height: 0;
   display: flex;
@@ -929,12 +929,12 @@ body.is-pointer-dragging * {
   contain: layout style paint;
 }
 
-.niri-pane-slot.tab-hidden {
+.strip-pane-slot.tab-hidden {
   display: none;
 }
 
-/* Niri Overlapping (Tabbed) Column Indicator Rail & Slim Top Tab Strip */
-.niri-tab-rail {
+/* Workspace Overlapping (Tabbed) Column Indicator Rail & Slim Top Tab Strip */
+.strip-tab-rail {
   width: 5px;
   flex-shrink: 0;
   display: flex;
@@ -943,7 +943,7 @@ body.is-pointer-dragging * {
   padding: 6px 0;
 }
 
-.niri-tab-rail-seg {
+.strip-tab-rail-seg {
   flex: 1 1 0;
   width: 4px;
   padding: 0;
@@ -954,16 +954,16 @@ body.is-pointer-dragging * {
   transition: background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
-.niri-tab-rail-seg:hover {
+.strip-tab-rail-seg:hover {
   background: rgba(255, 255, 255, 0.32);
 }
 
-.niri-tab-rail-seg.active {
+.strip-tab-rail-seg.active {
   background: var(--accent);
   box-shadow: 0 0 8px rgba(125, 211, 252, 0.45);
 }
 
-.niri-tab-bar {
+.strip-tab-bar {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -974,7 +974,7 @@ body.is-pointer-dragging * {
   flex-shrink: 0;
 }
 
-.niri-tab-pills {
+.strip-tab-pills {
   flex: 1 1 0;
   min-width: 0;
   display: flex;
@@ -984,11 +984,11 @@ body.is-pointer-dragging * {
   scrollbar-width: none;
 }
 
-.niri-tab-pills::-webkit-scrollbar {
+.strip-tab-pills::-webkit-scrollbar {
   display: none;
 }
 
-.niri-tab-pill {
+.strip-tab-pill {
   display: inline-flex;
   align-items: center;
   height: 24px;
@@ -1000,18 +1000,18 @@ body.is-pointer-dragging * {
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.niri-tab-pill:hover {
+.strip-tab-pill:hover {
   background: rgba(255, 255, 255, 0.045);
   color: var(--text-soft);
 }
 
-.niri-tab-pill.active {
+.strip-tab-pill.active {
   background: rgba(125, 211, 252, 0.12);
   border-color: rgba(125, 211, 252, 0.28);
   color: var(--text);
 }
 
-.niri-tab-hit {
+.strip-tab-hit {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1026,13 +1026,13 @@ body.is-pointer-dragging * {
   min-width: 0;
 }
 
-.niri-tab-label {
+.strip-tab-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.niri-tab-dot {
+.strip-tab-dot {
   width: 6px;
   height: 6px;
   border-radius: 999px;
@@ -1040,24 +1040,24 @@ body.is-pointer-dragging * {
   flex-shrink: 0;
 }
 
-.niri-tab-dot.st-running {
+.strip-tab-dot.st-running {
   background: var(--accent);
 }
 
-.niri-tab-dot.st-waiting_approval {
+.strip-tab-dot.st-waiting_approval {
   background: var(--warn);
 }
 
-.niri-tab-dot.st-completed {
+.strip-tab-dot.st-completed {
   background: var(--ok);
 }
 
-.niri-tab-dot.st-failed,
-.niri-tab-dot.st-rejected {
+.strip-tab-dot.st-failed,
+.strip-tab-dot.st-rejected {
   background: var(--err);
 }
 
-.niri-tab-close {
+.strip-tab-close {
   width: 18px;
   height: 18px;
   margin-right: 3px;
@@ -1073,25 +1073,25 @@ body.is-pointer-dragging * {
   transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.niri-tab-pill:hover .niri-tab-close,
-.niri-tab-pill.active .niri-tab-close {
+.strip-tab-pill:hover .strip-tab-close,
+.strip-tab-pill.active .strip-tab-close {
   opacity: 0.75;
 }
 
-.niri-tab-close:hover {
+.strip-tab-close:hover {
   opacity: 1 !important;
   background: rgba(251, 113, 133, 0.16);
   color: var(--err);
 }
 
-.niri-tab-bar-actions {
+.strip-tab-bar-actions {
   display: inline-flex;
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
 }
 
-.niri-tab-act {
+.strip-tab-act {
   width: 22px;
   height: 22px;
   padding: 0;
@@ -1108,7 +1108,7 @@ body.is-pointer-dragging * {
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.niri-tab-act:hover {
+.strip-tab-act:hover {
   background: rgba(255, 255, 255, 0.07);
   color: var(--text);
 }
@@ -1126,42 +1126,42 @@ body.is-pointer-dragging * {
   align-items: center;
 }
 
-[data-theme="paper"] .niri-tab-bar {
+[data-theme="paper"] .strip-tab-bar {
   background: rgba(255, 255, 255, 0.9);
   border-color: rgba(15, 23, 42, 0.1);
 }
 
-[data-theme="paper"] .niri-tab-rail-seg {
+[data-theme="paper"] .strip-tab-rail-seg {
   background: rgba(15, 23, 42, 0.14);
 }
 
-.niri-col:not(.focused) {
+.strip-col:not(.focused) {
   opacity: 0.78;
 }
 
-.niri-col:not(.focused):hover {
+.strip-col:not(.focused):hover {
   opacity: 0.95;
 }
 
-/* True viewport-relative Niri column widths (exact 33% / 50% / 67% / 100% of strip inner width) */
+/* True viewport-relative workspace column widths (exact 33% / 50% / 67% / 100% of strip inner width) */
 /* Avoid nesting % inside max() on flex items (WebKitGTK falls back to the fixed min floor). */
-.niri-col.w-narrow,
-.niri-col-warm.w-narrow {
+.strip-col.w-narrow,
+.strip-col-warm.w-narrow {
   width: calc((var(--strip-inner-w, 100%) - var(--strip-gap) * 2) / 3);
   min-width: 280px;
 }
-.niri-col.w-half,
-.niri-col-warm.w-half {
+.strip-col.w-half,
+.strip-col-warm.w-half {
   width: calc((var(--strip-inner-w, 100%) - var(--strip-gap)) / 2);
   min-width: 320px;
 }
-.niri-col.w-wide,
-.niri-col-warm.w-wide {
+.strip-col.w-wide,
+.strip-col-warm.w-wide {
   width: calc((var(--strip-inner-w, 100%) - var(--strip-gap)) * 2 / 3);
   min-width: 400px;
 }
-.niri-col.w-full,
-.niri-col-warm.w-full {
+.strip-col.w-full,
+.strip-col-warm.w-full {
   width: var(--strip-inner-w, 100%);
 }
 
@@ -1184,12 +1184,12 @@ body.is-pointer-dragging * {
   margin-right: auto;
 }
 
-/* Niri column gaps setting (`data-gaps`) */
-[data-gaps="compact"] .niri-strip {
+/* workspace column gaps setting (`data-gaps`) */
+[data-gaps="compact"] .ws-strip {
   --strip-gap: 6px;
   padding: 6px 6px 8px 6px;
 }
-[data-gaps="none"] .niri-strip {
+[data-gaps="none"] .ws-strip {
   --strip-gap: 0px;
   padding: 0px;
 }
@@ -1366,9 +1366,9 @@ body.is-pointer-dragging * {
 }
 
 /* ============================================================
-   TRUE NIRI EXPANDED-OUT OVERVIEW (no enclosing workspace boxes)
+   EXPANDED-OUT WORKSPACE OVERVIEW (no enclosing workspace boxes)
    ============================================================ */
-.niri-overview {
+.strip-overview {
   grid-column: -2 / -1;
   grid-row: 1;
   position: relative;
@@ -1384,7 +1384,7 @@ body.is-pointer-dragging * {
   transition: opacity 150ms var(--ease);
 }
 
-.niri-overview.is-closing {
+.strip-overview.is-closing {
   opacity: 0;
   pointer-events: none;
 }
@@ -1410,7 +1410,7 @@ body.is-pointer-dragging * {
   transition: transform 160ms var(--ease-neovide);
 }
 
-.niri-overview.is-closing .ov-workspaces {
+.strip-overview.is-closing .ov-workspaces {
   animation: none;
   transform: scale3d(1.038, 1.038, 1);
 }

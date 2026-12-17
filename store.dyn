@@ -470,6 +470,48 @@ fn init_engine_with_db_path(
     );`,
     schema_buf[..],
   )
+  // Parity & workspace lifecycle migrations
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN snoozed_at INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN woke_from_snooze INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN auto_settle_disabled INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN vault_archived_at INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN thread_group_id TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN active_order INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN limit_auto_resume INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE runs ADD COLUMN service_tier TEXT NOT NULL DEFAULT 'standard';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE pr_files_viewed ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN schedule_type TEXT NOT NULL DEFAULT 'interval';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN weekdays TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN run_at TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN gate_script TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN thread_mode TEXT NOT NULL DEFAULT 'new';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN target_run_id TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'checkout';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN webhook_secret TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN webhook_filter TEXT NOT NULL DEFAULT '';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE schedules ADD COLUMN coalesce_secs INTEGER NOT NULL DEFAULT 0;", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE connections ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE connections ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE connections ADD COLUMN oauth_json TEXT NOT NULL DEFAULT '{}';", schema_buf[..]) catch {}
+  sq_execute(db, "ALTER TABLE connections ADD COLUMN allowed_tools_json TEXT NOT NULL DEFAULT '[]';", schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS thread_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '#6366f1', tint INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS saved_views (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, filters_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS project_meta (workspace TEXT PRIMARY KEY, icon TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '', favicon TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, custom_title TEXT NOT NULL DEFAULT '', scripts_json TEXT NOT NULL DEFAULT '[]', defaults_json TEXT NOT NULL DEFAULT '{}', worktree_root TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS thread_pr_links (run_id TEXT NOT NULL, pr_number TEXT NOT NULL, pr_url TEXT NOT NULL DEFAULT '', repo_dir TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (run_id, pr_number));`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS thread_issue_links (run_id TEXT NOT NULL, issue_key TEXT NOT NULL, issue_url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (run_id, issue_key));`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS pr_review_guides (repo_dir TEXT NOT NULL, pr_number TEXT NOT NULL, guide_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL, PRIMARY KEY (repo_dir, pr_number));`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS guest_shares (token TEXT PRIMARY KEY, run_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', allow_messages INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS guest_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, run_id TEXT NOT NULL, guest_name TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS model_pricing (model_id TEXT PRIMARY KEY, map_to TEXT NOT NULL DEFAULT '', input_per_m REAL NOT NULL DEFAULT 0, output_per_m REAL NOT NULL DEFAULT 0, cache_read_per_m REAL NOT NULL DEFAULT -1, cache_write_per_m REAL NOT NULL DEFAULT -1, updated_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS provider_instances (id TEXT PRIMARY KEY, driver TEXT NOT NULL, display_name TEXT NOT NULL, instance_label TEXT NOT NULL DEFAULT '', accent_color TEXT NOT NULL DEFAULT '', shadow_home TEXT NOT NULL DEFAULT '', cli_args TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS schedule_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', signature_ok INTEGER NOT NULL DEFAULT 1, payload_preview TEXT NOT NULL DEFAULT '', rendered_prompt TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE TABLE IF NOT EXISTS workflow_questions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, workflow_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'decision', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', choices_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', answer_choice TEXT NOT NULL DEFAULT '', answer_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, answered_at INTEGER NOT NULL DEFAULT 0);`, schema_buf[..]) catch {}
+  sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(run_id UNINDEXED, title, content, tokenize='unicode61');`, schema_buf[..]) catch {}
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_board_notes_run_id ON board_notes(run_id, id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
@@ -1543,6 +1585,14 @@ fn read_run_row(stmt: *sqlite.Statement) RunRecord in region {
     verify_loop_max: sqlite.integer(stmt, 30),
     verify_loop_cmd: sq_text(stmt, 31),
     context_tokens: sqlite.integer(stmt, 32),
+    snoozed_until: sqlite.integer(stmt, 33),
+    woke_from_snooze: sqlite.integer(stmt, 34) != 0,
+    thread_group_id: sq_text(stmt, 35),
+    vault_archived_at: sqlite.integer(stmt, 36),
+    auto_settle_disabled: sqlite.integer(stmt, 37) != 0,
+    cache_read_tokens: sqlite.integer(stmt, 38),
+    cache_write_tokens: sqlite.integer(stmt, 39),
+    reasoning_tokens: sqlite.integer(stmt, 40),
   }
 }
 
@@ -1556,7 +1606,10 @@ fn get_run(eng: *Engine, run_id: str) RunRecord!io.IoErr in region {
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
-            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0)
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0),
+            COALESCE(snoozed_until, 0), COALESCE(woke_from_snooze, 0), COALESCE(thread_group_id, ''),
+            COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs WHERE id = ?1`,
   )
   stmt := prep.statement
@@ -1591,7 +1644,10 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
-            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0)
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0),
+            COALESCE(snoozed_until, 0), COALESCE(woke_from_snooze, 0), COALESCE(thread_group_id, ''),
+            COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
   ) catch {
     empty: []RunRecord
@@ -1661,7 +1717,10 @@ fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
-            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0)
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0),
+            COALESCE(snoozed_until, 0), COALESCE(woke_from_snooze, 0), COALESCE(thread_group_id, ''),
+            COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
   ) catch {
     empty: []RunRecord
@@ -2444,22 +2503,22 @@ fn load_app_settings(eng: *Engine) AppSettings in region {
     system_prompt: get_setting_raw(eng, "system_prompt", ""),
     post_edit_hook: get_setting_raw(eng, "post_edit_hook", ""),
     auto_audit_conductor: get_setting_raw(eng, "auto_audit_conductor", "false") == "true",
-    telegram_bot_token: get_setting_raw(eng, "telegram_bot_token", ""),
+    telegram_bot_token: secret_resolve("telegram_bot_token", get_setting_raw(eng, "telegram_bot_token", "")),
     telegram_chat_id: get_setting_raw(eng, "telegram_chat_id", ""),
-    discord_webhook_url: get_setting_raw(eng, "discord_webhook_url", ""),
-    github_token: get_setting_raw(eng, "github_token", ""),
+    discord_webhook_url: secret_resolve("discord_webhook_url", get_setting_raw(eng, "discord_webhook_url", "")),
+    github_token: secret_resolve("github_token", get_setting_raw(eng, "github_token", "")),
     github_repos: get_setting_raw(eng, "github_repos", ""),
-    linear_api_key: get_setting_raw(eng, "linear_api_key", ""),
+    linear_api_key: secret_resolve("linear_api_key", get_setting_raw(eng, "linear_api_key", "")),
     linear_team_key: get_setting_raw(eng, "linear_team_key", ""),
     gitlab_url: get_setting_raw(eng, "gitlab_url", "https://gitlab.com"),
-    gitlab_token: get_setting_raw(eng, "gitlab_token", ""),
+    gitlab_token: secret_resolve("gitlab_token", get_setting_raw(eng, "gitlab_token", "")),
     jira_url: get_setting_raw(eng, "jira_url", ""),
     jira_email: get_setting_raw(eng, "jira_email", ""),
-    jira_token: get_setting_raw(eng, "jira_token", ""),
+    jira_token: secret_resolve("jira_token", get_setting_raw(eng, "jira_token", "")),
     hidden_providers: get_setting_raw(eng, "hidden_providers", ""),
-    discord_bot_token: get_setting_raw(eng, "discord_bot_token", ""),
+    discord_bot_token: secret_resolve("discord_bot_token", get_setting_raw(eng, "discord_bot_token", "")),
     discord_channel_id: get_setting_raw(eng, "discord_channel_id", ""),
-    webhook_trigger_secret: get_setting_raw(eng, "webhook_trigger_secret", ""),
+    webhook_trigger_secret: secret_resolve("webhook_trigger_secret", get_setting_raw(eng, "webhook_trigger_secret", "")),
     webhook_trigger_label: get_setting_raw(eng, "webhook_trigger_label", "duet"),
     permission_policy: get_setting_raw(eng, "permission_policy", "accept_edits"),
     dangerous_cmd_guard: get_setting_raw(eng, "dangerous_cmd_guard", "true") == "true",
@@ -2493,22 +2552,30 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   set_setting_raw(eng, "system_prompt", s.system_prompt)
   set_setting_raw(eng, "post_edit_hook", s.post_edit_hook)
   if s.auto_audit_conductor { set_setting_raw(eng, "auto_audit_conductor", "true") } else { set_setting_raw(eng, "auto_audit_conductor", "false") }
-  set_setting_raw(eng, "telegram_bot_token", s.telegram_bot_token)
+  _ = secret_write("telegram_bot_token", s.telegram_bot_token, "")
+  set_setting_raw(eng, "telegram_bot_token", "")
   set_setting_raw(eng, "telegram_chat_id", s.telegram_chat_id)
-  set_setting_raw(eng, "discord_webhook_url", s.discord_webhook_url)
-  set_setting_raw(eng, "github_token", s.github_token)
+  _ = secret_write("discord_webhook_url", s.discord_webhook_url, "")
+  set_setting_raw(eng, "discord_webhook_url", "")
+  _ = secret_write("github_token", s.github_token, "")
+  set_setting_raw(eng, "github_token", "")
   set_setting_raw(eng, "github_repos", s.github_repos)
-  set_setting_raw(eng, "linear_api_key", s.linear_api_key)
+  _ = secret_write("linear_api_key", s.linear_api_key, "")
+  set_setting_raw(eng, "linear_api_key", "")
   set_setting_raw(eng, "linear_team_key", s.linear_team_key)
   set_setting_raw(eng, "gitlab_url", s.gitlab_url)
-  set_setting_raw(eng, "gitlab_token", s.gitlab_token)
+  _ = secret_write("gitlab_token", s.gitlab_token, "")
+  set_setting_raw(eng, "gitlab_token", "")
   set_setting_raw(eng, "jira_url", s.jira_url)
   set_setting_raw(eng, "jira_email", s.jira_email)
-  set_setting_raw(eng, "jira_token", s.jira_token)
+  _ = secret_write("jira_token", s.jira_token, "")
+  set_setting_raw(eng, "jira_token", "")
   set_setting_raw(eng, "hidden_providers", s.hidden_providers)
-  set_setting_raw(eng, "discord_bot_token", s.discord_bot_token)
+  _ = secret_write("discord_bot_token", s.discord_bot_token, "")
+  set_setting_raw(eng, "discord_bot_token", "")
   set_setting_raw(eng, "discord_channel_id", s.discord_channel_id)
-  set_setting_raw(eng, "webhook_trigger_secret", s.webhook_trigger_secret)
+  _ = secret_write("webhook_trigger_secret", s.webhook_trigger_secret, "")
+  set_setting_raw(eng, "webhook_trigger_secret", "")
   if strings.trim(s.webhook_trigger_label).len > 0 {
     set_setting_raw(eng, "webhook_trigger_label", strings.trim(s.webhook_trigger_label))
   } else {
@@ -2717,6 +2784,9 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
             r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
             r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
             COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''), COALESCE(r.context_tokens, 0),
+            COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
+            COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
+            COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
             COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1) LIMIT 1), '') AS matched_step
      FROM runs r
      WHERE r.thread_kind != 'subagent'
@@ -2738,7 +2808,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
 
   for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
     run := read_run_row(&stmt)
-    matched_step := sq_text(&stmt, 33)
+    matched_step := sq_text(&stmt, 41)
     q_low_str := strings.from_bytes(q_low)
     src: str = "prompt"
     snip := make_snippet(run.prompt, q_low_str)
@@ -5152,7 +5222,10 @@ fn list_active_worktree_runs_db(eng: *Engine, workspace: str) []RunRecord in reg
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
             resume_at, rate_limit_msg, input_tokens, output_tokens, cost_micros,
             created_at, updated_at, finished_at, error, COALESCE(external_ref, ''),
-            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0)
+            COALESCE(verify_loop_max, 0), COALESCE(verify_loop_cmd, ''), COALESCE(context_tokens, 0),
+            COALESCE(snoozed_until, 0), COALESCE(woke_from_snooze, 0), COALESCE(thread_group_id, ''),
+            COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
+            COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs
      WHERE archived = 0 AND worktree_path != '' AND (?1 = '' OR workspace = ?1)
      ORDER BY updated_at DESC

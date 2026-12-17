@@ -1,0 +1,1227 @@
+// Triage & Sidebar Lifecycle (Snooze, Auto-Settle, Archive Vault, Thread Groups, Bulk Actions,
+// Saved Views, Project Meta, AI Title Regen, Next-Prompt Suggestion, Proposed Plans),
+// Live Usage/Quota Dashboard & Custom Pricing, Multi-Instance Providers, Discovered MCPs,
+// Rich Schedules/Webhook Deliveries, and Workflow Decision Queue.
+
+use "core/io"
+use "heap/encoding/json"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/sync"
+use "vendor/sqlite"
+
+// ============================================================
+// COST ESTIMATION HELPER (used for non-Claude providers too)
+// ============================================================
+
+fn estimate_model_cost_micros(provider: str, model: str, input_tok: i64, output_tok: i64) i64 {
+  if input_tok <= 0 && output_tok <= 0 { return 0 }
+  // Rates in micro-USD per 1K tokens (i.e. $3/1M = 3000 micros/1K)
+  in_per_k: i64 = 2500
+  out_per_k: i64 = 10000
+  if strings.contains(model, "opus") {
+    in_per_k = 15000
+    out_per_k = 75000
+  } else if strings.contains(model, "haiku") || strings.contains(model, "mini") || strings.contains(model, "flash") {
+    in_per_k = 400
+    out_per_k = 1600
+  } else if strings.contains(model, "sonnet") {
+    in_per_k = 3000
+    out_per_k = 15000
+  } else if strings.contains(provider, "codex") || strings.contains(model, "gpt-5") || strings.contains(model, "o3") {
+    in_per_k = 2000
+    out_per_k = 8000
+  } else if strings.contains(provider, "gemini") || strings.contains(provider, "antigravity") {
+    in_per_k = 1250
+    out_per_k = 5000
+  }
+  return (input_tok * in_per_k) / 1000 + (output_tok * out_per_k) / 1000
+}
+
+// ============================================================
+// SNOOZE, VAULT ARCHIVE, BULK TRIAGE, TITLE REGEN & PROMPT SUGGEST
+// ============================================================
+
+struct SnoozeRequest {
+  until_ms: i64,
+  duration_mins: i64,
+  limit_auto_resume: bool,
+}
+
+struct BulkTriageRequest {
+  run_ids: []str,
+  action: str, // "settle"|"reopen"|"snooze"|"wake"|"pin"|"unpin"|"group"|"ungroup"|"vault_archive"|"vault_unarchive"|"delete"|"regenerate_title"
+  group_id: str,
+  snooze_until_ms: i64,
+  duration_mins: i64,
+}
+
+struct ThreadGroupRequest {
+  id: str,
+  name: str,
+  icon: str,
+  color: str,
+  tint: bool,
+}
+
+struct SavedViewRequest {
+  id: str,
+  kind: str, // "pull_requests" | "issues" | "threads"
+  name: str,
+  filters_json: str,
+}
+
+struct ProjectMetaRequest {
+  workspace: str,
+  icon: str,
+  color: str,
+  favicon: str,
+  pinned: bool,
+  archived: bool,
+  custom_title: str,
+  scripts_json: str,
+  defaults_json: str,
+  worktree_root: str,
+}
+
+struct PlanSaveFileRequest {
+  path: str,
+  content: str,
+}
+
+fn api_run_snooze(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    req := json.unmarshal_bytes<SnoozeRequest>(request.body) catch {
+      break SnoozeRequest{ duration_mins: 60 }
+    }
+    now := unix_ms()
+    until := req.until_ms
+    if until <= now {
+      mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
+      until = now + mins * 60000
+    }
+    auto_res: i64 = if req.limit_auto_resume { 1 } else { 0 }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, limit_auto_resume = ?3, updated_at = ?2 WHERE id = ?4",
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "snooze failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, until, now, auto_res, id) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    emit_event(app.eng, id, "", "run_snoozed", strings.format("{}", until))
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  }
+}
+
+fn api_run_wake(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    now := unix_ms()
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, limit_auto_resume = 0, updated_at = ?1 WHERE id = ?2",
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "wake failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, now, id) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    emit_event(app.eng, id, "", "run_woke", id)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  }
+}
+
+fn api_run_vault_archive(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    unarchive := strings.ends_with(request.path, "/vault-unarchive")
+    now := unix_ms()
+    v_at: i64 = if unarchive { 0 } else { now }
+    arch_i: i64 = if unarchive { 0 } else { 1 }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      "UPDATE runs SET vault_archived_at = ?1, archived = ?2, updated_at = ?3 WHERE id = ?4",
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "vault update failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, v_at, arch_i, now, id) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  }
+}
+
+fn api_vault_archived_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    q := strings.trim(qparam(request, "q", ""))
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"runs":[]}`)
+      return
+    }
+    script := `
+import sys, sqlite3, json
+db_path, q = sys.argv[1], sys.argv[2].lower()
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+rows = con.execute(
+    "SELECT id, workspace, title, prompt, status, created_at, updated_at, vault_archived_at, settled_at, worktree_branch FROM runs WHERE vault_archived_at > 0 OR archived = 1 ORDER BY COALESCE(NULLIF(vault_archived_at,0), settled_at, updated_at) DESC LIMIT 300"
+).fetchall()
+con.close()
+out = []
+for r in rows:
+    item = {
+        "id": r[0], "workspace": r[1], "title": r[2], "prompt": r[3][:200], "status": r[4],
+        "created_at": r[5], "updated_at": r[6], "vault_archived_at": r[7] or r[8] or r[6],
+        "worktree_branch": r[9],
+    }
+    if q and not (q in item["title"].lower() or q in item["prompt"].lower() or q in item["workspace"].lower()):
+        continue
+    out.append(item)
+print(json.dumps({"runs": out}))
+`
+    argv: [5]str = [py, "-c", script, db_path, q]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"runs":[]}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"runs":[]}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<BulkTriageRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    now := unix_ms()
+    count: i64 = 0
+    for rid in req.run_ids {
+      if rid.len == 0 { continue }
+      if req.action == "delete" {
+        _ = delete_run_db(app.eng, rid)
+        count += 1
+        continue
+      }
+      sync.lock(&app.eng.lock)
+      if req.action == "settle" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 1, settled_at = ?1, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "reopen" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 0, vault_archived_at = 0, snoozed_until = 0, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "pin" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 1, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "unpin" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 0, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "snooze" {
+        until := req.snooze_until_ms
+        if until <= now {
+          mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
+          until = now + mins * 60000
+        }
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, updated_at = ?2 WHERE id = ?3") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, until, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "wake" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "group" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = ?1, updated_at = ?2 WHERE id = ?3") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, req.group_id, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "ungroup" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = '', updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      } else if req.action == "vault_archive" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET vault_archived_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2") catch {
+          sync.unlock(&app.eng.lock)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
+      }
+      sync.unlock(&app.eng.lock)
+      count += 1
+    }
+    try http.json(response, 200, strings.format(`{{"ok":true,"count":{}}}`, count))
+  }
+}
+
+fn api_run_regenerate_title(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try send_api_error(response, 500, "python3 not found")
+      return
+    }
+    script := `
+import sys, sqlite3, json, re
+db_path, rid = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db_path)
+row = con.execute("SELECT prompt, title FROM runs WHERE id = ?", (rid,)).fetchone()
+if not row:
+    con.close()
+    print(json.dumps({"ok": False, "error": "run not found"}))
+    sys.exit(0)
+steps = con.execute("SELECT prompt, output FROM run_steps WHERE run_id = ? ORDER BY seq ASC LIMIT 6", (rid,)).fetchall()
+text = (row[0] or "").strip()
+for sp, so in steps:
+    if sp and len(sp.strip()) > 6:
+        text = sp.strip()
+        break
+# Clean markdown, code fences, URLs, context tags -> crisp 3-7 word summary title
+clean = re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60", " ", text)
+clean = re.sub(r"https?://\S+", " ", clean)
+clean = re.sub(r"^[@/#]\S+\s*", "", clean)
+clean = re.sub(r"\s+", " ", clean).strip(" .:-_#*>")
+# Prefer first sentence/clause
+first = re.split(r"[.!?\n]", clean)[0].strip()
+words = first.split()
+if len(words) > 8:
+    title = " ".join(words[:8])
+else:
+    title = first or row[1] or "Thread"
+if title:
+    title = title[0].upper() + title[1:]
+con.execute("UPDATE runs SET title = ? WHERE id = ?", (title[:96], rid))
+con.commit()
+con.close()
+print(json.dumps({"ok": True, "title": title[:96]}))
+`
+    argv: [5]str = [py, "-c", script, db_path, id]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try send_api_error(response, 500, "title regeneration failed")
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_run_suggest_prompt(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"suggestion":""}`)
+      return
+    }
+    script := `
+import sys, sqlite3, json
+db_path, rid = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+row = con.execute("SELECT status, interaction_mode, worktree_branch FROM runs WHERE id = ?", (rid,)).fetchone()
+step = con.execute("SELECT output, error, status, diff_snapshot FROM run_steps WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (rid,)).fetchone()
+con.close()
+suggestion = ""
+if row and step:
+    st, mode, br = row
+    out, err, sst, diff = (step[0] or ""), (step[1] or ""), (step[2] or ""), (step[3] or "")
+    low = out.lower()
+    if st == "failed" or sst == "failed":
+        suggestion = "Diagnose the error above and fix the root cause."
+    elif mode == "plan" or ("plan" in low and "## " in out):
+        suggestion = "Implement the plan above and run the test suite."
+    elif "failing" in low or "failed" in low or "error" in low:
+        suggestion = "Fix the failing checks and re-run verification."
+    elif diff.strip():
+        if "test" not in low:
+            suggestion = "Run the tests and verify all checks pass."
+        else:
+            suggestion = "Commit the changes with a clear message and open a PR."
+    elif "?" in out[-240:]:
+        suggestion = "Yes, proceed with the recommended option."
+    else:
+        suggestion = "Run verification and summarize any remaining gaps."
+print(json.dumps({"suggestion": suggestion}))
+`
+    argv: [5]str = [py, "-c", script, db_path, id]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"suggestion":""}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"suggestion":""}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_run_plans_save_file(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    req := json.unmarshal_bytes<PlanSaveFileRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    run := get_run(app.eng, id) catch {
+      try send_api_error(response, 404, "run not found")
+      return
+    }
+    cwd := if run.worktree_path.len > 0 { run.worktree_path } else if run.cwd.len > 0 { run.cwd } else { "." }
+    rel := strings.trim(req.path)
+    if rel.len == 0 || strings.contains(rel, "..") {
+      try send_api_error(response, 400, "invalid relative path")
+      return
+    }
+    full := strings.format("{}/{}", cwd, rel)
+    fs.write_text(full, req.content) catch {
+      try send_api_error(response, 500, "failed to save plan file")
+      return
+    }
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: full })
+  }
+}
+
+// ============================================================
+// THREAD GROUPS, SAVED VIEWS & PROJECT META
+// ============================================================
+
+fn api_thread_groups_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"groups":[`)
+    prep := sq_prepare(app.eng.db, "SELECT id, name, icon, color, tint, created_at FROM thread_groups ORDER BY created_at ASC") catch {
+      try http.json(response, 200, `{"groups":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, `{"id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
+      strings.push(&b, `,"name":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
+      strings.push(&b, `,"icon":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
+      strings.push(&b, `,"color":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
+      strings.push(&b, strings.format(`,"tint":{},"created_at":{}}}`, if sqlite.integer(&stmt, 4) != 0 { "true" } else { "false" }, sqlite.integer(&stmt, 5)))
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+fn api_thread_groups_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<ThreadGroupRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    if strings.trim(req.name).len == 0 {
+      try send_api_error(response, 400, "name required")
+      return
+    }
+    now := unix_ms()
+    gid := if req.id.len > 0 { req.id } else { strings.format("grp_{}", now) }
+    tint_i: i64 = if req.tint { 1 } else { 0 }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO thread_groups(id, name, icon, color, tint, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, tint=excluded.tint`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "failed to save group")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, gid, strings.trim(req.name), req.icon, req.color, tint_i, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
+  }
+}
+
+fn api_thread_groups_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    gid := try http.param(request, "id")
+    sync.lock(&app.eng.lock)
+    p1 := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = '' WHERE thread_group_id = ?1") catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "err")
+      return
+    }
+    s1 := p1.statement
+    sqlite.run(&s1, gid) catch {}
+    sqlite.finalize(&s1)
+    p2 := sq_prepare(app.eng.db, "DELETE FROM thread_groups WHERE id = ?1") catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "err")
+      return
+    }
+    s2 := p2.statement
+    sqlite.run(&s2, gid) catch {}
+    sqlite.finalize(&s2)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
+  }
+}
+
+fn api_saved_views_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    kind := qparam(request, "kind", "")
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"views":[`)
+    sql := if kind.len > 0 {
+      "SELECT id, kind, name, filters_json, updated_at FROM saved_views WHERE kind = ?1 ORDER BY updated_at DESC"
+    } else {
+      "SELECT id, kind, name, filters_json, updated_at FROM saved_views ORDER BY updated_at DESC"
+    }
+    prep := sq_prepare(app.eng.db, sql) catch {
+      try http.json(response, 200, `{"views":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    if kind.len > 0 { sqlite.query(&stmt, kind) catch {} }
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, `{"id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
+      strings.push(&b, `,"kind":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
+      strings.push(&b, `,"name":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
+      strings.push(&b, `,"filters_json":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `"{}"`))
+      strings.push(&b, strings.format(`,"updated_at":{}}}`, sqlite.integer(&stmt, 4)))
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+fn api_saved_views_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<SavedViewRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    now := unix_ms()
+    vid := if req.id.len > 0 { req.id } else { strings.format("view_{}", now) }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO saved_views(id, kind, name, filters_json, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(id) DO UPDATE SET name=excluded.name, filters_json=excluded.filters_json, updated_at=excluded.updated_at`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "save failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, vid, req.kind, req.name, req.filters_json, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
+  }
+}
+
+fn api_saved_views_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    vid := try http.param(request, "id")
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(app.eng.db, "DELETE FROM saved_views WHERE id = ?1") catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "err")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, vid) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
+  }
+}
+
+fn api_project_meta_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"projects":[`)
+    prep := sq_prepare(app.eng.db, "SELECT workspace, icon, color, favicon, pinned, archived, custom_title, scripts_json, defaults_json, worktree_root FROM project_meta") catch {
+      try http.json(response, 200, `{"projects":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, `{"workspace":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
+      strings.push(&b, `,"icon":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
+      strings.push(&b, `,"color":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
+      strings.push(&b, `,"favicon":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
+      strings.push(&b, strings.format(`,"pinned":{},"archived":{},`, if sqlite.integer(&stmt, 4) != 0 { "true" } else { "false" }, if sqlite.integer(&stmt, 5) != 0 { "true" } else { "false" }))
+      strings.push(&b, `"custom_title":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `""`))
+      strings.push(&b, `,"scripts_json":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"[]"`))
+      strings.push(&b, `,"defaults_json":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `"{}"`))
+      strings.push(&b, `,"worktree_root":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 9), `""`))
+      strings.push(&b, `}`)
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+fn api_project_meta_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<ProjectMetaRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    if req.workspace.len == 0 {
+      try send_api_error(response, 400, "workspace required")
+      return
+    }
+    now := unix_ms()
+    pin_i: i64 = if req.pinned { 1 } else { 0 }
+    arch_i: i64 = if req.archived { 1 } else { 0 }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO project_meta(workspace, icon, color, favicon, pinned, archived, custom_title, scripts_json, defaults_json, worktree_root, updated_at)
+       VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+       ON CONFLICT(workspace) DO UPDATE SET
+         icon=excluded.icon, color=excluded.color, favicon=excluded.favicon,
+         pinned=excluded.pinned, archived=excluded.archived, custom_title=excluded.custom_title,
+         scripts_json=excluded.scripts_json, defaults_json=excluded.defaults_json,
+         worktree_root=excluded.worktree_root, updated_at=excluded.updated_at`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "save failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, req.workspace, req.icon, req.color, req.favicon, pin_i, arch_i, req.custom_title, req.scripts_json, req.defaults_json, req.worktree_root, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.workspace })
+  }
+}
+
+// ============================================================
+// LIVE USAGE, SUBSCRIPTION QUOTAS & CUSTOM RETROACTIVE PRICING
+// ============================================================
+
+struct ModelPricingRequest {
+  model_id: str,
+  map_to: str,
+  input_per_m: f64,
+  output_per_m: f64,
+  cache_read_per_m: f64,
+  cache_write_per_m: f64,
+}
+
+fn api_usage_dashboard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    period := qparam(request, "period", "7d")
+    db_path := eng_database(app.eng)
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"ok":false}`)
+      return
+    }
+    script := `
+import sys, os, time, json, sqlite3, glob
+db_path, period = sys.argv[1], sys.argv[2]
+now_ms = int(time.time() * 1000)
+hours = 24 if period == "24h" else (24 * 30 if period == "30d" else 24 * 7)
+since_ms = now_ms - hours * 3600 * 1000
+bucket_ms = 3600 * 1000 if period == "24h" else 86400 * 1000
+
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+custom_prices = {}
+try:
+    for r in con.execute("SELECT model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m FROM model_pricing"):
+        custom_prices[r[0]] = {"map_to": r[1], "in": r[2], "out": r[3], "cr": r[4], "cw": r[5]}
+except Exception:
+    pass
+
+default_rates = {
+    "opus": (15.0, 75.0, 1.5, 18.75),
+    "sonnet": (3.0, 15.0, 0.3, 3.75),
+    "haiku": (0.8, 4.0, 0.08, 1.0),
+    "gpt-5": (2.0, 8.0, 0.2, 2.0),
+    "codex": (2.0, 8.0, 0.2, 2.0),
+    "gemini": (1.25, 5.0, 0.125, 1.25),
+    "flash": (0.3, 1.2, 0.03, 0.3),
+    "antigravity": (1.25, 5.0, 0.125, 1.25),
+}
+
+def rate_for(model, provider):
+    m = (model or "").lower()
+    if model in custom_prices:
+        cp = custom_prices[model]
+        if cp["map_to"] and cp["map_to"] in custom_prices:
+            cp = custom_prices[cp["map_to"]]
+        return (cp["in"], cp["out"], cp["cr"] if cp["cr"] >= 0 else cp["in"] * 0.1, cp["cw"] if cp["cw"] >= 0 else cp["in"] * 1.25), True
+    for k, v in default_rates.items():
+        if k in m or k in (provider or "").lower():
+            return v, True
+    return (2.0, 8.0, 0.2, 2.0), False
+
+runs = con.execute("""
+    SELECT r.id, r.workspace, r.created_at, r.input_tokens, r.output_tokens, r.cost_micros,
+           COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
+           COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown'),
+           COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
+           r.resume_at, r.rate_limit_msg
+    FROM runs r WHERE r.created_at >= ?
+""", (since_ms,)).fetchall()
+con.close()
+
+buckets = {}
+by_provider = {}
+by_model = {}
+unpriced = []
+tot_in, tot_out, tot_cr, tot_cw, tot_reason = 0, 0, 0, 0, 0
+tot_cost, tot_cache_savings = 0.0, 0.0
+rate_limited_providers = {}
+
+for r in runs:
+    rid, ws, created, inp, outp, cmicros, cr, cw, reas, prov, model, res_at, rl_msg = r
+    if res_at and res_at > now_ms:
+        rate_limited_providers[prov] = {"resets_at": res_at, "message": rl_msg}
+    rates, known = rate_for(model, prov)
+    if not known and (inp + outp) > 0 and model and model not in unpriced:
+        unpriced.append(model)
+    calc_cost = (inp * rates[0] + outp * rates[1] + cr * rates[2] + cw * rates[3]) / 1_000_000.0
+    cost = (cmicros / 1_000_000.0) if cmicros > 0 else calc_cost
+    savings = (cr * max(0.0, rates[0] - rates[2])) / 1_000_000.0
+    tot_in += inp; tot_out += outp; tot_cr += cr; tot_cw += cw; tot_reason += reas
+    tot_cost += cost; tot_cache_savings += savings
+    bkey = (created // bucket_ms) * bucket_ms
+    b = buckets.setdefault(bkey, {"ts": bkey, "cost": 0.0, "tokens": 0, "by_provider": {}})
+    b["cost"] += cost
+    b["tokens"] += inp + outp + cr + cw
+    b["by_provider"][prov] = b["by_provider"].get(prov, 0.0) + cost
+    bp = by_provider.setdefault(prov, {"provider": prov, "cost": 0.0, "tokens": 0, "runs": 0, "input": 0, "output": 0, "cache_read": 0})
+    bp["cost"] += cost; bp["tokens"] += inp + outp + cr + cw; bp["runs"] += 1
+    bp["input"] += inp; bp["output"] += outp; bp["cache_read"] += cr
+    mk = model or prov or "default"
+    bm = by_model.setdefault(mk, {"model": mk, "provider": prov, "cost": 0.0, "input": 0, "output": 0, "cache_read": 0, "reasoning": 0, "runs": 0, "priced": known})
+    bm["cost"] += cost; bm["input"] += inp; bm["output"] += outp; bm["cache_read"] += cr; bm["reasoning"] += reas; bm["runs"] += 1
+
+# Synthesize 5h session & 7d weekly pacing windows per active provider from local session telemetry
+quotas = []
+home = os.path.expanduser("~")
+provider_probes = [
+    ("claude", "Claude Code", os.path.join(home, ".claude"), 5 * 3600 * 1000, 7 * 86400 * 1000, 2_500_000, 18_000_000),
+    ("codex", "Codex", os.path.join(home, ".codex"), 5 * 3600 * 1000, 7 * 86400 * 1000, 3_000_000, 22_000_000),
+    ("antigravity", "Antigravity", os.path.join(home, ".gemini"), 5 * 3600 * 1000, 7 * 86400 * 1000, 3_000_000, 25_000_000),
+    ("opencode", "OpenCode", os.path.join(home, ".config", "opencode"), 5 * 3600 * 1000, 7 * 86400 * 1000, 2_000_000, 15_000_000),
+]
+for pid, label, cfg_dir, w5h, w7d, cap5, cap7 in provider_probes:
+    if not os.path.exists(cfg_dir) and pid not in by_provider:
+        continue
+    # Sum tokens from runs in last 5h and 7d
+    tok5 = sum((r[3] + r[4]) for r in runs if r[9] == pid and r[2] >= now_ms - w5h)
+    tok7 = sum((r[3] + r[4]) for r in runs if r[9] == pid and r[2] >= now_ms - w7d)
+    pct5 = min(100.0, round((tok5 / float(cap5)) * 100.0, 1))
+    pct7 = min(100.0, round((tok7 / float(cap7)) * 100.0, 1))
+    rl = rate_limited_providers.get(pid)
+    if rl:
+        pct5 = 100.0
+    # Compute even-pace position within rolling 5h & 7d windows
+    day_elapsed_pct = round(((now_ms % w5h) / float(w5h)) * 100.0, 1)
+    week_elapsed_pct = round(((now_ms % w7d) / float(w7d)) * 100.0, 1)
+    quotas.append({
+        "provider": pid,
+        "label": label,
+        "rate_limited": bool(rl),
+        "rate_limit_msg": rl["message"] if rl else "",
+        "windows": [
+            {
+                "name": "5h session",
+                "used_pct": pct5,
+                "pace_pct": day_elapsed_pct,
+                "ahead_of_pace": pct5 > day_elapsed_pct + 8.0,
+                "resets_at": rl["resets_at"] if rl else ((now_ms // w5h + 1) * w5h),
+                "tokens": tok5,
+            },
+            {
+                "name": "7d weekly",
+                "used_pct": pct7,
+                "pace_pct": week_elapsed_pct,
+                "ahead_of_pace": pct7 > week_elapsed_pct + 8.0,
+                "resets_at": ((now_ms // w7d + 1) * w7d),
+                "tokens": tok7,
+            },
+        ],
+    })
+
+cache_hit_pct = round((tot_cr / float(max(1, tot_in + tot_cr))) * 100.0, 1) if (tot_in + tot_cr) > 0 else 0.0
+print(json.dumps({
+    "ok": True,
+    "period": period,
+    "totals": {
+        "cost_usd": round(tot_cost, 4),
+        "cache_savings_usd": round(tot_cache_savings, 4),
+        "cache_hit_pct": cache_hit_pct,
+        "input_tokens": tot_in,
+        "output_tokens": tot_out,
+        "cache_read_tokens": tot_cr,
+        "cache_write_tokens": tot_cw,
+        "reasoning_tokens": tot_reason,
+        "runs": len(runs),
+    },
+    "series": [buckets[k] for k in sorted(buckets.keys())],
+    "by_provider": sorted(by_provider.values(), key=lambda x: -x["cost"]),
+    "by_model": sorted(by_model.values(), key=lambda x: -x["cost"]),
+    "unpriced_models": unpriced,
+    "quotas": quotas,
+    "custom_prices": [{"model_id": k, **v} for k, v in custom_prices.items()],
+}))
+`
+    argv: [5]str = [py, "-c", script, db_path, period]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"ok":false}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"ok":false}` }
+    try http.json(response, 200, body)
+  }
+}
+
+fn api_usage_pricing_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<ModelPricingRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    if strings.trim(req.model_id).len == 0 {
+      try send_api_error(response, 400, "model_id required")
+      return
+    }
+    now := unix_ms()
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO model_pricing(model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m, updated_at)
+       VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       ON CONFLICT(model_id) DO UPDATE SET
+         map_to=excluded.map_to, input_per_m=excluded.input_per_m, output_per_m=excluded.output_per_m,
+         cache_read_per_m=excluded.cache_read_per_m, cache_write_per_m=excluded.cache_write_per_m, updated_at=excluded.updated_at`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "save failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, strings.trim(req.model_id), req.map_to, req.input_per_m, req.output_per_m, req.cache_read_per_m, req.cache_write_per_m, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.model_id })
+  }
+}
+
+// ============================================================
+// MULTI-INSTANCE PROVIDERS, DYNAMIC MODELS & DISCOVERED MCPS
+// ============================================================
+
+struct ProviderInstanceRequest {
+  id: str,
+  driver: str,
+  display_name: str,
+  instance_label: str,
+  accent_color: str,
+  shadow_home: str,
+  cli_args: str,
+  env_json: str,
+  model: str,
+}
+
+fn api_provider_instances_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"instances":[`)
+    prep := sq_prepare(app.eng.db, "SELECT id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at FROM provider_instances ORDER BY created_at ASC") catch {
+      try http.json(response, 200, `{"instances":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, `{"id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
+      strings.push(&b, `,"driver":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
+      strings.push(&b, `,"display_name":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
+      strings.push(&b, `,"instance_label":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
+      strings.push(&b, `,"accent_color":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
+      strings.push(&b, `,"shadow_home":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
+      strings.push(&b, `,"cli_args":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `""`))
+      strings.push(&b, `,"env_json":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"{}"`))
+      strings.push(&b, `,"model":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `""`))
+      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 9)))
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+fn api_provider_instances_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<ProviderInstanceRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    now := unix_ms()
+    iid := if req.id.len > 0 { req.id } else { strings.format("{}-{}", req.driver, now % 10000) }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `INSERT INTO provider_instances(id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at)
+       VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       ON CONFLICT(id) DO UPDATE SET
+         driver=excluded.driver, display_name=excluded.display_name, instance_label=excluded.instance_label,
+         accent_color=excluded.accent_color, shadow_home=excluded.shadow_home, cli_args=excluded.cli_args,
+         env_json=excluded.env_json, model=excluded.model`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "save failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, iid, req.driver, req.display_name, req.instance_label, req.accent_color, req.shadow_home, req.cli_args, req.env_json, req.model, now) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
+  }
+}
+
+fn api_provider_instances_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    iid := try http.param(request, "id")
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(app.eng.db, "DELETE FROM provider_instances WHERE id = ?1") catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "err")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, iid) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
+  }
+}
+
+fn api_mcp_discovered(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
+  region {
+    py := process.find_executable("python3") catch ""
+    if py.len == 0 {
+      try http.json(response, 200, `{"servers":[]}`)
+      return
+    }
+    script := `
+import os, json
+home = os.path.expanduser("~")
+sources = [
+    ("Claude Code", os.path.join(home, ".claude.json")),
+    ("Claude Code", os.path.join(home, ".claude", "settings.json")),
+    ("Cursor", os.path.join(home, ".cursor", "mcp.json")),
+    ("OpenCode", os.path.join(home, ".config", "opencode", "opencode.json")),
+]
+found = []
+seen = set()
+for src_name, path in sources:
+    if not os.path.isfile(path): continue
+    try:
+        data = json.load(open(path))
+        servers = data.get("mcpServers") or data.get("mcp") or {}
+        if isinstance(servers, dict):
+            for name, cfg in servers.items():
+                if not isinstance(cfg, dict): continue
+                key = (src_name, name)
+                if key in seen: continue
+                seen.add(key)
+                found.append({
+                    "source": src_name,
+                    "name": name,
+                    "command": cfg.get("command", ""),
+                    "args": " ".join(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else str(cfg.get("args", "")),
+                    "endpoint": cfg.get("url", ""),
+                    "transport": cfg.get("type", "stdio" if cfg.get("command") else "http"),
+                })
+    except Exception:
+        pass
+print(json.dumps({"servers": found[:64]}))
+`
+    argv: [3]str = [py, "-c", script]
+    cap := run_lab_cmd(py, argv[..], ".") catch {
+      try http.json(response, 200, `{"servers":[]}`)
+      return
+    }
+    body := strings.trim(cap.output)
+    if body.len == 0 { body = `{"servers":[]}` }
+    try http.json(response, 200, body)
+  }
+}
+
+// ============================================================
+// RICH SCHEDULES (EDIT, RUN NOW, DELIVERIES, PER-TASK WEBHOOKS)
+// ============================================================
+
+struct ScheduleUpdateRequest {
+  name: str,
+  workspace: str,
+  workflow: str,
+  provider: str,
+  model: str,
+  prompt: str,
+  cwd: str,
+  interval_mins: i64,
+  schedule_type: str, // "interval" | "daily_time" | "once" | "webhook"
+  weekdays: str,
+  run_at: str,
+  gate_script: str,
+  thread_mode: str,
+  target_run_id: str,
+  workspace_mode: str,
+  webhook_secret: str,
+  webhook_filter: str,
+  coalesce_secs: i64,
+}
+
+fn api_schedules_update(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    req := json.unmarshal_bytes<ScheduleUpdateRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    mins := if req.interval_mins > 0 { req.interval_mins } else { 60 }
+    stype := if req.schedule_type.len > 0 { req.schedule_type } else { "interval" }
+    tmode := if req.thread_mode.len > 0 { req.thread_mode } else { "new" }
+    wmode := if req.workspace_mode.len > 0 { req.workspace_mode } else { "checkout" }
+    wf := if req.workflow.len > 0 { req.workflow } else { "quick" }
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(
+      app.eng.db,
+      `UPDATE schedules SET
+         name=?1, workspace=?2, workflow=?3, provider=?4, model=?5, prompt=?6, cwd=?7,
+         interval_mins=?8, schedule_type=?9, weekdays=?10, run_at=?11, gate_script=?12,
+         thread_mode=?13, target_run_id=?14, workspace_mode=?15, webhook_secret=?16,
+         webhook_filter=?17, coalesce_secs=?18
+       WHERE id=?19`,
+    ) catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "schedule update failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, id) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  }
+}
+
+fn api_schedules_deliveries(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    id := try http.param(request, "id")
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"deliveries":[`)
+    prep := sq_prepare(app.eng.db, "SELECT id, status, signature_ok, payload_preview, rendered_prompt, run_id, created_at FROM schedule_deliveries WHERE schedule_id = ?1 ORDER BY created_at DESC LIMIT 30") catch {
+      try http.json(response, 200, `{"deliveries":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, id) catch {}
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, strings.format(`{{"id":{},"status":`, sqlite.integer(&stmt, 0)))
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `"ok"`))
+      strings.push(&b, strings.format(`,"signature_ok":{},`, if sqlite.integer(&stmt, 2) != 0 { "true" } else { "false" }))
+      strings.push(&b, `"payload_preview":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
+      strings.push(&b, `,"rendered_prompt":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
+      strings.push(&b, `,"run_id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
+      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 6)))
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+// ============================================================
+// WORKFLOW "NEEDS YOU" DECISION QUEUE
+// ============================================================
+
+struct WorkflowQuestionAnswerRequest {
+  choice: str,
+  reason: str,
+}
+
+fn api_workflow_questions_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    sync.lock(&app.eng.lock)
+    defer sync.unlock(&app.eng.lock)
+    b := strings.make_builder(512)
+    strings.push(&b, `{"questions":[`)
+    prep := sq_prepare(app.eng.db, "SELECT id, run_id, workflow_name, kind, title, body, choices_json, status, answer_choice, answer_reason, created_at FROM workflow_questions ORDER BY created_at DESC LIMIT 64") catch {
+      try http.json(response, 200, `{"questions":[]}`)
+      return
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    first := true
+    for (sqlite.next(&stmt) catch false) {
+      if !first { strings.push(&b, ",") }
+      first = false
+      strings.push(&b, `{"id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
+      strings.push(&b, `,"run_id":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
+      strings.push(&b, `,"workflow_name":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
+      strings.push(&b, `,"kind":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
+      strings.push(&b, `,"title":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
+      strings.push(&b, `,"body":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
+      strings.push(&b, `,"choices_json":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `"[]"`))
+      strings.push(&b, `,"status":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"pending"`))
+      strings.push(&b, `,"answer_choice":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `""`))
+      strings.push(&b, `,"answer_reason":`)
+      strings.push(&b, marshal_json_str(sq_text(&stmt, 9), `""`))
+      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 10)))
+    }
+    strings.push(&b, `]}`)
+    try http.json(response, 200, strings.text(&b))
+  }
+}
+
+fn api_workflow_question_answer(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    qid := try http.param(request, "id")
+    req := json.unmarshal_bytes<WorkflowQuestionAnswerRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    now := unix_ms()
+    sync.lock(&app.eng.lock)
+    prep := sq_prepare(app.eng.db, "UPDATE workflow_questions SET status = 'answered', answer_choice = ?1, answer_reason = ?2, answered_at = ?3 WHERE id = ?4") catch {
+      sync.unlock(&app.eng.lock)
+      try send_api_error(response, 500, "answer failed")
+      return
+    }
+    stmt := prep.statement
+    sqlite.run(&stmt, req.choice, req.reason, now, qid) catch {}
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: qid })
+  }
+}

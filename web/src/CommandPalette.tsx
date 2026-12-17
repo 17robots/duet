@@ -160,6 +160,18 @@ export interface CommandPaletteProps {
   onTuckOtherColumns?: () => void;
   onOpenBroadcast?: () => void;
   onOpenSchedules?: () => void;
+  onOpenUsageDashboard?: () => void;
+  onOpenPrInbox?: () => void;
+  onOpenIssues?: () => void;
+  onOpenDevices?: () => void;
+  onOpenThemeEditor?: () => void;
+  onOpenDiagnostics?: () => void;
+  onOpenSecrets?: () => void;
+  onOpenArchiveVault?: () => void;
+  onOpenGuestShare?: () => void;
+  onCloneRepo?: () => void;
+  onOpenRecentSwitcher?: () => void;
+  onOpenWelcome?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -384,7 +396,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       {
         id: "act-overview",
         group: "Actions",
-        title: "Toggle Niri Overview",
+        title: "Toggle Workspace Overview",
         sub: "Zoom out to inspect all workspaces and live columns",
         shortcut: "Alt+O",
         run: () => {
@@ -516,6 +528,174 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onOpenConnect?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenUsageDashboard
+        ? [
+            {
+              id: "act-usage-dashboard",
+              group: "Actions",
+              title: "Usage & Rate-Limits Dashboard",
+              sub: "Live 5h/7d quotas with even-pace markers, cache economics, charts & custom model pricing",
+              run: () => {
+                props.onClose();
+                props.onOpenUsageDashboard?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenPrInbox
+        ? [
+            {
+              id: "act-pr-inbox",
+              group: "Actions",
+              title: "Pull Requests Inbox (All Projects)",
+              sub: "Search, filter, saved views, stacked PRs, formal reviews & speed actions",
+              run: () => {
+                props.onClose();
+                props.onOpenPrInbox?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenIssues
+        ? [
+            {
+              id: "act-issues-browser",
+              group: "Actions",
+              title: "Issues Browser & Tracker",
+              sub: "Browse, filter, comment, edit labels/assignees & link issues to threads",
+              run: () => {
+                props.onClose();
+                props.onOpenIssues?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenDevices
+        ? [
+            {
+              id: "act-device-hub",
+              group: "Actions",
+              title: "Mobile Device Hub (Emulators & ADB)",
+              sub: "Live interactive Android/mobile stream, 3D frame, deep links, dark mode & logcat",
+              run: () => {
+                props.onClose();
+                props.onOpenDevices?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenThemeEditor
+        ? [
+            {
+              id: "act-theme-studio",
+              group: "Actions",
+              title: "Visual Theme Studio & Typography",
+              sub: "System Light/Dark sync, 2-color generator, live eyedropper, VS Code JSON import & local fonts",
+              run: () => {
+                props.onClose();
+                props.onOpenThemeEditor?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenDiagnostics
+        ? [
+            {
+              id: "act-diagnostics",
+              group: "Actions",
+              title: "Diagnostics & System Resource Monitor",
+              sub: "Live process tree (CPU/RAM/IO), SQLite VACUUM, worktree cleanup & CLI PATH installer",
+              run: () => {
+                props.onClose();
+                props.onOpenDiagnostics?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenSecrets
+        ? [
+            {
+              id: "act-secrets-vault",
+              group: "Actions",
+              title: "Secrets Vault & 1Password (op://)",
+              sub: "Manage 0600 write-only secrets and test 1Password secret resolution",
+              run: () => {
+                props.onClose();
+                props.onOpenSecrets?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenArchiveVault
+        ? [
+            {
+              id: "act-archive-vault",
+              group: "Actions",
+              title: "Archive Vault (Cold Storage)",
+              sub: "Search, unarchive, or permanently delete archived threads",
+              run: () => {
+                props.onClose();
+                props.onOpenArchiveVault?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenGuestShare
+        ? [
+            {
+              id: "act-guest-share",
+              group: "Actions",
+              title: "Share Focused Thread with Guest…",
+              sub: "Create a live read/moderated-reply link for a teammate",
+              run: () => {
+                props.onClose();
+                props.onOpenGuestShare?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onCloneRepo
+        ? [
+            {
+              id: "act-clone-repo",
+              group: "Actions",
+              title: "Clone Git Repository…",
+              sub: "Clone a remote repo with submodules and register it as a workspace",
+              run: () => {
+                props.onClose();
+                props.onCloneRepo?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenRecentSwitcher
+        ? [
+            {
+              id: "act-recent-mru",
+              group: "Actions",
+              title: "Recent Threads Switcher (MRU)",
+              sub: "Quickly jump between recently visited threads",
+              run: () => {
+                props.onClose();
+                props.onOpenRecentSwitcher?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onOpenWelcome
+        ? [
+            {
+              id: "act-welcome-wizard",
+              group: "Actions",
+              title: "Welcome & Onboarding Wizard",
+              sub: "Discover agent CLIs, add or clone projects, and import threads",
+              run: () => {
+                props.onClose();
+                props.onOpenWelcome?.();
               },
             },
           ]
@@ -687,7 +867,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               id: "act-reset-width",
               group: "Actions",
               title: "Reset Focused Column Custom Width",
-              sub: "Snap focused column back to its preset Niri width",
+              sub: "Snap focused column back to its preset width",
               run: () => {
                 props.onClose();
                 props.onResetColumnWidth?.();
@@ -715,7 +895,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               id: "act-shortcuts-cheatsheet",
               group: "Actions",
               title: "Show Keyboard Shortcuts Cheatsheet",
-              sub: "Quick 3-column reference of all live Niri & thread chords",
+              sub: "Quick 3-column reference of all live workspace & thread chords",
               shortcut: "Alt+/",
               run: () => {
                 props.onClose();

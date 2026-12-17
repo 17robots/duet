@@ -29,6 +29,16 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authAssetUrl, duetApi } from "./api";
 import { isHorizontalSwipeLocked, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
+import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
+import {
+  cycleTtsSpeed,
+  getTtsState,
+  speakMessage,
+  stopTts,
+  subscribeTts,
+  toggleTtsSkipCode,
+  type MobileTtsState,
+} from "./tts";
 import {
   type PrReference,
   extractPrReferences,
@@ -120,6 +130,14 @@ interface ThreadScreenProps {
   onNewChat: () => void;
   onOpenTools: () => void;
   onOpenDiff?: () => void;
+  onOpenUsage?: () => void;
+  onSnoozeRun?: (runId: string, durationMins: number) => void | Promise<void>;
+  onWakeRun?: (runId: string) => void | Promise<void>;
+  onVaultArchiveRun?: (runId: string) => void | Promise<void>;
+  onRegenerateTitle?: (runId: string) => void | Promise<void>;
+  onToggleUnread?: (runId: string) => void;
+  isUnread?: boolean;
+  onOpenGuestShare?: (runId: string, title: string) => void;
   onBack: () => void;
   onOptimisticSteer?: (runId: string, prompt: string, provider?: string) => string;
   onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
@@ -426,6 +444,7 @@ interface HtmlRenderCardItem {
 }
 
 interface TurnRowProps {
+  runId: string;
   step: StepRecord;
   fallbackPrompt: string;
   acts: EventRecord[];
@@ -434,10 +453,14 @@ interface TurnRowProps {
   expanded: boolean;
   copiedUser: boolean;
   copiedAssistant: boolean;
+  speakingAssistant: boolean;
+  ttsSupported: boolean;
   hasNextWaiting: boolean;
   host: PairedHost;
   onToggleExpand: (stepId: string) => void;
   onCopy: (key: string, text: string) => void;
+  onSpeak: (stepId: string, text: string) => void;
+  onImplementPlan: (planContent: string) => void;
   onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
   onRetry: (stepId: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
@@ -447,6 +470,7 @@ interface TurnRowProps {
 }
 
 const TurnRow = memo(function TurnRow({
+  runId,
   step,
   fallbackPrompt,
   acts,
@@ -455,10 +479,14 @@ const TurnRow = memo(function TurnRow({
   expanded,
   copiedUser,
   copiedAssistant,
+  speakingAssistant,
+  ttsSupported,
   hasNextWaiting,
   host,
   onToggleExpand,
   onCopy,
+  onSpeak,
+  onImplementPlan,
   onApprove,
   onRetry,
   onOpenFile,
@@ -470,6 +498,10 @@ const TurnRow = memo(function TurnRow({
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
   const rawPrompt = !step.prompt?.trim() ? fallbackPrompt : step.prompt || "";
   const parsedUser = useMemo(() => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)), [isCompact, rawPrompt]);
+  const extractedPlan = useMemo(
+    () => (step.output && !isCompact ? extractProposedPlan(step.output) : null),
+    [step.output, isCompact],
+  );
   const stepRunning = step.status === "running";
   const dur = formatDuration(step.started_at, step.finished_at);
 
@@ -700,16 +732,67 @@ const TurnRow = memo(function TurnRow({
         </View>
       )}
 
-      {/* Assistant Prose (borderless, calm) */}
+      {/* Assistant Prose + Structured Proposed Plan Card + Copy / Read-Aloud */}
       {step.output ? (
         <View style={styles.assistantWrap}>
-          <MarkdownView
-            text={step.output}
-            host={host}
-            onOpenFile={onOpenFile}
-            onPreviewImage={onPreviewImage}
-          />
+          {extractedPlan ? (
+            <>
+              {extractedPlan.before ? (
+                <MarkdownView
+                  text={extractedPlan.before}
+                  host={host}
+                  onOpenFile={onOpenFile}
+                  onPreviewImage={onPreviewImage}
+                />
+              ) : null}
+              <ProposedPlanCard
+                plan={extractedPlan}
+                host={host}
+                runId={runId}
+                onImplement={onImplementPlan}
+                onOpenFile={onOpenFile}
+                onPreviewImage={onPreviewImage}
+              />
+              {extractedPlan.after ? (
+                <MarkdownView
+                  text={extractedPlan.after}
+                  host={host}
+                  onOpenFile={onOpenFile}
+                  onPreviewImage={onPreviewImage}
+                />
+              ) : null}
+            </>
+          ) : (
+            <MarkdownView
+              text={step.output}
+              host={host}
+              onOpenFile={onOpenFile}
+              onPreviewImage={onPreviewImage}
+            />
+          )}
           <View style={styles.msgCopyRow}>
+            {ttsSupported && (
+              <Pressable
+                hitSlop={8}
+                style={[
+                  styles.copyChipBtn,
+                  {
+                    borderColor: speakingAssistant ? theme.accent : theme.border,
+                    backgroundColor: speakingAssistant ? theme.accentBg : "transparent",
+                  },
+                ]}
+                onPress={() => onSpeak(step.step_id, step.output)}
+              >
+                <Text
+                  style={[
+                    styles.copyChipTxt,
+                    { color: speakingAssistant ? theme.accent : theme.textMuted },
+                  ]}
+                >
+                  {speakingAssistant ? "■ Stop" : "🔊 Listen"}
+                </Text>
+              </Pressable>
+            )}
             <Pressable
               hitSlop={8}
               style={[styles.copyChipBtn, { borderColor: theme.border }]}
@@ -1005,6 +1088,14 @@ export function ThreadScreen({
   onNewChat,
   onOpenTools,
   onOpenDiff,
+  onOpenUsage,
+  onSnoozeRun,
+  onWakeRun,
+  onVaultArchiveRun,
+  onRegenerateTitle,
+  onToggleUnread,
+  isUnread = false,
+  onOpenGuestShare,
   onBack,
   onOptimisticSteer,
   onRollbackOptimisticSteer,
@@ -1057,7 +1148,79 @@ export function ThreadScreen({
   const [childSteerBusy, setChildSteerBusy] = useState<string>("");
   const [loopBusy, setLoopBusy] = useState(false);
   const [loopMax, setLoopMax] = useState<number>(detail?.run.verify_loop_max ?? 0);
+  const [tts, setTts] = useState<MobileTtsState>(() => getTtsState());
+  const [suggestedPrompt, setSuggestedPrompt] = useState("");
+  const lastSuggestKeyRef = useRef("");
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+
+  useEffect(() => {
+    const unsub = subscribeTts(setTts);
+    return () => {
+      unsub();
+      stopTts();
+    };
+  }, []);
+
+  const handleSpeakTurn = useCallback((stepId: string, text: string) => {
+    void Haptics.selectionAsync();
+    speakMessage(stepId, text);
+  }, []);
+
+  const handleImplementPlan = useCallback(
+    async (planContent: string) => {
+      const targetRunId = detail?.run.id;
+      if (!targetRunId) return;
+      const note = `Implement the proposed plan step-by-step and verify all checks/tests pass.`;
+      const tempId = onOptimisticSteer?.(targetRunId, note, selectedProvider || defaultProvider) ?? "";
+      try {
+        await duetApi.steerRun(host, targetRunId, {
+          note,
+          provider: selectedProvider || defaultProvider || "",
+        });
+        onRefresh();
+      } catch (e) {
+        if (tempId) onRollbackOptimisticSteer?.(targetRunId, tempId);
+        setActionErr(e instanceof Error ? e.message : "Could not implement plan");
+      }
+      void planContent;
+    },
+    [detail?.run.id, host, selectedProvider, defaultProvider, onOptimisticSteer, onRollbackOptimisticSteer, onRefresh],
+  );
+
+  // Predictive next-prompt suggestion when idle after a completed turn
+  useEffect(() => {
+    const r = detail?.run;
+    const steps = detail?.steps ?? [];
+    if (!r || steps.length === 0) {
+      setSuggestedPrompt("");
+      return;
+    }
+    const busyNow = r.status === "running" || r.status === "pending" || r.status === "waiting_approval";
+    if (busyNow) {
+      setSuggestedPrompt("");
+      return;
+    }
+    const lastStep = steps[steps.length - 1];
+    if (!lastStep?.output?.trim()) return;
+    const key = `${r.id}:${lastStep.step_id}:${lastStep.finished_at || 0}`;
+    if (lastSuggestKeyRef.current === key) return;
+    lastSuggestKeyRef.current = key;
+    let alive = true;
+    const timer = setTimeout(() => {
+      void duetApi
+        .suggestPrompt(host, r.id)
+        .then((res) => {
+          if (alive && res?.suggestion?.trim()) {
+            setSuggestedPrompt(res.suggestion.trim());
+          }
+        })
+        .catch(() => {});
+    }, 500);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [host, detail?.run.id, detail?.run.status, detail?.steps.length]);
   const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
   const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const prevReplyRef = useRef("");
@@ -1128,9 +1291,9 @@ export function ThreadScreen({
       ? "Home"
       : `/${draftWorkspace}`;
 
-  // 2D Niri header gesture:
+  // 2D workspace header gesture:
   // - Swipe Left/Right -> glide across columns in current workspace
-  // - Swipe Up/Down -> step up/down between workspaces (long pull down -> Niri Overview)
+  // - Swipe Up/Down -> step up/down between workspaces (long pull down -> Workspace Overview)
   const onGlideRef = useRef(onGlideColumn);
   onGlideRef.current = onGlideColumn;
   const onGlideWsRef = useRef(onGlideWorkspace);
@@ -1201,7 +1364,7 @@ export function ThreadScreen({
     }),
   ).current;
 
-  // Right-edge vertical Niri Workspace Rail gesture (swipe up/down anytime with thumb)
+  // Right-edge vertical Workspace Rail gesture (swipe up/down anytime with thumb)
   const railPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
@@ -2187,13 +2350,13 @@ export function ThreadScreen({
         </View>
       </View>
 
-      {/* Niri Horizontal Workspace Column Strip (when workspace has active columns) */}
+      {/* Horizontal Workspace Column Strip (when workspace has active columns) */}
       {wsColumns.length > 1 && (
-        <View style={[styles.niriStripBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+        <View style={[styles.stripColBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.niriStripContent}
+            contentContainerStyle={styles.stripColContent}
           >
             {wsColumns.map((colRun) => {
               const active = run?.id === colRun.id;
@@ -2211,7 +2374,7 @@ export function ThreadScreen({
                 <Pressable
                   key={colRun.id}
                   style={[
-                    styles.niriColPill,
+                    styles.stripColPill,
                     { borderColor: active ? theme.accent : theme.border },
                     active && { backgroundColor: theme.accentBg },
                   ]}
@@ -2223,7 +2386,7 @@ export function ThreadScreen({
                   <View style={[styles.syncDot, { backgroundColor: colDot }]} />
                   <Text
                     style={[
-                      styles.niriColTxt,
+                      styles.stripColTxt,
                       { color: active ? theme.text : theme.textMuted },
                     ]}
                     numberOfLines={1}
@@ -2234,7 +2397,7 @@ export function ThreadScreen({
               );
             })}
             <Pressable
-              style={[styles.niriColAdd, { borderColor: theme.border }]}
+              style={[styles.stripColAdd, { borderColor: theme.border }]}
               onPress={() => {
                 void Haptics.selectionAsync();
                 onNewChat();
@@ -2487,6 +2650,7 @@ export function ThreadScreen({
                 return (
                   <TurnRow
                     key={step.step_id}
+                    runId={run.id}
                     step={step}
                     fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
                     acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
@@ -2495,10 +2659,14 @@ export function ThreadScreen({
                     expanded={Boolean(expandedSteps[step.step_id])}
                     copiedUser={copiedKey === `u:${step.step_id}`}
                     copiedAssistant={copiedKey === `a:${step.step_id}`}
+                    speakingAssistant={tts.speaking && tts.activeId === step.step_id}
+                    ttsSupported={tts.supported}
                     hasNextWaiting={Boolean(nextWaitingCol)}
                     host={host}
                     onToggleExpand={handleToggleExpandStep}
                     onCopy={copySnippet}
+                    onSpeak={handleSpeakTurn}
+                    onImplementPlan={(content) => void handleImplementPlan(content)}
                     onApprove={handleApprove}
                     onRetry={handleRetry}
                     onOpenFile={onOpenFile}
@@ -2903,7 +3071,7 @@ export function ThreadScreen({
       })()}
 
       {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
-      {/* Subtle Right-Edge Vertical Niri Workspace Rail (swipe up/down to change workspace, tap for Overview) */}
+      {/* Subtle Right-Edge Vertical Workspace Rail (swipe up/down to change workspace, tap for Overview) */}
       {workspaces.length > 1 && (
         <View style={styles.wsRailWrap} {...railPan.panHandlers}>
           {workspaces.map((ws) => {
@@ -2933,6 +3101,114 @@ export function ThreadScreen({
           },
         ]}
       >
+          {/* Read-Aloud TTS Mini-Player Bar */}
+          {tts.speaking && (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 7,
+                marginHorizontal: 12,
+                marginTop: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 9,
+                borderWidth: 1,
+                borderColor: theme.accentBorder,
+                backgroundColor: theme.accentBg,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.accent, flex: 1 }} numberOfLines={1}>
+                🔊 Reading {Math.min(tts.chunkIndex + 1, Math.max(1, tts.chunkCount))}/{Math.max(1, tts.chunkCount)}
+              </Text>
+              <Pressable
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: theme.bgCard,
+                }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  cycleTtsSpeed();
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.text }}>
+                  {tts.rate}×
+                </Text>
+              </Pressable>
+              <Pressable
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: theme.bgCard,
+                }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  toggleTtsSkipCode();
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textSoft }}>
+                  {tts.skipCode ? "Skip code" : "Read code"}
+                </Text>
+              </Pressable>
+              <Pressable
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: theme.err,
+                }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  stopTts();
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "700", color: "#fff" }}>Stop</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* Predictive Next-Prompt Suggestion Chip */}
+          {Boolean(run && suggestedPrompt && !reply.trim() && !recording) && (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                marginHorizontal: 12,
+                marginTop: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.accentBorder,
+                backgroundColor: theme.bgCard,
+              }}
+            >
+              <Pressable
+                style={{ flex: 1 }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setReply(suggestedPrompt);
+                  setSuggestedPrompt("");
+                  setTimeout(() => composerInputRef.current?.focus(), 60);
+                }}
+              >
+                <Text style={{ fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
+                  ✨ {suggestedPrompt}
+                </Text>
+              </Pressable>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setSuggestedPrompt("")}
+              >
+                <Text style={{ fontSize: 13, color: theme.textMuted, paddingHorizontal: 2 }}>×</Text>
+              </Pressable>
+            </View>
+          )}
+
           {queuedMsgs.length > 0 && (
             <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 4 }}>
               <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
@@ -3560,6 +3836,101 @@ export function ThreadScreen({
                 )}
               </View>
             )}
+            {run && onRegenerateTitle && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  void onRegenerateTitle(run.id);
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Regenerate Title ✨</Text>
+              </Pressable>
+            )}
+            {run && onToggleUnread && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  onToggleUnread(run.id);
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                  {isUnread ? "Mark Read" : "Mark Unread"}
+                </Text>
+              </Pressable>
+            )}
+            {run && (onSnoozeRun || onWakeRun) && (
+              <View style={[styles.sheetRow, { borderBottomColor: theme.border, flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }]}>
+                <Text style={[styles.sheetRowTxt, { color: theme.text, marginRight: "auto" }]}>
+                  {run.snoozed_until && run.snoozed_until > Date.now() ? "Snoozed" : "Snooze"}
+                </Text>
+                {run.snoozed_until && run.snoozed_until > Date.now() && onWakeRun ? (
+                  <Pressable
+                    style={[styles.blankWsChip, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}
+                    onPress={() => {
+                      setMenuOpen(false);
+                      void onWakeRun(run.id);
+                    }}
+                  >
+                    <Text style={[styles.blankWsTxt, { color: theme.accent }]}>Wake Now</Text>
+                  </Pressable>
+                ) : onSnoozeRun ? (
+                  <>
+                    {[
+                      { lbl: "30m", mins: 30 },
+                      { lbl: "2h", mins: 120 },
+                      { lbl: "Tomorrow", mins: 60 * 16 },
+                    ].map((s) => (
+                      <Pressable
+                        key={s.lbl}
+                        style={[styles.blankWsChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                        onPress={() => {
+                          setMenuOpen(false);
+                          void onSnoozeRun(run.id, s.mins);
+                        }}
+                      >
+                        <Text style={[styles.blankWsTxt, { color: theme.text }]}>{s.lbl}</Text>
+                      </Pressable>
+                    ))}
+                  </>
+                ) : null}
+              </View>
+            )}
+            {run && onOpenGuestShare && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  onOpenGuestShare(run.id, title);
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>Guest Share Link ›</Text>
+              </Pressable>
+            )}
+            {onOpenUsage && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  onOpenUsage();
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Usage &amp; Quotas ›</Text>
+              </Pressable>
+            )}
+            {run && onVaultArchiveRun && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  void onVaultArchiveRun(run.id);
+                  onBack();
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.warn }]}>Move to Archive Vault</Text>
+              </Pressable>
+            )}
             {run && (
               <Pressable
                 style={[styles.sheetRow, { borderBottomColor: theme.border }]}
@@ -4144,16 +4515,16 @@ const styles = StyleSheet.create({
   },
   blankIssueKey: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "700" },
   blankIssueTxt: { flex: 1, fontSize: 13, fontWeight: "500" },
-  niriStripBar: {
+  stripColBar: {
     borderBottomWidth: StyleSheet.hairlineWidth,
     paddingVertical: 6,
   },
-  niriStripContent: {
+  stripColContent: {
     paddingHorizontal: 12,
     gap: 6,
     alignItems: "center",
   },
-  niriColPill: {
+  stripColPill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
@@ -4163,8 +4534,8 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: StyleSheet.hairlineWidth,
   },
-  niriColTxt: { fontSize: 11, fontWeight: "500" },
-  niriColAdd: {
+  stripColTxt: { fontSize: 11, fontWeight: "500" },
+  stripColAdd: {
     width: 24,
     height: 22,
     borderRadius: 7,

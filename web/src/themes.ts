@@ -1,3 +1,6 @@
+import type { ColumnWidthPreset } from "./types";
+import { setLocale, setScreenReaderMode, setTimeFormat } from "./i18n";
+
 export type ThemeId =
   | "codex"
   | "obsidian"
@@ -10,6 +13,7 @@ export type ThemeId =
 export type AccentId = "default" | "sky" | "violet" | "emerald" | "amber" | "rose";
 export type MotionPref = "smooth" | "reduced";
 export type FontScale = "compact" | "default" | "comfortable";
+export type AppearanceMode = "system" | "dark" | "light";
 
 export interface ThemeDef {
   id: ThemeId;
@@ -80,8 +84,6 @@ export const ACCENTS: Array<{ id: AccentId; label: string; color: string }> = [
   { id: "rose", label: "Rose", color: "#fb7185" },
 ];
 
-import type { ColumnWidthPreset } from "./types";
-
 export type CenterFocusedMode = "always" | "on-overflow" | "never";
 export type ColumnGapsMode = "none" | "compact" | "default";
 
@@ -114,9 +116,118 @@ export interface AppearancePrefs {
   columnGaps: ColumnGapsMode;
   readingWidth: ReadingWidthMode;
   autoParkHours: AutoParkHours;
+
+  // Extended visual studio, typography, composer, triage, localization & guard prefs
+  appearanceMode?: AppearanceMode;
+  customThemeVars?: Record<string, string>;
+  customCss?: string;
+  uiFont?: string;
+  uiFontSize?: number;
+  composerFont?: string;
+  composerFontSize?: number;
+  codeFont?: string;
+  codeFontSize?: number;
+  terminalFont?: string;
+  terminalFontSize?: number;
+  contrast?: number;
+  glassOpacity?: number;
+  fontSmoothing?: boolean;
+  sendShortcut?: "enter" | "mod-enter";
+  followUpMode?: "queue" | "steer";
+  toolVisibility?: "all" | "hide_ok" | "zen";
+  notificationMode?: "off" | "notifications" | "sound" | "both";
+  inAppNotifications?: boolean;
+  openAtLastMessage?: boolean;
+  renderMath?: boolean;
+  suggestNextPrompt?: boolean;
+  confirmDeleteThread?: boolean;
+  confirmSettleThread?: boolean;
+  confirmCloseTerminal?: boolean;
+  confirmUnpinThread?: boolean;
+  quitGuard?: "direct" | "hold" | "double";
+  locale?: string;
+  timeFormat?: "locale" | "12h" | "24h";
+  screenReaderMode?: "off" | "basic" | "all";
+  powerProfile?: "balanced" | "performance" | "battery";
+  autoSettleDays?: number;
+  autoSettleKeepPrs?: boolean;
+  autoSettleOnMerge?: boolean;
+  stripAgentCreditsOnMerge?: boolean;
+  sidebarMode?: "inbox" | "projects";
+  sidebarTokens?: string[];
 }
 
+export type UiPrefs = AppearancePrefs;
+
 const STORAGE_KEY = "duet.appearance.v1";
+
+function clampNum(val: unknown, min: number, max: number): number | undefined {
+  if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+  return Math.min(max, Math.max(min, val));
+}
+
+function sanitizeCustomVars(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      typeof k === "string" &&
+      /^--[a-zA-Z0-9_-]{1,64}$/.test(k) &&
+      typeof v === "string" &&
+      v.trim().length > 0 &&
+      v.length <= 160 &&
+      !/[;{}<>]/.test(v)
+    ) {
+      out[k] = v.trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Strips remote @import rules, remote http(s):// / protocol-relative url(...) calls, and legacy expression() rules. */
+export function sanitizeCustomCss(raw: string): { css: string; strippedCount: number } {
+  if (!raw) return { css: "", strippedCount: 0 };
+  let strippedCount = 0;
+  let css = raw.replace(/@import\b[^;]*;?/gi, () => {
+    strippedCount++;
+    return "/* blocked @import */";
+  });
+  css = css.replace(
+    /url\(\s*(['"]?)\s*(?:https?:|\/\/|ftp:|file:|javascript:|data:text\/html)[^)]*\1\s*\)/gi,
+    () => {
+      strippedCount++;
+      return "none";
+    },
+  );
+  css = css.replace(/expression\s*\([^)]*\)/gi, () => {
+    strippedCount++;
+    return "none";
+  });
+  return { css, strippedCount };
+}
+
+function hexLuminance(hex: string): number | null {
+  const clean = hex.trim().replace(/^#/, "");
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (clean.length === 3 && /^[0-9a-f]{3}$/i.test(clean)) {
+    r = parseInt(clean[0] + clean[0], 16);
+    g = parseInt(clean[1] + clean[1], 16);
+    b = parseInt(clean[2] + clean[2], 16);
+  } else if (clean.length === 6 && /^[0-9a-f]{6}$/i.test(clean)) {
+    r = parseInt(clean.slice(0, 2), 16);
+    g = parseInt(clean.slice(2, 4), 16);
+    b = parseInt(clean.slice(4, 6), 16);
+  } else {
+    return null;
+  }
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
 
 export function loadAppearance(): AppearancePrefs {
   try {
@@ -165,7 +276,8 @@ export function loadAppearance(): AppearancePrefs {
         parsed.autoParkHours === 6 || parsed.autoParkHours === 24 || parsed.autoParkHours === 72
           ? parsed.autoParkHours
           : 0;
-      return {
+
+      const out: AppearancePrefs = {
         theme: validTheme,
         accent: validAccent,
         motion: validMotion,
@@ -178,6 +290,125 @@ export function loadAppearance(): AppearancePrefs {
         readingWidth: validReading,
         autoParkHours: validAutoPark,
       };
+
+      if (
+        parsed.appearanceMode === "system" ||
+        parsed.appearanceMode === "dark" ||
+        parsed.appearanceMode === "light"
+      ) {
+        out.appearanceMode = parsed.appearanceMode;
+      }
+      const customVars = sanitizeCustomVars(parsed.customThemeVars);
+      if (customVars) out.customThemeVars = customVars;
+      if (typeof parsed.customCss === "string") out.customCss = parsed.customCss;
+      if (typeof parsed.uiFont === "string") out.uiFont = parsed.uiFont;
+      const uiFontSize = clampNum(parsed.uiFontSize, 12, 19);
+      if (uiFontSize !== undefined) out.uiFontSize = uiFontSize;
+      if (typeof parsed.composerFont === "string") out.composerFont = parsed.composerFont;
+      const composerFontSize = clampNum(parsed.composerFontSize, 12, 19);
+      if (composerFontSize !== undefined) out.composerFontSize = composerFontSize;
+      if (typeof parsed.codeFont === "string") out.codeFont = parsed.codeFont;
+      const codeFontSize = clampNum(parsed.codeFontSize, 11, 18);
+      if (codeFontSize !== undefined) out.codeFontSize = codeFontSize;
+      if (typeof parsed.terminalFont === "string") out.terminalFont = parsed.terminalFont;
+      const terminalFontSize = clampNum(parsed.terminalFontSize, 11, 18);
+      if (terminalFontSize !== undefined) out.terminalFontSize = terminalFontSize;
+      const contrast = clampNum(parsed.contrast, 75, 135);
+      if (contrast !== undefined) out.contrast = contrast;
+      const glassOpacity = clampNum(parsed.glassOpacity, 30, 100);
+      if (glassOpacity !== undefined) out.glassOpacity = glassOpacity;
+      if (typeof parsed.fontSmoothing === "boolean") out.fontSmoothing = parsed.fontSmoothing;
+      if (parsed.sendShortcut === "enter" || parsed.sendShortcut === "mod-enter") {
+        out.sendShortcut = parsed.sendShortcut;
+      }
+      if (parsed.followUpMode === "queue" || parsed.followUpMode === "steer") {
+        out.followUpMode = parsed.followUpMode;
+      }
+      if (
+        parsed.toolVisibility === "all" ||
+        parsed.toolVisibility === "hide_ok" ||
+        parsed.toolVisibility === "zen"
+      ) {
+        out.toolVisibility = parsed.toolVisibility;
+      }
+      if (
+        parsed.notificationMode === "off" ||
+        parsed.notificationMode === "notifications" ||
+        parsed.notificationMode === "sound" ||
+        parsed.notificationMode === "both"
+      ) {
+        out.notificationMode = parsed.notificationMode;
+      }
+      if (typeof parsed.inAppNotifications === "boolean") {
+        out.inAppNotifications = parsed.inAppNotifications;
+      }
+      if (typeof parsed.openAtLastMessage === "boolean") {
+        out.openAtLastMessage = parsed.openAtLastMessage;
+      }
+      if (typeof parsed.renderMath === "boolean") out.renderMath = parsed.renderMath;
+      if (typeof parsed.suggestNextPrompt === "boolean") {
+        out.suggestNextPrompt = parsed.suggestNextPrompt;
+      }
+      if (typeof parsed.confirmDeleteThread === "boolean") {
+        out.confirmDeleteThread = parsed.confirmDeleteThread;
+      }
+      if (typeof parsed.confirmSettleThread === "boolean") {
+        out.confirmSettleThread = parsed.confirmSettleThread;
+      }
+      if (typeof parsed.confirmCloseTerminal === "boolean") {
+        out.confirmCloseTerminal = parsed.confirmCloseTerminal;
+      }
+      if (typeof parsed.confirmUnpinThread === "boolean") {
+        out.confirmUnpinThread = parsed.confirmUnpinThread;
+      }
+      if (
+        parsed.quitGuard === "direct" ||
+        parsed.quitGuard === "hold" ||
+        parsed.quitGuard === "double"
+      ) {
+        out.quitGuard = parsed.quitGuard;
+      }
+      if (typeof parsed.locale === "string" && parsed.locale.trim()) out.locale = parsed.locale;
+      if (
+        parsed.timeFormat === "locale" ||
+        parsed.timeFormat === "12h" ||
+        parsed.timeFormat === "24h"
+      ) {
+        out.timeFormat = parsed.timeFormat;
+      }
+      if (
+        parsed.screenReaderMode === "off" ||
+        parsed.screenReaderMode === "basic" ||
+        parsed.screenReaderMode === "all"
+      ) {
+        out.screenReaderMode = parsed.screenReaderMode;
+      }
+      if (
+        parsed.powerProfile === "balanced" ||
+        parsed.powerProfile === "performance" ||
+        parsed.powerProfile === "battery"
+      ) {
+        out.powerProfile = parsed.powerProfile;
+      }
+      const autoSettleDays = clampNum(parsed.autoSettleDays, 0, 365);
+      if (autoSettleDays !== undefined) out.autoSettleDays = autoSettleDays;
+      if (typeof parsed.autoSettleKeepPrs === "boolean") {
+        out.autoSettleKeepPrs = parsed.autoSettleKeepPrs;
+      }
+      if (typeof parsed.autoSettleOnMerge === "boolean") {
+        out.autoSettleOnMerge = parsed.autoSettleOnMerge;
+      }
+      if (typeof parsed.stripAgentCreditsOnMerge === "boolean") {
+        out.stripAgentCreditsOnMerge = parsed.stripAgentCreditsOnMerge;
+      }
+      if (parsed.sidebarMode === "inbox" || parsed.sidebarMode === "projects") {
+        out.sidebarMode = parsed.sidebarMode;
+      }
+      if (Array.isArray(parsed.sidebarTokens)) {
+        out.sidebarTokens = parsed.sidebarTokens.filter((s): s is string => typeof s === "string");
+      }
+
+      return out;
     }
   } catch {}
   return {
@@ -213,18 +444,217 @@ export const THEME_CANVAS_HEX: Record<ThemeId, string> = {
 };
 
 let lastPersistedNativeBg = "";
+const appliedCustomVarKeys = new Set<string>();
+let systemSchemeMql: MediaQueryList | null = null;
+let systemSchemeListener: (() => void) | null = null;
+let lastAppliedPrefs: AppearancePrefs | null = null;
+
+function resolveEffectiveTheme(prefs: AppearancePrefs): { theme: ThemeId; isLight: boolean } {
+  const mode = prefs.appearanceMode;
+  const hasCustomCanvas = Boolean(prefs.customThemeVars?.["--canvas"]);
+  if (hasCustomCanvas) {
+    const lum = hexLuminance(prefs.customThemeVars!["--canvas"]);
+    if (lum !== null) {
+      return { theme: prefs.theme, isLight: lum > 0.42 };
+    }
+  }
+  if (mode === "system") {
+    const prefersLight =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: light)").matches;
+    if (prefersLight) {
+      return { theme: "paper", isLight: true };
+    }
+    return { theme: prefs.theme === "paper" ? "codex" : prefs.theme, isLight: false };
+  }
+  if (mode === "light") {
+    return { theme: "paper", isLight: true };
+  }
+  if (mode === "dark") {
+    return { theme: prefs.theme === "paper" ? "codex" : prefs.theme, isLight: false };
+  }
+  return { theme: prefs.theme, isLight: prefs.theme === "paper" };
+}
+
+function syncSystemSchemeListener(prefs: AppearancePrefs): void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  if (prefs.appearanceMode === "system") {
+    if (!systemSchemeMql) {
+      systemSchemeMql = window.matchMedia("(prefers-color-scheme: light)");
+    }
+    if (!systemSchemeListener) {
+      systemSchemeListener = () => {
+        if (lastAppliedPrefs && lastAppliedPrefs.appearanceMode === "system") {
+          applyAppearance(lastAppliedPrefs);
+        }
+      };
+      systemSchemeMql.addEventListener("change", systemSchemeListener);
+    }
+  } else if (systemSchemeMql && systemSchemeListener) {
+    systemSchemeMql.removeEventListener("change", systemSchemeListener);
+    systemSchemeListener = null;
+  }
+}
+
+function updateDynamicStyleTag(id: string, cssText: string): void {
+  if (typeof document === "undefined") return;
+  const existing = document.getElementById(id) as HTMLStyleElement | null;
+  if (!cssText.trim()) {
+    existing?.remove();
+    return;
+  }
+  const el = existing ?? document.createElement("style");
+  el.id = id;
+  el.textContent = cssText;
+  if (!existing) {
+    document.head.appendChild(el);
+  }
+}
 
 export function applyAppearance(prefs: AppearancePrefs): void {
+  if (typeof document === "undefined") return;
+  lastAppliedPrefs = prefs;
+  syncSystemSchemeListener(prefs);
+
   const root = document.documentElement;
-  const bg = THEME_CANVAS_HEX[prefs.theme] || "#0c0c0d";
-  root.setAttribute("data-theme", prefs.theme);
+  const { theme: effectiveTheme, isLight } = resolveEffectiveTheme(prefs);
+
+  root.setAttribute("data-theme", effectiveTheme);
   root.setAttribute("data-accent", prefs.accent);
   root.setAttribute("data-motion", prefs.motion);
   root.setAttribute("data-font-scale", prefs.fontScale);
   root.setAttribute("data-gaps", prefs.columnGaps);
   root.setAttribute("data-reading-width", prefs.readingWidth);
+  if (prefs.appearanceMode) {
+    root.setAttribute("data-appearance-mode", prefs.appearanceMode);
+  } else {
+    root.removeAttribute("data-appearance-mode");
+  }
+  if (prefs.powerProfile) {
+    root.setAttribute("data-power-profile", prefs.powerProfile);
+  } else {
+    root.removeAttribute("data-power-profile");
+  }
+
+  // Clear any previously set custom theme vars before applying current ones
+  for (const key of appliedCustomVarKeys) {
+    root.style.removeProperty(key);
+  }
+  appliedCustomVarKeys.clear();
+
+  const customVars = sanitizeCustomVars(prefs.customThemeVars);
+  if (customVars) {
+    for (const [k, v] of Object.entries(customVars)) {
+      root.style.setProperty(k, v);
+      appliedCustomVarKeys.add(k);
+    }
+  }
+
+  // Typography & Density CSS vars
+  const setOrClearVar = (name: string, value: string | undefined) => {
+    if (value && value.trim()) {
+      root.style.setProperty(name, value.trim());
+    } else {
+      root.style.removeProperty(name);
+    }
+  };
+
+  setOrClearVar("--duet-ui-font", prefs.uiFont);
+  if (prefs.uiFont && prefs.uiFont.trim()) {
+    root.style.setProperty("--sans", prefs.uiFont.trim());
+  } else if (!customVars?.["--sans"]) {
+    root.style.removeProperty("--sans");
+  }
+  setOrClearVar("--duet-ui-font-size", prefs.uiFontSize ? `${prefs.uiFontSize}px` : undefined);
+  setOrClearVar("--duet-composer-font", prefs.composerFont);
+  setOrClearVar(
+    "--duet-composer-font-size",
+    prefs.composerFontSize ? `${prefs.composerFontSize}px` : undefined,
+  );
+  setOrClearVar("--duet-code-font", prefs.codeFont);
+  if (prefs.codeFont && prefs.codeFont.trim()) {
+    root.style.setProperty("--mono", prefs.codeFont.trim());
+  } else if (!customVars?.["--mono"]) {
+    root.style.removeProperty("--mono");
+  }
+  setOrClearVar("--duet-code-font-size", prefs.codeFontSize ? `${prefs.codeFontSize}px` : undefined);
+  setOrClearVar("--duet-terminal-font", prefs.terminalFont);
+  setOrClearVar(
+    "--duet-terminal-font-size",
+    prefs.terminalFontSize ? `${prefs.terminalFontSize}px` : undefined,
+  );
+
+  // Contrast & Glass opacity
+  const contrastVal = prefs.contrast ?? 100;
+  root.style.setProperty("--duet-contrast", String(contrastVal / 100));
+  root.setAttribute("data-contrast", contrastVal > 105 ? "high" : contrastVal < 95 ? "soft" : "normal");
+
+  const glassVal = prefs.glassOpacity ?? 100;
+  root.style.setProperty("--duet-glass-opacity", String(glassVal / 100));
+
+  // Font smoothing
+  const smoothingOn = prefs.fontSmoothing !== false;
+  root.setAttribute("data-font-smoothing", smoothingOn ? "on" : "off");
+  root.style.setProperty(
+    "-webkit-font-smoothing",
+    smoothingOn ? "antialiased" : "auto",
+  );
+
+  // Dynamic typography overrides (scoped safely without breaking layout)
+  const typoRules: string[] = [];
+  if (prefs.uiFontSize) {
+    typoRules.push(`html, body, #app { font-size: ${prefs.uiFontSize}px; }`);
+  }
+  if (prefs.composerFont || prefs.composerFontSize) {
+    typoRules.push(
+      `.composer-textarea, .mention-textarea, .chat-input textarea { ${
+        prefs.composerFont ? `font-family: ${prefs.composerFont};` : ""
+      } ${prefs.composerFontSize ? `font-size: ${prefs.composerFontSize}px;` : ""} }`,
+    );
+  }
+  if (prefs.codeFont || prefs.codeFontSize) {
+    typoRules.push(
+      `pre, code, .diff-code, .diff-line-text, .code-block { ${
+        prefs.codeFont ? `font-family: ${prefs.codeFont};` : ""
+      } ${prefs.codeFontSize ? `font-size: ${prefs.codeFontSize}px;` : ""} }`,
+    );
+  }
+  if (prefs.terminalFont || prefs.terminalFontSize) {
+    typoRules.push(
+      `.xterm, .xterm-rows { ${
+        prefs.terminalFont ? `font-family: ${prefs.terminalFont};` : ""
+      } ${prefs.terminalFontSize ? `font-size: ${prefs.terminalFontSize}px;` : ""} }`,
+    );
+  }
+  if (glassVal < 100) {
+    const pct = Math.max(30, Math.min(100, glassVal));
+    typoRules.push(
+      `.glass-dialog, .ql-modal, .connect-modal { background: color-mix(in srgb, var(--surface) ${pct}%, transparent); backdrop-filter: blur(18px) saturate(1.15); }`,
+    );
+  }
+  if (contrastVal > 105 && !customVars?.["--border"]) {
+    const boost = Math.min(0.45, 0.08 + ((contrastVal - 100) / 35) * 0.22);
+    const strongBoost = Math.min(0.65, 0.16 + ((contrastVal - 100) / 35) * 0.3);
+    const rgb = isLight ? "0, 0, 0" : "255, 255, 255";
+    typoRules.push(
+      `:root { --border: rgba(${rgb}, ${boost.toFixed(3)}); --border-strong: rgba(${rgb}, ${strongBoost.toFixed(3)}); }`,
+    );
+  }
+  updateDynamicStyleTag("duet-typography-vars", typoRules.join("\n"));
+
+  // Per-theme sanitized custom CSS
+  const { css: safeCustomCss } = sanitizeCustomCss(prefs.customCss ?? "");
+  updateDynamicStyleTag("duet-custom-css", safeCustomCss);
+
+  // Sync localization / accessibility settings if specified
+  if (prefs.locale) setLocale(prefs.locale);
+  if (prefs.timeFormat) setTimeFormat(prefs.timeFormat);
+  if (prefs.screenReaderMode) setScreenReaderMode(prefs.screenReaderMode);
+
+  const bg = customVars?.["--canvas"] || THEME_CANVAS_HEX[effectiveTheme] || "#0c0c0d";
   root.style.backgroundColor = bg;
-  root.style.colorScheme = prefs.theme === "paper" ? "light" : "dark";
+  root.style.colorScheme = isLight ? "light" : "dark";
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", bg);
   if (bg !== lastPersistedNativeBg && typeof fetch === "function") {
@@ -236,3 +666,7 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     }).catch(() => {});
   }
 }
+
+export const loadUiPrefs = loadAppearance;
+export const saveAndApplyUiPrefs = saveAndApplyAppearance;
+export const applyUiPrefs = applyAppearance;

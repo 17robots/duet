@@ -1,6 +1,6 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api, resolveAssetUrl } from "./api";
-import type { ColumnWidthPreset } from "./types";
+import type { ColumnWidthPreset, DiscoveredPortItem } from "./types";
 
 interface BrowserConsoleError {
   source: string;
@@ -35,6 +35,56 @@ interface InspectedElementInfo {
   };
 }
 
+interface DevicePreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+const DEVICE_PRESETS: DevicePreset[] = [
+  { id: "full", label: "Full", width: 0, height: 0 },
+  { id: "iphone-se", label: "iPhone SE", width: 375, height: 667 },
+  { id: "iphone-12-pro", label: "iPhone 12 Pro", width: 390, height: 844 },
+  { id: "iphone-14-pro-max", label: "iPhone 14 Pro Max", width: 430, height: 932 },
+  { id: "iphone-16-pro", label: "iPhone 16 Pro", width: 402, height: 874 },
+  { id: "pixel-7", label: "Pixel 7", width: 412, height: 915 },
+  { id: "pixel-9-pro", label: "Pixel 9 Pro", width: 412, height: 924 },
+  { id: "galaxy-s20-ultra", label: "Galaxy S20 Ultra", width: 412, height: 915 },
+  { id: "galaxy-s24", label: "Galaxy S24", width: 360, height: 780 },
+  { id: "galaxy-z-fold-5", label: "Galaxy Z Fold 5", width: 344, height: 882 },
+  { id: "surface-duo", label: "Surface Duo", width: 540, height: 720 },
+  { id: "ipad-mini", label: "iPad Mini", width: 768, height: 1024 },
+  { id: "ipad-air", label: "iPad Air", width: 820, height: 1180 },
+  { id: "ipad-pro", label: "iPad Pro", width: 1024, height: 1366 },
+  { id: "surface-pro-7", label: "Surface Pro 7", width: 912, height: 1368 },
+  { id: "nest-hub", label: "Nest Hub", width: 1024, height: 600 },
+  { id: "nest-hub-max", label: "Nest Hub Max", width: 1280, height: 800 },
+];
+
+type AnnotTool = "select" | "marquee" | "draw" | "eraser";
+type ColorSchemeOverride = "auto" | "light" | "dark";
+
+interface DrawStroke {
+  kind: "stroke";
+  color: string;
+  width: number;
+  points: { x: number; y: number }[];
+}
+
+interface MarqueeBox {
+  kind: "marquee";
+  color: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+type AnnotationItem = DrawStroke | MarqueeBox;
+
+const ANNOT_COLORS = ["#f43f5e", "#f59e0b", "#38bdf8", "#34d399", "#a855f7"];
+
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
   narrow: "⅓",
   half: "½",
@@ -49,7 +99,27 @@ const QUICK_URLS = [
   { label: ":4321", url: "http://127.0.0.1:4321" },
 ];
 
-type ViewportPreset = "desktop" | "tablet" | "mobile";
+const RECENT_URLS_KEY = "duet.preview.recentUrls";
+
+function loadRecentUrls(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_URLS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentUrl(url: string): string[] {
+  const prev = loadRecentUrls().filter((u) => u !== url);
+  const next = [url, ...prev].slice(0, 6);
+  try {
+    localStorage.setItem(RECENT_URLS_KEY, JSON.stringify(next));
+  } catch {}
+  return next;
+}
 
 function normalizeUrl(raw: string): string {
   const s = raw.trim();
@@ -67,6 +137,12 @@ function shortHost(url: string): string {
   } catch {
     return url || "Dev Preview";
   }
+}
+
+function formatDuration(secs: number): string {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 export interface SharedBrowserUpdate {
@@ -91,6 +167,7 @@ export interface PreviewPaneProps {
   onConsumeRight: () => void;
   onExpel: () => void;
   onSpawnChatWithPrompt?: (prompt: string) => void;
+  onFloatPreview?: (url: string) => void;
   onClosePane: () => void;
 }
 
@@ -98,7 +175,11 @@ export function PreviewPane(props: PreviewPaneProps) {
   const startUrl = props.initialUrl ? normalizeUrl(props.initialUrl) : "";
   const [inputUrl, setInputUrl] = createSignal(startUrl || "http://127.0.0.1:5173");
   const [activeUrl, setActiveUrl] = createSignal(startUrl);
-  const [viewport, setViewport] = createSignal<ViewportPreset>("desktop");
+  const [presetId, setPresetId] = createSignal<string>("full");
+  const [customW, setCustomW] = createSignal<number>(390);
+  const [customH, setCustomH] = createSignal<number>(844);
+  const [zoomPct, setZoomPct] = createSignal<number>(100);
+  const [schemeOverride, setSchemeOverride] = createSignal<ColorSchemeOverride>("auto");
   const [reloadNonce, setReloadNonce] = createSignal(0);
   const [mode, setMode] = createSignal<"iframe" | "agent">("iframe");
   const [agentBusy, setAgentBusy] = createSignal(false);
@@ -110,6 +191,84 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [inspectedEl, setInspectedEl] = createSignal<InspectedElementInfo | null>(null);
   const [consoleErrors, setConsoleErrors] = createSignal<BrowserConsoleError[]>([]);
   const [errorsOpen, setErrorsOpen] = createSignal(false);
+
+  // PortScanner & recently used URLs
+  const [scannedPorts, setScannedPorts] = createSignal<DiscoveredPortItem[]>([]);
+  const [scanningPorts, setScanningPorts] = createSignal(false);
+  const [recentUrls, setRecentUrls] = createSignal<string[]>(loadRecentUrls());
+
+  // Multi-modal annotation overlay state
+  const [annotateOpen, setAnnotateOpen] = createSignal(false);
+  const [annotTool, setAnnotTool] = createSignal<AnnotTool>("marquee");
+  const [annotColor, setAnnotColor] = createSignal<string>(ANNOT_COLORS[0]);
+  const [annotations, setAnnotations] = createSignal<AnnotationItem[]>([]);
+  const [annotComment, setAnnotComment] = createSignal("");
+  const [annotSending, setAnnotSending] = createSignal(false);
+
+  // Recording state
+  const [recording, setRecording] = createSignal(false);
+  const [recSecs, setRecSecs] = createSignal(0);
+  const [recordedUrl, setRecordedUrl] = createSignal("");
+  const [recNotice, setRecNotice] = createSignal("");
+
+  let iframeRef: HTMLIFrameElement | undefined;
+  let annotCanvasRef: HTMLCanvasElement | undefined;
+  let stageRef: HTMLDivElement | undefined;
+  let agentImgRef: HTMLImageElement | undefined;
+  let drawingActive = false;
+  let draftItem: AnnotationItem | null = null;
+  let mediaRecorder: MediaRecorder | null = null;
+  let recChunks: BlobPart[] = [];
+  let recTimer = 0;
+  let recFrameTimer = 0;
+  let recCanvas: HTMLCanvasElement | null = null;
+  let portScanTimer = 0;
+
+  const isFullViewport = createMemo(() => presetId() === "full");
+
+  const activeDimensions = createMemo(() => {
+    if (presetId() === "full") return { width: 0, height: 0 };
+    return { width: customW(), height: customH() };
+  });
+
+  const scanPorts = async () => {
+    if (scanningPorts()) return;
+    setScanningPorts(true);
+    try {
+      const res = await api.portsScan();
+      setScannedPorts(res.ports ?? []);
+    } catch {
+      // Ignore transient port scan failure
+    } finally {
+      setScanningPorts(false);
+    }
+  };
+
+  const applyPreset = (id: string) => {
+    setPresetId(id);
+    const found = DEVICE_PRESETS.find((p) => p.id === id);
+    if (found && found.width > 0) {
+      setCustomW(found.width);
+      setCustomH(found.height);
+    }
+  };
+
+  const rotateViewport = () => {
+    if (presetId() === "full") {
+      setPresetId("custom");
+      setCustomW(844);
+      setCustomH(390);
+      return;
+    }
+    const w = customW();
+    const h = customH();
+    setCustomW(h);
+    setCustomH(w);
+  };
+
+  const cycleScheme = () => {
+    setSchemeOverride((s) => (s === "auto" ? "light" : s === "light" ? "dark" : "auto"));
+  };
 
   const parseValueJson = (raw?: string) => {
     if (!raw) return;
@@ -123,27 +282,323 @@ export function PreviewPane(props: PreviewPaneProps) {
     } catch {}
   };
 
-  createEffect(
-    () => props.sharedBrowser,
-    (sb) => {
-      if (!sb) return;
-      if (sb.url) {
-        setInputUrl(sb.url);
-        setActiveUrl(sb.url);
+  const redrawAnnotations = (extra?: AnnotationItem | null) => {
+    const canvas = annotCanvasRef;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const list = extra ? [...annotations(), extra] : annotations();
+    for (const item of list) {
+      if (item.kind === "stroke") {
+        if (item.points.length < 2) continue;
+        ctx.save();
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth = item.width;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        ctx.moveTo(item.points[0].x, item.points[0].y);
+        for (let i = 1; i < item.points.length; i++) {
+          ctx.lineTo(item.points[i].x, item.points[i].y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.strokeStyle = item.color;
+        ctx.fillStyle = `${item.color}22`;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]);
+        ctx.fillRect(item.x, item.y, item.w, item.h);
+        ctx.strokeRect(item.x, item.y, item.w, item.h);
+        ctx.setLineDash([]);
+        const label = `${Math.abs(Math.round(item.w))}×${Math.abs(Math.round(item.h))}`;
+        const lx = Math.min(item.x, item.x + item.w) + 4;
+        const ly = Math.min(item.y, item.y + item.h) + 14;
+        ctx.fillStyle = item.color;
+        ctx.font = "600 11px monospace";
+        ctx.fillText(label, lx, ly);
+        ctx.restore();
       }
-      if (sb.title) setAgentTitle(sb.title);
-      if (sb.screenshot_url) {
-        setAgentShotUrl(sb.screenshot_url);
-        setMode("agent");
+    }
+  };
+
+  const syncAnnotCanvasSize = () => {
+    const canvas = annotCanvasRef;
+    const host = stageRef;
+    if (!canvas || !host) return;
+    const rect = host.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      redrawAnnotations();
+    }
+  };
+
+  const canvasCoords = (e: PointerEvent) => {
+    const canvas = annotCanvasRef!;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width,
+      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height,
+    };
+  };
+
+  const eraseAt = (x: number, y: number) => {
+    setAnnotations((prev) =>
+      prev.filter((item) => {
+        if (item.kind === "marquee") {
+          const x0 = Math.min(item.x, item.x + item.w) - 10;
+          const x1 = Math.max(item.x, item.x + item.w) + 10;
+          const y0 = Math.min(item.y, item.y + item.h) - 10;
+          const y1 = Math.max(item.y, item.y + item.h) + 10;
+          return !(x >= x0 && x <= x1 && y >= y0 && y <= y1);
+        }
+        return !item.points.some((p) => Math.hypot(p.x - x, p.y - y) < 16);
+      }),
+    );
+  };
+
+  const onCanvasPointerDown = (e: PointerEvent) => {
+    if (!annotateOpen() || annotTool() === "select" || !annotCanvasRef) return;
+    e.preventDefault();
+    e.stopPropagation();
+    annotCanvasRef.setPointerCapture(e.pointerId);
+    const pt = canvasCoords(e);
+    drawingActive = true;
+    if (annotTool() === "eraser") {
+      eraseAt(pt.x, pt.y);
+      return;
+    }
+    if (annotTool() === "draw") {
+      draftItem = { kind: "stroke", color: annotColor(), width: 3, points: [pt] };
+    } else if (annotTool() === "marquee") {
+      draftItem = { kind: "marquee", color: annotColor(), x: pt.x, y: pt.y, w: 0, h: 0 };
+    }
+    redrawAnnotations(draftItem);
+  };
+
+  const onCanvasPointerMove = (e: PointerEvent) => {
+    if (!drawingActive || !annotCanvasRef) return;
+    const pt = canvasCoords(e);
+    if (annotTool() === "eraser") {
+      eraseAt(pt.x, pt.y);
+      return;
+    }
+    if (!draftItem) return;
+    if (draftItem.kind === "stroke") {
+      draftItem.points.push(pt);
+    } else {
+      draftItem.w = pt.x - draftItem.x;
+      draftItem.h = pt.y - draftItem.y;
+    }
+    redrawAnnotations(draftItem);
+  };
+
+  const onCanvasPointerUp = (e: PointerEvent) => {
+    if (!drawingActive) return;
+    drawingActive = false;
+    if (annotCanvasRef) {
+      try {
+        annotCanvasRef.releasePointerCapture(e.pointerId);
+      } catch {}
+    }
+    if (draftItem) {
+      const finalized = draftItem;
+      draftItem = null;
+      if (
+        finalized.kind === "stroke"
+          ? finalized.points.length > 1
+          : Math.abs(finalized.w) > 4 && Math.abs(finalized.h) > 4
+      ) {
+        setAnnotations((prev) => [...prev, finalized]);
       }
-    },
-  );
+      redrawAnnotations();
+    }
+  };
+
+  const compositeSnapshotBase64 = (): string => {
+    const out = document.createElement("canvas");
+    const annot = annotCanvasRef;
+    const img = agentImgRef;
+    const w = annot?.width || img?.naturalWidth || 960;
+    const h = annot?.height || img?.naturalHeight || 600;
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext("2d");
+    if (!ctx) return "";
+    ctx.fillStyle = "#111216";
+    ctx.fillRect(0, 0, w, h);
+    if (img && img.complete && img.naturalWidth > 0) {
+      try {
+        ctx.drawImage(img, 0, 0, w, h);
+      } catch {}
+    }
+    if (annot && annot.width > 0 && annot.height > 0) {
+      ctx.drawImage(annot, 0, 0, w, h);
+    }
+    try {
+      return out.toDataURL("image/png").split(",")[1] || "";
+    } catch {
+      return "";
+    }
+  };
+
+  const sendAnnotationToChat = async () => {
+    if (!props.onSpawnChatWithPrompt || annotSending()) return;
+    setAnnotSending(true);
+    try {
+      const items = annotations();
+      const regions = items
+        .filter((i): i is MarqueeBox => i.kind === "marquee")
+        .map(
+          (b, idx) =>
+            `Region #${idx + 1}: (${Math.round(Math.min(b.x, b.x + b.w))}, ${Math.round(Math.min(b.y, b.y + b.h))}) ${Math.abs(Math.round(b.w))}×${Math.abs(Math.round(b.h))}px`,
+        );
+      const strokes = items.filter((i) => i.kind === "stroke").length;
+
+      let imgMarkdown = "";
+      const b64 = compositeSnapshotBase64();
+      if (b64) {
+        try {
+          const up = await api.uploadImage(`preview-annotation-${Date.now()}.png`, b64);
+          if (up.url) imgMarkdown = `\n![Preview annotation](${up.url})`;
+        } catch {}
+      }
+
+      const vpLabel = isFullViewport()
+        ? "Full"
+        : `${activeDimensions().width}×${activeDimensions().height}`;
+      const lines = [
+        `Preview annotation on ${activeUrl() || inputUrl() || "preview"} (${vpLabel}, zoom ${zoomPct()}%):`,
+        ...regions.map((r) => `- ${r}`),
+        ...(strokes > 0 ? [`- ${strokes} freehand annotation stroke(s)`] : []),
+        ...(annotComment().trim() ? ["", annotComment().trim()] : []),
+      ];
+      props.onSpawnChatWithPrompt(lines.join("\n") + imgMarkdown);
+      setAnnotComment("");
+      setAnnotations([]);
+      setAnnotateOpen(false);
+    } finally {
+      setAnnotSending(false);
+    }
+  };
+
+  const stopRecording = () => {
+    if (recTimer) {
+      window.clearInterval(recTimer);
+      recTimer = 0;
+    }
+    if (recFrameTimer) {
+      window.clearInterval(recFrameTimer);
+      recFrameTimer = 0;
+    }
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      try {
+        mediaRecorder.stop();
+      } catch {}
+    }
+    setRecording(false);
+  };
+
+  const startRecording = () => {
+    if (recording()) {
+      stopRecording();
+      return;
+    }
+    if (typeof MediaRecorder === "undefined") {
+      setRecNotice("MediaRecorder unavailable in this browser.");
+      return;
+    }
+    if (recordedUrl()) {
+      URL.revokeObjectURL(recordedUrl());
+      setRecordedUrl("");
+    }
+    setRecNotice("");
+    const canvas = document.createElement("canvas");
+    canvas.width = 960;
+    canvas.height = 600;
+    recCanvas = canvas;
+    const ctx = canvas.getContext("2d");
+
+    const drawFrame = () => {
+      if (!ctx || !recCanvas) return;
+      ctx.fillStyle = "#101114";
+      ctx.fillRect(0, 0, recCanvas.width, recCanvas.height);
+      if (agentImgRef && agentImgRef.complete && agentImgRef.naturalWidth > 0) {
+        try {
+          ctx.drawImage(agentImgRef, 0, 0, recCanvas.width, recCanvas.height);
+        } catch {}
+      } else {
+        ctx.fillStyle = "#a1a1aa";
+        ctx.font = "16px monospace";
+        ctx.fillText(`Preview recording: ${activeUrl() || inputUrl()}`, 24, 42);
+        ctx.fillText(new Date().toLocaleTimeString(), 24, 68);
+      }
+      if (annotCanvasRef && annotCanvasRef.width > 0) {
+        ctx.drawImage(annotCanvasRef, 0, 0, recCanvas.width, recCanvas.height);
+      }
+    };
+
+    drawFrame();
+    const stream = canvas.captureStream(12);
+    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+      ? "video/webm;codecs=vp9"
+      : "video/webm";
+    recChunks = [];
+    try {
+      const mr = new MediaRecorder(stream, { mimeType: mime });
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+      };
+      mr.onstop = () => {
+        const blob = new Blob(recChunks, { type: "video/webm" });
+        if (blob.size > 0) {
+          setRecordedUrl(URL.createObjectURL(blob));
+        }
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      mr.start(250);
+      mediaRecorder = mr;
+      setRecording(true);
+      setRecSecs(0);
+      recTimer = window.setInterval(() => setRecSecs((s) => s + 1), 1000);
+      recFrameTimer = window.setInterval(() => {
+        drawFrame();
+        if (mode() === "agent" && !agentBusy()) {
+          void captureSharedBrowser();
+        }
+      }, 400);
+    } catch (err) {
+      setRecNotice(err instanceof Error ? err.message : "Unable to start recording");
+    }
+  };
+
+  const attachSnapshotToChat = async () => {
+    if (!props.onSpawnChatWithPrompt) return;
+    const b64 = compositeSnapshotBase64();
+    let imgMd = "";
+    if (b64) {
+      try {
+        const up = await api.uploadImage(`preview-snap-${Date.now()}.png`, b64);
+        if (up.url) imgMd = `\n![Preview snapshot](${up.url})`;
+      } catch {}
+    }
+    props.onSpawnChatWithPrompt(
+      `Preview snapshot from ${activeUrl() || inputUrl() || "localhost"}:${imgMd}`,
+    );
+  };
 
   const openInSharedBrowser = async (raw: string) => {
     const normalized = normalizeUrl(raw);
     if (!normalized) return;
     setInputUrl(normalized);
     setActiveUrl(normalized);
+    setRecentUrls(saveRecentUrl(normalized));
     setMode("agent");
     setAgentBusy(true);
     setAgentErr("");
@@ -258,18 +713,16 @@ export function PreviewPane(props: PreviewPaneProps) {
     if (!normalized) return;
     setInputUrl(normalized);
     setActiveUrl(normalized);
+    setRecentUrls(saveRecentUrl(normalized));
     setReloadNonce((n) => n + 1);
   };
 
   const frameSrc = () => {
     const base = activeUrl();
     if (!base) return "";
-    // Force clean reload when nonce increments without breaking hash routes
     const n = reloadNonce();
     return n >= 0 ? base : base;
   };
-
-  let iframeRef: HTMLIFrameElement | undefined;
 
   const reloadFrame = () => {
     if (!activeUrl()) {
@@ -285,10 +738,90 @@ export function PreviewPane(props: PreviewPaneProps) {
     }
   };
 
+  const popOutWindow = () => {
+    const url = activeUrl() || normalizeUrl(inputUrl());
+    if (!url) return;
+    window.open(url, "_blank", "width=1024,height=760");
+  };
+
+  createEffect(
+    () => props.sharedBrowser,
+    (sb) => {
+      if (!sb) return;
+      if (sb.url) {
+        setInputUrl(sb.url);
+        setActiveUrl(sb.url);
+      }
+      if (sb.title) setAgentTitle(sb.title);
+      if (sb.screenshot_url) {
+        setAgentShotUrl(sb.screenshot_url);
+        setMode("agent");
+      }
+    },
+  );
+
+  createEffect(
+    () => !props.overviewMode,
+    (active) => {
+      if (portScanTimer) {
+        window.clearInterval(portScanTimer);
+        portScanTimer = 0;
+      }
+      if (!active) return;
+      void scanPorts();
+      portScanTimer = window.setInterval(() => void scanPorts(), 15000);
+    },
+  );
+
+  createEffect(
+    () => ({ open: annotateOpen(), list: annotations() }),
+    ({ open }) => {
+      if (open) {
+        requestAnimationFrame(() => {
+          syncAnnotCanvasSize();
+          redrawAnnotations();
+        });
+      }
+    },
+  );
+
+  onCleanup(() => {
+    if (portScanTimer) window.clearInterval(portScanTimer);
+    stopRecording();
+    if (recordedUrl()) URL.revokeObjectURL(recordedUrl());
+  });
+
+  const frameShellStyle = createMemo(() => {
+    const zoom = zoomPct() / 100;
+    const scheme = schemeOverride();
+    const schemeFilter =
+      scheme === "dark"
+        ? "filter:invert(0.92) hue-rotate(180deg);"
+        : scheme === "light"
+          ? "color-scheme:light;background:#ffffff;"
+          : "";
+    if (isFullViewport()) {
+      return `width:100%;height:100%;transform:${zoom === 1 ? "none" : `scale(${zoom})`};transform-origin:top center;${schemeFilter}`;
+    }
+    const { width, height } = activeDimensions();
+    return `width:${width}px;height:${height}px;max-width:none;flex-shrink:0;border:1px solid var(--border-strong);border-radius:10px;overflow:hidden;box-shadow:0 10px 32px rgba(0,0,0,0.34);transform:scale(${zoom});transform-origin:top center;${schemeFilter}`;
+  });
+
   return (
     <article
       class={`thread-pane preview-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
       onMouseDown={() => props.onFocus()}
+      onKeyDown={(e) => {
+        if (!annotateOpen()) return;
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+        const k = e.key.toLowerCase();
+        if (k === "v") setAnnotTool("select");
+        else if (k === "r") setAnnotTool("marquee");
+        else if (k === "d") setAnnotTool("draw");
+        else if (k === "e") setAnnotTool("eraser");
+        else if (k === "escape") setAnnotateOpen(false);
+      }}
     >
       <header class="tp-header">
         <div class="tp-header-left">
@@ -329,38 +862,53 @@ export function PreviewPane(props: PreviewPaneProps) {
                 Agent
               </button>
             </div>
-            <div class="vp-group" title="Preview viewport">
+            <button
+              type="button"
+              class={`icon-btn ${annotateOpen() ? "active" : ""}`}
+              title="Toggle annotation overlay (V/R/D/E)"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAnnotateOpen((v) => !v);
+              }}
+            >
+              Annotate
+            </button>
+            <button
+              type="button"
+              class={`icon-btn ${recording() ? "active" : ""}`}
+              title={recording() ? "Stop recording" : "Record preview to WebM"}
+              style={recording() ? "color:var(--err);border-color:var(--err);" : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                startRecording();
+              }}
+            >
+              {recording() ? `● ${formatDuration(recSecs())}` : "Rec"}
+            </button>
+            <Show when={props.onFloatPreview}>
               <button
                 type="button"
-                class={`icon-btn ${viewport() === "desktop" ? "active" : ""}`}
+                class="icon-btn"
+                title="Float over chat (PiP mini-player)"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setViewport("desktop");
+                  props.onFloatPreview?.(activeUrl() || normalizeUrl(inputUrl()));
                 }}
               >
-                Full
+                ⧉ Float
               </button>
-              <button
-                type="button"
-                class={`icon-btn ${viewport() === "tablet" ? "active" : ""}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setViewport("tablet");
-                }}
-              >
-                768
-              </button>
-              <button
-                type="button"
-                class={`icon-btn ${viewport() === "mobile" ? "active" : ""}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setViewport("mobile");
-                }}
-              >
-                390
-              </button>
-            </div>
+            </Show>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Pop out preview window"
+              onClick={(e) => {
+                e.stopPropagation();
+                popOutWindow();
+              }}
+            >
+              ↗
+            </button>
             <button
               type="button"
               class="icon-btn"
@@ -372,18 +920,6 @@ export function PreviewPane(props: PreviewPaneProps) {
             >
               ↻
             </button>
-            <Show when={activeUrl()}>
-              <a
-                class="icon-btn"
-                href={activeUrl()}
-                target="_blank"
-                rel="noreferrer"
-                title="Open in system browser"
-                onClick={(e) => e.stopPropagation()}
-              >
-                ↗
-              </a>
-            </Show>
             <button
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
@@ -449,7 +985,7 @@ export function PreviewPane(props: PreviewPaneProps) {
         </Show>
       </header>
 
-      {/* Whisper-quiet URL bar + quick localhost ports */}
+      {/* URL bar */}
       <form
         class="preview-bar"
         onSubmit={(e) => {
@@ -467,24 +1003,289 @@ export function PreviewPane(props: PreviewPaneProps) {
         <button type="submit" class="mini-btn">
           Open
         </button>
-        <div class="preview-quick-ports">
-          {QUICK_URLS.map((q) => (
-            <button
-              type="button"
-              class={`preview-port-chip ${activeUrl() === q.url ? "active" : ""}`}
-              onClick={() => navigate(q.url)}
-            >
-              {q.label}
-            </button>
-          ))}
-        </div>
+        <button
+          type="button"
+          class="mini-btn"
+          disabled={scanningPorts()}
+          title="Rescan listening localhost ports"
+          onClick={() => void scanPorts()}
+        >
+          {scanningPorts() ? "…" : "↻ Ports"}
+        </button>
       </form>
 
-      <div class={`preview-stage vp-${viewport()}`}>
+      {/* Viewport & Device Presets + Zoom + Light/Dark bar */}
+      <Show when={!props.overviewMode}>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 10px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11.5px;">
+          <select
+            class="files-filter"
+            style="width:auto;min-width:130px;height:24px;margin:0;padding:0 6px;font-size:11.5px;"
+            value={presetId()}
+            onChange={(e) => applyPreset(e.currentTarget.value)}
+          >
+            <For each={DEVICE_PRESETS}>
+              {(p) => (
+                <option value={p.id}>
+                  {p.width > 0 ? `${p.label} (${p.width}×${p.height})` : p.label}
+                </option>
+              )}
+            </For>
+            <option value="custom">Custom W×H</option>
+          </select>
+
+          <Show when={!isFullViewport()}>
+            <div style="display:flex;align-items:center;gap:3px;">
+              <input
+                type="number"
+                min={200}
+                max={2560}
+                class="files-filter"
+                style="width:58px;height:24px;margin:0;padding:0 5px;font-family:var(--mono);font-size:11px;"
+                value={customW()}
+                onInput={(e) => {
+                  setPresetId("custom");
+                  setCustomW(Math.max(200, Number(e.currentTarget.value) || 390));
+                }}
+              />
+              <span style="color:var(--text-dim);">×</span>
+              <input
+                type="number"
+                min={200}
+                max={2560}
+                class="files-filter"
+                style="width:58px;height:24px;margin:0;padding:0 5px;font-family:var(--mono);font-size:11px;"
+                value={customH()}
+                onInput={(e) => {
+                  setPresetId("custom");
+                  setCustomH(Math.max(200, Number(e.currentTarget.value) || 844));
+                }}
+              />
+            </div>
+          </Show>
+
+          <button
+            type="button"
+            class="mini-btn"
+            title="Rotate portrait / landscape"
+            onClick={rotateViewport}
+          >
+            ⟳ Rotate
+          </button>
+
+          <div style="display:flex;align-items:center;gap:2px;">
+            <button
+              type="button"
+              class="mini-btn"
+              title="Zoom out"
+              onClick={() => setZoomPct((z) => Math.max(50, z - 10))}
+            >
+              −
+            </button>
+            <span class="tp-tag" style="min-width:40px;text-align:center;">
+              {zoomPct()}%
+            </span>
+            <button
+              type="button"
+              class="mini-btn"
+              title="Zoom in"
+              onClick={() => setZoomPct((z) => Math.min(150, z + 10))}
+            >
+              +
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class={`mini-btn ${schemeOverride() !== "auto" ? "primary" : ""}`}
+            title="Toggle Light/Dark appearance override"
+            onClick={cycleScheme}
+          >
+            {schemeOverride() === "auto"
+              ? "◐ Auto"
+              : schemeOverride() === "light"
+                ? "☀ Light"
+                : "☾ Dark"}
+          </button>
+
+          <Show when={recordedUrl()}>
+            {(url) => (
+              <>
+                <a
+                  class="mini-btn primary"
+                  href={url()}
+                  download={`duet-preview-${Date.now()}.webm`}
+                  style="text-decoration:none;"
+                >
+                  ⬇ WebM
+                </a>
+                <Show when={props.onSpawnChatWithPrompt}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => void attachSnapshotToChat()}
+                  >
+                    Attach snap
+                  </button>
+                </Show>
+              </>
+            )}
+          </Show>
+          <Show when={recNotice()}>
+            <span style="color:var(--warn);font-size:11px;">{recNotice()}</span>
+          </Show>
+        </div>
+
+        {/* PortScanner Local servers + Recently used URLs strip */}
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--border);background:var(--surface);font-size:11px;">
+          <span style="color:var(--text-dim);font-weight:500;">Local servers:</span>
+          <Show
+            when={scannedPorts().length > 0}
+            fallback={
+              <For each={QUICK_URLS}>
+                {(q) => (
+                  <button
+                    type="button"
+                    class={`preview-port-chip ${activeUrl() === q.url ? "active" : ""}`}
+                    onClick={() => navigate(q.url)}
+                  >
+                    {q.label}
+                  </button>
+                )}
+              </For>
+            }
+          >
+            <For each={scannedPorts()}>
+              {(p) => (
+                <button
+                  type="button"
+                  class={`preview-port-chip ${activeUrl() === p.url ? "active" : ""}`}
+                  title={`${p.url}\nPID ${p.pid} · ${p.command}\n${p.cwd}`}
+                  onClick={() => navigate(p.url)}
+                >
+                  <span class="t-dot ok" style="display:inline-block;margin-right:4px;" />
+                  :{p.port}
+                  <Show when={p.label && p.label !== `:${p.port}`}>
+                    <span style="opacity:0.75;margin-left:4px;">{p.label}</span>
+                  </Show>
+                </button>
+              )}
+            </For>
+          </Show>
+
+          <Show when={recentUrls().length > 0}>
+            <span style="color:var(--text-dim);margin-left:6px;font-weight:500;">Recently used:</span>
+            <For each={recentUrls().slice(0, 4)}>
+              {(u) => (
+                <button
+                  type="button"
+                  class={`preview-port-chip ${activeUrl() === u ? "active" : ""}`}
+                  title={u}
+                  onClick={() => navigate(u)}
+                >
+                  {shortHost(u)}
+                </button>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
+
+      {/* Annotation floating toolbar */}
+      <Show when={annotateOpen() && !props.overviewMode}>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--focus-border);background:var(--accent-soft);font-size:11.5px;">
+          <button
+            type="button"
+            class={`mini-btn ${annotTool() === "select" ? "primary" : ""}`}
+            onClick={() => setAnnotTool("select")}
+          >
+            Select (V)
+          </button>
+          <button
+            type="button"
+            class={`mini-btn ${annotTool() === "marquee" ? "primary" : ""}`}
+            onClick={() => setAnnotTool("marquee")}
+          >
+            Marquee (R)
+          </button>
+          <button
+            type="button"
+            class={`mini-btn ${annotTool() === "draw" ? "primary" : ""}`}
+            onClick={() => setAnnotTool("draw")}
+          >
+            Draw (D)
+          </button>
+          <button
+            type="button"
+            class={`mini-btn ${annotTool() === "eraser" ? "primary" : ""}`}
+            onClick={() => setAnnotTool("eraser")}
+          >
+            Eraser (E)
+          </button>
+          <div style="display:flex;align-items:center;gap:4px;margin-left:4px;">
+            <For each={ANNOT_COLORS}>
+              {(c) => (
+                <button
+                  type="button"
+                  title={`Color ${c}`}
+                  style={`width:14px;height:14px;border-radius:999px;background:${c};border:${annotColor() === c ? "2px solid var(--text)" : "1px solid transparent"};cursor:pointer;padding:0;`}
+                  onClick={() => setAnnotColor(c)}
+                />
+              )}
+            </For>
+          </div>
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={annotations().length === 0}
+            onClick={() => setAnnotations((prev) => prev.slice(0, -1))}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={annotations().length === 0}
+            onClick={() => setAnnotations([])}
+          >
+            Clear
+          </button>
+          <span class="spacer" />
+          <input
+            type="text"
+            class="files-filter"
+            style="width:200px;height:24px;margin:0;"
+            placeholder="Comment on annotation…"
+            value={annotComment()}
+            onInput={(e) => setAnnotComment(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void sendAnnotationToChat();
+              }
+            }}
+          />
+          <Show when={props.onSpawnChatWithPrompt}>
+            <button
+              type="button"
+              class="mini-btn primary"
+              disabled={annotSending()}
+              onClick={() => void sendAnnotationToChat()}
+            >
+              {annotSending() ? "Sending…" : "Attach to chat"}
+            </button>
+          </Show>
+        </div>
+      </Show>
+
+      <div
+        ref={stageRef}
+        class={`preview-stage ${isFullViewport() ? "vp-desktop" : "vp-mobile"}`}
+        style="position:relative;overflow:auto;display:flex;flex-direction:column;align-items:center;"
+      >
         <Show
           when={mode() === "iframe"}
           fallback={
-            <div class="shared-browser-stage">
+            <div class="shared-browser-stage" style="width:100%;height:100%;">
               <div class="shared-browser-toolbar">
                 <button
                   type="button"
@@ -652,6 +1453,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               >
                 <div class={`browser-img-wrap ${inspectMode() ? "inspect-active" : ""}`}>
                   <img
+                    ref={agentImgRef}
                     class="shared-browser-img"
                     src={resolveAssetUrl(agentShotUrl())}
                     alt={agentTitle() || "Shared Browser"}
@@ -675,39 +1477,52 @@ export function PreviewPane(props: PreviewPaneProps) {
             </div>
           }
         >
-        <Show
-          when={activeUrl()}
-          fallback={
-            <div class="preview-empty">
-              <div class="preview-empty-title">Live Dev Preview</div>
-              <p>
-                Enter any local dev server URL (e.g. <code>:5173</code>, <code>:3000</code>, or an
-                embeddable preview URL) to view your app right beside your agent chat and diff.
-              </p>
-              <div class="preview-empty-actions">
-                {QUICK_URLS.map((q) => (
-                  <button
-                    type="button"
-                    class="chrome-btn"
-                    onClick={() => navigate(q.url)}
-                  >
-                    localhost{q.label}
-                  </button>
-                ))}
+          <Show
+            when={activeUrl()}
+            fallback={
+              <div class="preview-empty">
+                <div class="preview-empty-title">Live Dev Preview</div>
+                <p>
+                  Select an auto-detected local server above or enter any URL (e.g.{" "}
+                  <code>:5173</code>, <code>:3000</code>) to preview beside your agent chat.
+                </p>
+                <div class="preview-empty-actions">
+                  <For each={scannedPorts().length > 0 ? scannedPorts().map((p) => ({ label: `:${p.port} ${p.label}`, url: p.url })) : QUICK_URLS.map((q) => ({ label: `localhost${q.label}`, url: q.url }))}>
+                    {(item) => (
+                      <button
+                        type="button"
+                        class="chrome-btn"
+                        onClick={() => navigate(item.url)}
+                      >
+                        {item.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
               </div>
+            }
+          >
+            <div class="preview-frame-shell" style={frameShellStyle()}>
+              <iframe
+                ref={iframeRef}
+                class="preview-iframe"
+                src={frameSrc()}
+                title="Live Dev Preview"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+              />
             </div>
-          }
-        >
-          <div class={`preview-frame-shell vp-${viewport()}`}>
-            <iframe
-              ref={iframeRef}
-              class="preview-iframe"
-              src={frameSrc()}
-              title="Live Dev Preview"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
-            />
-          </div>
+          </Show>
         </Show>
+
+        {/* Multi-Modal Annotation Canvas Overlay */}
+        <Show when={annotateOpen()}>
+          <canvas
+            ref={annotCanvasRef}
+            style={`position:absolute;inset:0;width:100%;height:100%;z-index:20;pointer-events:${annotTool() === "select" ? "none" : "auto"};cursor:${annotTool() === "marquee" || annotTool() === "draw" ? "crosshair" : annotTool() === "eraser" ? "cell" : "default"};`}
+            onPointerDown={onCanvasPointerDown}
+            onPointerMove={onCanvasPointerMove}
+            onPointerUp={onCanvasPointerUp}
+          />
         </Show>
       </div>
     </article>

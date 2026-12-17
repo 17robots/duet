@@ -1,11 +1,11 @@
 import type { ContextTag } from "./MentionMenu";
-import type { ColumnWidthPreset, NiriColumn } from "./types";
+import type { ColumnWidthPreset, StripColumn } from "./types";
 
 export const WIDTH_CYCLE: ColumnWidthPreset[] = ["half", "wide", "full", "narrow"];
 export const HOME_WS = "home";
 export const BASE_WORKSPACES = [HOME_WS, "main", "review"];
-export const LAYOUT_STORAGE_KEY = "duet.niri.layout.v1";
-export const DRAFTS_STORAGE_KEY = "duet.niri.drafts.v1";
+export const LAYOUT_STORAGE_KEY = "duet.strip.layout.v1";
+export const DRAFTS_STORAGE_KEY = "duet.strip.drafts.v1";
 export const WS_MODEL_PREFS_KEY = "duet.ws.modelPrefs.v1";
 
 export interface WsModelPref {
@@ -29,7 +29,7 @@ export interface ClosedPaneEntry {
 export interface SavedLayout {
   workspaces: string[];
   activeWorkspace: string;
-  columnsByWs: Record<string, NiriColumn[]>;
+  columnsByWs: Record<string, StripColumn[]>;
   focusedColByWs: Record<string, string>;
   workspaceDirs?: Record<string, string>;
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;

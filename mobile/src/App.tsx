@@ -21,9 +21,10 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, subscribeDuetStream } from "./api";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
-import { ControlsModal } from "./ControlsModal";
+import { ControlsModal, type ControlsTab } from "./ControlsModal";
 import { DiffScreen } from "./DiffScreen";
 import { FilesScreen } from "./FilesScreen";
+import { GuestShareModal } from "./GuestShareModal";
 import { loadPairedHosts, pickReachableUrl, savePairedHosts } from "./hosts";
 import { notifyLocalEvent, registerPushForHost } from "./notifications";
 import { OverviewScreen } from "./OverviewScreen";
@@ -39,6 +40,7 @@ import {
   type RaceEntryResult,
   type RunDetailResponse,
   type RunRecord,
+  type RunSearchHit,
   type StepRecord,
   type WorkflowFileInfo,
 } from "./types";
@@ -80,9 +82,17 @@ function DuetMobileInner() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
+  const openControlsOn = useCallback((tab: ControlsTab) => {
+    setControlsTab(tab);
+    setControlsOpen(true);
+  }, []);
   const drawerAnim = useRef(new Animated.Value(0)).current;
   const stageSlideX = useRef(new Animated.Value(0)).current;
   const stageSlideY = useRef(new Animated.Value(0)).current;
+  const stageScale = useRef(new Animated.Value(1)).current;
+  const [pinchVisualActive, setPinchVisualActive] = useState(false);
+  const [gesturePreview, setGesturePreview] = useState<{ text: string; ready: boolean } | null>(null);
 
   const triggerStageSlide = (axis: "x" | "y", fromPx: number) => {
     const val = axis === "x" ? stageSlideX : stageSlideY;
@@ -136,8 +146,17 @@ function DuetMobileInner() {
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
   const [draftWorkspace, setDraftWorkspace] = useState("home");
-  const [threadBucket, setThreadBucket] = useState<"active" | "settled">("active");
+  const [threadBucket, setThreadBucket] = useState<"active" | "snoozed" | "settled" | "vault">("active");
   const [searchQuery, setSearchQuery] = useState("");
+  const [ftsHits, setFtsHits] = useState<Record<string, RunSearchHit>>({});
+  const [vaultRuns, setVaultRuns] = useState<RunRecord[]>([]);
+  const [vaultLoading, setVaultLoading] = useState(false);
+  const [unreadRunIds, setUnreadRunIds] = useState<Record<string, boolean>>({});
+  const [bulkMode, setBulkMode] = useState(false);
+  const [bulkSelected, setBulkSelected] = useState<Record<string, boolean>>({});
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [triageRun, setTriageRun] = useState<RunRecord | null>(null);
+  const [guestShareRun, setGuestShareRun] = useState<{ id: string; title: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [issues, setIssues] = useState<IssueSummary[]>([]);
   const [issuesExpanded, setIssuesExpanded] = useState(false);
@@ -405,6 +424,186 @@ function DuetMobileInner() {
           void Haptics.selectionAsync();
           setActiveTool(null);
         }
+      },
+    }),
+  ).current;
+
+  // Multi-touch stage gestures (works across Chat & Tool screens with zero conflict vs 1-finger scroll):
+  // 1) Pinch-in (zoom out) -> iOS Safari style live scale-down into Workspace Overview
+  // 2) 2-Finger vertical swipe up/down -> live workspace switch with target preview HUD
+  const multiModeRef = useRef<"none" | "pinch" | "ws_swipe">("none");
+  const multiStartDistRef = useRef<number | null>(null);
+  const multiStartMidYRef = useRef<number | null>(null);
+  const multiLastScaleRef = useRef(1);
+  const multiLastMidDyRef = useRef(0);
+  const multiDetentRef = useRef(false);
+  const glideWorkspaceRef = useRef<(delta: -1 | 1) => void>(() => {});
+  const activeStripWsRef = useRef("home");
+  const drawerOpenRef = useRef(false);
+  drawerOpenRef.current = drawerOpen;
+
+  const targetWsLabelForDelta = (delta: -1 | 1): string => {
+    const list = workspacesRef.current;
+    if (list.length < 2) return "";
+    const curIdx = Math.max(0, list.indexOf(activeStripWsRef.current));
+    const nextIdx = (curIdx + delta + list.length) % list.length;
+    const nextWs = list[nextIdx] || "home";
+    return nextWs === "home" ? "Home" : `/${nextWs}`;
+  };
+
+  const resetMultiTouch = (animateBack: boolean) => {
+    multiModeRef.current = "none";
+    multiStartDistRef.current = null;
+    multiStartMidYRef.current = null;
+    multiLastScaleRef.current = 1;
+    multiLastMidDyRef.current = 0;
+    multiDetentRef.current = false;
+    setPinchVisualActive(false);
+    setGesturePreview(null);
+    if (animateBack) {
+      Animated.parallel([
+        Animated.spring(stageScale, {
+          toValue: 1,
+          useNativeDriver: true,
+          damping: 22,
+          stiffness: 320,
+        }),
+        Animated.spring(stageSlideY, {
+          toValue: 0,
+          useNativeDriver: true,
+          damping: 24,
+          stiffness: 320,
+        }),
+      ]).start();
+    } else {
+      stageScale.setValue(1);
+      stageSlideY.setValue(0);
+    }
+  };
+
+  const multiTouchPan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponderCapture: () => false,
+      onMoveShouldSetPanResponderCapture: (evt) => {
+        if (drawerOpenRef.current) return false;
+        const touches = evt.nativeEvent.touches;
+        if (!touches || touches.length !== 2) {
+          if (multiModeRef.current === "none") {
+            multiStartDistRef.current = null;
+            multiStartMidYRef.current = null;
+          }
+          return false;
+        }
+        const t0 = touches[0];
+        const t1 = touches[1];
+        const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
+        const midY = (t0.pageY + t1.pageY) / 2;
+        if (multiStartDistRef.current === null || multiStartMidYRef.current === null) {
+          multiStartDistRef.current = dist;
+          multiStartMidYRef.current = midY;
+          multiLastScaleRef.current = 1;
+          multiLastMidDyRef.current = 0;
+          multiDetentRef.current = false;
+          return false;
+        }
+        const dd = dist - multiStartDistRef.current;
+        const midDy = midY - multiStartMidYRef.current;
+        if (dd < -20 && Math.abs(dd) > Math.abs(midDy) * 0.85) {
+          multiModeRef.current = "pinch";
+          setPinchVisualActive(true);
+          return true;
+        }
+        if (
+          workspacesRef.current.length >= 2 &&
+          Math.abs(midDy) > 22 &&
+          Math.abs(dd) < Math.abs(midDy) * 0.65
+        ) {
+          multiModeRef.current = "ws_swipe";
+          return true;
+        }
+        return false;
+      },
+      onPanResponderMove: (evt) => {
+        const touches = evt.nativeEvent.touches;
+        if (!touches || touches.length < 2) return;
+        const t0 = touches[0];
+        const t1 = touches[1];
+        const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
+        const midY = (t0.pageY + t1.pageY) / 2;
+        if (multiStartDistRef.current === null || multiStartMidYRef.current === null) {
+          multiStartDistRef.current = dist;
+          multiStartMidYRef.current = midY;
+          return;
+        }
+        if (multiModeRef.current === "pinch") {
+          const dd = dist - multiStartDistRef.current;
+          const sc = Math.max(0.7, Math.min(1, 1 + dd / 230));
+          multiLastScaleRef.current = sc;
+          stageScale.setValue(sc);
+          const ready = sc <= 0.82;
+          if (ready && !multiDetentRef.current) {
+            multiDetentRef.current = true;
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          } else if (!ready) {
+            multiDetentRef.current = false;
+          }
+          setGesturePreview({
+            text: ready ? "Release for Workspace Overview" : "Pinch in for Overview",
+            ready,
+          });
+        } else if (multiModeRef.current === "ws_swipe") {
+          const midDy = midY - multiStartMidYRef.current;
+          multiLastMidDyRef.current = midDy;
+          const visualDy = Math.max(-88, Math.min(88, midDy * 0.45));
+          stageSlideY.setValue(visualDy);
+          const dir: -1 | 1 = midDy < 0 ? 1 : -1;
+          const ready = Math.abs(midDy) >= 54;
+          if (ready && !multiDetentRef.current) {
+            multiDetentRef.current = true;
+            void Haptics.selectionAsync();
+          } else if (!ready) {
+            multiDetentRef.current = false;
+          }
+          const lbl = targetWsLabelForDelta(dir);
+          const arrow = dir > 0 ? "↑" : "↓";
+          setGesturePreview({
+            text: `${arrow} ${lbl}${ready ? " · Release" : ""}`,
+            ready,
+          });
+        }
+      },
+      onPanResponderRelease: () => {
+        const mode = multiModeRef.current;
+        const sc = multiLastScaleRef.current;
+        const midDy = multiLastMidDyRef.current;
+        if (mode === "pinch" && sc <= 0.84) {
+          multiModeRef.current = "none";
+          multiStartDistRef.current = null;
+          multiStartMidYRef.current = null;
+          setGesturePreview(null);
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          Animated.timing(stageScale, {
+            toValue: 0.68,
+            duration: 95,
+            useNativeDriver: true,
+          }).start(() => {
+            setPinchVisualActive(false);
+            stageScale.setValue(1);
+            setOverviewOpen(true);
+          });
+          return;
+        }
+        if (mode === "ws_swipe" && Math.abs(midDy) >= 54) {
+          const dir: -1 | 1 = midDy < 0 ? 1 : -1;
+          resetMultiTouch(false);
+          void Haptics.selectionAsync();
+          glideWorkspaceRef.current(dir);
+          return;
+        }
+        resetMultiTouch(true);
+      },
+      onPanResponderTerminate: () => {
+        resetMultiTouch(true);
       },
     }),
   ).current;
@@ -1072,21 +1271,200 @@ function DuetMobileInner() {
     });
   }, []);
 
-  const openThread = async (run: RunRecord) => {
-    void Haptics.selectionAsync();
-    closeDrawer();
-    setActiveTool(null);
-    setOpenRunId(run.id);
-    if (!detailsMap[run.id]) {
-      await loadRunDetail(run.id);
-    }
-  };
-
   const showBriefHud = useCallback((msg: string, ms = 1600) => {
     setWsHud(msg);
     if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
     wsHudTimerRef.current = setTimeout(() => setWsHud(""), ms);
   }, []);
+
+  const openThread = async (run: RunRecord) => {
+    void Haptics.selectionAsync();
+    closeDrawer();
+    setActiveTool(null);
+    setOpenRunId(run.id);
+    setUnreadRunIds((prev) => {
+      if (!prev[run.id]) return prev;
+      const next = { ...prev };
+      delete next[run.id];
+      return next;
+    });
+    if (!detailsMap[run.id]) {
+      await loadRunDetail(run.id);
+    }
+  };
+
+  const handleToggleUnread = useCallback((runId: string) => {
+    void Haptics.selectionAsync();
+    setUnreadRunIds((prev) => {
+      const next = { ...prev };
+      if (next[runId]) delete next[runId];
+      else next[runId] = true;
+      return next;
+    });
+  }, []);
+
+  const loadVaultArchived = useCallback(async () => {
+    if (!activeHost) return;
+    setVaultLoading(true);
+    try {
+      const res = await duetApi.vaultArchivedList(activeHost, searchQuery.trim());
+      setVaultRuns(res.runs ?? []);
+    } catch {
+      setVaultRuns([]);
+    } finally {
+      setVaultLoading(false);
+    }
+  }, [activeHost, searchQuery]);
+
+  useEffect(() => {
+    if (drawerOpen && threadBucket === "vault") {
+      void loadVaultArchived();
+    }
+  }, [drawerOpen, threadBucket, loadVaultArchived]);
+
+  // Debounced FTS5 full-text search across thread messages & tool outputs
+  useEffect(() => {
+    if (!activeHost || !drawerOpen) return;
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setFtsHits({});
+      return;
+    }
+    const timer = setTimeout(() => {
+      void duetApi
+        .searchRuns(activeHost, q)
+        .then((hits) => {
+          const map: Record<string, RunSearchHit> = {};
+          for (const h of hits ?? []) {
+            if (h?.run?.id) map[h.run.id] = h;
+          }
+          setFtsHits(map);
+        })
+        .catch(() => {});
+    }, 240);
+    return () => clearTimeout(timer);
+  }, [activeHost, drawerOpen, searchQuery]);
+
+  const handleSnoozeRun = useCallback(
+    async (runId: string, durationMins: number) => {
+      if (!activeHost) return;
+      try {
+        await duetApi.snoozeRun(activeHost, runId, { duration_mins: durationMins });
+        const until = Date.now() + durationMins * 60_000;
+        setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, snoozed_until: until } : r)));
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        showBriefHud(
+          durationMins >= 60 ? `Snoozed for ${Math.round(durationMins / 60)}h` : `Snoozed ${durationMins}m`,
+        );
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Snooze failed", 2000);
+      }
+    },
+    [activeHost, showBriefHud],
+  );
+
+  const handleWakeRun = useCallback(
+    async (runId: string) => {
+      if (!activeHost) return;
+      try {
+        await duetApi.wakeRun(activeHost, runId);
+        setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, snoozed_until: 0 } : r)));
+        void Haptics.selectionAsync();
+        showBriefHud("Thread woken up");
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Wake failed", 2000);
+      }
+    },
+    [activeHost, showBriefHud],
+  );
+
+  const handleVaultArchiveRun = useCallback(
+    async (runId: string) => {
+      if (!activeHost) return;
+      try {
+        await duetApi.vaultArchiveRun(activeHost, runId);
+        setRuns((prev) =>
+          prev.map((r) =>
+            r.id === runId ? { ...r, archived: true, vault_archived_at: Date.now() } : r,
+          ),
+        );
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        showBriefHud("Moved to Archive Vault");
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Vault archive failed", 2000);
+      }
+    },
+    [activeHost, showBriefHud],
+  );
+
+  const handleVaultUnarchiveRun = useCallback(
+    async (runId: string) => {
+      if (!activeHost) return;
+      try {
+        await duetApi.vaultUnarchiveRun(activeHost, runId);
+        setVaultRuns((prev) => prev.filter((r) => r.id !== runId));
+        void fetchHostData(activeHost);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        showBriefHud("Restored from Vault");
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Restore failed", 2000);
+      }
+    },
+    [activeHost, fetchHostData, showBriefHud],
+  );
+
+  const handleRegenerateTitle = useCallback(
+    async (runId: string) => {
+      if (!activeHost) return;
+      showBriefHud("Regenerating title…", 1800);
+      try {
+        const res = await duetApi.regenerateTitle(activeHost, runId);
+        if (res.ok && res.title) {
+          const nextTitle = res.title;
+          setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, title: nextTitle } : r)));
+          setDetailsMap((prev) => {
+            const cur = prev[runId];
+            if (!cur) return prev;
+            return { ...prev, [runId]: { ...cur, run: { ...cur.run, title: nextTitle } } };
+          });
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          showBriefHud("Title updated");
+        }
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Title regen failed", 2000);
+      }
+    },
+    [activeHost, showBriefHud],
+  );
+
+  const handleBulkAction = useCallback(
+    async (action: "settle" | "reopen" | "snooze" | "wake" | "vault_archive" | "delete") => {
+      if (!activeHost) return;
+      const ids = Object.keys(bulkSelected).filter((k) => bulkSelected[k]);
+      if (ids.length === 0) return;
+      if (action === "delete" && !confirmBulkDelete) {
+        setConfirmBulkDelete(true);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        return;
+      }
+      setConfirmBulkDelete(false);
+      try {
+        await duetApi.bulkTriageRuns(activeHost, {
+          run_ids: ids,
+          action,
+          duration_mins: action === "snooze" ? 60 : undefined,
+        });
+        setBulkSelected({});
+        setBulkMode(false);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        showBriefHud(`${action.replace("_", " ")} (${ids.length})`);
+        void fetchHostData(activeHost);
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Bulk action failed", 2200);
+      }
+    },
+    [activeHost, bulkSelected, confirmBulkDelete, fetchHostData, showBriefHud],
+  );
 
   const moveRunToWorkspace = useCallback(
     async (run: RunRecord, targetWs: string) => {
@@ -1332,22 +1710,29 @@ function DuetMobileInner() {
   }, [runs]);
 
   const filteredRuns = useMemo(() => {
+    if (threadBucket === "vault") return vaultRuns;
+    const now = Date.now();
     const q = searchQuery.trim().toLowerCase();
+    const isSnoozed = (r: RunRecord) => Boolean(r.snoozed_until && r.snoozed_until > now);
+    const inBucket = (r: RunRecord) => {
+      if (r.thread_kind === "subagent") return false;
+      if (r.vault_archived_at && r.vault_archived_at > 0) return false;
+      if (threadBucket === "snoozed") return !r.archived && isSnoozed(r);
+      if (threadBucket === "active") return !r.archived && !isSnoozed(r);
+      if (threadBucket === "settled") return Boolean(r.archived);
+      return true;
+    };
     const visibleIds = new Set(
       runs
         .filter((r) => {
-          if (r.thread_kind === "subagent") return false;
-          if (threadBucket === "active" && r.archived) return false;
-          if (threadBucket === "settled" && !r.archived) return false;
+          if (!inBucket(r)) return false;
           if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
           return true;
         })
         .map((r) => r.id),
     );
     return runs.filter((r) => {
-      if (r.thread_kind === "subagent") return false;
-      if (threadBucket === "active" && r.archived) return false;
-      if (threadBucket === "settled" && !r.archived) return false;
+      if (!inBucket(r)) return false;
       if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
       // Nest non-archived side chats under their parent when not searching
       if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
@@ -1355,22 +1740,27 @@ function DuetMobileInner() {
       }
       if (!q) return true;
       return (
+        Boolean(ftsHits[r.id]) ||
         (r.title || "").toLowerCase().includes(q) ||
         (r.prompt || "").toLowerCase().includes(q) ||
         (r.workspace || "").toLowerCase().includes(q)
       );
     });
-  }, [runs, threadBucket, selectedWsFilter, searchQuery]);
+  }, [runs, vaultRuns, threadBucket, selectedWsFilter, searchQuery, ftsHits]);
 
   const activeCounts = useMemo(() => {
+    const now = Date.now();
     let working = 0;
+    let snoozed = 0;
     let settled = 0;
     for (const r of runs) {
       if (r.thread_kind === "subagent") continue;
+      if (r.vault_archived_at && r.vault_archived_at > 0) continue;
       if (r.archived) settled += 1;
+      else if (r.snoozed_until && r.snoozed_until > now) snoozed += 1;
       else working += 1;
     }
-    return { working, settled };
+    return { working, snoozed, settled };
   }, [runs]);
 
   if (booting) {
@@ -1402,6 +1792,7 @@ function DuetMobileInner() {
 
   const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
   const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
+  activeStripWsRef.current = activeStripWs;
   const wsColumns = runs.filter(
     (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === activeStripWs,
   );
@@ -1462,6 +1853,7 @@ function DuetMobileInner() {
     if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
     wsHudTimerRef.current = setTimeout(() => setWsHud(""), 1050);
   };
+  glideWorkspaceRef.current = glideWorkspace;
 
   let activeRace: {
     gid: string;
@@ -1515,7 +1907,7 @@ function DuetMobileInner() {
     >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Main Stage: Niri Overview OR Active Tool Overlay OR Chat-First Primary View */}
+      {/* Main Stage: Workspace Overview OR Active Tool Overlay OR Chat-First Primary View */}
       {overviewOpen ? (
         <OverviewScreen
           workspaces={workspaces}
@@ -1543,7 +1935,19 @@ function DuetMobileInner() {
           onClose={() => setOverviewOpen(false)}
         />
       ) : activeTool ? (
-        <View style={styles.safe} {...toolBackPan.panHandlers}>
+        <View style={[styles.safe, { backgroundColor: "#000" }]} {...multiTouchPan.panHandlers}>
+        <Animated.View
+          style={[
+            styles.safe,
+            {
+              backgroundColor: theme.bg,
+              borderRadius: pinchVisualActive ? 22 : 0,
+              overflow: pinchVisualActive ? "hidden" : "visible",
+              transform: [{ translateY: stageSlideY }, { scale: stageScale }],
+            },
+          ]}
+          {...toolBackPan.panHandlers}
+        >
           <View style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
             <Pressable
               style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -1634,12 +2038,19 @@ function DuetMobileInner() {
               />
             )}
           </View>
+        </Animated.View>
         </View>
       ) : (
+        <View style={[styles.safe, { backgroundColor: "#000" }]} {...multiTouchPan.panHandlers}>
         <Animated.View
           style={[
             styles.safe,
-            { transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }] },
+            {
+              backgroundColor: theme.bg,
+              borderRadius: pinchVisualActive ? 22 : 0,
+              overflow: pinchVisualActive ? "hidden" : "visible",
+              transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageScale }],
+            },
           ]}
         >
         <ThreadScreen
@@ -1679,6 +2090,14 @@ function DuetMobileInner() {
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
           onOpenDiff={() => setActiveTool("diff")}
+          onOpenUsage={() => openControlsOn("usage")}
+          onSnoozeRun={handleSnoozeRun}
+          onWakeRun={handleWakeRun}
+          onVaultArchiveRun={handleVaultArchiveRun}
+          onRegenerateTitle={handleRegenerateTitle}
+          onToggleUnread={handleToggleUnread}
+          isUnread={Boolean(openRunId && unreadRunIds[openRunId])}
+          onOpenGuestShare={(runId, title) => setGuestShareRun({ id: runId, title })}
           onBack={() => startBlankChat()}
           onOptimisticSteer={handleOptimisticSteer}
           onRollbackOptimisticSteer={handleRollbackOptimisticSteer}
@@ -1692,7 +2111,32 @@ function DuetMobileInner() {
           onOpenFile={openFileFromThread}
         />
         </Animated.View>
+        </View>
       )}
+
+      {/* Live Multi-Touch Gesture Preview Pill (Pinch-to-Overview / 2-Finger Workspace Switch) */}
+      {gesturePreview ? (
+        <View pointerEvents="none" style={styles.wsHudWrap}>
+          <View
+            style={[
+              styles.wsHudPill,
+              {
+                backgroundColor: gesturePreview.ready ? theme.accent : theme.bgElevated,
+                borderColor: theme.accent,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.wsHudTxt,
+                { color: gesturePreview.ready ? theme.accentText : theme.text },
+              ]}
+            >
+              {gesturePreview.text}
+            </Text>
+          </View>
+        </View>
+      ) : null}
 
       {/* Brief Floating Workspace Switch HUD Pill */}
       {wsHud ? (
@@ -1763,10 +2207,10 @@ function DuetMobileInner() {
                   onPress={() => {
                     void Haptics.selectionAsync();
                     closeDrawer();
-                    setControlsOpen(true);
+                    openControlsOn("usage");
                   }}
                 >
-                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>Controls</Text>
+                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>Usage</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.newBtn, { backgroundColor: theme.accent }]}
@@ -1776,45 +2220,78 @@ function DuetMobileInner() {
                 </Pressable>
               </View>
 
-              {/* Search + Active/Settled */}
+              {/* FTS5 Search + Select Mode */}
               <View style={styles.filterBlock}>
                 <TextInput
                   style={[
                     styles.searchInput,
                     { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
                   ]}
-                  placeholder="Search threads…"
+                  placeholder="Search threads & messages…"
                   placeholderTextColor={theme.textDim}
                   value={searchQuery}
                   onChangeText={setSearchQuery}
                 />
+                {threadBucket !== "vault" && (
+                  <Pressable
+                    style={[
+                      styles.bucketBtn,
+                      {
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: bulkMode ? theme.accent : theme.border,
+                        backgroundColor: bulkMode ? theme.accentBg : theme.bgCard,
+                      },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setBulkMode((v) => !v);
+                      setBulkSelected({});
+                      setConfirmBulkDelete(false);
+                    }}
+                  >
+                    <Text style={[styles.bucketTxt, { color: bulkMode ? theme.accent : theme.textMuted }]}>
+                      {bulkMode ? "Done" : "Select"}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {/* Bucket Tabs: Active / Snoozed / Settled / Vault */}
+              <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
                 <View style={[styles.bucketSeg, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-                  <Pressable
-                    style={[styles.bucketBtn, threadBucket === "active" && { backgroundColor: theme.bgElevated }]}
-                    onPress={() => setThreadBucket("active")}
-                  >
-                    <Text
-                      style={[
-                        styles.bucketTxt,
-                        { color: threadBucket === "active" ? theme.text : theme.textMuted },
-                      ]}
-                    >
-                      {activeCounts.working}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    style={[styles.bucketBtn, threadBucket === "settled" && { backgroundColor: theme.bgElevated }]}
-                    onPress={() => setThreadBucket("settled")}
-                  >
-                    <Text
-                      style={[
-                        styles.bucketTxt,
-                        { color: threadBucket === "settled" ? theme.text : theme.textMuted },
-                      ]}
-                    >
-                      ✓ {activeCounts.settled}
-                    </Text>
-                  </Pressable>
+                  {(
+                    [
+                      { id: "active", label: `Active ${activeCounts.working}` },
+                      { id: "snoozed", label: `Snooze${activeCounts.snoozed ? ` ${activeCounts.snoozed}` : ""}` },
+                      { id: "settled", label: `✓ ${activeCounts.settled}` },
+                      { id: "vault", label: "Vault" },
+                    ] as const
+                  ).map((b) => {
+                    const on = threadBucket === b.id;
+                    return (
+                      <Pressable
+                        key={b.id}
+                        style={[
+                          styles.bucketBtn,
+                          { flex: 1, alignItems: "center" },
+                          on && { backgroundColor: theme.bgElevated },
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setThreadBucket(b.id);
+                          setBulkSelected({});
+                        }}
+                      >
+                        <Text
+                          style={[styles.bucketTxt, { color: on ? theme.text : theme.textMuted }]}
+                          numberOfLines={1}
+                        >
+                          {b.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
               </View>
 
@@ -1989,12 +2466,17 @@ function DuetMobileInner() {
                     (run.title || "").trim() || cleanSnippet(run.prompt) || "Untitled thread";
                   const src = importSourceLabel(run.external_ref, run.workflow_name);
                   const selected = openRunId === run.id && !activeTool;
+                  const isUnread = Boolean(unreadRunIds[run.id]);
+                  const isBulkChecked = Boolean(bulkSelected[run.id]);
+                  const hitSnippet = searchQuery.trim().length >= 2 ? ftsHits[run.id]?.snippet || "" : "";
                   const dotColor =
                     run.status === "running" || run.status === "waiting_approval"
                       ? theme.warn
                       : run.status === "failed"
                         ? theme.err
-                        : theme.ok;
+                        : isUnread
+                          ? theme.accent
+                          : theme.ok;
                   const isLifted = drawerDrag?.run.id === run.id;
                   const childSides = childrenByParent.sides.get(run.id) ?? [];
                   const childSubs = childrenByParent.subs.get(run.id) ?? [];
@@ -2014,10 +2496,11 @@ function DuetMobileInner() {
                         styles.threadRow,
                         { borderBottomColor: theme.border },
                         selected && { backgroundColor: theme.bgElevated, borderRadius: 10, paddingHorizontal: 8 },
+                        isBulkChecked && { backgroundColor: theme.accentBg, borderRadius: 10, paddingHorizontal: 8 },
                         isLifted && { opacity: 0.3 },
                       ]}
                       onPressIn={(evt) => {
-                        if (workspaces.length < 2 || drawerDragRef.current) return;
+                        if (bulkMode || threadBucket === "vault" || workspaces.length < 2 || drawerDragRef.current) return;
                         const { pageX, pageY } = evt.nativeEvent;
                         clearDrawerPendingHold();
                         drawerPendingStartRef.current = { x: pageX, y: pageY };
@@ -2033,23 +2516,66 @@ function DuetMobileInner() {
                       }}
                       onPress={() => {
                         if (drawerSuppressPressRef.current || drawerDragRef.current) return;
+                        if (bulkMode) {
+                          void Haptics.selectionAsync();
+                          setBulkSelected((prev) => ({ ...prev, [run.id]: !prev[run.id] }));
+                          return;
+                        }
+                        if (threadBucket === "vault") return;
                         void openThread(run);
                       }}
                     >
-                      <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                      {bulkMode ? (
+                        <View
+                          style={{
+                            width: 18,
+                            height: 18,
+                            borderRadius: 5,
+                            borderWidth: 1.5,
+                            borderColor: isBulkChecked ? theme.accent : theme.borderStrong,
+                            backgroundColor: isBulkChecked ? theme.accent : "transparent",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            marginTop: 2,
+                          }}
+                        >
+                          {isBulkChecked ? (
+                            <Text style={{ color: theme.accentText, fontSize: 11, fontWeight: "800" }}>✓</Text>
+                          ) : null}
+                        </View>
+                      ) : (
+                        <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+                      )}
                       <View style={styles.threadBody}>
                         <View style={styles.threadTop}>
-                          <Text style={[styles.threadTitle, { color: theme.text }]} numberOfLines={1}>
+                          <Text
+                            style={[
+                              styles.threadTitle,
+                              { color: theme.text, fontWeight: isUnread ? "700" : "500" },
+                            ]}
+                            numberOfLines={1}
+                          >
                             {title}
                           </Text>
                           <Text style={[styles.threadAgo, { color: theme.textDim }]}>
                             {formatAgo(run.updated_at || run.created_at)}
                           </Text>
                         </View>
+                        {hitSnippet ? (
+                          <Text style={{ fontSize: 11, color: theme.accent }} numberOfLines={1}>
+                            {cleanSnippet(hitSnippet)}
+                          </Text>
+                        ) : null}
                         <View style={styles.threadMeta}>
                           <Text style={[styles.threadWs, { color: theme.textMuted }]}>
                             {run.workspace === "home" ? "Home" : `/${run.workspace}`}
                           </Text>
+                          {isUnread ? (
+                            <Text style={{ fontSize: 10, fontWeight: "700", color: theme.accent }}>Unread</Text>
+                          ) : null}
+                          {run.snoozed_until && run.snoozed_until > Date.now() ? (
+                            <Text style={{ fontSize: 10, fontWeight: "600", color: theme.warn }}>Snoozed</Text>
+                          ) : null}
                           {src ? (
                             <View
                               style={[
@@ -2104,24 +2630,26 @@ function DuetMobileInner() {
                           )}
                         </View>
                       </View>
-                      {workspaces.length > 1 && (
+                      {threadBucket === "vault" ? (
+                        <Pressable
+                          style={[styles.childPill, { borderColor: theme.accent, backgroundColor: theme.accentBg, alignSelf: "center", paddingVertical: 4, paddingHorizontal: 8 }]}
+                          onPress={() => void handleVaultUnarchiveRun(run.id)}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: "700", color: theme.accent }}>Restore</Text>
+                        </Pressable>
+                      ) : !bulkMode ? (
                         <Pressable
                           hitSlop={8}
                           style={styles.drawerDragGrip}
-                          onPressIn={(evt) => {
-                            evt.stopPropagation?.();
-                            const { pageX, pageY } = evt.nativeEvent;
-                            beginDrawerDrag(run, title, pageX, pageY);
-                          }}
-                          onPressOut={() => {
-                            if (drawerDragRef.current && !drawerPanClaimedRef.current) {
-                              endDrawerDrag(false);
-                            }
+                          onPress={(e) => {
+                            e.stopPropagation?.();
+                            void Haptics.selectionAsync();
+                            setTriageRun(run);
                           }}
                         >
-                          <Text style={[styles.drawerDragGripTxt, { color: theme.textDim }]}>⋮⋮</Text>
+                          <Text style={[styles.drawerDragGripTxt, { color: theme.textMuted }]}>⋯</Text>
                         </Pressable>
-                      )}
+                      ) : null}
                     </Pressable>
                     {hasChildren && childrenExpanded && (
                       <View style={[styles.childTree, { borderLeftColor: theme.border }]}>
@@ -2200,14 +2728,59 @@ function DuetMobileInner() {
                 })}
                 {filteredRuns.length === 0 && (
                   <View style={styles.emptyState}>
-                    <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                      No {threadBucket} threads here.
-                    </Text>
+                    {vaultLoading && threadBucket === "vault" ? (
+                      <ActivityIndicator color={theme.accent} />
+                    ) : (
+                      <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                        No {threadBucket} threads here.
+                      </Text>
+                    )}
                   </View>
                 )}
               </ScrollView>
 
-              {/* Drawer Footer: Quick Workspace Tools */}
+              {/* Bulk Triage Bar (when Select Mode is active) */}
+              {bulkMode && Object.values(bulkSelected).some(Boolean) ? (
+                <View style={[styles.drawerFoot, { borderTopColor: theme.border, flexWrap: "wrap", gap: 6 }]}>
+                  <Pressable
+                    style={[styles.drawerToolBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    onPress={() => void handleBulkAction(threadBucket === "settled" ? "reopen" : "settle")}
+                  >
+                    <Text style={[styles.drawerToolTxt, { color: theme.text }]}>
+                      {threadBucket === "settled" ? "Reopen" : "Settle"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.drawerToolBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    onPress={() => void handleBulkAction(threadBucket === "snoozed" ? "wake" : "snooze")}
+                  >
+                    <Text style={[styles.drawerToolTxt, { color: theme.warn }]}>
+                      {threadBucket === "snoozed" ? "Wake" : "Snooze 1h"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.drawerToolBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    onPress={() => void handleBulkAction("vault_archive")}
+                  >
+                    <Text style={[styles.drawerToolTxt, { color: theme.textSoft }]}>Vault</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.drawerToolBtn,
+                      {
+                        borderColor: theme.err,
+                        backgroundColor: confirmBulkDelete ? theme.err : "transparent",
+                      },
+                    ]}
+                    onPress={() => void handleBulkAction("delete")}
+                  >
+                    <Text style={[styles.drawerToolTxt, { color: confirmBulkDelete ? "#fff" : theme.err }]}>
+                      {confirmBulkDelete ? "Confirm Del" : "Delete"}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : (
+              /* Drawer Footer: Quick Workspace Tools */
               <View style={[styles.drawerFoot, { borderTopColor: theme.border }]}>
                 {toolItems.map((t) => (
                   <Pressable
@@ -2225,6 +2798,7 @@ function DuetMobileInner() {
                   </Pressable>
                 ))}
               </View>
+              )}
             </SafeAreaView>
             {drawerDrag && (
               <Animated.View
@@ -2322,7 +2896,7 @@ function DuetMobileInner() {
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
-                Niri Overview (All Workspaces &amp; Columns)
+                Workspace Overview (All Workspaces &amp; Columns)
               </Text>
               <Text style={{ color: theme.textMuted }}>›</Text>
             </Pressable>
@@ -2331,7 +2905,46 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                setControlsOpen(true);
+                openControlsOn("usage");
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Usage &amp; 5h / 7d Rate-Limit Quotas
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                openControlsOn("diagnostics");
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Diagnostics, Processes &amp; Storage
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                openControlsOn("vault");
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Secrets Vault (0600 &amp; 1Password)
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                openControlsOn("controls");
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
@@ -2369,6 +2982,7 @@ function DuetMobileInner() {
             host={activeHost}
             workspace={activeWsForTools || "home"}
             activeRuns={runs}
+            initialTab={controlsTab}
             onClose={() => setControlsOpen(false)}
             onBroadcastDone={(count) => {
               setWsHud(`Broadcast sent to ${count} thread${count === 1 ? "" : "s"}`);
@@ -2385,6 +2999,123 @@ function DuetMobileInner() {
           />
         </SafeAreaView>
       </Modal>
+
+      {/* Quick Thread Triage Action Sheet (Snooze, Title Regen, Unread, Vault, Guest Share) */}
+      <Modal
+        visible={Boolean(triageRun)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setTriageRun(null)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setTriageRun(null)}>
+          {triageRun && (
+            <Pressable
+              style={[styles.toolsSheet, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}
+              onPress={() => {}}
+            >
+              <View style={[styles.sheetHandle, { backgroundColor: theme.borderStrong }]} />
+              <Text style={[styles.toolsSheetTitle, { color: theme.text }]} numberOfLines={1}>
+                {(triageRun.title || "").trim() || cleanSnippet(triageRun.prompt) || "Thread actions"}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7 }}>
+                {triageRun.snoozed_until && triageRun.snoozed_until > Date.now() ? (
+                  <Pressable
+                    style={[styles.wsChip, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}
+                    onPress={() => {
+                      const id = triageRun.id;
+                      setTriageRun(null);
+                      void handleWakeRun(id);
+                    }}
+                  >
+                    <Text style={[styles.wsChipTxt, { color: theme.accent }]}>Wake Now</Text>
+                  </Pressable>
+                ) : (
+                  <>
+                    {[
+                      { label: "Snooze 30m", mins: 30 },
+                      { label: "Snooze 2h", mins: 120 },
+                      { label: "Tomorrow", mins: 60 * 16 },
+                    ].map((opt) => (
+                      <Pressable
+                        key={opt.label}
+                        style={[styles.wsChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                        onPress={() => {
+                          const id = triageRun.id;
+                          setTriageRun(null);
+                          void handleSnoozeRun(id, opt.mins);
+                        }}
+                      >
+                        <Text style={[styles.wsChipTxt, { color: theme.text }]}>{opt.label}</Text>
+                      </Pressable>
+                    ))}
+                  </>
+                )}
+              </View>
+              <Pressable
+                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={() => {
+                  const id = triageRun.id;
+                  setTriageRun(null);
+                  void handleRegenerateTitle(id);
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>Regenerate Title</Text>
+                <Text style={{ color: theme.textMuted }}>✨</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={() => {
+                  const id = triageRun.id;
+                  setTriageRun(null);
+                  handleToggleUnread(id);
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                  {unreadRunIds[triageRun.id] ? "Mark Read" : "Mark Unread"}
+                </Text>
+                <Text style={{ color: theme.accent }}>●</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={() => {
+                  const r = triageRun;
+                  setTriageRun(null);
+                  closeDrawer();
+                  setGuestShareRun({
+                    id: r.id,
+                    title: (r.title || "").trim() || cleanSnippet(r.prompt) || "Thread",
+                  });
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>Guest Share Link</Text>
+                <Text style={{ color: theme.textMuted }}>›</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.machinesRow, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={() => {
+                  const id = triageRun.id;
+                  setTriageRun(null);
+                  void handleVaultArchiveRun(id);
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.warn }]}>Move to Archive Vault</Text>
+                <Text style={{ color: theme.textMuted }}>›</Text>
+              </Pressable>
+            </Pressable>
+          )}
+        </Pressable>
+      </Modal>
+
+      {/* Guest Thread Share Modal */}
+      {guestShareRun && (
+        <GuestShareModal
+          visible={Boolean(guestShareRun)}
+          host={activeHost}
+          runId={guestShareRun.id}
+          runTitle={guestShareRun.title}
+          onClose={() => setGuestShareRun(null)}
+        />
+      )}
 
       {/* Host Switcher & Theme Modal */}
       <Modal

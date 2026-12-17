@@ -2,11 +2,73 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconChevronDown, IconTerminal } from "./icons";
 import type { EventRecord } from "./types";
 
+export type ToolVisibilityMode = "all" | "hide_ok" | "zen";
+
+const TOOL_VISIBILITY_KEY = "duet.toolVisibility.v1";
+const TOOL_VISIBILITY_EVENT = "duet:tool-visibility-change";
+
+export function getSavedToolVisibility(): ToolVisibilityMode {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(TOOL_VISIBILITY_KEY) : null;
+    if (raw === "hide_ok" || raw === "zen" || raw === "all") return raw;
+  } catch {}
+  return "all";
+}
+
+export function setSavedToolVisibility(mode: ToolVisibilityMode): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(TOOL_VISIBILITY_KEY, mode);
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(TOOL_VISIBILITY_EVENT, { detail: mode }));
+    }
+  } catch {}
+}
+
 interface TimelineEntry {
   key: string;
   category: "thought" | "command" | "tool";
   text: string;
+  summary: string;
   ts: number;
+  failed: boolean;
+  exitCode: number | null;
+  mcpServer: string;
+}
+
+function parseEntryMeta(category: TimelineEntry["category"], text: string): {
+  summary: string;
+  failed: boolean;
+  exitCode: number | null;
+  mcpServer: string;
+} {
+  const firstLine = (text.split("\n")[0] || "").trim();
+  const summary = firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
+
+  let exitCode: number | null = null;
+  const exitMatch = text.match(/\bexit(?:ed)?(?:\s+(?:code|status|with))?\s*[:=]?\s*(-?\d+)\b/i);
+  if (exitMatch) {
+    const parsed = Number(exitMatch[1]);
+    if (Number.isFinite(parsed)) exitCode = parsed;
+  }
+
+  let failed = exitCode !== null && exitCode !== 0;
+  if (!failed && category !== "thought") {
+    if (/(?:^|\s)(?:✕|✗|FAILED|ERROR:|ERR!|panic:|command failed|permission denied)/i.test(text)) {
+      failed = true;
+    }
+  }
+
+  let mcpServer = "";
+  const mcpMatch = text.match(/\bmcp__([a-zA-Z0-9_-]+)(?:__([a-zA-Z0-9_.-]+))?/);
+  if (mcpMatch) {
+    mcpServer = mcpMatch[1];
+  } else if (/(?:^|[\s([`])duet:[a-zA-Z0-9_-]+/.test(text)) {
+    mcpServer = "duet";
+  }
+
+  return { summary, failed, exitCode, mcpServer };
 }
 
 function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
@@ -33,11 +95,16 @@ function normalizeTimeline(events: EventRecord[]): TimelineEntry[] {
       continue;
     }
 
+    const meta = parseEntryMeta(category, ev.text);
     out.push({
       key: `${out.length}-${category}`,
       category,
       text: ev.text,
+      summary: meta.summary,
       ts: ev.ts,
+      failed: meta.failed,
+      exitCode: meta.exitCode,
+      mcpServer: meta.mcpServer,
     });
   }
   return out;
@@ -53,6 +120,21 @@ function formatWorkedDuration(startMs: number, endMs: number, nowMs: number): st
   return `${m}m ${s}s`;
 }
 
+function formatClock(ts: number): string {
+  if (!ts) return "";
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+const VISIBILITY_OPTIONS: Array<{ id: ToolVisibilityMode; label: string; title: string }> = [
+  { id: "all", label: "All tools", title: "Show all tool calls and commands" },
+  { id: "hide_ok", label: "Hide OK", title: "Hide successful tool calls; show only errors & thinking" },
+  { id: "zen", label: "Zen", title: "Zen mode — hide tool noise and live peek" },
+];
+
 export interface ActivityWindowProps {
   events: EventRecord[];
   running?: boolean;
@@ -61,6 +143,8 @@ export interface ActivityWindowProps {
   nowMs?: number;
   defaultOpen?: boolean;
   compact?: boolean;
+  toolVisibility?: ToolVisibilityMode;
+  onToolVisibilityChange?: (mode: ToolVisibilityMode) => void;
 }
 
 export function ActivityWindow(props: ActivityWindowProps) {
@@ -68,12 +152,43 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const [userToggled, setUserToggled] = createSignal(false);
   const [taller, setTaller] = createSignal(false);
   const [filter, setFilter] = createSignal<"all" | "thought" | "command">("all");
+  const [localVis, setLocalVis] = createSignal<ToolVisibilityMode>(getSavedToolVisibility());
+  const [expandedRowKeys, setExpandedRowKeys] = createSignal<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = createSignal("");
   let scrollRef: HTMLDivElement | undefined;
   let livePeekRef: HTMLDivElement | undefined;
 
-  // T3 Code behavior: auto-collapse into quiet "Worked for X.Xs" once finished
-  // unless the user manually toggled it open.
+  const toolVis = () => props.toolVisibility ?? localVis();
+
+  const updateToolVis = (mode: ToolVisibilityMode) => {
+    setLocalVis(mode);
+    setSavedToolVisibility(mode);
+    props.onToolVisibilityChange?.(mode);
+  };
+
+  // Sync visibility changes from other ActivityWindow instances or Settings
+  createEffect(
+    () => true,
+    () => {
+      const onVis = (e: Event) => {
+        const detail = (e as CustomEvent<ToolVisibilityMode>).detail;
+        if (detail === "all" || detail === "hide_ok" || detail === "zen") {
+          setLocalVis(detail);
+        }
+      };
+      const onStorage = (e: StorageEvent) => {
+        if (e.key === TOOL_VISIBILITY_KEY) setLocalVis(getSavedToolVisibility());
+      };
+      window.addEventListener(TOOL_VISIBILITY_EVENT, onVis);
+      window.addEventListener("storage", onStorage);
+      return () => {
+        window.removeEventListener(TOOL_VISIBILITY_EVENT, onVis);
+        window.removeEventListener("storage", onStorage);
+      };
+    },
+  );
+
+  // Auto-collapse into quiet "Worked for X.Xs" once finished unless the user manually toggled it open.
   createEffect(
     () => props.running,
     (isRunning, prev) => {
@@ -92,16 +207,30 @@ export function ActivityWindow(props: ActivityWindowProps) {
       return true;
     },
   });
-  const peekItems = createMemo(() => items().slice(-4));
+
   const thoughtCount = createMemo(() => items().filter((i) => i.category === "thought").length);
   const cmdCount = createMemo(() => items().filter((i) => i.category === "command").length);
   const toolCount = createMemo(() => items().filter((i) => i.category === "tool").length);
+  const failedCount = createMemo(() => items().filter((i) => i.failed).length);
+
+  const visibilityFilteredItems = createMemo(() => {
+    const mode = toolVis();
+    if (mode === "all") return items();
+    if (mode === "hide_ok") {
+      return items().filter((i) => i.category === "thought" || i.failed);
+    }
+    // zen mode: keep thoughts and failed items only
+    return items().filter((i) => i.category === "thought" || i.failed);
+  });
+
+  const peekItems = createMemo(() => visibilityFilteredItems().slice(-4));
 
   const visibleItems = createMemo(() => {
+    const base = visibilityFilteredItems();
     const f = filter();
-    if (f === "all") return items();
-    if (f === "thought") return items().filter((i) => i.category === "thought");
-    return items().filter((i) => i.category === "command" || i.category === "tool");
+    if (f === "all") return base;
+    if (f === "thought") return base.filter((i) => i.category === "thought");
+    return base.filter((i) => i.category === "command" || i.category === "tool");
   });
 
   const elapsed = createMemo(() => {
@@ -114,17 +243,21 @@ export function ActivityWindow(props: ActivityWindowProps) {
     const list = items();
     const last = list[list.length - 1];
     if (props.running) {
+      if (toolVis() === "zen") return "Working…";
       if (last?.category === "command") {
-        const clean = last.text.replace(/^\$\s*/, "");
+        const clean = last.summary.replace(/^\$\s*/, "");
         return `Running ${clean.length > 44 ? `${clean.slice(0, 44)}…` : clean}`;
       }
       if (last?.category === "tool") {
-        return last.text.length > 48 ? `${last.text.slice(0, 48)}…` : last.text;
+        return last.summary.length > 48 ? `${last.summary.slice(0, 48)}…` : last.summary;
       }
       return "Thinking…";
     }
     const dur = elapsed();
     const head = dur ? `Worked for ${dur}` : "Thought process";
+    if (toolVis() === "zen") {
+      return failedCount() > 0 ? `${head} · ${failedCount()} failed` : head;
+    }
     const actions: string[] = [];
     if (cmdCount() > 0) {
       actions.push(`ran ${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
@@ -161,7 +294,12 @@ export function ActivityWindow(props: ActivityWindowProps) {
     setExpanded((v) => !v);
   };
 
-  const copyText = (key: string, text: string) => {
+  const toggleRowExpanded = (key: string) => {
+    setExpandedRowKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const copyText = (key: string, text: string, e?: MouseEvent) => {
+    e?.stopPropagation();
     const clean = text.replace(/^\$\s+/, "");
     void navigator.clipboard?.writeText(clean);
     setCopiedKey(key);
@@ -170,10 +308,16 @@ export function ActivityWindow(props: ActivityWindowProps) {
     }, 1100);
   };
 
+  const cycleVisibility = () => {
+    const cur = toolVis();
+    const next: ToolVisibilityMode = cur === "all" ? "hide_ok" : cur === "hide_ok" ? "zen" : "all";
+    updateToolVis(next);
+  };
+
   return (
     <Show when={items().length > 0 || props.running}>
       <div class={`t3-think ${expanded() ? "open" : ""} ${props.running ? "live" : ""} ${props.compact ? "compact" : ""}`}>
-        {/* Whisper-quiet inline T3 Code disclosure line with wave shimmer while active */}
+        {/* Whisper-quiet inline disclosure line with wave shimmer while active */}
         <button
           type="button"
           class="t3-think-trigger"
@@ -192,6 +336,14 @@ export function ActivityWindow(props: ActivityWindowProps) {
           <span class={`t3-think-label ${props.running ? "shimmer-text" : ""}`}>
             {activeHeadline()}
           </span>
+          <Show when={failedCount() > 0}>
+            <span
+              style="font-size:10px;padding:0 5px;border-radius:999px;background:rgba(251,113,133,0.16);color:var(--err);font-weight:600;"
+              title={`${failedCount()} failed tool/command call(s)`}
+            >
+              {failedCount()} err
+            </span>
+          </Show>
           <Show when={props.running && elapsed()}>
             <span class="t3-think-dur">{elapsed()}</span>
           </Show>
@@ -202,8 +354,8 @@ export function ActivityWindow(props: ActivityWindowProps) {
           </Show>
         </button>
 
-        {/* Live compact scrolling peek while actively thinking/running (when not manually expanded) */}
-        <Show when={props.running && !expanded() && items().length > 0}>
+        {/* Live compact scrolling peek while actively thinking/running (suppressed in Zen mode) */}
+        <Show when={props.running && !expanded() && toolVis() !== "zen" && peekItems().length > 0}>
           <div
             ref={(el) => {
               livePeekRef = el;
@@ -219,8 +371,13 @@ export function ActivityWindow(props: ActivityWindowProps) {
                     <Show when={item().category === "command"}>
                       <span class="t3-peek-glyph">$</span>
                     </Show>
+                    <Show when={item().mcpServer}>
+                      <span style="font-size:9.5px;padding:0 4px;border-radius:4px;background:rgba(165,180,252,0.14);color:var(--accent-indigo);margin-right:4px;">
+                        MCP:{item().mcpServer}
+                      </span>
+                    </Show>
                     <span class={isLatest() ? "shimmer-text-soft" : ""}>
-                      {item().text.replace(/^\$\s*/, "")}
+                      {item().summary.replace(/^\$\s*/, "")}
                     </span>
                   </div>
                 );
@@ -232,7 +389,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
         {/* Expanded quiet scrollable chronological trace */}
         <Show when={expanded()}>
           <div class="t3-think-drawer">
-            <div class="t3-think-bar">
+            <div class="t3-think-bar" style="flex-wrap:wrap;gap:6px;">
               <div class="t3-think-filters">
                 <button
                   type="button"
@@ -260,7 +417,25 @@ export function ActivityWindow(props: ActivityWindowProps) {
                   </button>
                 </Show>
               </div>
-              <div class="t3-think-actions">
+              <div class="t3-think-actions" style="display:inline-flex;align-items:center;gap:4px;">
+                <div
+                  style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:1px;"
+                  title="Tool calls visibility in chat (persisted)"
+                >
+                  <For each={VISIBILITY_OPTIONS}>
+                    {(opt) => (
+                      <button
+                        type="button"
+                        class={`t3-fbtn ${toolVis() === opt.id ? "active" : ""}`}
+                        title={opt.title}
+                        onClick={() => updateToolVis(opt.id)}
+                        style="font-size:10.5px;padding:1px 6px;"
+                      >
+                        {opt.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
                 <button
                   type="button"
                   class="t3-fbtn"
@@ -278,41 +453,146 @@ export function ActivityWindow(props: ActivityWindowProps) {
               }}
               class={`t3-think-scroll ${taller() ? "tall" : ""}`}
             >
-              <For each={visibleItems()} keyed={(it) => it.key}>
-                {(item) => (
-                  <Show
-                    when={item().category === "thought"}
-                    fallback={
+              <Show
+                when={visibleItems().length > 0}
+                fallback={
+                  <div style="padding:10px 8px;font-size:11.5px;color:var(--text-muted);display:flex;align-items:center;gap:8px;">
+                    <span>
+                      {toolVis() === "all"
+                        ? "No matching steps."
+                        : `Filtered by "${toolVis() === "hide_ok" ? "Hide OK" : "Zen"}" mode.`}
+                    </span>
+                    <Show when={toolVis() !== "all"}>
+                      <button type="button" class="t3-fbtn" onClick={cycleVisibility}>
+                        Show all
+                      </button>
+                    </Show>
+                  </div>
+                }
+              >
+                <For each={visibleItems()} keyed={(it) => it.key}>
+                  {(item) => {
+                    const isRowOpen = () => Boolean(expandedRowKeys()[item().key]);
+                    return (
                       <Show
-                        when={item().category === "command"}
+                        when={item().category === "thought"}
                         fallback={
-                          <div class="t3-step-row tool">
-                            <span class="t3-step-dot" />
-                            <span class="t3-step-text">{item().text}</span>
+                          <div style="display:flex;flex-direction:column;">
+                            <div
+                              class={`t3-step-row ${item().category === "command" ? "cmd" : "tool"}`}
+                              style="cursor:pointer;"
+                              title="Click to inspect full output & details"
+                              onClick={() => toggleRowExpanded(item().key)}
+                            >
+                              <Show
+                                when={item().category === "command"}
+                                fallback={
+                                  <span
+                                    class="t3-step-dot"
+                                    style={item().failed ? "background:var(--err);" : undefined}
+                                  />
+                                }
+                              >
+                                <span class="t3-cmd-ico">
+                                  <IconTerminal size={11} />
+                                </span>
+                              </Show>
+
+                              <Show when={item().mcpServer}>
+                                <span
+                                  style="font-size:10px;padding:0 5px;border-radius:4px;background:rgba(165,180,252,0.16);color:var(--accent-indigo);border:1px solid rgba(165,180,252,0.28);font-weight:600;flex-shrink:0;"
+                                  title={`MCP server: ${item().mcpServer}`}
+                                >
+                                  MCP · {item().mcpServer}
+                                </span>
+                              </Show>
+
+                              <Show
+                                when={item().category === "command"}
+                                fallback={
+                                  <span class="t3-step-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                    {item().summary}
+                                  </span>
+                                }
+                              >
+                                <code class="t3-cmd-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                  {item().summary}
+                                </code>
+                              </Show>
+
+                              <Show when={item().exitCode !== null}>
+                                <span
+                                  style={`font-size:10px;padding:0 5px;border-radius:4px;font-weight:600;flex-shrink:0;background:${
+                                    item().exitCode === 0 ? "rgba(52,211,153,0.14)" : "rgba(251,113,133,0.16)"
+                                  };color:${item().exitCode === 0 ? "var(--ok)" : "var(--err)"};`}
+                                >
+                                  exit {item().exitCode}
+                                </span>
+                              </Show>
+
+                              <Show when={item().failed && item().exitCode === null}>
+                                <span
+                                  style="font-size:10px;padding:0 5px;border-radius:4px;font-weight:600;flex-shrink:0;background:rgba(251,113,133,0.16);color:var(--err);"
+                                >
+                                  Failed
+                                </span>
+                              </Show>
+
+                              <button
+                                type="button"
+                                class="t3-copy-btn"
+                                title="Copy full text"
+                                onClick={(e) => copyText(item().key, item().text, e)}
+                              >
+                                {copiedKey() === item().key ? "✓" : "Copy"}
+                              </button>
+
+                              <span
+                                style={`display:inline-flex;color:var(--text-dim);transform:${
+                                  isRowOpen() ? "rotate(180deg)" : "rotate(0deg)"
+                                };`}
+                              >
+                                <IconChevronDown size={10} />
+                              </span>
+                            </div>
+
+                            <Show when={isRowOpen()}>
+                              <div
+                                style="margin:2px 0 6px 18px;padding:8px 10px;border-radius:7px;background:var(--canvas);border:1px solid var(--border);font-size:11.5px;display:flex;flex-direction:column;gap:5px;"
+                              >
+                                <div style="display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--text-muted);">
+                                  <span style="text-transform:uppercase;letter-spacing:0.04em;font-weight:600;">
+                                    {item().category}
+                                  </span>
+                                  <Show when={item().mcpServer}>
+                                    <span>Server: {item().mcpServer}</span>
+                                  </Show>
+                                  <Show when={item().ts > 0}>
+                                    <span>{formatClock(item().ts)}</span>
+                                  </Show>
+                                  <span class="spacer" />
+                                  <Show when={item().failed}>
+                                    <span style="color:var(--err);font-weight:600;">
+                                      {item().exitCode !== null ? `Exited with code ${item().exitCode}` : "Failed"}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <pre
+                                  style="margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--mono);font-size:11.5px;line-height:1.5;color:var(--text-soft);max-height:260px;overflow-y:auto;"
+                                >
+                                  {item().text}
+                                </pre>
+                              </div>
+                            </Show>
                           </div>
                         }
                       >
-                        <div class="t3-step-row cmd">
-                          <span class="t3-cmd-ico">
-                            <IconTerminal size={11} />
-                          </span>
-                          <code class="t3-cmd-text">{item().text}</code>
-                          <button
-                            type="button"
-                            class="t3-copy-btn"
-                            title="Copy command"
-                            onClick={() => copyText(item().key, item().text)}
-                          >
-                            {copiedKey() === item().key ? "✓" : "Copy"}
-                          </button>
-                        </div>
+                        <div class="t3-thought-prose">{item().text}</div>
                       </Show>
-                    }
-                  >
-                    <div class="t3-thought-prose">{item().text}</div>
-                  </Show>
-                )}
-              </For>
+                    );
+                  }}
+                </For>
+              </Show>
             </div>
           </div>
         </Show>

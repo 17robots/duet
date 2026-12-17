@@ -11,7 +11,10 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import { SecretsVaultPanel } from "./SecretsVaultPanel";
 import { useTheme } from "./theme";
+import { UsagePanel } from "./UsagePanel";
 import type {
   MobileAppSettings,
   PairedHost,
@@ -21,10 +24,13 @@ import type {
   ScheduleRecord,
 } from "./types";
 
+export type ControlsTab = "controls" | "usage" | "diagnostics" | "vault";
+
 interface ControlsModalProps {
   host: PairedHost;
   workspace: string;
   activeRuns: RunRecord[];
+  initialTab?: ControlsTab;
   onClose: () => void;
   onBroadcastDone: (count: number) => void;
   onRunTriggered: (runId: string) => void;
@@ -41,11 +47,16 @@ export function ControlsModal({
   host,
   workspace,
   activeRuns,
+  initialTab = "controls",
   onClose,
   onBroadcastDone,
   onRunTriggered,
 }: ControlsModalProps) {
   const { theme } = useTheme();
+  const [activeTab, setActiveTab] = useState<ControlsTab>(initialTab);
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<MobileAppSettings | null>(null);
@@ -165,7 +176,15 @@ export function ControlsModal({
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
       <View style={[styles.header, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>Controls &amp; Schedules</Text>
+          <Text style={[styles.title, { color: theme.text }]}>
+            {activeTab === "usage"
+              ? "Usage & Quotas"
+              : activeTab === "diagnostics"
+                ? "Diagnostics & Storage"
+                : activeTab === "vault"
+                  ? "Secrets Vault"
+                  : "Controls & Schedules"}
+          </Text>
           <Text style={[styles.sub, { color: theme.textMuted }]}>
             {host.name} · {workspace === "home" ? "Home" : `/${workspace}`}
           </Text>
@@ -179,6 +198,65 @@ export function ControlsModal({
         </Pressable>
       </View>
 
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 6,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderBottomWidth: StyleSheet.hairlineWidth,
+          borderBottomColor: theme.border,
+          backgroundColor: theme.bg,
+        }}
+      >
+        {(
+          [
+            { id: "controls", label: "Controls" },
+            { id: "usage", label: "Usage" },
+            { id: "diagnostics", label: "Health" },
+            { id: "vault", label: "Secrets" },
+          ] as const
+        ).map((t) => {
+          const on = activeTab === t.id;
+          return (
+            <Pressable
+              key={t.id}
+              style={{
+                flex: 1,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                alignItems: "center",
+                borderColor: on ? theme.accent : theme.border,
+                backgroundColor: on ? theme.accentBg : theme.bgCard,
+              }}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setActiveTab(t.id);
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11.8,
+                  fontWeight: "600",
+                  color: on ? theme.accent : theme.textMuted,
+                }}
+              >
+                {t.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {activeTab === "usage" ? (
+        <UsagePanel host={host} />
+      ) : activeTab === "diagnostics" ? (
+        <DiagnosticsPanel host={host} />
+      ) : activeTab === "vault" ? (
+        <SecretsVaultPanel host={host} />
+      ) : (
+        <>
       {statusMsg ? (
         <View style={[styles.banner, { backgroundColor: theme.accentBg, borderBottomColor: theme.border }]}>
           <Text style={[styles.bannerTxt, { color: theme.accent }]}>{statusMsg}</Text>
@@ -403,6 +481,8 @@ export function ControlsModal({
             ))}
           </View>
         </ScrollView>
+      )}
+        </>
       )}
     </View>
   );

@@ -1,6 +1,8 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { api } from "./api";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { PermissionsPanel } from "./PermissionsPanel";
+import { RedactedText } from "./RedactedText";
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
 import { playDoneChime } from "./sound";
 import {
@@ -10,14 +12,33 @@ import {
   savePromptSnippet,
 } from "./snippets";
 import {
+  SUPPORTED_LOCALES,
+  type ScreenReaderMode,
+  type TimeFormatPref,
+  formatTimePref,
+  locale as currentLocale,
+  screenReaderMode as currentScreenReaderMode,
+  setLocale,
+  setScreenReaderMode,
+  setTimeFormat,
+  timeFormat as currentTimeFormat,
+} from "./i18n";
+import {
   IconBranch,
+  IconCheck,
   IconChevronDown,
+  IconDownload,
   IconFileCode,
   IconFlask,
   IconFolder,
   IconGlobe,
+  IconInfo,
   IconKeyboard,
+  IconLock,
+  IconPlay,
   IconPlus,
+  IconRefresh,
+  IconSearch,
   IconSettings,
   IconSliders,
   IconSparkles,
@@ -27,6 +48,7 @@ import {
 import {
   ACCENTS,
   ALL_WIDTH_PRESETS,
+  type AppearanceMode,
   type AppearancePrefs,
   THEMES,
 } from "./themes";
@@ -35,9 +57,18 @@ import {
   KEYBIND_GROUPS,
   type KeybindActionId,
   type KeybindMap,
+  addExtraBinding,
   eventToChord,
+  exportKeybindsJson,
   findKeybindConflicts,
   formatChord,
+  getChordsForAction,
+  getWhenClause,
+  importKeybindsJson,
+  loadKeybindsV2,
+  removeExtraBinding,
+  setWhenClause,
+  unassignAction,
 } from "./keybinds";
 import type {
   AnalyticsResponse,
@@ -45,12 +76,20 @@ import type {
   ColumnWidthPreset,
   ConnectionKind,
   ConnectionRecord,
+  DiscoveredMcpServer,
   DiscoveredTool,
+  ExternalEditorItem,
   KnowledgeListResponse,
+  ProviderInstanceRecord,
   ProviderStatus,
+  RepoDuetConfig,
   ScheduleRecord,
+  SecretListResponse,
+  SecretTestResponse,
   UsageSummaryResponse,
   VcsToolsStatus,
+  WorkflowFileInfo,
+  WorkflowQuestionRecord,
   WorkspacePreset,
 } from "./types";
 
@@ -63,7 +102,226 @@ export type SettingsTabId =
   | "vcs"
   | "connections"
   | "schedules"
+  | "secrets"
+  | "archive"
+  | "diagnostics"
   | "keys";
+
+const VALID_SETTINGS_TABS = new Set<SettingsTabId>([
+  "general",
+  "appearance",
+  "projects",
+  "workflows",
+  "prompts",
+  "vcs",
+  "connections",
+  "schedules",
+  "secrets",
+  "archive",
+  "diagnostics",
+  "keys",
+]);
+
+function normalizeSettingsTab(raw: string | undefined): SettingsTabId | null {
+  if (!raw) return null;
+  if (VALID_SETTINGS_TABS.has(raw as SettingsTabId)) return raw as SettingsTabId;
+  return null;
+}
+
+interface SettingsSearchEntry {
+  id: string;
+  tab: SettingsTabId;
+  label: string;
+  sub: string;
+  keywords: string;
+}
+
+const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  { id: "gen-provider", tab: "general", label: "Default Provider & Effort", sub: "General", keywords: "provider model default reasoning effort mode plan auto" },
+  { id: "gen-chat", tab: "general", label: "Chat & Composer", sub: "General", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message" },
+  { id: "gen-confirm", tab: "general", label: "Confirmations & Guardrails", sub: "General", keywords: "confirm delete settle terminal unpin quit guard hold double press" },
+  { id: "gen-autosettle", tab: "general", label: "Auto-Settle Policies", sub: "General", keywords: "auto settle inactivity days pr merge strip ai agent credits co-authored" },
+  { id: "gen-notify", tab: "general", label: "Notifications & Chimes", sub: "General", keywords: "notifications sound chime desktop in-app alerts off both" },
+  { id: "gen-i18n", tab: "general", label: "Localization & Accessibility", sub: "General", keywords: "language locale i18n 12h 24h time format screen reader aria" },
+  { id: "gen-perms", tab: "general", label: "Permissions & Safety", sub: "General", keywords: "permissions sandbox dangerous command guard policy allowlist" },
+  { id: "gen-prompt", tab: "general", label: "Global System Instructions", sub: "General", keywords: "system prompt instructions post-edit hook compact context" },
+  { id: "gen-welcome", tab: "general", label: "Welcome Wizard & Usage Dashboard", sub: "General", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
+  { id: "app-studio", tab: "appearance", label: "Visual Theme Studio & Typography", sub: "Layout & Theme", keywords: "theme studio custom css fonts typography contrast glass opacity" },
+  { id: "app-mode", tab: "appearance", label: "Appearance Mode & Sidebar Mode", sub: "Layout & Theme", keywords: "system dark light appearance sidebar inbox projects" },
+  { id: "app-layout", tab: "appearance", label: "Column Widths & Color Themes", sub: "Layout & Theme", keywords: "column width presets reading width accent motion scale auto-park" },
+  { id: "proj-ws", tab: "projects", label: "Workspaces & Project Roots", sub: "Workspaces", keywords: "workspace project folder path dev cmd preview url import" },
+  { id: "wf-editor", tab: "workflows", label: "Workflow Editor & Pipelines", sub: "Workflows", keywords: "workflow dcf pipeline steps approval gate" },
+  { id: "wf-needs", tab: "workflows", label: "Needs You Decision Queue", sub: "Workflows", keywords: "needs you workflow questions pending decision answer choice" },
+  { id: "pr-prompts", tab: "prompts", label: "Prompts, Knowledge & Analytics", sub: "Prompts & Stats", keywords: "slash prompts snippets memory agents.md claude.md skills arena stats" },
+  { id: "vcs-jj", tab: "vcs", label: "VCS (Jujutsu jj & Git)", sub: "VCS", keywords: "vcs jj jujutsu git worktree gh github base revision cleanup" },
+  { id: "conn-inst", tab: "connections", label: "Multi-Instance Providers", sub: "Connections", keywords: "multi-instance provider codex_home shadow_home isolated account profile" },
+  { id: "conn-mcp", tab: "connections", label: "MCP Servers & Found in Your Agents", sub: "Connections", keywords: "mcp server adopt discovered agents claude codex cursor opencode stdio http" },
+  { id: "conn-bridges", tab: "connections", label: "Issues, Remote SSH & Bridges", sub: "Connections", keywords: "github linear gitlab jira telegram discord webhook ssh tailscale" },
+  { id: "sch-runs", tab: "schedules", label: "Scheduled Runs & Webhook Triggers", sub: "Schedules", keywords: "schedule cron interval weekdays once webhook hmac filter coalesce gate script templates deliveries" },
+  { id: "sec-vault", tab: "secrets", label: "Secrets Vault & 1Password (op://)", sub: "Secrets", keywords: "secrets vault 0600 1password op:// api key token test resolve" },
+  { id: "arc-vault", tab: "archive", label: "Archive Vault", sub: "Archive Vault", keywords: "archive vault cold threads unarchive restore delete history" },
+  { id: "diag-mon", tab: "diagnostics", label: "Diagnostics, Resource Monitor & Maintenance", sub: "Diagnostics", keywords: "diagnostics proc cpu ram disk sqlite vacuum worktrees logs browser cache power policy cli path licenses labs" },
+  { id: "keys-bind", tab: "keys", label: "Keybinds, Chords & JSON Export/Import", sub: "Keybinds", keywords: "keybinds shortcuts hotkeys export import json alternate chord unassign when clause" },
+];
+
+type ScheduleTypeMode = "interval" | "time" | "once" | "webhook";
+type ScheduleThreadMode = "new" | "continue" | "fresh";
+type ScheduleWorkspaceMode = "checkout" | "worktree";
+
+interface ScheduleExtendedFields {
+  schedule_type?: ScheduleTypeMode | string;
+  weekdays?: string;
+  run_at?: string;
+  gate_script?: string;
+  thread_mode?: ScheduleThreadMode | string;
+  target_run_id?: string;
+  workspace_mode?: ScheduleWorkspaceMode | string;
+  webhook_secret?: string;
+  webhook_filter?: string;
+  coalesce_secs?: number;
+}
+
+type RichScheduleRecord = ScheduleRecord & ScheduleExtendedFields;
+
+interface ScheduleDeliveryItem {
+  id: number;
+  status: string;
+  signature_ok: boolean;
+  payload_preview: string;
+  rendered_prompt: string;
+  run_id: string;
+  created_at: number;
+}
+
+interface ArchivedRunItem {
+  id: string;
+  workspace: string;
+  title: string;
+  prompt: string;
+  status: string;
+  created_at: number;
+  updated_at: number;
+  vault_archived_at: number;
+  worktree_branch?: string;
+}
+
+const SCHEDULE_WEEKDAYS: Array<{ code: string; label: string }> = [
+  { code: "Su", label: "Su" },
+  { code: "Mo", label: "Mo" },
+  { code: "Tu", label: "Tu" },
+  { code: "We", label: "We" },
+  { code: "Th", label: "Th" },
+  { code: "Fr", label: "Fr" },
+  { code: "Sa", label: "Sa" },
+];
+
+const SCHEDULE_STARTER_TEMPLATES: Array<{
+  id: string;
+  label: string;
+  name: string;
+  schedule_type: ScheduleTypeMode;
+  interval_mins: number;
+  weekdays: string;
+  run_at: string;
+  gate_script: string;
+  thread_mode: ScheduleThreadMode;
+  workspace_mode: ScheduleWorkspaceMode;
+  webhook_filter: string;
+  coalesce_secs: number;
+  prompt: string;
+}> = [
+  {
+    id: "daily-pr-triage",
+    label: "Daily PR Triage",
+    name: "Daily PR Triage",
+    schedule_type: "time",
+    interval_mins: 1440,
+    weekdays: "Mo,Tu,We,Th,Fr",
+    run_at: "09:00",
+    gate_script: "gh pr list --state open --json number | grep -q number",
+    thread_mode: "new",
+    workspace_mode: "checkout",
+    webhook_filter: "",
+    coalesce_secs: 0,
+    prompt:
+      "Review all open Pull Requests in this repository, summarize failing CI checks, identify stale reviews, and suggest prioritized next actions.",
+  },
+  {
+    id: "nightly-test-sweep",
+    label: "Nightly Test Sweep",
+    name: "Nightly Test Sweep",
+    schedule_type: "time",
+    interval_mins: 1440,
+    weekdays: "Su,Mo,Tu,We,Th,Fr,Sa",
+    run_at: "02:00",
+    gate_script: "",
+    thread_mode: "fresh",
+    workspace_mode: "worktree",
+    webhook_filter: "",
+    coalesce_secs: 0,
+    prompt:
+      "Run the full test suite and typechecker, diagnose any regressions or flaky tests, and propose a minimal verified fix.",
+  },
+  {
+    id: "ci-failure-watcher",
+    label: "CI Failure Watcher",
+    name: "CI Failure Watcher",
+    schedule_type: "webhook",
+    interval_mins: 60,
+    weekdays: "",
+    run_at: "",
+    gate_script: "",
+    thread_mode: "new",
+    workspace_mode: "worktree",
+    webhook_filter: "conclusion==failure",
+    coalesce_secs: 45,
+    prompt:
+      "Inspect the failing CI workflow run from the webhook payload, reproduce the failure locally, and draft a targeted fix with verification output.",
+  },
+];
+
+const SCHEDULE_META_STORAGE_KEY = "duet.schedules.meta.v1";
+
+function loadScheduleMetaCache(): Record<string, ScheduleExtendedFields> {
+  try {
+    const raw = localStorage.getItem(SCHEDULE_META_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, ScheduleExtendedFields>;
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+function saveScheduleMetaCache(map: Record<string, ScheduleExtendedFields>): void {
+  try {
+    localStorage.setItem(SCHEDULE_META_STORAGE_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function parseQuestionChoices(raw: string): Array<{ value: string; label: string }> {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed
+        .map((item) => {
+          if (typeof item === "string") return { value: item, label: item };
+          if (item && typeof item === "object") {
+            const obj = item as Record<string, unknown>;
+            const val = String(obj.value ?? obj.id ?? obj.label ?? "");
+            const lbl = String(obj.label ?? obj.title ?? val);
+            if (val) return { value: val, label: lbl };
+          }
+          return null;
+        })
+        .filter((x): x is { value: string; label: string } => Boolean(x));
+    }
+  } catch {}
+  return [
+    { value: "approve", label: "Approve" },
+    { value: "reject", label: "Reject" },
+  ];
+}
 
 function ToggleSwitch(props: {
   checked: boolean;
@@ -87,7 +345,7 @@ function ToggleSwitch(props: {
 
 export interface SettingsModalProps {
   open: boolean;
-  initialTab?: SettingsTabId;
+  initialTab?: SettingsTabId | string;
   providers: ProviderStatus[];
   defaultProvider: string;
   workspaces: string[];
@@ -114,6 +372,11 @@ export interface SettingsModalProps {
   onApplyWidthToOpenTools?: (width: ColumnWidthPreset) => void;
   onSettingsChanged?: (settings: AppSettings) => void;
   onOpenImport?: (category?: "projects" | "threads" | "mcps") => void;
+  onOpenThemeEditor?: () => void;
+  onOpenUsageDashboard?: () => void;
+  onOpenWelcome?: () => void;
+  onToast?: (msg: string) => void;
+  onRefreshRuns?: () => void;
 }
 
 export function SettingsModal(props: SettingsModalProps) {
@@ -121,16 +384,100 @@ export function SettingsModal(props: SettingsModalProps) {
   const [saving, setSaving] = createSignal(false);
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
+  // Instant full-text settings search & 3-axis scope header bar
+  const [settingsQuery, setSettingsQuery] = createSignal("");
+  const [settingsScope, setSettingsScope] = createSignal<string>("global");
+  const [scopeRepoConfig, setScopeRepoConfig] = createSignal<RepoDuetConfig | null>(null);
+  const [detectedEditors, setDetectedEditors] = createSignal<ExternalEditorItem[]>([]);
+
+  const matchingSearchEntries = createMemo(() => {
+    const q = settingsQuery().trim().toLowerCase();
+    if (!q) return [];
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return SETTINGS_SEARCH_INDEX.filter((entry) => {
+      const hay = `${entry.label} ${entry.sub} ${entry.keywords}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    }).slice(0, 12);
+  });
+
+  const matchingTabSet = createMemo(() => {
+    const q = settingsQuery().trim().toLowerCase();
+    if (!q) return null;
+    const set = new Set<SettingsTabId>();
+    for (const entry of matchingSearchEntries()) {
+      set.add(entry.tab);
+    }
+    return set;
+  });
+
+  const isTabVisibleInNav = (id: SettingsTabId) => {
+    const set = matchingTabSet();
+    if (!set) return true;
+    return set.has(id);
+  };
+
   // Workspaces form & per-row preset disclosure
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
   const [wsAddOpen, setWsAddOpen] = createSignal(false);
   const [expandedWsPreset, setExpandedWsPreset] = createSignal<string | null>(null);
 
-  // Keybinds recorder & search filter
+  // Keybinds recorder, V2 chords/when-clauses & JSON export/import
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
+  const [recordingExtraId, setRecordingExtraId] = createSignal<KeybindActionId | null>(null);
   const [keyFilter, setKeyFilter] = createSignal("");
-  const keyConflicts = createMemo(() => findKeybindConflicts(props.keybinds));
+  const [kbVersion, setKbVersion] = createSignal(0);
+  const [kbImportOpen, setKbImportOpen] = createSignal(false);
+  const [kbImportDraft, setKbImportDraft] = createSignal("");
+  const [kbImportError, setKbImportError] = createSignal("");
+  const [kbWhenOpenId, setKbWhenOpenId] = createSignal<KeybindActionId | null>(null);
+  const keyConflicts = createMemo(() => {
+    kbVersion();
+    return findKeybindConflicts(props.keybinds, loadKeybindsV2().extraBindings);
+  });
+
+  const notifyUser = (text: string, ok = true) => {
+    setSaveMsg({ ok, text });
+    props.onToast?.(text);
+  };
+
+  // Secrets Vault (0600 + 1Password op://)
+  const [secretsData, setSecretsData] = createSignal<SecretListResponse | null>(null);
+  const [secretsLoading, setSecretsLoading] = createSignal(false);
+  const [secretKey, setSecretKey] = createSignal("");
+  const [secretVal, setSecretVal] = createSignal("");
+  const [secretSource, setSecretSource] = createSignal<"stored" | "one_password">("stored");
+  const [secretBusy, setSecretBusy] = createSignal(false);
+  const [secretTestingKey, setSecretTestingKey] = createSignal("");
+  const [secretTestResults, setSecretTestResults] = createSignal<Record<string, SecretTestResponse>>({});
+
+  // Archive Vault
+  const [archivedRuns, setArchivedRuns] = createSignal<ArchivedRunItem[]>([]);
+  const [archiveQuery, setArchiveQuery] = createSignal("");
+  const [archiveLoading, setArchiveLoading] = createSignal(false);
+  const [archiveConfirmDeleteId, setArchiveConfirmDeleteId] = createSignal("");
+  const [archiveBusyId, setArchiveBusyId] = createSignal("");
+
+  // Workflow "Needs you" Decision Queue
+  const [wfQuestions, setWfQuestions] = createSignal<WorkflowQuestionRecord[]>([]);
+  const [wfQuestionsLoading, setWfQuestionsLoading] = createSignal(false);
+  const [wfSelectedChoice, setWfSelectedChoice] = createSignal<Record<string, string>>({});
+  const [wfReasonDraft, setWfReasonDraft] = createSignal<Record<string, string>>({});
+  const [wfAnsweringId, setWfAnsweringId] = createSignal("");
+
+  // Multi-Instance Providers & Discovered Agent MCPs (Connections tab)
+  const [providerInstances, setProviderInstances] = createSignal<ProviderInstanceRecord[]>([]);
+  const [addingInstance, setAddingInstance] = createSignal(false);
+  const [editingInstId, setEditingInstId] = createSignal("");
+  const [instDriver, setInstDriver] = createSignal("codex");
+  const [instName, setInstName] = createSignal("");
+  const [instLabel, setInstLabel] = createSignal("");
+  const [instColor, setInstColor] = createSignal("#38bdf8");
+  const [instShadowHome, setInstShadowHome] = createSignal("");
+  const [instCliArgs, setInstCliArgs] = createSignal("");
+  const [instModel, setInstModel] = createSignal("");
+  const [discoveredMcps, setDiscoveredMcps] = createSignal<DiscoveredMcpServer[]>([]);
+  const [adoptingMcpKey, setAdoptingMcpKey] = createSignal("");
 
   // Prompts library & Analytics state
   const [snippets, setSnippets] = createSignal<PromptSnippet[]>(loadPromptSnippets());
@@ -231,11 +578,34 @@ export function SettingsModal(props: SettingsModalProps) {
     void loadKnowledgeForWs(targetWs);
   };
 
-  // Schedules
-  const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
+  // Schedules (rich builder, editor, starter templates & webhook deliveries inspector)
+  const [schedules, setSchedules] = createSignal<RichScheduleRecord[]>([]);
+  const [schExtendedCache, setSchExtendedCache] = createSignal<Record<string, ScheduleExtendedFields>>(
+    loadScheduleMetaCache(),
+  );
+  const [editingSchId, setEditingSchId] = createSignal<string | null>(null);
   const [schName, setSchName] = createSignal("");
+  const [schWorkspace, setSchWorkspace] = createSignal<string>(props.workspaces[0] || "main");
+  const [schProvider, setSchProvider] = createSignal<string>("");
+  const [schModel, setSchModel] = createSignal<string>("");
+  const [schWorkflow, setSchWorkflow] = createSignal<string>("quick");
   const [schPrompt, setSchPrompt] = createSignal("");
+  const [schType, setSchType] = createSignal<ScheduleTypeMode>("interval");
   const [schMins, setSchMins] = createSignal(60);
+  const [schWeekdays, setSchWeekdays] = createSignal<string>("Mo,Tu,We,Th,Fr");
+  const [schRunAt, setSchRunAt] = createSignal<string>("09:00");
+  const [schGateScript, setSchGateScript] = createSignal<string>("");
+  const [schThreadMode, setSchThreadMode] = createSignal<ScheduleThreadMode>("new");
+  const [schTargetRunId, setSchTargetRunId] = createSignal<string>("");
+  const [schWorkspaceMode, setSchWorkspaceMode] = createSignal<ScheduleWorkspaceMode>("checkout");
+  const [schWebhookSecret, setSchWebhookSecret] = createSignal<string>("");
+  const [schWebhookFilter, setSchWebhookFilter] = createSignal<string>("");
+  const [schCoalesceSecs, setSchCoalesceSecs] = createSignal<number>(0);
+  const [schSaving, setSchSaving] = createSignal(false);
+  const [workflowsList, setWorkflowsList] = createSignal<WorkflowFileInfo[]>([]);
+  const [deliveriesSchId, setDeliveriesSchId] = createSignal<string | null>(null);
+  const [deliveriesMap, setDeliveriesMap] = createSignal<Record<string, ScheduleDeliveryItem[]>>({});
+  const [deliveriesLoading, setDeliveriesLoading] = createSignal(false);
 
   // App Settings (General + VCS)
   const [appSettings, setAppSettings] = createSignal<AppSettings>({
@@ -382,10 +752,522 @@ export function SettingsModal(props: SettingsModalProps) {
   const [epModel, setEpModel] = createSignal("");
   const [epApiKeyEnv, setEpApiKeyEnv] = createSignal("");
 
+  const mergeScheduleWithMeta = (item: RichScheduleRecord): RichScheduleRecord => {
+    const cached = schExtendedCache()[item.id];
+    if (!cached) return item;
+    return {
+      ...cached,
+      ...item,
+      schedule_type: item.schedule_type || cached.schedule_type || "interval",
+      weekdays: item.weekdays ?? cached.weekdays ?? "",
+      run_at: item.run_at ?? cached.run_at ?? "",
+      gate_script: item.gate_script ?? cached.gate_script ?? "",
+      thread_mode: item.thread_mode || cached.thread_mode || "new",
+      target_run_id: item.target_run_id ?? cached.target_run_id ?? "",
+      workspace_mode: item.workspace_mode || cached.workspace_mode || "checkout",
+      webhook_secret: item.webhook_secret ?? cached.webhook_secret ?? "",
+      webhook_filter: item.webhook_filter ?? cached.webhook_filter ?? "",
+      coalesce_secs: item.coalesce_secs ?? cached.coalesce_secs ?? 0,
+    };
+  };
+
   const loadSchedules = async () => {
     try {
-      setSchedules(await api.schedulesList());
+      const list = (await api.schedulesList()) as RichScheduleRecord[];
+      setSchedules(list.map(mergeScheduleWithMeta));
     } catch {}
+  };
+
+  const loadWorkflowsList = async () => {
+    try {
+      setWorkflowsList(await api.workflows());
+    } catch {}
+  };
+
+  const resetScheduleForm = () => {
+    setEditingSchId(null);
+    setSchName("");
+    setSchWorkspace(props.workspaces[0] || "main");
+    setSchProvider("");
+    setSchModel("");
+    setSchWorkflow("quick");
+    setSchPrompt("");
+    setSchType("interval");
+    setSchMins(60);
+    setSchWeekdays("Mo,Tu,We,Th,Fr");
+    setSchRunAt("09:00");
+    setSchGateScript("");
+    setSchThreadMode("new");
+    setSchTargetRunId("");
+    setSchWorkspaceMode("checkout");
+    setSchWebhookSecret("");
+    setSchWebhookFilter("");
+    setSchCoalesceSecs(0);
+  };
+
+  const startEditSchedule = (raw: RichScheduleRecord) => {
+    const s = mergeScheduleWithMeta(raw);
+    setEditingSchId(s.id);
+    setSchName(s.name || "");
+    setSchWorkspace(s.workspace || props.workspaces[0] || "main");
+    setSchProvider(s.provider || "");
+    setSchModel(s.model || "");
+    setSchWorkflow(s.workflow || "quick");
+    setSchPrompt(s.prompt || "");
+    const st = (s.schedule_type as ScheduleTypeMode) || "interval";
+    setSchType(st === "time" || st === "once" || st === "webhook" ? st : "interval");
+    setSchMins(Math.max(1, s.interval_mins || 60));
+    setSchWeekdays(s.weekdays || "Mo,Tu,We,Th,Fr");
+    setSchRunAt(s.run_at || (st === "time" ? "09:00" : ""));
+    setSchGateScript(s.gate_script || "");
+    const tm = (s.thread_mode as ScheduleThreadMode) || "new";
+    setSchThreadMode(tm === "continue" || tm === "fresh" ? tm : "new");
+    setSchTargetRunId(s.target_run_id || "");
+    setSchWorkspaceMode(s.workspace_mode === "worktree" ? "worktree" : "checkout");
+    setSchWebhookSecret(s.webhook_secret || "");
+    setSchWebhookFilter(s.webhook_filter || "");
+    setSchCoalesceSecs(Number(s.coalesce_secs || 0));
+  };
+
+  const toggleScheduleWeekday = (code: string) => {
+    const current = schWeekdays()
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const has = current.includes(code);
+    const next = has ? current.filter((x) => x !== code) : [...current, code];
+    const ordered = SCHEDULE_WEEKDAYS.map((d) => d.code).filter((c) => next.includes(c));
+    setSchWeekdays(ordered.join(","));
+  };
+
+  const applyScheduleTemplate = (tplId: string) => {
+    const tpl = SCHEDULE_STARTER_TEMPLATES.find((x) => x.id === tplId);
+    if (!tpl) return;
+    setEditingSchId(null);
+    setSchName(tpl.name);
+    setSchType(tpl.schedule_type);
+    setSchMins(tpl.interval_mins);
+    setSchWeekdays(tpl.weekdays);
+    setSchRunAt(tpl.run_at);
+    setSchGateScript(tpl.gate_script);
+    setSchThreadMode(tpl.thread_mode);
+    setSchWorkspaceMode(tpl.workspace_mode);
+    setSchWebhookFilter(tpl.webhook_filter);
+    setSchCoalesceSecs(tpl.coalesce_secs);
+    setSchPrompt(tpl.prompt);
+  };
+
+  const submitScheduleForm = async () => {
+    if (!schPrompt().trim()) return;
+    setSchSaving(true);
+    setSaveMsg(null);
+    const ws = schWorkspace() || props.workspaces[0] || "main";
+    const cwd = props.workspaceDirs[ws] || ".";
+    const provider = schProvider().trim() || props.defaultProvider;
+    const extended: ScheduleExtendedFields = {
+      schedule_type: schType(),
+      weekdays: schType() === "time" ? schWeekdays() : "",
+      run_at: schType() === "time" || schType() === "once" ? schRunAt().trim() : "",
+      gate_script: schGateScript().trim(),
+      thread_mode: schThreadMode(),
+      target_run_id: schThreadMode() === "continue" ? schTargetRunId().trim() : "",
+      workspace_mode: schWorkspaceMode(),
+      webhook_secret: schType() === "webhook" ? schWebhookSecret().trim() : "",
+      webhook_filter: schType() === "webhook" ? schWebhookFilter().trim() : "",
+      coalesce_secs: schType() === "webhook" ? Math.max(0, Number(schCoalesceSecs()) || 0) : 0,
+    };
+    const fullPayload = {
+      name: schName().trim() || "Recurring Check",
+      workspace: ws,
+      workflow: schWorkflow().trim() || "quick",
+      provider,
+      model: schModel().trim(),
+      prompt: schPrompt().trim(),
+      cwd,
+      interval_mins: Math.max(1, Number(schMins()) || 60),
+      ...extended,
+    };
+    try {
+      const editId = editingSchId();
+      if (editId) {
+        await api.scheduleUpdate(editId, fullPayload);
+        const nextCache = { ...schExtendedCache(), [editId]: extended };
+        setSchExtendedCache(nextCache);
+        saveScheduleMetaCache(nextCache);
+        notifyUser(`Updated schedule "${fullPayload.name}".`);
+      } else {
+        const created = await api.scheduleCreate({
+          name: fullPayload.name,
+          workspace: fullPayload.workspace,
+          workflow: fullPayload.workflow,
+          provider: fullPayload.provider,
+          model: fullPayload.model,
+          prompt: fullPayload.prompt,
+          cwd: fullPayload.cwd,
+          interval_mins: fullPayload.interval_mins,
+        });
+        if (created?.id) {
+          try {
+            await api.scheduleUpdate(created.id, fullPayload);
+          } catch {}
+          const nextCache = { ...schExtendedCache(), [created.id]: extended };
+          setSchExtendedCache(nextCache);
+          saveScheduleMetaCache(nextCache);
+        }
+        notifyUser(`Created schedule "${fullPayload.name}".`);
+      }
+      resetScheduleForm();
+      await loadSchedules();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed saving schedule", false);
+    } finally {
+      setSchSaving(false);
+    }
+  };
+
+  const toggleScheduleDeliveries = async (id: string) => {
+    if (deliveriesSchId() === id) {
+      setDeliveriesSchId(null);
+      return;
+    }
+    setDeliveriesSchId(id);
+    setDeliveriesLoading(true);
+    try {
+      const res = await api.scheduleDeliveries(id);
+      setDeliveriesMap((prev) => ({
+        ...prev,
+        [id]: (res.deliveries ?? []) as ScheduleDeliveryItem[],
+      }));
+    } catch {
+      setDeliveriesMap((prev) => ({ ...prev, [id]: [] }));
+    } finally {
+      setDeliveriesLoading(false);
+    }
+  };
+
+  // Secrets Vault loaders & actions
+  const loadSecrets = async () => {
+    setSecretsLoading(true);
+    try {
+      setSecretsData(await api.secretsList());
+    } catch {
+      setSecretsData(null);
+    } finally {
+      setSecretsLoading(false);
+    }
+  };
+
+  const saveSecretEntry = async () => {
+    const key = secretKey().trim();
+    const val = secretVal().trim();
+    if (!key || !val) return;
+    setSecretBusy(true);
+    try {
+      const src = val.startsWith("op://") ? "one_password" : secretSource();
+      await api.secretsUpsert(key, val, src);
+      setSecretKey("");
+      setSecretVal("");
+      notifyUser(`Saved secret ${key}.`);
+      await loadSecrets();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed saving secret", false);
+    } finally {
+      setSecretBusy(false);
+    }
+  };
+
+  const testSecretEntry = async (key: string, value = "") => {
+    setSecretTestingKey(key);
+    try {
+      const res = await api.secretsTest(key, value);
+      setSecretTestResults((prev) => ({ ...prev, [key]: res }));
+      notifyUser(
+        res.resolved ? `Resolved ${key}: ${res.detail || "OK"}` : `${key}: ${res.detail || "Unresolved"}`,
+        Boolean(res.ok && res.resolved),
+      );
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Secret resolution test failed", false);
+    } finally {
+      setSecretTestingKey("");
+    }
+  };
+
+  const deleteSecretEntry = async (key: string) => {
+    setSecretBusy(true);
+    try {
+      await api.secretsDelete(key);
+      setSecretTestResults((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      notifyUser(`Deleted secret ${key}.`);
+      await loadSecrets();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed deleting secret", false);
+    } finally {
+      setSecretBusy(false);
+    }
+  };
+
+  // Archive Vault loaders & actions
+  const loadArchivedRuns = async (q = archiveQuery()) => {
+    setArchiveLoading(true);
+    try {
+      const res = await api.vaultArchivedList(q.trim());
+      setArchivedRuns((res.runs ?? []) as ArchivedRunItem[]);
+    } catch {
+      setArchivedRuns([]);
+    } finally {
+      setArchiveLoading(false);
+    }
+  };
+
+  const handleUnarchiveRun = async (id: string) => {
+    setArchiveBusyId(id);
+    try {
+      await api.vaultUnarchiveRun(id);
+      setArchivedRuns((prev) => prev.filter((r) => r.id !== id));
+      props.onRefreshRuns?.();
+      notifyUser("Restored thread from Archive Vault.");
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed to unarchive thread", false);
+    } finally {
+      setArchiveBusyId("");
+    }
+  };
+
+  const handlePermanentDeleteRun = async (id: string) => {
+    setArchiveBusyId(id);
+    setArchiveConfirmDeleteId("");
+    try {
+      await api.deleteRun(id);
+      setArchivedRuns((prev) => prev.filter((r) => r.id !== id));
+      props.onRefreshRuns?.();
+      notifyUser("Permanently deleted archived thread.");
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed to delete thread", false);
+    } finally {
+      setArchiveBusyId("");
+    }
+  };
+
+  // Workflow "Needs you" Decision Queue loaders & actions
+  const loadWorkflowQuestions = async () => {
+    setWfQuestionsLoading(true);
+    try {
+      const res = await api.workflowQuestionsList();
+      setWfQuestions(res.questions ?? []);
+    } catch {
+      setWfQuestions([]);
+    } finally {
+      setWfQuestionsLoading(false);
+    }
+  };
+
+  const pendingWorkflowQuestions = createMemo(() =>
+    wfQuestions().filter((q) => q.status === "pending" || !q.answer_choice),
+  );
+
+  const submitWorkflowQuestionAnswer = async (q: WorkflowQuestionRecord) => {
+    const choices = parseQuestionChoices(q.choices_json);
+    const chosen = wfSelectedChoice()[q.id] || choices[0]?.value || "";
+    if (!chosen) return;
+    const reason = (wfReasonDraft()[q.id] || "").trim();
+    setWfAnsweringId(q.id);
+    try {
+      await api.workflowQuestionAnswer(q.id, chosen, reason);
+      notifyUser(`Answered "${q.title}" with "${chosen}".`);
+      await loadWorkflowQuestions();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed submitting decision", false);
+    } finally {
+      setWfAnsweringId("");
+    }
+  };
+
+  // Multi-Instance Providers & Discovered Agent MCP loaders & actions
+  const loadProviderInstances = async () => {
+    try {
+      const res = await api.providerInstancesList();
+      setProviderInstances(res.instances ?? []);
+    } catch {}
+  };
+
+  const resetInstanceForm = () => {
+    setEditingInstId("");
+    setInstDriver("codex");
+    setInstName("");
+    setInstLabel("");
+    setInstColor("#38bdf8");
+    setInstShadowHome("");
+    setInstCliArgs("");
+    setInstModel("");
+  };
+
+  const startEditInstance = (inst: ProviderInstanceRecord) => {
+    setEditingInstId(inst.id);
+    setInstDriver(inst.driver || "codex");
+    setInstName(inst.display_name || "");
+    setInstLabel(inst.instance_label || "");
+    setInstColor(inst.accent_color || "#38bdf8");
+    setInstShadowHome(inst.shadow_home || "");
+    setInstCliArgs(inst.cli_args || "");
+    setInstModel(inst.model || "");
+    setAddingInstance(true);
+  };
+
+  const submitProviderInstance = async () => {
+    if (!instName().trim()) return;
+    setSaving(true);
+    try {
+      await api.providerInstancesUpsert({
+        id: editingInstId() || undefined,
+        driver: instDriver(),
+        display_name: instName().trim(),
+        instance_label: instLabel().trim(),
+        accent_color: instColor().trim(),
+        shadow_home: instShadowHome().trim(),
+        cli_args: instCliArgs().trim(),
+        model: instModel().trim(),
+      });
+      notifyUser(
+        editingInstId()
+          ? `Updated provider instance "${instName().trim()}".`
+          : `Added provider instance "${instName().trim()}".`,
+      );
+      resetInstanceForm();
+      setAddingInstance(false);
+      await loadProviderInstances();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed saving provider instance", false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteProviderInstance = async (id: string, name: string) => {
+    setSaving(true);
+    try {
+      await api.providerInstancesDelete(id);
+      notifyUser(`Removed provider instance "${name}".`);
+      await loadProviderInstances();
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : "Failed removing provider instance", false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const loadDiscoveredMcps = async () => {
+    try {
+      const res = await api.mcpDiscovered();
+      setDiscoveredMcps(res.servers ?? []);
+    } catch {}
+  };
+
+  const adoptDiscoveredMcp = async (srv: DiscoveredMcpServer) => {
+    const key = `${srv.source}:${srv.name}`;
+    setAdoptingMcpKey(key);
+    try {
+      await api.connectionSave({
+        kind: "mcp",
+        name: srv.name,
+        enabled: true,
+        command: srv.command || "",
+        args: srv.args || "",
+        endpoint: srv.endpoint || "",
+        scope: "global",
+      });
+      await loadConnections();
+      notifyUser(`Adopted MCP server "${srv.name}" from ${srv.source}.`);
+    } catch (err) {
+      notifyUser(err instanceof Error ? err.message : `Failed adopting ${srv.name}`, false);
+    } finally {
+      setAdoptingMcpKey("");
+    }
+  };
+
+  // Scope repo config & external editors loader
+  const loadScopeMetadata = async (scope: string) => {
+    if (scope === "global") {
+      setScopeRepoConfig(null);
+      return;
+    }
+    const dir = props.workspaceDirs[scope] || ".";
+    try {
+      setScopeRepoConfig(await api.projectConfig(dir));
+    } catch {
+      setScopeRepoConfig(null);
+    }
+  };
+
+  const loadDetectedEditors = async () => {
+    try {
+      const res = await api.editorsList();
+      setDetectedEditors(res.editors ?? []);
+    } catch {}
+  };
+
+  // Keybinds Export / Import helpers
+  const handleExportKeybinds = () => {
+    const json = exportKeybindsJson(props.keybinds);
+    try {
+      void navigator.clipboard?.writeText(json);
+    } catch {}
+    try {
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "duet-keybinds.json";
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {}
+    notifyUser("Exported keybinds JSON (downloaded & copied to clipboard).");
+  };
+
+  const handleImportKeybinds = () => {
+    const res = importKeybindsJson(kbImportDraft());
+    if (!res.ok || !res.config) {
+      setKbImportError(res.error || "Invalid keybinds JSON");
+      return;
+    }
+    for (const def of KEYBIND_DEFS) {
+      const nextChord = res.config.bindings[def.id];
+      if (typeof nextChord === "string") {
+        props.onUpdateKeybind(def.id, nextChord);
+      }
+    }
+    setKbVersion((v) => v + 1);
+    setKbImportError("");
+    setKbImportOpen(false);
+    setKbImportDraft("");
+    notifyUser("Imported keybinds configuration.");
+  };
+
+  // Notification 4-state derived helper
+  const effectiveNotificationMode = createMemo<"off" | "notifications" | "sound" | "both">(() => {
+    if (props.appearance.notificationMode) return props.appearance.notificationMode;
+    const notif = props.notifyEnabled;
+    const sound = appSettings().sound_enabled !== false;
+    if (notif && sound) return "both";
+    if (notif) return "notifications";
+    if (sound) return "sound";
+    return "off";
+  });
+
+  const applyNotificationMode = (mode: "off" | "notifications" | "sound" | "both") => {
+    const notif = mode === "notifications" || mode === "both";
+    const sound = mode === "sound" || mode === "both";
+    props.onUpdateAppearance({ notificationMode: mode });
+    if (notif !== props.notifyEnabled) {
+      props.onToggleNotify(notif);
+    }
+    if (sound && appSettings().sound_enabled === false) {
+      playDoneChime();
+    }
+    void persistAppSettings({ notify_enabled: notif, sound_enabled: sound });
   };
 
   const loadConnections = async () => {
@@ -481,16 +1363,28 @@ export function SettingsModal(props: SettingsModalProps) {
     () => props.open,
     (isOpen) => {
       if (isOpen) {
-        if (props.initialTab) setTab(props.initialTab);
+        const mappedTab = normalizeSettingsTab(props.initialTab);
+        if (mappedTab) setTab(mappedTab);
         setSaveMsg(null);
         setRecordingId(null);
+        setRecordingExtraId(null);
         setAddingConn(false);
         setAddMenuOpen(false);
-        // Lightweight settings fetch only; heavy tabs (Connections discovery, Schedules) lazy-load on visit
+        // Lightweight settings fetch only; heavy tabs lazy-load on visit
         void loadAppSettings();
+        if (detectedEditors().length === 0) void loadDetectedEditors();
       } else {
         setRecordingId(null);
+        setRecordingExtraId(null);
       }
+    },
+  );
+
+  createEffect(
+    () => ({ open: props.open, scope: settingsScope() }),
+    ({ open, scope }) => {
+      if (!open) return;
+      void loadScopeMetadata(scope);
     },
   );
 
@@ -500,29 +1394,48 @@ export function SettingsModal(props: SettingsModalProps) {
       if (!open) return;
       if (t === "connections") {
         void loadConnections();
+        void loadProviderInstances();
+        void loadDiscoveredMcps();
         if (discoveredTools().length === 0) void loadDiscovery(false);
       } else if (t === "schedules") {
         void loadSchedules();
+        void loadWorkflowsList();
+      } else if (t === "secrets") {
+        void loadSecrets();
+      } else if (t === "archive") {
+        void loadArchivedRuns();
+      } else if (t === "workflows") {
+        void loadWorkflowQuestions();
       }
     },
   );
 
-  // Capture key chord when recording a custom keybind
+  // Capture key chord when recording a custom primary or alternate keybind
   createEffect(
-    () => recordingId(),
-    (actionId) => {
-      if (!actionId) return;
+    () => ({ primary: recordingId(), extra: recordingExtraId() }),
+    ({ primary, extra }) => {
+      const activeId = primary || extra;
+      if (!activeId) return;
+      const isExtra = Boolean(!primary && extra);
       const onCapture = (e: KeyboardEvent) => {
         e.preventDefault();
         e.stopPropagation();
         if (e.key === "Escape") {
           setRecordingId(null);
+          setRecordingExtraId(null);
           return;
         }
         const chord = eventToChord(e);
         if (!chord) return;
-        props.onUpdateKeybind(actionId, chord);
-        setRecordingId(null);
+        if (isExtra) {
+          addExtraBinding(activeId, chord);
+          setKbVersion((v) => v + 1);
+          setRecordingExtraId(null);
+        } else {
+          props.onUpdateKeybind(activeId, chord);
+          setKbVersion((v) => v + 1);
+          setRecordingId(null);
+        }
       };
       window.addEventListener("keydown", onCapture, true);
       return () => window.removeEventListener("keydown", onCapture, true);
@@ -819,7 +1732,10 @@ export function SettingsModal(props: SettingsModalProps) {
     );
     const whOn = Boolean(s.webhook_trigger_secret?.trim() || s.webhook_trigger_label?.trim());
     return {
-      provider: builtinProviders().length + all.filter((c) => c.kind === "provider").length,
+      provider:
+        builtinProviders().length +
+        all.filter((c) => c.kind === "provider").length +
+        providerInstances().length,
       mcp: all.filter((c) => c.kind === "mcp").length,
       remote: all.filter((c) => c.kind === "remote").length,
       webhook: all.filter((c) => c.kind === "webhook").length,
@@ -946,19 +1862,19 @@ export function SettingsModal(props: SettingsModalProps) {
   const tabMeta: Record<SettingsTabId, { title: string; sub: string }> = {
     general: {
       title: "General",
-      sub: "Default agent behavior, reasoning effort, interaction mode, and notifications.",
+      sub: "Agent defaults, composer behavior, guardrails, auto-settle, notifications, and localization.",
     },
     appearance: {
       title: "Layout & Theme",
-      sub: "Configure Niri initial column widths, Alt+R layout cycle presets, themes, and motion.",
+      sub: "Visual Theme Studio, appearance mode, sidebar mode, column widths, themes, and motion.",
     },
     projects: {
       title: "Workspaces & Projects",
       sub: "Reorder workspaces and bind each to a project root for Chats, Terminals, Files, and Diffs.",
     },
     workflows: {
-      title: "Workflow Editor",
-      sub: "Visually design multi-step agent, shell, and approval pipelines — saved & validated as .dcf files automatically.",
+      title: "Workflows & Decisions",
+      sub: "Resolve pending workflow questions and visually design multi-step .dcf pipelines.",
     },
     prompts: {
       title: "Prompts & Analytics",
@@ -970,15 +1886,27 @@ export function SettingsModal(props: SettingsModalProps) {
     },
     connections: {
       title: "Connections",
-      sub: "Providers, MCP servers, remote hosts, webhooks, and detected CLIs.",
+      sub: "Providers, multi-instance accounts, MCP servers, remote hosts, webhooks, and detected CLIs.",
     },
     schedules: {
       title: "Scheduled Runs",
-      sub: "Recurring background agent runs persisted in SQLite.",
+      sub: "Interval, weekday, one-shot, and HMAC webhook triggers with pre-run gates and delivery logs.",
+    },
+    secrets: {
+      title: "Secrets Vault",
+      sub: "Write-only 0600 local secrets store and 1Password (op://) reference resolver.",
+    },
+    archive: {
+      title: "Archive Vault",
+      sub: "Search cold-archived threads, restore them to active workspaces, or permanently delete.",
+    },
+    diagnostics: {
+      title: "Diagnostics & Maintenance",
+      sub: "Live /proc resource monitor, SQLite VACUUM, storage cleanup, power policy, CLI PATH, and labs.",
     },
     keys: {
       title: "Keybinds",
-      sub: "Click any shortcut to rebind it (saved automatically). Alt+0 jumps Home; Alt+1–9 jumps to project workspaces.",
+      sub: "Rebind primary & alternate chords, configure when-clauses, or export/import JSON.",
     },
   };
 
@@ -1012,99 +1940,244 @@ export function SettingsModal(props: SettingsModalProps) {
       >
         <div class="modal-card settings-card glass-dialog">
           <div class="settings-layout">
-            {/* Sleek grouped left nav rail */}
+            {/* Sleek grouped left nav rail with instant full-text search */}
             <aside class="settings-nav">
               <div class="settings-nav-title">Settings</div>
-              <div class="settings-nav-group">Workspace</div>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "general" ? "active" : ""}`}
-                onClick={() => setTab("general")}
-              >
-                <IconSettings size={13} />
-                <span>General</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "appearance" ? "active" : ""}`}
-                onClick={() => setTab("appearance")}
-              >
-                <IconSparkles size={13} />
-                <span>Layout &amp; Theme</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "projects" ? "active" : ""}`}
-                onClick={() => setTab("projects")}
-              >
-                <IconFolder size={13} />
-                <span>Workspaces</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "workflows" ? "active" : ""}`}
-                onClick={() => setTab("workflows")}
-              >
-                <IconSparkles size={13} />
-                <span>Workflows</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "prompts" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("prompts");
-                  loadAnalyticsAndPrompts();
-                }}
-              >
-                <IconFlask size={13} />
-                <span>Prompts &amp; Stats</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
-                onClick={() => setTab("keys")}
-              >
-                <IconKeyboard size={13} />
-                <span>Keybinds</span>
-              </button>
-
-              <div class="settings-nav-group">Integrations</div>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("vcs");
-                  void loadConnections();
-                }}
-              >
-                <IconBranch size={13} />
-                <span>VCS</span>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "connections" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("connections");
-                  void loadConnections();
-                }}
-              >
-                <IconGlobe size={13} />
-                <span>Connections</span>
-                <Show when={connections().length > 0}>
-                  <span class="nav-count">{connections().length}</span>
+              <div class="settings-search-wrap" style="padding:4px 0 8px 0;margin-bottom:4px;">
+                <IconSearch size={12} />
+                <input
+                  type="text"
+                  class="ws-slim-input"
+                  style="flex:1;min-width:0;font-size:11.5px;padding:4px 7px;"
+                  placeholder="Search settings…"
+                  aria-label="Search settings"
+                  value={settingsQuery()}
+                  onInput={(e) => setSettingsQuery(e.currentTarget.value)}
+                />
+                <Show when={settingsQuery().trim().length > 0}>
+                  <button
+                    type="button"
+                    class="ws-icon-btn"
+                    title="Clear search"
+                    onClick={() => setSettingsQuery("")}
+                  >
+                    ×
+                  </button>
                 </Show>
-              </button>
-              <button
-                type="button"
-                class={`settings-nav-btn ${tab() === "schedules" ? "active" : ""}`}
-                onClick={() => {
-                  setTab("schedules");
-                  void loadSchedules();
-                }}
+              </div>
+
+              <Show when={settingsQuery().trim().length > 0}>
+                <div style="display:flex;flex-direction:column;gap:2px;margin-bottom:8px;max-height:175px;overflow-y:auto;padding-bottom:6px;border-bottom:1px solid var(--border);">
+                  <Show
+                    when={matchingSearchEntries().length > 0}
+                    fallback={
+                      <div style="font-size:11px;color:var(--text-muted);padding:4px 6px;">
+                        No matching settings
+                      </div>
+                    }
+                  >
+                    <For each={matchingSearchEntries()}>
+                      {(entry) => (
+                        <button
+                          type="button"
+                          class={`settings-nav-btn ${tab() === entry.tab ? "active" : ""}`}
+                          style="flex-direction:column;align-items:flex-start;gap:1px;padding:5px 8px;height:auto;"
+                          onClick={() => {
+                            setTab(entry.tab);
+                            if (entry.tab === "prompts") loadAnalyticsAndPrompts();
+                          }}
+                        >
+                          <span style="font-size:11.5px;font-weight:500;line-height:1.25;">
+                            {entry.label}
+                          </span>
+                          <span style="font-size:10px;color:var(--text-muted);">{entry.sub}</span>
+                        </button>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </Show>
+
+              <Show
+                when={
+                  isTabVisibleInNav("general") ||
+                  isTabVisibleInNav("appearance") ||
+                  isTabVisibleInNav("projects") ||
+                  isTabVisibleInNav("workflows") ||
+                  isTabVisibleInNav("prompts") ||
+                  isTabVisibleInNav("keys")
+                }
               >
-                <IconSliders size={13} />
-                <span>Schedules</span>
-              </button>
+                <div class="settings-nav-group">Workspace</div>
+              </Show>
+              <Show when={isTabVisibleInNav("general")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "general" ? "active" : ""}`}
+                  onClick={() => setTab("general")}
+                >
+                  <IconSettings size={13} />
+                  <span>General</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("appearance")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "appearance" ? "active" : ""}`}
+                  onClick={() => setTab("appearance")}
+                >
+                  <IconSparkles size={13} />
+                  <span>Layout &amp; Theme</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("projects")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "projects" ? "active" : ""}`}
+                  onClick={() => setTab("projects")}
+                >
+                  <IconFolder size={13} />
+                  <span>Workspaces</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("workflows")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "workflows" ? "active" : ""}`}
+                  onClick={() => setTab("workflows")}
+                >
+                  <IconSparkles size={13} />
+                  <span>Workflows</span>
+                  <Show when={pendingWorkflowQuestions().length > 0}>
+                    <span class="nav-count" style="background:var(--warn-soft);color:var(--warn);">
+                      {pendingWorkflowQuestions().length}
+                    </span>
+                  </Show>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("prompts")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "prompts" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("prompts");
+                    loadAnalyticsAndPrompts();
+                  }}
+                >
+                  <IconFlask size={13} />
+                  <span>Prompts &amp; Stats</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("keys")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
+                  onClick={() => setTab("keys")}
+                >
+                  <IconKeyboard size={13} />
+                  <span>Keybinds</span>
+                </button>
+              </Show>
+
+              <Show
+                when={
+                  isTabVisibleInNav("vcs") ||
+                  isTabVisibleInNav("connections") ||
+                  isTabVisibleInNav("schedules") ||
+                  isTabVisibleInNav("secrets")
+                }
+              >
+                <div class="settings-nav-group">Integrations</div>
+              </Show>
+              <Show when={isTabVisibleInNav("vcs")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("vcs");
+                    void loadConnections();
+                  }}
+                >
+                  <IconBranch size={13} />
+                  <span>VCS</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("connections")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "connections" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("connections");
+                    void loadConnections();
+                  }}
+                >
+                  <IconGlobe size={13} />
+                  <span>Connections</span>
+                  <Show when={connections().length > 0}>
+                    <span class="nav-count">{connections().length}</span>
+                  </Show>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("schedules")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "schedules" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("schedules");
+                    void loadSchedules();
+                  }}
+                >
+                  <IconSliders size={13} />
+                  <span>Schedules</span>
+                  <Show when={schedules().length > 0}>
+                    <span class="nav-count">{schedules().length}</span>
+                  </Show>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("secrets")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "secrets" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("secrets");
+                    void loadSecrets();
+                  }}
+                >
+                  <IconLock size={13} />
+                  <span>Secrets</span>
+                  <Show when={(secretsData()?.secrets.length ?? 0) > 0}>
+                    <span class="nav-count">{secretsData()!.secrets.length}</span>
+                  </Show>
+                </button>
+              </Show>
+
+              <Show when={isTabVisibleInNav("archive") || isTabVisibleInNav("diagnostics")}>
+                <div class="settings-nav-group">System</div>
+              </Show>
+              <Show when={isTabVisibleInNav("archive")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "archive" ? "active" : ""}`}
+                  onClick={() => {
+                    setTab("archive");
+                    void loadArchivedRuns();
+                  }}
+                >
+                  <IconFolder size={13} />
+                  <span>Archive Vault</span>
+                </button>
+              </Show>
+              <Show when={isTabVisibleInNav("diagnostics")}>
+                <button
+                  type="button"
+                  class={`settings-nav-btn ${tab() === "diagnostics" ? "active" : ""}`}
+                  onClick={() => setTab("diagnostics")}
+                >
+                  <IconInfo size={13} />
+                  <span>Diagnostics</span>
+                </button>
+              </Show>
+
               <div class="spacer" />
               <div class="settings-nav-divider" />
               <button
@@ -1135,6 +2208,8 @@ export function SettingsModal(props: SettingsModalProps) {
                       onClick={() => {
                         void refreshProvidersList();
                         void loadDiscovery(false, true);
+                        void loadProviderInstances();
+                        void loadDiscoveredMcps();
                       }}
                     >
                       Refresh
@@ -1220,7 +2295,27 @@ export function SettingsModal(props: SettingsModalProps) {
                     <button
                       type="button"
                       class="mini-btn"
-                      onClick={() => props.onResetKeybinds()}
+                      onClick={() => handleExportKeybinds()}
+                    >
+                      <IconDownload size={11} /> Export JSON
+                    </button>
+                    <button
+                      type="button"
+                      class={`mini-btn ${kbImportOpen() ? "active" : ""}`}
+                      onClick={() => {
+                        setKbImportOpen((v) => !v);
+                        setKbImportError("");
+                      }}
+                    >
+                      Import JSON
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => {
+                        props.onResetKeybinds();
+                        setKbVersion((v) => v + 1);
+                      }}
                     >
                       Reset defaults
                     </button>
@@ -1234,6 +2329,89 @@ export function SettingsModal(props: SettingsModalProps) {
                     ×
                   </button>
                 </div>
+              </div>
+
+              {/* 3-Axis Scope Header Bar: Built-in -> Global -> Project Override */}
+              <div class="settings-scope-bar">
+                <span style="font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;font-size:10px;">
+                  Scope
+                </span>
+                <select
+                  class="ws-slim-select"
+                  style="font-size:11px;padding:2px 8px;height:24px;"
+                  aria-label="Settings scope"
+                  value={settingsScope()}
+                  onChange={(e) => setSettingsScope(e.currentTarget.value)}
+                >
+                  <option value="global">Global (All projects)</option>
+                  <For each={props.workspaces.filter((w) => w !== "home")}>
+                    {(ws) => <option value={ws}>Project: /{ws}</option>}
+                  </For>
+                </select>
+                <Show
+                  when={settingsScope() === "global"}
+                  fallback={
+                    <>
+                      <span
+                        class="status-pill"
+                        style={
+                          scopeRepoConfig()?.found ||
+                          Boolean(
+                            parsedPresets()[settingsScope()]?.dev_cmd ||
+                              parsedPresets()[settingsScope()]?.preview_url,
+                          )
+                            ? "background:var(--accent-soft);color:var(--accent);border-color:var(--focus-border);font-size:10px;"
+                            : "background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
+                        }
+                      >
+                        {scopeRepoConfig()?.found ||
+                        Boolean(
+                          parsedPresets()[settingsScope()]?.dev_cmd ||
+                            parsedPresets()[settingsScope()]?.preview_url,
+                        )
+                          ? "Project override"
+                          : "Inherits Built-in / Global"}
+                      </span>
+                      <span
+                        style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                        title={props.workspaceDirs[settingsScope()] || "."}
+                      >
+                        {props.workspaceDirs[settingsScope()] || "."}
+                        <Show when={scopeRepoConfig()?.found}>
+                          {" "}
+                          · {[
+                            scopeRepoConfig()?.provider && `provider=${scopeRepoConfig()!.provider}`,
+                            scopeRepoConfig()?.model && `model=${scopeRepoConfig()!.model}`,
+                            scopeRepoConfig()?.effort && `effort=${scopeRepoConfig()!.effort}`,
+                            scopeRepoConfig()?.permission_policy &&
+                              `policy=${scopeRepoConfig()!.permission_policy}`,
+                          ]
+                            .filter(Boolean)
+                            .join(", ") || ".duet config"}
+                        </Show>
+                      </span>
+                    </>
+                  }
+                >
+                  <span
+                    class="status-pill"
+                    style="background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
+                  >
+                    Built-in / Global
+                  </span>
+                  <span style="font-size:10.5px;color:var(--text-muted);">
+                    Defaults inherited by every workspace unless overridden in project <code>.duet</code>
+                  </span>
+                </Show>
+                <span class="spacer" />
+                <Show when={detectedEditors().length > 0}>
+                  <span
+                    class="tp-tag"
+                    title={`Detected editors: ${detectedEditors().map((ed) => ed.label).join(", ")}`}
+                  >
+                    Editor: {detectedEditors()[0]?.label}
+                  </span>
+                </Show>
               </div>
 
               <Show when={saveMsg()}>
@@ -1311,37 +2489,46 @@ export function SettingsModal(props: SettingsModalProps) {
 
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Desktop Notifications</strong>
+                        <strong>Notifications &amp; Chimes</strong>
                         <div class="settings-prov-detail">
-                          Alert when a background thread completes or pauses at an approval gate.
+                          Choose desktop alerts, whisper-quiet completion chimes, both, or silent mode.
                         </div>
                       </div>
-                      <ToggleSwitch
-                        checked={props.notifyEnabled}
-                        label="Desktop Notifications"
-                        onChange={() => {
-                          const next = !props.notifyEnabled;
-                          props.onToggleNotify(next);
-                          void persistAppSettings({ notify_enabled: next });
-                        }}
-                      />
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "off", label: "Off" },
+                            { id: "notifications", label: "Notifications" },
+                            { id: "sound", label: "Sound" },
+                            { id: "both", label: "Both" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${effectiveNotificationMode() === opt.id ? "active" : ""}`}
+                            onClick={() => applyNotificationMode(opt.id)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
 
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Completion Chimes</strong>
+                        <strong>In-app Notifications</strong>
                         <div class="settings-prov-detail">
-                          Whisper-quiet glass chime when a thread completes or pauses for approval.
+                          Show subtle in-app toast alerts for background run completions and approvals.
                         </div>
                       </div>
                       <ToggleSwitch
-                        checked={appSettings().sound_enabled !== false}
-                        label="Completion Chimes"
-                        onChange={() => {
-                          const next = appSettings().sound_enabled === false;
-                          if (next) playDoneChime();
-                          void persistAppSettings({ sound_enabled: next });
-                        }}
+                        checked={props.appearance.inAppNotifications !== false}
+                        label="In-app Notifications"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            inAppNotifications: props.appearance.inAppNotifications === false,
+                          })
+                        }
                       />
                     </div>
 
@@ -1361,6 +2548,469 @@ export function SettingsModal(props: SettingsModalProps) {
                           })
                         }
                       />
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Chat &amp; Composer</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Send Shortcut</strong>
+                        <div class="settings-prov-detail">
+                          Choose whether pressing Enter sends immediately or requires Mod+Enter.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "enter", label: "Enter" },
+                            { id: "mod-enter", label: "⌘/Ctrl+Enter" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.sendShortcut ?? "enter") === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ sendShortcut: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Follow-up Mode</strong>
+                        <div class="settings-prov-detail">
+                          Queue follow-ups until the active turn ends, or steer the running agent immediately.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "queue", label: "Queue" },
+                            { id: "steer", label: "Steer" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.followUpMode ?? "steer") === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ followUpMode: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Tool Calls in Chat</strong>
+                        <div class="settings-prov-detail">
+                          Show every tool card, collapse successful reads/checks, or use minimal Zen transcript mode.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "all", label: "Show all" },
+                            { id: "hide_ok", label: "Hide successful" },
+                            { id: "zen", label: "Zen" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.toolVisibility ?? "all") === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ toolVisibility: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Open Threads at Last Message</strong>
+                        <div class="settings-prov-detail">
+                          Jump directly to the newest turn when focusing an existing conversation.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={props.appearance.openAtLastMessage !== false}
+                        label="Open Threads at Last Message"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            openAtLastMessage: props.appearance.openAtLastMessage === false,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Render LaTeX Math</strong>
+                        <div class="settings-prov-detail">
+                          Typeset inline <code>$...$</code> and display <code>$$...$$</code> equations with KaTeX.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={props.appearance.renderMath !== false}
+                        label="Render LaTeX Math"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            renderMath: props.appearance.renderMath === false,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Suggest Next Prompt</strong>
+                        <div class="settings-prov-detail">
+                          Show a ghost follow-up prompt chip in the composer after an agent finishes a turn.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={props.appearance.suggestNextPrompt !== false}
+                        label="Suggest Next Prompt"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            suggestNextPrompt: props.appearance.suggestNextPrompt === false,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Confirmations &amp; Guardrails</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Confirm Thread Deletion</strong>
+                        <div class="settings-prov-detail">
+                          Ask for confirmation before permanently deleting a thread and its history.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={props.appearance.confirmDeleteThread !== false}
+                        label="Confirm Thread Deletion"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            confirmDeleteThread: props.appearance.confirmDeleteThread === false,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Confirm Settling</strong>
+                        <div class="settings-prov-detail">
+                          Prompt before settling a thread and cleaning up its temporary worktree.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(props.appearance.confirmSettleThread)}
+                        label="Confirm Settling"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            confirmSettleThread: !props.appearance.confirmSettleThread,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Confirm Closing Terminals</strong>
+                        <div class="settings-prov-detail">
+                          Warn before closing an active PTY terminal pane.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(props.appearance.confirmCloseTerminal)}
+                        label="Confirm Closing Terminals"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            confirmCloseTerminal: !props.appearance.confirmCloseTerminal,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Confirm Unpinning</strong>
+                        <div class="settings-prov-detail">
+                          Require confirmation before unpinning a pinned thread from the top rail.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(props.appearance.confirmUnpinThread)}
+                        label="Confirm Unpinning"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            confirmUnpinThread: !props.appearance.confirmUnpinThread,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Quit Guard</strong>
+                        <div class="settings-prov-detail">
+                          Protect against accidental app exits while background runs are active.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "direct", label: "Direct" },
+                            { id: "hold", label: "Hold" },
+                            { id: "double", label: "Double-press" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.quitGuard ?? "direct") === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ quitGuard: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Auto-Settle Policies</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Days of Inactivity</strong>
+                        <div class="settings-prov-detail">
+                          Automatically settle idle threads after N days (0 disables auto-settle).
+                        </div>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <div class="segmented-group">
+                          {[0, 3, 7, 14, 30].map((d) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${(props.appearance.autoSettleDays ?? 0) === d ? "active" : ""}`}
+                              onClick={() => props.onUpdateAppearance({ autoSettleDays: d })}
+                            >
+                              {d === 0 ? "Off" : `${d}d`}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="number"
+                          class="settings-path-input tiny"
+                          min={0}
+                          max={365}
+                          aria-label="Custom auto-settle inactivity days"
+                          value={props.appearance.autoSettleDays ?? 0}
+                          onInput={(e) => {
+                            const val = Math.max(0, Math.min(365, Number(e.currentTarget.value) || 0));
+                            props.onUpdateAppearance({ autoSettleDays: val });
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Keep Threads with a PR</strong>
+                        <div class="settings-prov-detail">
+                          Exclude threads linked to an open Pull Request from inactivity auto-settle.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={props.appearance.autoSettleKeepPrs !== false}
+                        label="Keep Threads with a PR"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            autoSettleKeepPrs: props.appearance.autoSettleKeepPrs === false,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-Settle on Merge</strong>
+                        <div class="settings-prov-detail">
+                          Automatically settle a thread when its linked PR or worktree is merged.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(props.appearance.autoSettleOnMerge)}
+                        label="Auto-Settle on Merge"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            autoSettleOnMerge: !props.appearance.autoSettleOnMerge,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Strip AI Agent Credits on Merge</strong>
+                        <div class="settings-prov-detail">
+                          Remove <code>Co-Authored-By</code> AI agent trailers when squashing or merging PRs.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(props.appearance.stripAgentCreditsOnMerge)}
+                        label="Strip AI Agent Credits on Merge"
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            stripAgentCreditsOnMerge: !props.appearance.stripAgentCreditsOnMerge,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Localization &amp; Accessibility</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Language</strong>
+                        <div class="settings-prov-detail">
+                          Interface language across settings, usage telemetry, diagnostics, and dialogs.
+                        </div>
+                      </div>
+                      <select
+                        class="settings-select"
+                        aria-label="Interface language"
+                        value={props.appearance.locale || currentLocale()}
+                        onChange={(e) => {
+                          const code = e.currentTarget.value;
+                          setLocale(code);
+                          props.onUpdateAppearance({ locale: code });
+                        }}
+                      >
+                        <For each={SUPPORTED_LOCALES}>
+                          {(loc) => (
+                            <option value={loc.code}>
+                              {loc.nativeLabel} ({loc.label})
+                            </option>
+                          )}
+                        </For>
+                      </select>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Time Format</strong>
+                        <div class="settings-prov-detail">
+                          Clock formatting for timestamps in threads, archives, and diagnostics.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "locale", label: "Locale" },
+                            { id: "12h", label: "12h" },
+                            { id: "24h", label: "24h" },
+                          ] as Array<{ id: TimeFormatPref; label: string }>
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.timeFormat || currentTimeFormat()) === opt.id ? "active" : ""}`}
+                            onClick={() => {
+                              setTimeFormat(opt.id);
+                              props.onUpdateAppearance({ timeFormat: opt.id });
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Screen Reader Announcements</strong>
+                        <div class="settings-prov-detail">
+                          Control ARIA live-region verbosity for turn completions and status updates.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "off", label: "Off" },
+                            { id: "basic", label: "Basic" },
+                            { id: "all", label: "All" },
+                          ] as Array<{ id: ScreenReaderMode; label: string }>
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.screenReaderMode || currentScreenReaderMode()) === opt.id ? "active" : ""}`}
+                            onClick={() => {
+                              setScreenReaderMode(opt.id);
+                              props.onUpdateAppearance({ screenReaderMode: opt.id });
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Onboarding &amp; Telemetry</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Usage &amp; Quotas Dashboard</strong>
+                        <div class="settings-prov-detail">
+                          Inspect multi-provider spend, cache savings, custom model pricing, and even-pace quota windows.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          if (props.onOpenUsageDashboard) {
+                            props.onClose();
+                            props.onOpenUsageDashboard();
+                          } else {
+                            setTab("prompts");
+                            loadAnalyticsAndPrompts();
+                          }
+                        }}
+                      >
+                        Open Usage &amp; Quotas Dashboard
+                      </button>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>First-Run Welcome Wizard</strong>
+                        <div class="settings-prov-detail">
+                          Re-run agent CLI discovery, project onboarding, and import preferences at any time.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          if (props.onOpenWelcome) {
+                            props.onClose();
+                            props.onOpenWelcome();
+                          } else {
+                            notifyUser("Welcome wizard is available from the main workspace menu.");
+                          }
+                        }}
+                      >
+                        Replay Welcome Wizard
+                      </button>
                     </div>
                   </div>
 
@@ -1555,10 +3205,88 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 1.5: Niri Layout & Theme */}
+              {/* Tab 1.5: Layout & Theme */}
               <Show when={tab() === "appearance"}>
                 <div class="settings-scroll">
-                  <div class="menu-section-label">Niri Column Layout</div>
+                  <div class="menu-section-label">Theme Studio &amp; Modes</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Visual Theme Studio &amp; Typography</strong>
+                        <div class="settings-prov-detail">
+                          Customize surface variables, UI/composer/code/terminal fonts, contrast, glass opacity, VS Code JSON import, and custom CSS.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="primary-btn"
+                        style="height:28px;padding:0 12px;font-size:11.5px;white-space:nowrap;"
+                        onClick={() => {
+                          if (props.onOpenThemeEditor) {
+                            props.onClose();
+                            props.onOpenThemeEditor();
+                          } else {
+                            notifyUser("Visual Theme Studio is available from the main workspace menu.");
+                          }
+                        }}
+                      >
+                        <IconSparkles size={12} /> Open Visual Theme Studio &amp; Typography…
+                      </button>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Appearance Mode</strong>
+                        <div class="settings-prov-detail">
+                          Follow OS color scheme automatically or lock to dark or light mode.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "system", label: "System" },
+                            { id: "dark", label: "Dark" },
+                            { id: "light", label: "Light" },
+                          ] as Array<{ id: AppearanceMode; label: string }>
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.appearanceMode ?? (props.appearance.theme === "paper" ? "light" : "dark")) === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ appearanceMode: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Sidebar Mode</strong>
+                        <div class="settings-prov-detail">
+                          Organize the left threads sidebar as a unified triage Inbox or grouped by Projects.
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "inbox", label: "Inbox" },
+                            { id: "projects", label: "Projects" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.appearance.sidebarMode ?? "projects") === opt.id ? "active" : ""}`}
+                            onClick={() => props.onUpdateAppearance({ sidebarMode: opt.id })}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Column Layout</div>
                   <div class="settings-section-card">
                     <div class="settings-opt-row">
                       <div>
@@ -1699,7 +3427,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       <div>
                         <strong>Center Focused Column</strong>
                         <div class="settings-prov-detail">
-                          How Niri glides horizontally when focusing columns (<code>center-focused-column</code>).
+                          How the workspace strip glides horizontally when focusing columns (<code>center-focused-column</code>).
                         </div>
                       </div>
                       <div class="segmented-group">
@@ -1877,7 +3605,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       <div>
                         <strong>Animations &amp; Motion</strong>
                         <div class="settings-prov-detail">
-                          Smooth Niri column glides, glass popover springs, and thinking shimmer.
+                          Smooth column glides, glass popover springs, and thinking shimmer.
                         </div>
                       </div>
                       <div class="segmented-group">
@@ -2993,6 +4721,329 @@ export function SettingsModal(props: SettingsModalProps) {
                           }}
                         </For>
                       </div>
+                      </Show>
+                    </div>
+                  </Show>
+
+                  {/* Multi-Instance Providers (Isolated shadow_home / CODEX_HOME profiles) */}
+                  <Show when={connFilter() === "all" || connFilter() === "provider"}>
+                    <div class="conn-group">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                        <button
+                          type="button"
+                          class={`conn-group-head conn-group-toggle ${isSectionCollapsed("providerInstances") ? "collapsed" : ""}`}
+                          style="flex:1;"
+                          onClick={() => toggleConnSection("providerInstances")}
+                        >
+                          <span class="conn-group-title">
+                            <IconChevronDown size={11} class="conn-group-chev" />
+                            <span>Multi-Instance Providers</span>
+                          </span>
+                          <span class="conn-group-meta">
+                            {providerInstances().length} isolated profile{providerInstances().length === 1 ? "" : "s"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="ws-add-pill"
+                          onClick={() => {
+                            if (addingInstance()) {
+                              setAddingInstance(false);
+                              resetInstanceForm();
+                            } else {
+                              resetInstanceForm();
+                              setAddingInstance(true);
+                            }
+                          }}
+                        >
+                          <Show when={!addingInstance()} fallback={<span>Cancel</span>}>
+                            <IconPlus size={11} />
+                            <span>Add Instance</span>
+                          </Show>
+                        </button>
+                      </div>
+                      <Show when={!isSectionCollapsed("providerInstances")}>
+                        <Show when={addingInstance()}>
+                          <form
+                            class="conn-add-card compact"
+                            style="margin-top:6px;margin-bottom:8px;"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void submitProviderInstance();
+                            }}
+                          >
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                              <strong style="font-size:12px;">
+                                {editingInstId() ? "Edit Provider Instance" : "New Multi-Instance Provider"}
+                              </strong>
+                              <div class="conn-presets">
+                                <button
+                                  type="button"
+                                  class="preset-chip"
+                                  onClick={() => {
+                                    setInstDriver("codex");
+                                    setInstName("Codex Work");
+                                    setInstLabel("work");
+                                    setInstColor("#38bdf8");
+                                    setInstShadowHome("~/.codex-work");
+                                  }}
+                                >
+                                  Codex Work
+                                </button>
+                                <button
+                                  type="button"
+                                  class="preset-chip"
+                                  onClick={() => {
+                                    setInstDriver("claude");
+                                    setInstName("Claude Personal");
+                                    setInstLabel("personal");
+                                    setInstColor("#a78bfa");
+                                    setInstShadowHome("~/.claude-personal");
+                                  }}
+                                >
+                                  Claude Personal
+                                </button>
+                              </div>
+                            </div>
+                            <div class="conn-form-grid">
+                              <div class="conn-form-row3">
+                                <select
+                                  class="settings-select slim"
+                                  aria-label="Provider driver"
+                                  value={instDriver()}
+                                  onChange={(e) => setInstDriver(e.currentTarget.value)}
+                                >
+                                  <option value="codex">codex</option>
+                                  <option value="claude">claude</option>
+                                  <option value="gemini">gemini</option>
+                                  <option value="antigravity">antigravity</option>
+                                  <option value="opencode">opencode</option>
+                                  <option value="pi">pi</option>
+                                </select>
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  placeholder="Display name (e.g. Codex Work)"
+                                  value={instName()}
+                                  onInput={(e) => setInstName(e.currentTarget.value)}
+                                />
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  placeholder="Label badge (e.g. work)"
+                                  value={instLabel()}
+                                  onInput={(e) => setInstLabel(e.currentTarget.value)}
+                                />
+                              </div>
+                              <div class="conn-form-row2">
+                                <input
+                                  class="settings-path-input slim mono"
+                                  type="text"
+                                  placeholder="Isolated shadow_home / CODEX_HOME (e.g. ~/.codex-work)"
+                                  value={instShadowHome()}
+                                  onInput={(e) => setInstShadowHome(e.currentTarget.value)}
+                                />
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  placeholder="Extra CLI args (optional)"
+                                  value={instCliArgs()}
+                                  onInput={(e) => setInstCliArgs(e.currentTarget.value)}
+                                />
+                              </div>
+                              <div class="conn-form-row2">
+                                <input
+                                  class="settings-path-input slim"
+                                  type="text"
+                                  placeholder="Default model override (optional)"
+                                  value={instModel()}
+                                  onInput={(e) => setInstModel(e.currentTarget.value)}
+                                />
+                                <div style="display:flex;align-items:center;gap:6px;">
+                                  <span style="font-size:11px;color:var(--text-muted);">Accent</span>
+                                  {["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#fb7185"].map((hex) => (
+                                    <button
+                                      type="button"
+                                      aria-label={`Accent ${hex}`}
+                                      style={`width:18px;height:18px;border-radius:999px;background:${hex};border:2px solid ${
+                                        instColor() === hex ? "var(--text)" : "transparent"
+                                      };cursor:pointer;`}
+                                      onClick={() => setInstColor(hex)}
+                                    />
+                                  ))}
+                                  <input
+                                    class="settings-path-input slim mono"
+                                    style="width:86px;"
+                                    type="text"
+                                    value={instColor()}
+                                    onInput={(e) => setInstColor(e.currentTarget.value)}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                            <div class="conn-add-foot">
+                              <span class="conn-sec-note">
+                                Runs the driver CLI with an isolated config directory (<code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code>) for multi-account auth.
+                              </span>
+                              <div style="display:flex;gap:6px;">
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => {
+                                    setAddingInstance(false);
+                                    resetInstanceForm();
+                                  }}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  class="primary-btn"
+                                  disabled={saving() || !instName().trim()}
+                                >
+                                  {editingInstId() ? "Update Instance" : "Save Instance"}
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        </Show>
+                        <Show
+                          when={providerInstances().length > 0}
+                          fallback={
+                            <div class="conn-empty-row">
+                              <span>
+                                No multi-instance provider profiles yet. Add one (e.g. Codex Work) to run separate accounts side-by-side.
+                              </span>
+                            </div>
+                          }
+                        >
+                          <div class="conn-list-card">
+                            <For each={providerInstances()} keyed={(inst) => inst.id}>
+                              {(inst) => (
+                                <div class="conn-row-wrap">
+                                  <div class="conn-row">
+                                    <span
+                                      style={`width:8px;height:8px;border-radius:999px;flex-shrink:0;background:${
+                                        inst().accent_color || "var(--accent)"
+                                      };`}
+                                    />
+                                    <ProviderIcon provider={inst().driver} model={inst().model} size={14} />
+                                    <strong class="conn-name">{inst().display_name}</strong>
+                                    <span class="conn-pill">{inst().driver}</span>
+                                    <Show when={inst().instance_label}>
+                                      <span
+                                        class="conn-pill"
+                                        style={`border-color:${inst().accent_color || "var(--border)"};color:${
+                                          inst().accent_color || "var(--text-soft)"
+                                        };`}
+                                      >
+                                        {inst().instance_label}
+                                      </span>
+                                    </Show>
+                                    <Show when={inst().model}>
+                                      <span class="conn-pill mono">{inst().model}</span>
+                                    </Show>
+                                    <span
+                                      class="conn-meta mono"
+                                      title={[inst().shadow_home, inst().cli_args].filter(Boolean).join(" · ")}
+                                    >
+                                      {inst().shadow_home || "default home"}
+                                      {inst().cli_args ? ` · ${inst().cli_args}` : ""}
+                                    </span>
+                                    <div class="conn-actions">
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => startEditInstance(inst())}
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-del-btn"
+                                        title={`Remove ${inst().display_name}`}
+                                        disabled={saving()}
+                                        onClick={() => void deleteProviderInstance(inst().id, inst().display_name)}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </Show>
+                    </div>
+                  </Show>
+
+                  {/* Found in your agents — 1-click MCP Server Adoption */}
+                  <Show when={(connFilter() === "all" || connFilter() === "mcp") && discoveredMcps().length > 0}>
+                    <div class="conn-group">
+                      <button
+                        type="button"
+                        class={`conn-group-head conn-group-toggle ${isSectionCollapsed("discoveredMcps") ? "collapsed" : ""}`}
+                        onClick={() => toggleConnSection("discoveredMcps")}
+                      >
+                        <span class="conn-group-title">
+                          <IconChevronDown size={11} class="conn-group-chev" />
+                          <span>Found in your agents</span>
+                        </span>
+                        <span class="conn-group-meta">
+                          {discoveredMcps().length} discovered MCP{discoveredMcps().length === 1 ? "" : "s"}
+                        </span>
+                      </button>
+                      <Show when={!isSectionCollapsed("discoveredMcps")}>
+                        <div class="conn-list-card">
+                          <For each={discoveredMcps()}>
+                            {(srv) => {
+                              const key = `${srv.source}:${srv.name}`;
+                              const alreadyAdopted = () =>
+                                connections().some(
+                                  (c) =>
+                                    c.kind === "mcp" &&
+                                    c.name.trim().toLowerCase() === srv.name.trim().toLowerCase(),
+                                );
+                              const summary = () =>
+                                srv.endpoint || `${srv.command} ${srv.args}`.trim();
+                              return (
+                                <div class="conn-row-wrap">
+                                  <div class="conn-row">
+                                    <span class={alreadyAdopted() ? "t-dot ok" : "t-dot"} />
+                                    <strong class="conn-name">{srv.name}</strong>
+                                    <span class="conn-pill">{srv.source}</span>
+                                    <Show when={srv.transport}>
+                                      <span class="conn-pill mono">{srv.transport}</span>
+                                    </Show>
+                                    <span class="conn-meta mono" title={summary()}>
+                                      {summary()}
+                                    </span>
+                                    <div class="conn-actions">
+                                      <Show
+                                        when={!alreadyAdopted()}
+                                        fallback={
+                                          <span class="conn-badge ok">
+                                            <IconCheck size={11} /> Adopted
+                                          </span>
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn accent"
+                                          disabled={adoptingMcpKey() === key}
+                                          onClick={() => void adoptDiscoveredMcp(srv)}
+                                        >
+                                          {adoptingMcpKey() === key ? "Adopting…" : "Adopt"}
+                                        </button>
+                                      </Show>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </div>
                       </Show>
                     </div>
                   </Show>
@@ -4243,132 +6294,612 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Tab 5: Scheduled Runs */}
+              {/* Tab 5: Scheduled Runs (Rich Builder, Editor, Starter Templates & Deliveries Inspector) */}
               <Show when={tab() === "schedules"}>
                 <div class="settings-scroll">
+                  {/* Starter Templates */}
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                    <span style="font-size:11px;color:var(--text-muted);font-weight:500;">
+                      Starter templates:
+                    </span>
+                    <For each={SCHEDULE_STARTER_TEMPLATES}>
+                      {(tpl) => (
+                        <button
+                          type="button"
+                          class="preset-chip"
+                          onClick={() => applyScheduleTemplate(tpl.id)}
+                        >
+                          + {tpl.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+
+                  {/* Create / Edit Schedule Form */}
                   <form
-                    class="settings-sched-form"
+                    class="settings-section-card"
+                    style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;"
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if (!schPrompt().trim()) return;
-                      void api
-                        .scheduleCreate({
-                          name: schName().trim() || "Recurring Check",
-                          workspace: props.workspaces[0] || "main",
-                          provider: props.defaultProvider,
-                          prompt: schPrompt().trim(),
-                          cwd: props.workspaceDirs[props.workspaces[0] || "main"] || ".",
-                          interval_mins: schMins(),
-                        })
-                        .then(() => {
-                          setSchName("");
-                          setSchPrompt("");
-                          void loadSchedules();
-                        });
+                      void submitScheduleForm();
                     }}
                   >
-                    <div class="settings-sched-row">
-                      <input
-                        class="settings-path-input small"
-                        type="text"
-                        placeholder="Name (e.g. Nightly tests)"
-                        value={schName()}
-                        onInput={(e) => setSchName(e.currentTarget.value)}
-                      />
-                      <input
-                        class="settings-path-input"
-                        type="text"
-                        placeholder="Prompt to run automatically…"
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                      <strong style="font-size:12.5px;">
+                        {editingSchId() ? "Edit Schedule" : "New Scheduled Run"}
+                      </strong>
+                      <Show when={editingSchId()}>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => resetScheduleForm()}
+                        >
+                          Cancel Edit
+                        </button>
+                      </Show>
+                    </div>
+
+                    <div class="conn-form-row3">
+                      <label class="ws-preset-field">
+                        <span>Name</span>
+                        <input
+                          class="ws-slim-input"
+                          type="text"
+                          placeholder="e.g. Daily PR Triage"
+                          value={schName()}
+                          onInput={(e) => setSchName(e.currentTarget.value)}
+                        />
+                      </label>
+                      <label class="ws-preset-field">
+                        <span>Workspace</span>
+                        <select
+                          class="settings-select slim"
+                          value={schWorkspace()}
+                          onChange={(e) => setSchWorkspace(e.currentTarget.value)}
+                        >
+                          <For each={props.workspaces}>
+                            {(ws) => (
+                              <option value={ws}>{ws === "home" ? "Home" : `/${ws}`}</option>
+                            )}
+                          </For>
+                        </select>
+                      </label>
+                      <label class="ws-preset-field">
+                        <span>Workflow</span>
+                        <select
+                          class="settings-select slim"
+                          value={schWorkflow()}
+                          onChange={(e) => setSchWorkflow(e.currentTarget.value)}
+                        >
+                          <option value="quick">quick (Single turn)</option>
+                          <For
+                            each={workflowsList().filter(
+                              (w) => w.valid && w.workflow?.name && w.workflow.name !== "quick",
+                            )}
+                          >
+                            {(wf) => (
+                              <option value={wf.workflow.name}>{wf.workflow.name}</option>
+                            )}
+                          </For>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div class="conn-form-row2">
+                      <label class="ws-preset-field">
+                        <span>Provider</span>
+                        <select
+                          class="settings-select slim"
+                          value={schProvider()}
+                          onChange={(e) => setSchProvider(e.currentTarget.value)}
+                        >
+                          <option value="">Default ({props.defaultProvider})</option>
+                          <For each={props.providers}>
+                            {(p) => <option value={p.id}>{p.label}</option>}
+                          </For>
+                        </select>
+                      </label>
+                      <label class="ws-preset-field">
+                        <span>Model (optional override)</span>
+                        <input
+                          class="ws-slim-input mono"
+                          type="text"
+                          placeholder="Provider default model"
+                          value={schModel()}
+                          onInput={(e) => setSchModel(e.currentTarget.value)}
+                        />
+                      </label>
+                    </div>
+
+                    {/* Schedule Trigger Type */}
+                    <div style="display:flex;flex-direction:column;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                        <span style="font-size:11.5px;font-weight:500;color:var(--text-soft);">
+                          Schedule Type
+                        </span>
+                        <div class="segmented-group">
+                          {(
+                            [
+                              { id: "interval", label: "Every interval" },
+                              { id: "time", label: "At a time" },
+                              { id: "once", label: "Once" },
+                              { id: "webhook", label: "On webhook" },
+                            ] as Array<{ id: ScheduleTypeMode; label: string }>
+                          ).map((opt) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${schType() === opt.id ? "active" : ""}`}
+                              onClick={() => setSchType(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <Show when={schType() === "interval"}>
+                        <div style="display:flex;align-items:center;gap:8px;">
+                          <span style="font-size:11.5px;color:var(--text-muted);">Run every</span>
+                          <input
+                            class="settings-path-input tiny"
+                            type="number"
+                            min={1}
+                            value={schMins()}
+                            onInput={(e) => setSchMins(Math.max(1, Number(e.currentTarget.value) || 60))}
+                          />
+                          <span class="tp-tag">minutes</span>
+                        </div>
+                      </Show>
+
+                      <Show when={schType() === "time"}>
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <div style="display:flex;align-items:center;gap:4px;">
+                            <For each={SCHEDULE_WEEKDAYS}>
+                              {(day) => {
+                                const active = () =>
+                                  schWeekdays()
+                                    .split(",")
+                                    .map((x) => x.trim())
+                                    .includes(day.code);
+                                return (
+                                  <button
+                                    type="button"
+                                    class={`seg-btn ${active() ? "active" : ""}`}
+                                    style="border:1px solid var(--border);border-radius:6px;padding:2px 7px;font-size:11px;"
+                                    onClick={() => toggleScheduleWeekday(day.code)}
+                                  >
+                                    {day.label}
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                          <div style="display:flex;align-items:center;gap:6px;">
+                            <span style="font-size:11px;color:var(--text-muted);">At</span>
+                            <input
+                              type="time"
+                              class="ws-slim-input mono"
+                              style="width:110px;"
+                              value={schRunAt() || "09:00"}
+                              onInput={(e) => setSchRunAt(e.currentTarget.value)}
+                            />
+                          </div>
+                        </div>
+                      </Show>
+
+                      <Show when={schType() === "once"}>
+                        <div style="display:flex;align-items:center;gap:8px;">
+                          <span style="font-size:11.5px;color:var(--text-muted);">Run once at</span>
+                          <input
+                            type="datetime-local"
+                            class="ws-slim-input mono"
+                            style="max-width:220px;"
+                            value={schRunAt()}
+                            onInput={(e) => setSchRunAt(e.currentTarget.value)}
+                          />
+                        </div>
+                      </Show>
+
+                      <Show when={schType() === "webhook"}>
+                        <div class="conn-form-row3">
+                          <label class="ws-preset-field">
+                            <span>HMAC Secret</span>
+                            <input
+                              class="ws-slim-input mono"
+                              type="password"
+                              placeholder="Optional HMAC-SHA256 secret"
+                              value={schWebhookSecret()}
+                              onInput={(e) => setSchWebhookSecret(e.currentTarget.value)}
+                            />
+                          </label>
+                          <label class="ws-preset-field">
+                            <span>JSON Filter</span>
+                            <input
+                              class="ws-slim-input mono"
+                              type="text"
+                              placeholder="e.g. conclusion==failure"
+                              value={schWebhookFilter()}
+                              onInput={(e) => setSchWebhookFilter(e.currentTarget.value)}
+                            />
+                          </label>
+                          <label class="ws-preset-field">
+                            <span>Coalesce (secs)</span>
+                            <input
+                              class="ws-slim-input mono"
+                              type="number"
+                              min={0}
+                              value={schCoalesceSecs()}
+                              onInput={(e) =>
+                                setSchCoalesceSecs(Math.max(0, Number(e.currentTarget.value) || 0))
+                              }
+                            />
+                          </label>
+                        </div>
+                        <Show when={schWebhookSecret().trim()}>
+                          <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
+                            <span>Secret preview:</span>
+                            <RedactedText text={schWebhookSecret()} mono />
+                          </div>
+                        </Show>
+                      </Show>
+                    </div>
+
+                    {/* Gate Script, Thread Destination & Workspace Mode */}
+                    <div class="conn-form-row2">
+                      <label class="ws-preset-field">
+                        <span>Pre-run Gate Script (optional)</span>
+                        <input
+                          class="ws-slim-input mono"
+                          type="text"
+                          placeholder="e.g. git status --porcelain | grep -q ."
+                          value={schGateScript()}
+                          onInput={(e) => setSchGateScript(e.currentTarget.value)}
+                        />
+                      </label>
+                      <div style="display:flex;flex-direction:column;gap:4px;">
+                        <span style="font-size:11px;color:var(--text-muted);">Workspace Mode</span>
+                        <div class="segmented-group">
+                          {(
+                            [
+                              { id: "checkout", label: "Checkout" },
+                              { id: "worktree", label: "New worktree" },
+                            ] as Array<{ id: ScheduleWorkspaceMode; label: string }>
+                          ).map((opt) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${schWorkspaceMode() === opt.id ? "active" : ""}`}
+                              onClick={() => setSchWorkspaceMode(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span style="font-size:11px;color:var(--text-muted);">Thread Destination</span>
+                        <div class="segmented-group">
+                          {(
+                            [
+                              { id: "new", label: "New thread" },
+                              { id: "continue", label: "Continue thread" },
+                              { id: "fresh", label: "Fresh session" },
+                            ] as Array<{ id: ScheduleThreadMode; label: string }>
+                          ).map((opt) => (
+                            <button
+                              type="button"
+                              class={`seg-btn ${schThreadMode() === opt.id ? "active" : ""}`}
+                              onClick={() => setSchThreadMode(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <Show when={schThreadMode() === "continue"}>
+                        <input
+                          class="ws-slim-input mono"
+                          style="width:200px;"
+                          type="text"
+                          placeholder="Target run ID (optional)"
+                          value={schTargetRunId()}
+                          onInput={(e) => setSchTargetRunId(e.currentTarget.value)}
+                        />
+                      </Show>
+                    </div>
+
+                    <label class="ws-preset-field">
+                      <span>Prompt</span>
+                      <textarea
+                        class="ws-slim-input"
+                        rows={3}
+                        placeholder="Prompt to execute automatically when triggered…"
                         value={schPrompt()}
                         onInput={(e) => setSchPrompt(e.currentTarget.value)}
                       />
-                      <input
-                        class="settings-path-input tiny"
-                        type="number"
-                        min={1}
-                        title="Interval in minutes"
-                        value={schMins()}
-                        onInput={(e) => setSchMins(Math.max(1, Number(e.currentTarget.value) || 60))}
-                      />
-                      <span class="tp-tag">min</span>
-                      <button type="submit" class="primary-btn">
-                        Add
-                      </button>
+                    </label>
+
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                      <span class="conn-sec-note">
+                        Dir: <code>{props.workspaceDirs[schWorkspace()] || "."}</code>
+                      </span>
+                      <div style="display:flex;gap:6px;">
+                        <Show when={editingSchId()}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => resetScheduleForm()}
+                          >
+                            Cancel
+                          </button>
+                        </Show>
+                        <button
+                          type="submit"
+                          class="primary-btn"
+                          disabled={schSaving() || !schPrompt().trim()}
+                        >
+                          {schSaving()
+                            ? "Saving…"
+                            : editingSchId()
+                              ? "Save Changes"
+                              : "Add Schedule"}
+                        </button>
+                      </div>
                     </div>
                   </form>
 
+                  {/* Configured Schedules List */}
                   <div class="settings-prov-grid">
                     <For
                       each={schedules()}
                       keyed={(s) => s.id}
                       fallback={
                         <div class="files-empty">
-                          No scheduled runs yet. Add one above to run checks automatically in the background.
+                          No scheduled runs yet. Pick a starter template or create one above.
                         </div>
                       }
                     >
-                      {(sch) => (
-                        <div class={`settings-prov-card ${sch().enabled ? "active" : ""}`}>
-                          <div class="settings-prov-top">
-                            <span class={sch().enabled ? "t-dot ok" : "t-dot"} />
-                            <strong>{sch().name}</strong>
-                            <span class="tp-tag">every {sch().interval_mins}m</span>
-                            <span class="tp-tag">/{sch().workspace}</span>
-                            <span class="spacer" />
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              title="Trigger this scheduled prompt immediately"
-                              onClick={() => {
-                                const s = sch();
-                                const dir = props.workspaceDirs[s.workspace] || ".";
-                                void api
-                                  .createRun({
-                                    workflow: s.workflow || "quick",
-                                    prompt: s.prompt,
-                                    provider: s.provider || props.defaultProvider,
-                                    model: s.model || "",
-                                    workspace: s.workspace || "main",
-                                    cwd: dir,
-                                  })
-                                  .then(() => {
+                      {(sch) => {
+                        const triggerBadge = () => {
+                          const s = sch();
+                          if (s.schedule_type === "time") {
+                            return `${s.weekdays || "Daily"} @ ${s.run_at || "09:00"}`;
+                          }
+                          if (s.schedule_type === "once") {
+                            return `Once ${s.run_at || ""}`.trim();
+                          }
+                          if (s.schedule_type === "webhook") {
+                            return s.webhook_filter ? `Webhook (${s.webhook_filter})` : "On webhook";
+                          }
+                          return `every ${s.interval_mins}m`;
+                        };
+                        const deliveriesOpen = () => deliveriesSchId() === sch().id;
+                        const deliveries = () => deliveriesMap()[sch().id] ?? [];
+                        return (
+                          <div class={`settings-prov-card ${sch().enabled ? "active" : ""}`}>
+                            <div class="settings-prov-top" style="flex-wrap:wrap;gap:6px;">
+                              <span class={sch().enabled ? "t-dot ok" : "t-dot"} />
+                              <strong>{sch().name}</strong>
+                              <span class="tp-tag">{triggerBadge()}</span>
+                              <span class="tp-tag">/{sch().workspace}</span>
+                              <Show when={sch().provider}>
+                                <span class="tp-tag">{sch().provider}</span>
+                              </Show>
+                              <Show when={sch().model}>
+                                <span class="tp-tag mono">{sch().model}</span>
+                              </Show>
+                              <Show when={sch().workflow && sch().workflow !== "quick"}>
+                                <span class="tp-tag">wf:{sch().workflow}</span>
+                              </Show>
+                              <Show when={sch().workspace_mode === "worktree"}>
+                                <span class="tp-tag">worktree</span>
+                              </Show>
+                              <Show when={sch().gate_script}>
+                                <span class="tp-tag" title={`Gate: ${sch().gate_script}`}>
+                                  gate
+                                </span>
+                              </Show>
+                              <span class="spacer" />
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                title="Trigger this scheduled prompt immediately"
+                                onClick={() => {
+                                  const s = sch();
+                                  const dir = props.workspaceDirs[s.workspace] || ".";
+                                  void api
+                                    .createRun({
+                                      workflow: s.workflow || "quick",
+                                      prompt: s.prompt,
+                                      provider: s.provider || props.defaultProvider,
+                                      model: s.model || "",
+                                      workspace: s.workspace || "main",
+                                      cwd: dir,
+                                      use_worktree: s.workspace_mode === "worktree",
+                                    })
+                                    .then(() => {
+                                      props.onRefreshRuns?.();
+                                      notifyUser(`Triggered "${s.name}" now.`);
+                                      void loadSchedules();
+                                    })
+                                    .catch(() => {});
+                                }}
+                              >
+                                <IconPlay size={10} /> Run now
+                              </button>
+                              <button
+                                type="button"
+                                class={`mini-btn ${editingSchId() === sch().id ? "active" : ""}`}
+                                onClick={() => startEditSchedule(sch())}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                class={`mini-btn ${deliveriesOpen() ? "active" : ""}`}
+                                onClick={() => void toggleScheduleDeliveries(sch().id)}
+                              >
+                                Deliveries
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() =>
+                                  void api.scheduleToggle(sch().id).then(() => loadSchedules())
+                                }
+                              >
+                                {sch().enabled ? "Pause" : "Resume"}
+                              </button>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() =>
+                                  void api.scheduleDelete(sch().id).then(() => {
+                                    if (editingSchId() === sch().id) resetScheduleForm();
                                     void loadSchedules();
                                   })
-                                  .catch(() => {});
-                              }}
-                            >
-                              ▶ Run now
-                            </button>
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              onClick={() =>
-                                void api.scheduleToggle(sch().id).then(() => loadSchedules())
-                              }
-                            >
-                              {sch().enabled ? "Pause" : "Resume"}
-                            </button>
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              onClick={() =>
-                                void api.scheduleDelete(sch().id).then(() => loadSchedules())
-                              }
-                            >
-                              Delete
-                            </button>
+                                }
+                              >
+                                Delete
+                              </button>
+                            </div>
+                            <div class="settings-prov-detail">{sch().prompt}</div>
+
+                            {/* Webhook Deliveries Inspector */}
+                            <Show when={deliveriesOpen()}>
+                              <div style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);display:flex;flex-direction:column;gap:6px;">
+                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                                  <strong style="font-size:11.5px;">Webhook Deliveries Inspector</strong>
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    onClick={() => {
+                                      setDeliveriesSchId(null);
+                                      void toggleScheduleDeliveries(sch().id);
+                                    }}
+                                  >
+                                    <IconRefresh size={10} /> Refresh
+                                  </button>
+                                </div>
+                                <Show
+                                  when={!deliveriesLoading()}
+                                  fallback={
+                                    <div style="font-size:11px;color:var(--text-muted);">
+                                      Loading deliveries…
+                                    </div>
+                                  }
+                                >
+                                  <Show
+                                    when={deliveries().length > 0}
+                                    fallback={
+                                      <div style="font-size:11px;color:var(--text-muted);">
+                                        No webhook deliveries recorded for this schedule yet.
+                                      </div>
+                                    }
+                                  >
+                                    <For each={deliveries()}>
+                                      {(d) => (
+                                        <div style="padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);display:flex;flex-direction:column;gap:3px;font-size:11px;">
+                                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                            <span class={`t-dot ${d.status === "ok" || d.status === "dispatched" ? "ok" : "err"}`} />
+                                            <strong>#{d.id}</strong>
+                                            <span class="tp-tag">{d.status}</span>
+                                            <span class={`tp-tag ${d.signature_ok ? "" : "err"}`}>
+                                              HMAC: {d.signature_ok ? "valid" : "unverified"}
+                                            </span>
+                                            <Show when={d.run_id}>
+                                              <span class="tp-tag mono">run:{d.run_id.slice(0, 8)}</span>
+                                            </Show>
+                                            <span class="spacer" />
+                                            <span style="color:var(--text-muted);font-family:var(--mono);font-size:10px;">
+                                              {formatTimePref(d.created_at, { includeDate: true, includeSeconds: true })}
+                                            </span>
+                                          </div>
+                                          <Show when={d.payload_preview}>
+                                            <div style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                              {d.payload_preview}
+                                            </div>
+                                          </Show>
+                                        </div>
+                                      )}
+                                    </For>
+                                  </Show>
+                                </Show>
+                              </div>
+                            </Show>
                           </div>
-                          <div class="settings-prov-detail">{sch().prompt}</div>
-                        </div>
-                      )}
+                        );
+                      }}
                     </For>
                   </div>
                 </div>
               </Show>
 
-              {/* Tab 6: Interactive Keybind Recorder */}
+              {/* Tab 6: Interactive Keybind Recorder (V2: Export/Import JSON, Unassign, Alt Chords, When Clauses) */}
               <Show when={tab() === "keys"}>
                 <div class="settings-scroll">
+                  <Show when={kbImportOpen()}>
+                    <div
+                      class="settings-section-card"
+                      style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"
+                    >
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                        <strong style="font-size:12px;">Import Keybinds JSON</strong>
+                        <label class="mini-btn" style="cursor:pointer;">
+                          Load .json file
+                          <input
+                            type="file"
+                            accept=".json,application/json"
+                            style="display:none;"
+                            onChange={(e) => {
+                              const file = e.currentTarget.files?.[0];
+                              if (!file) return;
+                              void file.text().then((txt) => {
+                                setKbImportDraft(txt);
+                                setKbImportError("");
+                              });
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <textarea
+                        class="ws-slim-input mono"
+                        rows={5}
+                        placeholder='Paste exported keybinds JSON (version 2 or { "newChat": "Alt+N", ... })'
+                        value={kbImportDraft()}
+                        onInput={(e) => {
+                          setKbImportDraft(e.currentTarget.value);
+                          setKbImportError("");
+                        }}
+                      />
+                      <Show when={kbImportError()}>
+                        <div class="turn-error">{kbImportError()}</div>
+                      </Show>
+                      <div style="display:flex;justify-content:flex-end;gap:6px;">
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => {
+                            setKbImportOpen(false);
+                            setKbImportError("");
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          class="primary-btn"
+                          disabled={!kbImportDraft().trim()}
+                          onClick={() => handleImportKeybinds()}
+                        >
+                          Apply Import
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+
                   <div class="keybind-toolbar">
                     <input
                       type="text"
@@ -4386,15 +6917,18 @@ export function SettingsModal(props: SettingsModalProps) {
                   <For each={KEYBIND_GROUPS}>
                     {(group) => {
                       const items = createMemo(() => {
+                        kbVersion();
                         const q = keyFilter().trim().toLowerCase();
                         return KEYBIND_DEFS.filter((d) => {
                           if (d.group !== group) return false;
                           if (!q) return true;
-                          const ch = (props.keybinds[d.id] ?? d.defaultChord).toLowerCase();
+                          const allChords = getChordsForAction(d.id, props.keybinds).join(" ").toLowerCase();
+                          const whenStr = getWhenClause(d.id).toLowerCase();
                           return (
                             d.label.toLowerCase().includes(q) ||
-                            ch.includes(q) ||
-                            formatChord(ch).toLowerCase().includes(q)
+                            allChords.includes(q) ||
+                            formatChord(props.keybinds[d.id] ?? d.defaultChord).toLowerCase().includes(q) ||
+                            whenStr.includes(q)
                           );
                         });
                       });
@@ -4406,47 +6940,153 @@ export function SettingsModal(props: SettingsModalProps) {
                               <For each={items()}>
                                 {(def) => {
                                   const isRec = () => recordingId() === def.id;
+                                  const isRecExtra = () => recordingExtraId() === def.id;
                                   const chord = () => props.keybinds[def.id] ?? def.defaultChord;
+                                  const extraChords = () => {
+                                    kbVersion();
+                                    const primary = chord().trim();
+                                    return getChordsForAction(def.id, props.keybinds).filter(
+                                      (c) => c !== primary,
+                                    );
+                                  };
+                                  const whenVal = () => {
+                                    kbVersion();
+                                    return getWhenClause(def.id);
+                                  };
                                   const isCustom = () => chord() !== def.defaultChord;
                                   const conflictIds = () => keyConflicts().get(def.id) ?? [];
                                   const hasConflict = () => conflictIds().length > 0;
+                                  const whenOpen = () => kbWhenOpenId() === def.id || Boolean(whenVal());
                                   return (
                                     <div
-                                      class={`key-row ${isRec() ? "recording" : ""} ${hasConflict() ? "conflict" : ""}`}
+                                      class={`key-row ${isRec() || isRecExtra() ? "recording" : ""} ${hasConflict() ? "conflict" : ""}`}
+                                      style="flex-direction:column;align-items:stretch;gap:5px;"
                                     >
-                                      <div class="key-desc-wrap">
-                                        <span class="key-desc">{def.label}</span>
-                                        <Show when={hasConflict()}>
-                                          <span
-                                            class="key-conflict-pill"
-                                            title={`Conflicts with: ${conflictIds()
-                                              .map((cid) => KEYBIND_DEFS.find((x) => x.id === cid)?.label || cid)
-                                              .join(", ")}`}
-                                          >
-                                            Conflict
-                                          </span>
-                                        </Show>
-                                      </div>
-                                      <div class="key-actions">
-                                        <Show when={isCustom()}>
+                                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                                        <div class="key-desc-wrap">
+                                          <span class="key-desc">{def.label}</span>
+                                          <Show when={hasConflict()}>
+                                            <span
+                                              class="key-conflict-pill"
+                                              title={`Conflicts with: ${conflictIds()
+                                                .map((cid) => KEYBIND_DEFS.find((x) => x.id === cid)?.label || cid)
+                                                .join(", ")}`}
+                                            >
+                                              Conflict
+                                            </span>
+                                          </Show>
+                                        </div>
+                                        <div class="key-actions" style="flex-wrap:wrap;">
+                                          <Show when={isCustom()}>
+                                            <button
+                                              type="button"
+                                              class="keybind-reset-one"
+                                              title={`Reset to default (${formatChord(def.defaultChord)})`}
+                                              onClick={() => {
+                                                props.onUpdateKeybind(def.id, def.defaultChord);
+                                                setKbVersion((v) => v + 1);
+                                              }}
+                                            >
+                                              ↺
+                                            </button>
+                                          </Show>
                                           <button
                                             type="button"
-                                            class="keybind-reset-one"
-                                            title={`Reset to default (${formatChord(def.defaultChord)})`}
-                                            onClick={() => props.onUpdateKeybind(def.id, def.defaultChord)}
+                                            class={`keybind-btn ${isRec() ? "recording" : ""} ${isCustom() ? "custom" : ""} ${hasConflict() ? "conflict" : ""}`}
+                                            title="Click and press a new key combination"
+                                            onClick={() => {
+                                              setRecordingExtraId(null);
+                                              setRecordingId(isRec() ? null : def.id);
+                                            }}
                                           >
-                                            ↺
+                                            {isRec() ? "Press keys…" : formatChord(chord())}
                                           </button>
-                                        </Show>
-                                        <button
-                                          type="button"
-                                          class={`keybind-btn ${isRec() ? "recording" : ""} ${isCustom() ? "custom" : ""} ${hasConflict() ? "conflict" : ""}`}
-                                          title="Click and press a new key combination"
-                                          onClick={() => setRecordingId(isRec() ? null : def.id)}
-                                        >
-                                          {isRec() ? "Press keys…" : formatChord(chord())}
-                                        </button>
+                                          <For each={extraChords()}>
+                                            {(altChord) => (
+                                              <span
+                                                class="tp-tag mono"
+                                                style="display:inline-flex;align-items:center;gap:4px;"
+                                              >
+                                                <span>{formatChord(altChord)}</span>
+                                                <button
+                                                  type="button"
+                                                  style="background:none;border:none;color:inherit;cursor:pointer;padding:0;line-height:1;"
+                                                  title={`Remove alternate chord ${formatChord(altChord)}`}
+                                                  onClick={() => {
+                                                    removeExtraBinding(def.id, altChord);
+                                                    setKbVersion((v) => v + 1);
+                                                  }}
+                                                >
+                                                  ×
+                                                </button>
+                                              </span>
+                                            )}
+                                          </For>
+                                          <button
+                                            type="button"
+                                            class={`mini-btn ${isRecExtra() ? "active" : ""}`}
+                                            style="font-size:10.5px;padding:2px 6px;"
+                                            title="Record an additional alternate chord for this action"
+                                            onClick={() => {
+                                              setRecordingId(null);
+                                              setRecordingExtraId(isRecExtra() ? null : def.id);
+                                            }}
+                                          >
+                                            {isRecExtra() ? "Press alt…" : "+ Alt"}
+                                          </button>
+                                          <Show when={Boolean(chord().trim()) || extraChords().length > 0}>
+                                            <button
+                                              type="button"
+                                              class="mini-btn"
+                                              style="font-size:10.5px;padding:2px 6px;"
+                                              title="Unassign all chords for this action"
+                                              onClick={() => {
+                                                unassignAction(def.id, props.keybinds);
+                                                props.onUpdateKeybind(def.id, "");
+                                                setKbVersion((v) => v + 1);
+                                              }}
+                                            >
+                                              Unassign
+                                            </button>
+                                          </Show>
+                                          <button
+                                            type="button"
+                                            class={`mini-btn ${whenOpen() ? "active" : ""}`}
+                                            style="font-size:10.5px;padding:2px 6px;"
+                                            title="Edit optional `when` condition (e.g. !inInput && hasFocusedThread)"
+                                            onClick={() =>
+                                              setKbWhenOpenId(kbWhenOpenId() === def.id ? null : def.id)
+                                            }
+                                          >
+                                            When
+                                          </button>
+                                        </div>
                                       </div>
+                                      <Show when={whenOpen()}>
+                                        <div style="display:flex;align-items:center;gap:6px;">
+                                          <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
+                                            when:
+                                          </span>
+                                          <input
+                                            type="text"
+                                            class="ws-slim-input mono"
+                                            style="flex:1;font-size:11px;padding:3px 7px;"
+                                            placeholder="e.g. !inInput && hasFocusedThread"
+                                            value={whenVal()}
+                                            onBlur={(e) => {
+                                              setWhenClause(def.id, e.currentTarget.value);
+                                              setKbVersion((v) => v + 1);
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                setWhenClause(def.id, e.currentTarget.value);
+                                                setKbVersion((v) => v + 1);
+                                                e.currentTarget.blur();
+                                              }
+                                            }}
+                                          />
+                                        </div>
+                                      </Show>
                                     </div>
                                   );
                                 }}
@@ -4812,18 +7452,485 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
+              {/* Workflows Tab + "Needs you" Decision Queue */}
               <Show when={tab() === "workflows"}>
-                <Loading fallback={null}>
-                  <WorkflowEditor
-                    providers={props.providers}
-                    defaultProvider={props.defaultProvider}
-                    onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
-                    onRunWorkflow={(wfName) => {
-                      props.onClose();
-                      props.onRunWorkflow?.(wfName);
+                <div style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;">
+                  {/* "Needs you" Workflow Decision Queue */}
+                  <div style="padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-2);display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <strong style="font-size:12px;">Needs you · Workflow Decision Queue</strong>
+                        <span
+                          class="status-pill"
+                          style={
+                            pendingWorkflowQuestions().length > 0
+                              ? "background:var(--warn-soft);color:var(--warn);border-color:var(--warn-border);font-size:10px;"
+                              : "background:var(--surface-3);color:var(--text-muted);border-color:var(--border);font-size:10px;"
+                          }
+                        >
+                          {pendingWorkflowQuestions().length} pending
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        disabled={wfQuestionsLoading()}
+                        onClick={() => void loadWorkflowQuestions()}
+                      >
+                        <IconRefresh size={10} /> {wfQuestionsLoading() ? "Checking…" : "Refresh"}
+                      </button>
+                    </div>
+
+                    <Show
+                      when={pendingWorkflowQuestions().length > 0}
+                      fallback={
+                        <div style="font-size:11.5px;color:var(--text-muted);">
+                          All clear — no workflows are waiting for your decision.
+                        </div>
+                      }
+                    >
+                      <div style="display:flex;flex-direction:column;gap:8px;">
+                        <For each={pendingWorkflowQuestions()} keyed={(q) => q.id}>
+                          {(q) => {
+                            const choices = () => parseQuestionChoices(q().choices_json);
+                            const activeChoice = () =>
+                              wfSelectedChoice()[q().id] || choices()[0]?.value || "";
+                            const reasonVal = () => wfReasonDraft()[q().id] || "";
+                            return (
+                              <div style="padding:9px 11px;border-radius:8px;border:1px solid var(--warn-border);background:var(--surface);display:flex;flex-direction:column;gap:6px;">
+                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                  <span class="t-dot warn" />
+                                  <strong style="font-size:12px;">{q().title}</strong>
+                                  <Show when={q().workflow_name}>
+                                    <span class="tp-tag">{q().workflow_name}</span>
+                                  </Show>
+                                  <Show when={q().kind}>
+                                    <span class="tp-tag mono">{q().kind}</span>
+                                  </Show>
+                                  <span class="spacer" />
+                                  <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
+                                    {formatTimePref(q().created_at, { includeDate: true })}
+                                  </span>
+                                </div>
+                                <Show when={q().body}>
+                                  <div style="font-size:11.5px;color:var(--text-soft);white-space:pre-wrap;">
+                                    {q().body}
+                                  </div>
+                                </Show>
+                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                  <For each={choices()}>
+                                    {(ch) => (
+                                      <button
+                                        type="button"
+                                        class={`seg-btn ${activeChoice() === ch.value ? "active" : ""}`}
+                                        style="border:1px solid var(--border);border-radius:6px;padding:3px 9px;font-size:11.5px;"
+                                        onClick={() =>
+                                          setWfSelectedChoice((prev) => ({
+                                            ...prev,
+                                            [q().id]: ch.value,
+                                          }))
+                                        }
+                                      >
+                                        {ch.label}
+                                      </button>
+                                    )}
+                                  </For>
+                                  <input
+                                    type="text"
+                                    class="ws-slim-input"
+                                    style="flex:1;min-width:150px;font-size:11.5px;"
+                                    placeholder="Optional reason or note…"
+                                    value={reasonVal()}
+                                    onInput={(e) => {
+                                      const val = e.currentTarget.value;
+                                      setWfReasonDraft((prev) => ({ ...prev, [q().id]: val }));
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    class="primary-btn"
+                                    style="height:26px;padding:0 11px;font-size:11.5px;"
+                                    disabled={wfAnsweringId() === q().id || !activeChoice()}
+                                    onClick={() => void submitWorkflowQuestionAnswer(q())}
+                                  >
+                                    {wfAnsweringId() === q().id ? "Submitting…" : "Submit"}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+
+                  <div style="flex:1;min-height:0;overflow:auto;">
+                    <Loading fallback={null}>
+                      <WorkflowEditor
+                        providers={props.providers}
+                        defaultProvider={props.defaultProvider}
+                        onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
+                        onRunWorkflow={(wfName) => {
+                          props.onClose();
+                          props.onRunWorkflow?.(wfName);
+                        }}
+                      />
+                    </Loading>
+                  </div>
+                </div>
+              </Show>
+
+              {/* Secrets Tab: Write-only 0600 Vault + 1Password op:// Manager */}
+              <Show when={tab() === "secrets"}>
+                <div class="settings-scroll">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span class="status-pill" style="background:var(--surface-2);border-color:var(--border);font-size:10.5px;">
+                        <IconLock size={11} /> 0600 Write-Only Vault
+                      </span>
+                      <span
+                        class="status-pill"
+                        style={
+                          secretsData()?.op_available
+                            ? "background:var(--accent-soft);color:var(--accent);border-color:var(--focus-border);font-size:10.5px;"
+                            : "background:var(--surface-2);color:var(--text-muted);border-color:var(--border);font-size:10.5px;"
+                        }
+                      >
+                        1Password CLI (op): {secretsData()?.op_available ? "Detected" : "Not found"}
+                      </span>
+                      <Show when={secretsData()?.vault_dir}>
+                        <span style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);">
+                          {secretsData()!.vault_dir}
+                        </span>
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      disabled={secretsLoading()}
+                      onClick={() => void loadSecrets()}
+                    >
+                      <IconRefresh size={10} /> Refresh
+                    </button>
+                  </div>
+
+                  <form
+                    class="settings-section-card"
+                    style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void saveSecretEntry();
                     }}
-                  />
-                </Loading>
+                  >
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <strong style="font-size:12.5px;">Add or Rotate Secret</strong>
+                      <div class="segmented-group">
+                        <button
+                          type="button"
+                          class={`seg-btn ${secretSource() === "stored" ? "active" : ""}`}
+                          onClick={() => setSecretSource("stored")}
+                        >
+                          Stored (0600)
+                        </button>
+                        <button
+                          type="button"
+                          class={`seg-btn ${secretSource() === "one_password" ? "active" : ""}`}
+                          onClick={() => setSecretSource("one_password")}
+                        >
+                          1Password (op://)
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="conn-form-row2">
+                      <label class="ws-preset-field">
+                        <span>Environment Key</span>
+                        <input
+                          class="ws-slim-input mono"
+                          type="text"
+                          placeholder="e.g. OPENAI_API_KEY, GITHUB_TOKEN"
+                          value={secretKey()}
+                          onInput={(e) => setSecretKey(e.currentTarget.value)}
+                        />
+                      </label>
+                      <label class="ws-preset-field">
+                        <span>
+                          {secretSource() === "one_password"
+                            ? "1Password Reference (op://vault/item/field)"
+                            : "Secret Value (write-only)"}
+                        </span>
+                        <input
+                          class="ws-slim-input mono"
+                          type={secretSource() === "one_password" ? "text" : "password"}
+                          placeholder={
+                            secretSource() === "one_password"
+                              ? "op://Engineering/OpenAI/credential"
+                              : "sk-… (never echoed back after save)"
+                          }
+                          value={secretVal()}
+                          onInput={(e) => {
+                            const v = e.currentTarget.value;
+                            setSecretVal(v);
+                            if (v.trim().startsWith("op://")) setSecretSource("one_password");
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <span class="conn-sec-note">
+                        Stored secrets are saved in mode <code>0600</code> and injected at runtime without exposing plaintext to the UI.
+                      </span>
+                      <div style="display:flex;gap:6px;">
+                        <Show when={secretKey().trim() && secretVal().trim()}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            disabled={secretTestingKey() === secretKey().trim()}
+                            onClick={() => void testSecretEntry(secretKey().trim(), secretVal().trim())}
+                          >
+                            {secretTestingKey() === secretKey().trim() ? "Testing…" : "Test Resolve"}
+                          </button>
+                        </Show>
+                        <button
+                          type="submit"
+                          class="primary-btn"
+                          disabled={secretBusy() || !secretKey().trim() || !secretVal().trim()}
+                        >
+                          {secretBusy() ? "Saving…" : "Save Secret"}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  <div class="settings-section-card" style="padding:0;overflow:hidden;">
+                    <Show
+                      when={!secretsLoading()}
+                      fallback={
+                        <div style="padding:14px;font-size:12px;color:var(--text-muted);">
+                          Loading secrets vault…
+                        </div>
+                      }
+                    >
+                      <Show
+                        when={(secretsData()?.secrets.length ?? 0) > 0}
+                        fallback={
+                          <div class="files-empty" style="padding:18px;">
+                            No secrets stored yet. Add an API key or <code>op://</code> reference above.
+                          </div>
+                        }
+                      >
+                        <div class="conn-list-card" style="border:none;border-radius:0;">
+                          <For each={secretsData()?.secrets ?? []} keyed={(s) => s.key}>
+                            {(sec) => {
+                              const testRes = () => secretTestResults()[sec().key];
+                              const isOp = () =>
+                                sec().source === "one_password" || Boolean(sec().op_ref?.startsWith("op://"));
+                              return (
+                                <div class="conn-row-wrap">
+                                  <div class="conn-row">
+                                    <span class={sec().has_value ? "t-dot ok" : "t-dot"} />
+                                    <strong class="conn-name mono">{sec().key}</strong>
+                                    <span class="conn-pill">
+                                      {isOp() ? "1Password op://" : "0600 stored"}
+                                    </span>
+                                    <span class="conn-meta mono">
+                                      <Show
+                                        when={isOp() && sec().op_ref}
+                                        fallback={<span>•••••••••••• (write-only)</span>}
+                                      >
+                                        <RedactedText text={sec().op_ref} mono />
+                                      </Show>
+                                    </span>
+                                    <Show when={sec().updated_at}>
+                                      <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
+                                        {formatTimePref(sec().updated_at, { includeDate: true })}
+                                      </span>
+                                    </Show>
+                                    <div class="conn-actions">
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn accent"
+                                        disabled={secretTestingKey() === sec().key}
+                                        onClick={() => void testSecretEntry(sec().key)}
+                                      >
+                                        {secretTestingKey() === sec().key ? "Testing…" : "Test Resolve"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => {
+                                          setSecretKey(sec().key);
+                                          setSecretSource(isOp() ? "one_password" : "stored");
+                                          setSecretVal(isOp() ? sec().op_ref || "" : "");
+                                        }}
+                                      >
+                                        Rotate
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-del-btn"
+                                        title={`Delete ${sec().key}`}
+                                        disabled={secretBusy()}
+                                        onClick={() => void deleteSecretEntry(sec().key)}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <Show when={testRes()}>
+                                    {(tr) => (
+                                      <div class={`conn-sub-note ${tr().ok && tr().resolved ? "" : "err"}`}>
+                                        {tr().resolved ? "✓ Resolved" : "✗ Unresolved"} ({tr().source}): {tr().detail}
+                                      </div>
+                                    )}
+                                  </Show>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+
+              {/* Archive Vault Tab: Searchable Cold Archive with Unarchive & Confirmed Delete */}
+              <Show when={tab() === "archive"}>
+                <div class="settings-scroll">
+                  <form
+                    style="display:flex;align-items:center;gap:8px;margin-bottom:12px;"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void loadArchivedRuns(archiveQuery());
+                    }}
+                  >
+                    <input
+                      type="text"
+                      class="settings-input"
+                      style="flex:1;"
+                      placeholder="Search archived threads by title, prompt, or workspace…"
+                      value={archiveQuery()}
+                      onInput={(e) => {
+                        const q = e.currentTarget.value;
+                        setArchiveQuery(q);
+                        void loadArchivedRuns(q);
+                      }}
+                    />
+                    <span class="tp-tag">{archivedRuns().length} archived</span>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      disabled={archiveLoading()}
+                      onClick={() => void loadArchivedRuns(archiveQuery())}
+                    >
+                      <IconRefresh size={10} /> Refresh
+                    </button>
+                  </form>
+
+                  <Show
+                    when={!archiveLoading()}
+                    fallback={
+                      <div style="padding:14px;font-size:12px;color:var(--text-muted);">
+                        Loading cold archive…
+                      </div>
+                    }
+                  >
+                    <Show
+                      when={archivedRuns().length > 0}
+                      fallback={
+                        <div class="files-empty">
+                          No archived threads match your search. Archived &amp; settled threads appear here for cold storage.
+                        </div>
+                      }
+                    >
+                      <div style="display:flex;flex-direction:column;gap:8px;">
+                        <For each={archivedRuns()} keyed={(r) => r.id}>
+                          {(run) => {
+                            const confirmingDel = () => archiveConfirmDeleteId() === run().id;
+                            const isBusy = () => archiveBusyId() === run().id;
+                            return (
+                              <div class="settings-prov-card">
+                                <div class="settings-prov-top" style="flex-wrap:wrap;gap:6px;">
+                                  <strong style="font-size:12.5px;">
+                                    {run().title || run().prompt.slice(0, 72) || run().id}
+                                  </strong>
+                                  <span class="tp-tag">
+                                    {run().workspace === "home" ? "Home" : `/${run().workspace}`}
+                                  </span>
+                                  <span class="tp-tag">{run().status}</span>
+                                  <Show when={run().worktree_branch}>
+                                    <span class="tp-tag mono">{run().worktree_branch}</span>
+                                  </Show>
+                                  <span class="spacer" />
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    disabled={isBusy()}
+                                    onClick={() => void handleUnarchiveRun(run().id)}
+                                  >
+                                    {isBusy() ? "Working…" : "Unarchive"}
+                                  </button>
+                                  <Show
+                                    when={confirmingDel()}
+                                    fallback={
+                                      <button
+                                        type="button"
+                                        class="mini-btn"
+                                        style="color:var(--err);border-color:rgba(251,113,133,0.35);"
+                                        disabled={isBusy()}
+                                        onClick={() => setArchiveConfirmDeleteId(run().id)}
+                                      >
+                                        Delete
+                                      </button>
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                      disabled={isBusy()}
+                                      onClick={() => void handlePermanentDeleteRun(run().id)}
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => setArchiveConfirmDeleteId("")}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </Show>
+                                </div>
+                                <Show when={run().prompt}>
+                                  <div class="settings-prov-detail">{run().prompt}</div>
+                                </Show>
+                                <div style="display:flex;align-items:center;gap:12px;margin-top:5px;font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
+                                  <span>
+                                    Archived: {formatTimePref(run().vault_archived_at, { includeDate: true })}
+                                  </span>
+                                  <span>
+                                    Created: {formatTimePref(run().created_at, { includeDate: true })}
+                                  </span>
+                                  <span>ID: {run().id.slice(0, 10)}</span>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </Show>
+                </div>
+              </Show>
+
+              {/* Diagnostics Tab: Live /proc Resource Monitor, Maintenance, Power Policy, CLI PATH, Licenses & Labs */}
+              <Show when={tab() === "diagnostics"}>
+                <div class="settings-scroll">
+                  <DiagnosticsPanel onToast={(msg) => notifyUser(msg, true)} />
+                </div>
               </Show>
 
             </section>

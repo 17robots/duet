@@ -223,7 +223,8 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
       tstats := json.unmarshal<CodexTurnStats>(trimmed) catch {
         break CodexTurnStats{}
       }
-      add_run_usage(eng, run_id, tstats.usage.input_tokens, tstats.usage.output_tokens, 0)
+      est_cost := estimate_model_cost_micros("codex", "codex", tstats.usage.input_tokens, tstats.usage.output_tokens)
+      add_run_usage(eng, run_id, tstats.usage.input_tokens, tstats.usage.output_tokens, est_cost)
       return
     }
     if kind == "turn.failed" {
@@ -469,7 +470,8 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
       }
       u := parsed_res.result.usage
       if u.input_tokens > 0 || u.output_tokens > 0 {
-        add_run_usage(eng, run_id, u.input_tokens, u.output_tokens + u.thinking_tokens, 0)
+        est_cost := estimate_model_cost_micros("antigravity", "antigravity", u.input_tokens, u.output_tokens + u.thinking_tokens)
+        add_run_usage(eng, run_id, u.input_tokens, u.output_tokens + u.thinking_tokens, est_cost)
       }
       return
     }
@@ -1840,9 +1842,9 @@ fn run_mock_adapter(
       _ = c1
       _ = c2
       time.sleep(650 * time.Millisecond)
-      strings.push(&out, "Delegated analysis to two parallel subagents — click either subagent card above to expand its full reasoning, tool calls, and findings, or pop it out into its own Niri column.\n\n")
+      strings.push(&out, "Delegated analysis to two parallel subagents — click either subagent card above to expand its full reasoning, tool calls, and findings, or pop it out into its own column.\n\n")
       strings.push(&out, "### Synthesized Takeaway\n")
-      strings.push(&out, "- **Architecture:** WAL-mode SQLite + condition-variable SSE fan-out scales cleanly across parallel Niri columns.\n")
+      strings.push(&out, "- **Architecture:** WAL-mode SQLite + condition-variable SSE fan-out scales cleanly across parallel workspace columns.\n")
       strings.push(&out, "- **Security:** Path normalization blocks `..` traversal; upload filenames are sanitized before writing to `.duet/uploads`.\n")
       res_text := strings.text(&out)
       emit_event(eng, run_id, step.step_id, "chunk", res_text)
@@ -1888,7 +1890,7 @@ fn run_mock_adapter(
     strings.push(&out, "| --- | --- | --- |\n")
     strings.push(&out, "| Engine | **Dyn** | DAG scheduler, SQLite, HTTP/SSE, PTYs |\n")
     strings.push(&out, "| Config | **DCF** | Typed schemas & workflow resolution |\n")
-    strings.push(&out, "| UI | **Solid 2.0** | Niri scrollable columns & live streaming |\n\n")
+    strings.push(&out, "| UI | **Solid 2.0** | Scrollable workspace columns & live streaming |\n\n")
     strings.push(&out, "- [x] Parallel fan-out & template interpolation\n")
     strings.push(&out, "- [x] Native PTY interactive shell columns\n")
     strings.push(&out, "- [x] GFM tables, syntax highlighting & Mermaid diagrams\n\n")

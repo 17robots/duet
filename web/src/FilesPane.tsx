@@ -1,11 +1,18 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
+import {
+  RichFilePreview,
+  getRichPreviewKind,
+  isDualModePreviewable,
+  isRichPreviewable,
+} from "./FilePreviewers";
 import type {
   ColumnWidthPreset,
   FileReadResponse,
   FileSearchHit,
-  FileTreeEntry,
   LabRunResponse,
+  LazyFileEntry,
 } from "./types";
 
 let filesHlMod: (typeof import("./highlighter")) | null = null;
@@ -43,9 +50,107 @@ const EXT_TO_LAB: Record<string, string> = {
 };
 
 function extOf(path: string): string {
-  const dot = path.lastIndexOf(".");
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".tar.gz")) return "tgz";
+  const dot = lower.lastIndexOf(".");
   if (dot < 0) return "";
-  return path.slice(dot + 1).toLowerCase();
+  return lower.slice(dot + 1);
+}
+
+function parentDirOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash >= 0 ? path.slice(0, slash) : "";
+}
+
+function joinRelPath(dir: string, name: string): string {
+  const cleanDir = dir.replace(/^\/+|\/+$/g, "");
+  const cleanName = name.replace(/^\/+/, "");
+  return cleanDir ? `${cleanDir}/${cleanName}` : cleanName;
+}
+
+function resolveEditorPath(rootDir: string, relPath: string): string {
+  if (!rootDir || rootDir === ".") return relPath;
+  return `${rootDir.replace(/\/+$/, "")}/${relPath.replace(/^\/+/, "")}`;
+}
+
+function draftStorageKey(dir: string, path: string): string {
+  return `duet.files.draft:${dir || "."}:${path}`;
+}
+
+function readDraft(dir: string, path: string): string | null {
+  try {
+    return localStorage.getItem(draftStorageKey(dir, path));
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(dir: string, path: string, content: string): void {
+  try {
+    localStorage.setItem(draftStorageKey(dir, path), content);
+  } catch {}
+}
+
+function clearDraft(dir: string, path: string): void {
+  try {
+    localStorage.removeItem(draftStorageKey(dir, path));
+  } catch {}
+}
+
+function normalizeGitBadge(raw: string): { code: string; color: string } | null {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  if (s === "??" || s === "U") return { code: "U", color: "var(--ok)" };
+  if (s.includes("D")) return { code: "D", color: "var(--err)" };
+  if (s.includes("A")) return { code: "A", color: "var(--ok)" };
+  if (s.includes("R")) return { code: "R", color: "var(--accent)" };
+  if (s.includes("M")) return { code: "M", color: "var(--warn)" };
+  return { code: s.slice(0, 2), color: "var(--text-muted)" };
+}
+
+function fileTypeGlyph(entry: LazyFileEntry, expanded: boolean): { icon: string; color: string } {
+  if (entry.is_dir) {
+    return { icon: expanded ? "▾" : "▸", color: "var(--text-soft)" };
+  }
+  const kind = getRichPreviewKind(entry.path);
+  if (kind === "image") return { icon: "▣", color: "#c084fc" };
+  if (kind === "video") return { icon: "▶", color: "#f472b6" };
+  if (kind === "audio") return { icon: "♫", color: "#38bdf8" };
+  if (kind === "pdf") return { icon: "▤", color: "#fb7185" };
+  if (kind === "font") return { icon: "Aa", color: "#f59e0b" };
+  if (kind === "sqlite") return { icon: "⛁", color: "#34d399" };
+  if (kind === "archive") return { icon: "◫", color: "#fbbf24" };
+  if (kind === "spreadsheet") return { icon: "⊞", color: "#4ade80" };
+  if (kind === "office" || kind === "slides") return { icon: "◧", color: "#60a5fa" };
+  if (kind === "notebook") return { icon: "◈", color: "#fb923c" };
+  if (kind === "epub") return { icon: "▤", color: "#a78bfa" };
+  if (kind === "markdown") return { icon: "M↓", color: "#7dd3fc" };
+  if (kind === "mermaid") return { icon: "◇", color: "#34d399" };
+  if (kind === "html") return { icon: "<>", color: "#fb923c" };
+  const ext = extOf(entry.path);
+  if (ext === "ts" || ext === "tsx") return { icon: "TS", color: "#60a5fa" };
+  if (ext === "js" || ext === "jsx" || ext === "mjs") return { icon: "JS", color: "#fbbf24" };
+  if (ext === "py") return { icon: "PY", color: "#34d399" };
+  if (ext === "rs") return { icon: "RS", color: "#fb923c" };
+  if (ext === "go") return { icon: "GO", color: "#38bdf8" };
+  if (ext === "dyn" || ext === "dcf") return { icon: "◆", color: "#a5b4fc" };
+  if (ext === "json" || ext === "toml" || ext === "yaml" || ext === "yml")
+    return { icon: "{}", color: "#facc15" };
+  if (ext === "css" || ext === "scss") return { icon: "#", color: "#c084fc" };
+  if (ext === "sh" || ext === "bash" || ext === "zsh") return { icon: "$", color: "#4ade80" };
+  return { icon: "·", color: "var(--text-dim)" };
+}
+
+interface VisibleTreeNode {
+  entry: LazyFileEntry;
+  depth: number;
+}
+
+interface InlineOpState {
+  kind: "create_file" | "create_dir" | "rename" | "delete";
+  targetPath: string;
+  baseDir: string;
+  value: string;
 }
 
 export interface FilesPaneProps {
@@ -65,43 +170,20 @@ export interface FilesPaneProps {
   onExpel: () => void;
   onSpawnChatWithPrompt: (prompt: string) => void;
   onClosePane: () => void;
-}
-
-function sortTreeEntries(entries: FileTreeEntry[]): FileTreeEntry[] {
-  const byParent = new Map<string, FileTreeEntry[]>();
-  for (const e of entries) {
-    const slash = e.path.lastIndexOf("/");
-    const parent = slash >= 0 ? e.path.slice(0, slash) : "";
-    const list = byParent.get(parent) ?? [];
-    list.push(e);
-    byParent.set(parent, list);
-  }
-  const out: FileTreeEntry[] = [];
-  const walk = (parent: string) => {
-    const list = byParent.get(parent);
-    if (!list) return;
-    list.sort((a, b) => {
-      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
-    for (const item of list) {
-      out.push(item);
-      if (item.is_dir) walk(item.path);
-    }
-  };
-  walk("");
-  return out;
+  onOpenInPreview?: (url: string) => void;
+  onAddToChat?: (mention: string) => void;
 }
 
 export function FilesPane(props: FilesPaneProps) {
-  const [tree, setTree] = createSignal<FileTreeEntry[]>([]);
-  const [collapsedDirs, setCollapsedDirs] = createSignal<Record<string, boolean>>({});
+  const [dirEntries, setDirEntries] = createSignal<Record<string, LazyFileEntry[]>>({});
+  const [expandedDirs, setExpandedDirs] = createSignal<Record<string, boolean>>({});
+  const [loadingDirs, setLoadingDirs] = createSignal<Record<string, boolean>>({});
   const [filter, setFilter] = createSignal("");
   const [selectedPath, setSelectedPath] = createSignal("");
+  const [selectedEntrySize, setSelectedEntrySize] = createSignal<number | undefined>(undefined);
   const [fileData, setFileData] = createSignal<FileReadResponse | null>(null);
   const [highlightLine, setHighlightLine] = createSignal<number>(0);
   const [loading, setLoading] = createSignal(false);
-  let codeScrollRef: HTMLDivElement | undefined;
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
@@ -110,15 +192,223 @@ export function FilesPane(props: FilesPaneProps) {
   const [searchHits, setSearchHits] = createSignal<FileSearchHit[]>([]);
   const [searchTruncated, setSearchTruncated] = createSignal(false);
   const [searching, setSearching] = createSignal(false);
-  let searchTimer: number | undefined;
-  let searchInputRef: HTMLInputElement | undefined;
   const [editing, setEditing] = createSignal(false);
   const [editDraft, setEditDraft] = createSignal("");
+  const [restoredDraft, setRestoredDraft] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [saveNote, setSaveNote] = createSignal("");
-  const [selectedSnippet, setSelectedSnippet] = createSignal<{ text: string; lineRange: string } | null>(null);
+  const [wordWrap, setWordWrap] = createSignal(false);
+  const [viewMode, setViewMode] = createSignal<"preview" | "code">("preview");
+  const [selectedSnippet, setSelectedSnippet] = createSignal<{
+    text: string;
+    startLine: number;
+    endLine: number;
+  } | null>(null);
+  const [quoteComment, setQuoteComment] = createSignal("");
+  const [anchorLine, setAnchorLine] = createSignal<number>(0);
+  const [ctxMenu, setCtxMenu] = createSignal<ContextMenuState | null>(null);
+  const [inlineOp, setInlineOp] = createSignal<InlineOpState | null>(null);
+  const [opBusy, setOpBusy] = createSignal(false);
+  const [opError, setOpError] = createSignal("");
+  const [hlReady, setHlReady] = createSignal(Boolean(filesHlMod));
+
+  let codeScrollRef: HTMLDivElement | undefined;
+  let searchTimer: number | undefined;
+  let searchInputRef: HTMLInputElement | undefined;
+  let inlineOpInputRef: HTMLInputElement | undefined;
+  let editorAreaRef: HTMLTextAreaElement | undefined;
+  let editorGutterRef: HTMLDivElement | undefined;
+  let editorBackdropRef: HTMLPreElement | undefined;
 
   const isDirty = createMemo(() => editing() && editDraft() !== (fileData()?.content ?? ""));
+  const labLang = createMemo(() => EXT_TO_LAB[extOf(selectedPath())] ?? "");
+  const pathIsRich = createMemo(() => isRichPreviewable(selectedPath()));
+  const pathIsDual = createMemo(() => isDualModePreviewable(selectedPath()));
+
+  const showRichPreview = createMemo(() => {
+    const p = selectedPath();
+    if (!p || editing()) return false;
+    if (!pathIsRich()) return false;
+    if (pathIsDual()) return viewMode() === "preview";
+    return true;
+  });
+
+  const breadcrumbs = createMemo(() => {
+    const p = selectedPath();
+    if (!p) return [];
+    const parts = p.split("/").filter(Boolean);
+    return parts.map((name, i) => ({
+      name,
+      path: parts.slice(0, i + 1).join("/"),
+      isLast: i === parts.length - 1,
+    }));
+  });
+
+  const highlightedLines = createMemo(() => {
+    const fd = fileData();
+    if (!fd || fd.binary || !fd.content) return [];
+    const ext = extOf(fd.path);
+    const html = hlReady() && filesHlMod ? filesHlMod.highlightCode(fd.content, ext) : "";
+    if (!html) {
+      return fd.content.split("\n").map((line) => ({ raw: line, html: "" }));
+    }
+    return html.split("\n").map((line) => ({ raw: "", html: line }));
+  });
+
+  const editLineCount = createMemo(() => Math.max(1, editDraft().split("\n").length));
+
+  const editHighlightedHtml = createMemo(() => {
+    if (!editing()) return "";
+    const text = editDraft();
+    const ext = extOf(selectedPath());
+    if (hlReady() && filesHlMod) {
+      const h = filesHlMod.highlightCode(text, ext);
+      if (h) return h + (text.endsWith("\n") ? " " : "");
+    }
+    return "";
+  });
+
+  const visibleTree = createMemo<VisibleTreeNode[]>(() => {
+    const map = dirEntries();
+    const expanded = expandedDirs();
+    const q = filter().trim().toLowerCase();
+
+    if (q) {
+      const seen = new Set<string>();
+      const matches: VisibleTreeNode[] = [];
+      const walkAll = (sub: string, depth: number) => {
+        const list = map[sub];
+        if (!list) return;
+        for (const entry of list) {
+          if (seen.has(entry.path)) continue;
+          seen.add(entry.path);
+          if (entry.path.toLowerCase().includes(q) || entry.name.toLowerCase().includes(q)) {
+            matches.push({ entry, depth: 0 });
+          }
+          if (entry.is_dir && map[entry.path]) {
+            walkAll(entry.path, depth + 1);
+          }
+        }
+      };
+      walkAll("", 0);
+      return matches;
+    }
+
+    const out: VisibleTreeNode[] = [];
+    const walk = (sub: string, depth: number) => {
+      const list = map[sub];
+      if (!list) return;
+      for (const entry of list) {
+        out.push({ entry, depth });
+        if (entry.is_dir && expanded[entry.path]) {
+          walk(entry.path, depth + 1);
+        }
+      }
+    };
+    walk("", 0);
+    return out;
+  });
+
+  const loadDir = async (sub = "") => {
+    setLoadingDirs((prev) => ({ ...prev, [sub]: true }));
+    try {
+      const res = await api.filesTreeDir(props.dir, sub);
+      const entries = res.entries ?? [];
+      setDirEntries((prev) => ({ ...prev, [sub]: entries }));
+      return entries;
+    } catch {
+      return [];
+    } finally {
+      setLoadingDirs((prev) => ({ ...prev, [sub]: false }));
+    }
+  };
+
+  const refreshTree = async () => {
+    const expandedList = Object.entries(expandedDirs())
+      .filter(([, isOpen]) => isOpen)
+      .map(([p]) => p);
+    await loadDir("");
+    await Promise.all(expandedList.map((p) => loadDir(p)));
+  };
+
+  const collapseAllDirs = () => {
+    setExpandedDirs({});
+  };
+
+  const toggleDir = async (dirPath: string) => {
+    const isOpen = Boolean(expandedDirs()[dirPath]);
+    if (isOpen) {
+      setExpandedDirs((prev) => ({ ...prev, [dirPath]: false }));
+      return;
+    }
+    setExpandedDirs((prev) => ({ ...prev, [dirPath]: true }));
+    if (!dirEntries()[dirPath]) {
+      await loadDir(dirPath);
+    }
+  };
+
+  const revealPathInTree = async (relPath: string) => {
+    const parts = relPath.split("/").filter(Boolean);
+    let cur = "";
+    for (let i = 0; i < parts.length; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      if (i < parts.length - 1 || dirEntries()[parentDirOf(cur)]?.find((e) => e.path === cur)?.is_dir) {
+        setExpandedDirs((prev) => ({ ...prev, [cur]: true }));
+        if (!dirEntries()[cur]) {
+          await loadDir(cur);
+        }
+      }
+    }
+  };
+
+  const openFile = async (path: string, line = 0, knownSize?: number) => {
+    setSelectedPath(path);
+    setSelectedEntrySize(knownSize);
+    setHighlightLine(line);
+    setEditing(false);
+    setRestoredDraft(false);
+    setSaveNote("");
+    setSelectedSnippet(null);
+    setQuoteComment("");
+    setAnchorLine(0);
+    setRunResult(null);
+
+    const isPureBinaryRich = isRichPreviewable(path) && !isDualModePreviewable(path);
+    if (isDualModePreviewable(path)) {
+      setViewMode(line > 0 ? "code" : "preview");
+    }
+
+    if (isPureBinaryRich) {
+      setFileData(null);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const data = await api.filesRead(path, props.dir);
+      setFileData(data);
+      setSelectedEntrySize(data.size);
+      const savedDraft = readDraft(props.dir, path);
+      if (savedDraft !== null && !data.binary && savedDraft !== data.content) {
+        setEditDraft(savedDraft);
+        setRestoredDraft(true);
+      } else {
+        setEditDraft(data.content || "");
+        setRestoredDraft(false);
+      }
+      if (line > 0) {
+        requestAnimationFrame(() => {
+          const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
+          row?.scrollIntoView({ behavior: "auto", block: "center" });
+        });
+      }
+    } catch {
+      setFileData(null);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const runSearch = (q: string) => {
     setSearchQuery(q);
@@ -158,8 +448,11 @@ export function FilesPane(props: FilesPaneProps) {
         setSaveNote(res.error || "Save failed");
       } else {
         setFileData({ ...fd, content: editDraft(), size: res.size });
+        clearDraft(props.dir, fd.path);
+        setRestoredDraft(false);
         setSaveNote("Saved");
         window.setTimeout(() => setSaveNote(""), 1800);
+        void loadDir(parentDirOf(fd.path));
       }
     } catch (err) {
       setSaveNote(err instanceof Error ? err.message : "Save failed");
@@ -168,125 +461,98 @@ export function FilesPane(props: FilesPaneProps) {
     }
   };
 
+  const startEditMode = () => {
+    const fd = fileData();
+    if (!fd || fd.binary) return;
+    const saved = readDraft(props.dir, fd.path);
+    if (saved !== null && saved !== fd.content) {
+      setEditDraft(saved);
+      setRestoredDraft(true);
+    } else {
+      setEditDraft(fd.content);
+      setRestoredDraft(false);
+    }
+    setEditing(true);
+    requestAnimationFrame(() => editorAreaRef?.focus());
+  };
+
+  const discardDraft = () => {
+    const fd = fileData();
+    if (!fd) return;
+    clearDraft(props.dir, fd.path);
+    setEditDraft(fd.content);
+    setRestoredDraft(false);
+  };
+
+  const syncEditorScroll = () => {
+    if (!editorAreaRef) return;
+    if (editorGutterRef) editorGutterRef.scrollTop = editorAreaRef.scrollTop;
+    if (editorBackdropRef) {
+      editorBackdropRef.scrollTop = editorAreaRef.scrollTop;
+      editorBackdropRef.scrollLeft = editorAreaRef.scrollLeft;
+    }
+  };
+
+  const selectLineRange = (startLn: number, endLn: number) => {
+    const fd = fileData();
+    if (!fd || fd.binary) return;
+    const lines = fd.content.split("\n");
+    const lo = Math.max(1, Math.min(startLn, endLn));
+    const hi = Math.min(lines.length, Math.max(startLn, endLn));
+    const text = lines.slice(lo - 1, hi).join("\n").slice(0, 4500);
+    setSelectedSnippet({ text, startLine: lo, endLine: hi });
+  };
+
+  const handleLineNumberClick = (ln: number, shiftKey: boolean) => {
+    if (shiftKey && anchorLine() > 0) {
+      selectLineRange(anchorLine(), ln);
+    } else {
+      setAnchorLine(ln);
+      selectLineRange(ln, ln);
+    }
+  };
+
   const captureCodeSelection = () => {
     const sel = window.getSelection();
     const text = sel?.toString().trim() ?? "";
-    if (!text || text.length < 3 || !codeScrollRef || !sel?.anchorNode || !codeScrollRef.contains(sel.anchorNode)) {
-      setSelectedSnippet(null);
+    if (!text || text.length < 2 || !codeScrollRef || !sel?.anchorNode || !codeScrollRef.contains(sel.anchorNode)) {
       return;
     }
-    const anchorTr = (sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement)?.closest("tr[data-ln]");
-    const focusTr = (sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement)?.closest("tr[data-ln]");
+    const anchorTr = (
+      sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement
+    )?.closest("tr[data-ln]");
+    const focusTr = (
+      sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement
+    )?.closest("tr[data-ln]");
     const lnA = Number(anchorTr?.getAttribute("data-ln") || 0);
     const lnB = Number(focusTr?.getAttribute("data-ln") || 0);
-    let lineRange = "";
     if (lnA > 0 && lnB > 0) {
-      const lo = Math.min(lnA, lnB);
-      const hi = Math.max(lnA, lnB);
-      lineRange = lo === hi ? `:${lo}` : `:${lo}-${hi}`;
+      setSelectedSnippet({
+        text: text.slice(0, 4500),
+        startLine: Math.min(lnA, lnB),
+        endLine: Math.max(lnA, lnB),
+      });
     } else if (lnA > 0) {
-      lineRange = `:${lnA}`;
-    }
-    setSelectedSnippet({ text: text.slice(0, 4500), lineRange });
-  };
-
-  const loadTree = async () => {
-    try {
-      const items = sortTreeEntries(await api.filesTree(props.dir));
-      setTree(items);
-      if (!selectedPath()) {
-        const firstFile =
-          items.find((i) => !i.is_dir && i.name === "README.md") ??
-          items.find((i) => !i.is_dir && i.name.endsWith(".dyn")) ??
-          items.find((i) => !i.is_dir);
-        if (firstFile) {
-          void openFile(firstFile.path);
-        }
-      }
-    } catch {
-      // Ignore transient error
+      setSelectedSnippet({ text: text.slice(0, 4500), startLine: lnA, endLine: lnA });
     }
   };
 
-  const openFile = async (path: string, line = 0) => {
-    setSelectedPath(path);
-    setHighlightLine(line);
-    setEditing(false);
-    setSaveNote("");
-    setSelectedSnippet(null);
-    setRunResult(null);
-    setLoading(true);
-    try {
-      const data = await api.filesRead(path, props.dir);
-      setFileData(data);
-      if (line > 0) {
-        requestAnimationFrame(() => {
-          const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
-          row?.scrollIntoView({ behavior: "auto", block: "center" });
-        });
-      }
-    } catch {
-      setFileData(null);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const snippetRangeTag = (sel: { startLine: number; endLine: number }) =>
+    sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
 
-  createEffect(
-    () => props.dir,
-    () => {
-      void loadTree();
-    },
-  );
-
-  createEffect(
-    () => ({ dir: props.dir, path: props.initialPath ?? "", line: props.initialLine ?? 0 }),
-    ({ path, line }) => {
-      if (path) {
-        void openFile(path, line);
-      }
-    },
-  );
-
-  const filteredTree = createMemo(() => {
-    const q = filter().trim().toLowerCase();
-    if (q) return tree().filter((entry) => entry.path.toLowerCase().includes(q));
-    const collapsed = collapsedDirs();
-    return tree().filter((entry) => {
-      let slash = entry.path.lastIndexOf("/");
-      while (slash > 0) {
-        const ancestor = entry.path.slice(0, slash);
-        if (collapsed[ancestor]) return false;
-        slash = ancestor.lastIndexOf("/");
-      }
-      return true;
-    });
-  });
-
-  const toggleDir = (dirPath: string) => {
-    setCollapsedDirs((prev) => ({ ...prev, [dirPath]: !prev[dirPath] }));
-  };
-
-  const labLang = createMemo(() => EXT_TO_LAB[extOf(selectedPath())] ?? "");
-
-  const [hlReady, setHlReady] = createSignal(Boolean(filesHlMod));
-  createEffect(
-    () => hlReady(),
-    (ready) => {
-      if (!ready) void ensureFilesHighlighter().then(() => setHlReady(true));
-    },
-  );
-
-  const highlightedLines = createMemo(() => {
+  const sendSnippetQuote = () => {
     const fd = fileData();
-    if (!fd || fd.binary || !fd.content) return [];
+    const sel = selectedSnippet();
+    if (!fd || !sel) return;
     const ext = extOf(fd.path);
-    const html = hlReady() && filesHlMod ? filesHlMod.highlightCode(fd.content, ext) : "";
-    if (!html) {
-      return fd.content.split("\n").map((line) => ({ raw: line, html: "" }));
-    }
-    return html.split("\n").map((line) => ({ raw: "", html: line }));
-  });
+    const rangeTag = snippetRangeTag(sel);
+    const note = quoteComment().trim();
+    const header = `[${fd.path} ${rangeTag}]`;
+    const body = `${header}\n\`\`\`${ext}\n${sel.text}\n\`\`\`${note ? `\n\n${note}` : ""}`;
+    props.onSpawnChatWithPrompt(body);
+    setSelectedSnippet(null);
+    setQuoteComment("");
+  };
 
   const runCurrentFile = async () => {
     const fd = fileData();
@@ -311,21 +577,244 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   const askAboutFile = () => {
-    const fd = fileData();
-    if (!fd) return;
-    const ext = extOf(fd.path);
+    const p = selectedPath();
+    if (!p) return;
     const sel = selectedSnippet();
     if (sel) {
-      props.onSpawnChatWithPrompt(
-        `Inspect \`${fd.path}${sel.lineRange}\`:\n\n\`\`\`${ext}\n${sel.text}\n\`\`\``,
-      );
-      setSelectedSnippet(null);
+      sendSnippetQuote();
       return;
     }
+    const fd = fileData();
+    if (!fd || fd.binary) {
+      props.onSpawnChatWithPrompt(`Inspect @${p}`);
+      return;
+    }
+    const ext = extOf(fd.path);
     const snippet = fd.content.slice(0, 6000);
-    props.onSpawnChatWithPrompt(
-      `Inspect \`${fd.path}\`:\n\n\`\`\`${ext}\n${snippet}\n\`\`\``,
-    );
+    props.onSpawnChatWithPrompt(`Inspect \`${fd.path}\`:\n\n\`\`\`${ext}\n${snippet}\n\`\`\``);
+  };
+
+  const beginInlineOp = (op: InlineOpState) => {
+    setOpError("");
+    setInlineOp(op);
+    requestAnimationFrame(() => {
+      inlineOpInputRef?.focus();
+      inlineOpInputRef?.select();
+    });
+  };
+
+  const submitInlineOp = async () => {
+    const op = inlineOp();
+    if (!op || opBusy()) return;
+    setOpBusy(true);
+    setOpError("");
+    try {
+      if (op.kind === "create_file" || op.kind === "create_dir") {
+        const clean = op.value.trim();
+        if (!clean) {
+          setOpError("Name is required");
+          return;
+        }
+        const rel = joinRelPath(op.baseDir, clean);
+        const res = await api.filesOps(props.dir, op.kind, rel);
+        if (!res.ok) {
+          setOpError(res.error || "Operation failed");
+          return;
+        }
+        setInlineOp(null);
+        await loadDir(op.baseDir);
+        if (op.baseDir) setExpandedDirs((prev) => ({ ...prev, [op.baseDir]: true }));
+        if (op.kind === "create_file") {
+          void openFile(rel);
+        }
+      } else if (op.kind === "rename") {
+        const clean = op.value.trim();
+        if (!clean || clean === op.targetPath) {
+          setInlineOp(null);
+          return;
+        }
+        const res = await api.filesOps(props.dir, "rename", op.targetPath, clean);
+        if (!res.ok) {
+          setOpError(res.error || "Rename failed");
+          return;
+        }
+        setInlineOp(null);
+        if (selectedPath() === op.targetPath) {
+          setSelectedPath(clean);
+          void openFile(clean);
+        }
+        await refreshTree();
+      } else if (op.kind === "delete") {
+        const res = await api.filesOps(props.dir, "delete", op.targetPath);
+        if (!res.ok) {
+          setOpError(res.error || "Delete failed");
+          return;
+        }
+        setInlineOp(null);
+        if (selectedPath() === op.targetPath || selectedPath().startsWith(`${op.targetPath}/`)) {
+          setSelectedPath("");
+          setFileData(null);
+          setEditing(false);
+        }
+        await refreshTree();
+      }
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "File operation failed");
+    } finally {
+      setOpBusy(false);
+    }
+  };
+
+  const triggerDownload = (relPath: string, name: string) => {
+    const a = document.createElement("a");
+    a.href = api.fileRawUrl(props.dir, relPath);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const openEntryMenu = (entry: LazyFileEntry, x: number, y: number) => {
+    const clampedX = Math.min(x, Math.max(12, window.innerWidth - 220));
+    const clampedY = Math.min(y, Math.max(12, window.innerHeight - 280));
+    const items: ContextMenuItem[] = [];
+
+    if (entry.is_dir) {
+      items.push({
+        label: "New File here",
+        onSelect: () =>
+          beginInlineOp({
+            kind: "create_file",
+            targetPath: "",
+            baseDir: entry.path,
+            value: "",
+          }),
+      });
+      items.push({
+        label: "New Folder here",
+        onSelect: () =>
+          beginInlineOp({
+            kind: "create_dir",
+            targetPath: "",
+            baseDir: entry.path,
+            value: "",
+          }),
+      });
+    }
+
+    items.push({
+      label: "Add to chat",
+      sep: entry.is_dir,
+      onSelect: () => {
+        if (props.onAddToChat) {
+          props.onAddToChat(`@${entry.path}`);
+        } else {
+          props.onSpawnChatWithPrompt(`@${entry.path} `);
+        }
+      },
+    });
+    items.push({
+      label: "Open in Editor",
+      onSelect: () => {
+        void api.editorsOpen(resolveEditorPath(props.dir, entry.path)).catch(() => {});
+      },
+    });
+    items.push({
+      label: "Copy path",
+      onSelect: () => {
+        void navigator.clipboard?.writeText(entry.path);
+      },
+    });
+    items.push({
+      label: "Copy @mention",
+      onSelect: () => {
+        void navigator.clipboard?.writeText(`@${entry.path}`);
+      },
+    });
+    if (!entry.is_dir) {
+      items.push({
+        label: "Download",
+        onSelect: () => triggerDownload(entry.path, entry.name),
+      });
+    }
+    items.push({
+      label: "Rename",
+      sep: true,
+      onSelect: () =>
+        beginInlineOp({
+          kind: "rename",
+          targetPath: entry.path,
+          baseDir: parentDirOf(entry.path),
+          value: entry.path,
+        }),
+    });
+    items.push({
+      label: "Delete",
+      danger: true,
+      onSelect: () =>
+        beginInlineOp({
+          kind: "delete",
+          targetPath: entry.path,
+          baseDir: parentDirOf(entry.path),
+          value: entry.path,
+        }),
+    });
+
+    setCtxMenu({
+      x: clampedX,
+      y: clampedY,
+      title: entry.name,
+      items,
+    });
+  };
+
+  createEffect(
+    () => hlReady(),
+    (ready) => {
+      if (!ready) void ensureFilesHighlighter().then(() => setHlReady(true));
+    },
+  );
+
+  createEffect(
+    () => props.dir,
+    () => {
+      setDirEntries({});
+      setExpandedDirs({});
+      void loadDir("").then((items) => {
+        if (!selectedPath() && !props.initialPath) {
+          const firstFile =
+            items.find((i) => !i.is_dir && i.name === "README.md") ??
+            items.find((i) => !i.is_dir && i.name.endsWith(".dyn")) ??
+            items.find((i) => !i.is_dir);
+          if (firstFile) {
+            void openFile(firstFile.path, 0, firstFile.size);
+          }
+        }
+      });
+    },
+  );
+
+  createEffect(
+    () => ({ dir: props.dir, path: props.initialPath ?? "", line: props.initialLine ?? 0 }),
+    ({ path, line }) => {
+      if (path) {
+        void revealPathInTree(path);
+        void openFile(path, line);
+      }
+    },
+  );
+
+  const handleGlobalCloseMenu = () => {
+    if (ctxMenu()) setCtxMenu(null);
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("mousedown", handleGlobalCloseMenu);
+    onCleanup(() => window.removeEventListener("mousedown", handleGlobalCloseMenu));
+  }
+
+  const activeNewBaseDir = () => {
+    const p = selectedPath();
+    return p ? parentDirOf(p) : "";
   };
 
   return (
@@ -340,6 +829,9 @@ export function FilesPane(props: FilesPaneProps) {
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editing()) {
           e.preventDefault();
           void saveEdit();
+        } else if (e.key === "Escape") {
+          if (ctxMenu()) setCtxMenu(null);
+          else if (inlineOp()) setInlineOp(null);
         }
       }}
     >
@@ -353,13 +845,39 @@ export function FilesPane(props: FilesPaneProps) {
           <Show when={saveNote()}>
             <span class="tp-tag">{saveNote()}</span>
           </Show>
-          <Show when={!saveNote() && fileData()}>
-            {(fd) => <span class="tp-tag">{(fd().size / 1024).toFixed(1)} KB</span>}
+          <Show when={!saveNote() && (fileData() || selectedEntrySize() !== undefined)}>
+            <span class="tp-tag">
+              {(((fileData()?.size ?? selectedEntrySize() ?? 0)) / 1024).toFixed(1)} KB
+            </span>
           </Show>
         </div>
 
         <Show when={!props.overviewMode}>
           <div class="tp-actions">
+            <Show when={pathIsDual() && !editing()}>
+              <div class="vp-group" title="Toggle preview vs source code">
+                <button
+                  type="button"
+                  class={`icon-btn ${viewMode() === "preview" ? "active" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setViewMode("preview");
+                  }}
+                >
+                  Preview
+                </button>
+                <button
+                  type="button"
+                  class={`icon-btn ${viewMode() === "code" ? "active" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setViewMode("code");
+                  }}
+                >
+                  Code
+                </button>
+              </div>
+            </Show>
             <Show when={labLang() && fileData() && !fileData()!.binary}>
               <button
                 type="button"
@@ -375,6 +893,17 @@ export function FilesPane(props: FilesPaneProps) {
               </button>
             </Show>
             <Show when={fileData() && !fileData()!.binary}>
+              <button
+                type="button"
+                class={`icon-btn ${wordWrap() ? "active" : ""}`}
+                title="Toggle word wrap"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setWordWrap((w) => !w);
+                }}
+              >
+                Wrap
+              </button>
               <Show when={editing()}>
                 <button
                   type="button"
@@ -392,15 +921,11 @@ export function FilesPane(props: FilesPaneProps) {
               <button
                 type="button"
                 class={`icon-btn ${editing() ? "active" : ""}`}
-                title={editing() ? "Return to read view" : "Quick-edit this file (Ctrl+S to save)"}
+                title={editing() ? "Return to read view" : "Edit this file (Ctrl+S to save)"}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (!editing()) {
-                    setEditDraft(fileData()!.content);
-                    setEditing(true);
-                  } else {
-                    setEditing(false);
-                  }
+                  if (!editing()) startEditMode();
+                  else setEditing(false);
                 }}
               >
                 {editing() ? "View" : "Edit"}
@@ -410,7 +935,7 @@ export function FilesPane(props: FilesPaneProps) {
                 class={`icon-btn ${selectedSnippet() ? "active" : ""}`}
                 title={
                   selectedSnippet()
-                    ? `Send selected lines (${selectedPath()}${selectedSnippet()!.lineRange}) to agent`
+                    ? `Send selected lines (${selectedPath()} ${snippetRangeTag(selectedSnippet()!)}) to agent`
                     : "Ask a chat agent about this file"
                 }
                 onClick={(e) => {
@@ -433,6 +958,21 @@ export function FilesPane(props: FilesPaneProps) {
                 }}
               >
                 {copied() ? "✓" : "Copy"}
+              </button>
+            </Show>
+            <Show when={selectedPath()}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Open in external editor"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void api
+                    .editorsOpen(resolveEditorPath(props.dir, selectedPath()), "auto", highlightLine())
+                    .catch(() => {});
+                }}
+              >
+                ↗ Ed
               </button>
             </Show>
             <button
@@ -522,46 +1062,203 @@ export function FilesPane(props: FilesPaneProps) {
               Search
             </button>
           </div>
+
           <Show
             when={railMode() === "search"}
             fallback={
               <>
+                <div style="display:flex;align-items:center;gap:4px;padding:4px 6px;border-bottom:1px solid var(--border);">
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="New File"
+                    style="padding:2px 6px;font-size:11px;"
+                    onClick={() =>
+                      beginInlineOp({
+                        kind: "create_file",
+                        targetPath: "",
+                        baseDir: activeNewBaseDir(),
+                        value: "",
+                      })
+                    }
+                  >
+                    + File
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="New Folder"
+                    style="padding:2px 6px;font-size:11px;"
+                    onClick={() =>
+                      beginInlineOp({
+                        kind: "create_dir",
+                        targetPath: "",
+                        baseDir: activeNewBaseDir(),
+                        value: "",
+                      })
+                    }
+                  >
+                    + Dir
+                  </button>
+                  <span class="spacer" />
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="Refresh tree"
+                    style="padding:2px 5px;font-size:11px;"
+                    onClick={() => void refreshTree()}
+                  >
+                    ↻
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="Collapse all folders"
+                    style="padding:2px 5px;font-size:11px;"
+                    onClick={collapseAllDirs}
+                  >
+                    ⊟
+                  </button>
+                </div>
+
+                <Show when={inlineOp()}>
+                  {(op) => (
+                    <form
+                      style="padding:6px 8px;border-bottom:1px solid var(--border);background:var(--surface-elevated);display:flex;flex-direction:column;gap:5px;font-size:11.5px;"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitInlineOp();
+                      }}
+                    >
+                      <div style="color:var(--text-soft);font-weight:500;">
+                        {op().kind === "create_file"
+                          ? `New file${op().baseDir ? ` in ${op().baseDir}/` : ""}`
+                          : op().kind === "create_dir"
+                            ? `New folder${op().baseDir ? ` in ${op().baseDir}/` : ""}`
+                            : op().kind === "rename"
+                              ? `Rename ${op().targetPath}`
+                              : `Delete ${op().targetPath}?`}
+                      </div>
+                      <Show when={op().kind !== "delete"}>
+                        <input
+                          ref={inlineOpInputRef}
+                          type="text"
+                          class="files-filter"
+                          style="margin:0;height:25px;"
+                          placeholder={op().kind === "create_dir" ? "folder-name" : "filename.ts"}
+                          value={op().value}
+                          onInput={(e) =>
+                            setInlineOp((prev) =>
+                              prev ? { ...prev, value: e.currentTarget.value } : null,
+                            )
+                          }
+                        />
+                      </Show>
+                      <Show when={opError()}>
+                        <div style="color:var(--err);font-size:11px;">{opError()}</div>
+                      </Show>
+                      <div style="display:flex;gap:5px;justify-content:flex-end;">
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => setInlineOp(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          class={`mini-btn ${op().kind === "delete" ? "danger-text" : "primary"}`}
+                          disabled={opBusy()}
+                        >
+                          {opBusy() ? "…" : op().kind === "delete" ? "Delete" : "Confirm"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </Show>
+
                 <input
                   class="files-filter"
                   type="text"
-                  placeholder="Filter files…"
+                  placeholder="Filter loaded files…"
                   value={filter()}
                   onInput={(e) => setFilter(e.currentTarget.value)}
                 />
                 <div class="files-tree-list">
-                  <For each={filteredTree()} keyed={(e) => e.path}>
-                    {(entry) => (
-                      <button
-                        type="button"
-                        class={`tree-row ${entry().is_dir ? "dir" : "file"} ${selectedPath() === entry().path ? "active" : ""}`}
-                        style={`padding-left: ${10 + entry().depth * 12}px;`}
-                        draggable={entry().is_dir ? undefined : "true"}
-                        title={entry().is_dir ? entry().path : `${entry().path} (drag into any chat composer to attach @file)`}
-                        onDragStart={(e) => {
-                          if (entry().is_dir) return;
-                          e.dataTransfer?.setData(
-                            "text/x-duet-file",
-                            JSON.stringify({ path: entry().path, label: entry().name }),
-                          );
-                          e.dataTransfer?.setData("text/plain", `@${entry().path}`);
-                          if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-                        }}
-                        onClick={() => {
-                          if (entry().is_dir) toggleDir(entry().path);
-                          else void openFile(entry().path);
-                        }}
-                      >
-                        <span class="tree-icon">
-                          {entry().is_dir ? (collapsedDirs()[entry().path] ? "▸" : "▾") : "·"}
-                        </span>
-                        <span class="tree-name">{entry().name}</span>
-                      </button>
-                    )}
+                  <Show when={loadingDirs()[""] && visibleTree().length === 0}>
+                    <div class="files-search-hint">Loading…</div>
+                  </Show>
+                  <For each={visibleTree()} keyed={(n) => n.entry.path}>
+                    {(node) => {
+                      const entry = () => node().entry;
+                      const expanded = () => Boolean(expandedDirs()[entry().path]);
+                      const isDirLoading = () => Boolean(loadingDirs()[entry().path]);
+                      const glyph = () => fileTypeGlyph(entry(), expanded());
+                      const gitBadge = () => normalizeGitBadge(entry().git_status);
+                      return (
+                        <div
+                          class={`tree-row ${entry().is_dir ? "dir" : "file"} ${selectedPath() === entry().path ? "active" : ""}`}
+                          style={`padding-left:${10 + node().depth * 12}px;display:flex;align-items:center;gap:5px;cursor:pointer;`}
+                          draggable={entry().is_dir ? undefined : "true"}
+                          title={
+                            entry().is_dir
+                              ? `${entry().path} (right-click for actions)`
+                              : `${entry().path} (drag into chat to attach @file, right-click for actions)`
+                          }
+                          onDragStart={(e) => {
+                            if (entry().is_dir) return;
+                            e.dataTransfer?.setData(
+                              "text/x-duet-file",
+                              JSON.stringify({ path: entry().path, label: entry().name }),
+                            );
+                            e.dataTransfer?.setData("text/plain", `@${entry().path}`);
+                            if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+                          }}
+                          onClick={() => {
+                            if (entry().is_dir) void toggleDir(entry().path);
+                            else void openFile(entry().path, 0, entry().size);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            openEntryMenu(entry(), e.clientX, e.clientY);
+                          }}
+                        >
+                          <span
+                            class="tree-icon"
+                            style={`color:${glyph().color};font-size:${glyph().icon.length > 1 ? "9.5px" : "11px"};min-width:14px;text-align:center;font-family:var(--mono);font-weight:600;`}
+                          >
+                            {isDirLoading() ? "…" : glyph().icon}
+                          </span>
+                          <span class="tree-name" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                            {entry().name}
+                          </span>
+                          <Show when={gitBadge()}>
+                            {(b) => (
+                              <span
+                                style={`font-family:var(--mono);font-size:10px;font-weight:700;color:${b().color};padding:0 3px;`}
+                                title={`Git status: ${entry().git_status}`}
+                              >
+                                {b().code}
+                              </span>
+                            )}
+                          </Show>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            title="File actions"
+                            style="padding:0 4px;height:18px;font-size:11px;opacity:0.55;border:0;background:transparent;"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const r = e.currentTarget.getBoundingClientRect();
+                              openEntryMenu(entry(), r.left, r.bottom + 2);
+                            }}
+                          >
+                            ⋯
+                          </button>
+                        </div>
+                      );
+                    }}
                   </For>
                 </div>
               </>
@@ -587,7 +1284,10 @@ export function FilesPane(props: FilesPaneProps) {
                   <button
                     type="button"
                     class={`files-search-hit ${selectedPath() === hit.path && highlightLine() === hit.line ? "active" : ""}`}
-                    onClick={() => void openFile(hit.path, hit.line)}
+                    onClick={() => {
+                      void revealPathInTree(hit.path);
+                      void openFile(hit.path, hit.line);
+                    }}
                   >
                     <div class="files-search-loc">
                       <span class="files-search-path">{hit.path}</span>
@@ -604,85 +1304,275 @@ export function FilesPane(props: FilesPaneProps) {
           </Show>
         </aside>
 
-        <section class="files-code-pane">
-          <Show
-            when={!loading()}
-            fallback={
-              <div class="files-empty">
-                <span class="mini-spinner" />
-              </div>
-            }
-          >
+        <section class="files-code-pane" style="display:flex;flex-direction:column;min-height:0;">
+          {/* Breadcrumb path bar */}
+          <Show when={breadcrumbs().length > 0}>
+            <div style="display:flex;align-items:center;gap:4px;padding:4px 10px;border-bottom:1px solid var(--border);background:var(--surface-2);font-family:var(--mono);font-size:11.5px;overflow-x:auto;white-space:nowrap;">
+              <button
+                type="button"
+                style="border:0;background:transparent;color:var(--text-muted);cursor:pointer;padding:1px 3px;font-size:inherit;"
+                onClick={() => void loadDir("")}
+              >
+                {props.dir === "." ? "root" : props.dir.split("/").pop() || "root"}
+              </button>
+              <For each={breadcrumbs()}>
+                {(seg) => (
+                  <>
+                    <span style="color:var(--text-dim);">/</span>
+                    <button
+                      type="button"
+                      style={`border:0;background:transparent;cursor:pointer;padding:1px 3px;font-size:inherit;color:${seg.isLast ? "var(--text)" : "var(--text-muted)"};font-weight:${seg.isLast ? "600" : "400"};`}
+                      onClick={() => {
+                        if (!seg.isLast) {
+                          setExpandedDirs((prev) => ({ ...prev, [seg.path]: true }));
+                          void loadDir(seg.path);
+                        }
+                      }}
+                    >
+                      {seg.name}
+                    </button>
+                  </>
+                )}
+              </For>
+              <span class="spacer" />
+              <Show when={restoredDraft()}>
+                <span style="padding:1px 6px;border-radius:4px;background:var(--warn-soft);color:var(--warn);font-size:10.5px;">
+                  Restored draft
+                </span>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="height:20px;padding:0 6px;font-size:10.5px;"
+                  onClick={startEditMode}
+                >
+                  Resume edit
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="height:20px;padding:0 6px;font-size:10.5px;"
+                  onClick={discardDraft}
+                >
+                  Discard
+                </button>
+              </Show>
+            </div>
+          </Show>
+
+          {/* Inline line-range quote bar */}
+          <Show when={!editing() && !showRichPreview() ? selectedSnippet() : null}>
+            {(sel) => (
+              <form
+                style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--focus-border);background:var(--accent-soft);font-size:12px;"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendSnippetQuote();
+                }}
+              >
+                <span style="font-family:var(--mono);font-weight:600;color:var(--accent);white-space:nowrap;">
+                  Quote {snippetRangeTag(sel())}
+                </span>
+                <input
+                  type="text"
+                  class="files-filter"
+                  style="flex:1;height:25px;margin:0;"
+                  placeholder="Optional comment about these lines…"
+                  value={quoteComment()}
+                  onInput={(e) => setQuoteComment(e.currentTarget.value)}
+                />
+                <button type="submit" class="mini-btn primary">
+                  Send to chat
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => {
+                    setSelectedSnippet(null);
+                    setQuoteComment("");
+                  }}
+                >
+                  ×
+                </button>
+              </form>
+            )}
+          </Show>
+
+          <div style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
             <Show
-              when={fileData()}
-              fallback={<div class="files-empty">Select a file to view.</div>}
+              when={!loading()}
+              fallback={
+                <div class="files-empty">
+                  <span class="mini-spinner" />
+                </div>
+              }
             >
-              {(fd) => (
+              <Show
+                when={selectedPath()}
+                fallback={<div class="files-empty">Select a file to view.</div>}
+              >
                 <Show
-                  when={!fd().binary}
-                  fallback={<div class="files-empty">Binary file ({fd().size} bytes)</div>}
+                  when={!showRichPreview()}
+                  fallback={
+                    <RichFilePreview
+                      dir={props.dir}
+                      path={selectedPath()}
+                      content={fileData() && !fileData()!.binary ? fileData()!.content : undefined}
+                      size={fileData()?.size ?? selectedEntrySize()}
+                      onOpenInPreview={props.onOpenInPreview}
+                      onOpenFile={(p, ln) => {
+                        void revealPathInTree(p);
+                        void openFile(p, ln ?? 0);
+                      }}
+                    />
+                  }
                 >
                   <Show
-                    when={!editing()}
-                    fallback={
-                      <textarea
-                        class="files-editor-area"
-                        spellcheck={false}
-                        value={editDraft()}
-                        onInput={(e) => setEditDraft(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-                            e.preventDefault();
-                            void saveEdit();
-                          } else if (e.key === "Tab") {
-                            e.preventDefault();
-                            const el = e.currentTarget;
-                            const s = el.selectionStart;
-                            const end = el.selectionEnd;
-                            const next = editDraft().slice(0, s) + "  " + editDraft().slice(end);
-                            setEditDraft(next);
-                            requestAnimationFrame(() => {
-                              el.selectionStart = el.selectionEnd = s + 2;
-                            });
-                          }
-                        }}
-                      />
-                    }
+                    when={fileData()}
+                    fallback={<div class="files-empty">Unable to read file.</div>}
                   >
-                    <div
-                      ref={codeScrollRef}
-                      class="code-lines-scroll"
-                      onMouseUp={captureCodeSelection}
-                      onKeyUp={captureCodeSelection}
-                    >
-                      <table class="code-table">
-                        <tbody>
-                          <For each={highlightedLines()}>
-                            {(line, idx) => (
-                              <tr
-                                data-ln={idx() + 1}
-                                class={highlightLine() === idx() + 1 ? "hl-target" : ""}
+                    {(fd) => (
+                      <Show
+                        when={!fd().binary}
+                        fallback={
+                          <RichFilePreview
+                            dir={props.dir}
+                            path={fd().path}
+                            size={fd().size}
+                            onOpenInPreview={props.onOpenInPreview}
+                          />
+                        }
+                      >
+                        <Show
+                          when={!editing()}
+                          fallback={
+                            <div style="position:relative;flex:1;min-height:0;display:flex;overflow:hidden;background:var(--surface);">
+                              {/* Synced line numbers gutter */}
+                              <div
+                                ref={editorGutterRef}
+                                style="width:48px;flex-shrink:0;overflow:hidden;padding:12px 8px 12px 4px;text-align:right;font-family:var(--mono);font-size:12.5px;line-height:1.55;color:var(--text-dim);border-right:1px solid var(--border);background:var(--surface-2);user-select:none;"
                               >
-                                <td class="code-ln">{idx() + 1}</td>
-                                <td class="code-cell">
-                                  <Show
-                                    when={line.html}
-                                    fallback={<code>{line.raw || " "}</code>}
-                                  >
-                                    <code class="hljs" innerHTML={line.html || " "} />
-                                  </Show>
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
-                    </div>
+                                <For each={Array.from({ length: editLineCount() }, (_, i) => i + 1)}>
+                                  {(n) => <div>{n}</div>}
+                                </For>
+                              </div>
+                              {/* Syntax-highlighted backdrop + transparent caret textarea */}
+                              <div style="position:relative;flex:1;min-width:0;min-height:0;overflow:hidden;">
+                                <Show when={editHighlightedHtml()}>
+                                  <pre
+                                    ref={editorBackdropRef}
+                                    aria-hidden="true"
+                                    class="hljs"
+                                    style={`position:absolute;inset:0;margin:0;padding:12px 14px;font-family:var(--mono);font-size:12.5px;line-height:1.55;tab-size:2;overflow:hidden;pointer-events:none;background:transparent;white-space:${wordWrap() ? "pre-wrap" : "pre"};word-break:${wordWrap() ? "break-word" : "normal"};`}
+                                    innerHTML={editHighlightedHtml()}
+                                  />
+                                </Show>
+                                <textarea
+                                  ref={editorAreaRef}
+                                  class="files-editor-area"
+                                  spellcheck={false}
+                                  value={editDraft()}
+                                  style={`position:relative;z-index:1;width:100%;height:100%;margin:0;padding:12px 14px;border:0;outline:0;resize:none;font-family:var(--mono);font-size:12.5px;line-height:1.55;tab-size:2;background:transparent;color:${editHighlightedHtml() ? "transparent" : "var(--text)"};caret-color:var(--text);white-space:${wordWrap() ? "pre-wrap" : "pre"};overflow-wrap:${wordWrap() ? "break-word" : "normal"};overflow:auto;`}
+                                  onScroll={syncEditorScroll}
+                                  onInput={(e) => {
+                                    const next = e.currentTarget.value;
+                                    setEditDraft(next);
+                                    if (next === (fileData()?.content ?? "")) {
+                                      clearDraft(props.dir, selectedPath());
+                                      setRestoredDraft(false);
+                                    } else {
+                                      writeDraft(props.dir, selectedPath(), next);
+                                      setRestoredDraft(true);
+                                    }
+                                    syncEditorScroll();
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                                      e.preventDefault();
+                                      void saveEdit();
+                                    } else if (e.key === "Tab") {
+                                      e.preventDefault();
+                                      const el = e.currentTarget;
+                                      const s = el.selectionStart;
+                                      const end = el.selectionEnd;
+                                      const next =
+                                        editDraft().slice(0, s) + "  " + editDraft().slice(end);
+                                      setEditDraft(next);
+                                      writeDraft(props.dir, selectedPath(), next);
+                                      requestAnimationFrame(() => {
+                                        el.selectionStart = el.selectionEnd = s + 2;
+                                      });
+                                    }
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          }
+                        >
+                          <div
+                            ref={codeScrollRef}
+                            class="code-lines-scroll"
+                            onMouseUp={captureCodeSelection}
+                            onKeyUp={captureCodeSelection}
+                          >
+                            <table
+                              class="code-table"
+                              style={wordWrap() ? "table-layout:fixed;width:100%;" : undefined}
+                            >
+                              <tbody>
+                                <For each={highlightedLines()}>
+                                  {(line, idx) => {
+                                    const ln = () => idx() + 1;
+                                    const inQuotedRange = () => {
+                                      const sel = selectedSnippet();
+                                      return Boolean(sel && ln() >= sel.startLine && ln() <= sel.endLine);
+                                    };
+                                    return (
+                                      <tr
+                                        data-ln={ln()}
+                                        class={
+                                          highlightLine() === ln() || inQuotedRange()
+                                            ? "hl-target"
+                                            : ""
+                                        }
+                                      >
+                                        <td
+                                          class="code-ln"
+                                          title="Click to quote line (Shift+click for range)"
+                                          style="cursor:pointer;"
+                                          onClick={(e) => handleLineNumberClick(ln(), e.shiftKey)}
+                                        >
+                                          {ln()}
+                                        </td>
+                                        <td
+                                          class="code-cell"
+                                          style={
+                                            wordWrap()
+                                              ? "white-space:pre-wrap;word-break:break-word;"
+                                              : undefined
+                                          }
+                                        >
+                                          <Show
+                                            when={line.html}
+                                            fallback={<code>{line.raw || " "}</code>}
+                                          >
+                                            <code class="hljs" innerHTML={line.html || " "} />
+                                          </Show>
+                                        </td>
+                                      </tr>
+                                    );
+                                  }}
+                                </For>
+                              </tbody>
+                            </table>
+                          </div>
+                        </Show>
+                      </Show>
+                    )}
                   </Show>
                 </Show>
-              )}
+              </Show>
             </Show>
-          </Show>
+          </div>
 
           <Show when={runResult()}>
             {(res) => (
@@ -712,6 +1602,8 @@ export function FilesPane(props: FilesPaneProps) {
           </Show>
         </section>
       </div>
+
+      <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
     </article>
   );
 }

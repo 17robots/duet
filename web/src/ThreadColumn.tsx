@@ -1,4 +1,4 @@
-import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
 import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
@@ -28,12 +28,14 @@ import {
   tagsToParsedAttachments,
 } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
+import { ProposedPlanCard, extractProposedPlan } from "./ProposedPlanCard";
 import { savePromptSnippet } from "./snippets";
 import { cancelSpringScroll, springScrollTo } from "./spring";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
+import { loadAppearance } from "./themes";
 import { UserMessageBubble, buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
-import { VoiceInputButton, speakAssistantReply } from "./VoiceInput";
+import { VoiceInputButton, speakAssistantReply, speakTextRich } from "./VoiceInput";
 import {
   importSourceLabel,
   type BoardNoteRecord,
@@ -62,6 +64,46 @@ export const MODEL_PRESETS: Record<string, string[]> = {
   gemini: ["", "gemini-2.5-pro", "gemini-2.5-flash"],
   antigravity: ["", "gemini-4-neon", "gemini-4-argon", "gemini-2.5-pro", "claude-sonnet-4-6", "claude-opus-4-6"],
 };
+
+const COMPOSER_STASH_KEY = "duet.composerStash.v1";
+
+interface ComposerStashItem {
+  id: string;
+  text: string;
+  savedAt: number;
+}
+
+function loadComposerStash(): ComposerStashItem[] {
+  try {
+    const raw = localStorage.getItem(COMPOSER_STASH_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item, i) => {
+        if (typeof item === "string" && item.trim()) {
+          return { id: `st-${i}-${item.length}`, text: item, savedAt: 0 };
+        }
+        if (item && typeof item.text === "string" && item.text.trim()) {
+          return {
+            id: typeof item.id === "string" && item.id ? item.id : `st-${i}-${item.text.length}`,
+            text: item.text,
+            savedAt: typeof item.savedAt === "number" ? item.savedAt : 0,
+          };
+        }
+        return null;
+      })
+      .filter((x): x is ComposerStashItem => x !== null);
+  } catch {
+    return [];
+  }
+}
+
+function saveComposerStash(items: ComposerStashItem[]): void {
+  try {
+    localStorage.setItem(COMPOSER_STASH_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {}
+}
 
 // Shared 30s cache for project context checks so multiple columns in the same workspace
 // do not fire duplicate /api/projects/context requests on mount or workspace switch.
@@ -490,6 +532,11 @@ export interface ThreadPaneProps {
   onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
   onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
   threadBudgetMicros?: number;
+  onOpenGuestShare?: (runId: string, title: string) => void;
+  onMarkUnread?: (runId: string) => void;
+  onMoveWorkspace?: (runId: string, ws: string) => void;
+  onRefreshRuns?: () => void;
+  onReorderQueued?: (fromIndex: number, toIndex: number) => void;
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
@@ -555,23 +602,40 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [outlineOpen, setOutlineOpen] = createSignal(false);
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
+  const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
   const [findIdx, setFindIdx] = createSignal(0);
+  const [findTotalMarks, setFindTotalMarks] = createSignal(0);
   let findInputRef: HTMLInputElement | undefined;
+  let activeFindMarks: HTMLElement[] = [];
+
+  const [selectionPop, setSelectionPop] = createSignal<{ text: string; x: number; y: number } | null>(null);
+  const [replyingTo, setReplyingTo] = createSignal<{ stepId: string; excerpt: string } | null>(null);
+  const [stashItems, setStashItems] = createSignal<ComposerStashItem[]>(loadComposerStash());
+  const [stashOpen, setStashOpen] = createSignal(false);
+  const [ghostSuggestion, setGhostSuggestion] = createSignal("");
+  const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
+    loadAppearance().followUpMode === "steer" ? "steer" : "queue",
+  );
+  const [regeneratingTitle, setRegeneratingTitle] = createSignal(false);
+  const [moveProjectMenuOpen, setMoveProjectMenuOpen] = createSignal(false);
+  let lastSuggestedKey = "";
+  let initialScrollAppliedForRun = "";
 
   const findMatches = createMemo(() => {
-    const q = findQuery().trim().toLowerCase();
-    if (!q) return [] as string[];
+    const rawQ = findQuery().trim();
+    if (!rawQ) return [] as string[];
+    const cs = findCaseSensitive();
+    const q = cs ? rawQ : rawQ.toLowerCase();
     const ids: string[] = [];
     const r = run();
     const list = steps();
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       const promptText = i === 0 ? r.prompt : s.prompt;
-      if (
-        (promptText || "").toLowerCase().includes(q) ||
-        (s.output || "").toLowerCase().includes(q) ||
-        (s.error || "").toLowerCase().includes(q)
-      ) {
+      const pTxt = cs ? promptText || "" : (promptText || "").toLowerCase();
+      const oTxt = cs ? s.output || "" : (s.output || "").toLowerCase();
+      const eTxt = cs ? s.error || "" : (s.error || "").toLowerCase();
+      if (pTxt.includes(q) || oTxt.includes(q) || eTxt.includes(q)) {
         ids.push(s.step_id);
       }
     }
@@ -603,7 +667,108 @@ export function ThreadPane(props: ThreadPaneProps) {
     );
   };
 
+  const clearFindMarks = (root?: HTMLElement) => {
+    const container = root ?? streamInnerRef ?? streamRef;
+    if (!container) return;
+    const marks = container.querySelectorAll("mark.duet-find-mark");
+    if (marks.length === 0) return;
+    const touchedParents = new Set<Node>();
+    for (let i = 0; i < marks.length; i++) {
+      const mark = marks[i];
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+      touchedParents.add(parent);
+    }
+    for (const parent of touchedParents) {
+      parent.normalize();
+    }
+  };
+
+  const applyFindMarks = (query: string, caseSensitive: boolean): HTMLElement[] => {
+    const container = streamInnerRef ?? streamRef;
+    if (!container) return [];
+    clearFindMarks(container);
+    const needle = caseSensitive ? query : query.toLowerCase();
+    if (!needle) return [];
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => {
+        const val = node.nodeValue;
+        if (!val || !val.trim()) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (
+          parent.closest(
+            "script, style, textarea, input, button, select, .turn-hover-actions, .earlier-turns-bar, .selection-popover",
+          )
+        ) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current) {
+      textNodes.push(current as Text);
+      current = walker.nextNode();
+    }
+
+    const createdMarks: HTMLElement[] = [];
+    const MAX_MARKS = 800;
+
+    for (const textNode of textNodes) {
+      if (createdMarks.length >= MAX_MARKS) break;
+      const raw = textNode.nodeValue || "";
+      const hay = caseSensitive ? raw : raw.toLowerCase();
+      let idx = hay.indexOf(needle);
+      if (idx === -1) continue;
+
+      const frag = document.createDocumentFragment();
+      let lastPos = 0;
+      while (idx !== -1 && createdMarks.length < MAX_MARKS) {
+        if (idx > lastPos) {
+          frag.appendChild(document.createTextNode(raw.slice(lastPos, idx)));
+        }
+        const mark = document.createElement("mark");
+        mark.className = "duet-find-mark";
+        mark.textContent = raw.slice(idx, idx + query.length);
+        frag.appendChild(mark);
+        createdMarks.push(mark);
+        lastPos = idx + query.length;
+        idx = hay.indexOf(needle, lastPos);
+      }
+      if (lastPos < raw.length) {
+        frag.appendChild(document.createTextNode(raw.slice(lastPos)));
+      }
+      textNode.parentNode?.replaceChild(frag, textNode);
+    }
+
+    return createdMarks;
+  };
+
+  const focusFindMark = (index: number) => {
+    if (activeFindMarks.length === 0) return;
+    const clamped = ((index % activeFindMarks.length) + activeFindMarks.length) % activeFindMarks.length;
+    for (let i = 0; i < activeFindMarks.length; i++) {
+      activeFindMarks[i].classList.toggle("active", i === clamped);
+    }
+    setFindIdx(clamped);
+    const target = activeFindMarks[clamped];
+    if (target && target.isConnected) {
+      programmaticScrollUntil = performance.now() + 300;
+      setStickBottom(false);
+      target.scrollIntoView({ block: "center" });
+    }
+  };
+
   const stepFindMatch = (delta: 1 | -1) => {
+    if (activeFindMarks.length > 0) {
+      focusFindMark(findIdx() + delta);
+      return;
+    }
     const matches = findMatches();
     if (matches.length === 0) return;
     const next = (findIdx() + delta + matches.length) % matches.length;
@@ -623,23 +788,16 @@ export function ThreadPane(props: ThreadPaneProps) {
             findInputRef?.focus();
             findInputRef?.select();
           });
-        } else if (e.key === "Escape" && findOpen()) {
-          setFindOpen(false);
-          setFindQuery("");
+        } else if (e.key === "Escape") {
+          if (selectionPop()) setSelectionPop(null);
+          if (findOpen()) {
+            setFindOpen(false);
+            setFindQuery("");
+          }
         }
       };
       window.addEventListener("keydown", onKey);
       return () => window.removeEventListener("keydown", onKey);
-    },
-  );
-
-  createEffect(
-    () => findMatches(),
-    (matches) => {
-      if (matches.length > 0) {
-        setFindIdx(0);
-        scrollToTurn(matches[0]);
-      }
     },
   );
 
@@ -836,6 +994,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   let streamRef: HTMLDivElement | undefined;
   let streamInnerRef: HTMLDivElement | undefined;
   let composerWrapRef: HTMLDivElement | undefined;
+  let composerFormRef: HTMLFormElement | undefined;
   let autoLoadingHistory = false;
   let lastStreamSig = -1;
   let programmaticScrollUntil = 0;
@@ -857,6 +1016,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     () => {
       setVisibleTurnLimit(12);
       setFocusedStepId("");
+      setSelectionPop(null);
+      setReplyingTo(null);
+      setGhostSuggestion("");
+      setMoveProjectMenuOpen(false);
     },
   );
 
@@ -1133,10 +1296,50 @@ export function ThreadPane(props: ThreadPaneProps) {
     return total + evs.length * 7 + (lastEv?.id ?? 0) * 13 + (lastEv?.text.length ?? 0);
   });
 
+  const scrollToLastUserMessage = (): boolean => {
+    if (!streamRef) return false;
+    const userBubbles = streamRef.querySelectorAll(".msg-user");
+    if (userBubbles.length === 0) return false;
+    const lastBubble = userBubbles[userBubbles.length - 1] as HTMLElement;
+    const cRect = streamRef.getBoundingClientRect();
+    const eRect = lastBubble.getBoundingClientRect();
+    const targetTop = Math.max(0, eRect.top - cRect.top + streamRef.scrollTop - 12);
+    programmaticScrollUntil = performance.now() + 260;
+    setStickBottom(false);
+    streamRef.scrollTop = targetTop;
+    return true;
+  };
+
   createEffect(
-    () => streamSignature(),
-    (sig) => {
+    () => [run().id, streamSignature()] as const,
+    ([rid, sig]) => {
       if (!streamRef || props.overviewMode) return;
+      if (initialScrollAppliedForRun !== rid) {
+        initialScrollAppliedForRun = rid;
+        lastStreamSig = sig;
+        let openAtLast = false;
+        try {
+          openAtLast = Boolean(loadAppearance().openAtLastMessage);
+        } catch {}
+        if (openAtLast) {
+          setStickBottom(false);
+          setHasUnreadBelow(false);
+          requestAnimationFrame(() => {
+            if (!scrollToLastUserMessage()) {
+              setStickBottom(true);
+              pinStreamToBottom();
+            }
+          });
+          return;
+        }
+        setStickBottom(true);
+        setHasUnreadBelow(false);
+        pinStreamToBottom();
+        requestAnimationFrame(() => {
+          if (stickBottom()) pinStreamToBottom();
+        });
+        return;
+      }
       const changed = lastStreamSig !== -1 && sig !== lastStreamSig;
       lastStreamSig = sig;
       if (!stickBottom()) {
@@ -1281,6 +1484,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const handleStreamScroll = () => {
     if (!streamRef) return;
+    if (selectionPop()) setSelectionPop(null);
     const curTop = streamRef.scrollTop;
     const curHeight = streamRef.scrollHeight;
     const curClientH = streamRef.clientHeight;
@@ -1656,6 +1860,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     let inTok = r.input_tokens ?? 0;
     let outTok = r.output_tokens ?? 0;
     let costMicros = r.cost_micros ?? 0;
+    let cacheReadTok = r.cache_read_tokens ?? 0;
+    let cacheWriteTok = r.cache_write_tokens ?? 0;
+    let reasoningTok = r.reasoning_tokens ?? 0;
     let subIn = 0;
     let subOut = 0;
     let subCost = 0;
@@ -1663,12 +1870,17 @@ export function ThreadPane(props: ThreadPaneProps) {
       subIn += c.run.input_tokens ?? 0;
       subOut += c.run.output_tokens ?? 0;
       subCost += c.run.cost_micros ?? 0;
+      cacheReadTok += c.run.cache_read_tokens ?? 0;
+      cacheWriteTok += c.run.cache_write_tokens ?? 0;
+      reasoningTok += c.run.reasoning_tokens ?? 0;
     }
     const totalIn = inTok + subIn;
     const totalOut = outTok + subOut;
     const totalCost = costMicros + subCost;
     const totalTok = totalIn + totalOut;
     const inPct = totalTok > 0 ? Math.round((totalIn / totalTok) * 100) : 50;
+    // Estimated cache read savings (~90% of standard $3/1M input rate = $2.70/1M = 2.7 micros/tok)
+    const estCacheSavingsMicros = cacheReadTok > 0 ? Math.round(cacheReadTok * 2.7) : 0;
     return {
       inTok: totalIn,
       outTok: totalOut,
@@ -1677,6 +1889,10 @@ export function ThreadPane(props: ThreadPaneProps) {
       subTok: subIn + subOut,
       subCost,
       inPct,
+      cacheReadTok,
+      cacheWriteTok,
+      reasoningTok,
+      estCacheSavingsMicros,
     };
   });
 
@@ -1846,33 +2062,368 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
   };
 
-  const handleSend = () => {
+  const focusComposerTextarea = () => {
+    requestAnimationFrame(() => {
+      const ta = (composerWrapRef?.querySelector(`[data-draft-input="${run().id}"]`) ??
+        composerWrapRef?.querySelector("textarea")) as HTMLTextAreaElement | null;
+      if (ta) {
+        ta.focus({ preventScroll: true });
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+      }
+    });
+  };
+
+  const resolveSendMode = (invert = false): "queue" | "steer" => {
+    const base = followUpMode();
+    if (!invert) return base;
+    return base === "queue" ? "steer" : "queue";
+  };
+
+  const handleSendWithText = (rawText: string, opts?: { invertFollowUp?: boolean }) => {
+    const note = rawText.trim();
+    if (!note) return;
+    recordPromptHistory(note);
+    setStickBottom(true);
+    setGhostSuggestion("");
+    const running = isActiveRun();
+    const mode = resolveSendMode(Boolean(opts?.invertFollowUp));
+    if (running && mode === "queue") {
+      props.onQueueMessage(note);
+      return;
+    }
+    setOptimisticMsg({ text: note, attachments: [] });
+    if (running && mode === "steer") {
+      void api
+        .cancelRun(run().id)
+        .catch(() => {})
+        .finally(() => {
+          props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode());
+        });
+    } else {
+      props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode());
+    }
+  };
+
+  const handleSend = (opts?: { invertFollowUp?: boolean }) => {
     const note = composerText().trim();
     const tags = composerTags();
     if (!note && tags.length === 0) return;
+    const replyCtx = replyingTo();
+    const effectiveNote = replyCtx
+      ? `> Replying to: "${replyCtx.excerpt}"\n\n${note}`
+      : note;
     recordPromptHistory(note);
     setStickBottom(true);
     setComposerText("");
     setComposerTags([]);
+    setReplyingTo(null);
+    setGhostSuggestion("");
     try {
       localStorage.removeItem(draftStorageKey());
     } catch {}
     const cwd = run().cwd || ".";
-    const shouldQueue = isActiveRun();
+    const running = isActiveRun();
+    const mode = resolveSendMode(Boolean(opts?.invertFollowUp));
+    const shouldQueue = running && mode === "queue";
+    const shouldInterruptSteer = running && mode === "steer";
     if (!shouldQueue) {
       setOptimisticMsg({
-        text: note,
+        text: effectiveNote,
         attachments: tagsToParsedAttachments(tags),
       });
     }
-    void buildTaggedPrompt(note, tags, cwd).then((finalText) => {
+    void buildTaggedPrompt(effectiveNote, tags, cwd).then((finalText) => {
       if (shouldQueue) {
         props.onQueueMessage(finalText);
+      } else if (shouldInterruptSteer) {
+        void api
+          .cancelRun(run().id)
+          .catch(() => {})
+          .finally(() => {
+            props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
+          });
       } else {
         props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
       }
     });
   };
+
+  const reorderQueuedItem = (fromIdx: number, toIdx: number) => {
+    const list = props.queuedMessages ?? [];
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= list.length || toIdx >= list.length || fromIdx === toIdx) return;
+    if (props.onReorderQueued) {
+      props.onReorderQueued(fromIdx, toIdx);
+      return;
+    }
+    const next = [...list];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    for (let i = list.length - 1; i >= 0; i--) {
+      props.onRemoveQueued(i);
+    }
+    for (const item of next) {
+      props.onQueueMessage(item);
+    }
+  };
+
+  const updateStashItems = (updater: (prev: ComposerStashItem[]) => ComposerStashItem[]) => {
+    setStashItems((prev) => {
+      const next = updater(prev);
+      saveComposerStash(next);
+      window.dispatchEvent(new CustomEvent("duet:stash-changed"));
+      return next;
+    });
+  };
+
+  const stashCurrentDraft = () => {
+    const text = composerText().trim();
+    if (!text) return;
+    const item: ComposerStashItem = {
+      id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text,
+      savedAt: Date.now(),
+    };
+    updateStashItems((prev) => [item, ...prev.filter((x) => x.text !== text)].slice(0, 30));
+    setComposerText("");
+    try {
+      localStorage.removeItem(draftStorageKey());
+    } catch {}
+    props.onNotify?.("Draft stashed");
+  };
+
+  const restoreStashItem = (item: ComposerStashItem) => {
+    const current = composerText().trim();
+    updateStashItems((prev) => {
+      let next = prev.filter((x) => x.id !== item.id);
+      if (current && current !== item.text) {
+        next = [
+          {
+            id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            text: current,
+            savedAt: Date.now(),
+          },
+          ...next.filter((x) => x.text !== current),
+        ].slice(0, 30);
+      }
+      return next;
+    });
+    setComposerText(item.text);
+    setStashOpen(false);
+    focusComposerTextarea();
+  };
+
+  const removeStashItem = (id: string) => {
+    updateStashItems((prev) => {
+      const next = prev.filter((x) => x.id !== id);
+      if (next.length === 0) setStashOpen(false);
+      return next;
+    });
+  };
+
+  const handleStreamMouseUp = () => {
+    if (props.overviewMode || !streamRef) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionPop(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text || text.length < 2) {
+      setSelectionPop(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const common = range.commonAncestorContainer;
+    const el = common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement;
+    if (!el || !streamRef.contains(el)) {
+      setSelectionPop(null);
+      return;
+    }
+    if (
+      !el.closest(
+        ".turn-output-wrap, .turn-body, .turn-body-plain, .proposed-plan-card, .compact-boundary-body",
+      )
+    ) {
+      setSelectionPop(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setSelectionPop(null);
+      return;
+    }
+    const x = Math.max(12, Math.min(window.innerWidth - 280, rect.left + rect.width / 2 - 120));
+    const y = Math.max(12, rect.top - 42);
+    setSelectionPop({ text: text.slice(0, 2400), x, y });
+  };
+
+  // Sync composer stash across columns/tabs
+  createEffect(
+    () => true,
+    () => {
+      const syncStash = () => setStashItems(loadComposerStash());
+      window.addEventListener("duet:stash-changed", syncStash);
+      window.addEventListener("storage", syncStash);
+      return () => {
+        window.removeEventListener("duet:stash-changed", syncStash);
+        window.removeEventListener("storage", syncStash);
+      };
+    },
+  );
+
+  // Real substring DOM <mark class="duet-find-mark"> highlighting with automatic cleanup
+  createEffect(
+    () => [findOpen(), findQuery(), findCaseSensitive(), displayedSteps().length, run().id] as const,
+    ([open, q, cs]) => {
+      const trimmed = q.trim();
+      if (!open || !trimmed) {
+        activeFindMarks = [];
+        setFindTotalMarks(0);
+        setFindIdx(0);
+        clearFindMarks();
+        return;
+      }
+      let rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const marks = applyFindMarks(trimmed, cs);
+        activeFindMarks = marks;
+        setFindTotalMarks(marks.length);
+        if (marks.length > 0) {
+          focusFindMark(0);
+        } else {
+          setFindIdx(0);
+        }
+      });
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        clearFindMarks();
+        activeFindMarks = [];
+      };
+    },
+  );
+
+  onCleanup(() => {
+    clearFindMarks();
+    activeFindMarks = [];
+  });
+
+  // Predictive next-prompt ghost suggestion when a run finishes
+  createEffect(
+    () => {
+      const r = run();
+      const list = steps();
+      const last = list[list.length - 1];
+      return {
+        runId: r.id,
+        status: r.status,
+        stepId: last?.step_id || "",
+        focused: props.focused,
+        overview: props.overviewMode,
+      };
+    },
+    (st) => {
+      if (st.overview || !st.runId) return;
+      const isFinished = st.status === "completed" || st.status === "failed";
+      if (!isFinished) {
+        setGhostSuggestion("");
+        return;
+      }
+      let enabled = true;
+      try {
+        if (localStorage.getItem("duet.suggestNextPrompt") === "false") enabled = false;
+        if (loadAppearance().suggestNextPrompt === false) enabled = false;
+      } catch {}
+      if (!enabled) {
+        setGhostSuggestion("");
+        return;
+      }
+      const key = `${st.runId}:${st.stepId}:${st.status}`;
+      if (key === lastSuggestedKey) return;
+      if (!st.focused) return;
+      lastSuggestedKey = key;
+      let cancelled = false;
+      void api
+        .suggestPrompt(st.runId)
+        .then((res) => {
+          if (cancelled) return;
+          const suggestion = (res?.suggestion || "").trim();
+          setGhostSuggestion(suggestion);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  // Capture-phase composer keyboard handler: Tab ghost acceptance, Mod+Shift+Enter follow-up inversion, and sendShortcut setting
+  createEffect(
+    () => [run().id, props.overviewMode] as const,
+    ([, isOverview]) => {
+      if (isOverview || !composerFormRef) return;
+      const formEl = composerFormRef;
+      const onCaptureKeyDown = (e: KeyboardEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (!target || target.tagName !== "TEXTAREA") return;
+        const ta = target as HTMLTextAreaElement;
+        if (ta.closest(".composer-code-editor")) return;
+        const mentionOpen = Boolean(formEl.querySelector(".mention-popover"));
+        if (mentionOpen) return;
+
+        // Tab accepts predictive ghost suggestion when composer is empty
+        if (
+          e.key === "Tab" &&
+          !e.shiftKey &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !composerText().trim() &&
+          ghostSuggestion()
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          const accepted = ghostSuggestion();
+          setComposerText(accepted);
+          setGhostSuggestion("");
+          focusComposerTextarea();
+          return;
+        }
+
+        // Mod+Shift+Enter sends with the inverted follow-up mode (Queue <-> Steer)
+        if (e.key === "Enter" && e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSend({ invertFollowUp: true });
+          return;
+        }
+
+        // Respect loadAppearance().sendShortcut ("enter" vs "mod-enter")
+        const shortcut = loadAppearance().sendShortcut || "enter";
+        if (shortcut === "mod-enter" && e.key === "Enter" && !e.altKey) {
+          if ((e.metaKey || e.ctrlKey) && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleSend();
+            return;
+          }
+          if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            const start = ta.selectionStart ?? composerText().length;
+            const end = ta.selectionEnd ?? start;
+            const cur = ta.value;
+            const nextVal = `${cur.slice(0, start)}\n${cur.slice(end)}`;
+            setComposerText(nextVal);
+            requestAnimationFrame(() => {
+              ta.selectionStart = ta.selectionEnd = start + 1;
+            });
+          }
+        }
+      };
+      formEl.addEventListener("keydown", onCaptureKeyDown, true);
+      return () => formEl.removeEventListener("keydown", onCaptureKeyDown, true);
+    },
+  );
 
   const latestOutputText = () => {
     const list = steps();
@@ -1888,9 +2439,13 @@ export function ThreadPane(props: ThreadPaneProps) {
       onMouseDown={() => {
         if (projMenuOpen()) setProjMenuOpen(false);
         if (outlineOpen()) setOutlineOpen(false);
-        if (moreMenuOpen()) setMoreMenuOpen(false);
+        if (moreMenuOpen()) {
+          setMoreMenuOpen(false);
+          setMoveProjectMenuOpen(false);
+        }
         if (settleOpen()) setSettleOpen(false);
         if (composerToolsOpen()) setComposerToolsOpen(false);
+        if (selectionPop()) setSelectionPop(null);
         props.onFocus();
       }}
     >
@@ -2725,6 +3280,186 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <IconEdit size={13} />
                     <span class="menu-row-label">Rename title</span>
                   </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    disabled={regeneratingTitle()}
+                    onClick={() => {
+                      if (regeneratingTitle()) return;
+                      setMoreMenuOpen(false);
+                      setRegeneratingTitle(true);
+                      void api
+                        .regenerateTitle(run().id)
+                        .then((res) => {
+                          if (res.ok) {
+                            props.onRefreshDetail?.();
+                            props.onRefreshRuns?.();
+                            props.onNotify?.(
+                              res.title ? `Renamed to "${res.title}"` : "Title regenerated",
+                            );
+                          }
+                        })
+                        .catch((err) =>
+                          props.onNotify?.(err instanceof Error ? err.message : "Regenerate title failed"),
+                        )
+                        .finally(() => setRegeneratingTitle(false));
+                    }}
+                  >
+                    <IconSparkles size={13} />
+                    <span class="menu-row-label">
+                      {regeneratingTitle() ? "Regenerating title…" : "Regenerate title"}
+                    </span>
+                  </button>
+                  <Show when={!props.projectFree && Boolean(run().worktree_path || run().cwd)}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        const dir = run().worktree_path || run().cwd || ".";
+                        void api
+                          .editorsOpen(dir)
+                          .then((res) => {
+                            if (res.ok) {
+                              props.onNotify?.(
+                                res.editor ? `Opened in ${res.editor}` : "Opened in Editor",
+                              );
+                            } else {
+                              props.onNotify?.(res.error || "Could not open editor");
+                            }
+                          })
+                          .catch((err) =>
+                            props.onNotify?.(err instanceof Error ? err.message : "Open in Editor failed"),
+                          );
+                      }}
+                    >
+                      <IconFolder size={13} />
+                      <span class="menu-row-label">Open in Editor</span>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      if (props.onOpenGuestShare) {
+                        props.onOpenGuestShare(run().id, displayTitle());
+                      } else {
+                        void api
+                          .guestShareCreate(run().id, displayTitle())
+                          .then((res) => {
+                            if (res.ok && res.url_path) {
+                              const fullUrl = `${window.location.origin}${res.url_path}`;
+                              void copyTextToClipboard(fullUrl);
+                              props.onNotify?.("Guest share link copied to clipboard");
+                            }
+                          })
+                          .catch((err) =>
+                            props.onNotify?.(err instanceof Error ? err.message : "Guest share failed"),
+                          );
+                      }
+                    }}
+                  >
+                    <IconLink size={13} />
+                    <span class="menu-row-label">Share with guest…</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      if (props.onMarkUnread) {
+                        props.onMarkUnread(run().id);
+                      } else {
+                        window.dispatchEvent(
+                          new CustomEvent("duet:mark-unread", { detail: { runId: run().id } }),
+                        );
+                        props.onNotify?.("Marked thread unread");
+                      }
+                    }}
+                  >
+                    <span class="t-dot ok" />
+                    <span class="menu-row-label">Mark unread</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      window.open(
+                        `/?popout=${encodeURIComponent(run().id)}`,
+                        "_blank",
+                        "width=920,height=840",
+                      );
+                    }}
+                  >
+                    <span class="menu-glyph">↗</span>
+                    <span class="menu-row-label">Pop out window</span>
+                  </button>
+                  {(() => {
+                    const curWs = () => run().workspace || "main";
+                    const targets = () => (props.workspaces ?? []).filter((w) => w !== curWs());
+                    return (
+                      <Show when={targets().length > 0}>
+                        <button
+                          type="button"
+                          class={`menu-row ${moveProjectMenuOpen() ? "active" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMoveProjectMenuOpen((v) => !v);
+                          }}
+                        >
+                          <IconFolder size={13} />
+                          <span class="menu-row-label">Move to project</span>
+                          <span class="menu-glyph">{moveProjectMenuOpen() ? "▾" : "▸"}</span>
+                        </button>
+                        <Show when={moveProjectMenuOpen()}>
+                          <div class="menu-list" style="padding-left:14px;">
+                            <For each={targets()} keyed={(w) => w}>
+                              {(targetWs) => (
+                                <button
+                                  type="button"
+                                  class="menu-row"
+                                  onClick={() => {
+                                    const wsName = targetWs();
+                                    setMoveProjectMenuOpen(false);
+                                    setMoreMenuOpen(false);
+                                    if (props.onMoveWorkspace) {
+                                      props.onMoveWorkspace(run().id, wsName);
+                                    } else if (props.onMoveToWorkspace) {
+                                      props.onMoveToWorkspace(wsName);
+                                    } else {
+                                      void api
+                                        .moveWorkspace(run().id, wsName)
+                                        .then(() => {
+                                          props.onRefreshDetail?.();
+                                          props.onRefreshRuns?.();
+                                          props.onNotify?.(
+                                            `Moved thread to ${wsName === "home" ? "Home" : `/${wsName}`}`,
+                                          );
+                                        })
+                                        .catch((err) =>
+                                          props.onNotify?.(
+                                            err instanceof Error ? err.message : "Move workspace failed",
+                                          ),
+                                        );
+                                    }
+                                  }}
+                                >
+                                  <span class="menu-glyph">
+                                    {targetWs() === "home" ? <IconHome size={11} /> : "/"}
+                                  </span>
+                                  <span class="menu-row-label">
+                                    {targetWs() === "home" ? "Home" : targetWs()}
+                                  </span>
+                                </button>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </Show>
+                    );
+                  })()}
                   <div class="menu-sep" />
                   <Show when={props.onToggleAutoTileWorkers}>
                     <button
@@ -2830,7 +3565,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             <button
               type="button"
               class={`icon-btn tp-hover-only ${props.zenFocused ? "active" : ""}`}
-              title={props.zenFocused ? "Return to Niri strip (Alt+F)" : "Focus on this thread (Alt+F)"}
+              title={props.zenFocused ? "Return to workspace strip (Alt+F)" : "Focus on this thread (Alt+F)"}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -3261,15 +3996,24 @@ export function ThreadPane(props: ThreadPaneProps) {
               }
             }}
           />
+          <button
+            type="button"
+            class={`mini-btn ${findCaseSensitive() ? "active" : ""}`}
+            title="Match case (Aa)"
+            aria-pressed={findCaseSensitive() ? "true" : "false"}
+            onClick={() => setFindCaseSensitive((v) => !v)}
+          >
+            Aa
+          </button>
           <Show when={findQuery().trim()}>
             <span class="tp-find-count">
-              {findMatches().length > 0 ? `${findIdx() + 1} / ${findMatches().length}` : "0 matches"}
+              {findTotalMarks() > 0 ? `${findIdx() + 1} / ${findTotalMarks()}` : "0 matches"}
             </span>
           </Show>
           <button
             type="button"
             class="icon-btn"
-            disabled={findMatches().length === 0}
+            disabled={findTotalMarks() === 0}
             title="Previous match (Shift+Enter)"
             onClick={() => stepFindMatch(-1)}
           >
@@ -3278,7 +4022,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           <button
             type="button"
             class="icon-btn"
-            disabled={findMatches().length === 0}
+            disabled={findTotalMarks() === 0}
             title="Next match (Enter)"
             onClick={() => stepFindMatch(1)}
           >
@@ -3291,6 +4035,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             onClick={() => {
               setFindOpen(false);
               setFindQuery("");
+              clearFindMarks();
             }}
           >
             ×
@@ -3348,6 +4093,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           ref={streamRef}
           class="tp-stream"
           onScroll={handleStreamScroll}
+          onMouseUp={handleStreamMouseUp}
           onWheel={(e) => {
             cancelSpringScroll(streamRef, "top");
             if (e.deltaY < 0) userScrollIntentUntil = performance.now() + 450;
@@ -3643,10 +4389,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
 
                   <Show when={step().output}>
-                    <div class="turn-output-wrap">
-                      <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
+                    {(() => {
+                      const extractedPlan = createMemo(() =>
+                        step().kind !== "shell" && step().output
+                          ? extractProposedPlan(step().output)
+                          : null,
+                      );
+                      const renderRichBlock = (txt: string) => (
                         <RichText
-                          text={step().output}
+                          text={txt}
                           mono={step().kind === "shell"}
                           onOpenFile={props.onOpenFileRef}
                           onOpenThreadRef={(refId) => {
@@ -3679,6 +4430,40 @@ export function ThreadPane(props: ThreadPaneProps) {
                             );
                           }}
                         />
+                      );
+                      return (
+                    <div class="turn-output-wrap">
+                      <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
+                        <Show
+                          when={extractedPlan()}
+                          fallback={renderRichBlock(step().output)}
+                        >
+                          {(plan) => (
+                            <>
+                              <Show when={plan().before}>
+                                {renderRichBlock(plan().before)}
+                              </Show>
+                              <ProposedPlanCard
+                                runId={run().id}
+                                title={plan().title}
+                                markdown={plan().content}
+                                onImplement={() =>
+                                  handleSendWithText(
+                                    "Implement the plan above and verify all tests pass.",
+                                  )
+                                }
+                                onSaved={(savedPath) =>
+                                  props.onNotify?.(`Saved plan to ${savedPath}`)
+                                }
+                                onError={(msg) => props.onNotify?.(msg)}
+                                onOpenFile={props.onOpenFileRef}
+                              />
+                              <Show when={plan().after}>
+                                {renderRichBlock(plan().after)}
+                              </Show>
+                            </>
+                          )}
+                        </Show>
                       </div>
                       <div class="turn-hover-actions">
                           <button
@@ -3702,6 +4487,31 @@ export function ThreadPane(props: ThreadPaneProps) {
                             <Show when={copiedTurnId() === step().step_id}>
                               <span>Copied</span>
                             </Show>
+                          </button>
+                          <button
+                            type="button"
+                            class={`turn-act-btn turn-act-secondary ${replyingTo()?.stepId === step().step_id ? "active" : ""}`}
+                            title="Reply to this response"
+                            aria-label="Reply to this response"
+                            onClick={() => {
+                              const clean = (step().output || "").replace(/\s+/g, " ").trim();
+                              setReplyingTo({
+                                stepId: step().step_id,
+                                excerpt: clean.slice(0, 180),
+                              });
+                              focusComposerTextarea();
+                            }}
+                          >
+                            <span>↩ Reply</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="turn-act-btn turn-act-secondary"
+                            title="Read this response aloud"
+                            aria-label="Read aloud"
+                            onClick={() => speakTextRich(step().output)}
+                          >
+                            <span>Read aloud</span>
                           </button>
                           <button
                             type="button"
@@ -3814,6 +4624,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                           </Show>
                         </div>
                     </div>
+                      );
+                    })()}
                   </Show>
 
                   {/* While actively running, keep the live thinking/command bar pinned at the bottom of the turn */}
@@ -4387,6 +5199,26 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="queue-item-text" title={msg()}>
                       {msg()}
                     </span>
+                    <Show when={(props.queuedMessages?.length ?? 0) > 1}>
+                      <button
+                        type="button"
+                        class="conn-act-btn"
+                        disabled={idx === 0}
+                        title="Move queued item up"
+                        onClick={() => reorderQueuedItem(idx, idx - 1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        class="conn-act-btn"
+                        disabled={idx >= (props.queuedMessages?.length ?? 1) - 1}
+                        title="Move queued item down"
+                        onClick={() => reorderQueuedItem(idx, idx + 1)}
+                      >
+                        ↓
+                      </button>
+                    </Show>
                     <button
                       type="button"
                       class="conn-act-btn"
@@ -4464,7 +5296,95 @@ export function ThreadPane(props: ThreadPaneProps) {
             )}
           </Show>
 
+          {/* Reply-To Context Bar */}
+          <Show when={replyingTo()}>
+            {(rep) => (
+              <div class="composer-reply-bar">
+                <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  Replying to: &ldquo;
+                  {rep().excerpt.length > 96 ? `${rep().excerpt.slice(0, 96)}…` : rep().excerpt}
+                  &rdquo;
+                </span>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Cancel reply"
+                  onClick={() => setReplyingTo(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </Show>
+
+          {/* Composer Stash Drawer */}
+          <Show when={stashOpen() && stashItems().length > 0}>
+            <div
+              class="composer-stash-bar"
+              style="flex-direction:column;align-items:stretch;gap:4px;"
+            >
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <span style="font-weight:600;color:var(--text);">
+                  Stashed drafts ({stashItems().length})
+                </span>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Close stash"
+                  onClick={() => setStashOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+              <For each={stashItems()} keyed={(s) => s.id}>
+                {(item) => (
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      style="flex:1;min-width:0;justify-content:flex-start;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                      title={`${item().text} — click to restore`}
+                      onClick={() => restoreStashItem(item())}
+                    >
+                      {item().text.replace(/\s+/g, " ").slice(0, 110)}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="Delete stashed draft"
+                      onClick={() => removeStashItem(item().id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          {/* Predictive Next-Prompt Ghost Suggestion */}
+          <Show when={!composerText().trim() && ghostSuggestion() && !isActiveRun()}>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button
+                type="button"
+                class="composer-ghost-pill"
+                title="Press Tab or click to accept suggested next prompt"
+                onClick={() => {
+                  const s = ghostSuggestion();
+                  if (!s) return;
+                  setComposerText(s);
+                  setGhostSuggestion("");
+                  focusComposerTextarea();
+                }}
+              >
+                <span>✦ {ghostSuggestion()}</span>
+                <kbd>Tab</kbd>
+              </button>
+            </div>
+          </Show>
+
           <form
+            ref={composerFormRef}
             class="tp-composer"
             onSubmit={(e) => {
               e.preventDefault();
@@ -4595,7 +5515,41 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <span>↻ {run().verify_loop_max}</span>
                 </button>
               </Show>
+              <Show when={isActiveRun()}>
+                <button
+                  type="button"
+                  class={`composer-pill quiet ${followUpMode() === "steer" ? "tinted" : ""}`}
+                  title={
+                    followUpMode() === "queue"
+                      ? "Follow-up mode: Queue (append after current turn) — click to switch to Steer, or press ⌘⇧↵ to invert"
+                      : "Follow-up mode: Steer (interrupt & send immediately) — click to switch to Queue, or press ⌘⇧↵ to invert"
+                  }
+                  onClick={() => setFollowUpMode((m) => (m === "queue" ? "steer" : "queue"))}
+                >
+                  <span>{followUpMode() === "queue" ? "Queue" : "Steer"}</span>
+                </button>
+              </Show>
               <div class="spacer" />
+              <Show when={composerText().trim().length > 0}>
+                <button
+                  type="button"
+                  class="composer-pill quiet"
+                  title="Park current draft into composer stash"
+                  onClick={stashCurrentDraft}
+                >
+                  <span>Stash</span>
+                </button>
+              </Show>
+              <Show when={stashItems().length > 0}>
+                <button
+                  type="button"
+                  class={`composer-pill quiet ${stashOpen() ? "tinted" : ""}`}
+                  title="Open stashed drafts drawer"
+                  onClick={() => setStashOpen((v) => !v)}
+                >
+                  <span>Stash ({stashItems().length})</span>
+                </button>
+              </Show>
               <button
                 type="button"
                 class="composer-pill quiet"
@@ -4749,10 +5703,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                               {contextBudget().pct}%
                             </span>
                           </div>
-                          <div class="usage-bar-track">
+                          <div class="usage-bar-track ctx-bar-wrap" style="overflow:visible;">
                             <div
                               class={`usage-bar-fill ctx-fill-${contextBudget().level}`}
                               style={{ width: `${Math.max(4, contextBudget().pct)}%` }}
+                            />
+                            <span
+                              class="ctx-compact-tick"
+                              style={{ left: "80%" }}
+                              title="Auto-compaction threshold (80%)"
                             />
                           </div>
                         </div>
@@ -4781,6 +5740,29 @@ export function ThreadPane(props: ThreadPaneProps) {
                               ↗ Fresh thread with summary
                             </button>
                           </Show>
+                        </div>
+                      </Show>
+                      <Show when={threadUsage().cacheReadTok > 0}>
+                        <div class="usage-ws-line">
+                          <span>Cached input</span>
+                          <span class="usage-bar-num">
+                            {fmtTok(threadUsage().cacheReadTok)}
+                            <Show when={threadUsage().estCacheSavingsMicros > 0}>
+                              {" "}· ~{fmtUsd(threadUsage().estCacheSavingsMicros)} saved
+                            </Show>
+                          </span>
+                        </div>
+                      </Show>
+                      <Show when={threadUsage().cacheWriteTok > 0}>
+                        <div class="usage-ws-line">
+                          <span>Cache write</span>
+                          <span class="usage-bar-num">{fmtTok(threadUsage().cacheWriteTok)}</span>
+                        </div>
+                      </Show>
+                      <Show when={threadUsage().reasoningTok > 0}>
+                        <div class="usage-ws-line">
+                          <span>Reasoning</span>
+                          <span class="usage-bar-num">{fmtTok(threadUsage().reasoningTok)}</span>
                         </div>
                       </Show>
                       <div class="usage-ws-line">
@@ -4849,18 +5831,75 @@ export function ThreadPane(props: ThreadPaneProps) {
                   type="submit"
                   class={`send-btn ${isActiveRun() ? "queue-mode" : ""}`}
                   disabled={!composerText().trim() && composerTags().length === 0}
-                  title={
-                    isActiveRun()
-                      ? "Queue message to send automatically after current turn (Enter)"
-                      : "Send (Enter)"
-                  }
+                  title={(() => {
+                    const keyLabel = loadAppearance().sendShortcut === "mod-enter" ? "⌘↵" : "Enter";
+                    if (!isActiveRun()) return `Send (${keyLabel})`;
+                    return followUpMode() === "steer"
+                      ? `Interrupt and steer immediately (${keyLabel} · ⌘⇧↵ to queue)`
+                      : `Queue message for after current turn (${keyLabel} · ⌘⇧↵ to steer immediately)`;
+                  })()}
                 >
-                  {isActiveRun() ? "Queue" : "↑"}
+                  {isActiveRun() ? (followUpMode() === "steer" ? "Steer" : "Queue") : "↑"}
                 </button>
               </Show>
             </div>
           </form>
         </div>
+
+      {/* Floating Text-Selection Popover on Assistant Responses */}
+      <Show when={selectionPop()}>
+        {(pop) => (
+          <div
+            class="selection-popover"
+            style={{ left: `${pop().x}px`, top: `${pop().y}px` }}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+          >
+            <button
+              type="button"
+              title="Insert cited blockquote into composer"
+              onClick={() => {
+                const cited = `> "${pop().text.replace(/\s+/g, " ").trim()}"\n\n`;
+                setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${cited}` : cited));
+                setSelectionPop(null);
+                window.getSelection()?.removeAllRanges();
+                focusComposerTextarea();
+              }}
+            >
+              Cite
+            </button>
+            <button
+              type="button"
+              title="Ask about this selection in a side chat"
+              onClick={() => {
+                const excerpt = pop().text;
+                setSelectionPop(null);
+                window.getSelection()?.removeAllRanges();
+                props.onSpawnSideChat(
+                  `> "${excerpt.replace(/\s+/g, " ").trim()}"\n\n`,
+                  excerpt.slice(0, 3200),
+                );
+              }}
+            >
+              Ask in side chat
+            </button>
+            <button
+              type="button"
+              title="Read selected text aloud"
+              onClick={() => {
+                const excerpt = pop().text;
+                setSelectionPop(null);
+                window.getSelection()?.removeAllRanges();
+                speakTextRich(excerpt);
+              }}
+            >
+              Read from here
+            </button>
+          </div>
+        )}
+      </Show>
     </article>
   );
 }

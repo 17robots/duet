@@ -1189,4 +1189,376 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   analyticsGet: () => jsonFetch<AnalyticsResponse>("/api/analytics"),
+
+  // Secrets Vault (0600 + 1Password op://)
+  secretsList: () => jsonFetch<import("./types").SecretListResponse>("/api/secrets"),
+  secretsUpsert: (key: string, value: string, source = "") =>
+    jsonFetch<{ ok: boolean }>("/api/secrets", {
+      method: "PUT",
+      body: JSON.stringify({ key, value, source }),
+    }),
+  secretsDelete: (key: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/secrets/${encodeURIComponent(key)}`, { method: "DELETE" }),
+  secretsTest: (key: string, value = "") =>
+    jsonFetch<import("./types").SecretTestResponse>("/api/secrets/test", {
+      method: "POST",
+      body: JSON.stringify({ key, value }),
+    }),
+
+  // Diagnostics & Resource Monitor + Storage Maintenance
+  diagnosticsResources: () =>
+    jsonFetch<import("./types").DiagnosticsResourcesResponse>("/api/diagnostics/resources"),
+  diagnosticsKill: (pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL" = "SIGTERM") =>
+    jsonFetch<{ ok: boolean }>("/api/diagnostics/kill", {
+      method: "POST",
+      body: JSON.stringify({ pid, signal }),
+    }),
+  maintenanceStorage: () =>
+    jsonFetch<import("./types").StorageMaintenanceResponse>("/api/maintenance/storage"),
+  maintenanceVacuum: () =>
+    jsonFetch<{ ok: boolean }>("/api/maintenance/vacuum", { method: "POST", body: "{}" }),
+  maintenanceCleanup: (target: "worktrees" | "logs" | "browser" | "all", inactive_days = 7) =>
+    jsonFetch<{ ok: boolean; removed: string[]; freed_bytes: number }>("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ target, inactive_days }),
+    }),
+
+  // External Editors, PortScanner, SSH Hosts, About/CLI
+  editorsList: () => jsonFetch<{ editors: import("./types").ExternalEditorItem[] }>("/api/editors"),
+  editorsOpen: (path: string, editor_id = "auto", line = 0, col = 0) =>
+    jsonFetch<{ ok: boolean; editor?: string; error?: string }>("/api/editors/open", {
+      method: "POST",
+      body: JSON.stringify({ editor_id, path, line, col }),
+    }),
+  portsScan: () => jsonFetch<{ ports: import("./types").DiscoveredPortItem[] }>("/api/ports"),
+  sshHostsList: () => jsonFetch<{ hosts: import("./types").SshHostItem[] }>("/api/ssh-hosts"),
+  aboutGet: () => jsonFetch<import("./types").AboutInfoResponse>("/api/about"),
+  cliInstallPath: () => jsonFetch<{ ok: boolean; run_id?: string }>("/api/cli/install-path", { method: "POST", body: "{}" }),
+
+  // Guest Thread Sharing
+  guestSharesList: (runId = "") =>
+    jsonFetch<{ shares: import("./types").GuestShareItem[]; pending_messages: import("./types").GuestMessageItem[] }>(
+      `/api/guest/shares${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`,
+    ),
+  guestShareCreate: (run_id: string, label = "", allow_messages = true) =>
+    jsonFetch<{ ok: boolean; token: string; url_path: string }>("/api/guest/shares", {
+      method: "POST",
+      body: JSON.stringify({ run_id, label, allow_messages }),
+    }),
+  guestShareRevoke: (token: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/guest/shares/${encodeURIComponent(token)}`, { method: "DELETE" }),
+  guestState: (token: string) =>
+    jsonFetch<{ ok: boolean; revoked?: boolean; error?: string; allow_messages?: boolean; detail?: RunDetailResponse }>(
+      `/api/guest/${encodeURIComponent(token)}/state`,
+    ),
+  guestMessagePost: (token: string, guest_name: string, text: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/guest/${encodeURIComponent(token)}/message`, {
+      method: "POST",
+      body: JSON.stringify({ guest_name, text }),
+    }),
+  guestMessageDecide: (mid: number, approve: boolean) =>
+    jsonFetch<{ ok: boolean }>(`/api/guest/messages/${mid}/${approve ? "approve" : "deny"}`, {
+      method: "POST",
+      body: "{}",
+    }),
+
+  // Git Sync, Clone, Commits, Checkout PR
+  gitSyncStatus: (dir = ".") =>
+    jsonFetch<import("./types").GitSyncStatusResponse>(`/api/git/sync-status?dir=${encodeURIComponent(dir || ".")}`),
+  gitSyncAction: (
+    action: "push" | "pull" | "fetch" | "rebase",
+    payload: { dir?: string; new_branch?: string; remote?: string; onto?: string; approve_hooks?: boolean },
+  ) =>
+    jsonFetch<{ ok: boolean; output?: string; error?: string }>(`/api/git/${action}`, {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        branch: "",
+        new_branch: payload.new_branch || "",
+        remote: payload.remote || "origin",
+        approve_hooks: payload.approve_hooks ?? true,
+        strip_agent_credits: false,
+        onto: payload.onto || "origin/main",
+      }),
+    }),
+  gitClone: (url: string, dest_dir = "", workspace_name = "") =>
+    jsonFetch<{ ok: boolean; path?: string; workspace?: string; output?: string; error?: string }>("/api/git/clone", {
+      method: "POST",
+      body: JSON.stringify({ url, dest_dir, workspace_name }),
+    }),
+  gitCommits: (dir = ".") =>
+    jsonFetch<{ commits: import("./types").GitCommitItem[] }>(`/api/git/commits?dir=${encodeURIComponent(dir || ".")}`),
+  gitCommitDiff: (opts: { dir?: string; sha?: string; base?: string; ignoreWs?: boolean }) => {
+    const qs = new URLSearchParams({ dir: opts.dir || "." });
+    if (opts.sha) qs.set("sha", opts.sha);
+    if (opts.base) qs.set("base", opts.base);
+    if (opts.ignoreWs) qs.set("ignore_ws", "1");
+    return jsonFetch<{ ok: boolean; diff: string; error?: string }>(`/api/git/commit-diff?${qs.toString()}`);
+  },
+  gitCheckoutPr: (dir: string, pr_number: string, use_worktree = true) =>
+    jsonFetch<{ ok: boolean; path?: string; branch?: string; error?: string }>("/api/git/checkout-pr", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", pr_number, use_worktree }),
+    }),
+
+  // Full PR Code Review, Stacks, Guides & Issues
+  prFull: (number: string, dir = ".") =>
+    jsonFetch<import("./types").PrFullResponse>(
+      `/api/prs/${encodeURIComponent(number)}/full?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  prReviewAction: (
+    number: string,
+    mode: "comment" | "review" | "reply" | "resolve" | "react",
+    payload: { dir?: string; body?: string; event?: string; thread_id?: string; comment_id?: string; reaction?: string; resolved?: boolean },
+  ) =>
+    jsonFetch<{ ok: boolean; output?: string; error?: string }>(`/api/prs/${encodeURIComponent(number)}/${mode}`, {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        body: payload.body || "",
+        event: payload.event || "COMMENT",
+        thread_id: payload.thread_id || "",
+        comment_id: payload.comment_id || "",
+        reaction: payload.reaction || "THUMBS_UP",
+        resolved: payload.resolved ?? true,
+        path: "",
+        line: 0,
+      }),
+    }),
+  prMutate: (
+    number: string,
+    payload: { dir?: string; action: string; value?: string; comment?: string; method?: string; strip_agent_credits?: boolean },
+  ) =>
+    jsonFetch<{ ok: boolean; output?: string; error?: string }>(`/api/prs/${encodeURIComponent(number)}/mutate`, {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        action: payload.action,
+        value: payload.value || "",
+        comment: payload.comment || "",
+        method: payload.method || "squash",
+        strip_agent_credits: payload.strip_agent_credits ?? false,
+      }),
+    }),
+  prLinkThread: (run_id: string, pr_number: string, pr_url = "", repo_dir = ".", title = "") =>
+    jsonFetch<{ ok: boolean }>("/api/prs/link", {
+      method: "POST",
+      body: JSON.stringify({ run_id, pr_number, pr_url, repo_dir, title }),
+    }),
+  prGuideSave: (number: string, repo_dir: string, guide_json: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/prs/${encodeURIComponent(number)}/guide`, {
+      method: "POST",
+      body: JSON.stringify({ repo_dir, guide_json }),
+    }),
+  issueDetail: (number: string, dir = ".") =>
+    jsonFetch<{ ok: boolean; issue?: any; linked_threads?: { run_id: string; title: string }[]; error?: string }>(
+      `/api/issues/detail?dir=${encodeURIComponent(dir || ".")}&number=${encodeURIComponent(number)}`,
+    ),
+  issueMutate: (payload: { dir?: string; number: string; action: string; body?: string; value?: string; run_id?: string; title?: string; url?: string }) =>
+    jsonFetch<{ ok: boolean; output?: string; error?: string }>("/api/issues/mutate", {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        number: payload.number,
+        action: payload.action,
+        body: payload.body || "",
+        value: payload.value || "",
+        run_id: payload.run_id || "",
+        title: payload.title || "",
+        url: payload.url || "",
+      }),
+    }),
+
+  // Lazy File Tree, File Ops, Raw/Inspect Previewers & Device Hub
+  filesTreeDir: (dir = ".", sub = "") =>
+    jsonFetch<{ entries: import("./types").LazyFileEntry[]; dir: string; total: number }>(
+      `/api/files/tree-dir?dir=${encodeURIComponent(dir || ".")}&sub=${encodeURIComponent(sub)}`,
+    ),
+  filesOps: (dir: string, action: "create_file" | "create_dir" | "rename" | "delete", path: string, new_path = "") =>
+    jsonFetch<{ ok: boolean; error?: string }>("/api/files/ops", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", action, path, new_path }),
+    }),
+  fileRawUrl: (dir: string, path: string) =>
+    resolveAssetUrl(`/api/files/raw?dir=${encodeURIComponent(dir || ".")}&path=${encodeURIComponent(path)}`),
+  filesInspect: (opts: { dir?: string; path: string; kind?: string; entry?: string; table?: string; offset?: number }) => {
+    const qs = new URLSearchParams({ dir: opts.dir || ".", path: opts.path });
+    if (opts.kind) qs.set("kind", opts.kind);
+    if (opts.entry) qs.set("entry", opts.entry);
+    if (opts.table) qs.set("table", opts.table);
+    if (opts.offset) qs.set("offset", String(opts.offset));
+    return jsonFetch<any>(`/api/files/inspect?${qs.toString()}`);
+  },
+  devicesList: () =>
+    jsonFetch<{ devices: import("./types").DeviceInfo[]; avds: string[]; adb_available: boolean; emulator_available: boolean }>("/api/devices"),
+  deviceAction: (payload: { serial?: string; action: string; x?: number; y?: number; x2?: number; y2?: number; value?: string; package_id?: string }) =>
+    jsonFetch<{ ok: boolean; image_b64?: string; output?: string; error?: string }>("/api/devices/action", {
+      method: "POST",
+      body: JSON.stringify({
+        serial: payload.serial || "",
+        action: payload.action,
+        x: payload.x || 0,
+        y: payload.y || 0,
+        x2: payload.x2 || 0,
+        y2: payload.y2 || 0,
+        value: payload.value || "",
+        package_id: payload.package_id || "",
+      }),
+    }),
+
+  // Triage: Snooze, Wake, Vault Archive, Bulk, Title Regen, Prompt Suggest, Plans, Groups, Saved Views, Project Meta
+  snoozeRun: (runId: string, opts: { until_ms?: number; duration_mins?: number; limit_auto_resume?: boolean }) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/snooze`, {
+      method: "POST",
+      body: JSON.stringify({
+        until_ms: opts.until_ms || 0,
+        duration_mins: opts.duration_mins || 60,
+        limit_auto_resume: opts.limit_auto_resume ?? false,
+      }),
+    }),
+  wakeRun: (runId: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/wake`, { method: "POST", body: "{}" }),
+  vaultArchiveRun: (runId: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/vault-archive`, { method: "POST", body: "{}" }),
+  vaultUnarchiveRun: (runId: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/vault-unarchive`, { method: "POST", body: "{}" }),
+  vaultArchivedList: (q = "") =>
+    jsonFetch<{ runs: any[] }>(`/api/vault/archived${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  bulkTriageRuns: (payload: { run_ids: string[]; action: string; group_id?: string; snooze_until_ms?: number; duration_mins?: number }) =>
+    jsonFetch<{ ok: boolean; count: number }>("/api/runs/bulk", {
+      method: "POST",
+      body: JSON.stringify({
+        run_ids: payload.run_ids,
+        action: payload.action,
+        group_id: payload.group_id || "",
+        snooze_until_ms: payload.snooze_until_ms || 0,
+        duration_mins: payload.duration_mins || 60,
+      }),
+    }),
+  regenerateTitle: (runId: string) =>
+    jsonFetch<{ ok: boolean; title?: string }>(`/api/runs/${encodeURIComponent(runId)}/regenerate-title`, {
+      method: "POST",
+      body: "{}",
+    }),
+  suggestPrompt: (runId: string) =>
+    jsonFetch<{ suggestion: string }>(`/api/runs/${encodeURIComponent(runId)}/suggest-prompt`, {
+      method: "POST",
+      body: "{}",
+    }),
+  savePlanToFile: (runId: string, path: string, content: string) =>
+    jsonFetch<{ ok: boolean; run_id?: string }>(`/api/runs/${encodeURIComponent(runId)}/plans/save-file`, {
+      method: "POST",
+      body: JSON.stringify({ path, content }),
+    }),
+  threadGroupsList: () => jsonFetch<{ groups: import("./types").ThreadGroupRecord[] }>("/api/thread-groups"),
+  threadGroupsUpsert: (payload: { id?: string; name: string; icon?: string; color?: string; tint?: boolean }) =>
+    jsonFetch<{ ok: boolean; run_id: string }>("/api/thread-groups", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id || "",
+        name: payload.name,
+        icon: payload.icon || "📁",
+        color: payload.color || "#6366f1",
+        tint: payload.tint ?? false,
+      }),
+    }),
+  threadGroupsDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/thread-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  savedViewsList: (kind = "") =>
+    jsonFetch<{ views: import("./types").SavedViewRecord[] }>(
+      `/api/saved-views${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`,
+    ),
+  savedViewsUpsert: (payload: { id?: string; kind: string; name: string; filters_json: string }) =>
+    jsonFetch<{ ok: boolean; run_id: string }>("/api/saved-views", {
+      method: "POST",
+      body: JSON.stringify({ id: payload.id || "", kind: payload.kind, name: payload.name, filters_json: payload.filters_json }),
+    }),
+  savedViewsDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/saved-views/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  projectMetaList: () => jsonFetch<{ projects: import("./types").ProjectMetaRecord[] }>("/api/projects/meta"),
+  projectMetaUpsert: (payload: Partial<import("./types").ProjectMetaRecord> & { workspace: string }) =>
+    jsonFetch<{ ok: boolean }>("/api/projects/meta", {
+      method: "PUT",
+      body: JSON.stringify({
+        workspace: payload.workspace,
+        icon: payload.icon || "",
+        color: payload.color || "",
+        favicon: payload.favicon || "",
+        pinned: payload.pinned ?? false,
+        archived: payload.archived ?? false,
+        custom_title: payload.custom_title || "",
+        scripts_json: payload.scripts_json || "[]",
+        defaults_json: payload.defaults_json || "{}",
+        worktree_root: payload.worktree_root || "",
+      }),
+    }),
+
+  // Usage Dashboard, Pricing, Provider Instances, Discovered MCPs, Rich Schedules, Workflow Questions
+  usageDashboard: (period: "24h" | "7d" | "30d" = "7d") =>
+    jsonFetch<import("./types").UsageDashboardResponse>(`/api/usage/dashboard?period=${period}`),
+  usagePricingSave: (payload: { model_id: string; map_to?: string; input_per_m: number; output_per_m: number; cache_read_per_m?: number; cache_write_per_m?: number }) =>
+    jsonFetch<{ ok: boolean }>("/api/usage/pricing", {
+      method: "PUT",
+      body: JSON.stringify({
+        model_id: payload.model_id,
+        map_to: payload.map_to || "",
+        input_per_m: payload.input_per_m,
+        output_per_m: payload.output_per_m,
+        cache_read_per_m: payload.cache_read_per_m ?? -1,
+        cache_write_per_m: payload.cache_write_per_m ?? -1,
+      }),
+    }),
+  providerInstancesList: () =>
+    jsonFetch<{ instances: import("./types").ProviderInstanceRecord[] }>("/api/provider-instances"),
+  providerInstancesUpsert: (payload: Partial<import("./types").ProviderInstanceRecord> & { driver: string; display_name: string }) =>
+    jsonFetch<{ ok: boolean; run_id: string }>("/api/provider-instances", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id || "",
+        driver: payload.driver,
+        display_name: payload.display_name,
+        instance_label: payload.instance_label || "",
+        accent_color: payload.accent_color || "",
+        shadow_home: payload.shadow_home || "",
+        cli_args: payload.cli_args || "",
+        env_json: payload.env_json || "{}",
+        model: payload.model || "",
+      }),
+    }),
+  providerInstancesDelete: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/provider-instances/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  mcpDiscovered: () => jsonFetch<{ servers: import("./types").DiscoveredMcpServer[] }>("/api/mcp/discovered"),
+  scheduleUpdate: (id: string, payload: Record<string, any>) =>
+    jsonFetch<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        name: payload.name || "Recurring Check",
+        workspace: payload.workspace || "main",
+        workflow: payload.workflow || "quick",
+        provider: payload.provider || "",
+        model: payload.model || "",
+        prompt: payload.prompt || "",
+        cwd: payload.cwd || ".",
+        interval_mins: payload.interval_mins || 60,
+        schedule_type: payload.schedule_type || "interval",
+        weekdays: payload.weekdays || "",
+        run_at: payload.run_at || "",
+        gate_script: payload.gate_script || "",
+        thread_mode: payload.thread_mode || "new",
+        target_run_id: payload.target_run_id || "",
+        workspace_mode: payload.workspace_mode || "checkout",
+        webhook_secret: payload.webhook_secret || "",
+        webhook_filter: payload.webhook_filter || "",
+        coalesce_secs: payload.coalesce_secs || 0,
+      }),
+    }),
+  scheduleDeliveries: (id: string) =>
+    jsonFetch<{ deliveries: any[] }>(`/api/schedules/${encodeURIComponent(id)}/deliveries`),
+  workflowQuestionsList: () =>
+    jsonFetch<{ questions: import("./types").WorkflowQuestionRecord[] }>("/api/workflows/questions"),
+  workflowQuestionAnswer: (id: string, choice: string, reason = "") =>
+    jsonFetch<{ ok: boolean }>(`/api/workflows/questions/${encodeURIComponent(id)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ choice, reason }),
+    }),
 };

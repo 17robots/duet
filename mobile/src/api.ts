@@ -3,17 +3,24 @@ import type {
   ComputerScreenshotResponse,
   ComputerStatusResponse,
   ConflictRadarResponse,
+  DiagnosticsResourcesResponse,
   DiffAuditResponse,
   EventRecord,
   FileReadResponse,
   FileTreeEntry,
+  GitCommitMsgResponse,
   GitOverviewResponse,
+  GitSyncStatusResponse,
+  GuestMessageItem,
+  GuestShareItem,
+  IssueDetailResponse,
   IssuesListResponse,
   MergeWorktreeResponse,
   MobileAppSettings,
   PairedHost,
   PermissionAuditResponse,
   PrActionResponse,
+  PrFullResponse,
   PrInspectResponse,
   PrListResponse,
   RaceAdoptResponse,
@@ -21,11 +28,16 @@ import type {
   RunDetailResponse,
   RunPromptRecord,
   RunRecord,
+  RunSearchHit,
   ScheduleRecord,
+  SecretListResponse,
+  SecretTestResponse,
+  StorageMaintenanceResponse,
   SyncStatePayload,
   TerminalInfo,
   TerminalReadResponse,
   UploadResponse,
+  UsageDashboardResponse,
   VoiceTranscribeResponse,
   WorkflowFileInfo,
 } from "./types";
@@ -476,6 +488,286 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify({ run_id }),
     }),
+
+  // Parity: Usage & 5h/7d Quotas
+  usageDashboard: (host: PairedHost, period: "24h" | "7d" | "30d" = "7d") =>
+    hostFetch<UsageDashboardResponse>(host, `/api/usage/dashboard?period=${period}`),
+
+  // Parity: Search, Triage, Snooze, Vault Archive, Bulk, Title Regen, Suggest Prompt, Plan Save
+  searchRuns: (host: PairedHost, q: string) =>
+    hostFetch<RunSearchHit[]>(host, `/api/runs/search?q=${encodeURIComponent(q)}`),
+  snoozeRun: (
+    host: PairedHost,
+    runId: string,
+    opts: { until_ms?: number; duration_mins?: number; limit_auto_resume?: boolean },
+  ) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/snooze`, {
+      method: "POST",
+      body: JSON.stringify({
+        until_ms: opts.until_ms || 0,
+        duration_mins: opts.duration_mins || 60,
+        limit_auto_resume: opts.limit_auto_resume ?? false,
+      }),
+    }),
+  wakeRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/wake`, {
+      method: "POST",
+      body: "{}",
+    }),
+  vaultArchiveRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/vault-archive`, {
+      method: "POST",
+      body: "{}",
+    }),
+  vaultUnarchiveRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/vault-unarchive`, {
+      method: "POST",
+      body: "{}",
+    }),
+  vaultArchivedList: (host: PairedHost, q = "") =>
+    hostFetch<{ runs: RunRecord[] }>(
+      host,
+      `/api/vault/archived${q ? `?q=${encodeURIComponent(q)}` : ""}`,
+    ),
+  bulkTriageRuns: (
+    host: PairedHost,
+    payload: {
+      run_ids: string[];
+      action: string;
+      group_id?: string;
+      snooze_until_ms?: number;
+      duration_mins?: number;
+    },
+  ) =>
+    hostFetch<{ ok: boolean; count: number }>(host, "/api/runs/bulk", {
+      method: "POST",
+      body: JSON.stringify({
+        run_ids: payload.run_ids,
+        action: payload.action,
+        group_id: payload.group_id || "",
+        snooze_until_ms: payload.snooze_until_ms || 0,
+        duration_mins: payload.duration_mins || 60,
+      }),
+    }),
+  regenerateTitle: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean; title?: string }>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/regenerate-title`,
+      { method: "POST", body: "{}" },
+    ),
+  suggestPrompt: (host: PairedHost, runId: string) =>
+    hostFetch<{ suggestion: string }>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/suggest-prompt`,
+      { method: "POST", body: "{}" },
+    ),
+  savePlanToFile: (host: PairedHost, runId: string, path: string, content: string) =>
+    hostFetch<{ ok: boolean; run_id?: string }>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/plans/save-file`,
+      { method: "POST", body: JSON.stringify({ path, content }) },
+    ),
+
+  // Parity: Git Sync, Branches, Commit Message, Checkout PR
+  gitSyncStatus: (host: PairedHost, dir = ".") =>
+    hostFetch<GitSyncStatusResponse>(
+      host,
+      `/api/git/sync-status?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  gitSyncAction: (
+    host: PairedHost,
+    action: "push" | "pull" | "fetch" | "rebase",
+    payload: { dir?: string; new_branch?: string; remote?: string; onto?: string; approve_hooks?: boolean },
+  ) =>
+    hostFetch<{ ok: boolean; output?: string; error?: string }>(host, `/api/git/${action}`, {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        branch: "",
+        new_branch: payload.new_branch || "",
+        remote: payload.remote || "origin",
+        approve_hooks: payload.approve_hooks ?? true,
+        strip_agent_credits: false,
+        onto: payload.onto || "origin/main",
+      }),
+    }),
+  gitBranchAction: (host: PairedHost, dir: string, action: "switch" | "create", branch: string) =>
+    hostFetch<{ ok: boolean; error: string }>(host, "/api/git/branch", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", action, branch }),
+    }),
+  gitCommitMessage: (host: PairedHost, dir: string, provider = "") =>
+    hostFetch<GitCommitMsgResponse>(host, "/api/git/commit-message", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", provider }),
+    }),
+  gitCheckoutPr: (host: PairedHost, dir: string, pr_number: string, use_worktree = true) =>
+    hostFetch<{ ok: boolean; path?: string; branch?: string; error?: string }>(
+      host,
+      "/api/git/checkout-pr",
+      {
+        method: "POST",
+        body: JSON.stringify({ dir: dir || ".", pr_number, use_worktree }),
+      },
+    ),
+
+  // Parity: Full PR Code Review, Inline Threads, Stacks & Issues
+  prFull: (host: PairedHost, number: string, dir = ".") =>
+    hostFetch<PrFullResponse>(
+      host,
+      `/api/prs/${encodeURIComponent(number)}/full?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  prReviewAction: (
+    host: PairedHost,
+    number: string,
+    mode: "comment" | "review" | "reply" | "resolve" | "react",
+    payload: {
+      dir?: string;
+      body?: string;
+      event?: string;
+      thread_id?: string;
+      comment_id?: string;
+      reaction?: string;
+      resolved?: boolean;
+    },
+  ) =>
+    hostFetch<{ ok: boolean; output?: string; error?: string }>(
+      host,
+      `/api/prs/${encodeURIComponent(number)}/${mode}`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          dir: payload.dir || ".",
+          body: payload.body || "",
+          event: payload.event || "COMMENT",
+          thread_id: payload.thread_id || "",
+          comment_id: payload.comment_id || "",
+          reaction: payload.reaction || "THUMBS_UP",
+          resolved: payload.resolved ?? true,
+          path: "",
+          line: 0,
+        }),
+      },
+    ),
+  prMutate: (
+    host: PairedHost,
+    number: string,
+    payload: {
+      dir?: string;
+      action: string;
+      value?: string;
+      comment?: string;
+      method?: string;
+      strip_agent_credits?: boolean;
+    },
+  ) =>
+    hostFetch<{ ok: boolean; output?: string; error?: string }>(
+      host,
+      `/api/prs/${encodeURIComponent(number)}/mutate`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          dir: payload.dir || ".",
+          action: payload.action,
+          value: payload.value || "",
+          comment: payload.comment || "",
+          method: payload.method || "squash",
+          strip_agent_credits: payload.strip_agent_credits ?? false,
+        }),
+      },
+    ),
+  issueDetail: (host: PairedHost, number: string, dir = ".") =>
+    hostFetch<IssueDetailResponse>(
+      host,
+      `/api/issues/detail?dir=${encodeURIComponent(dir || ".")}&number=${encodeURIComponent(number)}`,
+    ),
+  issueMutate: (
+    host: PairedHost,
+    payload: {
+      dir?: string;
+      number: string;
+      action: string;
+      body?: string;
+      value?: string;
+      run_id?: string;
+      title?: string;
+      url?: string;
+    },
+  ) =>
+    hostFetch<{ ok: boolean; output?: string; error?: string }>(host, "/api/issues/mutate", {
+      method: "POST",
+      body: JSON.stringify({
+        dir: payload.dir || ".",
+        number: payload.number,
+        action: payload.action,
+        body: payload.body || "",
+        value: payload.value || "",
+        run_id: payload.run_id || "",
+        title: payload.title || "",
+        url: payload.url || "",
+      }),
+    }),
+
+  // Parity: Diagnostics, Storage Maintenance, Secrets Vault & Guest Share
+  diagnosticsResources: (host: PairedHost) =>
+    hostFetch<DiagnosticsResourcesResponse>(host, "/api/diagnostics/resources"),
+  diagnosticsKill: (host: PairedHost, pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL" = "SIGTERM") =>
+    hostFetch<{ ok: boolean }>(host, "/api/diagnostics/kill", {
+      method: "POST",
+      body: JSON.stringify({ pid, signal }),
+    }),
+  maintenanceStorage: (host: PairedHost) =>
+    hostFetch<StorageMaintenanceResponse>(host, "/api/maintenance/storage"),
+  maintenanceVacuum: (host: PairedHost) =>
+    hostFetch<{ ok: boolean }>(host, "/api/maintenance/vacuum", { method: "POST", body: "{}" }),
+  maintenanceCleanup: (
+    host: PairedHost,
+    target: "worktrees" | "logs" | "browser" | "all",
+    inactive_days = 7,
+  ) =>
+    hostFetch<{ ok: boolean; removed: string[]; freed_bytes: number }>(
+      host,
+      "/api/maintenance/cleanup",
+      {
+        method: "POST",
+        body: JSON.stringify({ target, inactive_days }),
+      },
+    ),
+  secretsList: (host: PairedHost) => hostFetch<SecretListResponse>(host, "/api/secrets"),
+  secretsUpsert: (host: PairedHost, key: string, value: string, source = "") =>
+    hostFetch<{ ok: boolean }>(host, "/api/secrets", {
+      method: "PUT",
+      body: JSON.stringify({ key, value, source }),
+    }),
+  secretsDelete: (host: PairedHost, key: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/secrets/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    }),
+  secretsTest: (host: PairedHost, key: string, value = "") =>
+    hostFetch<SecretTestResponse>(host, "/api/secrets/test", {
+      method: "POST",
+      body: JSON.stringify({ key, value }),
+    }),
+  guestSharesList: (host: PairedHost, runId = "") =>
+    hostFetch<{ shares: GuestShareItem[]; pending_messages: GuestMessageItem[] }>(
+      host,
+      `/api/guest/shares${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`,
+    ),
+  guestShareCreate: (host: PairedHost, run_id: string, label = "", allow_messages = true) =>
+    hostFetch<{ ok: boolean; token: string; url_path: string }>(host, "/api/guest/shares", {
+      method: "POST",
+      body: JSON.stringify({ run_id, label, allow_messages }),
+    }),
+  guestShareRevoke: (host: PairedHost, token: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/guest/shares/${encodeURIComponent(token)}`, {
+      method: "DELETE",
+    }),
+  guestMessageDecide: (host: PairedHost, mid: number, approve: boolean) =>
+    hostFetch<{ ok: boolean }>(
+      host,
+      `/api/guest/messages/${mid}/${approve ? "approve" : "deny"}`,
+      { method: "POST", body: "{}" },
+    ),
 };
 
 export interface TerminalStreamHandle {

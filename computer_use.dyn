@@ -1,6 +1,6 @@
 // Native Computer Use backend for duet:
-// - Compositor-native screen & window capture (Niri IPC, grim, scrot)
-// - Live window & monitor introspection (`niri msg --json windows|outputs`)
+// - Compositor-native screen & window capture (Wayland IPC, grim, scrot)
+// - Live window & monitor introspection via Wayland compositor IPC
 // - Window focus/close, app launch, Wayland/X11 clipboard, and pointer/keyboard drivers
 //   (ydotool, wtype, dotool, xdotool) with safety modes, emergency kill switch & audit log.
 
@@ -178,7 +178,7 @@ fn computer_get_status(eng: *Engine) ComputerStatusResponse in region {
   hint: str = ""
   if in_bk.len == 0 {
     if sess == "wayland" {
-      hint = "Install ydotool + wtype (e.g. `sudo pacman -S ydotool wtype && systemctl --user enable --now ydotool`) for synthetic mouse/keyboard control. Screenshots, window focus/close, app launch & clipboard already work natively via Niri."
+      hint = "Install ydotool + wtype (e.g. `sudo pacman -S ydotool wtype && systemctl --user enable --now ydotool`) for synthetic mouse/keyboard control. Screenshots, window focus/close, app launch & clipboard already work natively via your Wayland compositor."
     } else {
       hint = "Install xdotool for synthetic mouse/keyboard control."
     }
@@ -243,7 +243,7 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
       ]
       cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code != 0 {
-        return ComputerScreenshotResponse{ ok: false, error: "niri screenshot-window failed" }
+        return ComputerScreenshotResponse{ ok: false, error: "compositor screenshot-window failed" }
       }
     } else {
       ptr_val: str = "true"
@@ -262,10 +262,10 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
       ]
       cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
       if cap.exit.code != 0 {
-        return ComputerScreenshotResponse{ ok: false, error: "niri screenshot-screen failed" }
+        return ComputerScreenshotResponse{ ok: false, error: "compositor screenshot-screen failed" }
       }
     }
-    // Niri encodes large ultrawide PNGs asynchronously; wait up to 3s for file creation & flush
+    // Compositor encodes large ultrawide PNGs asynchronously; wait up to 3s for file creation & flush
     for _ in 0..60 {
       if fs.exists(rel_path) {
         time.sleep(60 * time.Millisecond)
@@ -290,7 +290,7 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
           return ComputerScreenshotResponse{ ok: false, error: "scrot screenshot failed" }
         }
       } else {
-        return ComputerScreenshotResponse{ ok: false, error: "No screenshot backend found (niri, grim, or scrot)" }
+        return ComputerScreenshotResponse{ ok: false, error: "No screenshot backend found (compositor IPC, grim, or scrot)" }
       }
     }
   }
@@ -336,7 +336,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
   if act == "focus_window" {
     niri := discover_binary("niri")
     if niri.len == 0 || req.window_id <= 0 {
-      err_msg = "niri and a valid window_id are required"
+      err_msg = "compositor IPC and a valid window_id are required"
     } else {
       wid := strings.format("{}", req.window_id)
       target = strings.format("window:{}", req.window_id)
@@ -348,7 +348,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
   } else if act == "close_window" {
     niri := discover_binary("niri")
     if niri.len == 0 || req.window_id <= 0 {
-      err_msg = "niri and a valid window_id are required"
+      err_msg = "compositor IPC and a valid window_id are required"
     } else {
       wid := strings.format("{}", req.window_id)
       target = strings.format("window:{}", req.window_id)
@@ -361,7 +361,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     niri := discover_binary("niri")
     cmd := strings.trim(req.text)
     if niri.len == 0 || cmd.len == 0 {
-      err_msg = "niri and a command/app name are required"
+      err_msg = "compositor IPC and a command/app name are required"
     } else {
       target = cmd
       sh := discover_binary("sh")

@@ -250,7 +250,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
             <button
               type="button"
               class={`cu-target-btn ${targetMenuOpen() ? "open" : ""}`}
-              title="Choose screen or specific Niri window to capture"
+              title="Choose screen or specific window to capture"
               onClick={() => setTargetMenuOpen((v) => !v)}
             >
               <span class="cu-target-lbl">{selectedTargetLabel()}</span>

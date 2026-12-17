@@ -1,0 +1,303 @@
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  ActivityIndicator,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { duetApi } from "./api";
+import { useTheme } from "./theme";
+import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
+
+interface GuestShareModalProps {
+  visible: boolean;
+  host: PairedHost;
+  runId: string;
+  runTitle: string;
+  onClose: () => void;
+}
+
+export function GuestShareModal({
+  visible,
+  host,
+  runId,
+  runTitle,
+  onClose,
+}: GuestShareModalProps) {
+  const { theme } = useTheme();
+  const [loading, setLoading] = useState(false);
+  const [shares, setShares] = useState<GuestShareItem[]>([]);
+  const [pendingMsgs, setPendingMsgs] = useState<GuestMessageItem[]>([]);
+  const [label, setLabel] = useState("");
+  const [allowMessages, setAllowMessages] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [err, setErr] = useState("");
+
+  const load = useCallback(async () => {
+    if (!runId) return;
+    setLoading(true);
+    setErr("");
+    try {
+      const res = await duetApi.guestSharesList(host, runId);
+      setShares(res.shares ?? []);
+      setPendingMsgs((res.pending_messages ?? []).filter((m) => m.status === "pending"));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Could not load guest shares");
+    } finally {
+      setLoading(false);
+    }
+  }, [host, runId]);
+
+  useEffect(() => {
+    if (visible) {
+      setFeedback("");
+      void load();
+    }
+  }, [visible, load]);
+
+  const handleCreate = async () => {
+    if (creating) return;
+    setCreating(true);
+    setErr("");
+    try {
+      const res = await duetApi.guestShareCreate(host, runId, label.trim() || "Guest link", allowMessages);
+      if (res.ok && res.url_path) {
+        const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}${res.url_path}`;
+        await Clipboard.setStringAsync(fullUrl);
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setLabel("");
+        setFeedback("Share link created & copied to clipboard.");
+        void load();
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Create failed");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCopy = async (token: string) => {
+    const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}/?guest=${encodeURIComponent(token)}`;
+    await Clipboard.setStringAsync(fullUrl);
+    void Haptics.selectionAsync();
+    setFeedback("Copied share URL.");
+  };
+
+  const handleRevoke = async (token: string) => {
+    try {
+      await duetApi.guestShareRevoke(host, token);
+      void Haptics.selectionAsync();
+      setFeedback("Share revoked.");
+      void load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Revoke failed");
+    }
+  };
+
+  const handleDecide = async (mid: number, approve: boolean) => {
+    try {
+      await duetApi.guestMessageDecide(host, mid, approve);
+      void Haptics.selectionAsync();
+      setFeedback(approve ? "Guest message approved." : "Guest message denied.");
+      void load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Action failed");
+    }
+  };
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle={Platform.OS === "ios" ? "pageSheet" : "fullScreen"}
+      onRequestClose={onClose}
+    >
+      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+        <View style={[styles.header, { borderBottomColor: theme.border }]}>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.title, { color: theme.text }]}>Guest Share</Text>
+            <Text style={[styles.sub, { color: theme.textMuted }]} numberOfLines={1}>
+              {runTitle}
+            </Text>
+          </View>
+          <Pressable
+            style={[styles.closeBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
+            onPress={onClose}
+          >
+            <Text style={[styles.closeTxt, { color: theme.text }]}>Done</Text>
+          </Pressable>
+        </View>
+
+        <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+          {feedback ? <Text style={[styles.okTxt, { color: theme.ok }]}>{feedback}</Text> : null}
+          {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
+
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>CREATE SHARE LINK</Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
+            <TextInput
+              style={[styles.input, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+              placeholder="Label (e.g. Review with Alex)"
+              placeholderTextColor={theme.textDim}
+              value={label}
+              onChangeText={setLabel}
+            />
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowTitle, { color: theme.text }]}>Allow Guest Suggestions</Text>
+                <Text style={[styles.hintTxt, { color: theme.textMuted }]}>
+                  Guest messages queue for your approval before steering
+                </Text>
+              </View>
+              <Switch
+                value={allowMessages}
+                onValueChange={setAllowMessages}
+                trackColor={{ false: theme.bgElevated, true: theme.accent }}
+                thumbColor={theme.bgCard}
+              />
+            </View>
+            <Pressable
+              style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
+              disabled={creating}
+              onPress={() => void handleCreate()}
+            >
+              <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
+                {creating ? "Creating…" : "Create & Copy Link"}
+              </Text>
+            </Pressable>
+          </View>
+
+          {pendingMsgs.length > 0 && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.warn }]}>
+                PENDING GUEST MESSAGES ({pendingMsgs.length})
+              </Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.warn }]}>
+                {pendingMsgs.map((m, idx) => (
+                  <View
+                    key={m.id}
+                    style={[
+                      styles.msgRow,
+                      idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                    ]}
+                  >
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>{m.guest_name || "Guest"}</Text>
+                    <Text style={[styles.msgBody, { color: theme.textSoft }]}>{m.text}</Text>
+                    <View style={{ flexDirection: "row", gap: 8, marginTop: 4 }}>
+                      <Pressable
+                        style={[styles.smallBtn, { backgroundColor: theme.ok, borderColor: theme.ok }]}
+                        onPress={() => void handleDecide(m.id, true)}
+                      >
+                        <Text style={[styles.smallTxt, { color: "#fff" }]}>Approve &amp; Send</Text>
+                      </Pressable>
+                      <Pressable
+                        style={[styles.smallBtn, { borderColor: theme.err }]}
+                        onPress={() => void handleDecide(m.id, false)}
+                      >
+                        <Text style={[styles.smallTxt, { color: theme.err }]}>Deny</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+            ACTIVE LINKS ({shares.length})
+          </Text>
+          {loading ? (
+            <ActivityIndicator color={theme.accent} style={{ marginTop: 16 }} />
+          ) : (
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+              {shares.length === 0 ? (
+                <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                  No active share links for this thread.
+                </Text>
+              ) : (
+                shares.map((s, idx) => (
+                  <View
+                    key={s.token}
+                    style={[
+                      styles.shareRow,
+                      idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                    ]}
+                  >
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                        {s.label || "Guest Link"}
+                      </Text>
+                      <Text style={[styles.hintTxt, { color: theme.textMuted }]}>
+                        {s.allow_messages ? "Interactive (moderated)" : "Read-only"}
+                      </Text>
+                    </View>
+                    <Pressable
+                      style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                      onPress={() => void handleCopy(s.token)}
+                    >
+                      <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Copy</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.smallBtn, { borderColor: theme.err }]}
+                      onPress={() => void handleRevoke(s.token)}
+                    >
+                      <Text style={[styles.smallTxt, { color: theme.err }]}>Revoke</Text>
+                    </Pressable>
+                  </View>
+                ))
+              )}
+            </View>
+          )}
+        </ScrollView>
+      </SafeAreaView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1 },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  title: { fontSize: 16, fontWeight: "700" },
+  sub: { fontSize: 12, marginTop: 1 },
+  closeBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
+  closeTxt: { fontSize: 12.5, fontWeight: "600" },
+  body: { padding: 14, paddingBottom: 32, gap: 10 },
+  secLabel: { fontSize: 10.5, fontWeight: "700", letterSpacing: 0.7, marginTop: 4 },
+  card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
+  input: {
+    height: 38,
+    borderRadius: 9,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    fontSize: 13,
+  },
+  switchRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+  rowTitle: { fontSize: 13, fontWeight: "600" },
+  hintTxt: { fontSize: 11.5 },
+  primaryBtn: { height: 38, borderRadius: 9, alignItems: "center", justifyContent: "center" },
+  primaryTxt: { fontSize: 13, fontWeight: "700" },
+  shareRow: { flexDirection: "row", alignItems: "center", gap: 7, padding: 12 },
+  msgRow: { padding: 12, gap: 4 },
+  msgBody: { fontSize: 12.5 },
+  smallBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  smallTxt: { fontSize: 11.5, fontWeight: "600" },
+  emptyTxt: { padding: 14, fontSize: 12.5 },
+  okTxt: { fontSize: 12, fontWeight: "600" },
+  errTxt: { fontSize: 12 },
+});
