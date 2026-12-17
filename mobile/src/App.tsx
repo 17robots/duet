@@ -2157,6 +2157,24 @@ function DuetMobileInner() {
     return { working, snoozed, settled };
   }, [runs]);
 
+  // Cross-workspace background attention badge for ≡ drawer button (must be above early returns)
+  const drawerBadge = useMemo(() => {
+    let approval = 0;
+    let failed = 0;
+    let unread = 0;
+    for (const r of runs) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      if (r.id === openRunId && !activeTool) continue;
+      if (r.status === "waiting_approval") approval += 1;
+      else if (r.status === "failed") failed += 1;
+      if (unreadRunIds[r.id]) unread += 1;
+    }
+    if (approval > 0) return { count: approval, tone: "err" as const };
+    if (failed > 0) return { count: failed, tone: "warn" as const };
+    if (unread > 0) return { count: unread, tone: "accent" as const };
+    return { count: 0, tone: "warn" as const };
+  }, [runs, openRunId, activeTool, unreadRunIds]);
+
   if (booting) {
     return (
       <SafeAreaView
@@ -2299,24 +2317,6 @@ function DuetMobileInner() {
     inputRange: [0, 1],
     outputRange: [0, 0.56],
   });
-
-  // Cross-workspace background attention badge for ≡ drawer button
-  const drawerBadge = useMemo(() => {
-    let approval = 0;
-    let failed = 0;
-    let unread = 0;
-    for (const r of runs) {
-      if (r.archived || r.thread_kind === "subagent") continue;
-      if (r.id === openRunId && !activeTool) continue;
-      if (r.status === "waiting_approval") approval += 1;
-      else if (r.status === "failed") failed += 1;
-      if (unreadRunIds[r.id]) unread += 1;
-    }
-    if (approval > 0) return { count: approval, tone: "err" as const };
-    if (failed > 0) return { count: failed, tone: "warn" as const };
-    if (unread > 0) return { count: unread, tone: "accent" as const };
-    return { count: 0, tone: "warn" as const };
-  }, [runs, openRunId, activeTool, unreadRunIds]);
 
   return (
     <SafeAreaView
