@@ -1,6 +1,18 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { IconBookmark, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
+import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
+
+function hasRichMarkdown(text: string): boolean {
+  if (!text) return false;
+  if (/(?:^|\n)\s*```/.test(text)) return true;
+  if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(text)) return true;
+  if (/(?:^|\n)\s*(?:#{1,4}|>)\s+\S/.test(text)) return true;
+  if (/`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/.test(text)) return true;
+  if (/(?:^|[\s(])\*[^\s*\n][^*\n]*\*(?=[\s).,!?:;]|$)/.test(text)) return true;
+  if (/\[[^\]\n]+\]\(https?:\/\/[^)\n]+\)/.test(text)) return true;
+  return false;
+}
 
 export function toThumbUploadUrl(url: string, width = 640): string {
   if (!url || !url.startsWith("/api/uploads/") || url.includes("?")) return url;
@@ -295,7 +307,19 @@ export function UserMessageBubble(props: {
                 </button>
               </div>
             </Show>
-            <div class="msg-user-bubble">{parsed().text}</div>
+            <Show
+              when={hasRichMarkdown(parsed().text)}
+              fallback={<div class="msg-user-bubble">{parsed().text}</div>}
+            >
+              <div
+                class={`msg-user-bubble msg-user-md ${/(?:^|\n)\s*```/.test(parsed().text) ? "has-code" : ""}`}
+              >
+                <RichText
+                  text={parsed().text}
+                  onOpenFile={props.onOpenFile ? (p, l) => props.onOpenFile?.(p, l ?? 1) : undefined}
+                />
+              </div>
+            </Show>
           </div>
           <Show when={editingTurn() && props.onEditRewind}>
             <form

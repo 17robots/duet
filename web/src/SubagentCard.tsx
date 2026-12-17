@@ -206,7 +206,7 @@ export function SubagentCard(props: SubagentCardProps) {
           }}
         >
           <span class={`subagent-chev ${expanded() ? "open" : ""}`}>
-            <IconChevronDown size={12} />
+            <IconChevronDown size={11} />
           </span>
         </button>
       </div>
@@ -226,7 +226,7 @@ export function SubagentCard(props: SubagentCardProps) {
                 <span>· /{run().workspace}</span>
               </Show>
             </span>
-            <span>{run().prompt}</span>
+            <span class="subagent-brief-text" title={run().prompt}>{run().prompt}</span>
           </div>
 
           <Show when={run().status === "running" && latestLiveAction()}>

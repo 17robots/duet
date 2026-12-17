@@ -251,6 +251,9 @@ export function SettingsModal(props: SettingsModalProps) {
     system_prompt: "",
     post_edit_hook: "",
     auto_audit_conductor: false,
+    auto_compact_enabled: true,
+    auto_compact_pct: 80,
+    auto_compact_idle: false,
     telegram_bot_token: "",
     telegram_chat_id: "",
     discord_webhook_url: "",
@@ -1485,6 +1488,67 @@ export function SettingsModal(props: SettingsModalProps) {
                         }
                       >
                         {appSettings().auto_audit_conductor ? "On" : "Off"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="menu-section-label">Context &amp; Auto-Compaction</div>
+                  <div class="settings-section-card">
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Auto-Compact at Context Threshold</strong>
+                        <div class="settings-prov-detail">
+                          Non-destructively summarize prior turns before sending once context fills (keeps full history visible).
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`toggle-pill ${appSettings().auto_compact_enabled !== false ? "on" : ""}`}
+                        onClick={() =>
+                          void persistAppSettings({
+                            auto_compact_enabled: appSettings().auto_compact_enabled === false,
+                          })
+                        }
+                      >
+                        {appSettings().auto_compact_enabled !== false ? "On" : "Off"}
+                      </button>
+                    </div>
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Compaction Threshold</strong>
+                        <div class="settings-prov-detail">
+                          Effective window trigger (200k Claude/Codex · 512k Antigravity/Gemini · 400k Claude 1M).
+                        </div>
+                      </div>
+                      <div class="segmented-group">
+                        {[70, 75, 80, 85, 90].map((pct) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(appSettings().auto_compact_pct ?? 80) === pct ? "active" : ""}`}
+                            onClick={() => void persistAppSettings({ auto_compact_pct: pct })}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div class="settings-opt-row">
+                      <div>
+                        <strong>Compact Stale Threads (Cache TTL)</strong>
+                        <div class="settings-prov-detail">
+                          T3-style idle compaction: compact threads over 100k tokens after &gt;1 hour idle before sending.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class={`toggle-pill ${appSettings().auto_compact_idle ? "on" : ""}`}
+                        onClick={() =>
+                          void persistAppSettings({
+                            auto_compact_idle: !appSettings().auto_compact_idle,
+                          })
+                        }
+                      >
+                        {appSettings().auto_compact_idle ? "On" : "Off"}
                       </button>
                     </div>
                   </div>

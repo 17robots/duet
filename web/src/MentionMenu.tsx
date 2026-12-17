@@ -436,6 +436,179 @@ export interface MentionComposerProps {
   onSubmit: () => void;
 }
 
+function escapeComposerHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function highlightInlineMd(raw: string): string {
+  // Exact 1:1 character-preserving inline Markdown highlighter (0px caret drift).
+  const re = /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/g;
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) out += escapeComposerHtml(raw.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      out += `<span class="md-syn">**</span><span class="md-bold">${escapeComposerHtml(tok.slice(2, -2))}</span><span class="md-syn">**</span>`;
+    } else if (tok.startsWith("~~") && tok.endsWith("~~") && tok.length > 4) {
+      out += `<span class="md-syn">~~</span><span class="md-strike">${escapeComposerHtml(tok.slice(2, -2))}</span><span class="md-syn">~~</span>`;
+    } else if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      out += `<span class="md-code-wrap"><span class="md-syn">\`</span><span class="md-code">${escapeComposerHtml(tok.slice(1, -1))}</span><span class="md-syn">\`</span></span>`;
+    } else if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      out += `<span class="md-syn">*</span><span class="md-italic">${escapeComposerHtml(tok.slice(1, -1))}</span><span class="md-syn">*</span>`;
+    } else if (tok.startsWith("[")) {
+      const mid = tok.indexOf("](");
+      if (mid > 0) {
+        const lbl = tok.slice(1, mid);
+        const url = tok.slice(mid + 2, -1);
+        out += `<span class="md-syn">[</span><span class="md-link">${escapeComposerHtml(lbl)}</span><span class="md-syn">](</span><span class="md-link-url">${escapeComposerHtml(url)}</span><span class="md-syn">)</span>`;
+      } else {
+        out += escapeComposerHtml(tok);
+      }
+    } else {
+      out += escapeComposerHtml(tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < raw.length) out += escapeComposerHtml(raw.slice(last));
+  return out;
+}
+
+type ComposerSegment =
+  | { kind: "text"; text: string }
+  | { kind: "code"; lang: string; code: string };
+
+function parseComposerSegments(raw: string): ComposerSegment[] {
+  const text = (raw || "").replace(/\r\n?/g, "\n");
+  if (!text.includes("```")) {
+    return [{ kind: "text", text }];
+  }
+  const lines = text.split("\n");
+  const segs: ComposerSegment[] = [];
+  let textLines: string[] = [];
+  let i = 0;
+  let foundCode = false;
+  while (i < lines.length) {
+    const openM = /^\s*```([^\s`]*)\s*$/.exec(lines[i]);
+    // Only convert into an embedded code block once a newline or closing fence follows the opening ```lang
+    if (openM && i < lines.length - 1) {
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^\s*```\s*$/.test(lines[j])) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx >= 0 || lines.length > i + 1) {
+        foundCode = true;
+        segs.push({ kind: "text", text: textLines.join("\n") });
+        textLines = [];
+        const bodyLines = closeIdx >= 0 ? lines.slice(i + 1, closeIdx) : lines.slice(i + 1);
+        segs.push({
+          kind: "code",
+          lang: (openM[1] || "").trim(),
+          code: bodyLines.join("\n"),
+        });
+        i = closeIdx >= 0 ? closeIdx + 1 : lines.length;
+        continue;
+      }
+    }
+    textLines.push(lines[i]);
+    i += 1;
+  }
+  if (!foundCode) {
+    return [{ kind: "text", text }];
+  }
+  segs.push({ kind: "text", text: textLines.join("\n") });
+  return segs;
+}
+
+function serializeComposerSegments(segs: ComposerSegment[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.kind === "text") {
+      if (seg.text.length > 0) parts.push(seg.text);
+    } else {
+      parts.push(
+        seg.code.length > 0
+          ? `\`\`\`${seg.lang}\n${seg.code}\n\`\`\``
+          : `\`\`\`${seg.lang}\n\`\`\``,
+      );
+    }
+  }
+  return parts.join("\n");
+}
+
+function hasLiveMarkdownSyntax(text: string): boolean {
+  if (!text) return false;
+  return (
+    /\*\*[^*\n]+\*\*/.test(text) ||
+    /~~[^~\n]+~~/.test(text) ||
+    /`[^`\n]+`/.test(text) ||
+    /(?:^|[^*])\*[^*\n]+\*(?:[^*]|$)/.test(text) ||
+    /\[[^\]\n]+\]\([^)\n]+\)/.test(text) ||
+    /(?:^|\n)\s*(?:#{1,4}\s+|>\s?|(?:[-*+]|\d+\.)\s+)/.test(text)
+  );
+}
+
+let composerInstanceCounter = 0;
+
+function renderLiveMarkdownHtml(text: string): string {
+  if (!text) return "";
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let inFence = false;
+  const rendered: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const emptyFallback = "\u200b";
+    if (/^\s*```/.test(line)) {
+      if (!inFence) {
+        inFence = true;
+        const openM = /^(\s*```)([^\s`]*)(.*)$/.exec(line);
+        const body = openM
+          ? `<span class="md-fence">${escapeComposerHtml(openM[1])}</span><span class="md-fence-lang">${escapeComposerHtml(openM[2])}</span><span class="md-fence">${escapeComposerHtml(openM[3])}</span>`
+          : `<span class="md-fence">${escapeComposerHtml(line)}</span>`;
+        rendered.push(`<div class="md-line md-fence-open">${body}</div>`);
+      } else {
+        inFence = false;
+        rendered.push(`<div class="md-line md-fence-close"><span class="md-fence">${escapeComposerHtml(line)}</span></div>`);
+      }
+      continue;
+    }
+    if (inFence) {
+      rendered.push(
+        `<div class="md-line md-fence-body">${line ? escapeComposerHtml(line) : emptyFallback}</div>`,
+      );
+      continue;
+    }
+    const hMatch = /^(\s*#{1,4}\s+)(.*)$/.exec(line);
+    if (hMatch) {
+      rendered.push(
+        `<div class="md-line"><span class="md-syn">${escapeComposerHtml(hMatch[1])}</span><span class="md-heading">${highlightInlineMd(hMatch[2])}</span></div>`,
+      );
+      continue;
+    }
+    const qMatch = /^(\s*>\s?)(.*)$/.exec(line);
+    if (qMatch) {
+      rendered.push(
+        `<div class="md-line"><span class="md-quote-bar">${escapeComposerHtml(qMatch[1])}</span><span class="md-quote">${highlightInlineMd(qMatch[2])}</span></div>`,
+      );
+      continue;
+    }
+    const lMatch = /^(\s*(?:[-*+]|\d+\.)\s+)(.*)$/.exec(line);
+    if (lMatch) {
+      rendered.push(
+        `<div class="md-line"><span class="md-list-mark">${escapeComposerHtml(lMatch[1])}</span>${highlightInlineMd(lMatch[2])}</div>`,
+      );
+      continue;
+    }
+    rendered.push(`<div class="md-line">${line ? highlightInlineMd(line) : emptyFallback}</div>`);
+  }
+  return rendered.join("");
+}
+
 export function MentionComposer(props: MentionComposerProps) {
   const [files, setFiles] = createSignal<FileTreeEntry[]>([]);
   const [skills, setSkills] = createSignal<SkillInfo[]>([]);
@@ -451,18 +624,83 @@ export function MentionComposer(props: MentionComposerProps) {
       return () => window.removeEventListener("duet:snippets-changed", onChange);
     },
   );
+  const composerId = `mc-${++composerInstanceCounter}`;
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [dragActive, setDragActive] = createSignal(false);
   const [histIdx, setHistIdx] = createSignal(-1);
   const [draftBeforeHist, setDraftBeforeHist] = createSignal("");
+  const [showTopProse, setShowTopProse] = createSignal(false);
+  const segments = createMemo(() => parseComposerSegments(props.value));
+  const hasCodeBlocks = createMemo(() => segments().length > 1);
+  // Stable structural key list (`index:kind`) so typing inside a code block or prose segment
+  // NEVER remounts the <textarea> or drops cursor/focus.
+  const segmentSlots = createMemo<Array<{ idx: number; kind: "text" | "code"; key: string }>>(
+    () => segments().map((s, i) => ({ idx: i, kind: s.kind, key: `${i}:${s.kind}` })),
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((item, i) => item.key === b[i].key),
+    },
+  );
+  const useLiveMdBackdrop = createMemo(() => !hasCodeBlocks() && hasLiveMarkdownSyntax(props.value));
   let taRef: HTMLTextAreaElement | undefined;
+  let backdropRef: HTMLDivElement | undefined;
+  let backdropInnerRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
+  const segTextRefs = new Map<number, HTMLTextAreaElement>();
+  const segCodeRefs = new Map<number, HTMLTextAreaElement>();
 
-  // Smooth auto-growing textarea (up to 184px ~8 lines) without 2x forced reflows per keystroke
+  // Isolate drag-and-drop overlay strictly to the single composer under the cursor
+  createEffect(
+    () => true,
+    () => {
+      const onOtherDrag = (ev: Event) => {
+        const activeId = (ev as CustomEvent<string>).detail;
+        if (activeId !== composerId && dragActive()) {
+          setDragActive(false);
+        }
+      };
+      const clearAllDrags = () => {
+        if (dragActive()) setDragActive(false);
+      };
+      window.addEventListener("duet:composer-drag", onOtherDrag);
+      window.addEventListener("drop", clearAllDrags);
+      window.addEventListener("dragend", clearAllDrags);
+      return () => {
+        window.removeEventListener("duet:composer-drag", onOtherDrag);
+        window.removeEventListener("drop", clearAllDrags);
+        window.removeEventListener("dragend", clearAllDrags);
+      };
+    },
+  );
+
+  // Smooth auto-growing textarea (up to 190px = 10 × 19px lines) without 2x forced reflows per keystroke
   let lastTaHeight = 0;
   let lastTaLen = 0;
   let lastTaLines = 1;
   let syncHeightRaf: number | null = null;
+
+  const syncBackdropScroll = () => {
+    if (!taRef) return;
+    if (backdropRef) {
+      const cw = taRef.clientWidth;
+      if (cw > 0) backdropRef.style.width = `${cw}px`;
+    }
+    if (backdropInnerRef) {
+      backdropInnerRef.style.transform = `translate3d(0, ${-taRef.scrollTop}px, 0)`;
+    }
+  };
+
+  // Keep backdrop inner width pinned 1:1 to textarea's exact clientWidth across resizes/scrollbars
+  createEffect(
+    () => useLiveMdBackdrop(),
+    (active) => {
+      if (!active || !taRef || typeof ResizeObserver === "undefined") return;
+      syncBackdropScroll();
+      const ro = new ResizeObserver(() => syncBackdropScroll());
+      ro.observe(taRef);
+      return () => ro.disconnect();
+    },
+  );
 
   const syncHeight = () => {
     syncHeightRaf = null;
@@ -476,6 +714,7 @@ export function MentionComposer(props: MentionComposerProps) {
       }
       lastTaLen = 0;
       lastTaLines = 1;
+      syncBackdropScroll();
       return;
     }
     const lineCount = val.split("\n").length;
@@ -485,26 +724,28 @@ export function MentionComposer(props: MentionComposerProps) {
 
     if (mayShrink) {
       taRef.style.height = "auto";
-      const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
+      const nextH = Math.min(190, Math.max(minH, taRef.scrollHeight));
       taRef.style.height = `${nextH}px`;
       lastTaHeight = nextH;
+      syncBackdropScroll();
       return;
     }
     const curH = lastTaHeight || minH;
     // Only grow if content actually overflows current height (0 style writes on normal line-1 typing)
-    if (curH < 184 && taRef.scrollHeight > curH + 2) {
-      const nextH = Math.min(184, Math.max(minH, taRef.scrollHeight));
+    if (curH < 190 && taRef.scrollHeight > curH + 2) {
+      const nextH = Math.min(190, Math.max(minH, taRef.scrollHeight));
       taRef.style.height = `${nextH}px`;
       lastTaHeight = nextH;
     } else if (lastTaHeight === 0) {
       taRef.style.height = `${minH}px`;
       lastTaHeight = minH;
     }
+    syncBackdropScroll();
   };
 
   createEffect(
-    () => props.value,
-    (val) => {
+    () => [props.value, useLiveMdBackdrop()] as const,
+    ([val]) => {
       if (!val && taRef) {
         const minH = (props.rows ?? 2) <= 1 ? 30 : 48;
         if (lastTaHeight !== minH) {
@@ -513,21 +754,95 @@ export function MentionComposer(props: MentionComposerProps) {
         }
         lastTaLen = 0;
         lastTaLines = 1;
+        syncBackdropScroll();
         return;
       }
+      syncBackdropScroll();
+      requestAnimationFrame(syncBackdropScroll);
       if (syncHeightRaf === null) {
         syncHeightRaf = requestAnimationFrame(syncHeight);
       }
     },
   );
 
-  // External attach paperclip trigger
+  // External attach paperclip trigger (ignore stale pulse values on mount/re-hydration)
+  let lastAttachPulse = props.attachPulse ?? 0;
   createEffect(
     () => props.attachPulse ?? 0,
     (seq) => {
-      if (seq > 0) fileInputRef?.click();
+      if (seq > lastAttachPulse) {
+        lastAttachPulse = seq;
+        fileInputRef?.click();
+      } else {
+        lastAttachPulse = seq;
+      }
     },
   );
+
+  // Helpers for Obsidian/Teams-style inline editable code block segments
+  const updateSegments = (nextSegs: ComposerSegment[]) => {
+    const serialized = serializeComposerSegments(nextSegs);
+    setHistIdx(-1);
+    props.onValueChange(serialized);
+  };
+
+  const focusSegmentCode = (segIdx: number, pos?: number) => {
+    const attempt = (tries = 0) => {
+      const el = segCodeRefs.get(segIdx);
+      if (el) {
+        el.focus({ preventScroll: true });
+        const p = pos !== undefined ? Math.max(0, Math.min(pos, el.value.length)) : el.value.length;
+        el.setSelectionRange(p, p);
+        return;
+      }
+      if (tries < 6) requestAnimationFrame(() => attempt(tries + 1));
+    };
+    requestAnimationFrame(() => attempt(0));
+  };
+
+  const focusSegmentText = (segIdx: number, pos?: number) => {
+    if (segIdx === 0) setShowTopProse(true);
+    const attempt = (tries = 0) => {
+      const el = segments().length <= 1 ? taRef : segTextRefs.get(segIdx);
+      if (el) {
+        el.focus({ preventScroll: true });
+        const p = pos !== undefined ? Math.max(0, Math.min(pos, el.value.length)) : el.value.length;
+        el.setSelectionRange(p, p);
+        return;
+      }
+      if (tries < 6) requestAnimationFrame(() => attempt(tries + 1));
+    };
+    requestAnimationFrame(() => attempt(0));
+  };
+
+  const insertCodeBlockInSegment = (segIdx: number, beforeText: string, lang: string, afterText: string) => {
+    const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+    const cleanBefore = beforeText.replace(/\n$/, "");
+    const cleanAfter = afterText.replace(/^\n/, "");
+    const replacement: ComposerSegment[] = [
+      { kind: "text", text: cleanBefore },
+      { kind: "code", lang, code: "" },
+      { kind: "text", text: cleanAfter },
+    ];
+    cur.splice(segIdx, 1, ...replacement);
+    updateSegments(cur);
+    focusSegmentCode(segIdx + 1, 0);
+  };
+
+  const removeCodeSegment = (codeIdx: number) => {
+    const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+    if (codeIdx <= 0 || codeIdx >= cur.length - 1) return;
+    const prev = cur[codeIdx - 1];
+    const next = cur[codeIdx + 1];
+    const prevText = prev?.kind === "text" ? prev.text : "";
+    const nextText = next?.kind === "text" ? next.text : "";
+    const joined =
+      prevText && nextText ? `${prevText}\n${nextText}` : prevText || nextText;
+    const caretPos = prevText.length;
+    cur.splice(codeIdx - 1, 3, { kind: "text", text: joined });
+    updateSegments(cur);
+    focusSegmentText(codeIdx - 1, caretPos);
+  };
 
   const ensureLoaded = () => {
     void loadDirContext(props.dir).then((ctx) => {
@@ -852,12 +1167,25 @@ export function MentionComposer(props: MentionComposerProps) {
   return (
     <div
       class={`mention-composer-wrap ${dragActive() ? "drag-over" : ""}`}
+      onDragEnter={(e) => {
+        const types = e.dataTransfer?.types ?? [];
+        if (types.includes("Files") || types.includes("text/x-duet-file")) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragActive(true);
+          window.dispatchEvent(new CustomEvent("duet:composer-drag", { detail: composerId }));
+        }
+      }}
       onDragOver={(e) => {
         const types = e.dataTransfer?.types ?? [];
         if (types.includes("Files") || types.includes("text/x-duet-file")) {
           e.preventDefault();
+          e.stopPropagation();
           if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-          setDragActive(true);
+          if (!dragActive()) {
+            setDragActive(true);
+            window.dispatchEvent(new CustomEvent("duet:composer-drag", { detail: composerId }));
+          }
         }
       }}
       onDragLeave={(e) => {
@@ -866,6 +1194,7 @@ export function MentionComposer(props: MentionComposerProps) {
       }}
       onDrop={(e) => {
         setDragActive(false);
+        window.dispatchEvent(new CustomEvent("duet:composer-drag", { detail: "" }));
         const duetFileRaw = e.dataTransfer?.getData("text/x-duet-file");
         if (duetFileRaw) {
           e.preventDefault();
@@ -892,6 +1221,7 @@ export function MentionComposer(props: MentionComposerProps) {
         }
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
+          e.stopPropagation();
           handleDroppedOrPickedFiles(e.dataTransfer.files);
         }
       }}
@@ -1100,14 +1430,327 @@ export function MentionComposer(props: MentionComposerProps) {
         </div>
       </Show>
 
-      <textarea
-        ref={taRef}
-        data-draft-input={props.dataAttr}
-        class="tp-input"
-        rows={props.rows ?? 2}
-        placeholder={props.placeholder}
-        value={props.value}
-        onPaste={(e) => {
+      {/* Obsidian / Teams-style inline editable code blocks interleaved directly with prose */}
+      <Show
+        when={!hasCodeBlocks()}
+        fallback={
+          <div class="composer-blocks-flow">
+            <For each={segmentSlots()} keyed={(s) => s.key}>
+              {(slot) => {
+                const segIdx = () => slot().idx;
+                const isLast = () => segIdx() === segments().length - 1;
+                if (slot().kind === "code") {
+                  const codeSeg = () => {
+                    const s = segments()[segIdx()];
+                    return s && s.kind === "code" ? s : { kind: "code" as const, lang: "", code: "" };
+                  };
+                  const lineCount = () => (codeSeg().code ? codeSeg().code.split("\n").length : 1);
+                  const boxH = () => Math.min(240, Math.max(42, lineCount() * 19 + 16));
+                  return (
+                    <div class="composer-code-editor">
+                      <div class="composer-code-editor-head">
+                        <span class="composer-code-editor-lang">
+                          <IconFileCode size={11} />
+                          <input
+                            type="text"
+                            class="composer-code-lang-input"
+                            placeholder="plain"
+                            value={codeSeg().lang}
+                            aria-label="Code block language"
+                            onInput={(e) => {
+                              const nextLang = e.currentTarget.value.replace(/[\s`]/g, "");
+                              const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+                              const target = cur[segIdx()];
+                              if (target && target.kind === "code") {
+                                target.lang = nextLang;
+                                updateSegments(cur);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === "Tab") {
+                                e.preventDefault();
+                                focusSegmentCode(segIdx(), 0);
+                              }
+                            }}
+                          />
+                        </span>
+                        <span class="composer-code-editor-meta">
+                          {lineCount()} {lineCount() === 1 ? "line" : "lines"}
+                        </span>
+                        <span class="composer-code-editor-hint">
+                          ↵ newline · ⇧↵ exit · ⌘↵ send
+                        </span>
+                        <button
+                          type="button"
+                          class="composer-code-editor-btn"
+                          title="Exit code block to text below (Shift+Enter)"
+                          onClick={() => focusSegmentText(segIdx() + 1, 0)}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          class="composer-code-editor-btn danger"
+                          title="Remove code block"
+                          onClick={() => removeCodeSegment(segIdx())}
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <textarea
+                        ref={(el) => segCodeRefs.set(segIdx(), el)}
+                        class="composer-code-ta"
+                        spellcheck={false}
+                        placeholder="Write or paste code…"
+                        style={`height:${boxH()}px;`}
+                        value={codeSeg().code}
+                        onPaste={(e) => {
+                          e.stopPropagation();
+                          const files = e.clipboardData?.files;
+                          if (files && files.length > 0) {
+                            e.preventDefault();
+                            handleDroppedOrPickedFiles(files);
+                          }
+                        }}
+                        onInput={(e) => {
+                          const nextCode = e.currentTarget.value;
+                          const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+                          const target = cur[segIdx()];
+                          if (target && target.kind === "code") {
+                            target.code = nextCode;
+                            updateSegments(cur);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          const ta = e.currentTarget;
+                          const val = ta.value;
+                          const start = ta.selectionStart ?? val.length;
+                          const end = ta.selectionEnd ?? start;
+                          // Ctrl/Cmd+Enter sends the whole message from inside a code block
+                          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                            e.preventDefault();
+                            recordPromptHistory(props.value);
+                            setHistIdx(-1);
+                            executeOrSubmit();
+                            return;
+                          }
+                          // Shift+Enter or Escape exits the code block into the text box below
+                          if ((e.key === "Enter" && e.shiftKey) || e.key === "Escape") {
+                            e.preventDefault();
+                            focusSegmentText(segIdx() + 1, 0);
+                            return;
+                          }
+                          // Enter inserts newline with auto-indentation (just like Obsidian / Teams)
+                          if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+                            e.preventDefault();
+                            const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+                            const curLine = val.slice(lineStart, start);
+                            const baseIndent = /^([ \t]*)/.exec(curLine)?.[1] ?? "";
+                            const extraIndent = /[{[(:]$/.test(curLine.trimEnd()) ? "  " : "";
+                            const ins = `\n${baseIndent}${extraIndent}`;
+                            const nextCode = val.slice(0, start) + ins + val.slice(end);
+                            const nextPos = start + ins.length;
+                            const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+                            const target = cur[segIdx()];
+                            if (target && target.kind === "code") {
+                              target.code = nextCode;
+                              updateSegments(cur);
+                              requestAnimationFrame(() => ta.setSelectionRange(nextPos, nextPos));
+                            }
+                            return;
+                          }
+                          // Tab / Shift+Tab indents or outdents single or multi-line selection by 2 spaces
+                          if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                            e.preventDefault();
+                            const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+                            const endLineEndRaw = val.indexOf("\n", end);
+                            const endLineEnd = endLineEndRaw < 0 ? val.length : endLineEndRaw;
+                            const block = val.slice(lineStart, endLineEnd);
+                            const blockLines = block.split("\n");
+                            let nextBlock = "";
+                            let nextStart = start;
+                            let nextEnd = end;
+                            if (e.shiftKey) {
+                              let removedFirst = 0;
+                              let removedTotal = 0;
+                              const out = blockLines.map((ln, li) => {
+                                const strip = ln.startsWith("  ") ? 2 : ln.startsWith(" ") || ln.startsWith("\t") ? 1 : 0;
+                                if (li === 0) removedFirst = strip;
+                                removedTotal += strip;
+                                return ln.slice(strip);
+                              });
+                              nextBlock = out.join("\n");
+                              nextStart = Math.max(lineStart, start - removedFirst);
+                              nextEnd = Math.max(nextStart, end - removedTotal);
+                            } else {
+                              const out = blockLines.map((ln) => `  ${ln}`);
+                              nextBlock = out.join("\n");
+                              nextStart = start + 2;
+                              nextEnd = end + blockLines.length * 2;
+                            }
+                            const nextCode = val.slice(0, lineStart) + nextBlock + val.slice(endLineEnd);
+                            const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+                            const target = cur[segIdx()];
+                            if (target && target.kind === "code") {
+                              target.code = nextCode;
+                              updateSegments(cur);
+                              requestAnimationFrame(() => ta.setSelectionRange(nextStart, nextEnd));
+                            }
+                            return;
+                          }
+                          // Backspace on an empty code block removes it cleanly
+                          if (e.key === "Backspace" && val.length === 0 && start === 0 && end === 0) {
+                            e.preventDefault();
+                            removeCodeSegment(segIdx());
+                            return;
+                          }
+                          // ArrowUp at very start jumps to text above
+                          if (e.key === "ArrowUp" && start === 0 && end === 0 && !e.shiftKey) {
+                            e.preventDefault();
+                            focusSegmentText(segIdx() - 1);
+                            return;
+                          }
+                          // ArrowDown at very end jumps to text below
+                          if (e.key === "ArrowDown" && start === val.length && end === val.length && !e.shiftKey) {
+                            e.preventDefault();
+                            focusSegmentText(segIdx() + 1, 0);
+                            return;
+                          }
+                        }}
+                      />
+                    </div>
+                  );
+                }
+
+                // Prose segment before, between, or after embedded code blocks
+                const textSeg = () => {
+                  const s = segments()[segIdx()];
+                  return s && s.kind === "text" ? s : { kind: "text" as const, text: "" };
+                };
+                const visible = () => segIdx() > 0 || textSeg().text.length > 0 || showTopProse();
+                const proseLines = () => (textSeg().text ? textSeg().text.split("\n").length : 1);
+                const proseH = () => Math.min(133, Math.max(24, proseLines() * 19 + 4));
+                return (
+                  <Show when={visible()}>
+                    <textarea
+                      ref={(el) => segTextRefs.set(segIdx(), el)}
+                      data-draft-input={isLast() ? props.dataAttr : undefined}
+                      class="tp-input composer-prose-seg"
+                      rows={1}
+                      style={`height:${proseH()}px;`}
+                      placeholder={
+                        isLast()
+                          ? "Continue typing… (Enter to send, ``` for another code block)"
+                          : "Add text above code block…"
+                      }
+                      value={textSeg().text}
+                      onPaste={(e) => {
+                        e.stopPropagation();
+                        const files = e.clipboardData?.files;
+                        if (files && files.length > 0) {
+                          e.preventDefault();
+                          handleDroppedOrPickedFiles(files);
+                          return;
+                        }
+                      }}
+                      onInput={(e) => {
+                        const nextTxt = e.currentTarget.value;
+                        const cur = segments().map((s) => ({ ...s })) as ComposerSegment[];
+                        const target = cur[segIdx()];
+                        if (target && target.kind === "text") {
+                          target.text = nextTxt;
+                          updateSegments(cur);
+                        }
+                        syncTriggerFromCaret(nextTxt, e.currentTarget.selectionStart ?? nextTxt.length);
+                      }}
+                      onKeyDown={(e) => {
+                        const ta = e.currentTarget;
+                        const val = ta.value;
+                        const start = ta.selectionStart ?? val.length;
+                        const end = ta.selectionEnd ?? start;
+                        // Trigger another embedded code block with ```lang + Space/Enter/Shift+Enter
+                        if (
+                          (e.key === " " || e.key === "Enter") &&
+                          !e.altKey &&
+                          !e.ctrlKey &&
+                          !e.metaKey &&
+                          start === end
+                        ) {
+                          const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+                          const beforeCaret = val.slice(lineStart, start);
+                          const fenceM = /^\s*```([a-zA-Z0-9_+#.-]*)$/.exec(beforeCaret);
+                          if (fenceM) {
+                            e.preventDefault();
+                            insertCodeBlockInSegment(
+                              segIdx(),
+                              val.slice(0, lineStart),
+                              fenceM[1] || "",
+                              val.slice(start),
+                            );
+                            return;
+                          }
+                        }
+                        // Backspace or ArrowUp at start of prose after a code block enters the code block
+                        if (
+                          segIdx() > 0 &&
+                          !e.shiftKey &&
+                          start === 0 &&
+                          end === 0 &&
+                          (e.key === "Backspace" || e.key === "ArrowUp")
+                        ) {
+                          e.preventDefault();
+                          focusSegmentCode(segIdx() - 1);
+                          return;
+                        }
+                        // ArrowDown at end of prose before a code block enters that code block
+                        if (
+                          !isLast() &&
+                          !e.shiftKey &&
+                          start === val.length &&
+                          end === val.length &&
+                          e.key === "ArrowDown"
+                        ) {
+                          e.preventDefault();
+                          focusSegmentCode(segIdx() + 1, 0);
+                          return;
+                        }
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          recordPromptHistory(props.value);
+                          setHistIdx(-1);
+                          executeOrSubmit();
+                        }
+                      }}
+                    />
+                  </Show>
+                );
+              }}
+            </For>
+          </div>
+        }
+      >
+      <div class="md-composer-stage">
+        <Show when={useLiveMdBackdrop()}>
+          <div ref={backdropRef} class="md-composer-backdrop" aria-hidden="true">
+            <div
+              ref={backdropInnerRef}
+              class="md-composer-backdrop-inner"
+              innerHTML={renderLiveMarkdownHtml(props.value)}
+            />
+          </div>
+        </Show>
+        <textarea
+          ref={taRef}
+          data-draft-input={props.dataAttr}
+          class={`tp-input ${useLiveMdBackdrop() ? "md-live-ta" : ""}`}
+          rows={props.rows ?? 2}
+          placeholder={props.placeholder}
+          value={props.value}
+          onScroll={() => syncBackdropScroll()}
+          onSelect={() => syncBackdropScroll()}
+          onKeyUp={() => syncBackdropScroll()}
+          onPaste={(e) => {
+          e.stopPropagation();
           const files = e.clipboardData?.files;
           if (files && files.length > 0) {
             e.preventDefault();
@@ -1115,6 +1758,10 @@ export function MentionComposer(props: MentionComposerProps) {
             return;
           }
           const pasted = e.clipboardData?.getData("text/plain") ?? "";
+          // Keep pasted Markdown code blocks directly editable inline instead of collapsing into a paste chip
+          if (pasted.includes("```")) {
+            return;
+          }
           const lineCount = pasted.split(/\r?\n/).length;
           if (lineCount >= 12 || pasted.length >= 900) {
             e.preventDefault();
@@ -1134,12 +1781,14 @@ export function MentionComposer(props: MentionComposerProps) {
           setHistIdx(-1);
           props.onValueChange(val);
           syncTriggerFromCaret(val, e.currentTarget.selectionStart ?? val.length);
+          syncBackdropScroll();
         }}
         onClick={(e) => {
           syncTriggerFromCaret(
             e.currentTarget.value,
             e.currentTarget.selectionStart ?? e.currentTarget.value.length,
           );
+          syncBackdropScroll();
         }}
         onBlur={() => {
           setTimeout(() => setTrigger(null), 120);
@@ -1189,6 +1838,170 @@ export function MentionComposer(props: MentionComposerProps) {
             props.onValueChange(nextIdx < 0 ? draftBeforeHist() : hist[nextIdx] ?? "");
             return;
           }
+          // Live Markdown formatting shortcuts: Ctrl/Cmd+B (bold), Ctrl/Cmd+I (italic), Ctrl/Cmd+E (inline code)
+          if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+            const k = e.key.toLowerCase();
+            const wrapTok = k === "b" ? "**" : k === "i" ? "*" : k === "e" ? "`" : "";
+            if (wrapTok && taRef) {
+              e.preventDefault();
+              const start = taRef.selectionStart ?? props.value.length;
+              const end = taRef.selectionEnd ?? start;
+              const selected = props.value.slice(start, end);
+              const nextVal =
+                props.value.slice(0, start) +
+                wrapTok +
+                selected +
+                wrapTok +
+                props.value.slice(end);
+              props.onValueChange(nextVal);
+              requestAnimationFrame(() => {
+                if (!taRef) return;
+                if (selected.length > 0) {
+                  taRef.setSelectionRange(start + wrapTok.length, end + wrapTok.length);
+                } else {
+                  taRef.setSelectionRange(start + wrapTok.length, start + wrapTok.length);
+                }
+              });
+              return;
+            }
+          }
+          // Typing ``` or ```lang + Space/Enter/Shift+Enter converts straight into an inline editable code block (Obsidian / Teams style)
+          if (
+            (e.key === " " || e.key === "Enter") &&
+            !e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            taRef
+          ) {
+            const start = taRef.selectionStart ?? props.value.length;
+            const end = taRef.selectionEnd ?? start;
+            if (start === end) {
+              const lineStart = props.value.lastIndexOf("\n", start - 1) + 1;
+              const beforeCaret = props.value.slice(lineStart, start);
+              const fenceM = /^\s*```([a-zA-Z0-9_+#.-]*)$/.exec(beforeCaret);
+              if (fenceM) {
+                e.preventDefault();
+                insertCodeBlockInSegment(
+                  0,
+                  props.value.slice(0, lineStart),
+                  fenceM[1] || "",
+                  props.value.slice(start),
+                );
+                return;
+              }
+            }
+          }
+          // Auto-indent when starting a Markdown list at column 0 (`- `, `* `, `+ `, `1. `)
+          if (e.key === " " && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && taRef) {
+            const start = taRef.selectionStart ?? props.value.length;
+            const end = taRef.selectionEnd ?? start;
+            if (start === end) {
+              const lineStart = props.value.lastIndexOf("\n", start - 1) + 1;
+              const beforeCaret = props.value.slice(lineStart, start);
+              if (/^(?:[-*+]|\d+\.)$/.test(beforeCaret)) {
+                e.preventDefault();
+                const nextVal =
+                  props.value.slice(0, lineStart) + "  " + beforeCaret + " " + props.value.slice(start);
+                const nextPos = start + 3;
+                props.onValueChange(nextVal);
+                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                return;
+              }
+            }
+          }
+          // Smart Backspace on an empty indented list prefix (`  - ` -> cleared, `    - ` -> `  - `)
+          if (e.key === "Backspace" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && taRef) {
+            const start = taRef.selectionStart ?? props.value.length;
+            const end = taRef.selectionEnd ?? start;
+            if (start === end) {
+              const lineStart = props.value.lastIndexOf("\n", start - 1) + 1;
+              const lineEndRaw = props.value.indexOf("\n", start);
+              const lineEnd = lineEndRaw < 0 ? props.value.length : lineEndRaw;
+              const beforeCaret = props.value.slice(lineStart, start);
+              const afterCaret = props.value.slice(start, lineEnd);
+              const emptyM = /^(\s+)(?:[-*+]|\d+\.)\s$/.exec(beforeCaret);
+              if (emptyM && afterCaret.length === 0) {
+                e.preventDefault();
+                if (emptyM[1].length > 2) {
+                  const reduced = beforeCaret.slice(2);
+                  const nextVal = props.value.slice(0, lineStart) + reduced + props.value.slice(start);
+                  const nextPos = lineStart + reduced.length;
+                  props.onValueChange(nextVal);
+                  requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                } else {
+                  const nextVal = props.value.slice(0, lineStart) + props.value.slice(start);
+                  props.onValueChange(nextVal);
+                  requestAnimationFrame(() => taRef?.setSelectionRange(lineStart, lineStart));
+                }
+                return;
+              }
+            }
+          }
+          // Tab / Shift+Tab indents or outdents Markdown list items by 2 spaces
+          if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey && taRef) {
+            const pos = taRef.selectionStart ?? props.value.length;
+            const lineStart = props.value.lastIndexOf("\n", pos - 1) + 1;
+            const lineEndRaw = props.value.indexOf("\n", pos);
+            const lineEnd = lineEndRaw < 0 ? props.value.length : lineEndRaw;
+            const curLine = props.value.slice(lineStart, lineEnd);
+            if (/^\s*(?:[-*+]|\d+\.)\s/.test(curLine)) {
+              e.preventDefault();
+              if (e.shiftKey) {
+                const strip = curLine.startsWith("  ") ? 2 : curLine.startsWith(" ") || curLine.startsWith("\t") ? 1 : 0;
+                if (strip > 0) {
+                  const nextVal = props.value.slice(0, lineStart) + curLine.slice(strip) + props.value.slice(lineEnd);
+                  const nextPos = Math.max(lineStart, pos - strip);
+                  props.onValueChange(nextVal);
+                  requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                }
+              } else {
+                const nextVal = props.value.slice(0, lineStart) + "  " + curLine + props.value.slice(lineEnd);
+                const nextPos = pos + 2;
+                props.onValueChange(nextVal);
+                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+              }
+              return;
+            }
+          }
+          // Shift+Enter inside a Markdown list (auto-continue bullets / numbered items, or outdent/exit empty bullet).
+          if (e.key === "Enter" && e.shiftKey && taRef) {
+            const pos = taRef.selectionStart ?? props.value.length;
+            const lineStart = props.value.lastIndexOf("\n", pos - 1) + 1;
+            const curLine = props.value.slice(lineStart, pos);
+            const emptyBullet = /^(\s*)(?:[-*+]|\d+\.)\s*$/.exec(curLine);
+            if (emptyBullet) {
+              e.preventDefault();
+              const indent = emptyBullet[1];
+              if (indent.length > 2) {
+                // Outdent empty nested bullet by 2 spaces
+                const reduced = curLine.slice(2);
+                const nextVal = props.value.slice(0, lineStart) + reduced + props.value.slice(pos);
+                const nextPos = lineStart + reduced.length;
+                props.onValueChange(nextVal);
+                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+              } else {
+                // Exit top-level list cleanly
+                const nextVal = props.value.slice(0, lineStart) + props.value.slice(pos);
+                props.onValueChange(nextVal);
+                requestAnimationFrame(() => taRef?.setSelectionRange(lineStart, lineStart));
+              }
+              return;
+            }
+            const bulletM = /^(\s*)([-*+])\s+(.+)$/.exec(curLine);
+            const numM = /^(\s*)(\d+)\.\s+(.+)$/.exec(curLine);
+            if (bulletM || numM) {
+              e.preventDefault();
+              const prefix = bulletM
+                ? `\n${bulletM[1]}${bulletM[2]} `
+                : `\n${numM![1]}${Number(numM![2]) + 1}. `;
+              const nextVal = props.value.slice(0, pos) + prefix + props.value.slice(pos);
+              props.onValueChange(nextVal);
+              requestAnimationFrame(() => {
+                if (taRef) taRef.setSelectionRange(pos + prefix.length, pos + prefix.length);
+              });
+              return;
+            }
+          }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             recordPromptHistory(props.value);
@@ -1196,7 +2009,9 @@ export function MentionComposer(props: MentionComposerProps) {
             executeOrSubmit();
           }
         }}
-      />
+        />
+      </div>
+      </Show>
     </div>
   );
 }

@@ -1725,8 +1725,8 @@
 .conductor-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
+  gap: 6px;
+  padding: 4px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-soft);
   flex: 0 0 auto;

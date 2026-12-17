@@ -428,8 +428,7 @@ export interface ThreadPaneProps {
   onQuoteToPane?: (targetPaneId: string, targetWs: string, text: string) => void;
   workspaces?: string[];
   onMoveToWorkspace?: (targetWs: string) => void;
-  onDragColumnStart?: (e: DragEvent) => void;
-  onDragColumnEnd?: () => void;
+  onPointerDragColumn?: (e: PointerEvent) => void;
   onCollapseColumn?: () => void;
   onMinimizeToDock?: () => void;
   onMinimizeSideChat?: () => void;
@@ -464,7 +463,7 @@ export interface ThreadPaneProps {
     provider: string;
     model: string;
   }) => void;
-  onCompactRun: () => void;
+  onCompactRun: (focus?: string) => void;
   onAutoHandoff?: () => void;
   onExportRun: () => void;
   onHandoffRun: (connectionId: string) => void;
@@ -494,6 +493,17 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerText, setComposerText] = createSignal(loadSavedDraft());
   const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
   const [attachPulse, setAttachPulse] = createSignal(0);
+
+  // Never let unsent tags/images or drafts leak across threads if a ThreadPane updates its run ID
+  createEffect(
+    () => props.detail.run.id,
+    (id, prev) => {
+      if (prev && id !== prev) {
+        setComposerTags([]);
+        setComposerText(loadSavedDraft());
+      }
+    },
+  );
   const [voiceInterim, setVoiceInterim] = createSignal("");
   const [optimisticMsg, setOptimisticMsg] = createSignal<{
     text: string;
@@ -1056,15 +1066,27 @@ export function ThreadPane(props: ThreadPaneProps) {
     () => props.focused && !props.overviewMode,
     (isFocused) => {
       if (!isFocused) return;
-      requestAnimationFrame(() => {
+      const tryFocus = () => {
+        if (document.querySelector(".modal-backdrop")) return;
+        const sel = window.getSelection();
+        if (sel && sel.type === "Range" && sel.toString().length > 0) return;
+        const thisPane = composerWrapRef?.closest(".thread-pane");
         const ae = document.activeElement as HTMLElement | null;
         if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) {
-          return;
+          // Keep focus if user is typing in a modal/menu/sidebar/topbar or another input inside THIS same pane.
+          // If focus is still stuck in a DIFFERENT thread/draft column, transfer it to this focused thread's composer!
+          if (
+            ae.closest(".modal-backdrop, .glass-menu, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud") ||
+            (thisPane && thisPane.contains(ae))
+          ) {
+            return;
+          }
         }
-        if (document.querySelector(".modal-backdrop")) return;
         const ta = composerWrapRef?.querySelector("textarea") as HTMLTextAreaElement | null;
         ta?.focus({ preventScroll: true });
-      });
+      };
+      tryFocus();
+      requestAnimationFrame(tryFocus);
     },
   );
 
@@ -1416,9 +1438,10 @@ export function ThreadPane(props: ThreadPaneProps) {
         return `${prev}${sep}${q.text}`;
       });
       requestAnimationFrame(() => {
-        const ta = document.querySelector(`[data-run-input="${props.detail.run.id}"]`) as HTMLTextAreaElement | null;
+        const ta = (document.querySelector(`[data-draft-input="${props.detail.run.id}"]`) ??
+          composerWrapRef?.querySelector("textarea")) as HTMLTextAreaElement | null;
         if (ta) {
-          ta.focus();
+          ta.focus({ preventScroll: true });
           ta.selectionStart = ta.selectionEnd = ta.value.length;
         }
       });
@@ -1505,13 +1528,38 @@ export function ThreadPane(props: ThreadPaneProps) {
   const contextBudget = createMemo(() => {
     const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
     const mod = (composerModel() || steps()[0]?.model || "").toLowerCase();
+    // T3 Code-aligned effective compaction windows (rather than nominal 1M ceilings)
     const maxCtx =
       prov.includes("gemini") || prov.includes("antigravity") || mod.includes("gemini")
-        ? 1_000_000
-        : prov.includes("claude") || prov.includes("codex") || mod.includes("claude") || mod.includes("gpt-5")
-          ? 200_000
-          : 128_000;
-    const used = threadUsage().inTok;
+        ? 512_000
+        : (prov.includes("claude") || mod.includes("claude")) && mod.includes("1m")
+          ? 400_000
+          : prov.includes("claude") || prov.includes("codex") || mod.includes("claude") || mod.includes("gpt-5") || mod.includes("o3")
+            ? 200_000
+            : 128_000;
+    const r = run();
+    const list = steps();
+    let lastCompactIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].kind === "compact" || list[i].step_id.startsWith("compact_")) {
+        lastCompactIdx = i;
+      }
+    }
+    let activeBytes = 0;
+    const startIdx = lastCompactIdx >= 0 ? lastCompactIdx : 0;
+    for (let i = startIdx; i < list.length; i++) {
+      activeBytes += (list[i].prompt?.length ?? 0) + (list[i].output?.length ?? 0);
+    }
+    const textEst = Math.ceil(activeBytes / 4);
+    // Prefer per-turn context_tokens (reset cleanly on /compact); never sum subagent or cumulative lifetime tokens!
+    let used = 0;
+    if ((r.context_tokens ?? 0) > 0) {
+      used = Math.max(r.context_tokens ?? 0, textEst);
+    } else if (lastCompactIdx >= 0) {
+      used = textEst;
+    } else {
+      used = Math.max(r.input_tokens ?? 0, textEst);
+    }
     const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
     const level: "ok" | "warn" | "err" = pct >= 85 ? "err" : pct >= 70 ? "warn" : "ok";
     return { used, maxCtx, pct, level };
@@ -1715,14 +1763,12 @@ export function ThreadPane(props: ThreadPaneProps) {
         }}
       >
         <div class="tp-header-left">
-          <Show when={!props.overviewMode && !props.zenFocused && props.onDragColumnStart}>
+          <Show when={!props.overviewMode && !props.zenFocused && props.onPointerDragColumn}>
             <span
               class="tp-drag-grip"
-              draggable="true"
-              title="Drag column left or right to reorder"
+              title="Drag to reorder or drop onto a workspace"
               onMouseDown={(e) => e.stopPropagation()}
-              onDragStart={(e) => props.onDragColumnStart?.(e)}
-              onDragEnd={() => props.onDragColumnEnd?.()}
+              onPointerDown={(e) => props.onPointerDragColumn?.(e)}
             >
               ⋮⋮
             </span>
@@ -3294,12 +3340,15 @@ export function ThreadPane(props: ThreadPaneProps) {
             keyed={(s) => s.step_id}
           >
             {(step) => {
+              const isCompact = () =>
+                step().kind === "compact" || step().step_id.startsWith("compact_");
               const isSteer = () => step().step_id.startsWith("steer_");
               const showTurnUserBubble = () =>
-                isSteer() ||
-                (run().workflow_name === "import" &&
-                  step().seq > 1 &&
-                  Boolean(step().prompt?.trim()));
+                !isCompact() &&
+                (isSteer() ||
+                  (run().workflow_name === "import" &&
+                    step().seq > 1 &&
+                    Boolean(step().prompt?.trim())));
               const showStepHead = () =>
                 isWorkflow() ||
                 step().status === "failed" ||
@@ -3336,6 +3385,28 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class="unread-turn-line" />
                     </div>
                   </Show>
+                  <Show
+                    when={!isCompact()}
+                    fallback={
+                      <details class="compact-boundary-card">
+                        <summary class="compact-boundary-summary">
+                          <span class="compact-boundary-line" />
+                          <span class="compact-boundary-pill">
+                            ⚡ {step().title || "Context compacted"} · ~
+                            {Math.max(1, Math.round((step().output?.length || 0) / 4000 * 10) / 10)}k tok ▾
+                          </span>
+                          <span class="compact-boundary-line" />
+                        </summary>
+                        <div class="compact-boundary-body">
+                          <RichText
+                            text={step().output}
+                            onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln)}
+                            onPreviewImage={(url, alt) => props.onPreviewImage?.(url, alt)}
+                          />
+                        </div>
+                      </details>
+                    }
+                  >
                   <Show when={showTurnUserBubble()}>
                     <UserMessageBubble
                       raw={step().prompt}
@@ -3797,6 +3868,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       }
                     />
                   </Show>
+                  </Show>
                 </div>
               );
             }}
@@ -3964,7 +4036,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             <div class="subagents-section">
               <Show when={currentSubagents().length > 0}>
                 <div class="subagents-label">
-                  <IconSparkles size={11} />
+                  <IconSparkles size={10} />
                   <span>
                     Subagents ({currentSubagents().length})
                   </span>
@@ -3973,6 +4045,22 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class="subagent-live-dot" />
                       {currentSubagents().filter((s) => s.run.status === "running").length} live
                     </span>
+                  </Show>
+                  <Show when={earlierSubagents().length > 0}>
+                    <button
+                      type="button"
+                      class="subagents-earlier-toggle inline"
+                      onClick={() => setShowEarlierSubagents((v) => !v)}
+                    >
+                      <span>
+                        {showEarlierSubagents()
+                          ? `Hide ${earlierSubagents().length} earlier`
+                          : `+${earlierSubagents().length} earlier`}
+                      </span>
+                      <span class="subagents-earlier-chev">
+                        {showEarlierSubagents() ? "▾" : "▸"}
+                      </span>
+                    </button>
                   </Show>
                 </div>
                 <For each={currentSubagents()} keyed={(s) => s.run.id}>
@@ -3988,7 +4076,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   )}
                 </For>
               </Show>
-              <Show when={earlierSubagents().length > 0}>
+              <Show when={earlierSubagents().length > 0 && currentSubagents().length === 0}>
                 <button
                   type="button"
                   class="subagents-earlier-toggle"
@@ -4004,20 +4092,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                     {showEarlierSubagents() ? "▾" : "▸"}
                   </span>
                 </button>
-                <Show when={showEarlierSubagents()}>
-                  <For each={earlierSubagents()} keyed={(s) => s.run.id}>
-                    {(sub) => (
-                      <SubagentCard
-                        subagent={sub()}
-                        nowMs={props.nowMs}
-                        onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
-                        onCancel={(id) => props.onCancelSubagent(id)}
-                        onSteer={props.onSteerSubagent}
-                        onPromote={props.onPromoteWorker}
-                      />
-                    )}
-                  </For>
-                </Show>
+              </Show>
+              <Show when={earlierSubagents().length > 0 && showEarlierSubagents()}>
+                <For each={earlierSubagents()} keyed={(s) => s.run.id}>
+                  {(sub) => (
+                    <SubagentCard
+                      subagent={sub()}
+                      nowMs={props.nowMs}
+                      onOpenColumn={(id) => props.onOpenSubagentColumn(id)}
+                      onCancel={(id) => props.onCancelSubagent(id)}
+                      onSteer={props.onSteerSubagent}
+                      onPromote={props.onPromoteWorker}
+                    />
+                  )}
+                </For>
               </Show>
             </div>
           </Show>
@@ -4230,6 +4318,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           >
             <MentionComposer
               dir={run().cwd || "."}
+              dataAttr={run().id}
               rows={1}
               placeholder={
                 run().external_ref?.startsWith("t3code:")
@@ -4267,7 +4356,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   return;
                 }
                 if (cmd === "compact") {
-                  props.onCompactRun();
+                  props.onCompactRun(arg.trim());
                   return;
                 }
                 if (cmd === "loop") {
@@ -4498,7 +4587,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <Show when={threadUsage().totalTok > 0}>
                         <div class="usage-bar-row">
                           <div class="usage-bar-top">
-                            <span>Context budget (~{fmtTok(contextBudget().maxCtx)})</span>
+                            <span>
+                              Context ({fmtTok(contextBudget().used)} / {fmtTok(contextBudget().maxCtx)})
+                            </span>
                             <span class={`usage-bar-num ctx-txt-${contextBudget().level}`}>
                               {contextBudget().pct}%
                             </span>

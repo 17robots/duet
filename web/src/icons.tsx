@@ -257,6 +257,55 @@ export function IconLink(p: IconProps) {
   );
 }
 
+export function IconPlay(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <polygon points="4.75,3 13,8 4.75,13" />
+    </svg>
+  );
+}
+
+export function IconWrapText(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M2.5 4h11M2.5 8h8.25a2.25 2.25 0 010 4.5H8.5M10 10.75L8.25 12.5 10 14.25M2.5 12h3.25" />
+    </svg>
+  );
+}
+
+export function IconEye(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M1.75 8s2.4-4.25 6.25-4.25S14.25 8 14.25 8s-2.4 4.25-6.25 4.25S1.75 8 1.75 8Z" />
+      <circle cx="8" cy="8" r="1.75" />
+    </svg>
+  );
+}
+
+export function IconCode(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M5.5 4.75L2.25 8l3.25 3.25M10.5 4.75L13.75 8l-3.25 3.25M9 3.25l-2 9.5" />
+    </svg>
+  );
+}
+
+export function IconChevronsUpDown(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M5 6.25L8 3.25l3 3M5 9.75L8 12.75l3-3" />
+    </svg>
+  );
+}
+
+export function IconChevronsDownUp(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M5 3.75L8 6.75l3-3M5 12.25L8 9.25l3 3" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

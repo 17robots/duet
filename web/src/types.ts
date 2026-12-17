@@ -80,6 +80,7 @@ export interface RunRecord {
   external_ref?: string;
   verify_loop_max?: number;
   verify_loop_cmd?: string;
+  context_tokens?: number;
 }
 
 export function importSourceLabel(externalRef?: string, workflowName?: string): string {
@@ -578,6 +579,9 @@ export interface AppSettings {
   provider_permissions_json?: string;
   daily_budget_usd?: string;
   thread_budget_usd?: string;
+  auto_compact_enabled?: boolean;
+  auto_compact_pct?: number;
+  auto_compact_idle?: boolean;
 }
 
 export type PermissionPolicy = "read_only" | "ask" | "accept_edits" | "full_auto";
@@ -648,7 +652,11 @@ export interface SettleAllResponse {
 export interface CompactRunResponse {
   ok: boolean;
   run_id: string;
+  step_id?: string;
   summary: string;
+  compacted_turns?: number;
+  estimated_tokens?: number;
+  ai_summarized?: boolean;
 }
 
 export interface RunSearchHit {

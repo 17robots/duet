@@ -411,6 +411,20 @@ export function App() {
   );
   const [stripDragColId, setStripDragColId] = createSignal<string | null>(null);
   const [stripDropTargetId, setStripDropTargetId] = createSignal<string | null>(null);
+  const [railDropWs, setRailDropWs] = createSignal("");
+  const [vtabsDragRunId, setVtabsDragRunId] = createSignal("");
+  const [vtabsDropWs, setVtabsDropWs] = createSignal("");
+  const [vtabsDropRunId, setVtabsDropRunId] = createSignal("");
+  const [vtabsDragWs, setVtabsDragWs] = createSignal("");
+  const [vtabsDropWsPos, setVtabsDropWsPos] = createSignal<{ ws: string; pos: "before" | "after" } | null>(null);
+  const [pointerDrag, setPointerDrag] = createSignal<{
+    kind: "ov-col" | "ov-ws" | "strip-col" | "vtab-run" | "vtabs-ws";
+    label: string;
+    fromWs: string;
+    targetLabel: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [draftProjMenuId, setDraftProjMenuId] = createSignal<string | null>(null);
 
   // Cross-device sync with /api/sync/state (shared between Desktop and Duet Mobile)
@@ -773,6 +787,7 @@ export function App() {
           noteViewedRun(activeId);
         }
         glideToColumn(target.id, true);
+        focusColumnComposer(target.id, entry.ws);
       }
     } finally {
       navWalking = false;
@@ -990,10 +1005,80 @@ export function App() {
   const ovStripRefs = new Map<string, HTMLDivElement>();
   const ovSlotRefs = new Map<string, HTMLDivElement>();
   let ovContainerRef: HTMLDivElement | undefined;
+  let stripShellRef: HTMLDivElement | undefined;
   const stripRefs = new Map<string, HTMLDivElement>();
   const getActiveStrip = () => stripRefs.get(activeWorkspace());
   let glideSeq = 0;
   let stripScrollRaf: number | null = null;
+  let stripScrollSettleTimer: number | null = null;
+  let ignoreStripScrollUntil = 0;
+  let widthGlideTimer: number | null = null;
+  let resizeGlideTimer: number | null = null;
+  let focusComposerSeq = 0;
+
+  const syncStripInnerWidth = () => {
+    const shell = stripShellRef;
+    const strip = getActiveStrip();
+    if (!shell || !strip || !strip.isConnected) return;
+    const cs = getComputedStyle(strip);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const innerW = Math.max(320, Math.floor(strip.clientWidth - padX));
+    if (innerW > 0) {
+      shell.style.setProperty("--strip-inner-w", `${innerW}px`);
+    }
+  };
+
+  const blurStaleColumnInput = (targetColId: string) => {
+    const ae = document.activeElement as HTMLElement | null;
+    if (!ae || ae === document.body) return;
+    const aeCol = ae.closest(".niri-col, .niri-col-warm");
+    if (!aeCol) return;
+    const targetEl = colElementRefs.get(targetColId);
+    if (targetEl && aeCol === targetEl) return;
+    ae.blur();
+  };
+
+  const focusColumnComposer = (colId: string, ws = activeWorkspace()) => {
+    if (!colId || ws !== activeWorkspace() || overviewMode()) return;
+    blurStaleColumnInput(colId);
+    const seq = ++focusComposerSeq;
+    const tryFocus = (attempt = 0) => {
+      if (seq !== focusComposerSeq) return;
+      if (ws !== activeWorkspace() || overviewMode()) return;
+      if (focusedColId() !== colId) return;
+      if (document.querySelector(".modal-backdrop")) return;
+      const ae = document.activeElement as HTMLElement | null;
+      if (ae?.closest(".modal-backdrop, .glass-menu, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud")) {
+        return;
+      }
+      const rootEl = zenFocusMode()
+        ? (document.querySelector(".zen-column") as HTMLElement | null)
+        : (colElementRefs.get(colId) ?? null);
+      if (!rootEl || !rootEl.isConnected) {
+        if (attempt < 8) requestAnimationFrame(() => tryFocus(attempt + 1));
+        return;
+      }
+      // If user is already focused inside another editable control in THIS SAME column (e.g. find/rename), keep it.
+      if (
+        ae &&
+        rootEl.contains(ae) &&
+        (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)
+      ) {
+        return;
+      }
+      const ta = (rootEl.querySelector(".niri-pane-slot.pane-focused textarea.tp-input") ??
+        rootEl.querySelector(".niri-pane-slot:not(.tab-hidden) textarea.tp-input") ??
+        rootEl.querySelector("textarea.tp-input") ??
+        rootEl.querySelector(".niri-pane-slot.pane-focused .xterm-helper-textarea")) as HTMLElement | null;
+      if (ta) {
+        ta.focus({ preventScroll: true });
+        return;
+      }
+      if (attempt < 8) requestAnimationFrame(() => tryFocus(attempt + 1));
+    };
+    tryFocus(0);
+    requestAnimationFrame(() => tryFocus(1));
+  };
 
   const scrollOvStrip = (ws: string, direction: -1 | 1) => {
     const el = ovStripRefs.get(ws);
@@ -1064,10 +1149,14 @@ export function App() {
 
   const animateStripScroll = (container: HTMLElement, targetLeft: number, instant = false) => {
     const reduced = appearance().motion === "reduced";
+    ignoreStripScrollUntil = performance.now() + (instant || reduced ? 100 : 320);
     springScrollTo(container, "left", targetLeft, {
       instant: instant || reduced,
       omega: 34,
-      onComplete: () => scheduleStripHydrate(),
+      onComplete: () => {
+        ignoreStripScrollUntil = performance.now() + 100;
+        scheduleStripHydrate();
+      },
     });
   };
 
@@ -1506,39 +1595,57 @@ export function App() {
         if (attempt < 20) requestAnimationFrame(() => runGlide(attempt + 1));
         return;
       }
+      syncStripInnerWidth();
       const mode = appearance().centerFocused;
+      const cs = getComputedStyle(container);
+      const padL = parseFloat(cs.paddingLeft) || 8;
+      const padR = parseFloat(cs.paddingRight) || 8;
       const cRect = container.getBoundingClientRect();
       const eRect = el.getBoundingClientRect();
       const relLeft = eRect.left - cRect.left + container.scrollLeft;
       const colW = eRect.width;
       const viewW = container.clientWidth;
-      const pad = 16;
       const visLeft = container.scrollLeft;
       const visRight = visLeft + viewW;
 
+      // Clamp auto-glide right edge to the last real column (excluding .niri-tail-group)
+      // so two 50% columns stay flush edge-to-edge across the full window instead of clipping left.
+      const cols = activeColumns();
+      const colObj = cols.find((c) => c.id === colId);
+      const lastCol = cols[cols.length - 1];
+      const lastEl = lastCol ? colElementRefs.get(lastCol.id) : undefined;
+      let maxColScroll = Math.max(0, container.scrollWidth - viewW);
+      if (lastEl && lastEl.isConnected && container.contains(lastEl)) {
+        const lastRect = lastEl.getBoundingClientRect();
+        const lastRight = lastRect.right - cRect.left + container.scrollLeft;
+        maxColScroll = Math.max(0, Math.round(lastRight + padR - viewW));
+      }
+
+      const clampLeft = (v: number) => Math.max(0, Math.min(maxColScroll, Math.round(v)));
+      const centeredLeft = clampLeft(relLeft - (viewW - colW) / 2);
+      const isFullCol = colObj?.width === "full" || colW >= viewW - padL - padR - 4;
+      const isHalfCol = colObj?.width === "half";
+
       let targetLeft: number | null = null;
-      if (colW >= viewW - pad * 2) {
-        // Full-width columns always snap flush & centered into the viewport
-        targetLeft = relLeft - (viewW - colW) / 2;
+      if (isFullCol) {
+        // 100% columns always snap flush & centered into the viewport
+        targetLeft = centeredLeft;
       } else if (mode === "always" || instant) {
-        targetLeft = relLeft - (viewW - colW) / 2;
+        // Prioritize centering focused columns (especially 50% / 100%)
+        targetLeft = centeredLeft;
       } else if (mode === "on-overflow") {
         const fits = relLeft >= visLeft + 4 && relLeft + colW <= visRight - 4;
-        if (!fits) {
-          if (relLeft < visLeft + pad) {
-            targetLeft = relLeft - pad;
-          } else {
-            targetLeft = relLeft + colW - viewW + pad;
-          }
+        if (!fits || isHalfCol) {
+          targetLeft = centeredLeft;
         }
       } else {
         // "never": only scroll minimally when column clips out of view
         const fits = relLeft >= visLeft && relLeft + colW <= visRight;
         if (!fits) {
           if (relLeft < visLeft) {
-            targetLeft = relLeft - pad;
+            targetLeft = clampLeft(relLeft - padL);
           } else {
-            targetLeft = relLeft + colW - viewW + pad;
+            targetLeft = clampLeft(relLeft + colW - viewW + padR);
           }
         }
       }
@@ -1557,6 +1664,66 @@ export function App() {
       runGlide(0);
     }
   };
+
+  // Re-center after a column width preset changes (accounts for the 155ms CSS width transition)
+  const glideAfterWidthChange = (colId: string) => {
+    glideToColumn(colId);
+    if (widthGlideTimer !== null) window.clearTimeout(widthGlideTimer);
+    widthGlideTimer = window.setTimeout(() => {
+      widthGlideTimer = null;
+      if (focusedColId() === colId && !overviewMode() && !zenFocusMode()) {
+        glideToColumn(colId);
+      }
+    }, 180);
+  };
+
+  // Measure the strip's exact inner width so 50% (2 cols) and 100% (1 col) fill the full window cleanly
+  // across WebKitGTK and Chromium regardless of sidebar/rail/gap toggles.
+  createEffect(
+    () => [
+      activeWorkspace(),
+      appearance().columnGaps,
+      railHidden(),
+      vtabsPinned(),
+      settledDrawerOpen(),
+      overviewMode(),
+      zenFocusMode(),
+      activeColumns().length,
+    ] as const,
+    () => {
+      if (overviewMode() || zenFocusMode()) return;
+      requestAnimationFrame(() => syncStripInnerWidth());
+    },
+  );
+
+  createEffect(
+    () => !overviewMode() && !zenFocusMode(),
+    (active) => {
+      if (!active || typeof ResizeObserver === "undefined") return;
+      const shell = stripShellRef;
+      if (!shell) return;
+      syncStripInnerWidth();
+      const ro = new ResizeObserver(() => {
+        syncStripInnerWidth();
+        if (resizeGlideTimer !== null) window.clearTimeout(resizeGlideTimer);
+        resizeGlideTimer = window.setTimeout(() => {
+          resizeGlideTimer = null;
+          const cur = focusedColId();
+          if (cur && !overviewMode() && !zenFocusMode()) {
+            glideToColumn(cur, true);
+          }
+        }, 70);
+      });
+      ro.observe(shell);
+      return () => {
+        ro.disconnect();
+        if (resizeGlideTimer !== null) {
+          window.clearTimeout(resizeGlideTimer);
+          resizeGlideTimer = null;
+        }
+      };
+    },
+  );
 
   // Auto-scroll Overview to the active workspace row & focused card when opening Overview,
   // and immediately snap + zoom-dive the kept-mounted Niri strip back to the chosen column on exit.
@@ -1608,6 +1775,7 @@ export function App() {
     setZenFocusMode(false);
     setOverviewMode(false);
     glideToColumn(targetColId, true);
+    focusColumnComposer(targetColId, targetWs);
   };
 
   const enterLiveHome = () => {
@@ -1616,6 +1784,7 @@ export function App() {
     if (firstLive) {
       setFocusedColByWs((prev) => ({ ...prev, [HOME_WS]: firstLive.id }));
       glideToColumn(firstLive.id, true);
+      focusColumnComposer(firstLive.id, HOME_WS);
     }
   };
 
@@ -1631,7 +1800,12 @@ export function App() {
     }
   };
 
-  const focusColumn = (colId: string, ws = activeWorkspace(), forceGlide = false) => {
+  const focusColumn = (
+    colId: string,
+    ws = activeWorkspace(),
+    forceGlide = false,
+    focusInput = true,
+  ) => {
     const alreadyFocused = focusedColByWs()[ws] === colId;
     if (!alreadyFocused) {
       setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
@@ -1648,6 +1822,13 @@ export function App() {
       }
     }
     recordNavVisit(ws, colId);
+    if (ws === activeWorkspace() && !overviewMode()) {
+      if (focusInput) {
+        focusColumnComposer(colId, ws);
+      } else {
+        blurStaleColumnInput(colId);
+      }
+    }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
         glideToColumn(colId);
@@ -1657,9 +1838,15 @@ export function App() {
     }
   };
 
-  const focusPane = (colId: string, paneIdx: number, ws = activeWorkspace(), forceGlide = false) => {
+  const focusPane = (
+    colId: string,
+    paneIdx: number,
+    ws = activeWorkspace(),
+    forceGlide = false,
+    focusInput = true,
+  ) => {
     if (colId.startsWith("live-")) {
-      focusColumn(colId, ws, forceGlide);
+      focusColumn(colId, ws, forceGlide, focusInput);
       return;
     }
     const alreadyFocused = ws === activeWorkspace() && focusedColByWs()[ws] === colId;
@@ -1681,6 +1868,13 @@ export function App() {
       noteViewedRun(targetRunId);
     }
     recordNavVisit(ws, colId);
+    if (ws === activeWorkspace() && !overviewMode()) {
+      if (focusInput) {
+        focusColumnComposer(colId, ws);
+      } else {
+        blurStaleColumnInput(colId);
+      }
+    }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
         glideToColumn(colId);
@@ -1728,6 +1922,7 @@ export function App() {
     setZenFocusMode(false);
     if (targetColId) {
       glideToColumn(targetColId, true);
+      focusColumnComposer(targetColId, ws);
     }
   };
 
@@ -2084,7 +2279,8 @@ export function App() {
             cur.run.error === incoming.run.error &&
             cur.run.rate_limit_msg === incoming.run.rate_limit_msg &&
             cur.run.resume_at === incoming.run.resume_at &&
-            cur.run.workspace === incoming.run.workspace;
+            cur.run.workspace === incoming.run.workspace &&
+            cur.run.cwd === incoming.run.cwd;
 
           if (runSame && !stepsChanged && !evsChanged && !childrenChanged && !promptsChanged) {
             return prev;
@@ -5335,8 +5531,11 @@ export function App() {
     setActiveWorkspace(targetWs);
     if (overviewMode()) {
       scrollOvToTarget(targetWs, targetColId);
-    } else if (cols.length > 0 && !zenFocusMode() && targetColId && !wasWarm) {
-      glideToColumn(targetColId, true);
+    } else if (cols.length > 0 && targetColId) {
+      if (!zenFocusMode() && !wasWarm) {
+        glideToColumn(targetColId, true);
+      }
+      focusColumnComposer(targetColId, targetWs);
     }
   };
 
@@ -5567,7 +5766,7 @@ export function App() {
       const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: cur === "full" ? "half" : "full" }));
-      glideToColumn(colId);
+      glideAfterWidthChange(colId);
       return;
     }
     const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId);
@@ -5723,7 +5922,7 @@ export function App() {
       const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: nextWidthFromPresets(cur, presets) }));
-      glideToColumn(colId);
+      glideAfterWidthChange(colId);
       return;
     }
     setColumnsByWs((prev) => ({
@@ -5735,7 +5934,7 @@ export function App() {
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
-      glideToColumn(colId);
+      glideAfterWidthChange(colId);
     }
   };
 
@@ -5743,7 +5942,7 @@ export function App() {
     if (colId.startsWith("live-")) {
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: width }));
-      glideToColumn(colId);
+      glideAfterWidthChange(colId);
       return;
     }
     setColumnsByWs((prev) => ({
@@ -5753,7 +5952,7 @@ export function App() {
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
-      glideToColumn(colId);
+      glideAfterWidthChange(colId);
     }
   };
 
@@ -5779,7 +5978,7 @@ export function App() {
       return next;
     });
     const cur = focusedColId();
-    if (cur) glideToColumn(cur);
+    if (cur) glideAfterWidthChange(cur);
   };
 
   const applyWidthToOpenTools = (width: ColumnWidthPreset) => {
@@ -5795,7 +5994,7 @@ export function App() {
       return next;
     });
     const cur = focusedColId();
-    if (cur) glideToColumn(cur);
+    if (cur) glideAfterWidthChange(cur);
   };
 
   const applyWorkspaceColumnsWidth = (width: ColumnWidthPreset, ws = activeWorkspace()) => {
@@ -5804,7 +6003,7 @@ export function App() {
       [ws]: (prev[ws] ?? []).map((c) => ({ ...c, width, customWidthPx: undefined })),
     }));
     const cur = focusedColId();
-    if (cur) glideToColumn(cur);
+    if (cur) glideAfterWidthChange(cur);
   };
 
   const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
@@ -5817,22 +6016,169 @@ export function App() {
       list.splice(target, 0, item);
       return { ...prev, [ws]: list };
     });
+    setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
       glideToColumn(colId);
+      focusColumnComposer(colId, ws);
     }
   };
 
-  const dropColumnInto = (targetWs: string, beforeColId?: string) => {
-    const drag = dragging();
+  const resolveTargetWorkspaceCwd = (targetWs: string): string => {
+    if (targetWs === HOME_WS) return ".";
+    const dir = (workspaceDirs()[targetWs] ?? "").trim();
+    return dir && dir !== "." ? dir : "";
+  };
+
+  const syncMovedRunWorkspace = (runId: string, targetWs: string) => {
+    if (!runId || isVirtualPaneId(runId)) return;
+    const targetCwd = resolveTargetWorkspaceCwd(targetWs);
+    void api.moveWorkspace(runId, targetWs, targetCwd).catch(() => {});
+    setRuns((prev) =>
+      prev.map((r) => {
+        if (r.id !== runId) return r;
+        const nextCwd = targetCwd || r.cwd;
+        const cwdChanged = Boolean(targetCwd) && r.cwd !== targetCwd;
+        return {
+          ...r,
+          workspace: targetWs,
+          cwd: nextCwd,
+          session_id: cwdChanged ? "" : r.session_id,
+        };
+      }),
+    );
+    setDetailsMap((prev) => {
+      const cur = prev[runId];
+      if (!cur) return prev;
+      const nextCwd = targetCwd || cur.run.cwd;
+      const cwdChanged = Boolean(targetCwd) && cur.run.cwd !== targetCwd;
+      return {
+        ...prev,
+        [runId]: {
+          ...cur,
+          run: {
+            ...cur.run,
+            workspace: targetWs,
+            cwd: nextCwd,
+            session_id: cwdChanged ? "" : cur.run.session_id,
+          },
+        },
+      };
+    });
+  };
+
+  const retargetDraftPanesForWorkspace = (runIds: string[], targetWs: string) => {
+    const draftIds = runIds.filter((id) => id.startsWith("draft-"));
+    if (draftIds.length === 0) return;
+    const nextDir = workspaceDirOf(targetWs);
+    setDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const did of draftIds) {
+        const d = next[did];
+        if (!d) continue;
+        changed = true;
+        next[did] = {
+          ...d,
+          cwd: nextDir,
+          useWorktree: targetWs === HOME_WS ? false : d.useWorktree,
+        };
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const dropColumnInto = (
+    targetWs: string,
+    beforeColId?: string,
+    overrideDrag?: { colId: string; fromWs: string } | null,
+    switchToTarget = true,
+  ) => {
+    const drag = overrideDrag ?? dragging();
     setDragging(null);
     setDropTargetWs("");
     setDropTargetCol("");
+    setRailDropWs("");
     if (!drag) return;
     if (drag.fromWs === targetWs && beforeColId === drag.colId) return;
 
     ensureWorkspaceRegistered(targetWs);
+
+    // Live mirror cards on ⌂ Home (`live-<runId>`) represent active runs from other workspaces.
+    if (drag.colId.startsWith("live-")) {
+      const liveRunId = drag.colId.slice(5);
+      if (!liveRunId) return;
+      const liveRec = runsById().get(liveRunId) ?? detailsMap()[liveRunId]?.run;
+      const realFromWs = (liveRec?.workspace || "main").trim() || "main";
+      if (realFromWs === targetWs && !beforeColId) return;
+      let dstColId = "";
+      setColumnsByWs((prev) => {
+        const next: Record<string, NiriColumn[]> = { ...prev };
+        let movedItem: NiriColumn | null = null;
+        if (realFromWs !== targetWs) {
+          const srcList = [...(next[realFromWs] ?? [])];
+          const nextSrc: NiriColumn[] = [];
+          for (const c of srcList) {
+            if (c.runIds.includes(liveRunId)) {
+              if (c.runIds.length === 1) {
+                movedItem = c;
+              } else {
+                const rem = c.runIds.filter((id) => id !== liveRunId);
+                nextSrc.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+                movedItem = { id: makeColId(), runIds: [liveRunId], activePane: 0, width: c.width };
+              }
+            } else {
+              nextSrc.push(c);
+            }
+          }
+          next[realFromWs] = nextSrc;
+        }
+        const dstList = [...(next[targetWs] ?? [])];
+        const existingIdx = dstList.findIndex((c) => c.runIds.includes(liveRunId));
+        if (existingIdx >= 0) {
+          const [existing] = dstList.splice(existingIdx, 1);
+          movedItem = existing;
+        }
+        if (!movedItem) {
+          movedItem = {
+            id: makeColId(),
+            runIds: [liveRunId],
+            activePane: 0,
+            width: appearance().defaultChatWidth,
+          };
+        }
+        dstColId = movedItem.id;
+        if (beforeColId) {
+          const dstIdx = dstList.findIndex((c) => c.id === beforeColId);
+          if (dstIdx >= 0) dstList.splice(dstIdx, 0, movedItem);
+          else dstList.push(movedItem);
+        } else {
+          dstList.push(movedItem);
+        }
+        next[targetWs] = dstList;
+        return next;
+      });
+      if (realFromWs !== targetWs) {
+        syncMovedRunWorkspace(liveRunId, targetWs);
+        const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+        showToast(
+          `Moved thread to ${label}`,
+          switchToTarget
+            ? undefined
+            : {
+                undoLabel: "Open",
+                onUndo: () => goToWorkspace(targetWs),
+              },
+        );
+      }
+      if (switchToTarget) {
+        setActiveWorkspace(targetWs);
+        if (dstColId) setFocusedColByWs((prev) => ({ ...prev, [targetWs]: dstColId }));
+      }
+      return;
+    }
+
     let movedCol: NiriColumn | null = null;
     setColumnsByWs((prev) => {
       const next: Record<string, NiriColumn[]> = { ...prev };
@@ -5859,12 +6205,25 @@ export function App() {
       const col = movedCol as NiriColumn;
       for (const rid of col.runIds) {
         if (!isVirtualPaneId(rid)) {
-          void api.moveWorkspace(rid, targetWs).catch(() => {});
+          syncMovedRunWorkspace(rid, targetWs);
         }
       }
+      retargetDraftPanesForWorkspace(col.runIds, targetWs);
+      const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
+      showToast(
+        `Moved column to ${label}`,
+        switchToTarget
+          ? undefined
+          : {
+              undoLabel: "Open",
+              onUndo: () => goToWorkspace(targetWs),
+            },
+      );
     }
-    setActiveWorkspace(targetWs);
-    setFocusedColByWs((prev) => ({ ...prev, [targetWs]: drag.colId }));
+    if (switchToTarget) {
+      setActiveWorkspace(targetWs);
+      setFocusedColByWs((prev) => ({ ...prev, [targetWs]: drag.colId }));
+    }
   };
 
   const consumeRightColumn = (colId: string, ws = activeWorkspace()) => {
@@ -5942,21 +6301,20 @@ export function App() {
     fromWs: string,
     targetWs: string,
   ) => {
-    if (fromWs === targetWs) return;
+    const rec = runsById().get(runId) ?? detailsMap()[runId]?.run;
+    const effFromWs = (fromWs || rec?.workspace || "main").trim() || "main";
+    if (effFromWs === targetWs) return;
     ensureWorkspaceRegistered(targetWs);
-    void api.moveWorkspace(runId, targetWs).catch(() => {});
-    setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, workspace: targetWs } : r)));
-    setDetailsMap((prev) => {
-      const cur = prev[runId];
-      if (!cur) return prev;
-      return { ...prev, [runId]: { ...cur, run: { ...cur.run, workspace: targetWs } } };
-    });
+    syncMovedRunWorkspace(runId, targetWs);
     let movedWidth: ColumnWidthPreset = appearance().defaultChatWidth;
     setColumnsByWs((prev) => {
-      const src = [...(prev[fromWs] ?? [])];
+      const src = [...(prev[effFromWs] ?? [])];
+      let foundInSrc = false;
       const nextSrc: NiriColumn[] = [];
       for (const c of src) {
-        if (c.id === colId && c.runIds.includes(runId)) {
+        const matchCol = colId ? c.id === colId && c.runIds.includes(runId) : c.runIds.includes(runId);
+        if (matchCol) {
+          foundInSrc = true;
           movedWidth = c.width;
           const rem = c.runIds.filter((id) => id !== runId);
           if (rem.length > 0) {
@@ -5966,11 +6324,12 @@ export function App() {
           nextSrc.push(c);
         }
       }
+      if (!foundInSrc) return prev;
       const dst = [...(prev[targetWs] ?? [])];
       if (!dst.some((c) => c.runIds.includes(runId))) {
         dst.push({ id: makeColId(), runIds: [runId], activePane: 0, width: movedWidth });
       }
-      return { ...prev, [fromWs]: nextSrc, [targetWs]: dst };
+      return { ...prev, [effFromWs]: nextSrc, [targetWs]: dst };
     });
     const label = targetWs === HOME_WS ? "⌂ Home" : `/${targetWs}`;
     showToast(`Moved thread to ${label}`, {
@@ -6035,6 +6394,340 @@ export function App() {
       return { ...prev, [ws]: list };
     });
     focusColumn(fromColId, ws);
+  };
+
+  // Unified Pointer-Event Drag-and-Drop (100% reliable on Linux Wayland + WebKitGTK where HTML5 DnD fails)
+  const columnDragLabel = (colId: string, ws: string): string => {
+    const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId) ??
+      columnsForWorkspace(ws).find((c) => c.id === colId);
+    const activeId = col ? col.runIds[col.activePane] ?? col.runIds[0] : "";
+    if (!activeId) return "Column";
+    return paneSummary(activeId).label || "Thread";
+  };
+
+  const startDesktopPointerDrag = (
+    e: PointerEvent,
+    spec:
+      | { kind: "ov-col"; colId: string; fromWs: string; label?: string }
+      | { kind: "ov-ws"; fromWs: string; label?: string }
+      | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean }
+      | { kind: "vtab-run"; runId: string; fromWs: string; label: string }
+      | { kind: "vtabs-ws"; fromWs: string; label?: string },
+  ) => {
+    if (e.button !== 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const threshold = spec.kind === "ov-ws" || spec.kind === "vtabs-ws" || (spec.kind === "strip-col" && spec.immediate) ? 3 : 6;
+    let activated = false;
+    let finished = false;
+    let autoScrollRaf: number | null = null;
+    let lastClientX = startX;
+    let lastClientY = startY;
+
+    const label =
+      spec.label ||
+      (spec.kind === "ov-col" || spec.kind === "strip-col"
+        ? columnDragLabel(spec.colId, spec.fromWs)
+        : spec.fromWs === HOME_WS
+          ? "⌂ Home"
+          : `/${spec.fromWs}`);
+
+    const findEl = (els: Element[], attr: string): Element | null => {
+      for (const el of els) {
+        const hit = el.closest?.(`[${attr}]`);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const clearAllDragIndicators = () => {
+      setPointerDrag(null);
+      setDragging(null);
+      setDraggingWs(null);
+      setDropTargetWs("");
+      setDropTargetCol("");
+      setDropWsTarget(null);
+      setStripDragColId(null);
+      setStripDropTargetId(null);
+      setRailDropWs("");
+      setVtabsDragRunId("");
+      setVtabsDropWs("");
+      setVtabsDropRunId("");
+      setVtabsDragWs("");
+      setVtabsDropWsPos(null);
+      document.body.classList.remove("is-pointer-dragging");
+    };
+
+    const evaluateHit = (cx: number, cy: number) => {
+      const els = document.elementsFromPoint(cx, cy);
+      let targetLabel = "";
+
+      if (spec.kind === "ov-col") {
+        const colEl = findEl(els, "data-ov-drop-col");
+        const wsEl = findEl(els, "data-ov-drop-ws");
+        const colId = colEl?.getAttribute("data-ov-drop-col") || "";
+        const colWs = colEl?.getAttribute("data-ov-drop-col-ws") || "";
+        const wsName = colWs || wsEl?.getAttribute("data-ov-drop-ws") || "";
+        const validCol = colId && colId !== spec.colId ? colId : "";
+        setDropTargetWs(wsName);
+        setDropTargetCol(validCol);
+        if (wsName && wsName !== spec.fromWs) {
+          targetLabel = wsName === HOME_WS ? "→ ⌂ Home" : `→ /${wsName}`;
+        } else if (validCol) {
+          targetLabel = "Reorder";
+        }
+        return { wsName, validCol, targetLabel };
+      }
+
+      if (spec.kind === "ov-ws") {
+        const wsEl = findEl(els, "data-ov-drop-ws");
+        const wsName = wsEl?.getAttribute("data-ov-drop-ws") || "";
+        if (wsEl && wsName && wsName !== spec.fromWs) {
+          const rect = wsEl.getBoundingClientRect();
+          const pos: "before" | "after" =
+            wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
+          setDropWsTarget({ ws: wsName, pos });
+          targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "⌂ Home" : `/${wsName}`}`;
+          return { wsName, pos, targetLabel };
+        }
+        setDropWsTarget(null);
+        return { wsName: "", pos: "after" as const, targetLabel };
+      }
+
+      if (spec.kind === "strip-col") {
+        if (cx <= 140 || findEl(els, "data-rail-drop-ws")) {
+          openRailPeek();
+        }
+        const railEl = findEl(els, "data-rail-drop-ws");
+        const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
+        if (railWs && railWs !== spec.fromWs) {
+          setRailDropWs(railWs);
+          setVtabsDropWs("");
+          setStripDropTargetId(null);
+          targetLabel = railWs === HOME_WS ? "→ ⌂ Home" : `→ /${railWs}`;
+          return { railWs, vtabWs: "", stripCol: "", targetLabel };
+        }
+        const vtabEl = findEl(els, "data-vtabs-drop-ws");
+        const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
+        if (vtabWs && vtabWs !== spec.fromWs) {
+          setRailDropWs("");
+          setVtabsDropWs(vtabWs);
+          setStripDropTargetId(null);
+          targetLabel = vtabWs === HOME_WS ? "→ ⌂ Home" : `→ /${vtabWs}`;
+          return { railWs: "", vtabWs, stripCol: "", targetLabel };
+        }
+        const colEl = findEl(els, "data-strip-drop-col");
+        const stripCol = colEl?.getAttribute("data-strip-drop-col") || "";
+        const stripWs = colEl?.getAttribute("data-strip-drop-ws") || "";
+        if (stripCol && stripCol !== spec.colId && stripWs === spec.fromWs) {
+          setRailDropWs("");
+          setVtabsDropWs("");
+          setStripDropTargetId(stripCol);
+          targetLabel = "Reorder";
+          return { railWs: "", vtabWs: "", stripCol, targetLabel };
+        }
+        setRailDropWs("");
+        setVtabsDropWs("");
+        setStripDropTargetId(null);
+        return { railWs: "", vtabWs: "", stripCol: "", targetLabel };
+      }
+
+      if (spec.kind === "vtab-run") {
+        if (cx <= 76 || findEl(els, "data-rail-drop-ws")) {
+          openRailPeek();
+        }
+        const railEl = findEl(els, "data-rail-drop-ws");
+        const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
+        if (railWs && railWs !== spec.fromWs) {
+          setRailDropWs(railWs);
+          setVtabsDropWs("");
+          setVtabsDropRunId("");
+          targetLabel = railWs === HOME_WS ? "→ ⌂ Home" : `→ /${railWs}`;
+          return { targetWs: railWs, reorderRunId: "", targetLabel };
+        }
+        const runEl = findEl(els, "data-vtabs-drop-run");
+        const runTarget = runEl?.getAttribute("data-vtabs-drop-run") || "";
+        const runTargetWs = runEl?.getAttribute("data-vtabs-drop-run-ws") || "";
+        if (
+          runTarget &&
+          runTarget !== spec.runId &&
+          runTargetWs === spec.fromWs &&
+          activeWorkspace() === spec.fromWs &&
+          activeWsOpenRunIds().has(spec.runId) &&
+          activeWsOpenRunIds().has(runTarget)
+        ) {
+          setRailDropWs("");
+          setVtabsDropWs("");
+          setVtabsDropRunId(runTarget);
+          targetLabel = "Reorder";
+          return { targetWs: "", reorderRunId: runTarget, targetLabel };
+        }
+        const vtabEl = findEl(els, "data-vtabs-drop-ws");
+        const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
+        if (vtabWs && vtabWs !== spec.fromWs) {
+          setRailDropWs("");
+          setVtabsDropWs(vtabWs);
+          setVtabsDropRunId("");
+          targetLabel = vtabWs === HOME_WS ? "→ ⌂ Home" : `→ /${vtabWs}`;
+          return { targetWs: vtabWs, reorderRunId: "", targetLabel };
+        }
+        setRailDropWs("");
+        setVtabsDropWs("");
+        setVtabsDropRunId("");
+        return { targetWs: "", reorderRunId: "", targetLabel };
+      }
+
+      // vtabs-ws
+      const wsEl = findEl(els, "data-vtabs-drop-ws");
+      const wsName = wsEl?.getAttribute("data-vtabs-drop-ws") || "";
+      if (wsEl && wsName && wsName !== spec.fromWs) {
+        const rect = wsEl.getBoundingClientRect();
+        const pos: "before" | "after" =
+          wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
+        setVtabsDropWsPos({ ws: wsName, pos });
+        targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "⌂ Home" : `/${wsName}`}`;
+        return { wsName, pos, targetLabel };
+      }
+      setVtabsDropWsPos(null);
+      return { wsName: "", pos: "after" as const, targetLabel };
+    };
+
+    const tickAutoScroll = () => {
+      if (finished || !activated) return;
+      if ((spec.kind === "ov-col" || spec.kind === "ov-ws") && ovContainerRef) {
+        const rect = ovContainerRef.getBoundingClientRect();
+        const edge = 68;
+        let dy = 0;
+        if (lastClientY < rect.top + edge) {
+          dy = -Math.max(4, Math.round(((rect.top + edge - lastClientY) / edge) * 16));
+        } else if (lastClientY > rect.bottom - edge) {
+          dy = Math.max(4, Math.round(((lastClientY - (rect.bottom - edge)) / edge) * 16));
+        }
+        if (dy !== 0) {
+          ovContainerRef.scrollTop += dy;
+          const res = evaluateHit(lastClientX, lastClientY);
+          setPointerDrag((cur) => (cur ? { ...cur, targetLabel: res.targetLabel } : cur));
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (finished) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (!activated) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < threshold) return;
+        activated = true;
+        window.getSelection()?.removeAllRanges();
+        document.body.classList.add("is-pointer-dragging");
+        if (spec.kind === "ov-col") {
+          setDragging({ colId: spec.colId, fromWs: spec.fromWs });
+        } else if (spec.kind === "ov-ws") {
+          setDraggingWs(spec.fromWs);
+        } else if (spec.kind === "strip-col") {
+          setStripDragColId(spec.colId);
+          openRailPeek();
+        } else if (spec.kind === "vtab-run") {
+          setVtabsDragRunId(spec.runId);
+        } else if (spec.kind === "vtabs-ws") {
+          setVtabsDragWs(spec.fromWs);
+        }
+        autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+      }
+      ev.preventDefault();
+      const hit = evaluateHit(ev.clientX, ev.clientY);
+      setPointerDrag({
+        kind: spec.kind,
+        label,
+        fromWs: spec.fromWs,
+        targetLabel: hit.targetLabel,
+        x: ev.clientX,
+        y: ev.clientY,
+      });
+    };
+
+    const cleanup = (commit: boolean, cx: number, cy: number) => {
+      if (finished) return;
+      finished = true;
+      if (autoScrollRaf !== null) cancelAnimationFrame(autoScrollRaf);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("keydown", onKey, true);
+
+      if (!activated) return;
+
+      // Suppress the synthetic trailing click event after releasing a drag
+      const swallowClick = (ce: MouseEvent) => {
+        ce.preventDefault();
+        ce.stopPropagation();
+      };
+      window.addEventListener("click", swallowClick, { capture: true, once: true });
+      window.setTimeout(() => window.removeEventListener("click", swallowClick, true), 250);
+
+      const finalHit = commit ? evaluateHit(cx, cy) : null;
+      clearAllDragIndicators();
+      if (spec.kind === "strip-col" || spec.kind === "vtab-run") {
+        setRailPeekOpen(false);
+      }
+      if (!commit || !finalHit) return;
+
+      if (spec.kind === "ov-col") {
+        const h = finalHit as { wsName: string; validCol: string };
+        if (h.wsName) {
+          dropColumnInto(h.wsName, h.validCol || undefined, { colId: spec.colId, fromWs: spec.fromWs }, true);
+        }
+      } else if (spec.kind === "ov-ws") {
+        const h = finalHit as { wsName: string; pos: "before" | "after" };
+        if (h.wsName && h.wsName !== spec.fromWs) {
+          moveWorkspaceTo(spec.fromWs, h.wsName, h.pos);
+        }
+      } else if (spec.kind === "strip-col") {
+        const h = finalHit as { railWs: string; vtabWs: string; stripCol: string };
+        const destWs = h.railWs || h.vtabWs;
+        if (destWs && destWs !== spec.fromWs) {
+          dropColumnInto(destWs, undefined, { colId: spec.colId, fromWs: spec.fromWs }, false);
+        } else if (h.stripCol && h.stripCol !== spec.colId) {
+          reorderColumnByDrop(spec.colId, h.stripCol, spec.fromWs);
+        }
+      } else if (spec.kind === "vtab-run") {
+        const h = finalHit as { targetWs: string; reorderRunId: string };
+        if (h.reorderRunId && h.reorderRunId !== spec.runId) {
+          const ws = activeWorkspace();
+          setColumnsByWs((prev) => {
+            const list = [...(prev[ws] ?? [])];
+            const fromIdx = list.findIndex((c) => c.runIds.includes(spec.runId));
+            const toIdx = list.findIndex((c) => c.runIds.includes(h.reorderRunId));
+            if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+            const [moved] = list.splice(fromIdx, 1);
+            list.splice(toIdx, 0, moved);
+            return { ...prev, [ws]: list };
+          });
+        } else if (h.targetWs && h.targetWs !== spec.fromWs) {
+          moveRunToWorkspaceAction(spec.runId, "", spec.fromWs, h.targetWs);
+        }
+      } else if (spec.kind === "vtabs-ws") {
+        const h = finalHit as { wsName: string; pos: "before" | "after" };
+        if (h.wsName && h.wsName !== spec.fromWs) {
+          moveWorkspaceTo(spec.fromWs, h.wsName, h.pos);
+        }
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => cleanup(true, ev.clientX, ev.clientY);
+    const onCancel = () => cleanup(false, lastClientX, lastClientY);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        cleanup(false, lastClientX, lastClientY);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+    window.addEventListener("keydown", onKey, true);
   };
 
   const closePane = (colId: string, runId: string, ws = activeWorkspace()) => {
@@ -6310,11 +7003,15 @@ export function App() {
     }
   };
 
-  const compactRunAction = async (runId: string) => {
+  const compactRunAction = async (runId: string, focus = "") => {
     try {
-      await api.compactRun(runId);
+      showToast("Compacting context…");
+      const res = await api.compactRun(runId, focus);
       await ensureRunDetail(runId);
-      showError("Compacted earlier turns into a concise context summary.");
+      const turnsTxt = res.compacted_turns ? `${res.compacted_turns} turns` : "thread";
+      const tokTxt = res.estimated_tokens ? ` · ~${(res.estimated_tokens / 1000).toFixed(1)}k tok` : "";
+      const modeTxt = res.ai_summarized ? "AI handoff" : "structured handoff";
+      showToast(`Compacted ${turnsTxt} (${modeTxt}${tokTxt}) — prior history kept intact`);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Compact failed");
     }
@@ -6460,6 +7157,7 @@ export function App() {
     setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
     markRunRead(run.id);
     glideToColumn(targetColId, ws !== prevWs);
+    focusColumnComposer(targetColId, ws);
   };
 
   const openRunStackedBelow = (run: RunRecord) => {
@@ -6506,6 +7204,7 @@ export function App() {
     setFocusedColByWs((prev) => ({ ...prev, [ws]: targetColId }));
     markRunRead(run.id);
     glideToColumn(targetColId);
+    focusColumnComposer(targetColId, ws);
   };
 
   const columnPrimaryStatus = (col: NiriColumn): string => {
@@ -6925,7 +7624,7 @@ export function App() {
                 return (
                   <div
                     class={`niri-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
-                    onMouseDown={() => focusPane(col().id, paneIdx(), ws())}
+                    onMouseDown={() => focusPane(col().id, paneIdx(), ws(), false, false)}
                   >
                     <Show
                       when={!isImage()}
@@ -7248,17 +7947,18 @@ export function App() {
                           <Show when={!overviewMode() && !isZen}>
                             <span
                               class="tp-drag-grip"
-                              draggable="true"
-                              title="Drag column left or right to reorder"
+                              title="Drag to reorder or drop onto a workspace"
                               onMouseDown={(e) => e.stopPropagation()}
-                              onDragStart={(e) => {
-                                setStripDragColId(col().id);
-                                e.dataTransfer?.setData("text/plain", col().id);
-                                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-                              }}
-                              onDragEnd={() => {
-                                setStripDragColId(null);
-                                setStripDropTargetId(null);
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                e.preventDefault();
+                                startDesktopPointerDrag(e, {
+                                  kind: "strip-col",
+                                  colId: col().id,
+                                  fromWs: ws(),
+                                  label: "New chat",
+                                  immediate: true,
+                                });
                               }}
                             >
                               ⋮⋮
@@ -7871,19 +8571,25 @@ export function App() {
                     onMoveToWorkspace={(targetWs) =>
                       moveRunToWorkspaceAction(rid(), col().id, ws(), targetWs)
                     }
-                    onDragColumnStart={
+                    onPointerDragColumn={
                       !isZen
                         ? (e) => {
-                            setStripDragColId(col().id);
-                            e.dataTransfer?.setData("text/plain", col().id);
-                            if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                            e.stopPropagation();
+                            e.preventDefault();
+                            const r = detail().run;
+                            const lbl =
+                              (r.title || "").trim() ||
+                              cleanPromptText(r.prompt || "", r.workflow_name || "Thread").slice(0, 44);
+                            startDesktopPointerDrag(e, {
+                              kind: "strip-col",
+                              colId: col().id,
+                              fromWs: ws(),
+                              label: lbl,
+                              immediate: true,
+                            });
                           }
                         : undefined
                     }
-                    onDragColumnEnd={() => {
-                      setStripDragColId(null);
-                      setStripDropTargetId(null);
-                    }}
                     onCollapseColumn={!isZen ? () => toggleCollapseColumn(col().id, ws()) : undefined}
                     onMinimizeToDock={!isZen ? () => minimizeThreadToDock(rid(), ws()) : undefined}
                     onMinimizeSideChat={
@@ -8102,7 +8808,7 @@ export function App() {
                         })
                         .catch((err) => showError(err instanceof Error ? err.message : "Rewind branch failed"));
                     }}
-                    onCompactRun={() => void compactRunAction(rid())}
+                    onCompactRun={(focus) => void compactRunAction(rid(), focus)}
                     onAutoHandoff={() => {
                       void api
                         .compactRun(rid())
@@ -9324,11 +10030,13 @@ export function App() {
       >
         {/* Far-left minimal Niri workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
         <nav
-          class={`ws-dots-rail ${railPeekOpen() || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
+          class={`ws-dots-rail ${railPeekOpen() || Boolean(railDropWs()) || Boolean(stripDragColId()) || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
           aria-label="Workspaces"
           title={railHidden() ? "Hover left edge to peek workspaces (Alt+B · hold Alt)" : undefined}
           onMouseEnter={openRailPeek}
-          onMouseLeave={scheduleCloseRailPeek}
+          onMouseLeave={() => {
+            if (!stripDragColId() && !vtabsDragRunId()) scheduleCloseRailPeek();
+          }}
         >
           <Show when={!railHidden()}>
             <For each={visibleWorkspaces()} keyed={(ws) => ws}>
@@ -9342,7 +10050,8 @@ export function App() {
                   <>
                     <button
                       type="button"
-                      class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} st-${st()}`}
+                      data-rail-drop-ws={ws()}
+                      class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} ${railDropWs() === ws() ? "drop-hover" : ""} st-${st()}`}
                       title={isHome() ? `Home (${count()}) · Alt+0 · right-click for actions` : `/${ws()} (${count()}) · right-click for actions`}
                       onClick={() => goToWorkspace(ws())}
                       onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
@@ -9415,7 +10124,8 @@ export function App() {
                   <>
                     <button
                       type="button"
-                      class={`ws-peek-row ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""}`}
+                      data-rail-drop-ws={ws()}
+                      class={`ws-peek-row ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${railDropWs() === ws() ? "drop-hover" : ""}`}
                       onClick={() => {
                         setRailPeekOpen(false);
                         setAltPeek(false);
@@ -9563,6 +10273,32 @@ export function App() {
           }}
           workspaceOrder={workspaces()}
           onReorderWorkspace={(srcWs, tgtWs, pos) => moveWorkspaceTo(srcWs, tgtWs, pos)}
+          onMoveRunToWorkspace={(runId, targetWs) => moveRunToWorkspaceAction(runId, "", "", targetWs)}
+          onMoveColumnToWorkspace={(colId, targetWs) =>
+            dropColumnInto(targetWs, undefined, { colId, fromWs: activeWorkspace() }, false)
+          }
+          pointerDragRunId={vtabsDragRunId()}
+          pointerDropWs={vtabsDropWs()}
+          pointerDropRunId={vtabsDropRunId()}
+          pointerDragWs={vtabsDragWs()}
+          pointerDropWsPos={vtabsDropWsPos()}
+          pointerDragActive={Boolean(pointerDrag())}
+          onPointerDragRun={(e, r, title) =>
+            startDesktopPointerDrag(e, {
+              kind: "vtab-run",
+              runId: r.id,
+              fromWs: r.workspace || "main",
+              label: title,
+            })
+          }
+          onPointerDragWs={(e, wsName) => {
+            e.stopPropagation();
+            e.preventDefault();
+            startDesktopPointerDrag(e, {
+              kind: "vtabs-ws",
+              fromWs: wsName,
+            });
+          }}
           ctrlPeek={ctrlPeek()}
           altPeek={altPeek()}
           onRegisterJumpIndex={(fn) => {
@@ -9597,60 +10333,19 @@ export function App() {
                     return (
                       <section
                         ref={(el) => ovRibbonRefs.set(ws(), el)}
+                        data-ov-drop-ws={ws()}
                         class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropPos() === "before" ? "drop-ws-before" : ""} ${dropPos() === "after" ? "drop-ws-after" : ""}`}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          const srcWs = draggingWs();
-                          if (srcWs) {
-                            if (srcWs === ws()) return;
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const pos: "before" | "after" = isHome()
-                              ? "after"
-                              : e.clientY < rect.top + rect.height / 2
-                                ? "before"
-                                : "after";
-                            setDropWsTarget({ ws: ws(), pos });
-                            if (dropTargetWs()) setDropTargetWs("");
-                            return;
-                          }
-                          setDropTargetWs(ws());
-                        }}
-                        onDragLeave={(e) => {
-                          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-                          if (dropTargetWs() === ws()) setDropTargetWs("");
-                          if (dropWsTarget()?.ws === ws()) setDropWsTarget(null);
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const srcWs = draggingWs();
-                          if (srcWs) {
-                            const tgt = dropWsTarget();
-                            const pos = tgt?.ws === ws() ? tgt.pos : isHome() ? "after" : "before";
-                            setDraggingWs(null);
-                            setDropWsTarget(null);
-                            moveWorkspaceTo(srcWs, ws(), pos);
-                            return;
-                          }
-                          dropColumnInto(ws());
-                        }}
                       >
                         <div class="ov-ribbon-meta">
                           <Show when={isRegisteredWs()}>
                             <span
                               class="ov-ws-grip"
-                              draggable="true"
                               title="Drag workspace row up or down to reorder"
                               onMouseDown={(e) => e.stopPropagation()}
-                              onDragStart={(e) => {
+                              onPointerDown={(e) => {
                                 e.stopPropagation();
-                                setDragging(null);
-                                setDraggingWs(ws());
-                                e.dataTransfer?.setData("text/x-duet-ws", ws());
-                                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-                              }}
-                              onDragEnd={() => {
-                                setDraggingWs(null);
-                                setDropWsTarget(null);
+                                e.preventDefault();
+                                startDesktopPointerDrag(e, { kind: "ov-ws", fromWs: ws() });
                               }}
                             >
                               ⋮⋮
@@ -9789,29 +10484,18 @@ export function App() {
                               return (
                                 <div
                                   ref={(el) => ovSlotRefs.set(col().id, el)}
-                                  class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""}`}
+                                  data-ov-drop-col={col().id}
+                                  data-ov-drop-col-ws={ws()}
+                                  class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""} ${dragging()?.colId === col().id ? "is-drag-source" : ""}`}
                                   style={`width:${scaledW()}px; height:${scaledH}px;`}
-                                  draggable="true"
-                                  onDragStart={() =>
-                                    setDragging({ colId: col().id, fromWs: ws() })
-                                  }
-                                  onDragEnd={() => {
-                                    setDragging(null);
-                                    setDropTargetWs("");
-                                    setDropTargetCol("");
-                                  }}
-                                  onDragOver={(e) => {
-                                    if (draggingWs()) return;
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    setDropTargetWs(ws());
-                                    setDropTargetCol(col().id);
-                                  }}
-                                  onDrop={(e) => {
-                                    if (draggingWs()) return;
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    dropColumnInto(ws(), col().id);
+                                  onPointerDown={(e) => {
+                                    const target = e.target as HTMLElement | null;
+                                    if (target?.closest("button, a, input, textarea, select")) return;
+                                    startDesktopPointerDrag(e, {
+                                      kind: "ov-col",
+                                      colId: col().id,
+                                      fromWs: ws(),
+                                    });
                                   }}
                                   onMouseEnter={() => {
                                     const rid = primaryRunId();
@@ -9947,7 +10631,7 @@ export function App() {
               </div>
             }
           >
-            <div class="niri-strip-shell">
+            <div class="niri-strip-shell" ref={(el) => (stripShellRef = el)}>
             <Show when={activeRaceGroup()}>
               {(race) => {
                 const entries = () => raceScorecards()[race().gid] ?? [];
@@ -10058,15 +10742,57 @@ export function App() {
                   if (saved && cols.some((c) => c.id === saved)) return saved;
                   return cols[cols.length - 1]?.id ?? "";
                 };
+                const isCenterSingle = () =>
+                  wsCols().length === 1 &&
+                  !wsCols()[0]?.collapsed &&
+                  wsCols()[0]?.width !== "full" &&
+                  appearance().centerFocused !== "never";
                 return (
             <div
-              class={`${isWsActive() ? "niri-strip" : "niri-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""}`}
+              class={`${isWsActive() ? "niri-strip" : "niri-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""} ${isCenterSingle() ? "center-single" : ""}`}
               data-ws-dir={wsEnterDir() || undefined}
-              ref={(el) => stripRefs.set(stripWs(), el)}
+              ref={(el) => {
+                stripRefs.set(stripWs(), el);
+                if (isWsActive()) requestAnimationFrame(() => syncStripInnerWidth());
+              }}
               onScroll={(e) => {
-                if (isWsActive() && !isSpringScrolling(e.currentTarget, "left")) {
-                  scheduleStripHydrate();
+                if (!isWsActive()) return;
+                if (isSpringScrolling(e.currentTarget, "left") || performance.now() < ignoreStripScrollUntil) {
+                  return;
                 }
+                scheduleStripHydrate();
+                const stripEl = e.currentTarget;
+                const ws = stripWs();
+                if (stripScrollSettleTimer !== null) window.clearTimeout(stripScrollSettleTimer);
+                stripScrollSettleTimer = window.setTimeout(() => {
+                  stripScrollSettleTimer = null;
+                  if (ws !== activeWorkspace() || overviewMode() || zenFocusMode()) return;
+                  if (isSpringScrolling(stripEl, "left") || performance.now() < ignoreStripScrollUntil) return;
+                  const cols = columnsForWorkspace(ws);
+                  if (cols.length <= 1) return;
+                  const sRect = stripEl.getBoundingClientRect();
+                  if (sRect.width <= 0) return;
+                  const centerX = sRect.left + sRect.width / 2;
+                  let bestId = "";
+                  let bestDist = Infinity;
+                  for (const c of cols) {
+                    const cel = colElementRefs.get(c.id);
+                    if (!cel || !cel.isConnected) continue;
+                    const r = cel.getBoundingClientRect();
+                    const overlap = Math.min(r.right, sRect.right) - Math.max(r.left, sRect.left);
+                    if (overlap < Math.min(80, r.width * 0.25)) continue;
+                    const dist = Math.abs((r.left + r.right) / 2 - centerX);
+                    if (dist < bestDist) {
+                      bestDist = dist;
+                      bestId = c.id;
+                    }
+                  }
+                  if (!bestId) return;
+                  const curId = focusedColByWs()[ws] ?? cols[cols.length - 1]?.id ?? "";
+                  if (bestId !== curId) {
+                    focusColumn(bestId, ws, true, true);
+                  }
+                }, 140);
               }}
               onWheel={(e) => {
                 if (!isWsActive()) return;
@@ -10394,24 +11120,19 @@ export function App() {
                   return (
                     <div
                       ref={(el) => colElementRefs.set(col().id, el)}
+                      data-strip-drop-col={col().id}
+                      data-strip-drop-ws={stripWs()}
                       class={`${isWsActive() ? "niri-col" : "niri-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
                       style={!isCollapsed() && customW() ? `width: ${customW()}px;` : undefined}
-                      onMouseDown={() => focusColumn(col().id, stripWs())}
-                      onDragOver={(e) => {
-                        if (!stripDragColId() || stripDragColId() === col().id) return;
-                        e.preventDefault();
-                        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-                        if (stripDropTargetId() !== col().id) setStripDropTargetId(col().id);
-                      }}
-                      onDragLeave={() => {
-                        if (stripDropTargetId() === col().id) setStripDropTargetId(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
-                        setStripDragColId(null);
-                        setStripDropTargetId(null);
-                        if (fromId) reorderColumnByDrop(fromId, col().id, stripWs());
+                      onMouseDown={() => focusColumn(col().id, stripWs(), false, false)}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        if (target?.closest("button, a, input, textarea, select, summary, [contenteditable]")) {
+                          return;
+                        }
+                        const sel = window.getSelection();
+                        if (sel && sel.type === "Range" && sel.toString().length > 0) return;
+                        focusColumnComposer(col().id, stripWs());
                       }}
                     >
                       <Show when={isWsActive() && !(settledDrawerOpen() && !vtabsPinned()) && (idx() < 8 || idx() === wsCols().length - 1)}>
@@ -10424,15 +11145,15 @@ export function App() {
                         fallback={
                           <div
                             class={`niri-spine st-${spineStatus()} ${hasUnread() ? "unread" : ""}`}
-                            draggable="true"
-                            onDragStart={(e) => {
-                              setStripDragColId(col().id);
-                              e.dataTransfer?.setData("text/plain", col().id);
-                              if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-                            }}
-                            onDragEnd={() => {
-                              setStripDragColId(null);
-                              setStripDropTargetId(null);
+                            onPointerDown={(e) => {
+                              const target = e.target as HTMLElement | null;
+                              if (target?.closest(".niri-spine-dock-btn")) return;
+                              startDesktopPointerDrag(e, {
+                                kind: "strip-col",
+                                colId: col().id,
+                                fromWs: stripWs(),
+                                label: spineInfo().label,
+                              });
                             }}
                           >
                             <button
@@ -10602,28 +11323,18 @@ export function App() {
                     return (
                       <button
                         type="button"
-                        draggable="true"
+                        data-strip-drop-col={col().id}
+                        data-strip-drop-ws={activeWorkspace()}
                         class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
-                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder)`}
+                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder or move workspace)`}
                         onClick={() => focusColumn(col().id, activeWorkspace(), true)}
-                        onDragStart={(e) => {
-                          setStripDragColId(col().id);
-                          e.dataTransfer?.setData("text/plain", col().id);
-                        }}
-                        onDragOver={(e) => {
-                          if (!stripDragColId() || stripDragColId() === col().id) return;
-                          e.preventDefault();
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const fromId = stripDragColId() || e.dataTransfer?.getData("text/plain") || "";
-                          setStripDragColId(null);
-                          setStripDropTargetId(null);
-                          if (fromId) reorderColumnByDrop(fromId, col().id, activeWorkspace());
-                        }}
-                        onDragEnd={() => {
-                          setStripDragColId(null);
-                          setStripDropTargetId(null);
+                        onPointerDown={(e) => {
+                          startDesktopPointerDrag(e, {
+                            kind: "strip-col",
+                            colId: col().id,
+                            fromWs: activeWorkspace(),
+                            label: title(),
+                          });
                         }}
                       />
                     );
@@ -11196,6 +11907,23 @@ export function App() {
 
       {/* Floating Right-Click Context Menu */}
       <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
+
+      {/* Floating Pointer-Drag Ghost Pill (works identically on Wayland/WebKitGTK & browsers) */}
+      <Show when={pointerDrag()}>
+        {(dg) => (
+          <div
+            class={`ptr-drag-ghost ${dg().targetLabel ? "has-target" : ""}`}
+            style={`transform: translate3d(${Math.round(dg().x + 14)}px, ${Math.round(dg().y - 18)}px, 0);`}
+            aria-hidden="true"
+          >
+            <span class="ptr-drag-grip">⋮⋮</span>
+            <span class="ptr-drag-title">{dg().label}</span>
+            <Show when={dg().targetLabel}>
+              <span class="ptr-drag-target">{dg().targetLabel}</span>
+            </Show>
+          </div>
+        )}
+      </Show>
 
       {/* Glass Toast with Optional Undo Action */}
       <Show when={toastState()}>

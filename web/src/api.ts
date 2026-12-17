@@ -376,10 +376,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ step_id: stepId, workspace }),
     }),
-  compactRun: (id: string) =>
+  compactRun: (id: string, focus = "") =>
     jsonFetch<CompactRunResponse>(`/api/runs/${encodeURIComponent(id)}/compact`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify({ focus, auto: false }),
     }),
   exportRun: (id: string) =>
     jsonFetch<RunExportResponse>(`/api/runs/${encodeURIComponent(id)}/export`),
@@ -471,10 +471,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ connection_id: connectionId }),
     }),
-  moveWorkspace: (id: string, workspace: string) =>
+  moveWorkspace: (id: string, workspace: string, cwd = "") =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/workspace`, {
       method: "POST",
-      body: JSON.stringify({ workspace }),
+      body: JSON.stringify({ workspace, cwd }),
     }),
   cancelRun: (id: string) =>
     jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/cancel`, {

@@ -1091,8 +1091,12 @@
 
 .tp-input {
   overflow-y: auto;
-  max-height: 184px;
+  max-height: 190px;
   transition: height 90ms var(--ease);
+}
+
+.tp-input.md-live-ta {
+  transition: none;
 }
 
 /* Clickable file:line refs inside AI markdown responses */

@@ -2,6 +2,17 @@ import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api } from "./api";
+import {
+  IconCheck,
+  IconChevronsDownUp,
+  IconChevronsUpDown,
+  IconCode,
+  IconCopy,
+  IconEye,
+  IconPlay,
+  IconTerminal,
+  IconWrapText,
+} from "./icons";
 import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
 import type { LabRunResponse } from "./types";
 
@@ -576,128 +587,162 @@ function CodeBlock(props: {
     }
   };
 
+  const actionCount = () =>
+    2 + // Copy + Wrap
+    (labLang() ? 1 : 0) +
+    (isShell() && props.onRunInTerminal ? 1 : 0) +
+    (isHtmlLang() ? 1 : 0) +
+    (isLongCode() ? 1 : 0);
+
+  const useVerticalActs = () => htmlPreviewOpen() || lineCount() >= Math.max(3, actionCount());
+  const isFullWidth = () => useVerticalActs() || Boolean(runResult());
+
   return (
-    <div class="md-code-wrap">
-      <div class="md-code-bar">
-        <span class="md-lang-tag">
-          {props.lang || "code"}
-          <Show when={lineCount() > 1}>
-            <span class="md-lang-lines"> · {lineCount()}L</span>
-          </Show>
-        </span>
-        <div class="md-bar-actions">
-          <Show when={isLongCode()}>
-            <button
-              type="button"
-              class={`md-tab-btn ${expanded() ? "active" : ""}`}
-              onClick={() => setExpanded((v) => !v)}
-              title={expanded() ? "Collapse long code block" : `Expand all ${lineCount()} lines`}
-            >
-              {expanded() ? "Collapse" : `Expand (${lineCount()}L)`}
-            </button>
-          </Show>
-          <button
-            type="button"
-            class={`md-tab-btn ${wrapped() ? "active" : ""}`}
-            onClick={() => setWrapped((v) => !v)}
-            title="Toggle line wrapping"
-          >
-            Wrap
-          </button>
-          <Show when={isHtmlLang()}>
-            <button
-              type="button"
-              class={`md-tab-btn ${htmlPreviewOpen() ? "active" : ""}`}
-              onClick={() => setHtmlPreviewOpen((v) => !v)}
-              title="Render interactive HTML preview inline"
-            >
-              {htmlPreviewOpen() ? "Code" : "▶ Preview"}
-            </button>
-          </Show>
-          <Show when={isShell() && props.onRunInTerminal}>
-            <button
-              type="button"
-              class="md-run-btn term"
-              onClick={() => props.onRunInTerminal?.(props.text.trim())}
-              title="Run this command in a live Terminal pane in this project"
-            >
-              &gt;_ Terminal
-            </button>
-          </Show>
-          <Show when={labLang()}>
-            <button
-              type="button"
-              class="md-run-btn"
-              disabled={running()}
-              onClick={() => void runInline()}
-              title={`Run with ${labLang()} via Code Lab`}
-            >
-              {running() ? "Running…" : "▶ Run"}
-            </button>
-          </Show>
-          <button type="button" class="md-copy-btn" onClick={copy}>
-            {copied() ? "Copied ✓" : "Copy"}
-          </button>
-        </div>
-      </div>
-      <Show
-        when={!htmlPreviewOpen()}
-        fallback={
-          <Loading fallback={null}>
-            <HtmlRenderCard title="HTML Preview" html={props.text} />
-          </Loading>
-        }
-      >
-        <div class={`md-code-body ${isFolded() ? "is-folded" : ""}`}>
-          <Show
-            when={highlightedHtml()}
-            fallback={
-              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
-                <code>{props.text}</code>
-              </pre>
-            }
-          >
-            <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
-              <code class="hljs" innerHTML={highlightedHtml()} />
-            </pre>
-          </Show>
-          <Show when={isFolded()}>
-            <button
-              type="button"
-              class="md-code-fold-bar"
-              onClick={() => setExpanded(true)}
-            >
-              Show all {lineCount()} lines ▾
-            </button>
-          </Show>
-        </div>
-      </Show>
-      <Show when={runResult()}>
-        {(res) => (
-          <div class="md-run-tray">
-            <div class="md-run-tray-head">
-              <span class={`status-pill ${res().ok ? "st-ok" : "st-err"}`}>
-                {res().ok ? "✓ Passed" : `✕ Exit ${res().exit_code}`}
+    <div
+      class={`md-code-row ${useVerticalActs() ? "is-vertical-acts" : "is-inline-acts"} ${
+        lineCount() <= 1 && !runResult() && !htmlPreviewOpen() ? "is-one-line" : ""
+      } ${isFullWidth() ? "is-full" : ""}`}
+    >
+      <div class="md-code-wrap">
+        <Show
+          when={!htmlPreviewOpen()}
+          fallback={
+            <Loading fallback={null}>
+              <HtmlRenderCard title="HTML Preview" html={props.text} />
+            </Loading>
+          }
+        >
+          <div class={`md-code-body ${isFolded() ? "is-folded" : ""}`}>
+            <Show when={props.lang && lineCount() >= 2}>
+              <span class="md-code-lang-pill" aria-hidden="true">
+                {props.lang}
+                <Show when={isLongCode()}> · {lineCount()}L</Show>
               </span>
-              <span class="tp-tag">{res().duration_ms}ms</span>
-              <span class="spacer" />
+            </Show>
+            <Show
+              when={highlightedHtml()}
+              fallback={
+                <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+                  <code>{props.text}</code>
+                </pre>
+              }
+            >
+              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}>
+                <code class="hljs" innerHTML={highlightedHtml()} />
+              </pre>
+            </Show>
+            <Show when={isFolded()}>
               <button
                 type="button"
-                class="md-copy-btn"
-                onClick={() => setRunResult(null)}
+                class="md-code-fold-bar"
+                onClick={() => setExpanded(true)}
               >
-                Hide
+                Show all {lineCount()} lines ▾
               </button>
-            </div>
-            <Show when={res().stdout}>
-              <pre class="lab-pre ok">{res().stdout}</pre>
-            </Show>
-            <Show when={res().stderr}>
-              <pre class="lab-pre err">{res().stderr}</pre>
             </Show>
           </div>
-        )}
-      </Show>
+        </Show>
+        <Show when={runResult()}>
+          {(res) => (
+            <div class="md-run-tray">
+              <div class="md-run-tray-head">
+                <span class={`status-pill ${res().ok ? "st-ok" : "st-err"}`}>
+                  {res().ok ? "✓ Passed" : `✕ Exit ${res().exit_code}`}
+                </span>
+                <span class="tp-tag">{res().duration_ms}ms</span>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="md-copy-btn"
+                  onClick={() => setRunResult(null)}
+                >
+                  Hide
+                </button>
+              </div>
+              <Show when={res().stdout}>
+                <pre class="lab-pre ok">{res().stdout}</pre>
+              </Show>
+              <Show when={res().stderr}>
+                <pre class="lab-pre err">{res().stderr}</pre>
+              </Show>
+            </div>
+          )}
+        </Show>
+      </div>
+
+      <div class="md-code-side-actions">
+        <button
+          type="button"
+          class={`md-code-icon-btn md-code-copy-btn ${copied() ? "copied" : ""}`}
+          onClick={copy}
+          title={copied() ? "Copied" : `Copy ${props.lang || "code"}`}
+          aria-label={copied() ? "Copied" : `Copy ${props.lang || "code"}`}
+        >
+          <Show when={copied()} fallback={<IconCopy size={12} />}>
+            <IconCheck size={12} />
+          </Show>
+        </button>
+        <Show when={labLang()}>
+          <button
+            type="button"
+            class={`md-code-icon-btn md-code-run-btn ${running() ? "running" : ""}`}
+            disabled={running()}
+            onClick={() => void runInline()}
+            title={running() ? "Running…" : `Run ${labLang()} via Code Lab`}
+            aria-label={running() ? "Running code" : `Run ${labLang()}`}
+          >
+            <Show when={!running()} fallback={<span class="mini-spinner" />}>
+              <IconPlay size={12} />
+            </Show>
+          </button>
+        </Show>
+        <Show when={isShell() && props.onRunInTerminal}>
+          <button
+            type="button"
+            class="md-code-icon-btn md-code-term-btn md-code-icon-hover"
+            onClick={() => props.onRunInTerminal?.(props.text.trim())}
+            title="Run in a live Terminal pane"
+            aria-label="Run in live Terminal pane"
+          >
+            <IconTerminal size={12} />
+          </button>
+        </Show>
+        <Show when={isHtmlLang()}>
+          <button
+            type="button"
+            class={`md-code-icon-btn md-code-icon-hover ${htmlPreviewOpen() ? "active" : ""}`}
+            onClick={() => setHtmlPreviewOpen((v) => !v)}
+            title={htmlPreviewOpen() ? "Show HTML source" : "Render interactive HTML preview"}
+            aria-label={htmlPreviewOpen() ? "Show HTML source" : "Render HTML preview"}
+          >
+            <Show when={htmlPreviewOpen()} fallback={<IconEye size={12} />}>
+              <IconCode size={12} />
+            </Show>
+          </button>
+        </Show>
+        <button
+          type="button"
+          class={`md-code-icon-btn md-code-icon-hover ${wrapped() ? "active" : ""}`}
+          onClick={() => setWrapped((v) => !v)}
+          title={wrapped() ? "Disable line wrapping" : "Toggle line wrapping"}
+          aria-label="Toggle line wrapping"
+        >
+          <IconWrapText size={12} />
+        </button>
+        <Show when={isLongCode()}>
+          <button
+            type="button"
+            class={`md-code-icon-btn md-code-icon-hover ${expanded() ? "active" : ""}`}
+            onClick={() => setExpanded((v) => !v)}
+            title={expanded() ? "Collapse long code block" : `Expand all ${lineCount()} lines`}
+            aria-label={expanded() ? "Collapse code block" : `Expand all ${lineCount()} lines`}
+          >
+            <Show when={expanded()} fallback={<IconChevronsUpDown size={12} />}>
+              <IconChevronsDownUp size={12} />
+            </Show>
+          </button>
+        </Show>
+      </div>
     </div>
   );
 }
