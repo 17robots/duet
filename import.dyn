@@ -806,6 +806,17 @@ fn scan_t3_code(
   }
 }
 
+fn should_sync_external_archive_state(
+  ext_settled: bool,
+  existing_archived: bool,
+  ext_change_ts: i64,
+  existing_updated: i64,
+) bool {
+  if ext_settled == existing_archived { return false }
+  if existing_updated <= 0 { return true }
+  return ext_change_ts > existing_updated
+}
+
 fn compute_t3_settled(
   settled_ov: str,
   settled_at_str: str,
@@ -3608,6 +3619,14 @@ fn t3_thread_latest_ms_with_db(
         if t1 > best { best = t1 }
         if t2 > best { best = t2 }
         if t3 > best { best = t3 }
+        ts_s := parse_iso_ms(s_at)
+        ts_u := parse_iso_ms(u_at)
+        ts_a := parse_iso_ms(a_at)
+        ts_d := parse_iso_ms(d_at)
+        if ts_s > best { best = ts_s }
+        if ts_u > best { best = ts_u }
+        if ts_a > best { best = ts_a }
+        if ts_d > best { best = ts_d }
         h: u64 = 14695981039346656037
         h = fnv_mix_u64(h, #cast(u64, best))
         h = fnv_mix_u64(h, #cast(u64, msg_cnt))
@@ -4583,7 +4602,7 @@ fn sync_imported_run_internal(
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     t3_prm_cnt := t3_thread_prompt_count_with_db(use_db, external_id)
     missing_prompts := t3_prm_cnt > 0 && count_imported_prompts_db(eng, run_id) == 0
-    archive_differs := src_settled != existing_archived
+    archive_differs := should_sync_external_archive_state(src_settled, existing_archived, src_latest_ms, existing_updated)
     if !force && !archive_differs && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -4688,6 +4707,8 @@ fn sync_imported_run_internal(
       seq: #cast(i64, i + 1),
     }
   }
+  ext_activity_ts := latest_step_ts
+  if settled && settled_at > ext_activity_ts { ext_activity_ts = settled_at }
   if latest_step_ts == 0 { latest_step_ts = now }
   run_status: str = "completed"
   if has_pending_prompt {
@@ -4696,9 +4717,12 @@ fn sync_imported_run_internal(
     run_status = "running"
   }
 
-  // Sync external settle / unsettle state from T3 Code or OpenCode into Duet immediately.
+  // Sync external settle / unsettle state from T3 Code or OpenCode only when the external
+  // source changed more recently than Duet's local settle/restore timestamp.
   archive_changed := false
-  if (source == "t3code" || source == "opencode") && settled != existing_archived {
+  if (source == "t3code" || source == "opencode") &&
+    should_sync_external_archive_state(settled, existing_archived, ext_activity_ts, existing_updated)
+  {
     if set_run_archived(eng, run_id, settled) {
       archive_changed = true
       if settled {
@@ -4869,7 +4893,19 @@ fn sync_t3_recent_threads_pass(eng: *Engine, t3_db: sqlite.Database) usize {
       )
 
       if ex_id.len > 0 {
-        if is_settled != ex_archived {
+        ext_ts := upd_ms
+        if is_settled {
+          ts_s := parse_iso_ms(s_at)
+          ts_a := parse_iso_ms(a_at)
+          ts_d := parse_iso_ms(d_at)
+          if ts_s > ext_ts { ext_ts = ts_s }
+          if ts_a > ext_ts { ext_ts = ts_a }
+          if ts_d > ext_ts { ext_ts = ts_d }
+        } else {
+          ts_u := parse_iso_ms(u_at)
+          if ts_u > ext_ts { ext_ts = ts_u }
+        }
+        if should_sync_external_archive_state(is_settled, ex_archived, ext_ts, ex_upd) {
           if set_run_archived(eng, ex_id, is_settled) {
             changed_cnt += 1
             if is_settled {

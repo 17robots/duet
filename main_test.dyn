@@ -715,6 +715,11 @@ fn test_t3_settled_and_utf8_helpers() {
   testing.expect(!compute_t3_settled("active", "2026-12-15T01:00:00Z", "", "", ""), "settledOverride=active should stay active")
   testing.expect(compute_t3_settled("", "2026-12-15T03:00:00Z", "2026-12-15T02:00:00Z", "", ""), "settledAt > unsettledAt should settle")
   testing.expect(!compute_t3_settled("", "2026-12-15T01:00:00Z", "2026-12-15T02:00:00Z", "", ""), "unsettledAt > settledAt should stay active")
+  // Local Duet settle/restore must not be clobbered by stale T3/OpenCode archive state
+  testing.expect(!should_sync_external_archive_state(false, true, 1000, 2000), "stale active T3 thread must not restore a thread just settled in Duet")
+  testing.expect(should_sync_external_archive_state(false, true, 3000, 2000), "newer T3 activity/unsettle should restore an archived thread")
+  testing.expect(!should_sync_external_archive_state(true, false, 1000, 2000), "stale settled T3 thread must not re-settle a thread restored in Duet")
+  testing.expect(should_sync_external_archive_state(true, false, 3000, 2000), "newer T3 settle should settle an active thread")
   // UTF-8 safe truncation must not split a 3-byte em-dash (0xE2 0x80 0x94)
   sample := "ab—cd"
   cut := truncate_utf8_bytes(sample, 4)
