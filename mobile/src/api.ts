@@ -13,6 +13,8 @@ import type {
   MobileAppSettings,
   PairedHost,
   PermissionAuditResponse,
+  PrActionResponse,
+  PrInspectResponse,
   PrListResponse,
   RaceAdoptResponse,
   RaceScorecardResponse,
@@ -86,11 +88,55 @@ export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: numb
   return `${host.activeUrl}${path}${sep}${params.join("&")}`;
 }
 
+const mobileRunsEtagCache = new Map<string, { etag: string; runs: RunRecord[] }>();
+
 export const duetApi = {
   bootstrap: (host: PairedHost) => hostFetch<BootstrapResponse>(host, "/api/bootstrap"),
-  runs: (host: PairedHost) => hostFetch<RunRecord[]>(host, "/api/runs"),
-  runDetail: (host: PairedHost, id: string) =>
-    hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(id)}`),
+  runs: async (host: PairedHost, force = false): Promise<RunRecord[]> => {
+    const cacheKey = `${host.id}:${host.activeUrl}`;
+    const cached = !force ? mobileRunsEtagCache.get(cacheKey) : undefined;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${host.token}`,
+    };
+    if (cached?.etag) {
+      headers["If-None-Match"] = cached.etag;
+    }
+    const res = await fetch(`${host.activeUrl}/api/runs`, { headers });
+    if (res.status === 304 && cached) {
+      return cached.runs;
+    }
+    const raw = await res.text();
+    let data: unknown = null;
+    if (raw) {
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        (data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+          ? (data as { error: string }).error
+          : "") ||
+        raw.trim().slice(0, 140) ||
+        `HTTP ${res.status}`;
+      throw new Error(errMsg);
+    }
+    if (!Array.isArray(data)) {
+      throw new Error(`Invalid response from server (HTTP ${res.status})`);
+    }
+    const etag = res.headers.get("etag") || res.headers.get("ETag") || "";
+    if (etag) {
+      mobileRunsEtagCache.set(cacheKey, { etag, runs: data as RunRecord[] });
+    }
+    return data as RunRecord[];
+  },
+  runDetail: (host: PairedHost, id: string, opts?: { full?: boolean }) => {
+    const qs = opts?.full ? "" : "?tail_steps=20&tail_events=300";
+    return hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(id)}${qs}`);
+  },
   syncRun: (host: PairedHost, id: string) =>
     hostFetch<{ ok: boolean; changed: boolean; source: string; detail: string }>(
       host,
@@ -107,6 +153,8 @@ export const duetApi = {
       provider: string;
       model?: string;
       cwd?: string;
+      parent_run_id?: string;
+      thread_kind?: string;
       effort?: string;
       mode?: string;
       use_worktree?: boolean;
@@ -122,8 +170,8 @@ export const duetApi = {
         provider: payload.provider,
         model: payload.model ?? "",
         cwd: payload.cwd ?? ".",
-        parent_run_id: "",
-        thread_kind: "main",
+        parent_run_id: payload.parent_run_id ?? "",
+        thread_kind: payload.thread_kind ?? "main",
         role: "",
         use_worktree: payload.use_worktree ?? false,
         effort: payload.effort ?? "",
@@ -253,6 +301,60 @@ export const duetApi = {
     }),
   prsList: (host: PairedHost, dir = ".") =>
     hostFetch<PrListResponse>(host, `/api/prs?dir=${encodeURIComponent(dir)}`),
+  prInspect: (
+    host: PairedHost,
+    opts: { url?: string; number?: string; dir?: string; diff?: boolean; logs?: boolean },
+  ) => {
+    const parts: string[] = [];
+    if (opts.url) parts.push(`url=${encodeURIComponent(opts.url)}`);
+    if (opts.number) parts.push(`number=${encodeURIComponent(opts.number)}`);
+    if (opts.dir) parts.push(`dir=${encodeURIComponent(opts.dir)}`);
+    if (opts.diff) parts.push("diff=1");
+    if (opts.logs) parts.push("logs=1");
+    return hostFetch<PrInspectResponse>(host, `/api/prs/inspect?${parts.join("&")}`);
+  },
+  prMerge: (
+    host: PairedHost,
+    payload: {
+      url?: string;
+      number?: string;
+      dir?: string;
+      method?: "squash" | "merge" | "rebase";
+      delete_branch?: boolean;
+    },
+  ) =>
+    hostFetch<PrActionResponse>(host, "/api/prs/merge", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: payload.method ?? "squash",
+        delete_branch: payload.delete_branch ?? false,
+      }),
+    }),
+  prReady: (host: PairedHost, payload: { url?: string; number?: string; dir?: string }) =>
+    hostFetch<PrActionResponse>(host, "/api/prs/ready", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: "",
+        delete_branch: false,
+      }),
+    }),
+  prRerun: (host: PairedHost, payload: { url?: string; number?: string; dir?: string }) =>
+    hostFetch<PrActionResponse>(host, "/api/prs/rerun", {
+      method: "POST",
+      body: JSON.stringify({
+        url: payload.url ?? "",
+        number: payload.number ?? "",
+        dir: payload.dir ?? ".",
+        method: "",
+        delete_branch: false,
+      }),
+    }),
   computerStatus: (host: PairedHost) =>
     hostFetch<ComputerStatusResponse>(host, "/api/computer/status"),
   computerScreenshot: (host: PairedHost, windowId = 0) =>
@@ -643,15 +745,23 @@ export function subscribeTerminalStream(
   };
 }
 
+export interface DuetStreamReadyInfo {
+  boot_id?: number;
+  last_event_id?: number;
+  sync_version?: number;
+}
+
 /**
  * Native React Native SSE subscriber using incremental XMLHttpRequest progress.
- * Authenticates via Bearer token and auto-reconnects with Last-Event-ID.
+ * Authenticates via Bearer token, supports Relay once=1 bursts, auto-recovers
+ * zombie mobile sockets via a 35s heartbeat watchdog, and reconnects with Last-Event-ID.
  */
 export function subscribeDuetStream(
   host: PairedHost,
   handlers: {
     onStatus: (connected: boolean) => void;
     onEvent: (ev: EventRecord) => void;
+    onReady?: (info: DuetStreamReadyInfo, isReconnect: boolean) => void;
     onDisconnect?: () => void;
   },
 ): () => void {
@@ -660,18 +770,46 @@ export function subscribeDuetStream(
   let retryDelay = 500;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  let readyCount = 0;
+  let wasDisconnected = false;
   const isRelayTarget = host.activeUrl.includes("/m/");
+  const WATCHDOG_MS = isRelayTarget ? 22_000 : 35_000;
+
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
 
   const connect = () => {
     if (closed) return;
+    clearWatchdog();
     const req = new XMLHttpRequest();
     xhr = req;
     let offset = 0;
     let buffer = "";
 
+    const armWatchdog = () => {
+      clearWatchdog();
+      if (closed) return;
+      watchdogTimer = setTimeout(() => {
+        if (closed || xhr !== req) return;
+        wasDisconnected = true;
+        try {
+          req.abort();
+        } catch {}
+        handlers.onStatus(false);
+        handlers.onDisconnect?.();
+        retryDelay = 400;
+        retryTimer = setTimeout(connect, 150);
+      }, WATCHDOG_MS);
+    };
+
     const url = `${host.activeUrl}/api/stream?token=${encodeURIComponent(host.token)}${
       lastId > 0 ? `&after=${lastId}` : ""
-    }`;
+    }${isRelayTarget ? "&once=1" : ""}`;
 
     req.open("GET", url, true);
     req.setRequestHeader("Authorization", `Bearer ${host.token}`);
@@ -680,10 +818,13 @@ export function subscribeDuetStream(
       req.setRequestHeader("Last-Event-ID", String(lastId));
     }
 
+    armWatchdog();
+
     const flushFrames = () => {
       const text = req.responseText || "";
       if (text.length <= offset) return;
-      buffer += text.slice(offset);
+      armWatchdog();
+      buffer += text.slice(offset).replace(/\r\n/g, "\n");
       offset = text.length;
 
       // Rotate XHR once responseText grows past 256 KB so React Native doesn't copy
@@ -723,6 +864,19 @@ export function subscribeDuetStream(
         if (evName === "ready") {
           retryDelay = 500;
           handlers.onStatus(true);
+          readyCount += 1;
+          let info: DuetStreamReadyInfo = {};
+          if (dataLines.length > 0) {
+            try {
+              info = JSON.parse(dataLines.join("\n")) as DuetStreamReadyInfo;
+              if (typeof info.last_event_id === "number" && info.last_event_id > lastId && lastId === 0) {
+                lastId = info.last_event_id;
+              }
+            } catch {}
+          }
+          const isReconnect = wasDisconnected || (!isRelayTarget && readyCount > 1);
+          wasDisconnected = false;
+          handlers.onReady?.(info, isReconnect);
         } else if (evName === "duet" && dataLines.length > 0) {
           retryDelay = 500;
           handlers.onStatus(true);
@@ -741,10 +895,11 @@ export function subscribeDuetStream(
       if (!closed) flushFrames();
     };
     req.onreadystatechange = () => {
-      if (closed) return;
+      if (closed || xhr !== req) return;
       if (req.readyState === 3) {
         flushFrames();
       } else if (req.readyState === 4) {
+        clearWatchdog();
         flushFrames();
         // Clean relay once=1 burst completion: reconnect immediately without flashing offline
         if (isRelayTarget && req.status === 200) {
@@ -754,6 +909,7 @@ export function subscribeDuetStream(
           }
           return;
         }
+        wasDisconnected = true;
         handlers.onStatus(false);
         handlers.onDisconnect?.();
         if (!closed) {
@@ -764,13 +920,17 @@ export function subscribeDuetStream(
       }
     };
     req.onerror = () => {
-      if (closed) return;
+      if (closed || xhr !== req) return;
+      clearWatchdog();
+      wasDisconnected = true;
       handlers.onStatus(false);
     };
 
     try {
       req.send();
     } catch {
+      clearWatchdog();
+      wasDisconnected = true;
       handlers.onStatus(false);
       if (!closed) retryTimer = setTimeout(connect, 2500);
     }
@@ -780,6 +940,7 @@ export function subscribeDuetStream(
 
   return () => {
     closed = true;
+    clearWatchdog();
     if (retryTimer) clearTimeout(retryTimer);
     if (xhr) {
       try {

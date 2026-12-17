@@ -141,6 +141,9 @@ function DuetMobileInner() {
   const [refreshing, setRefreshing] = useState(false);
   const [issues, setIssues] = useState<IssueSummary[]>([]);
   const [issuesExpanded, setIssuesExpanded] = useState(false);
+  const [expandedChildrenByParent, setExpandedChildrenByParent] = useState<Record<string, boolean>>({});
+  const [showAllSubsByParent, setShowAllSubsByParent] = useState<Record<string, boolean>>({});
+  const [draftParentRun, setDraftParentRun] = useState<RunRecord | null>(null);
 
   // Active thread & files jump state
   const [openRunId, setOpenRunId] = useState<string | null>(null);
@@ -462,8 +465,7 @@ function DuetMobileInner() {
       setProviders(boot.providers ?? []);
       setWorkflows(wfList ?? boot.workflows ?? []);
       setDefaultProvider(boot.default_provider || "claude");
-      const visibleRuns = (boot.runs ?? []).filter((r) => r.thread_kind !== "subagent");
-      setRuns(visibleRuns);
+      setRuns(boot.runs ?? []);
       if (iss?.items) setIssues(iss.items);
       setConnected(true);
 
@@ -493,14 +495,30 @@ function DuetMobileInner() {
     }
   }, []);
 
-  // Re-sync immediately when returning from phone sleep / background
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const connectedRef = useRef(false);
+  const backgroundedAtRef = useRef(0);
+  const seenBootIdRef = useRef(0);
+
+  useEffect(() => {
+    connectedRef.current = connected;
+  }, [connected]);
+
+  // Re-sync immediately when returning from phone sleep / background and revive stale XHR SSE sockets
   useEffect(() => {
     if (!activeHost) return;
     const sub = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active") {
+      if (nextState === "background" || nextState === "inactive") {
+        backgroundedAtRef.current = Date.now();
+      } else if (nextState === "active") {
+        const awayMs = backgroundedAtRef.current > 0 ? Date.now() - backgroundedAtRef.current : 0;
+        backgroundedAtRef.current = 0;
         void fetchHostData(activeHost);
         if (openRunIdRef.current) {
           void loadRunDetail(openRunIdRef.current);
+        }
+        if (!connectedRef.current || awayMs > 4000) {
+          setStreamEpoch((v) => v + 1);
         }
       }
     });
@@ -636,8 +654,28 @@ function DuetMobileInner() {
           nextRun = { ...nextRun, archived: true, settled_at: ts, updated_at: ts };
         } else if (ev.kind === "run_restored") {
           nextRun = { ...nextRun, archived: false, updated_at: ts };
+        } else if (ev.kind === "workspace_moved" && ev.text) {
+          nextRun = { ...nextRun, workspace: ev.text, updated_at: ts };
         } else if (ev.kind === "run_updated" && ev.text) {
-          nextRun = { ...nextRun, title: ev.text, updated_at: ts };
+          let nextTitle = nextRun.title;
+          let nextPinned = nextRun.pinned;
+          if (ev.text.trim().startsWith("{")) {
+            try {
+              const p = JSON.parse(ev.text) as {
+                title?: string;
+                set_title?: boolean;
+                pinned?: boolean;
+                set_pinned?: boolean;
+              };
+              if (p.set_title && typeof p.title === "string") nextTitle = p.title;
+              if (p.set_pinned && typeof p.pinned === "boolean") nextPinned = p.pinned;
+            } catch {
+              nextTitle = ev.text;
+            }
+          } else {
+            nextTitle = ev.text;
+          }
+          nextRun = { ...nextRun, title: nextTitle, pinned: nextPinned, updated_at: ts };
         }
       }
 
@@ -693,6 +731,22 @@ function DuetMobileInner() {
 
     const unsubscribe = subscribeDuetStream(activeHost, {
       onStatus: (ok) => setConnected(ok),
+      onReady: (info, isReconnect) => {
+        const bootChanged =
+          typeof info.boot_id === "number" &&
+          info.boot_id > 0 &&
+          seenBootIdRef.current > 0 &&
+          info.boot_id !== seenBootIdRef.current;
+        if (typeof info.boot_id === "number" && info.boot_id > 0) {
+          seenBootIdRef.current = info.boot_id;
+        }
+        if (isReconnect || bootChanged) {
+          void fetchHostData(activeHost);
+          if (openRunIdRef.current) {
+            void loadRunDetail(openRunIdRef.current);
+          }
+        }
+      },
       onDisconnect: () => {
         // Automatically probe LAN <-> Tailscale failover when network changes
         const now = Date.now();
@@ -722,12 +776,26 @@ function DuetMobileInner() {
           } catch {}
           return;
         }
+        if (ev.kind === "run_deleted" && ev.run_id) {
+          const delId = ev.run_id;
+          setRuns((prev) => prev.filter((r) => r.id !== delId));
+          setDetailsMap((prev) => {
+            if (!prev[delId]) return prev;
+            const copy = { ...prev };
+            delete copy[delId];
+            return copy;
+          });
+          if (openRunIdRef.current === delId) {
+            setOpenRunId(null);
+          }
+          return;
+        }
         if (ev.kind === "run_synced" || ev.kind === "runs_imported") {
           const known = Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
           if (!known || ev.kind === "runs_imported") {
             void duetApi
               .runs(activeHost)
-              .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
+              .then((all) => setRuns(all))
               .catch(() => {});
           }
           if (ev.run_id && openRunIdRef.current === ev.run_id) {
@@ -777,9 +845,7 @@ function DuetMobileInner() {
             const parsed = JSON.parse(ev.text) as RunRecord;
             if (parsed && parsed.id) {
               createdRunInstant = parsed;
-              if (parsed.thread_kind !== "subagent") {
-                setRuns((prev) => (prev.some((r) => r.id === parsed.id) ? prev : [parsed, ...prev]));
-              }
+              setRuns((prev) => (prev.some((r) => r.id === parsed.id) ? prev : [parsed, ...prev]));
               setDetailsMap((prev) => {
                 if (prev[parsed.id]) return prev;
                 const initStep: StepRecord = {
@@ -842,8 +908,28 @@ function DuetMobileInner() {
                 upd = { ...cur, archived: true, settled_at: ts, updated_at: ts };
               } else if (ev.kind === "run_restored") {
                 upd = { ...cur, archived: false, updated_at: ts };
+              } else if (ev.kind === "workspace_moved" && ev.text) {
+                upd = { ...cur, workspace: ev.text, updated_at: ts };
               } else if (ev.kind === "run_updated" && ev.text) {
-                upd = { ...cur, title: ev.text, updated_at: ts };
+                let nextTitle = cur.title;
+                let nextPinned = cur.pinned;
+                if (ev.text.trim().startsWith("{")) {
+                  try {
+                    const p = JSON.parse(ev.text) as {
+                      title?: string;
+                      set_title?: boolean;
+                      pinned?: boolean;
+                      set_pinned?: boolean;
+                    };
+                    if (p.set_title && typeof p.title === "string") nextTitle = p.title;
+                    if (p.set_pinned && typeof p.pinned === "boolean") nextPinned = p.pinned;
+                  } catch {
+                    nextTitle = ev.text;
+                  }
+                } else {
+                  nextTitle = ev.text;
+                }
+                upd = { ...cur, title: nextTitle, pinned: nextPinned, updated_at: ts };
               }
               if (!upd) return prev;
               const next = prev.slice();
@@ -859,10 +945,21 @@ function DuetMobileInner() {
         if (!knownRun || ev.kind === "workspace_moved" || ev.kind === "run_promoted") {
           void duetApi
             .runs(activeHost)
-            .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
+            .then((all) => setRuns(all))
             .catch(() => {});
         }
         if (ev.run_id && openRunIdRef.current === ev.run_id) {
+          void loadRunDetail(ev.run_id);
+        } else if (
+          createdRunInstant?.parent_run_id &&
+          openRunIdRef.current === createdRunInstant.parent_run_id
+        ) {
+          void loadRunDetail(createdRunInstant.parent_run_id);
+        } else if (
+          (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed" || ev.kind === "subagent") &&
+          ev.run_id &&
+          openRunIdRef.current === ev.run_id
+        ) {
           void loadRunDetail(ev.run_id);
         }
         if (
@@ -879,7 +976,7 @@ function DuetMobileInner() {
       if (deltaTimer) clearTimeout(deltaTimer);
       unsubscribe();
     };
-  }, [activeHost, fetchHostData, loadRunDetail]);
+  }, [activeHost, fetchHostData, loadRunDetail, streamEpoch]);
 
   const handleSelectHost = (host: PairedHost) => {
     setActiveHostId(host.id);
@@ -1032,7 +1129,7 @@ function DuetMobileInner() {
         };
       });
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      showBriefHud(`Moved to ${targetWs === "home" ? "⌂ Home" : `/${targetWs}`}`);
+      showBriefHud(`Moved to ${targetWs === "home" ? "Home" : `/${targetWs}`}`);
 
       try {
         await duetApi.moveWorkspace(activeHost, run.id, targetWs, nextCwd);
@@ -1051,10 +1148,16 @@ function DuetMobileInner() {
   );
   moveRunToWorkspaceRef.current = moveRunToWorkspace;
 
-  const startBlankChat = (ws?: string) => {
+  const startBlankChat = (ws?: string, parentRun: RunRecord | null = null) => {
     void Haptics.selectionAsync();
-    if (ws) setDraftWorkspace(ws);
-    else if (selectedWsFilter) setDraftWorkspace(selectedWsFilter);
+    if (parentRun) {
+      setDraftWorkspace(parentRun.workspace || ws || "home");
+      setDraftParentRun(parentRun);
+    } else {
+      setDraftParentRun(null);
+      if (ws) setDraftWorkspace(ws);
+      else if (selectedWsFilter) setDraftWorkspace(selectedWsFilter);
+    }
     setOpenRunId(null);
     setActiveTool(null);
     closeDrawer();
@@ -1096,6 +1199,8 @@ function DuetMobileInner() {
     provider: string;
     mode: "default" | "plan" | "auto" | "conductor";
     verifyLoopMax: number;
+    parentRunId?: string;
+    threadKind?: string;
   }) => {
     if (!activeHost) return;
     const ws = payload.workspace || "home";
@@ -1106,9 +1211,12 @@ function DuetMobileInner() {
       prompt: payload.prompt,
       provider: payload.provider || defaultProvider,
       cwd,
+      parent_run_id: payload.parentRunId ?? draftParentRun?.id ?? "",
+      thread_kind: payload.threadKind ?? (draftParentRun ? "side" : "main"),
       mode: payload.mode,
       verify_loop_max: payload.verifyLoopMax,
     });
+    setDraftParentRun(null);
     setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
     setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
     setOpenRunId(created.run.id);
@@ -1205,12 +1313,46 @@ function DuetMobileInner() {
     }
   };
 
+  const childrenByParent = useMemo(() => {
+    const sides = new Map<string, RunRecord[]>();
+    const subs = new Map<string, RunRecord[]>();
+    for (const r of runs) {
+      if (r.archived || !r.parent_run_id) continue;
+      if (r.thread_kind === "subagent") {
+        const arr = subs.get(r.parent_run_id) ?? [];
+        arr.push(r);
+        subs.set(r.parent_run_id, arr);
+      } else if (r.thread_kind === "side") {
+        const arr = sides.get(r.parent_run_id) ?? [];
+        arr.push(r);
+        sides.set(r.parent_run_id, arr);
+      }
+    }
+    return { sides, subs };
+  }, [runs]);
+
   const filteredRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const visibleIds = new Set(
+      runs
+        .filter((r) => {
+          if (r.thread_kind === "subagent") return false;
+          if (threadBucket === "active" && r.archived) return false;
+          if (threadBucket === "settled" && !r.archived) return false;
+          if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
+          return true;
+        })
+        .map((r) => r.id),
+    );
     return runs.filter((r) => {
+      if (r.thread_kind === "subagent") return false;
       if (threadBucket === "active" && r.archived) return false;
       if (threadBucket === "settled" && !r.archived) return false;
       if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
+      // Nest non-archived side chats under their parent when not searching
+      if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
+        return false;
+      }
       if (!q) return true;
       return (
         (r.title || "").toLowerCase().includes(q) ||
@@ -1224,6 +1366,7 @@ function DuetMobileInner() {
     let working = 0;
     let settled = 0;
     for (const r of runs) {
+      if (r.thread_kind === "subagent") continue;
       if (r.archived) settled += 1;
       else working += 1;
     }
@@ -1315,7 +1458,7 @@ function DuetMobileInner() {
       setActiveTool(null);
     }
     const arrow = delta > 0 ? "↓" : "↑";
-    setWsHud(`${arrow} ${nextWs === "home" ? "⌂ Home" : `/${nextWs}`} (${nextIdx + 1}/${workspaces.length})`);
+    setWsHud(`${arrow} ${nextWs === "home" ? "Home" : `/${nextWs}`} (${nextIdx + 1}/${workspaces.length})`);
     if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
     wsHudTimerRef.current = setTimeout(() => setWsHud(""), 1050);
   };
@@ -1503,6 +1646,9 @@ function DuetMobileInner() {
           host={activeHost}
           connected={connected}
           detail={activeDetail}
+          allRuns={runs}
+          detailsMap={detailsMap}
+          draftParentRun={draftParentRun}
           providers={providers}
           workflows={workflows}
           defaultProvider={defaultProvider}
@@ -1523,6 +1669,8 @@ function DuetMobileInner() {
           onDragDrawerEnd={finishDrawerDrag}
           drawerWidth={DRAWER_WIDTH}
           onStartNewThread={startNewThread}
+          onStartSideChat={(parentRun) => startBlankChat(parentRun.workspace, parentRun)}
+          onClearDraftParent={() => setDraftParentRun(null)}
           onStartRace={startRace}
           onVerifyRace={(gid) => void handleVerifyRace(gid)}
           onAdoptRaceWinner={(gid, wid) => void handleAdoptRaceWinner(gid, wid)}
@@ -1530,11 +1678,15 @@ function DuetMobileInner() {
           onOpenOverview={() => setOverviewOpen(true)}
           onNewChat={() => startBlankChat()}
           onOpenTools={() => setToolsOpen(true)}
+          onOpenDiff={() => setActiveTool("diff")}
           onBack={() => startBlankChat()}
           onOptimisticSteer={handleOptimisticSteer}
           onRollbackOptimisticSteer={handleRollbackOptimisticSteer}
           onRefresh={() => {
             if (openRunId) void loadRunDetail(openRunId);
+          }}
+          onHydrateRun={(id) => {
+            if (!detailsMap[id]) void loadRunDetail(id);
           }}
           onMoveRunToWorkspace={moveRunToWorkspace}
           onOpenFile={openFileFromThread}
@@ -1614,7 +1766,7 @@ function DuetMobileInner() {
                     setControlsOpen(true);
                   }}
                 >
-                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>⚙</Text>
+                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>Controls</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.newBtn, { backgroundColor: theme.accent }]}
@@ -1671,7 +1823,7 @@ function DuetMobileInner() {
                 <View style={[styles.drawerDropZone, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
                   <Text style={[styles.drawerDropTitle, { color: theme.accent }]}>
                     {drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
-                      ? `Release to move to ${drawerHoverWs === "home" ? "⌂ Home" : `/${drawerHoverWs}`}`
+                      ? `Release to move to ${drawerHoverWs === "home" ? "Home" : `/${drawerHoverWs}`}`
                       : "Drop onto a workspace"}
                   </Text>
                   <View style={styles.drawerDropGrid}>
@@ -1710,7 +1862,7 @@ function DuetMobileInner() {
                               { color: isHover ? theme.accentText : theme.text },
                             ]}
                           >
-                            {ws === "home" ? "⌂ Home" : `/${ws}`}
+                            {ws === "home" ? "Home" : `/${ws}`}
                           </Text>
                         </View>
                       );
@@ -1779,7 +1931,7 @@ function DuetMobileInner() {
                       onPress={() => setIssuesExpanded((v) => !v)}
                     >
                       <Text style={[styles.issuesTitle, { color: theme.text }]}>
-                        ✦ Open Issues ({issues.length})
+                        Open Issues ({issues.length})
                       </Text>
                       <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>
                         {issuesExpanded ? "Hide ▾" : "Show ›"}
@@ -1824,7 +1976,7 @@ function DuetMobileInner() {
                                 })
                               }
                             >
-                              <Text style={[styles.issueActTxt, { color: theme.accentText }]}>✦</Text>
+                              <Text style={[styles.issueActTxt, { color: theme.accentText }]}>Run</Text>
                             </Pressable>
                           </View>
                         );
@@ -1844,9 +1996,20 @@ function DuetMobileInner() {
                         ? theme.err
                         : theme.ok;
                   const isLifted = drawerDrag?.run.id === run.id;
+                  const childSides = childrenByParent.sides.get(run.id) ?? [];
+                  const childSubs = childrenByParent.subs.get(run.id) ?? [];
+                  const liveChildSubs = childSubs.filter((c) => c.status === "running" || c.status === "pending").length;
+                  const hasChildren = childSides.length > 0 || childSubs.length > 0;
+                  const isChildSelected =
+                    childSides.some((c) => c.id === openRunId) ||
+                    childSubs.some((c) => c.id === openRunId);
+                  const childrenExpanded =
+                    expandedChildrenByParent[run.id] ?? (liveChildSubs > 0 || isChildSelected);
+                  const showAllSubs = Boolean(showAllSubsByParent[run.id]);
+                  const visibleChildSubs = showAllSubs ? childSubs : childSubs.slice(0, 6);
                   return (
+                    <View key={run.id}>
                     <Pressable
-                      key={run.id}
                       style={[
                         styles.threadRow,
                         { borderBottomColor: theme.border },
@@ -1900,6 +2063,45 @@ function DuetMobileInner() {
                           {run.status === "running" && (
                             <Text style={[styles.runningTxt, { color: theme.warn }]}>Working…</Text>
                           )}
+                          {hasChildren && (
+                            <Pressable
+                              hitSlop={6}
+                              style={[
+                                styles.childPill,
+                                {
+                                  borderColor: liveChildSubs > 0 ? theme.accent : theme.border,
+                                  backgroundColor: theme.bgCard,
+                                },
+                              ]}
+                              onPress={(e) => {
+                                e.stopPropagation?.();
+                                void Haptics.selectionAsync();
+                                setExpandedChildrenByParent((prev) => ({
+                                  ...prev,
+                                  [run.id]: !childrenExpanded,
+                                }));
+                              }}
+                            >
+                              <Text
+                                style={[
+                                  styles.childPillTxt,
+                                  { color: liveChildSubs > 0 ? theme.accent : theme.textMuted },
+                                ]}
+                              >
+                                {[
+                                  childSides.length > 0 ? `${childSides.length} side` : "",
+                                  childSubs.length > 0
+                                    ? liveChildSubs > 0
+                                      ? `${liveChildSubs}/${childSubs.length} sub`
+                                      : `${childSubs.length} sub`
+                                    : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}{" "}
+                                {childrenExpanded ? "▾" : "▸"}
+                              </Text>
+                            </Pressable>
+                          )}
                         </View>
                       </View>
                       {workspaces.length > 1 && (
@@ -1921,6 +2123,79 @@ function DuetMobileInner() {
                         </Pressable>
                       )}
                     </Pressable>
+                    {hasChildren && childrenExpanded && (
+                      <View style={[styles.childTree, { borderLeftColor: theme.border }]}>
+                        {childSides.map((sc) => {
+                          const scTitle = (sc.title || "").trim() || cleanSnippet(sc.prompt) || "Side chat";
+                          const scSel = openRunId === sc.id && !activeTool;
+                          const scDot =
+                            sc.status === "running" || sc.status === "waiting_approval"
+                              ? theme.warn
+                              : sc.status === "failed"
+                                ? theme.err
+                                : theme.ok;
+                          return (
+                            <Pressable
+                              key={sc.id}
+                              style={[
+                                styles.childRow,
+                                scSel && { backgroundColor: theme.bgElevated },
+                              ]}
+                              onPress={() => void openThread(sc)}
+                            >
+                              <View style={[styles.childDot, { backgroundColor: scDot }]} />
+                              <Text style={[styles.childKind, { color: theme.textDim }]}>Side</Text>
+                              <Text style={[styles.childTitle, { color: theme.textSoft }]} numberOfLines={1}>
+                                {scTitle}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        {visibleChildSubs.map((sub) => {
+                          const subLabel =
+                            (sub.role || "").trim() ||
+                            (sub.title || "").trim() ||
+                            cleanSnippet(sub.prompt) ||
+                            "Subagent";
+                          const subSel = openRunId === sub.id && !activeTool;
+                          const subDot =
+                            sub.status === "running" || sub.status === "pending"
+                              ? theme.warn
+                              : sub.status === "failed"
+                                ? theme.err
+                                : theme.ok;
+                          return (
+                            <Pressable
+                              key={sub.id}
+                              style={[
+                                styles.childRow,
+                                subSel && { backgroundColor: theme.bgElevated },
+                              ]}
+                              onPress={() => void openThread(sub)}
+                            >
+                              <View style={[styles.childDot, { backgroundColor: subDot }]} />
+                              <Text style={[styles.childKind, { color: theme.textDim }]}>Sub</Text>
+                              <Text style={[styles.childTitle, { color: theme.textSoft }]} numberOfLines={1}>
+                                {subLabel}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        {childSubs.length > 6 && (
+                          <Pressable
+                            style={styles.childMoreBtn}
+                            onPress={() =>
+                              setShowAllSubsByParent((prev) => ({ ...prev, [run.id]: !showAllSubs }))
+                            }
+                          >
+                            <Text style={[styles.childMoreTxt, { color: theme.textMuted }]}>
+                              {showAllSubs ? "Show fewer" : `Show all ${childSubs.length} subagents`}
+                            </Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    )}
+                    </View>
                   );
                 })}
                 {filteredRuns.length === 0 && (
@@ -1985,7 +2260,7 @@ function DuetMobileInner() {
                   numberOfLines={1}
                 >
                   {drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
-                    ? `→ ${drawerHoverWs === "home" ? "⌂ Home" : `/${drawerHoverWs}`}`
+                    ? `→ ${drawerHoverWs === "home" ? "Home" : `/${drawerHoverWs}`}`
                     : "Drag onto a workspace above"}
                 </Text>
               </Animated.View>
@@ -2046,7 +2321,6 @@ function DuetMobileInner() {
                 setOverviewOpen(true);
               }}
             >
-              <Text style={{ fontSize: 15, color: theme.accent }}>◈</Text>
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
                 Niri Overview (All Workspaces &amp; Columns)
               </Text>
@@ -2060,7 +2334,6 @@ function DuetMobileInner() {
                 setControlsOpen(true);
               }}
             >
-              <Text style={{ fontSize: 15, color: theme.accent }}>⚙</Text>
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
                 Permissions, Schedules &amp; Broadcast
               </Text>
@@ -2410,4 +2683,31 @@ const styles = StyleSheet.create({
   },
   drawerGhostTitle: { fontSize: 12.5, fontWeight: "700" },
   drawerGhostSub: { fontSize: 11, fontWeight: "600", fontFamily: "monospace" },
+  childPill: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  childPillTxt: { fontSize: 10.5, fontWeight: "600" },
+  childTree: {
+    marginLeft: 14,
+    paddingLeft: 10,
+    borderLeftWidth: 1,
+    paddingBottom: 6,
+    gap: 2,
+  },
+  childRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  childDot: { width: 6, height: 6, borderRadius: 999 },
+  childKind: { fontSize: 10, fontWeight: "700", textTransform: "uppercase" },
+  childTitle: { flex: 1, fontSize: 12.5 },
+  childMoreBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+  childMoreTxt: { fontSize: 11.5, fontWeight: "600" },
 });

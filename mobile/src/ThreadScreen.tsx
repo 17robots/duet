@@ -29,6 +29,22 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authAssetUrl, duetApi } from "./api";
 import { isHorizontalSwipeLocked, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
+import {
+  type PrReference,
+  extractPrReferences,
+  extractPrsFromDetail,
+  getCachedPr,
+  parsePrUrl,
+  prCacheKey,
+  prStateKind,
+  prStateLabel,
+} from "./prUtils";
+import {
+  ThreadInfoModal,
+  type MobileThreadInfoPrItem,
+  type MobileThreadInfoSideChatItem,
+  type MobileThreadInfoSubagentItem,
+} from "./ThreadInfoModal";
 import { useTheme } from "./theme";
 import {
   importSourceLabel,
@@ -49,6 +65,9 @@ interface ThreadScreenProps {
   host: PairedHost;
   connected: boolean;
   detail: RunDetailResponse | null;
+  allRuns?: RunRecord[];
+  detailsMap?: Record<string, RunDetailResponse>;
+  draftParentRun?: RunRecord | null;
   providers: ProviderStatus[];
   workflows: WorkflowFileInfo[];
   defaultProvider: string;
@@ -81,7 +100,11 @@ interface ThreadScreenProps {
     provider: string;
     mode: "default" | "plan" | "auto" | "conductor";
     verifyLoopMax: number;
+    parentRunId?: string;
+    threadKind?: string;
   }) => Promise<void>;
+  onStartSideChat?: (parentRun: RunRecord) => void;
+  onClearDraftParent?: () => void;
   onStartRace: (payload: {
     workspace: string;
     prompt: string;
@@ -96,10 +119,12 @@ interface ThreadScreenProps {
   onOpenOverview: () => void;
   onNewChat: () => void;
   onOpenTools: () => void;
+  onOpenDiff?: () => void;
   onBack: () => void;
   onOptimisticSteer?: (runId: string, prompt: string, provider?: string) => string;
   onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
   onRefresh: () => void;
+  onHydrateRun?: (runId: string) => void;
   onMoveRunToWorkspace?: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
 }
@@ -392,6 +417,7 @@ interface TurnRowProps {
   fallbackPrompt: string;
   acts: EventRecord[];
   htmlRenders: HtmlRenderCardItem[];
+  prs: PrReference[];
   expanded: boolean;
   copiedUser: boolean;
   copiedAssistant: boolean;
@@ -404,6 +430,7 @@ interface TurnRowProps {
   onOpenFile: (path: string, line?: number) => void;
   onPreviewImage: (uri: string, name: string) => void;
   onOpenHtmlPreview: (title: string, url: string) => void;
+  onOpenPr: (pr: PrReference) => void;
 }
 
 const TurnRow = memo(function TurnRow({
@@ -411,6 +438,7 @@ const TurnRow = memo(function TurnRow({
   fallbackPrompt,
   acts,
   htmlRenders,
+  prs,
   expanded,
   copiedUser,
   copiedAssistant,
@@ -423,6 +451,7 @@ const TurnRow = memo(function TurnRow({
   onOpenFile,
   onPreviewImage,
   onOpenHtmlPreview,
+  onOpenPr,
 }: TurnRowProps) {
   const { theme } = useTheme();
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
@@ -450,7 +479,7 @@ const TurnRow = memo(function TurnRow({
             ]}
           >
             <Text style={[styles.compactPillTxt, { color: theme.accent }]}>
-              ⚡ {step.title || "Compacted Context"} · ~{estK}k tok {expanded ? "▾" : "›"}
+              {step.title || "Compacted Context"} · ~{estK}k tok {expanded ? "▾" : "›"}
             </Text>
           </View>
           <View style={[styles.compactLine, { backgroundColor: theme.border }]} />
@@ -504,7 +533,7 @@ const TurnRow = memo(function TurnRow({
                     { color: copiedUser ? theme.ok : theme.textMuted },
                   ]}
                 >
-                  {copiedUser ? "✓" : "⧉"}
+                  {copiedUser ? "Copied" : "Copy"}
                 </Text>
               </Pressable>
               <View
@@ -599,6 +628,45 @@ const TurnRow = memo(function TurnRow({
         </View>
       )}
 
+      {/* Slim Inline PR Rows pinned to the turn where created/referenced */}
+      {prs.length > 0 && (
+        <View style={{ gap: 4, marginVertical: 2 }}>
+          {prs.map((pr) => {
+            const cached = getCachedPr(prCacheKey(pr));
+            const kind = prStateKind(cached, pr.draftHint);
+            const dotC =
+              kind === "merged"
+                ? "#c084fc"
+                : kind === "closed"
+                  ? theme.err
+                  : kind === "draft"
+                    ? theme.textMuted
+                    : theme.ok;
+            return (
+              <Pressable
+                key={prCacheKey(pr)}
+                style={[
+                  styles.inlinePrRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgCard },
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onOpenPr(pr);
+                }}
+              >
+                <View style={[styles.inlinePrDot, { backgroundColor: dotC }]} />
+                <Text style={[styles.inlinePrNum, { color: dotC }]}>#{pr.number}</Text>
+                <Text style={[styles.inlinePrTitle, { color: theme.textSoft }]} numberOfLines={1}>
+                  {cached?.title || pr.titleHint || pr.repo}
+                </Text>
+                <Text style={[styles.inlinePrState, { color: dotC }]}>{prStateLabel(kind)}</Text>
+                <Text style={{ color: theme.textDim, fontSize: 13 }}>›</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
       {/* Interactive HTML Render Cards produced on this turn */}
       {htmlRenders.length > 0 && (
         <View style={{ gap: 6 }}>
@@ -640,7 +708,7 @@ const TurnRow = memo(function TurnRow({
                   { color: copiedAssistant ? theme.ok : theme.textMuted },
                 ]}
               >
-                {copiedAssistant ? "✓ Copied" : "⧉ Copy"}
+                {copiedAssistant ? "Copied" : "Copy"}
               </Text>
             </Pressable>
           </View>
@@ -756,7 +824,7 @@ function MobilePromptCard({
       ]}
     >
       <Text style={[styles.promptTitle, { color: theme.text }]}>
-        {prompt.is_secret ? "🔒 " : ""}
+        {prompt.is_secret ? "Secret · " : ""}
         {prompt.title || "Question"}
       </Text>
       {parsed.map((q, idx) => {
@@ -891,6 +959,9 @@ export function ThreadScreen({
   host,
   connected,
   detail,
+  allRuns = [],
+  detailsMap = {},
+  draftParentRun = null,
   providers,
   workflows,
   defaultProvider,
@@ -911,6 +982,8 @@ export function ThreadScreen({
   onDragDrawerEnd,
   drawerWidth = 300,
   onStartNewThread,
+  onStartSideChat,
+  onClearDraftParent,
   onStartRace,
   onVerifyRace,
   onAdoptRaceWinner,
@@ -918,10 +991,12 @@ export function ThreadScreen({
   onOpenOverview,
   onNewChat,
   onOpenTools,
+  onOpenDiff,
   onBack,
   onOptimisticSteer,
   onRollbackOptimisticSteer,
   onRefresh,
+  onHydrateRun,
   onMoveRunToWorkspace,
   onOpenFile,
 }: ThreadScreenProps) {
@@ -948,6 +1023,8 @@ export function ThreadScreen({
   const [raceWorktree, setRaceWorktree] = useState(true);
   const [raceAutoVerify, setRaceAutoVerify] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [infoInitialPr, setInfoInitialPr] = useState<PrReference | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [moveWsExpanded, setMoveWsExpanded] = useState(false);
@@ -1429,6 +1506,152 @@ export function ThreadScreen({
     return byStep;
   }, [detail?.events, detail?.steps]);
 
+  const EMPTY_PRS: PrReference[] = useMemo(() => [], []);
+
+  const prsByStep = useMemo(() => {
+    const byStep: Record<string, PrReference[]> = {};
+    const all: PrReference[] = [];
+    const seen = new Set<string>();
+    const steps = detail?.steps ?? [];
+    const stepIds = new Set(steps.map((s) => s.step_id));
+    const fallbackSid = steps.length > 0 ? steps[steps.length - 1].step_id : "";
+    const push = (sid: string, ref: PrReference) => {
+      const k = prCacheKey(ref);
+      if (seen.has(k)) return;
+      seen.add(k);
+      all.push(ref);
+      const targetSid = sid && stepIds.has(sid) ? sid : fallbackSid;
+      if (targetSid) {
+        if (!byStep[targetSid]) byStep[targetSid] = [];
+        byStep[targetSid].push(ref);
+      }
+    };
+    for (const ev of detail?.events ?? []) {
+      if (!ev.text) continue;
+      if (ev.kind === "pr_opened" || ev.kind === "pr_linked") {
+        let ref: PrReference | null = null;
+        try {
+          const p = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
+          if (p?.url) {
+            const parsed = parsePrUrl(p.url);
+            if (parsed) ref = { ...parsed, titleHint: p.title || undefined, draftHint: Boolean(p.draft) };
+          }
+        } catch {}
+        if (!ref) ref = parsePrUrl(ev.text);
+        if (ref) push(ev.step_id || "", ref);
+      } else if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") {
+        for (const r of extractPrReferences(ev.text)) push(ev.step_id || "", r);
+      }
+    }
+    for (const st of steps) {
+      if (st.output) {
+        for (const r of extractPrReferences(st.output)) push(st.step_id, r);
+      }
+    }
+    return { byStep, all };
+  }, [detail?.events, detail?.steps]);
+
+  const sideChatsForRun = useMemo<MobileThreadInfoSideChatItem[]>(() => {
+    if (!run) return [];
+    const out: MobileThreadInfoSideChatItem[] = [];
+    for (const r of allRuns) {
+      if (r.archived || r.thread_kind !== "side" || r.parent_run_id !== run.id) continue;
+      const d = detailsMap[r.id];
+      const prs = extractPrsFromDetail(d);
+      const subIds = new Set<string>();
+      let liveSubs = 0;
+      for (const sr of allRuns) {
+        if (sr.thread_kind === "subagent" && sr.parent_run_id === r.id) {
+          subIds.add(sr.id);
+          if (sr.status === "running" || sr.status === "pending" || sr.status === "waiting_approval") {
+            liveSubs += 1;
+          }
+        }
+      }
+      for (const ch of d?.children ?? []) {
+        if (ch.run.thread_kind === "subagent" && !subIds.has(ch.run.id)) {
+          subIds.add(ch.run.id);
+          if (ch.run.status === "running" || ch.run.status === "pending") liveSubs += 1;
+        }
+      }
+      out.push({
+        run: r,
+        title: (r.title || "").trim() || parseUserTextAndImages(r.prompt).text.slice(0, 52) || "Side chat",
+        prCount: prs.length,
+        subagentCount: subIds.size,
+        liveSubagents: liveSubs,
+      });
+    }
+    return out;
+  }, [run, allRuns, detailsMap]);
+
+  const subagentsForRun = useMemo<MobileThreadInfoSubagentItem[]>(() => {
+    if (!run) return [];
+    const out: MobileThreadInfoSubagentItem[] = [];
+    const seen = new Set<string>();
+    for (const ch of detail?.children ?? []) {
+      seen.add(ch.run.id);
+      out.push({ run: ch.run, steps: ch.steps, events: ch.events });
+    }
+    for (const r of allRuns) {
+      if (r.thread_kind === "subagent" && r.parent_run_id === run.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        const d = detailsMap[r.id];
+        out.push({ run: d?.run ?? r, steps: d?.steps, events: d?.events });
+      }
+    }
+    return out;
+  }, [run, detail?.children, allRuns, detailsMap]);
+
+  const hasLiveSubagents = useMemo(
+    () =>
+      subagentsForRun.some(
+        (s) =>
+          s.run.status === "running" ||
+          s.run.status === "pending" ||
+          s.run.status === "waiting_approval" ||
+          s.run.status === "waiting_input",
+      ),
+    [subagentsForRun],
+  );
+
+  const allInfoPrs = useMemo<MobileThreadInfoPrItem[]>(() => {
+    const out: MobileThreadInfoPrItem[] = [];
+    const seen = new Set<string>();
+    const push = (pr: PrReference, sourceLabel?: string) => {
+      const k = prCacheKey(pr);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ pr, sourceLabel });
+    };
+    for (const p of prsByStep.all) push(p);
+    for (const sc of sideChatsForRun) {
+      for (const p of extractPrsFromDetail(detailsMap[sc.run.id])) {
+        push(p, sc.title);
+      }
+    }
+    return out;
+  }, [prsByStep.all, sideChatsForRun, detailsMap]);
+
+  const parentRunForCurrent = useMemo(
+    () => (run?.parent_run_id ? allRuns.find((r) => r.id === run.parent_run_id) ?? null : null),
+    [run?.parent_run_id, allRuns],
+  );
+
+  const openThreadInfoSheet = useCallback(
+    (initialPr: PrReference | null = null) => {
+      void Haptics.selectionAsync();
+      setInfoInitialPr(initialPr);
+      setInfoOpen(true);
+      if (onHydrateRun) {
+        for (const sc of sideChatsForRun) {
+          if (!detailsMap[sc.run.id]) onHydrateRun(sc.run.id);
+        }
+      }
+    },
+    [onHydrateRun, sideChatsForRun, detailsMap],
+  );
+
   const sendReply = async () => {
     const text = reply.trim();
     if ((!text && attachments.length === 0) || sending) return;
@@ -1864,6 +2087,24 @@ export function ThreadScreen({
         </View>
 
         <View style={styles.headerRight}>
+          {run && (
+            <Pressable
+              style={[
+                styles.hdrInfoPill,
+                {
+                  borderColor: hasLiveSubagents ? theme.accent : theme.border,
+                  backgroundColor: theme.bgCard,
+                },
+              ]}
+              hitSlop={6}
+              onPress={() => openThreadInfoSheet(null)}
+            >
+              {hasLiveSubagents && (
+                <View style={[styles.syncDot, { backgroundColor: theme.accent }]} />
+              )}
+              <Text style={[styles.hdrInfoTxt, { color: theme.textSoft }]}>Info</Text>
+            </Pressable>
+          )}
           <Pressable
             style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
             hitSlop={6}
@@ -1872,7 +2113,11 @@ export function ThreadScreen({
               onOpenOverview();
             }}
           >
-            <Text style={[styles.hdrIconTxt, { color: theme.textSoft }]}>◈</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft }} />
+              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.65 }} />
+              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.35 }} />
+            </View>
           </Pressable>
           {run && (
             <Pressable
@@ -1983,7 +2228,7 @@ export function ThreadScreen({
       {activeRace && run && (
         <View style={[styles.raceBar, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
           <View style={styles.raceBarTop}>
-            <Text style={[styles.raceBarTitle, { color: theme.accent }]}>⚔ Race Arena</Text>
+            <Text style={[styles.raceBarTitle, { color: theme.accent }]}>Race Arena</Text>
             <View style={{ flexDirection: "row", gap: 6 }}>
               {onVerifyRace && (
                 <Pressable
@@ -2003,7 +2248,7 @@ export function ThreadScreen({
                   onPress={() => onAdoptRaceWinner(activeRace.gid, run.id)}
                 >
                   <Text style={[styles.raceMiniTxt, { color: theme.accentText, fontWeight: "700" }]}>
-                    {activeRace.adoptingId === run.id ? "Adopting…" : "🏆 Adopt This"}
+                    {activeRace.adoptingId === run.id ? "Adopting…" : "Adopt This"}
                   </Text>
                 </Pressable>
               )}
@@ -2091,7 +2336,7 @@ export function ThreadScreen({
                   }}
                 >
                   <Text style={[styles.blankWsTxt, { color: sel ? theme.accent : theme.textMuted }]}>
-                    {ws === "home" ? "⌂ Home" : `/${ws}`}
+                    {ws === "home" ? "Home" : `/${ws}`}
                   </Text>
                 </Pressable>
               );
@@ -2099,8 +2344,24 @@ export function ThreadScreen({
           </ScrollView>
 
           <View style={styles.blankHero}>
+            {draftParentRun && (
+              <View style={[styles.sideDraftPill, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}>
+                <Text style={[styles.sideDraftTxt, { color: theme.accent }]} numberOfLines={1}>
+                  Side chat of {(draftParentRun.title || "").trim() || parseUserTextAndImages(draftParentRun.prompt).text.slice(0, 34) || "Thread"}
+                </Text>
+                {onClearDraftParent && (
+                  <Pressable hitSlop={8} onPress={onClearDraftParent}>
+                    <Text style={[styles.sideDraftTxt, { color: theme.textMuted }]}>×</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
             <Text style={[styles.blankTitle, { color: theme.text }]}>
-              {draftWorkspace === "home" ? "Home Conductor" : `Chat in /${draftWorkspace}`}
+              {draftParentRun
+                ? "New Side Chat"
+                : draftWorkspace === "home"
+                  ? "Home Conductor"
+                  : `Chat in /${draftWorkspace}`}
             </Text>
             <Text style={[styles.blankSub, { color: theme.textMuted }]}>
               Swipe right from the left edge for threads &amp; issues, or tap ⊞ for Files, Diff, Shell &amp; Screen.
@@ -2148,7 +2409,7 @@ export function ThreadScreen({
                     <Text style={[styles.blankIssueTxt, { color: theme.text }]} numberOfLines={1}>
                       {iss.title}
                     </Text>
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>✦</Text>
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>→</Text>
                   </Pressable>
                 );
               })}
@@ -2208,6 +2469,7 @@ export function ThreadScreen({
                     fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
                     acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
                     htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
+                    prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
                     expanded={Boolean(expandedSteps[step.step_id])}
                     copiedUser={copiedKey === `u:${step.step_id}`}
                     copiedAssistant={copiedKey === `a:${step.step_id}`}
@@ -2220,6 +2482,7 @@ export function ThreadScreen({
                     onOpenFile={onOpenFile}
                     onPreviewImage={handlePreviewImage}
                     onOpenHtmlPreview={openHtmlPreview}
+                    onOpenPr={(pr) => openThreadInfoSheet(pr)}
                   />
                 );
               })}
@@ -2866,11 +3129,11 @@ export function ThreadScreen({
                   >
                     <Text style={[styles.provTxt, { color: theme.text }]}>
                       {!run && raceMode
-                        ? `⚔ Race (${Math.max(2, raceProviders.length)})`
+                        ? `Race (${Math.max(2, raceProviders.length)})`
                         : !run && selectedWorkflow !== "quick"
-                          ? `⑂ ${selectedWorkflow}`
+                          ? selectedWorkflow
                           : `${selectedProvider || defaultProvider || "model"}${
-                              !run && selectedMode === "conductor" ? " · ✦" : ""
+                              !run && selectedMode === "conductor" ? " · conductor" : ""
                             }`}{" "}
                       ▾
                     </Text>
@@ -2988,7 +3251,7 @@ export function ThreadScreen({
                           }}
                         >
                           <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}>
-                            ⑂ {wf.name}
+                            {wf.name}
                           </Text>
                         </Pressable>
                       );
@@ -3015,7 +3278,7 @@ export function ThreadScreen({
                       }}
                     >
                       <Text style={[styles.blankWsTxt, { color: raceMode ? theme.accent : theme.text }]}>
-                        ⚔ Race Arena
+                        Race Arena
                       </Text>
                     </Pressable>
                   )}
@@ -3068,7 +3331,7 @@ export function ThreadScreen({
                     onPress={() => setRaceWorktree((v) => !v)}
                   >
                     <Text style={[styles.blankWsTxt, { color: raceWorktree ? theme.accent : theme.textMuted }]}>
-                      ⎇ Isolated worktrees
+                      Isolated worktrees
                     </Text>
                   </Pressable>
                 )}
@@ -3109,7 +3372,7 @@ export function ThreadScreen({
                         }}
                       >
                         <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.textMuted }]}>
-                          {m === "conductor" ? "✦ Conductor" : m}
+                          {m === "conductor" ? "Conductor" : m}
                         </Text>
                       </Pressable>
                     );
@@ -3265,7 +3528,7 @@ export function ThreadScreen({
                               { color: current ? theme.accent : theme.text },
                             ]}
                           >
-                            {ws === "home" ? "⌂ Home" : `/${ws}`}
+                            {ws === "home" ? "Home" : `/${ws}`}
                             {current ? " ✓" : ""}
                           </Text>
                         </Pressable>
@@ -3287,7 +3550,7 @@ export function ThreadScreen({
                     .catch((err) => setActionErr(err instanceof Error ? err.message : "Compact failed"));
                 }}
               >
-                <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>⚡ Compact Context</Text>
+                <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>Compact Context</Text>
               </Pressable>
             )}
             {run && (
@@ -3335,6 +3598,36 @@ export function ThreadScreen({
           )}
         </View>
       </Modal>
+
+      {/* Mobile Thread Info & PR Inspector Sheet */}
+      {run && (
+        <ThreadInfoModal
+          visible={infoOpen}
+          host={host}
+          dir={run.worktree_path || run.cwd || "."}
+          threadTitle={title}
+          isSideChat={run.thread_kind === "side"}
+          isSubagent={run.thread_kind === "subagent"}
+          parentRun={parentRunForCurrent}
+          branch={run.worktree_branch || ""}
+          turnCount={detail?.total_steps || detail?.steps.length || 0}
+          prs={allInfoPrs}
+          sideChats={sideChatsForRun}
+          subagents={subagentsForRun}
+          initialPr={infoInitialPr}
+          onClose={() => {
+            setInfoOpen(false);
+            setInfoInitialPr(null);
+          }}
+          onSelectRun={(target) => onSelectColumn(target)}
+          onNewSideChat={onStartSideChat ? () => onStartSideChat(run) : undefined}
+          onOpenDiff={onOpenDiff}
+          onFixCi={(prompt) => {
+            setReply(prompt);
+            setTimeout(() => composerInputRef.current?.focus(), 180);
+          }}
+        />
+      )}
     </KeyboardAvoidingView>
     </View>
   );
@@ -3959,5 +4252,60 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontFamily: "monospace",
+  },
+  hdrInfoPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 28,
+    paddingHorizontal: 9,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  hdrInfoTxt: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  inlinePrRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  inlinePrDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+  },
+  inlinePrNum: {
+    fontSize: 12,
+    fontWeight: "700",
+    fontFamily: "monospace",
+  },
+  inlinePrTitle: {
+    flex: 1,
+    fontSize: 12.5,
+  },
+  inlinePrState: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  sideDraftPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    alignSelf: "flex-start",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: 8,
+  },
+  sideDraftTxt: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

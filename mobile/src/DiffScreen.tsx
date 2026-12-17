@@ -246,7 +246,7 @@ export function DiffScreen({
                 },
               ]}
             >
-              Radar{(radar?.overlaps.length ?? 0) > 0 ? ` ⚠${radar!.overlaps.length}` : ""}
+              Radar{(radar?.overlaps.length ?? 0) > 0 ? ` (${radar!.overlaps.length})` : ""}
             </Text>
           </Pressable>
         </View>
@@ -265,7 +265,7 @@ export function DiffScreen({
             onPress={() => void runAiAudit()}
           >
             <Text style={[styles.auditBtnTxt, { color: theme.accent }]}>
-              {auditBusy ? "Auditing…" : "✦ Audit"}
+              {auditBusy ? "Auditing…" : "Audit"}
             </Text>
           </Pressable>
         ) : null}
@@ -284,7 +284,7 @@ export function DiffScreen({
           <View style={[styles.auditCard, { backgroundColor: theme.bgCard, borderColor: theme.accent }]}>
             <View style={styles.auditHead}>
               <Text style={[styles.auditTitle, { color: theme.text }]}>
-                ✦ AI Diff Audit
+                AI Diff Audit
                 {auditRes.reviewer_provider ? ` · ${auditRes.reviewer_provider}` : ""}
               </Text>
               <Pressable onPress={() => setAuditRes(null)}>
@@ -469,7 +469,7 @@ export function DiffScreen({
             {(radar?.overlaps.length ?? 0) > 0 && (
               <View style={[styles.auditCard, { backgroundColor: theme.warnBg, borderColor: theme.warn }]}>
                 <Text style={[styles.auditTitle, { color: theme.warn }]}>
-                  ⚠ {radar!.overlaps.length} Overlapping {radar!.overlaps.length === 1 ? "File" : "Files"}
+                  {radar!.overlaps.length} Overlapping {radar!.overlaps.length === 1 ? "File" : "Files"}
                 </Text>
                 {radar!.overlaps.map((ov) => (
                   <View key={ov.file} style={[styles.findingRow, { borderTopColor: theme.border }]}>
@@ -477,7 +477,7 @@ export function DiffScreen({
                       {ov.file}
                     </Text>
                     <Text style={{ fontSize: 11.5, color: theme.textSoft }}>
-                      {ov.branches.map((b, i) => `⎇ ${b || ov.run_ids[i]}`).join("  ·  ")}
+                      {ov.branches.map((b, i) => `${b || ov.run_ids[i]}`).join("  ·  ")}
                     </Text>
                   </View>
                 ))}
@@ -504,7 +504,7 @@ export function DiffScreen({
                         {wt.title}
                       </Text>
                       <Text style={[styles.prMeta, { color: theme.textMuted }]}>
-                        ⎇ {wt.branch || wt.run_id.slice(0, 8)} · +{wt.additions} -{wt.deletions}
+                        {wt.branch || wt.run_id.slice(0, 8)} · +{wt.additions} -{wt.deletions}
                       </Text>
                     </View>
                     <Pressable
@@ -533,7 +533,7 @@ export function DiffScreen({
                           }
                         >
                           <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
-                            ✦ Resolve conflicts with AI →
+                            Resolve conflicts with AI →
                           </Text>
                         </Pressable>
                       )}

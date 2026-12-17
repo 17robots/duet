@@ -1,0 +1,1192 @@
+import * as Haptics from "expo-haptics";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  Linking,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import { duetApi } from "./api";
+import {
+  type PrReference,
+  type PrStateKind,
+  fetchPrInspectCached,
+  getCachedPr,
+  prCacheKey,
+  prChecksSummary,
+  prStateKind,
+  prStateLabel,
+} from "./prUtils";
+import { useTheme } from "./theme";
+import type { EventRecord, PairedHost, PrInspectResponse, RunRecord, StepRecord } from "./types";
+
+export interface MobileThreadInfoPrItem {
+  pr: PrReference;
+  sourceLabel?: string;
+}
+
+export interface MobileThreadInfoSideChatItem {
+  run: RunRecord;
+  title: string;
+  prCount?: number;
+  subagentCount?: number;
+  liveSubagents?: number;
+}
+
+export interface MobileThreadInfoSubagentItem {
+  run: RunRecord;
+  steps?: StepRecord[];
+  events?: EventRecord[];
+}
+
+export interface ThreadInfoModalProps {
+  visible: boolean;
+  host: PairedHost;
+  dir: string;
+  threadTitle: string;
+  isSideChat?: boolean;
+  isSubagent?: boolean;
+  parentRun?: RunRecord | null;
+  branch?: string;
+  turnCount: number;
+  prs: MobileThreadInfoPrItem[];
+  sideChats: MobileThreadInfoSideChatItem[];
+  subagents: MobileThreadInfoSubagentItem[];
+  initialPr?: PrReference | null;
+  onClose: () => void;
+  onSelectRun: (run: RunRecord) => void;
+  onNewSideChat?: () => void;
+  onOpenDiff?: () => void;
+  onFixCi?: (prompt: string) => void;
+}
+
+function cleanShort(raw: string, fallback = ""): string {
+  const s = (raw || "")
+    .replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ")
+    .replace(/\[Attached (?:image|file):[^\]]+\]\([^)]+\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s || fallback;
+}
+
+function subagentLabel(item: MobileThreadInfoSubagentItem): string {
+  const role = (item.run.role || "").trim();
+  const title = (item.run.title || "").trim();
+  if (role && title && title.toLowerCase() !== role.toLowerCase()) return `${role} — ${title}`;
+  return role || title || cleanShort(item.run.prompt, "Subagent").slice(0, 48);
+}
+
+function subagentPreview(item: MobileThreadInfoSubagentItem): string {
+  const evs = item.events ?? [];
+  for (let i = evs.length - 1; i >= 0; i--) {
+    const e = evs[i];
+    if (e.kind === "command" || e.kind === "tool" || e.kind === "thought" || e.kind === "info") {
+      const txt = (e.text || "").replace(/\s+/g, " ").trim();
+      if (txt) {
+        const pre = e.kind === "command" ? "$ " : "";
+        return `${pre}${txt.slice(0, 70)}`;
+      }
+    }
+  }
+  const out = (item.steps ?? []).map((s) => s.output).find((o) => Boolean(o?.trim())) || "";
+  if (out) {
+    for (const line of out.split("\n")) {
+      const clean = line.replace(/^[#>*\-\s`]+/, "").trim();
+      if (clean) return clean.slice(0, 70);
+    }
+  }
+  return cleanShort(item.run.prompt, "").slice(0, 70);
+}
+
+function stateColor(kind: PrStateKind, theme: ReturnType<typeof useTheme>["theme"]): string {
+  if (kind === "merged") return "#c084fc";
+  if (kind === "closed") return theme.err;
+  if (kind === "draft") return theme.textMuted;
+  return theme.ok;
+}
+
+export function ThreadInfoModal({
+  visible,
+  host,
+  dir,
+  threadTitle,
+  isSideChat,
+  isSubagent,
+  parentRun,
+  branch,
+  turnCount,
+  prs,
+  sideChats,
+  subagents,
+  initialPr,
+  onClose,
+  onSelectRun,
+  onNewSideChat,
+  onOpenDiff,
+  onFixCi,
+}: ThreadInfoModalProps) {
+  const { theme } = useTheme();
+  const [selectedPr, setSelectedPr] = useState<PrReference | null>(initialPr ?? null);
+  const [openedDirectlyToPr, setOpenedDirectlyToPr] = useState(Boolean(initialPr));
+  const [prCacheTick, setPrCacheTick] = useState(0);
+  const [showAllFinishedSubs, setShowAllFinishedSubs] = useState(false);
+
+  // PR Detail state
+  const [prTab, setPrTab] = useState<"checks" | "overview" | "diff">("checks");
+  const [prLoading, setPrLoading] = useState(false);
+  const [prErr, setPrErr] = useState("");
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
+  const [confirmMerge, setConfirmMerge] = useState(false);
+
+  useEffect(() => {
+    if (visible) {
+      setSelectedPr(initialPr ?? null);
+      setOpenedDirectlyToPr(Boolean(initialPr));
+      setPrTab("checks");
+      setPrErr("");
+      setActionMsg(null);
+      setConfirmMerge(false);
+      setLogsExpanded(false);
+    }
+  }, [visible, initialPr]);
+
+  // Quietly warm PR metadata when Thread Info opens
+  useEffect(() => {
+    if (!visible || prs.length === 0) return;
+    let alive = true;
+    for (const item of prs) {
+      if (!getCachedPr(prCacheKey(item.pr))) {
+        void fetchPrInspectCached(host, item.pr, dir).then(() => {
+          if (alive) setPrCacheTick((t) => t + 1);
+        });
+      }
+    }
+    return () => {
+      alive = false;
+    };
+  }, [visible, host, dir, prs]);
+
+  const loadSelectedPr = useCallback(
+    async (pr: PrReference, force = false, opts?: { diff?: boolean; logs?: boolean }) => {
+      setPrLoading(true);
+      setPrErr("");
+      try {
+        const res = await fetchPrInspectCached(host, pr, dir, { force, ...opts });
+        setPrCacheTick((t) => t + 1);
+        if (!res) setPrErr("Could not reach host to inspect PR.");
+        else if (!res.ok) setPrErr(res.error || "Could not load PR details.");
+      } finally {
+        setPrLoading(false);
+      }
+    },
+    [host, dir],
+  );
+
+  useEffect(() => {
+    if (!visible || !selectedPr) return;
+    setPrTab("checks");
+    setConfirmMerge(false);
+    setActionMsg(null);
+    setLogsExpanded(false);
+    void loadSelectedPr(selectedPr, false);
+  }, [visible, selectedPr?.url, loadSelectedPr]);
+
+  const selectedPrInfo: PrInspectResponse | null = useMemo(() => {
+    void prCacheTick;
+    return selectedPr ? getCachedPr(prCacheKey(selectedPr)) : null;
+  }, [selectedPr, prCacheTick]);
+
+  // Lazy-fetch diff when user taps Diff tab
+  useEffect(() => {
+    if (!visible || !selectedPr || prTab !== "diff") return;
+    if (selectedPrInfo?.diff) return;
+    setDiffLoading(true);
+    void fetchPrInspectCached(host, selectedPr, dir, { force: true, diff: true })
+      .then(() => setPrCacheTick((t) => t + 1))
+      .finally(() => setDiffLoading(false));
+  }, [visible, selectedPr, prTab, selectedPrInfo?.diff, host, dir]);
+
+  const liveSubagents = useMemo(
+    () =>
+      subagents
+        .filter((s) => {
+          const st = s.run.status;
+          return st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input";
+        })
+        .sort((a, b) => (b.run.created_at || 0) - (a.run.created_at || 0)),
+    [subagents],
+  );
+
+  const finishedSubagents = useMemo(
+    () =>
+      subagents
+        .filter((s) => {
+          const st = s.run.status;
+          return st !== "running" && st !== "pending" && st !== "waiting_approval" && st !== "waiting_input";
+        })
+        .sort((a, b) => (b.run.updated_at || b.run.created_at || 0) - (a.run.updated_at || a.run.created_at || 0)),
+    [subagents],
+  );
+
+  const visibleFinishedSubs = showAllFinishedSubs ? finishedSubagents : finishedSubagents.slice(0, 6);
+
+  const sortedChecks = useMemo(() => {
+    const list = selectedPrInfo?.checks ?? [];
+    const rank = (b: string) => (b === "fail" ? 0 : b === "pending" ? 1 : b === "pass" ? 2 : 3);
+    return [...list].sort((a, b) => rank(a.bucket) - rank(b.bucket) || a.name.localeCompare(b.name));
+  }, [selectedPrInfo?.checks]);
+
+  const diffLines = useMemo(() => {
+    const raw = selectedPrInfo?.diff || "";
+    if (!raw) return [];
+    const lines = raw.split("\n");
+    return lines.length > 500 ? lines.slice(0, 500) : lines;
+  }, [selectedPrInfo?.diff]);
+
+  const handleLoadLogs = async () => {
+    if (!selectedPr) return;
+    setLogsExpanded((v) => !v);
+    if (!selectedPrInfo?.failed_logs) {
+      setLogsLoading(true);
+      try {
+        await fetchPrInspectCached(host, selectedPr, dir, { force: true, logs: true });
+        setPrCacheTick((t) => t + 1);
+      } finally {
+        setLogsLoading(false);
+      }
+    }
+  };
+
+  const handleRerunFailed = async () => {
+    if (!selectedPr || actionBusy) return;
+    setActionBusy(true);
+    setActionMsg(null);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      const res = await duetApi.prRerun(host, {
+        url: selectedPrInfo?.url || selectedPr.url,
+        number: selectedPr.number,
+        dir,
+      });
+      setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Re-triggered failed checks." : res.error || "Rerun failed." });
+      if (res.ok) setTimeout(() => void loadSelectedPr(selectedPr, true), 1800);
+    } catch (e) {
+      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Rerun failed" });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleMarkReady = async () => {
+    if (!selectedPr || actionBusy) return;
+    setActionBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await duetApi.prReady(host, {
+        url: selectedPrInfo?.url || selectedPr.url,
+        number: selectedPr.number,
+        dir,
+      });
+      setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Marked ready for review." : res.error || "Failed." });
+      if (res.ok) await loadSelectedPr(selectedPr, true);
+    } catch (e) {
+      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Failed marking ready" });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleMerge = async () => {
+    if (!selectedPr || actionBusy) return;
+    if (!confirmMerge) {
+      setConfirmMerge(true);
+      return;
+    }
+    setActionBusy(true);
+    setConfirmMerge(false);
+    setActionMsg(null);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    try {
+      const res = await duetApi.prMerge(host, {
+        url: selectedPrInfo?.url || selectedPr.url,
+        number: selectedPr.number,
+        dir,
+        method: mergeMethod,
+        delete_branch: false,
+      });
+      setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Pull request merged." : res.error || "Merge failed." });
+      if (res.ok) await loadSelectedPr(selectedPr, true);
+    } catch (e) {
+      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Merge failed" });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleAskFixCi = async () => {
+    if (!selectedPr || !onFixCi) return;
+    let cur = selectedPrInfo;
+    if (!cur?.failed_logs) {
+      setLogsLoading(true);
+      try {
+        cur = (await fetchPrInspectCached(host, selectedPr, dir, { force: true, logs: true })) ?? cur;
+      } finally {
+        setLogsLoading(false);
+      }
+    }
+    const failing = (cur?.checks ?? [])
+      .filter((c) => c.bucket === "fail")
+      .map((c) => `- ${c.name}${c.workflow ? ` (${c.workflow})` : ""}`)
+      .join("\n");
+    const logTail = cur?.failed_logs ? `\n\nFailed CI log tail:\n\`\`\`\n${cur.failed_logs.slice(-2800)}\n\`\`\`` : "";
+    const prompt = `Fix the failing CI checks on PR #${selectedPr.number} (${cur?.url || selectedPr.url}):\n${failing || "- CI check failed"}${logTail}\n\nInvestigate the root cause, fix it, run local checks, and push the fix.`;
+    onFixCi(prompt);
+    onClose();
+  };
+
+  const dotColor = (status: string) =>
+    status === "running" || status === "pending" || status === "waiting_approval" || status === "waiting_input"
+      ? theme.warn
+      : status === "failed" || status === "rejected" || status === "cancelled"
+        ? theme.err
+        : theme.ok;
+
+  const selKind = selectedPr ? prStateKind(selectedPrInfo, selectedPr.draftHint) : "open";
+  const selChecks = prChecksSummary(selectedPrInfo);
+
+  return (
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <SafeAreaView style={[styles.wrap, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+        {selectedPr ? (
+          /* ================= PR DETAIL VIEW ================= */
+          <>
+            <View style={[styles.head, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
+              <View style={styles.headLeft}>
+                {!openedDirectlyToPr && (
+                  <Pressable
+                    hitSlop={8}
+                    style={[styles.pillBtn, { borderColor: theme.border }]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setSelectedPr(null);
+                    }}
+                  >
+                    <Text style={[styles.pillBtnTxt, { color: theme.textSoft }]}>← Info</Text>
+                  </Pressable>
+                )}
+                <Text style={[styles.prMonoId, { color: theme.text }]} numberOfLines={1}>
+                  #{selectedPr.number}
+                </Text>
+                <View style={[styles.stateBadge, { borderColor: stateColor(selKind, theme) }]}>
+                  <Text style={[styles.stateBadgeTxt, { color: stateColor(selKind, theme) }]}>
+                    {prStateLabel(selKind)}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.headRight}>
+                <Pressable
+                  hitSlop={8}
+                  style={[styles.pillBtn, { borderColor: theme.border }]}
+                  onPress={() => void loadSelectedPr(selectedPr, true)}
+                >
+                  <Text style={[styles.pillBtnTxt, { color: theme.textSoft }]}>{prLoading ? "…" : "↻"}</Text>
+                </Pressable>
+                <Pressable
+                  hitSlop={8}
+                  style={[styles.pillBtn, { borderColor: theme.border }]}
+                  onPress={() => void Linking.openURL(selectedPrInfo?.url || selectedPr.url)}
+                >
+                  <Text style={[styles.pillBtnTxt, { color: theme.accent }]}>Open ↗</Text>
+                </Pressable>
+                <Pressable hitSlop={8} style={styles.closeBtn} onPress={onClose}>
+                  <Text style={[styles.closeTxt, { color: theme.textMuted }]}>Done</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={[styles.prHero, { borderBottomColor: theme.border }]}>
+              <Text style={[styles.prHeroTitle, { color: theme.text }]}>
+                {selectedPrInfo?.title || selectedPr.titleHint || `Pull Request #${selectedPr.number}`}
+              </Text>
+              <View style={styles.prHeroMeta}>
+                <Text style={[styles.metaMuted, { color: theme.textMuted }]}>
+                  {selectedPrInfo?.repo || selectedPr.repo}
+                </Text>
+                {selectedPrInfo?.author ? (
+                  <Text style={[styles.metaMuted, { color: theme.textMuted }]}>
+                    · @{selectedPrInfo.author}
+                  </Text>
+                ) : null}
+                {selectedPrInfo && (selectedPrInfo.additions > 0 || selectedPrInfo.deletions > 0) ? (
+                  <Text style={styles.diffStatTxt}>
+                    <Text style={{ color: theme.ok }}>+{selectedPrInfo.additions}</Text>{" "}
+                    <Text style={{ color: theme.err }}>-{selectedPrInfo.deletions}</Text>{" "}
+                    <Text style={{ color: theme.textMuted }}>{selectedPrInfo.changed_files}f</Text>
+                  </Text>
+                ) : null}
+              </View>
+              {selectedPrInfo?.head_ref ? (
+                <Text style={[styles.branchLine, { color: theme.textSoft }]} numberOfLines={1}>
+                  {selectedPrInfo.head_ref} → {selectedPrInfo.base_ref}
+                </Text>
+              ) : null}
+            </View>
+
+            {/* Segmented Tabs */}
+            <View style={[styles.tabBar, { borderBottomColor: theme.border }]}>
+              {(["checks", "overview", "diff"] as const).map((t) => {
+                const active = prTab === t;
+                const label =
+                  t === "checks"
+                    ? `Checks${selectedPrInfo?.checks?.length ? ` (${selectedPrInfo.checks.length})` : ""}`
+                    : t === "overview"
+                      ? "Overview"
+                      : `Diff${selectedPrInfo?.changed_files ? ` (${selectedPrInfo.changed_files})` : ""}`;
+                return (
+                  <Pressable
+                    key={t}
+                    style={[
+                      styles.tabBtn,
+                      active && { borderBottomColor: theme.accent, borderBottomWidth: 2 },
+                    ]}
+                    onPress={() => setPrTab(t)}
+                  >
+                    <Text style={[styles.tabTxt, { color: active ? theme.text : theme.textMuted }]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {prErr ? (
+              <View style={[styles.banner, { backgroundColor: theme.errBg, borderColor: theme.err }]}>
+                <Text style={{ color: theme.err, fontSize: 12.5 }}>{prErr}</Text>
+              </View>
+            ) : null}
+            {actionMsg ? (
+              <View
+                style={[
+                  styles.banner,
+                  {
+                    backgroundColor: actionMsg.ok ? theme.okBg : theme.errBg,
+                    borderColor: actionMsg.ok ? theme.ok : theme.err,
+                  },
+                ]}
+              >
+                <Text style={{ color: actionMsg.ok ? theme.ok : theme.err, fontSize: 12.5 }}>
+                  {actionMsg.text}
+                </Text>
+              </View>
+            ) : null}
+
+            <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
+              {prTab === "checks" && (
+                <>
+                  {prLoading && !selectedPrInfo ? (
+                    <View style={styles.centerEmpty}>
+                      <ActivityIndicator color={theme.accent} />
+                      <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>Fetching CI checks…</Text>
+                    </View>
+                  ) : sortedChecks.length === 0 ? (
+                    <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                      No CI checks reported on this pull request yet.
+                    </Text>
+                  ) : (
+                    <>
+                      {selChecks.tone !== "none" && (
+                        <Text style={[styles.checksSummary, { color: theme.textSoft }]}>
+                          {selChecks.label}
+                        </Text>
+                      )}
+                      {sortedChecks.map((chk, i) => {
+                        const cColor =
+                          chk.bucket === "pass"
+                            ? theme.ok
+                            : chk.bucket === "fail"
+                              ? theme.err
+                              : chk.bucket === "pending"
+                                ? theme.warn
+                                : theme.textMuted;
+                        const glyph =
+                          chk.bucket === "pass"
+                            ? "✓"
+                            : chk.bucket === "fail"
+                              ? "✕"
+                              : chk.bucket === "skipping"
+                                ? "○"
+                                : "⋯";
+                        return (
+                          <Pressable
+                            key={`${chk.name}-${i}`}
+                            style={[styles.checkRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                            onPress={() => {
+                              if (chk.link) void Linking.openURL(chk.link);
+                            }}
+                          >
+                            <Text style={[styles.checkGlyph, { color: cColor }]}>{glyph}</Text>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                                {chk.name}
+                              </Text>
+                              {chk.workflow ? (
+                                <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                                  {chk.workflow}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <Text style={[styles.checkState, { color: cColor }]}>
+                              {(chk.state || chk.bucket || "pending").toLowerCase()}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+
+                      {(selectedPrInfo?.checks_fail ?? 0) > 0 && (
+                        <View style={styles.failActions}>
+                          <Pressable
+                            style={[styles.actionBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                            disabled={actionBusy}
+                            onPress={() => void handleRerunFailed()}
+                          >
+                            <Text style={[styles.actionBtnTxt, { color: theme.text }]}>Rerun Failed</Text>
+                          </Pressable>
+                          <Pressable
+                            style={[styles.actionBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                            disabled={logsLoading}
+                            onPress={() => void handleLoadLogs()}
+                          >
+                            <Text style={[styles.actionBtnTxt, { color: theme.text }]}>
+                              {logsLoading ? "Loading…" : logsExpanded ? "Hide Logs" : "Failed Logs"}
+                            </Text>
+                          </Pressable>
+                          {onFixCi && (
+                            <Pressable
+                              style={[styles.actionBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+                              disabled={logsLoading}
+                              onPress={() => void handleAskFixCi()}
+                            >
+                              <Text style={[styles.actionBtnTxt, { color: theme.accentText }]}>
+                                Ask Agent to Fix CI
+                              </Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      )}
+
+                      {logsExpanded && (
+                        <ScrollView
+                          horizontal
+                          style={[styles.logBox, { borderColor: theme.err, backgroundColor: theme.bgCode }]}
+                        >
+                          <Text selectable style={[styles.logTxt, { color: theme.textSoft }]}>
+                            {logsLoading
+                              ? "Fetching failed logs…"
+                              : selectedPrInfo?.failed_logs || "No failed workflow logs returned."}
+                          </Text>
+                        </ScrollView>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+
+              {prTab === "overview" && (
+                <View style={{ gap: 14 }}>
+                  <Text selectable style={[styles.bodyTxt, { color: theme.textSoft }]}>
+                    {(selectedPrInfo?.body || "").trim() || "No description provided."}
+                  </Text>
+                  {(selKind === "open" || selKind === "draft") && (
+                    <View style={[styles.mergeCard, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+                      <Text style={[styles.secTitle, { color: theme.textSoft }]}>Pull Request Actions</Text>
+                      {selKind === "draft" ? (
+                        <Pressable
+                          style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
+                          disabled={actionBusy}
+                          onPress={() => void handleMarkReady()}
+                        >
+                          <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
+                            {actionBusy ? "Updating…" : "Mark Ready for Review"}
+                          </Text>
+                        </Pressable>
+                      ) : (
+                        <>
+                          <View style={styles.segRow}>
+                            {(["squash", "merge", "rebase"] as const).map((m) => (
+                              <Pressable
+                                key={m}
+                                style={[
+                                  styles.segOpt,
+                                  {
+                                    borderColor: mergeMethod === m ? theme.accent : theme.border,
+                                    backgroundColor: mergeMethod === m ? theme.accentBg : theme.bg,
+                                  },
+                                ]}
+                                onPress={() => {
+                                  setMergeMethod(m);
+                                  setConfirmMerge(false);
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: "600",
+                                    color: mergeMethod === m ? theme.accent : theme.textMuted,
+                                  }}
+                                >
+                                  {m[0].toUpperCase() + m.slice(1)}
+                                </Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <Pressable
+                              style={[
+                                styles.primaryBtn,
+                                { flex: 1, backgroundColor: confirmMerge ? theme.err : theme.accent },
+                              ]}
+                              disabled={actionBusy}
+                              onPress={() => void handleMerge()}
+                            >
+                              <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
+                                {actionBusy
+                                  ? "Merging…"
+                                  : confirmMerge
+                                    ? `Confirm ${mergeMethod} merge`
+                                    : `Merge (${mergeMethod})`}
+                              </Text>
+                            </Pressable>
+                            {confirmMerge && (
+                              <Pressable
+                                style={[styles.actionBtn, { borderColor: theme.border }]}
+                                onPress={() => setConfirmMerge(false)}
+                              >
+                                <Text style={[styles.actionBtnTxt, { color: theme.textMuted }]}>Cancel</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </>
+                      )}
+                    </View>
+                  )}
+                </View>
+              )}
+
+              {prTab === "diff" && (
+                <View style={{ gap: 8 }}>
+                  {onOpenDiff && (
+                    <Pressable
+                      style={[styles.actionBtn, { alignSelf: "flex-start", borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      onPress={() => {
+                        onClose();
+                        onOpenDiff();
+                      }}
+                    >
+                      <Text style={[styles.actionBtnTxt, { color: theme.accent }]}>Open Full Diff Tool →</Text>
+                    </Pressable>
+                  )}
+                  {diffLoading ? (
+                    <View style={styles.centerEmpty}>
+                      <ActivityIndicator color={theme.accent} />
+                      <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>Loading PR diff…</Text>
+                    </View>
+                  ) : diffLines.length === 0 ? (
+                    <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>No diff available.</Text>
+                  ) : (
+                    <ScrollView
+                      horizontal
+                      style={[styles.diffBox, { borderColor: theme.border, backgroundColor: theme.bgCode }]}
+                    >
+                      <View style={{ paddingVertical: 6 }}>
+                        {diffLines.map((line, i) => {
+                          const color = line.startsWith("+")
+                            ? theme.ok
+                            : line.startsWith("-")
+                              ? theme.err
+                              : line.startsWith("@@") || line.startsWith("diff --git")
+                                ? theme.accent
+                                : theme.textSoft;
+                          return (
+                            <Text key={i} style={[styles.diffLine, { color }]}>
+                              {line || " "}
+                            </Text>
+                          );
+                        })}
+                      </View>
+                    </ScrollView>
+                  )}
+                </View>
+              )}
+            </ScrollView>
+          </>
+        ) : (
+          /* ================= THREAD INFO OVERVIEW ================= */
+          <>
+            <View style={[styles.head, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={[styles.kicker, { color: theme.textMuted }]}>THREAD INFO</Text>
+                  {isSideChat && (
+                    <Text style={[styles.kindTag, { color: theme.accent, borderColor: theme.accent }]}>
+                      Side chat
+                    </Text>
+                  )}
+                  {isSubagent && (
+                    <Text style={[styles.kindTag, { color: theme.accent, borderColor: theme.accent }]}>
+                      Subagent
+                    </Text>
+                  )}
+                </View>
+                <Text style={[styles.sheetTitle, { color: theme.text }]} numberOfLines={1}>
+                  {threadTitle}
+                </Text>
+                {parentRun && (
+                  <Pressable
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      onClose();
+                      onSelectRun(parentRun);
+                    }}
+                  >
+                    <Text style={[styles.parentLink, { color: theme.accent }]} numberOfLines={1}>
+                      ← Parent: {(parentRun.title || "").trim() || cleanShort(parentRun.prompt, "Thread").slice(0, 42)}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+              <Pressable hitSlop={8} style={styles.closeBtn} onPress={onClose}>
+                <Text style={[styles.closeTxt, { color: theme.textMuted }]}>Done</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
+              {/* 1. Pull Requests */}
+              <View style={styles.section}>
+                <View style={styles.secHead}>
+                  <Text style={[styles.secTitle, { color: theme.textSoft }]}>
+                    Pull Requests{prs.length > 0 ? ` · ${prs.length}` : ""}
+                  </Text>
+                </View>
+                {prs.length === 0 ? (
+                  <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                    No pull requests linked yet.
+                  </Text>
+                ) : (
+                  prs.map((item) => {
+                    void prCacheTick;
+                    const info = getCachedPr(prCacheKey(item.pr));
+                    const kind = prStateKind(info, item.pr.draftHint);
+                    const chk = prChecksSummary(info);
+                    const title = info?.title || item.pr.titleHint || `Pull Request #${item.pr.number}`;
+                    const sc = stateColor(kind, theme);
+                    return (
+                      <Pressable
+                        key={prCacheKey(item.pr)}
+                        style={[styles.rowCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setOpenedDirectlyToPr(false);
+                          setSelectedPr(item.pr);
+                        }}
+                      >
+                        <View style={[styles.statusDot, { backgroundColor: sc }]} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Text style={[styles.prNum, { color: sc }]}>#{item.pr.number}</Text>
+                            <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                              {title}
+                            </Text>
+                          </View>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <Text style={[styles.rowSub, { color: sc }]}>{prStateLabel(kind)}</Text>
+                            {chk.tone !== "none" && (
+                              <Text
+                                style={[
+                                  styles.rowSub,
+                                  {
+                                    color:
+                                      chk.tone === "fail"
+                                        ? theme.err
+                                        : chk.tone === "pending"
+                                          ? theme.warn
+                                          : theme.ok,
+                                  },
+                                ]}
+                              >
+                                {chk.label}
+                              </Text>
+                            )}
+                            {item.sourceLabel ? (
+                              <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                                from {item.sourceLabel}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                        <Text style={[styles.rowArrow, { color: theme.textDim }]}>›</Text>
+                      </Pressable>
+                    );
+                  })
+                )}
+              </View>
+
+              {/* 2. Side Chats */}
+              <View style={styles.section}>
+                <View style={styles.secHead}>
+                  <Text style={[styles.secTitle, { color: theme.textSoft }]}>
+                    Side Chats{sideChats.length > 0 ? ` · ${sideChats.length}` : ""}
+                  </Text>
+                  {onNewSideChat && (
+                    <Pressable
+                      style={[styles.secActBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onClose();
+                        onNewSideChat();
+                      }}
+                    >
+                      <Text style={[styles.secActTxt, { color: theme.accent }]}>+ New</Text>
+                    </Pressable>
+                  )}
+                </View>
+                {sideChats.length === 0 ? (
+                  <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                    No side chats with messages yet.
+                  </Text>
+                ) : (
+                  sideChats.map((sc) => (
+                    <Pressable
+                      key={sc.run.id}
+                      style={[styles.rowCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onClose();
+                        onSelectRun(sc.run);
+                      }}
+                    >
+                      <View style={[styles.statusDot, { backgroundColor: dotColor(sc.run.status) }]} />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                          {sc.title}
+                        </Text>
+                        <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                          {sc.run.status}
+                          {(sc.prCount ?? 0) > 0 ? ` · ${sc.prCount} PR` : ""}
+                          {(sc.subagentCount ?? 0) > 0
+                            ? ` · ${(sc.liveSubagents ?? 0) > 0 ? `${sc.liveSubagents}/${sc.subagentCount} live` : `${sc.subagentCount} sub`}`
+                            : ""}
+                        </Text>
+                      </View>
+                      <Text style={[styles.rowArrow, { color: theme.textDim }]}>›</Text>
+                    </Pressable>
+                  ))
+                )}
+              </View>
+
+              {/* 3. Subagents */}
+              <View style={styles.section}>
+                <View style={styles.secHead}>
+                  <Text style={[styles.secTitle, { color: theme.textSoft }]}>
+                    Subagents
+                    {subagents.length > 0
+                      ? liveSubagents.length > 0
+                        ? ` · ${liveSubagents.length} live / ${subagents.length}`
+                        : ` · ${subagents.length}`
+                      : ""}
+                  </Text>
+                </View>
+                {subagents.length === 0 ? (
+                  <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                    No subagents spawned in this thread.
+                  </Text>
+                ) : (
+                  <>
+                    {liveSubagents.map((sub) => (
+                      <Pressable
+                        key={sub.run.id}
+                        style={[styles.rowCard, { borderColor: theme.accent, backgroundColor: theme.bgCard }]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onClose();
+                          onSelectRun(sub.run);
+                        }}
+                      >
+                        <ActivityIndicator size="small" color={theme.accent} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                            {subagentLabel(sub)}
+                          </Text>
+                          <Text style={[styles.rowSub, { color: theme.textSoft }]} numberOfLines={1}>
+                            {subagentPreview(sub) || `${sub.steps?.[0]?.provider || "agent"} · running`}
+                          </Text>
+                        </View>
+                        <Text style={[styles.rowArrow, { color: theme.textDim }]}>›</Text>
+                      </Pressable>
+                    ))}
+                    {visibleFinishedSubs.map((sub) => (
+                      <Pressable
+                        key={sub.run.id}
+                        style={[styles.rowCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onClose();
+                          onSelectRun(sub.run);
+                        }}
+                      >
+                        <View style={[styles.statusDot, { backgroundColor: dotColor(sub.run.status) }]} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                            {subagentLabel(sub)}
+                          </Text>
+                          <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                            {sub.steps?.[0]?.provider || "agent"} · {sub.run.status}
+                          </Text>
+                        </View>
+                        <Text style={[styles.rowArrow, { color: theme.textDim }]}>›</Text>
+                      </Pressable>
+                    ))}
+                    {finishedSubagents.length > 6 && (
+                      <Pressable
+                        style={[styles.moreBtn, { borderColor: theme.border }]}
+                        onPress={() => setShowAllFinishedSubs((v) => !v)}
+                      >
+                        <Text style={[styles.moreBtnTxt, { color: theme.textSoft }]}>
+                          {showAllFinishedSubs
+                            ? "Show fewer"
+                            : `Show all ${finishedSubagents.length} finished subagents`}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </>
+                )}
+              </View>
+            </ScrollView>
+
+            {/* Footer */}
+            <View style={[styles.footer, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
+              {branch ? (
+                <Text style={[styles.footPill, { color: theme.textSoft, borderColor: theme.border }]} numberOfLines={1}>
+                  {branch}
+                </Text>
+              ) : null}
+              <Text style={[styles.footPill, { color: theme.textMuted, borderColor: theme.border }]}>
+                {turnCount} {turnCount === 1 ? "turn" : "turns"}
+              </Text>
+              {onOpenDiff && (
+                <Pressable
+                  style={[styles.footBtn, { borderColor: theme.borderStrong }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                    onOpenDiff();
+                  }}
+                >
+                  <Text style={[styles.footBtnTxt, { color: theme.text }]}>Diff →</Text>
+                </Pressable>
+              )}
+            </View>
+          </>
+        )}
+      </SafeAreaView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: { flex: 1 },
+  head: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  headLeft: { flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 },
+  headRight: { flexDirection: "row", alignItems: "center", gap: 8 },
+  kicker: { fontSize: 10, fontWeight: "700", letterSpacing: 0.6 },
+  kindTag: {
+    fontSize: 10,
+    fontWeight: "600",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  sheetTitle: { fontSize: 15, fontWeight: "600" },
+  parentLink: { fontSize: 12, fontWeight: "500", marginTop: 2 },
+  closeBtn: { paddingHorizontal: 4, paddingVertical: 4 },
+  closeTxt: { fontSize: 14, fontWeight: "600" },
+  pillBtn: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  pillBtnTxt: { fontSize: 12, fontWeight: "600" },
+  prMonoId: { fontSize: 14, fontWeight: "700", fontFamily: "monospace" },
+  stateBadge: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  stateBadgeTxt: { fontSize: 11, fontWeight: "600" },
+  prHero: {
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 5,
+  },
+  prHeroTitle: { fontSize: 15, fontWeight: "600", lineHeight: 20 },
+  prHeroMeta: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
+  metaMuted: { fontSize: 12 },
+  diffStatTxt: { fontSize: 12, fontFamily: "monospace" },
+  branchLine: { fontSize: 11.5, fontFamily: "monospace" },
+  tabBar: {
+    flexDirection: "row",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+  },
+  tabBtn: { flex: 1, alignItems: "center", paddingVertical: 10 },
+  tabTxt: { fontSize: 12.5, fontWeight: "600" },
+  banner: {
+    marginHorizontal: 14,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scroll: { flex: 1 },
+  scrollInner: { padding: 14, gap: 16 },
+  section: { gap: 8 },
+  secHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  secTitle: { fontSize: 12, fontWeight: "700", textTransform: "uppercase", letterSpacing: 0.4 },
+  secActBtn: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  secActTxt: { fontSize: 11.5, fontWeight: "600" },
+  emptyTxt: { fontSize: 12.5 },
+  rowCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  statusDot: { width: 7, height: 7, borderRadius: 999 },
+  prNum: { fontSize: 12.5, fontWeight: "700", fontFamily: "monospace" },
+  rowTitle: { fontSize: 13.5, fontWeight: "500", flexShrink: 1 },
+  rowSub: { fontSize: 11.5 },
+  rowArrow: { fontSize: 17, fontWeight: "500" },
+  moreBtn: {
+    alignItems: "center",
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  moreBtnTxt: { fontSize: 12, fontWeight: "600" },
+  footer: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  footPill: {
+    fontSize: 11.5,
+    fontFamily: "monospace",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    overflow: "hidden",
+  },
+  footBtn: {
+    marginLeft: "auto",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  footBtnTxt: { fontSize: 12, fontWeight: "600" },
+  centerEmpty: { alignItems: "center", paddingVertical: 28, gap: 8 },
+  checksSummary: { fontSize: 12, fontWeight: "600" },
+  checkRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  checkGlyph: { fontSize: 13, fontWeight: "700", width: 16, textAlign: "center" },
+  checkState: { fontSize: 11.5, fontWeight: "600" },
+  failActions: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 },
+  actionBtn: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  actionBtnTxt: { fontSize: 12.5, fontWeight: "600" },
+  logBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    padding: 10,
+    maxHeight: 220,
+  },
+  logTxt: { fontFamily: "monospace", fontSize: 11, lineHeight: 16 },
+  bodyTxt: { fontSize: 13.5, lineHeight: 20 },
+  mergeCard: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+    padding: 12,
+    gap: 10,
+  },
+  segRow: { flexDirection: "row", gap: 8 },
+  segOpt: {
+    flex: 1,
+    alignItems: "center",
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  primaryBtn: {
+    alignItems: "center",
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 9,
+  },
+  primaryBtnTxt: { fontSize: 13, fontWeight: "700" },
+  diffBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    maxHeight: 380,
+  },
+  diffLine: { fontFamily: "monospace", fontSize: 11, lineHeight: 16, paddingHorizontal: 8 },
+});

@@ -308,7 +308,7 @@ export function OverviewScreen({
           >
             {dragging
               ? hoverWs && hoverWs !== dragging.sourceWs
-                ? `Release to move to ${hoverWs === "home" ? "⌂ Home" : `/${hoverWs}`}`
+                ? `Release to move to ${hoverWs === "home" ? "Home" : `/${hoverWs}`}`
                 : "Drag onto any workspace row to move"
               : `${workspaces.length} workspaces · ${activeRuns.length} active${
                   canMoveWorkspaces ? " · Hold card to move" : ""
@@ -375,7 +375,7 @@ export function OverviewScreen({
               <View style={styles.wsHead}>
                 <View style={styles.wsHeadLeft}>
                   <Text style={[styles.wsLabel, { color: isDropHover ? theme.accent : theme.text }]}>
-                    {isHome ? "⌂ Home" : `/${ws}`}
+                    {isHome ? "Home" : `/${ws}`}
                   </Text>
                   <Text style={[styles.wsCount, { color: theme.textMuted }]}>
                     {wsRuns.length} {wsRuns.length === 1 ? "col" : "cols"}
@@ -505,7 +505,7 @@ export function OverviewScreen({
                         {wfBadge ? (
                           <View style={[styles.miniTag, { backgroundColor: theme.accentBg }]}>
                             <Text style={[styles.miniTagTxt, { color: theme.accent }]} numberOfLines={1}>
-                              ⑂ {wfBadge}
+                              {wfBadge}
                             </Text>
                           </View>
                         ) : src ? (
@@ -516,7 +516,7 @@ export function OverviewScreen({
                         {run.worktree_branch ? (
                           <View style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}>
                             <Text style={[styles.miniTagTxt, { color: theme.textMuted }]} numberOfLines={1}>
-                              ⎇ {run.worktree_branch.slice(0, 14)}
+                              {run.worktree_branch.slice(0, 14)}
                             </Text>
                           </View>
                         ) : null}
@@ -572,12 +572,12 @@ export function OverviewScreen({
           </View>
           <View style={styles.ghostMeta}>
             <Text style={[styles.ghostWs, { color: theme.textMuted }]} numberOfLines={1}>
-              {dragging.sourceWs === "home" ? "⌂ Home" : `/${dragging.sourceWs}`}
+              {dragging.sourceWs === "home" ? "Home" : `/${dragging.sourceWs}`}
             </Text>
             {hoverWs && hoverWs !== dragging.sourceWs ? (
               <View style={[styles.ghostTargetPill, { backgroundColor: theme.accent }]}>
                 <Text style={[styles.ghostTargetTxt, { color: theme.accentText }]} numberOfLines={1}>
-                  → {hoverWs === "home" ? "⌂ Home" : `/${hoverWs}`}
+                  → {hoverWs === "home" ? "Home" : `/${hoverWs}`}
                 </Text>
               </View>
             ) : (
