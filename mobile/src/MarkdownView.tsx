@@ -1,20 +1,59 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { useState } from "react";
+import React, { memo, useMemo, useState } from "react";
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { authAssetUrl } from "./api";
 import { useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
+let swipeLockCount = 0;
+let swipeLockResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function lockHorizontalSwipe(locked: boolean) {
+  if (locked) {
+    swipeLockCount += 1;
+    if (swipeLockResetTimer) clearTimeout(swipeLockResetTimer);
+    // Safety auto-release in case an OS gesture swallows onTouchEnd/onTouchCancel
+    swipeLockResetTimer = setTimeout(() => {
+      swipeLockCount = 0;
+    }, 1500);
+  } else {
+    swipeLockCount = Math.max(0, swipeLockCount - 1);
+    if (swipeLockCount === 0 && swipeLockResetTimer) {
+      clearTimeout(swipeLockResetTimer);
+      swipeLockResetTimer = null;
+    }
+  }
+}
+
+export function isHorizontalSwipeLocked(): boolean {
+  return swipeLockCount > 0;
+}
+
+type ListItem = { depth: number; marker: string; text: string };
+
 type Block =
   | { type: "code"; lang?: string; text: string }
+  | { type: "duet_ask"; title: string; questions: string[] }
+  | { type: "visual_card"; label: string; lang: string; code: string }
+  | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "heading"; level: number; text: string }
-  | { type: "list"; text: string }
+  | { type: "quote"; text: string }
+  | { type: "hr" }
+  | { type: "list"; items: ListItem[] }
   | { type: "image"; alt: string; url: string }
   | { type: "paragraph"; text: string };
 
 const FILE_REF_RE =
   /^([A-Za-z0-9_./-]+\.(?:dyn|dcf|tsx?|jsx?|css|scss|html|json|md|py|rs|go|c|cc|cpp|h|hpp|zig|lua|sh|bash|sql|toml|ya?ml|txt|env|lock))(?::(\d+)(?:-\d+)?)?$/;
+
+const IMG_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+function parseTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
 
 function parseLocalHref(rawHref: string): { path: string; line: number } | null {
   const href = rawHref.trim();
@@ -48,15 +87,45 @@ function parseLocalHref(rawHref: string): { path: string; line: number } | null 
   return null;
 }
 
+function parseDuetAskBlock(raw: string): { title: string; questions: string[] } | null {
+  try {
+    const obj = JSON.parse(raw) as {
+      title?: string;
+      question?: string;
+      questions?: Array<{ question?: string; header?: string }>;
+    };
+    if (!obj || typeof obj !== "object") return null;
+    const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Interactive Question";
+    const qs: string[] = [];
+    if (Array.isArray(obj.questions)) {
+      for (const q of obj.questions) {
+        if (q && typeof q.question === "string" && q.question.trim()) {
+          qs.push(q.question.trim());
+        }
+      }
+    } else if (typeof obj.question === "string" && obj.question.trim()) {
+      qs.push(obj.question.trim());
+    }
+    if (qs.length === 0) return null;
+    return { title, questions: qs };
+  } catch {
+    return null;
+  }
+}
+
 function parseBlocks(raw: string): Block[] {
   const blocks: Block[] = [];
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const cleaned = (raw || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  const lines = cleaned.split("\n");
   let i = 0;
 
   while (i < lines.length) {
+    const startI = i;
     const line = lines[i];
-    if (line.trimStart().startsWith("```")) {
-      const lang = line.trimStart().slice(3).trim();
+    const trimmed = line.trim();
+
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim().toLowerCase();
       const buf: string[] = [];
       i += 1;
       while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
@@ -64,48 +133,114 @@ function parseBlocks(raw: string): Block[] {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      blocks.push({ type: "code", lang, text: buf.join("\n") });
+      const body = buf.join("\n");
+      if (lang === "duet-ask" || lang === "question" || lang === "ask-question") {
+        const parsedAsk = parseDuetAskBlock(body);
+        if (parsedAsk) {
+          blocks.push({ type: "duet_ask", title: parsedAsk.title, questions: parsedAsk.questions });
+          continue;
+        }
+      }
+      if (lang === "html-render" || lang === "html-preview" || lang === "duet-html" || lang === "svg") {
+        blocks.push({
+          type: "visual_card",
+          label: lang === "svg" ? "SVG Graphic" : "Interactive HTML Visual",
+          lang,
+          code: body,
+        });
+        continue;
+      }
+      blocks.push({ type: "code", lang, text: body });
       continue;
     }
 
-    const imgMatch = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line.trim());
+    const imgMatch = IMG_LINE_RE.exec(trimmed);
     if (imgMatch) {
       blocks.push({ type: "image", alt: imgMatch[1] || "Image", url: imgMatch[2] });
       i += 1;
       continue;
     }
 
-    const hMatch = /^(#{1,3})\s+(.*)$/.exec(line.trim());
-    if (hMatch) {
-      blocks.push({ type: "heading", level: hMatch[1].length, text: hMatch[2] });
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      blocks.push({ type: "hr" });
       i += 1;
       continue;
     }
 
-    if (/^\s*[-*•]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && (/^\s*[-*•]\s+/.test(lines[i]) || /^\s*\d+\.\s+/.test(lines[i]))) {
-        items.push(lines[i].replace(/^\s*([-*•]|\d+\.)\s+/, ""));
-        i += 1;
-      }
-      blocks.push({ type: "list", text: items.join("\n") });
+    const hMatch = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+    if (hMatch) {
+      blocks.push({ type: "heading", level: Math.min(3, hMatch[1].length), text: hMatch[2] });
+      i += 1;
       continue;
     }
 
-    if (!line.trim()) {
+    // GFM Markdown table: header row + separator row + body rows
+    if (trimmed.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+      const headers = parseTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes("|") && !lines[i].trimStart().startsWith("```")) {
+        rows.push(parseTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push({ type: "table", headers, rows });
+      continue;
+    }
+
+    if (trimmed.startsWith(">")) {
+      const qLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      blocks.push({ type: "quote", text: qLines.join("\n") });
+      continue;
+    }
+
+    if (/^\s*[-*+•]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+      const rawItems: Array<{ indentCols: number; rawMarker: string; text: string }> = [];
+      while (i < lines.length && (/^\s*[-*+•]\s+/.test(lines[i]) || /^\s*\d+\.\s+/.test(lines[i]))) {
+        const m = /^(\s*)([-*+•]|\d+\.)\s+(.*)$/.exec(lines[i]);
+        if (m) {
+          const indentCols = m[1].replace(/\t/g, "  ").length;
+          rawItems.push({ indentCols, rawMarker: m[2], text: m[3] });
+        }
+        i += 1;
+      }
+      const baseIndent = rawItems.reduce((min, it) => Math.min(min, it.indentCols), rawItems[0]?.indentCols ?? 0);
+      const items: ListItem[] = rawItems.map((it) => {
+        const relCols = Math.max(0, it.indentCols - baseIndent);
+        const depth = Math.min(4, Math.floor(relCols / 2));
+        const isOrdered = /^\d+\.$/.test(it.rawMarker);
+        const marker = isOrdered ? it.rawMarker : depth === 0 ? "•" : depth === 1 ? "◦" : "▪";
+        return { depth, marker, text: it.text };
+      });
+      blocks.push({ type: "list", items });
+      continue;
+    }
+
+    if (!trimmed) {
       i += 1;
       continue;
     }
 
     const pBuf: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !lines[i].trimStart().startsWith("```") &&
-      !/^!\[[^\]]*\]\([^)]+\)\s*$/.test(lines[i].trim()) &&
-      !/^#{1,3}\s+/.test(lines[i].trim()) &&
-      !/^\s*[-*•]\s+/.test(lines[i])
-    ) {
+    while (i < lines.length) {
+      const cur = lines[i];
+      const ct = cur.trim();
+      if (!ct) break;
+      if (ct.startsWith("```")) break;
+      if (IMG_LINE_RE.test(ct)) break;
+      if (/^#{1,4}\s+/.test(ct)) break;
+      if (/^([-*_])\1{2,}$/.test(ct)) break;
+      if (ct.startsWith(">")) break;
+      if (/^\s*[-*+•]\s+/.test(cur) || /^\s*\d+\.\s+/.test(cur)) break;
+      if (ct.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) break;
+      pBuf.push(cur);
+      i += 1;
+    }
+    // Guarantee forward progress even on unexpected edge-case lines
+    if (i === startI) {
       pBuf.push(lines[i]);
       i += 1;
     }
@@ -114,7 +249,7 @@ function parseBlocks(raw: string): Block[] {
   return blocks;
 }
 
-function CodeBlock({ lang, code }: { lang?: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
 
@@ -126,23 +261,60 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   };
 
   return (
-    <View style={[styles.codeBox, { borderColor: theme.border, backgroundColor: theme.bgCode }]}>
+    <View
+      style={[styles.codeBox, { borderColor: theme.border, backgroundColor: theme.bgCode }]}
+      onTouchStart={() => lockHorizontalSwipe(true)}
+      onTouchEnd={() => lockHorizontalSwipe(false)}
+      onTouchCancel={() => lockHorizontalSwipe(false)}
+    >
       <View style={[styles.codeHeader, { borderBottomColor: theme.border }]}>
         <Text style={[styles.codeLang, { color: theme.textMuted }]}>{lang || "code"}</Text>
         <Pressable onPress={() => void onCopy()} hitSlop={8}>
           <Text style={[styles.codeCopy, { color: theme.textSoft }]}>{copied ? "Copied" : "Copy"}</Text>
         </Pressable>
       </View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView
+        horizontal
+        nestedScrollEnabled
+        showsHorizontalScrollIndicator={false}
+        onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+        onScrollEndDrag={() => lockHorizontalSwipe(false)}
+      >
         <Text selectable style={[styles.codeText, { color: theme.text }]}>
           {code}
         </Text>
       </ScrollView>
     </View>
   );
-}
+});
 
-export function MarkdownView({
+const VisualCardBlock = memo(function VisualCardBlock({
+  label,
+  lang,
+  code,
+}: {
+  label: string;
+  lang: string;
+  code: string;
+}) {
+  const { theme } = useTheme();
+  const [showCode, setShowCode] = useState(false);
+  return (
+    <View style={[styles.visualCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+      <Pressable style={styles.visualHead} onPress={() => setShowCode((v) => !v)}>
+        <Text style={[styles.visualTitle, { color: theme.accent }]}>
+          ◇ {label}
+        </Text>
+        <Text style={{ fontSize: 11.5, color: theme.textMuted }}>
+          {showCode ? "Hide source ▾" : "Source ›"}
+        </Text>
+      </Pressable>
+      {showCode && <CodeBlock lang={lang} code={code} />}
+    </View>
+  );
+});
+
+export const MarkdownView = memo(function MarkdownView({
   text,
   host,
   onOpenFile,
@@ -154,12 +326,13 @@ export function MarkdownView({
   onPreviewImage?: (url: string, alt: string) => void;
 }) {
   const { theme } = useTheme();
-  const blocks = parseBlocks(text || "");
+  const blocks = useMemo(() => parseBlocks(text || ""), [text]);
   if (blocks.length === 0) return null;
 
   const renderInline = (input: string): React.ReactNode[] => {
     const parts = input.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
     return parts.map((part, idx) => {
+      if (!part) return null;
       const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
       if (linkMatch) {
         const label = linkMatch[1].replace(/^`|`$/g, "");
@@ -235,15 +408,88 @@ export function MarkdownView({
         if (b.type === "code") {
           return <CodeBlock key={idx} lang={b.lang} code={b.text} />;
         }
+        if (b.type === "duet_ask") {
+          return (
+            <View
+              key={idx}
+              style={[styles.askSummaryCard, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+            >
+              <Text style={[styles.askSummaryTitle, { color: theme.accent }]}>? {b.title}</Text>
+              {b.questions.map((q, qi) => (
+                <Text key={qi} style={[styles.askSummaryQ, { color: theme.textSoft }]}>
+                  {b.questions.length > 1 ? `${qi + 1}. ` : ""}
+                  {q}
+                </Text>
+              ))}
+            </View>
+          );
+        }
+        if (b.type === "visual_card") {
+          return <VisualCardBlock key={idx} label={b.label} lang={b.lang} code={b.code} />;
+        }
+        if (b.type === "table") {
+          return (
+            <ScrollView
+              key={idx}
+              horizontal
+              nestedScrollEnabled
+              showsHorizontalScrollIndicator={false}
+              style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              onTouchStart={() => lockHorizontalSwipe(true)}
+              onTouchEnd={() => lockHorizontalSwipe(false)}
+              onTouchCancel={() => lockHorizontalSwipe(false)}
+              onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+              onScrollEndDrag={() => lockHorizontalSwipe(false)}
+            >
+              <View>
+                <View style={[styles.tableRow, { backgroundColor: theme.bgElevated, borderBottomColor: theme.border }]}>
+                  {b.headers.map((h, hi) => (
+                    <Text key={hi} style={[styles.tableHeadCell, { color: theme.text }]}>
+                      {renderInline(h)}
+                    </Text>
+                  ))}
+                </View>
+                {b.rows.map((row, ri) => (
+                  <View
+                    key={ri}
+                    style={[
+                      styles.tableRow,
+                      ri < b.rows.length - 1 && { borderBottomColor: theme.border },
+                    ]}
+                  >
+                    {b.headers.map((_h, ci) => (
+                      <Text key={ci} style={[styles.tableCell, { color: theme.textSoft }]}>
+                        {renderInline(row[ci] ?? "")}
+                      </Text>
+                    ))}
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
+          );
+        }
+        if (b.type === "hr") {
+          return <View key={idx} style={[styles.hr, { backgroundColor: theme.border }]} />;
+        }
+        if (b.type === "quote") {
+          return (
+            <View key={idx} style={[styles.quoteBox, { borderLeftColor: theme.borderStrong }]}>
+              <Text selectable style={[styles.quoteTxt, { color: theme.textSoft }]}>
+                {renderInline(b.text)}
+              </Text>
+            </View>
+          );
+        }
         if (b.type === "image") {
-          const uri = host ? authAssetUrl(host, b.url) : b.url;
+          const thumbUri = host ? authAssetUrl(host, b.url, 640) : b.url;
+          const fullUri = host ? authAssetUrl(host, b.url) : b.url;
           return (
             <Pressable
               key={idx}
               style={[styles.imgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-              onPress={() => onPreviewImage?.(uri, b.alt)}
+              onPress={() => onPreviewImage?.(fullUri, b.alt)}
             >
-              <Image source={{ uri }} style={styles.imgPreview} resizeMode="contain" />
+              <Image source={{ uri: thumbUri }} style={styles.imgPreview} resizeMode="contain" />
             </Pressable>
           );
         }
@@ -265,11 +511,11 @@ export function MarkdownView({
         if (b.type === "list") {
           return (
             <View key={idx} style={styles.list}>
-              {b.text.split("\n").map((item, li) => (
-                <View key={li} style={styles.listRow}>
-                  <Text style={[styles.bullet, { color: theme.textMuted }]}>•</Text>
+              {b.items.map((item, li) => (
+                <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
+                  <Text style={[styles.bullet, { color: theme.textMuted }]}>{item.marker}</Text>
                   <Text selectable style={[styles.body, { color: theme.text, flex: 1 }]}>
-                    {renderInline(item)}
+                    {renderInline(item.text)}
                   </Text>
                 </View>
               ))}
@@ -284,7 +530,7 @@ export function MarkdownView({
       })}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   container: { gap: 8 },
@@ -315,8 +561,11 @@ const styles = StyleSheet.create({
   h2: { fontSize: 15.5, lineHeight: 21 },
   h3: { fontSize: 14.5, lineHeight: 20 },
   list: { gap: 5 },
-  listRow: { flexDirection: "row", gap: 8, paddingLeft: 2 },
-  bullet: { fontSize: 14, lineHeight: 22 },
+  listRow: { flexDirection: "row", gap: 8, paddingLeft: 10 },
+  bullet: { fontSize: 14, lineHeight: 22, minWidth: 14 },
+  hr: { height: StyleSheet.hairlineWidth, marginVertical: 4 },
+  quoteBox: { borderLeftWidth: 2.5, paddingLeft: 10, paddingVertical: 2 },
+  quoteTxt: { fontSize: 13.5, lineHeight: 20 },
   codeBox: {
     borderRadius: 10,
     borderWidth: 1,
@@ -345,6 +594,61 @@ const styles = StyleSheet.create({
     fontFamily: "monospace",
     fontSize: 12,
     lineHeight: 18,
+  },
+  visualCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  visualHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  visualTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  askSummaryCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 4,
+  },
+  askSummaryTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  askSummaryQ: {
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  tableScroll: {
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  tableRow: {
+    flexDirection: "row",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  tableHeadCell: {
+    minWidth: 110,
+    maxWidth: 200,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  tableCell: {
+    minWidth: 110,
+    maxWidth: 200,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    lineHeight: 17,
   },
   imgCard: {
     borderRadius: 10,

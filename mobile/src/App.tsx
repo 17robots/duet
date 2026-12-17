@@ -108,7 +108,31 @@ function DuetMobileInner() {
   const [raceAdoptingId, setRaceAdoptingId] = useState("");
   const [wsHud, setWsHud] = useState<string>("");
   const wsHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [drawerDrag, setDrawerDrag] = useState<{
+    run: RunRecord;
+    sourceWs: string;
+    title: string;
+  } | null>(null);
+  const [drawerHoverWs, setDrawerHoverWs] = useState<string | null>(null);
+  const drawerDragRef = useRef<{ run: RunRecord; sourceWs: string; title: string } | null>(null);
+  const drawerHoverWsRef = useRef<string | null>(null);
+  const drawerPanClaimedRef = useRef(false);
+  const drawerSuppressPressRef = useRef(false);
+  const drawerPendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drawerPendingStartRef = useRef<{ x: number; y: number } | null>(null);
+  const drawerPanelRef = useRef<React.ComponentRef<typeof View>>(null);
+  const drawerPanelRectRef = useRef({ x: 0, y: 0, width: DRAWER_WIDTH });
+  const drawerDropChipRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
+  const drawerDropChipRectsRef = useRef<
+    Record<string, { x: number; y: number; width: number; height: number }>
+  >({});
+  const drawerDragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const moveRunToWorkspaceRef = useRef<(run: RunRecord, targetWs: string) => Promise<void>>(
+    async () => {},
+  );
+  const workspacesRef = useRef<string[]>(["home"]);
   const [workspaces, setWorkspaces] = useState<string[]>(["home"]);
+  workspacesRef.current = workspaces;
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
   const [draftWorkspace, setDraftWorkspace] = useState("home");
@@ -145,27 +169,225 @@ function DuetMobileInner() {
     Animated.spring(drawerAnim, {
       toValue: 1,
       useNativeDriver: true,
-      damping: 24,
-      stiffness: 260,
-      mass: 0.8,
+      damping: 26,
+      stiffness: 290,
+      mass: 0.75,
     }).start();
   }, [drawerAnim]);
 
   const closeDrawer = useCallback(() => {
     Animated.timing(drawerAnim, {
       toValue: 0,
-      duration: 180,
+      duration: 165,
       useNativeDriver: true,
     }).start(() => setDrawerOpen(false));
   }, [drawerAnim]);
 
-  // Swipe left on drawer to dismiss smoothly
+  const startDrawerDrag = useCallback(() => {
+    setDrawerOpen(true);
+  }, []);
+
+  const updateDrawerDrag = useCallback(
+    (progress: number) => {
+      const clamped = Math.max(0, Math.min(1, progress));
+      drawerAnim.setValue(clamped);
+    },
+    [drawerAnim],
+  );
+
+  const finishDrawerDrag = useCallback(
+    (shouldOpen: boolean) => {
+      if (shouldOpen) {
+        openDrawer();
+      } else {
+        closeDrawer();
+      }
+    },
+    [openDrawer, closeDrawer],
+  );
+
+  const updateStageDragX = useCallback(
+    (dx: number) => {
+      stageSlideY.setValue(0);
+      stageSlideX.setValue(dx);
+    },
+    [stageSlideX, stageSlideY],
+  );
+
+  const snapStageBackX = useCallback(() => {
+    Animated.spring(stageSlideX, {
+      toValue: 0,
+      useNativeDriver: true,
+      damping: 26,
+      stiffness: 340,
+      mass: 0.65,
+    }).start();
+  }, [stageSlideX]);
+
+  const clearDrawerPendingHold = useCallback(() => {
+    if (drawerPendingTimerRef.current) {
+      clearTimeout(drawerPendingTimerRef.current);
+      drawerPendingTimerRef.current = null;
+    }
+    drawerPendingStartRef.current = null;
+  }, []);
+
+  const measureDrawerDropTargets = useCallback(() => {
+    drawerPanelRef.current?.measureInWindow((x, y, width) => {
+      drawerPanelRectRef.current = { x, y, width: width || DRAWER_WIDTH };
+    });
+    for (const ws of workspacesRef.current) {
+      const node = drawerDropChipRefs.current[ws];
+      if (!node) continue;
+      node.measureInWindow((x, y, width, height) => {
+        if (width > 0 && height > 0) {
+          drawerDropChipRectsRef.current[ws] = { x, y, width, height };
+        }
+      });
+    }
+  }, []);
+
+  const updateDrawerDragPoint = useCallback(
+    (pageX: number, pageY: number) => {
+      const pr = drawerPanelRectRef.current;
+      const pillW = Math.min(220, Math.max(150, pr.width - 28));
+      const lx = Math.max(8, Math.min(pr.width - pillW - 8, pageX - pr.x - pillW / 2));
+      const ly = Math.max(12, pageY - pr.y - 46);
+      drawerDragPos.setValue({ x: lx, y: ly });
+
+      let hit: string | null = null;
+      const rects = drawerDropChipRectsRef.current;
+      for (const ws of workspacesRef.current) {
+        const r = rects[ws];
+        if (!r) continue;
+        if (pageX >= r.x - 6 && pageX <= r.x + r.width + 6 && pageY >= r.y - 8 && pageY <= r.y + r.height + 8) {
+          hit = ws;
+          break;
+        }
+      }
+      if (hit !== drawerHoverWsRef.current) {
+        drawerHoverWsRef.current = hit;
+        setDrawerHoverWs(hit);
+        if (hit && drawerDragRef.current && hit !== drawerDragRef.current.sourceWs) {
+          void Haptics.selectionAsync();
+        }
+      }
+    },
+    [drawerDragPos],
+  );
+
+  const endDrawerDrag = useCallback(
+    (commit: boolean) => {
+      clearDrawerPendingHold();
+      const cur = drawerDragRef.current;
+      const targetWs = drawerHoverWsRef.current;
+      drawerDragRef.current = null;
+      drawerHoverWsRef.current = null;
+      drawerPanClaimedRef.current = false;
+      drawerDropChipRectsRef.current = {};
+      setDrawerDrag(null);
+      setDrawerHoverWs(null);
+      if (cur) {
+        drawerSuppressPressRef.current = true;
+        setTimeout(() => {
+          drawerSuppressPressRef.current = false;
+        }, 220);
+      }
+      if (commit && cur && targetWs && targetWs !== cur.sourceWs) {
+        void moveRunToWorkspaceRef.current(cur.run, targetWs);
+      }
+    },
+    [clearDrawerPendingHold],
+  );
+
+  useEffect(() => {
+    if (!drawerOpen) {
+      endDrawerDrag(false);
+    }
+    return () => {
+      clearDrawerPendingHold();
+    };
+  }, [drawerOpen, endDrawerDrag, clearDrawerPendingHold]);
+
+  const beginDrawerDrag = useCallback(
+    (run: RunRecord, title: string, pageX: number, pageY: number) => {
+      if (workspacesRef.current.length < 2 || drawerDragRef.current) return;
+      clearDrawerPendingHold();
+      const sourceWs = run.workspace || "home";
+      const next = { run, sourceWs, title };
+      drawerDragRef.current = next;
+      drawerHoverWsRef.current = null;
+      drawerPanClaimedRef.current = false;
+      drawerDropChipRectsRef.current = {};
+      setDrawerDrag(next);
+      setDrawerHoverWs(null);
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      measureDrawerDropTargets();
+      const pr = drawerPanelRectRef.current;
+      const pillW = Math.min(220, Math.max(150, pr.width - 28));
+      drawerDragPos.setValue({
+        x: Math.max(8, Math.min(pr.width - pillW - 8, pageX - pr.x - pillW / 2)),
+        y: Math.max(12, pageY - pr.y - 46),
+      });
+      setTimeout(() => measureDrawerDropTargets(), 32);
+    },
+    [clearDrawerPendingHold, measureDrawerDropTargets, drawerDragPos],
+  );
+
+  // Swipe left on drawer to dismiss smoothly, OR track a lifted thread row onto workspace drop targets
   const drawerPan = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (_evt, gs) =>
-        gs.dx < -16 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.3,
+      onStartShouldSetPanResponderCapture: () => Boolean(drawerDragRef.current),
+      onMoveShouldSetPanResponderCapture: (evt, gs) => {
+        if (drawerDragRef.current) return true;
+        if (drawerPendingStartRef.current) {
+          const dx = evt.nativeEvent.pageX - drawerPendingStartRef.current.x;
+          const dy = evt.nativeEvent.pageY - drawerPendingStartRef.current.y;
+          if (Math.hypot(dx, dy) > 10 || Math.hypot(gs.dx, gs.dy) > 10) {
+            clearDrawerPendingHold();
+          }
+        }
+        return false;
+      },
+      onMoveShouldSetPanResponder: (_evt, gs) => {
+        if (drawerDragRef.current) return true;
+        return gs.dx < -12 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.25;
+      },
+      onPanResponderGrant: (evt) => {
+        if (!drawerDragRef.current) return;
+        drawerPanClaimedRef.current = true;
+        measureDrawerDropTargets();
+        updateDrawerDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
+      },
+      onPanResponderMove: (evt, gs) => {
+        if (drawerDragRef.current) {
+          if (Object.keys(drawerDropChipRectsRef.current).length < workspacesRef.current.length) {
+            measureDrawerDropTargets();
+          }
+          updateDrawerDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
+          return;
+        }
+        if (gs.dx < 0) {
+          drawerAnim.setValue(Math.max(0, 1 + gs.dx / DRAWER_WIDTH));
+        }
+      },
       onPanResponderRelease: (_evt, gs) => {
-        if (gs.dx < -45) closeDrawer();
+        if (drawerDragRef.current) {
+          endDrawerDrag(true);
+          return;
+        }
+        if (gs.dx < -DRAWER_WIDTH * 0.22 || gs.vx < -0.45) {
+          closeDrawer();
+        } else {
+          openDrawer();
+        }
+      },
+      onPanResponderTerminate: () => {
+        if (drawerDragRef.current) {
+          endDrawerDrag(false);
+          return;
+        }
+        openDrawer();
       },
     }),
   ).current;
@@ -200,6 +422,7 @@ function DuetMobileInner() {
         const d = await duetApi.runDetail(activeHost, runId);
         setDetailsMap((prev) => {
           const cur = prev[runId];
+          let nextDetail = d;
           if (cur) {
             const pendingOpts = cur.steps.filter(
               (s) =>
@@ -207,10 +430,21 @@ function DuetMobileInner() {
                 !d.steps.some((ns) => ns.prompt === s.prompt && ns.seq >= cur.steps.length - 1),
             );
             if (pendingOpts.length > 0) {
-              return { ...prev, [runId]: { ...d, steps: [...d.steps, ...pendingOpts] } };
+              nextDetail = { ...d, steps: [...d.steps, ...pendingOpts] };
             }
           }
-          return { ...prev, [runId]: d };
+          const next: Record<string, RunDetailResponse> = { ...prev, [runId]: nextDetail };
+          // Keep at most 4 detailed threads in mobile memory (always keeping openRunId + newly loaded)
+          const keys = Object.keys(next);
+          if (keys.length > 4) {
+            for (const k of keys) {
+              if (k !== runId && k !== openRunIdRef.current) {
+                delete next[k];
+                if (Object.keys(next).length <= 4) break;
+              }
+            }
+          }
+          return next;
         });
       } catch {}
     },
@@ -281,6 +515,182 @@ function DuetMobileInner() {
     void fetchHostData(activeHost);
     void registerPushForHost(activeHost);
 
+    let pendingDeltas: EventRecord[] = [];
+    let deltaTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSyncFetchAt = 0;
+
+    const applyBatchToDetail = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
+      cur: T,
+      evs: EventRecord[],
+    ): T | null => {
+      let nextRun = cur.run;
+      let nextSteps = cur.steps;
+      let nextEvents = cur.events;
+      let eventsCopied = false;
+      let stepsCopied = false;
+
+      for (const ev of evs) {
+        const ts = ev.ts || Date.now();
+        const isChunk = ev.kind === "chunk";
+        if (!isChunk && !nextEvents.some((e) => e.id === ev.id)) {
+          if (!eventsCopied) {
+            nextEvents = nextEvents.slice();
+            eventsCopied = true;
+          }
+          nextEvents.push(ev);
+          if (nextEvents.length > 450) {
+            nextEvents = nextEvents.slice(-350);
+          }
+        }
+        if (isChunk && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+          if (si >= 0) {
+            nextSteps[si] = { ...nextSteps[si], output: nextSteps[si].output + ev.text };
+          }
+        } else if (ev.kind === "steer" && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const optIdx = nextSteps.findIndex((s) => s.step_id.startsWith("opt-") && s.prompt === ev.text);
+          if (optIdx >= 0) {
+            nextSteps[optIdx] = { ...nextSteps[optIdx], step_id: ev.step_id, started_at: ts, status: "running" };
+          } else if (!nextSteps.some((s) => s.step_id === ev.step_id)) {
+            nextSteps.push({
+              run_id: ev.run_id,
+              step_id: ev.step_id,
+              title: "Reply",
+              kind: "agent",
+              provider: nextSteps[0]?.provider || defaultProviderRef.current,
+              model: nextSteps[0]?.model || "",
+              prompt: ev.text,
+              status: "running",
+              approval_required: false,
+              approved: true,
+              output: "",
+              error: "",
+              started_at: ts,
+              finished_at: 0,
+              seq: nextSteps.length + 1,
+            });
+          }
+          nextRun = { ...nextRun, status: "running", archived: false, updated_at: ts };
+        } else if (ev.kind === "step_started" && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+          if (si >= 0) {
+            nextSteps[si] = { ...nextSteps[si], status: "running", started_at: nextSteps[si].started_at || ts };
+          }
+          if (nextRun.status !== "running") {
+            nextRun = { ...nextRun, status: "running", updated_at: ts };
+          }
+        } else if (ev.kind === "step_completed" && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+          if (si >= 0) {
+            nextSteps[si] = { ...nextSteps[si], status: "completed", finished_at: ts };
+          }
+        } else if (ev.kind === "step_failed" && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+          if (si >= 0) {
+            nextSteps[si] = { ...nextSteps[si], status: "failed", error: ev.text || nextSteps[si].error, finished_at: ts };
+          }
+        } else if (ev.kind === "step_cancelled" && ev.step_id) {
+          if (!stepsCopied) {
+            nextSteps = nextSteps.slice();
+            stepsCopied = true;
+          }
+          const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+          if (si >= 0) {
+            nextSteps[si] = { ...nextSteps[si], status: "cancelled", finished_at: ts };
+          }
+        } else if (ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
+          nextRun = { ...nextRun, status: "running", updated_at: ts };
+        } else if (ev.kind === "run_completed") {
+          nextRun = { ...nextRun, status: "completed", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "run_failed") {
+          nextRun = { ...nextRun, status: "failed", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "run_cancelled") {
+          nextRun = { ...nextRun, status: "cancelled", updated_at: ts, finished_at: ts };
+        } else if (ev.kind === "rate_limited") {
+          nextRun = { ...nextRun, status: "rate_limited", updated_at: ts };
+        } else if (ev.kind === "approval_needed") {
+          nextRun = { ...nextRun, status: "waiting_approval", updated_at: ts };
+        } else if (ev.kind === "prompt_needed") {
+          nextRun = { ...nextRun, status: "waiting_input", updated_at: ts };
+        } else if (ev.kind === "run_settled") {
+          nextRun = { ...nextRun, archived: true, settled_at: ts, updated_at: ts };
+        } else if (ev.kind === "run_restored") {
+          nextRun = { ...nextRun, archived: false, updated_at: ts };
+        } else if (ev.kind === "run_updated" && ev.text) {
+          nextRun = { ...nextRun, title: ev.text, updated_at: ts };
+        }
+      }
+
+      if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
+        return null;
+      }
+      return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
+    };
+
+    const flushPendingDeltas = () => {
+      if (deltaTimer) {
+        clearTimeout(deltaTimer);
+        deltaTimer = null;
+      }
+      if (pendingDeltas.length === 0) return;
+      const batch = pendingDeltas;
+      pendingDeltas = [];
+      const byRun = new Map<string, EventRecord[]>();
+      for (const ev of batch) {
+        if (!ev.run_id) continue;
+        const list = byRun.get(ev.run_id);
+        if (list) list.push(ev);
+        else byRun.set(ev.run_id, [ev]);
+      }
+      if (byRun.size === 0) return;
+      setDetailsMap((prev) => {
+        let changed = false;
+        const nextMap: Record<string, RunDetailResponse> = { ...prev };
+        for (const [rid, evs] of byRun.entries()) {
+          const cur = prev[rid];
+          if (cur) {
+            const patched = applyBatchToDetail(cur, evs);
+            if (patched) {
+              nextMap[rid] = patched;
+              changed = true;
+            }
+          }
+          for (const [pid, parent] of Object.entries(prev)) {
+            if (!parent.children?.length) continue;
+            const ci = parent.children.findIndex((c) => c.run.id === rid);
+            if (ci < 0) continue;
+            const patchedChild = applyBatchToDetail(parent.children[ci], evs);
+            if (!patchedChild) continue;
+            const curParent = nextMap[pid] ?? parent;
+            const nextChildren = (curParent.children ?? []).map((c, idx) => (idx === ci ? patchedChild : c));
+            nextMap[pid] = { ...curParent, children: nextChildren };
+            changed = true;
+          }
+        }
+        return changed ? nextMap : prev;
+      });
+    };
+
     const unsubscribe = subscribeDuetStream(activeHost, {
       onStatus: (ok) => setConnected(ok),
       onDisconnect: () => {
@@ -320,11 +730,45 @@ function DuetMobileInner() {
               .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
               .catch(() => {});
           }
-          if (ev.run_id && (openRunIdRef.current === ev.run_id || Boolean(detailsMapRef.current[ev.run_id]))) {
-            void loadRunDetail(ev.run_id);
+          if (ev.run_id && openRunIdRef.current === ev.run_id) {
+            const now = Date.now();
+            if (now - lastSyncFetchAt > 900) {
+              lastSyncFetchAt = now;
+              void loadRunDetail(ev.run_id);
+            }
           }
           return;
         }
+
+        const isDelta =
+          ev.kind === "chunk" ||
+          ev.kind === "thought" ||
+          ev.kind === "command" ||
+          ev.kind === "tool" ||
+          ev.kind === "info" ||
+          ev.kind === "log";
+
+        if (isDelta) {
+          if (!ev.run_id) return;
+          // Ignore deltas for runs not currently held in detailsMap (avoids wasted work)
+          const tracked =
+            Boolean(detailsMapRef.current[ev.run_id]) ||
+            (openRunIdRef.current &&
+              Boolean(
+                detailsMapRef.current[openRunIdRef.current]?.children?.some(
+                  (c) => c.run.id === ev.run_id,
+                ),
+              ));
+          if (!tracked) return;
+          pendingDeltas.push(ev);
+          if (!deltaTimer) {
+            deltaTimer = setTimeout(flushPendingDeltas, 120);
+          }
+          return;
+        }
+
+        // Flush any buffered chunks before applying lifecycle state transitions
+        flushPendingDeltas();
 
         const ts = ev.ts || Date.now();
         let createdRunInstant: RunRecord | null = null;
@@ -370,123 +814,9 @@ function DuetMobileInner() {
           } catch {}
         }
 
-        const patchDetailWithEvent = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
-          cur: T,
-        ): T | null => {
-          const isChunk = ev.kind === "chunk";
-          const hasEv = !isChunk && cur.events.some((e) => e.id === ev.id);
-          const nextEvents = isChunk || hasEv ? cur.events : [...cur.events, ev];
-          let nextRun = cur.run;
-          let nextSteps = cur.steps;
-
-          if (isChunk && ev.step_id) {
-            nextSteps = cur.steps.map((s) =>
-              s.step_id === ev.step_id ? { ...s, output: s.output + ev.text } : s,
-            );
-          } else if (ev.kind === "steer" && ev.step_id) {
-            const optIdx = cur.steps.findIndex(
-              (s) => s.step_id.startsWith("opt-") && s.prompt === ev.text,
-            );
-            if (optIdx >= 0) {
-              nextSteps = cur.steps.map((s, idx) =>
-                idx === optIdx ? { ...s, step_id: ev.step_id, started_at: ts, status: "running" } : s,
-              );
-            } else if (!cur.steps.some((s) => s.step_id === ev.step_id)) {
-              const synth: StepRecord = {
-                run_id: ev.run_id,
-                step_id: ev.step_id,
-                title: "Reply",
-                kind: "agent",
-                provider: cur.steps[0]?.provider || defaultProviderRef.current,
-                model: cur.steps[0]?.model || "",
-                prompt: ev.text,
-                status: "running",
-                approval_required: false,
-                approved: true,
-                output: "",
-                error: "",
-                started_at: ts,
-                finished_at: 0,
-                seq: cur.steps.length + 1,
-              };
-              nextSteps = [...cur.steps, synth];
-            }
-            nextRun = { ...cur.run, status: "running", archived: false, updated_at: ts };
-          } else if (ev.kind === "step_started" && ev.step_id) {
-            nextSteps = cur.steps.map((s) =>
-              s.step_id === ev.step_id ? { ...s, status: "running", started_at: s.started_at || ts } : s,
-            );
-            if (cur.run.status !== "running") {
-              nextRun = { ...cur.run, status: "running", updated_at: ts };
-            }
-          } else if (ev.kind === "step_completed" && ev.step_id) {
-            nextSteps = cur.steps.map((s) =>
-              s.step_id === ev.step_id ? { ...s, status: "completed", finished_at: ts } : s,
-            );
-          } else if (ev.kind === "step_failed" && ev.step_id) {
-            nextSteps = cur.steps.map((s) =>
-              s.step_id === ev.step_id
-                ? { ...s, status: "failed", error: ev.text || s.error, finished_at: ts }
-                : s,
-            );
-          } else if (ev.kind === "step_cancelled" && ev.step_id) {
-            nextSteps = cur.steps.map((s) =>
-              s.step_id === ev.step_id ? { ...s, status: "cancelled", finished_at: ts } : s,
-            );
-          } else if (ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
-            nextRun = { ...cur.run, status: "running", updated_at: ts };
-          } else if (ev.kind === "run_completed") {
-            nextRun = { ...cur.run, status: "completed", updated_at: ts, finished_at: ts };
-          } else if (ev.kind === "run_failed") {
-            nextRun = { ...cur.run, status: "failed", updated_at: ts, finished_at: ts };
-          } else if (ev.kind === "run_cancelled") {
-            nextRun = { ...cur.run, status: "cancelled", updated_at: ts, finished_at: ts };
-          } else if (ev.kind === "rate_limited") {
-            nextRun = { ...cur.run, status: "rate_limited", updated_at: ts };
-          } else if (ev.kind === "approval_needed") {
-            nextRun = { ...cur.run, status: "waiting_approval", updated_at: ts };
-          } else if (ev.kind === "prompt_needed") {
-            nextRun = { ...cur.run, status: "waiting_input", updated_at: ts };
-          } else if (ev.kind === "run_settled") {
-            nextRun = { ...cur.run, archived: true, settled_at: ts, updated_at: ts };
-          } else if (ev.kind === "run_restored") {
-            nextRun = { ...cur.run, archived: false, updated_at: ts };
-          } else if (ev.kind === "run_updated" && ev.text) {
-            nextRun = { ...cur.run, title: ev.text, updated_at: ts };
-          }
-
-          if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
-            return null;
-          }
-          return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
-        };
-
         if (ev.run_id) {
-          setDetailsMap((prev) => {
-            let changed = false;
-            const nextMap: Record<string, RunDetailResponse> = { ...prev };
-            const cur = prev[ev.run_id];
-            if (cur) {
-              const patched = patchDetailWithEvent(cur);
-              if (patched) {
-                nextMap[ev.run_id] = patched;
-                changed = true;
-              }
-            }
-            for (const [pid, parent] of Object.entries(prev)) {
-              if (!parent.children?.length) continue;
-              const ci = parent.children.findIndex((c) => c.run.id === ev.run_id);
-              if (ci < 0) continue;
-              const patchedChild = patchDetailWithEvent(parent.children[ci]);
-              if (!patchedChild) continue;
-              const nextChildren = parent.children.map((c, idx) =>
-                idx === ci ? patchedChild : c,
-              );
-              nextMap[pid] = { ...parent, children: nextChildren };
-              changed = true;
-            }
-            return changed ? nextMap : prev;
-          });
+          pendingDeltas.push(ev);
+          flushPendingDeltas();
 
           if (!createdRunInstant) {
             setRuns((prev) => {
@@ -523,41 +853,32 @@ function DuetMobileInner() {
           }
         }
 
-        const isDelta =
-          ev.kind === "chunk" ||
-          ev.kind === "thought" ||
-          ev.kind === "command" ||
-          ev.kind === "tool" ||
-          ev.kind === "info" ||
-          ev.kind === "log";
-        if (!isDelta) {
-          const knownRun =
-            Boolean(createdRunInstant) ||
-            Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
-          if (!knownRun || ev.kind === "workspace_moved" || ev.kind === "run_promoted") {
-            void duetApi
-              .runs(activeHost)
-              .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
-              .catch(() => {});
-          }
-          if (
-            ev.run_id &&
-            (openRunIdRef.current === ev.run_id || Boolean(detailsMapRef.current[ev.run_id]))
-          ) {
-            void loadRunDetail(ev.run_id);
-          }
-          if (
-            ev.kind === "run_completed" ||
-            ev.kind === "approval_needed" ||
-            ev.kind === "rate_limited"
-          ) {
-            void notifyLocalEvent(ev.kind, ev.text);
-          }
+        const knownRun =
+          Boolean(createdRunInstant) ||
+          Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
+        if (!knownRun || ev.kind === "workspace_moved" || ev.kind === "run_promoted") {
+          void duetApi
+            .runs(activeHost)
+            .then((all) => setRuns(all.filter((r) => r.thread_kind !== "subagent")))
+            .catch(() => {});
+        }
+        if (ev.run_id && openRunIdRef.current === ev.run_id) {
+          void loadRunDetail(ev.run_id);
+        }
+        if (
+          ev.kind === "run_completed" ||
+          ev.kind === "approval_needed" ||
+          ev.kind === "rate_limited"
+        ) {
+          void notifyLocalEvent(ev.kind, ev.text);
         }
       },
     });
 
-    return () => unsubscribe();
+    return () => {
+      if (deltaTimer) clearTimeout(deltaTimer);
+      unsubscribe();
+    };
   }, [activeHost, fetchHostData, loadRunDetail]);
 
   const handleSelectHost = (host: PairedHost) => {
@@ -663,6 +984,72 @@ function DuetMobileInner() {
       await loadRunDetail(run.id);
     }
   };
+
+  const showBriefHud = useCallback((msg: string, ms = 1600) => {
+    setWsHud(msg);
+    if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
+    wsHudTimerRef.current = setTimeout(() => setWsHud(""), ms);
+  }, []);
+
+  const moveRunToWorkspace = useCallback(
+    async (run: RunRecord, targetWs: string) => {
+      if (!activeHost) return;
+      const fromWs = run.workspace || "home";
+      if (!targetWs || targetWs === fromWs) return;
+      const nextCwd = targetWs === "home" ? "." : workspaceDirs[targetWs] || "";
+      const cwdChanged = Boolean(nextCwd && nextCwd !== run.cwd);
+      const now = Date.now();
+
+      // Optimistic local update across thread list and cached detail
+      setRuns((prev) =>
+        prev.map((r) =>
+          r.id === run.id
+            ? {
+                ...r,
+                workspace: targetWs,
+                cwd: nextCwd || r.cwd,
+                session_id: cwdChanged ? "" : r.session_id,
+                updated_at: now,
+              }
+            : r,
+        ),
+      );
+      setDetailsMap((prev) => {
+        const cur = prev[run.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [run.id]: {
+            ...cur,
+            run: {
+              ...cur.run,
+              workspace: targetWs,
+              cwd: nextCwd || cur.run.cwd,
+              session_id: cwdChanged ? "" : cur.run.session_id,
+              updated_at: now,
+            },
+          },
+        };
+      });
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      showBriefHud(`Moved to ${targetWs === "home" ? "⌂ Home" : `/${targetWs}`}`);
+
+      try {
+        await duetApi.moveWorkspace(activeHost, run.id, targetWs, nextCwd);
+        if (openRunIdRef.current === run.id) {
+          void loadRunDetail(run.id);
+        }
+      } catch (err) {
+        showBriefHud(err instanceof Error ? err.message : "Failed moving session", 2400);
+        void fetchHostData(activeHost);
+        if (openRunIdRef.current === run.id) {
+          void loadRunDetail(run.id);
+        }
+      }
+    },
+    [activeHost, workspaceDirs, showBriefHud, loadRunDetail, fetchHostData],
+  );
+  moveRunToWorkspaceRef.current = moveRunToWorkspace;
 
   const startBlankChat = (ws?: string) => {
     void Haptics.selectionAsync();
@@ -876,8 +1263,11 @@ function DuetMobileInner() {
     (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === activeStripWs,
   );
 
-  const glideColumn = (delta: -1 | 1) => {
-    if (wsColumns.length < 2) return;
+  const glideColumn = (delta: -1 | 1, interactive = false) => {
+    if (wsColumns.length < 2) {
+      snapStageBackX();
+      return;
+    }
     const idx = openRunId ? wsColumns.findIndex((r) => r.id === openRunId) : -1;
     const nextIdx =
       idx < 0
@@ -886,8 +1276,22 @@ function DuetMobileInner() {
           : wsColumns.length - 1
         : (idx + delta + wsColumns.length) % wsColumns.length;
     const target = wsColumns[nextIdx];
-    if (target) {
-      triggerStageSlide("x", delta > 0 ? 26 : -26);
+    if (!target) {
+      snapStageBackX();
+      return;
+    }
+    const winW = Dimensions.get("window").width;
+    if (interactive) {
+      Animated.timing(stageSlideX, {
+        toValue: delta > 0 ? -Math.min(140, winW * 0.36) : Math.min(140, winW * 0.36),
+        duration: 85,
+        useNativeDriver: true,
+      }).start(() => {
+        void openThread(target);
+        triggerStageSlide("x", delta > 0 ? Math.min(120, winW * 0.3) : -Math.min(120, winW * 0.3));
+      });
+    } else {
+      triggerStageSlide("x", delta > 0 ? 48 : -48);
       void openThread(target);
     }
   };
@@ -962,7 +1366,10 @@ function DuetMobileInner() {
   });
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+    <SafeAreaView
+      style={[styles.safe, { backgroundColor: theme.bg }]}
+      edges={overviewOpen || activeTool ? ["top", "bottom"] : ["top"]}
+    >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
       {/* Main Stage: Niri Overview OR Active Tool Overlay OR Chat-First Primary View */}
@@ -989,6 +1396,7 @@ function DuetMobileInner() {
             setOverviewOpen(false);
             setActiveTool(tool);
           }}
+          onMoveRunToWorkspace={moveRunToWorkspace}
           onClose={() => setOverviewOpen(false)}
         />
       ) : activeTool ? (
@@ -1075,7 +1483,12 @@ function DuetMobileInner() {
               />
             )}
             {activeTool === "terminal" && (
-              <TerminalScreen host={activeHost} workspaces={workspaces} workspaceDirs={workspaceDirs} />
+              <TerminalScreen
+                host={activeHost}
+                workspaces={workspaces}
+                workspaceDirs={workspaceDirs}
+                initialWorkspace={activeWsForTools || draftWorkspace || "home"}
+              />
             )}
           </View>
         </View>
@@ -1103,6 +1516,12 @@ function DuetMobileInner() {
           onSelectColumn={(r) => void openThread(r)}
           onGlideColumn={glideColumn}
           onGlideWorkspace={glideWorkspace}
+          onDragStageX={updateStageDragX}
+          onSnapStageBackX={snapStageBackX}
+          onDragDrawerStart={startDrawerDrag}
+          onDragDrawerProgress={updateDrawerDrag}
+          onDragDrawerEnd={finishDrawerDrag}
+          drawerWidth={DRAWER_WIDTH}
           onStartNewThread={startNewThread}
           onStartRace={startRace}
           onVerifyRace={(gid) => void handleVerifyRace(gid)}
@@ -1117,6 +1536,7 @@ function DuetMobileInner() {
           onRefresh={() => {
             if (openRunId) void loadRunDetail(openRunId);
           }}
+          onMoveRunToWorkspace={moveRunToWorkspace}
           onOpenFile={openFileFromThread}
         />
         </Animated.View>
@@ -1160,6 +1580,15 @@ function DuetMobileInner() {
             ]}
             {...drawerPan.panHandlers}
           >
+            <View
+              ref={drawerPanelRef}
+              style={styles.safe}
+              onLayout={() => {
+                drawerPanelRef.current?.measureInWindow((x, y, width) => {
+                  drawerPanelRectRef.current = { x, y, width: width || DRAWER_WIDTH };
+                });
+              }}
+            >
             <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
               {/* Drawer Header: Machine Switcher + New Chat */}
               <View style={[styles.drawerHead, { borderBottomColor: theme.border }]}>
@@ -1237,47 +1666,100 @@ function DuetMobileInner() {
                 </View>
               </View>
 
-              {/* Workspace Chips */}
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={{ flexGrow: 0 }}
-                contentContainerStyle={styles.wsStrip}
-              >
-                <Pressable
-                  style={[
-                    styles.wsChip,
-                    { borderColor: !selectedWsFilter ? theme.borderStrong : theme.border },
-                    !selectedWsFilter && { backgroundColor: theme.bgElevated },
-                  ]}
-                  onPress={() => setSelectedWsFilter(null)}
-                >
-                  <Text style={[styles.wsChipTxt, { color: !selectedWsFilter ? theme.text : theme.textMuted }]}>
-                    All
+              {/* Workspace Chips (expands into full wrap drop-target grid while dragging a session) */}
+              {drawerDrag ? (
+                <View style={[styles.drawerDropZone, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+                  <Text style={[styles.drawerDropTitle, { color: theme.accent }]}>
+                    {drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
+                      ? `Release to move to ${drawerHoverWs === "home" ? "⌂ Home" : `/${drawerHoverWs}`}`
+                      : "Drop onto a workspace"}
                   </Text>
-                </Pressable>
-                {workspaces.map((ws) => {
-                  const active = selectedWsFilter === ws;
-                  return (
-                    <Pressable
-                      key={ws}
-                      style={[
-                        styles.wsChip,
-                        { borderColor: active ? theme.borderStrong : theme.border },
-                        active && { backgroundColor: theme.bgElevated },
-                      ]}
-                      onPress={() => setSelectedWsFilter(active ? null : ws)}
-                    >
-                      <Text style={[styles.wsChipTxt, { color: active ? theme.text : theme.textMuted }]}>
-                        {ws === "home" ? "Home" : `/${ws}`}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
+                  <View style={styles.drawerDropGrid}>
+                    {workspaces.map((ws) => {
+                      const isSource = ws === drawerDrag.sourceWs;
+                      const isHover = drawerHoverWs === ws && !isSource;
+                      return (
+                        <View
+                          key={`drop-${ws}`}
+                          ref={(el) => {
+                            drawerDropChipRefs.current[ws] = el;
+                          }}
+                          onLayout={() => {
+                            drawerDropChipRefs.current[ws]?.measureInWindow((x, y, width, height) => {
+                              if (width > 0 && height > 0) {
+                                drawerDropChipRectsRef.current[ws] = { x, y, width, height };
+                              }
+                            });
+                          }}
+                          style={[
+                            styles.drawerDropChip,
+                            {
+                              borderColor: isHover ? theme.accent : theme.borderStrong,
+                              backgroundColor: isHover
+                                ? theme.accent
+                                : isSource
+                                  ? theme.bg
+                                  : theme.bgElevated,
+                              opacity: isSource ? 0.45 : 1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.drawerDropChipTxt,
+                              { color: isHover ? theme.accentText : theme.text },
+                            ]}
+                          >
+                            {ws === "home" ? "⌂ Home" : `/${ws}`}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={{ flexGrow: 0 }}
+                  contentContainerStyle={styles.wsStrip}
+                >
+                  <Pressable
+                    style={[
+                      styles.wsChip,
+                      { borderColor: !selectedWsFilter ? theme.borderStrong : theme.border },
+                      !selectedWsFilter && { backgroundColor: theme.bgElevated },
+                    ]}
+                    onPress={() => setSelectedWsFilter(null)}
+                  >
+                    <Text style={[styles.wsChipTxt, { color: !selectedWsFilter ? theme.text : theme.textMuted }]}>
+                      All
+                    </Text>
+                  </Pressable>
+                  {workspaces.map((ws) => {
+                    const active = selectedWsFilter === ws;
+                    return (
+                      <Pressable
+                        key={ws}
+                        style={[
+                          styles.wsChip,
+                          { borderColor: active ? theme.borderStrong : theme.border },
+                          active && { backgroundColor: theme.bgElevated },
+                        ]}
+                        onPress={() => setSelectedWsFilter(active ? null : ws)}
+                      >
+                        <Text style={[styles.wsChipTxt, { color: active ? theme.text : theme.textMuted }]}>
+                          {ws === "home" ? "Home" : `/${ws}`}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              )}
 
               {/* Open Issues + Thread List */}
               <ScrollView
+                scrollEnabled={!drawerDrag}
                 contentContainerStyle={styles.listContent}
                 refreshControl={
                   <RefreshControl
@@ -1361,6 +1843,7 @@ function DuetMobileInner() {
                       : run.status === "failed"
                         ? theme.err
                         : theme.ok;
+                  const isLifted = drawerDrag?.run.id === run.id;
                   return (
                     <Pressable
                       key={run.id}
@@ -1368,8 +1851,27 @@ function DuetMobileInner() {
                         styles.threadRow,
                         { borderBottomColor: theme.border },
                         selected && { backgroundColor: theme.bgElevated, borderRadius: 10, paddingHorizontal: 8 },
+                        isLifted && { opacity: 0.3 },
                       ]}
-                      onPress={() => void openThread(run)}
+                      onPressIn={(evt) => {
+                        if (workspaces.length < 2 || drawerDragRef.current) return;
+                        const { pageX, pageY } = evt.nativeEvent;
+                        clearDrawerPendingHold();
+                        drawerPendingStartRef.current = { x: pageX, y: pageY };
+                        drawerPendingTimerRef.current = setTimeout(() => {
+                          beginDrawerDrag(run, title, pageX, pageY);
+                        }, 240);
+                      }}
+                      onPressOut={() => {
+                        clearDrawerPendingHold();
+                        if (drawerDragRef.current && !drawerPanClaimedRef.current) {
+                          endDrawerDrag(false);
+                        }
+                      }}
+                      onPress={() => {
+                        if (drawerSuppressPressRef.current || drawerDragRef.current) return;
+                        void openThread(run);
+                      }}
                     >
                       <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
                       <View style={styles.threadBody}>
@@ -1400,6 +1902,24 @@ function DuetMobileInner() {
                           )}
                         </View>
                       </View>
+                      {workspaces.length > 1 && (
+                        <Pressable
+                          hitSlop={8}
+                          style={styles.drawerDragGrip}
+                          onPressIn={(evt) => {
+                            evt.stopPropagation?.();
+                            const { pageX, pageY } = evt.nativeEvent;
+                            beginDrawerDrag(run, title, pageX, pageY);
+                          }}
+                          onPressOut={() => {
+                            if (drawerDragRef.current && !drawerPanClaimedRef.current) {
+                              endDrawerDrag(false);
+                            }
+                          }}
+                        >
+                          <Text style={[styles.drawerDragGripTxt, { color: theme.textDim }]}>⋮⋮</Text>
+                        </Pressable>
+                      )}
                     </Pressable>
                   );
                 })}
@@ -1431,6 +1951,46 @@ function DuetMobileInner() {
                 ))}
               </View>
             </SafeAreaView>
+            {drawerDrag && (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.drawerGhost,
+                  {
+                    backgroundColor: theme.bgElevated,
+                    borderColor:
+                      drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
+                        ? theme.accent
+                        : theme.borderStrong,
+                    transform: [
+                      { translateX: drawerDragPos.x },
+                      { translateY: drawerDragPos.y },
+                    ],
+                  },
+                ]}
+              >
+                <Text style={[styles.drawerGhostTitle, { color: theme.text }]} numberOfLines={1}>
+                  {drawerDrag.title}
+                </Text>
+                <Text
+                  style={[
+                    styles.drawerGhostSub,
+                    {
+                      color:
+                        drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
+                          ? theme.accent
+                          : theme.textMuted,
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {drawerHoverWs && drawerHoverWs !== drawerDrag.sourceWs
+                    ? `→ ${drawerHoverWs === "home" ? "⌂ Home" : `/${drawerHoverWs}`}`
+                    : "Drag onto a workspace above"}
+                </Text>
+              </Animated.View>
+            )}
+            </View>
           </Animated.View>
         </View>
       )}
@@ -1808,4 +2368,46 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   wsHudTxt: { fontSize: 12.5, fontWeight: "700" },
+  drawerDropZone: {
+    marginHorizontal: 12,
+    marginBottom: 8,
+    padding: 9,
+    borderRadius: 11,
+    borderWidth: 1,
+    gap: 7,
+  },
+  drawerDropTitle: { fontSize: 11, fontWeight: "700" },
+  drawerDropGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  drawerDropChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  drawerDropChipTxt: { fontSize: 12, fontWeight: "600", fontFamily: "monospace" },
+  drawerDragGrip: {
+    alignSelf: "center",
+    paddingHorizontal: 5,
+    paddingVertical: 6,
+  },
+  drawerDragGripTxt: { fontSize: 13, fontWeight: "700", letterSpacing: -1 },
+  drawerGhost: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    width: 210,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    gap: 3,
+    zIndex: 45,
+    shadowColor: "#000",
+    shadowOpacity: 0.34,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 10,
+  },
+  drawerGhostTitle: { fontSize: 12.5, fontWeight: "700" },
+  drawerGhostSub: { fontSize: 11, fontWeight: "600", fontFamily: "monospace" },
 });

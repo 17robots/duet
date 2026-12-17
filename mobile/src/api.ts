@@ -22,6 +22,7 @@ import type {
   ScheduleRecord,
   SyncStatePayload,
   TerminalInfo,
+  TerminalReadResponse,
   UploadResponse,
   VoiceTranscribeResponse,
   WorkflowFileInfo,
@@ -40,21 +41,49 @@ async function hostFetch<T>(
       ...(init?.headers ?? {}),
     },
   });
-  const data = await res.json();
+  const raw = await res.text();
+  let data: unknown = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = null;
+    }
+  }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    const errMsg =
+      (data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+        ? (data as { error: string }).error
+        : "") ||
+      raw.trim().slice(0, 140) ||
+      `HTTP ${res.status}`;
+    throw new Error(errMsg);
+  }
+  if (data === null) {
+    throw new Error(`Invalid response from server (HTTP ${res.status})`);
   }
   return data as T;
 }
 
 /** Builds a full authenticated URL for loading /api/uploads/... images on native iOS/Android. */
-export function authAssetUrl(host: PairedHost, rawUrl: string): string {
+export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: number): string {
   const u = (rawUrl || "").trim();
   if (!u) return "";
   if (/^https?:\/\//i.test(u)) return u;
   const path = u.startsWith("/") ? u : `/${u}`;
+  const params: string[] = [];
+  if (
+    thumbWidth &&
+    thumbWidth > 0 &&
+    path.startsWith("/api/uploads/") &&
+    /\.(png|jpe?g|webp)(\?|$)/i.test(path) &&
+    !path.includes("w=")
+  ) {
+    params.push(`w=${Math.round(thumbWidth)}`);
+  }
+  params.push(`token=${encodeURIComponent(host.token)}`);
   const sep = path.includes("?") ? "&" : "?";
-  return `${host.activeUrl}${path}${sep}token=${encodeURIComponent(host.token)}`;
+  return `${host.activeUrl}${path}${sep}${params.join("&")}`;
 }
 
 export const duetApi = {
@@ -151,6 +180,11 @@ export const duetApi = {
       method: "POST",
       body: "{}",
     }),
+  moveWorkspace: (host: PairedHost, runId: string, workspace: string, cwd = "") =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/workspace`, {
+      method: "POST",
+      body: JSON.stringify({ workspace, cwd }),
+    }),
   approveStep: (host: PairedHost, runId: string, stepId: string) =>
     hostFetch<{ ok: boolean }>(
       host,
@@ -174,6 +208,15 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify({ op_id: "" }),
     }),
+  compactRun: (host: PairedHost, runId: string, focus = "") =>
+    hostFetch<{ ok: boolean; run_id: string; summary: string; compacted_turns?: number }>(
+      host,
+      `/api/runs/${encodeURIComponent(runId)}/compact`,
+      {
+        method: "POST",
+        body: JSON.stringify({ focus, auto: false }),
+      },
+    ),
   registerPushToken: (host: PairedHost, push_token: string) =>
     hostFetch<{ ok: boolean }>(host, "/api/connect/push-token", {
       method: "POST",
@@ -225,15 +268,26 @@ export const duetApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  createTerminal: (host: PairedHost, cwd = ".") =>
+  listTerminals: (host: PairedHost) => hostFetch<TerminalInfo[]>(host, "/api/terminals"),
+  createTerminal: (host: PairedHost, cwd = ".", cols = 80, rows = 24) =>
     hostFetch<TerminalInfo>(host, "/api/terminals", {
       method: "POST",
-      body: JSON.stringify({ cwd, cols: 80, rows: 24, ssh_target: "" }),
+      body: JSON.stringify({ cwd, cols, rows, ssh_target: "" }),
     }),
+  terminalRead: (host: PairedHost, id: string, after = 0, waitMs = 0) =>
+    hostFetch<TerminalReadResponse>(
+      host,
+      `/api/terminals/${encodeURIComponent(id)}/read?after=${Math.max(0, Math.floor(after))}&wait=${Math.max(0, Math.floor(waitMs))}`,
+    ),
   terminalInput: (host: PairedHost, id: string, data: string) =>
     hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}/input`, {
       method: "POST",
       body: JSON.stringify({ data }),
+    }),
+  terminalResize: (host: PairedHost, id: string, cols: number, rows: number) =>
+    hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
     }),
   deleteTerminal: (host: PairedHost, id: string) =>
     hostFetch<{ ok: boolean }>(host, `/api/terminals/${encodeURIComponent(id)}`, {
@@ -322,79 +376,270 @@ export const duetApi = {
     }),
 };
 
+export interface TerminalStreamHandle {
+  close: () => void;
+  nudge: () => void;
+}
+
 export function subscribeTerminalStream(
   host: PairedHost,
   termId: string,
   handlers: {
     onChunk: (data: string) => void;
     onExit: (code: number) => void;
+    onStatus?: (state: "connecting" | "connected" | "polling" | "reconnecting") => void;
+    onError?: (msg: string) => void;
   },
-): () => void {
+): TerminalStreamHandle {
   let closed = false;
-  const req = new XMLHttpRequest();
-  let offset = 0;
-  let buffer = "";
+  let exited = false;
+  let cursor = 0;
+  let sseLive = false;
+  let readUnsupported = false;
+  let pollRunning = false;
+  let retryDelay = 450;
+  let xhr: XMLHttpRequest | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseWatchdog: ReturnType<typeof setTimeout> | null = null;
+  const isRelayTarget = host.activeUrl.includes("/m/");
 
-  const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(
-    termId,
-  )}/stream?token=${encodeURIComponent(host.token)}`;
-  req.open("GET", url, true);
-  req.setRequestHeader("Authorization", `Bearer ${host.token}`);
-  req.setRequestHeader("Accept", "text/event-stream");
-
-  const flush = () => {
-    const text = req.responseText || "";
-    if (text.length <= offset) return;
-    buffer += text.slice(offset);
-    offset = text.length;
-
-    let sep = buffer.indexOf("\n\n");
-    while (sep >= 0) {
-      const block = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      sep = buffer.indexOf("\n\n");
-
-      let evName = "message";
-      const dataLines: string[] = [];
-      for (const rawLine of block.split("\n")) {
-        const line = rawLine.replace(/\r$/, "");
-        if (!line || line.startsWith(":")) continue;
-        if (line.startsWith("event:")) evName = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-      }
-      if (dataLines.length === 0) continue;
-      try {
-        const parsed = JSON.parse(dataLines.join("\n"));
-        if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
-          handlers.onChunk(parsed.data);
-        } else if (evName === "exit") {
-          handlers.onExit(Number(parsed.code ?? 0));
-        }
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  req.onprogress = () => {
-    if (!closed) flush();
-  };
-  req.onreadystatechange = () => {
-    if (!closed && (req.readyState === 3 || req.readyState === 4)) flush();
-  };
-  try {
-    req.send();
-  } catch {
-    // ignore
-  }
-
-  return () => {
+  const finishExit = (code: number) => {
+    if (exited || closed) return;
+    exited = true;
     closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    if (pollTimer) clearTimeout(pollTimer);
+    if (sseWatchdog) clearTimeout(sseWatchdog);
     try {
-      req.abort();
-    } catch {
-      // ignore
+      xhr?.abort();
+    } catch {}
+    handlers.onExit(code);
+  };
+
+  const applyDelta = (data: string, nextCursor: number) => {
+    if (nextCursor > 0) {
+      if (nextCursor <= cursor) return;
+      cursor = nextCursor;
     }
+    if (data) handlers.onChunk(data);
+  };
+
+  const readOnce = async (waitMs: number): Promise<boolean> => {
+    if (closed || exited || readUnsupported) return false;
+    try {
+      const res = await duetApi.terminalRead(host, termId, cursor, waitMs);
+      if (closed || exited) return false;
+      if (res.cursor > cursor && res.data) {
+        applyDelta(res.data, res.cursor);
+      } else if (res.cursor > cursor) {
+        cursor = res.cursor;
+      }
+      if (res.exited) {
+        finishExit(Number(res.exit_code ?? 0));
+        return false;
+      }
+      if (!sseLive) handlers.onStatus?.("polling");
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/API route not found/i.test(msg)) {
+        readUnsupported = true;
+        return false;
+      }
+      if (/terminal not found/i.test(msg)) {
+        finishExit(0);
+        return false;
+      }
+      return false;
+    }
+  };
+
+  const schedulePoll = (delayMs: number) => {
+    if (closed || exited || readUnsupported || sseLive || pollTimer) return;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      if (closed || exited || readUnsupported || sseLive) return;
+      if (pollRunning) {
+        schedulePoll(350);
+        return;
+      }
+      pollRunning = true;
+      try {
+        await readOnce(1200);
+      } finally {
+        pollRunning = false;
+      }
+      if (!closed && !exited && !sseLive && !readUnsupported) {
+        schedulePoll(180);
+      }
+    }, delayMs);
+  };
+
+  const connect = () => {
+    if (closed || exited) return;
+    if (sseWatchdog) clearTimeout(sseWatchdog);
+    const req = new XMLHttpRequest();
+    xhr = req;
+    let offset = 0;
+    let buffer = "";
+
+    const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(
+      termId,
+    )}/stream?token=${encodeURIComponent(host.token)}${cursor > 0 ? `&after=${cursor}` : ""}${
+      isRelayTarget ? "&once=1" : ""
+    }`;
+    req.open("GET", url, true);
+    req.setRequestHeader("Authorization", `Bearer ${host.token}`);
+    req.setRequestHeader("Accept", "text/event-stream");
+    if (cursor > 0) {
+      req.setRequestHeader("Last-Event-ID", String(cursor));
+    }
+
+    // If SSE takes >1.4s to yield a ready frame (e.g. buffered HTTPS proxy / iOS HTTP/2),
+    // activate incremental JSON delta polling seamlessly on the same byte cursor.
+    sseWatchdog = setTimeout(() => {
+      if (!closed && !exited && !sseLive) {
+        schedulePoll(0);
+      }
+    }, 1400);
+
+    const flush = () => {
+      const text = req.responseText || "";
+      if (text.length <= offset) return;
+      buffer += text.slice(offset).replace(/\r\n/g, "\n");
+      offset = text.length;
+
+      if (offset > 262_144 && !closed && !exited && req.readyState === 3) {
+        const curReq = req;
+        setTimeout(() => {
+          if (closed || exited || xhr !== curReq) return;
+          try {
+            curReq.abort();
+          } catch {}
+          retryDelay = 200;
+          retryTimer = setTimeout(connect, 80);
+        }, 0);
+      }
+
+      let sep = buffer.indexOf("\n\n");
+      while (sep >= 0) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        sep = buffer.indexOf("\n\n");
+
+        let evName = "message";
+        let evId = "";
+        const dataLines: string[] = [];
+        for (const rawLine of block.split("\n")) {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line || line.startsWith(":")) continue;
+          if (line.startsWith("event:")) evName = line.slice(6).trim();
+          else if (line.startsWith("id:")) evId = line.slice(3).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (evName === "ready") {
+          sseLive = true;
+          retryDelay = 450;
+          if (sseWatchdog) {
+            clearTimeout(sseWatchdog);
+            sseWatchdog = null;
+          }
+          handlers.onStatus?.("connected");
+          continue;
+        }
+        if (dataLines.length === 0) continue;
+        try {
+          const parsed = JSON.parse(dataLines.join("\n"));
+          if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
+            sseLive = true;
+            retryDelay = 450;
+            const parsedId = evId ? Number(evId) : 0;
+            applyDelta(parsed.data, Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0);
+          } else if (evName === "exit") {
+            finishExit(Number(parsed.code ?? 0));
+            return;
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      }
+    };
+
+    req.onprogress = () => {
+      if (!closed && !exited) flush();
+    };
+    req.onreadystatechange = () => {
+      if (closed || exited || xhr !== req) return;
+      if (req.readyState === 3) {
+        flush();
+      } else if (req.readyState === 4) {
+        flush();
+        if (closed || exited) return;
+        if (isRelayTarget && req.status === 200) {
+          retryDelay = 300;
+          retryTimer = setTimeout(connect, 120);
+          return;
+        }
+        if (req.status === 404) {
+          finishExit(0);
+          return;
+        }
+        sseLive = false;
+        if (req.status >= 400) {
+          handlers.onError?.(`Terminal stream HTTP ${req.status}`);
+        }
+        handlers.onStatus?.(readUnsupported ? "reconnecting" : "polling");
+        schedulePoll(0);
+        const wait = retryDelay;
+        retryDelay = Math.min(6000, Math.round(retryDelay * 1.7));
+        retryTimer = setTimeout(connect, wait);
+      }
+    };
+    req.onerror = () => {
+      if (closed || exited || xhr !== req) return;
+      sseLive = false;
+      handlers.onStatus?.(readUnsupported ? "reconnecting" : "polling");
+      schedulePoll(0);
+    };
+
+    try {
+      req.send();
+    } catch {
+      sseLive = false;
+      schedulePoll(0);
+      if (!closed && !exited) {
+        retryTimer = setTimeout(connect, 1500);
+      }
+    }
+  };
+
+  handlers.onStatus?.("connecting");
+  connect();
+
+  return {
+    close: () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (pollTimer) clearTimeout(pollTimer);
+      if (sseWatchdog) clearTimeout(sseWatchdog);
+      try {
+        xhr?.abort();
+      } catch {}
+    },
+    nudge: () => {
+      if (closed || exited || readUnsupported) return;
+      const beforeCursor = cursor;
+      setTimeout(() => {
+        if (closed || exited || readUnsupported || pollRunning) return;
+        if (cursor === beforeCursor) {
+          pollRunning = true;
+          void readOnce(450).finally(() => {
+            pollRunning = false;
+          });
+        }
+      }, 180);
+    },
   };
 }
 
@@ -440,6 +685,20 @@ export function subscribeDuetStream(
       if (text.length <= offset) return;
       buffer += text.slice(offset);
       offset = text.length;
+
+      // Rotate XHR once responseText grows past 256 KB so React Native doesn't copy
+      // multi-megabyte accumulated strings over the bridge on every streaming chunk.
+      if (offset > 262_144 && !closed && req.readyState === 3) {
+        const curReq = req;
+        setTimeout(() => {
+          if (closed || xhr !== curReq) return;
+          try {
+            curReq.abort();
+          } catch {}
+          retryDelay = 200;
+          retryTimer = setTimeout(connect, 80);
+        }, 0);
+      }
 
       let sep = buffer.indexOf("\n\n");
       while (sep >= 0) {

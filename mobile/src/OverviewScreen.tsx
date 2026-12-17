@@ -1,6 +1,8 @@
 import * as Haptics from "expo-haptics";
-import React from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Animated,
+  PanResponder,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -20,6 +22,7 @@ interface OverviewScreenProps {
   onSelectRun: (run: RunRecord) => void;
   onNewInWorkspace: (ws: string) => void;
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
+  onMoveRunToWorkspace: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -31,6 +34,15 @@ function cleanSnippet(raw: string): string {
     .trim();
 }
 
+interface DragState {
+  run: RunRecord;
+  sourceWs: string;
+  title: string;
+}
+
+const GHOST_W = 216;
+const GHOST_H = 74;
+
 export function OverviewScreen({
   workspaces,
   runs,
@@ -40,19 +52,267 @@ export function OverviewScreen({
   onSelectRun,
   onNewInWorkspace,
   onOpenToolForWorkspace,
+  onMoveRunToWorkspace,
   onClose,
 }: OverviewScreenProps) {
   const { theme } = useTheme();
   const activeRuns = runs.filter((r) => !r.archived && r.thread_kind !== "subagent");
+  const canMoveWorkspaces = workspaces.length > 1;
+
+  const [dragging, setDragging] = useState<DragState | null>(null);
+  const [hoverWs, setHoverWs] = useState<string | null>(null);
+
+  const rootRef = useRef<React.ComponentRef<typeof View>>(null);
+  const scrollWrapRef = useRef<React.ComponentRef<typeof View>>(null);
+  const vScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const wsRowRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
+  const wsRectsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const rootRectRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
+  const scrollRectRef = useRef({ y: 0, height: 0 });
+  const scrollOffsetRef = useRef(0);
+  const scrollContentHRef = useRef(0);
+
+  const draggingRef = useRef<DragState | null>(null);
+  const hoverWsRef = useRef<string | null>(null);
+  const panClaimedRef = useRef(false);
+  const suppressPressRef = useRef(false);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPageYRef = useRef(0);
+  const autoScrollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const onMoveRef = useRef(onMoveRunToWorkspace);
+  onMoveRef.current = onMoveRunToWorkspace;
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+
+  const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const dragScale = useRef(new Animated.Value(1)).current;
+
+  const clearPendingHold = useCallback(() => {
+    if (pendingTimerRef.current) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    pendingStartRef.current = null;
+  }, []);
+
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollTimerRef.current) {
+      clearInterval(autoScrollTimerRef.current);
+      autoScrollTimerRef.current = null;
+    }
+  }, []);
+
+  const measureDropTargets = useCallback(() => {
+    rootRef.current?.measureInWindow((x, y, width, height) => {
+      rootRectRef.current = { x, y, width, height };
+    });
+    scrollWrapRef.current?.measureInWindow((_x, y, _w, height) => {
+      if (height > 0) {
+        scrollRectRef.current = { y, height };
+      }
+    });
+    for (const ws of workspacesRef.current) {
+      const node = wsRowRefs.current[ws];
+      if (!node) continue;
+      node.measureInWindow((_x, y, _w, height) => {
+        if (height > 0) {
+          wsRectsRef.current[ws] = { y, height };
+        }
+      });
+    }
+  }, []);
+
+  const hitTestWorkspace = useCallback((pageY: number): string | null => {
+    const rects = wsRectsRef.current;
+    for (const ws of workspacesRef.current) {
+      const r = rects[ws];
+      if (!r) continue;
+      if (pageY >= r.y - 6 && pageY <= r.y + r.height + 6) {
+        return ws;
+      }
+    }
+    return null;
+  }, []);
+
+  const updateDragPoint = useCallback(
+    (pageX: number, pageY: number) => {
+      lastPageYRef.current = pageY;
+      const root = rootRectRef.current;
+      const clampedX = Math.max(
+        8,
+        Math.min(Math.max(8, root.width - GHOST_W - 8), pageX - root.x - GHOST_W / 2),
+      );
+      const clampedY = Math.max(8, pageY - root.y - GHOST_H * 0.72);
+      dragPos.setValue({ x: clampedX, y: clampedY });
+
+      const hit = hitTestWorkspace(pageY);
+      if (hit !== hoverWsRef.current) {
+        hoverWsRef.current = hit;
+        setHoverWs(hit);
+        if (hit && draggingRef.current && hit !== draggingRef.current.sourceWs) {
+          void Haptics.selectionAsync();
+        }
+      }
+    },
+    [dragPos, hitTestWorkspace],
+  );
+
+  const endDrag = useCallback(
+    (commit: boolean) => {
+      clearPendingHold();
+      stopAutoScroll();
+      const cur = draggingRef.current;
+      const targetWs = hoverWsRef.current;
+      draggingRef.current = null;
+      hoverWsRef.current = null;
+      panClaimedRef.current = false;
+      setDragging(null);
+      setHoverWs(null);
+      dragScale.setValue(1);
+      if (cur) {
+        suppressPressRef.current = true;
+        setTimeout(() => {
+          suppressPressRef.current = false;
+        }, 220);
+      }
+      if (commit && cur && targetWs && targetWs !== cur.sourceWs) {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        void onMoveRef.current(cur.run, targetWs);
+      }
+    },
+    [clearPendingHold, stopAutoScroll, dragScale],
+  );
+
+  const beginDrag = useCallback(
+    (run: RunRecord, sourceWs: string, title: string, pageX: number, pageY: number) => {
+      if (!canMoveWorkspaces || draggingRef.current) return;
+      clearPendingHold();
+      const next: DragState = { run, sourceWs, title };
+      draggingRef.current = next;
+      hoverWsRef.current = sourceWs;
+      panClaimedRef.current = false;
+      setDragging(next);
+      setHoverWs(sourceWs);
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+      measureDropTargets();
+      lastPageYRef.current = pageY;
+      const root = rootRectRef.current;
+      const gx =
+        root.width > 0
+          ? Math.max(8, Math.min(root.width - GHOST_W - 8, pageX - root.x - GHOST_W / 2))
+          : Math.max(8, pageX - GHOST_W / 2);
+      const gy = Math.max(8, pageY - root.y - GHOST_H * 0.72);
+      dragPos.setValue({ x: gx, y: gy });
+      dragScale.setValue(0.96);
+      Animated.spring(dragScale, {
+        toValue: 1.04,
+        useNativeDriver: true,
+        damping: 18,
+        stiffness: 320,
+      }).start();
+
+      // Gentle edge auto-scroll so you can drop onto off-screen workspaces
+      stopAutoScroll();
+      autoScrollTimerRef.current = setInterval(() => {
+        if (!draggingRef.current) return;
+        const sr = scrollRectRef.current;
+        if (sr.height <= 0) return;
+        const y = lastPageYRef.current;
+        const edge = 76;
+        let delta = 0;
+        if (y < sr.y + edge) {
+          delta = -Math.max(4, Math.round(((sr.y + edge - y) / edge) * 14));
+        } else if (y > sr.y + sr.height - edge) {
+          delta = Math.max(4, Math.round(((y - (sr.y + sr.height - edge)) / edge) * 14));
+        }
+        if (delta === 0) return;
+        const maxOff = Math.max(0, scrollContentHRef.current - sr.height);
+        const nextOff = Math.max(0, Math.min(maxOff, scrollOffsetRef.current + delta));
+        if (nextOff !== scrollOffsetRef.current) {
+          scrollOffsetRef.current = nextOff;
+          vScrollRef.current?.scrollTo({ y: nextOff, animated: false });
+          measureDropTargets();
+          const hit = hitTestWorkspace(y);
+          if (hit !== hoverWsRef.current) {
+            hoverWsRef.current = hit;
+            setHoverWs(hit);
+          }
+        }
+      }, 18);
+    },
+    [canMoveWorkspaces, clearPendingHold, measureDropTargets, dragPos, dragScale, stopAutoScroll, hitTestWorkspace],
+  );
+
+  useEffect(() => {
+    return () => {
+      clearPendingHold();
+      stopAutoScroll();
+    };
+  }, [clearPendingHold, stopAutoScroll]);
+
+  const rootPan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponderCapture: () => Boolean(draggingRef.current),
+      onMoveShouldSetPanResponderCapture: (evt, gs) => {
+        if (draggingRef.current) return true;
+        if (pendingStartRef.current) {
+          const dx = evt.nativeEvent.pageX - pendingStartRef.current.x;
+          const dy = evt.nativeEvent.pageY - pendingStartRef.current.y;
+          if (Math.hypot(dx, dy) > 10 || Math.hypot(gs.dx, gs.dy) > 10) {
+            clearPendingHold();
+          }
+        }
+        return false;
+      },
+      onPanResponderGrant: (evt) => {
+        panClaimedRef.current = true;
+        measureDropTargets();
+        updateDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
+      },
+      onPanResponderMove: (evt) => {
+        if (!draggingRef.current) return;
+        updateDragPoint(evt.nativeEvent.pageX, evt.nativeEvent.pageY);
+      },
+      onPanResponderRelease: () => {
+        endDrag(true);
+      },
+      onPanResponderTerminate: () => {
+        endDrag(false);
+      },
+    }),
+  ).current;
 
   return (
-    <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
+    <View
+      ref={rootRef}
+      style={[styles.wrap, { backgroundColor: theme.bg }]}
+      onLayout={() => {
+        rootRef.current?.measureInWindow((x, y, width, height) => {
+          rootRectRef.current = { x, y, width, height };
+        });
+      }}
+      {...rootPan.panHandlers}
+    >
       {/* Slim Overview Header */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.text }]}>Niri Overview</Text>
-          <Text style={[styles.sub, { color: theme.textMuted }]}>
-            {workspaces.length} workspaces · {activeRuns.length} active columns
+          <Text
+            style={[
+              styles.sub,
+              { color: dragging ? theme.accent : theme.textMuted },
+            ]}
+            numberOfLines={1}
+          >
+            {dragging
+              ? hoverWs && hoverWs !== dragging.sourceWs
+                ? `Release to move to ${hoverWs === "home" ? "⌂ Home" : `/${hoverWs}`}`
+                : "Drag onto any workspace row to move"
+              : `${workspaces.length} workspaces · ${activeRuns.length} active${
+                  canMoveWorkspaces ? " · Hold card to move" : ""
+                }`}
           </Text>
         </View>
         <Pressable
@@ -67,7 +327,25 @@ export function OverviewScreen({
       </View>
 
       {/* Vertical Stack of Horizontal Workspace Strips */}
+      <View
+        ref={scrollWrapRef}
+        style={{ flex: 1 }}
+        onLayout={() => {
+          scrollWrapRef.current?.measureInWindow((_x, y, _w, height) => {
+            if (height > 0) scrollRectRef.current = { y, height };
+          });
+        }}
+      >
       <ScrollView
+        ref={vScrollRef}
+        scrollEnabled={!dragging}
+        scrollEventThrottle={16}
+        onContentSizeChange={(_w, h) => {
+          scrollContentHRef.current = h;
+        }}
+        onScroll={(e) => {
+          scrollOffsetRef.current = e.nativeEvent.contentOffset.y;
+        }}
         contentContainerStyle={styles.scroll}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
@@ -77,25 +355,44 @@ export function OverviewScreen({
           const wsRuns = activeRuns.filter((r) => (r.workspace || "home") === ws);
           const isHome = ws === "home";
           const runningCnt = wsRuns.filter((r) => r.status === "running").length;
+          const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
+          const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
           return (
-            <View key={ws} style={styles.wsSection}>
+            <View
+              key={ws}
+              ref={(el) => {
+                wsRowRefs.current[ws] = el;
+              }}
+              style={[
+                styles.wsSection,
+                isDropCandidate && [styles.wsSectionDrag, { borderColor: theme.border }],
+                isDropHover && {
+                  borderColor: theme.accent,
+                  backgroundColor: theme.accentBg,
+                },
+              ]}
+            >
               <View style={styles.wsHead}>
                 <View style={styles.wsHeadLeft}>
-                  <Text style={[styles.wsLabel, { color: theme.text }]}>
+                  <Text style={[styles.wsLabel, { color: isDropHover ? theme.accent : theme.text }]}>
                     {isHome ? "⌂ Home" : `/${ws}`}
                   </Text>
                   <Text style={[styles.wsCount, { color: theme.textMuted }]}>
                     {wsRuns.length} {wsRuns.length === 1 ? "col" : "cols"}
                   </Text>
-                  {runningCnt > 0 && (
+                  {isDropHover ? (
+                    <View style={[styles.dropPill, { backgroundColor: theme.accent }]}>
+                      <Text style={[styles.dropPillTxt, { color: theme.accentText }]}>Drop here</Text>
+                    </View>
+                  ) : runningCnt > 0 ? (
                     <View style={[styles.livePill, { backgroundColor: theme.warnBg }]}>
                       <Text style={[styles.livePillTxt, { color: theme.warn }]}>
                         {runningCnt} running
                       </Text>
                     </View>
-                  )}
+                  ) : null}
                 </View>
-                {!isHome && (
+                {!isHome && !dragging && (
                   <View style={styles.wsQuickTools}>
                     <Pressable
                       style={[styles.wsToolChip, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -121,11 +418,13 @@ export function OverviewScreen({
 
               <ScrollView
                 horizontal
+                scrollEnabled={!dragging}
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.stripRow}
               >
                 {wsRuns.map((run) => {
                   const focused = activeRunId === run.id;
+                  const isLifted = dragging?.run.id === run.id;
                   const title =
                     (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 44) || "Untitled";
                   const snippet = cleanSnippet(run.prompt);
@@ -152,8 +451,25 @@ export function OverviewScreen({
                           borderColor: focused ? theme.accent : theme.borderStrong,
                         },
                         focused && { backgroundColor: theme.bgElevated },
+                        isLifted && styles.miniCardLifted,
                       ]}
+                      onPressIn={(evt) => {
+                        if (!canMoveWorkspaces || draggingRef.current) return;
+                        const { pageX, pageY } = evt.nativeEvent;
+                        clearPendingHold();
+                        pendingStartRef.current = { x: pageX, y: pageY };
+                        pendingTimerRef.current = setTimeout(() => {
+                          beginDrag(run, ws, title, pageX, pageY);
+                        }, 230);
+                      }}
+                      onPressOut={() => {
+                        clearPendingHold();
+                        if (draggingRef.current && !panClaimedRef.current) {
+                          endDrag(false);
+                        }
+                      }}
                       onPress={() => {
+                        if (suppressPressRef.current || draggingRef.current) return;
                         void Haptics.selectionAsync();
                         onSelectRun(run);
                       }}
@@ -163,6 +479,24 @@ export function OverviewScreen({
                         <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
+                        {canMoveWorkspaces && (
+                          <Pressable
+                            hitSlop={8}
+                            style={styles.dragGripBtn}
+                            onPressIn={(evt) => {
+                              evt.stopPropagation?.();
+                              const { pageX, pageY } = evt.nativeEvent;
+                              beginDrag(run, ws, title, pageX, pageY);
+                            }}
+                            onPressOut={() => {
+                              if (draggingRef.current && !panClaimedRef.current) {
+                                endDrag(false);
+                              }
+                            }}
+                          >
+                            <Text style={[styles.dragGripTxt, { color: theme.textDim }]}>⋮⋮</Text>
+                          </Pressable>
+                        )}
                       </View>
                       <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={3}>
                         {snippet || "Empty thread"}
@@ -198,6 +532,7 @@ export function OverviewScreen({
                     { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
                   ]}
                   onPress={() => {
+                    if (draggingRef.current) return;
                     void Haptics.selectionAsync();
                     onNewInWorkspace(ws);
                   }}
@@ -210,12 +545,53 @@ export function OverviewScreen({
           );
         })}
       </ScrollView>
+      </View>
+
+      {/* Floating Drag Ghost Card */}
+      {dragging && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.ghostCard,
+            {
+              backgroundColor: theme.bgElevated,
+              borderColor:
+                hoverWs && hoverWs !== dragging.sourceWs ? theme.accent : theme.borderStrong,
+              transform: [
+                { translateX: dragPos.x },
+                { translateY: dragPos.y },
+                { scale: dragScale },
+              ],
+            },
+          ]}
+        >
+          <View style={styles.ghostTop}>
+            <Text style={[styles.ghostTitle, { color: theme.text }]} numberOfLines={1}>
+              {dragging.title}
+            </Text>
+          </View>
+          <View style={styles.ghostMeta}>
+            <Text style={[styles.ghostWs, { color: theme.textMuted }]} numberOfLines={1}>
+              {dragging.sourceWs === "home" ? "⌂ Home" : `/${dragging.sourceWs}`}
+            </Text>
+            {hoverWs && hoverWs !== dragging.sourceWs ? (
+              <View style={[styles.ghostTargetPill, { backgroundColor: theme.accent }]}>
+                <Text style={[styles.ghostTargetTxt, { color: theme.accentText }]} numberOfLines={1}>
+                  → {hoverWs === "home" ? "⌂ Home" : `/${hoverWs}`}
+                </Text>
+              </View>
+            ) : (
+              <Text style={[styles.ghostHint, { color: theme.textDim }]}>Move to row…</Text>
+            )}
+          </View>
+        </Animated.View>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1 },
+  wrap: { flex: 1, position: "relative" },
   head: {
     flexDirection: "row",
     alignItems: "center",
@@ -235,8 +611,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   doneTxt: { fontSize: 12.5, fontWeight: "600" },
-  scroll: { paddingVertical: 12, gap: 16 },
-  wsSection: { gap: 8 },
+  scroll: { paddingVertical: 12, gap: 14 },
+  wsSection: { gap: 8, paddingVertical: 4, borderRadius: 14, borderWidth: 1.5, borderColor: "transparent" },
+  wsSectionDrag: { marginHorizontal: 6, paddingVertical: 8 },
   wsHead: {
     flexDirection: "row",
     alignItems: "center",
@@ -248,6 +625,8 @@ const styles = StyleSheet.create({
   wsCount: { fontSize: 11, fontFamily: "monospace" },
   livePill: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999 },
   livePillTxt: { fontSize: 10, fontWeight: "700" },
+  dropPill: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 },
+  dropPillTxt: { fontSize: 10, fontWeight: "700" },
   wsQuickTools: { flexDirection: "row", gap: 6 },
   wsToolChip: {
     paddingHorizontal: 8,
@@ -265,9 +644,19 @@ const styles = StyleSheet.create({
     padding: 11,
     justifyContent: "space-between",
   },
+  miniCardLifted: {
+    opacity: 0.3,
+    borderStyle: "dashed",
+  },
   miniCardTop: { flexDirection: "row", alignItems: "center", gap: 6 },
   dot: { width: 7, height: 7, borderRadius: 4, flexShrink: 0 },
   miniTitle: { fontSize: 12.5, fontWeight: "600", flex: 1 },
+  dragGripBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+    marginRight: -4,
+  },
+  dragGripTxt: { fontSize: 13, fontWeight: "700", letterSpacing: -1 },
   miniSnippet: { fontSize: 11.5, lineHeight: 16, marginTop: 4, flex: 1 },
   miniCardFoot: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },
   miniTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, maxWidth: 120 },
@@ -284,4 +673,30 @@ const styles = StyleSheet.create({
   },
   addPlus: { fontSize: 22, fontWeight: "500" },
   addLbl: { fontSize: 11, fontWeight: "500" },
+  ghostCard: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    width: GHOST_W,
+    minHeight: GHOST_H,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    justifyContent: "space-between",
+    gap: 8,
+    zIndex: 40,
+    shadowColor: "#000",
+    shadowOpacity: 0.35,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 12,
+  },
+  ghostTop: { flexDirection: "row", alignItems: "center", gap: 6 },
+  ghostTitle: { fontSize: 13, fontWeight: "700", flex: 1 },
+  ghostMeta: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
+  ghostWs: { fontSize: 11, fontFamily: "monospace" },
+  ghostHint: { fontSize: 11, fontWeight: "500" },
+  ghostTargetPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, maxWidth: 126 },
+  ghostTargetTxt: { fontSize: 11, fontWeight: "700", fontFamily: "monospace" },
 });

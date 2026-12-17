@@ -8,10 +8,12 @@ import * as Clipboard from "expo-clipboard";
 import { File } from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Dimensions,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -24,8 +26,9 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authAssetUrl, duetApi } from "./api";
-import { MarkdownView } from "./MarkdownView";
+import { isHorizontalSwipeLocked, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { useTheme } from "./theme";
 import {
   importSourceLabel,
@@ -38,6 +41,7 @@ import {
   type RunDetailResponse,
   type RunPromptRecord,
   type RunRecord,
+  type StepRecord,
   type WorkflowFileInfo,
 } from "./types";
 
@@ -62,8 +66,14 @@ interface ThreadScreenProps {
   } | null;
   onChangeDraftWorkspace: (ws: string) => void;
   onSelectColumn: (run: RunRecord) => void;
-  onGlideColumn: (delta: -1 | 1) => void;
+  onGlideColumn: (delta: -1 | 1, interactive?: boolean) => void;
   onGlideWorkspace: (delta: -1 | 1) => void;
+  onDragStageX?: (dx: number) => void;
+  onSnapStageBackX?: () => void;
+  onDragDrawerStart?: () => void;
+  onDragDrawerProgress?: (progress: number) => void;
+  onDragDrawerEnd?: (open: boolean) => void;
+  drawerWidth?: number;
   onStartNewThread: (payload: {
     workspace: string;
     workflow?: string;
@@ -90,6 +100,7 @@ interface ThreadScreenProps {
   onOptimisticSteer?: (runId: string, prompt: string, provider?: string) => string;
   onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
   onRefresh: () => void;
+  onMoveRunToWorkspace?: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
 }
 
@@ -100,15 +111,265 @@ interface ParsedAttachment {
 
 function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
   const images: ParsedAttachment[] = [];
-  const cleaned = (raw || "")
+  let cleaned = (raw || "")
     .replace(/\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
       images.push({ name: name.trim(), url: url.trim() });
       return "";
     })
     .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, "")
+    .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
+    // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
+    .replace(
+      /<(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
+      "",
+    )
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .replace(/<(?:command-message|command-name|command-args)\b[^>]*>([^<]*)<\/(?:command-message|command-name|command-args)>/gi, "$1")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+  // Strip any leading unclosed system preamble if truncated
+  if (cleaned.startsWith("<duet_context>")) {
+    const end = cleaned.indexOf("</duet_context>");
+    cleaned = end >= 0 ? cleaned.slice(end + "</duet_context>".length).trim() : "";
+  }
   return { text: cleaned, images };
+}
+
+interface DraftCodeBlock {
+  lang: string;
+  code: string;
+  closed: boolean;
+}
+
+function hasRichMarkdown(text: string): boolean {
+  if (!text) return false;
+  if (/(?:^|\n)\s*```/.test(text)) return true;
+  if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(text)) return true;
+  if (/(?:^|\n)\s*(?:#{1,4}|>)\s+\S/.test(text)) return true;
+  if (/`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/.test(text)) return true;
+  if (/(?:^|[\s(])\*[^\s*\n][^*\n]*\*(?=[\s).,!?:;]|$)/.test(text)) return true;
+  if (/\[[^\]\n]+\]\(https?:\/\/[^)\n]+\)/.test(text)) return true;
+  return false;
+}
+
+function extractDraftCodeBlocks(raw: string): DraftCodeBlock[] {
+  if (!raw || !raw.includes("```")) return [];
+  const lines = raw.split("\n");
+  const blocks: DraftCodeBlock[] = [];
+  let inFence = false;
+  let curLang = "";
+  let curLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const openM = /^\s*```([^\s`]*)\s*$/.exec(line);
+    if (!inFence && openM) {
+      inFence = true;
+      curLang = (openM[1] || "").trim();
+      curLines = [];
+      continue;
+    }
+    if (inFence) {
+      if (/^\s*```\s*$/.test(line)) {
+        blocks.push({ lang: curLang, code: curLines.join("\n"), closed: true });
+        inFence = false;
+        curLang = "";
+        curLines = [];
+      } else {
+        curLines.push(line);
+      }
+    }
+  }
+  if (inFence && (curLines.length > 0 || raw.endsWith("\n"))) {
+    blocks.push({ lang: curLang, code: curLines.join("\n"), closed: false });
+  }
+  return blocks;
+}
+
+function isOffsetInsideFence(text: string, pos: number): boolean {
+  const before = text.slice(0, pos);
+  if (!before.includes("```")) return false;
+  const lines = before.split("\n");
+  let inside = false;
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (/^\s*```/.test(lines[i])) inside = !inside;
+  }
+  return inside;
+}
+
+function renderLiveMarkdownInput(
+  raw: string,
+  colors: {
+    text: string;
+    textDim: string;
+    textMuted: string;
+    textSoft: string;
+    accent: string;
+    accentBg: string;
+    bgCode: string;
+  },
+): React.ReactNode {
+  if (!raw) return null;
+  if (!/[*_`~#>\[\]]/.test(raw) && !/^\s*(?:[-*+]|\d+\.)\s/m.test(raw)) {
+    return <Text style={{ color: colors.text }}>{raw}</Text>;
+  }
+  const renderInline = (seg: string, keyPrefix: string): React.ReactNode[] => {
+    const out: React.ReactNode[] = [];
+    const re = /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\n]+\))/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    let idx = 0;
+    while ((m = re.exec(seg)) !== null) {
+      if (m.index > last) {
+        out.push(
+          <Text key={`${keyPrefix}-t${idx++}`} style={{ color: colors.text }}>
+            {seg.slice(last, m.index)}
+          </Text>,
+        );
+      }
+      const tok = m[0];
+      if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+        out.push(
+          <Text key={`${keyPrefix}-b${idx++}`}>
+            <Text style={{ color: colors.textDim }}>**</Text>
+            <Text style={{ color: colors.text, fontWeight: "700" }}>{tok.slice(2, -2)}</Text>
+            <Text style={{ color: colors.textDim }}>**</Text>
+          </Text>,
+        );
+      } else if (tok.startsWith("~~") && tok.endsWith("~~") && tok.length > 4) {
+        out.push(
+          <Text key={`${keyPrefix}-s${idx++}`}>
+            <Text style={{ color: colors.textDim }}>~~</Text>
+            <Text style={{ color: colors.textMuted, textDecorationLine: "line-through" }}>
+              {tok.slice(2, -2)}
+            </Text>
+            <Text style={{ color: colors.textDim }}>~~</Text>
+          </Text>,
+        );
+      } else if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+        out.push(
+          <Text
+            key={`${keyPrefix}-c${idx++}`}
+            style={{ backgroundColor: colors.accentBg, fontFamily: "monospace" }}
+          >
+            <Text style={{ color: colors.textDim }}>`</Text>
+            <Text style={{ color: colors.accent }}>{tok.slice(1, -1)}</Text>
+            <Text style={{ color: colors.textDim }}>`</Text>
+          </Text>,
+        );
+      } else if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+        out.push(
+          <Text key={`${keyPrefix}-i${idx++}`}>
+            <Text style={{ color: colors.textDim }}>*</Text>
+            <Text style={{ color: colors.text, fontStyle: "italic" }}>{tok.slice(1, -1)}</Text>
+            <Text style={{ color: colors.textDim }}>*</Text>
+          </Text>,
+        );
+      } else if (tok.startsWith("[")) {
+        const mid = tok.indexOf("](");
+        if (mid > 0) {
+          out.push(
+            <Text key={`${keyPrefix}-l${idx++}`}>
+              <Text style={{ color: colors.textDim }}>[</Text>
+              <Text style={{ color: colors.accent, textDecorationLine: "underline" }}>
+                {tok.slice(1, mid)}
+              </Text>
+              <Text style={{ color: colors.textDim }}>](</Text>
+              <Text style={{ color: colors.textMuted }}>{tok.slice(mid + 2, -1)}</Text>
+              <Text style={{ color: colors.textDim }}>)</Text>
+            </Text>,
+          );
+        } else {
+          out.push(
+            <Text key={`${keyPrefix}-p${idx++}`} style={{ color: colors.text }}>
+              {tok}
+            </Text>,
+          );
+        }
+      }
+      last = m.index + tok.length;
+    }
+    if (last < seg.length) {
+      out.push(
+        <Text key={`${keyPrefix}-e${idx++}`} style={{ color: colors.text }}>
+          {seg.slice(last)}
+        </Text>,
+      );
+    }
+    return out;
+  };
+
+  const lines = raw.split("\n");
+  let inFence = false;
+  const nodes: React.ReactNode[] = [];
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    const nl = li < lines.length - 1 ? "\n" : "";
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      nodes.push(
+        <Text
+          key={`ln-${li}`}
+          style={{ color: colors.accent, backgroundColor: colors.bgCode, fontFamily: "monospace" }}
+        >
+          {line}
+          {nl}
+        </Text>,
+      );
+      continue;
+    }
+    if (inFence) {
+      nodes.push(
+        <Text
+          key={`ln-${li}`}
+          style={{ color: colors.textSoft, backgroundColor: colors.bgCode, fontFamily: "monospace" }}
+        >
+          {line}
+          {nl}
+        </Text>,
+      );
+      continue;
+    }
+    const hM = /^(\s*#{1,4}\s+)(.*)$/.exec(line);
+    if (hM) {
+      nodes.push(
+        <Text key={`ln-${li}`}>
+          <Text style={{ color: colors.textDim }}>{hM[1]}</Text>
+          <Text style={{ color: colors.text, fontWeight: "700" }}>{hM[2]}</Text>
+          {nl}
+        </Text>,
+      );
+      continue;
+    }
+    const qM = /^(\s*>\s?)(.*)$/.exec(line);
+    if (qM) {
+      nodes.push(
+        <Text key={`ln-${li}`}>
+          <Text style={{ color: colors.accent }}>{qM[1]}</Text>
+          <Text style={{ color: colors.textMuted, fontStyle: "italic" }}>{qM[2]}</Text>
+          {nl}
+        </Text>,
+      );
+      continue;
+    }
+    const lM = /^(\s*(?:[-*+]|\d+\.)\s+)(.*)$/.exec(line);
+    if (lM) {
+      nodes.push(
+        <Text key={`ln-${li}`}>
+          <Text style={{ color: colors.accent, fontWeight: "600" }}>{lM[1]}</Text>
+          {renderInline(lM[2], `l${li}`)}
+          {nl}
+        </Text>,
+      );
+      continue;
+    }
+    nodes.push(
+      <Text key={`ln-${li}`}>
+        {renderInline(line, `p${li}`)}
+        {nl}
+      </Text>,
+    );
+  }
+  return <Text style={{ color: colors.text }}>{nodes}</Text>;
 }
 
 function formatDuration(startMs: number, endMs: number): string {
@@ -119,6 +380,290 @@ function formatDuration(startMs: number, endMs: number): string {
   const mins = Math.floor(secs / 60);
   return `${mins}m ${secs % 60}s`;
 }
+
+interface HtmlRenderCardItem {
+  id: string;
+  title: string;
+  url: string;
+}
+
+interface TurnRowProps {
+  step: StepRecord;
+  fallbackPrompt: string;
+  acts: EventRecord[];
+  htmlRenders: HtmlRenderCardItem[];
+  expanded: boolean;
+  copiedUser: boolean;
+  copiedAssistant: boolean;
+  hasNextWaiting: boolean;
+  host: PairedHost;
+  onToggleExpand: (stepId: string) => void;
+  onCopy: (key: string, text: string) => void;
+  onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
+  onRetry: (stepId: string) => void | Promise<void>;
+  onOpenFile: (path: string, line?: number) => void;
+  onPreviewImage: (uri: string, name: string) => void;
+  onOpenHtmlPreview: (title: string, url: string) => void;
+}
+
+const TurnRow = memo(function TurnRow({
+  step,
+  fallbackPrompt,
+  acts,
+  htmlRenders,
+  expanded,
+  copiedUser,
+  copiedAssistant,
+  hasNextWaiting,
+  host,
+  onToggleExpand,
+  onCopy,
+  onApprove,
+  onRetry,
+  onOpenFile,
+  onPreviewImage,
+  onOpenHtmlPreview,
+}: TurnRowProps) {
+  const { theme } = useTheme();
+  const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
+  const rawPrompt = !step.prompt?.trim() ? fallbackPrompt : step.prompt || "";
+  const parsedUser = useMemo(() => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)), [isCompact, rawPrompt]);
+  const stepRunning = step.status === "running";
+  const dur = formatDuration(step.started_at, step.finished_at);
+
+  if (isCompact) {
+    const estK = Math.max(0.1, Math.round(((step.output?.length || 0) / 4000) * 10) / 10);
+    return (
+      <View style={styles.compactCardWrap}>
+        <Pressable
+          style={styles.compactDividerRow}
+          onPress={() => onToggleExpand(step.step_id)}
+        >
+          <View style={[styles.compactLine, { backgroundColor: theme.border }]} />
+          <View
+            style={[
+              styles.compactPill,
+              {
+                borderColor: expanded ? theme.accent : theme.borderStrong,
+                backgroundColor: theme.bgElevated,
+              },
+            ]}
+          >
+            <Text style={[styles.compactPillTxt, { color: theme.accent }]}>
+              ⚡ {step.title || "Compacted Context"} · ~{estK}k tok {expanded ? "▾" : "›"}
+            </Text>
+          </View>
+          <View style={[styles.compactLine, { backgroundColor: theme.border }]} />
+        </Pressable>
+        {expanded && step.output ? (
+          <View style={[styles.compactBody, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+            <MarkdownView
+              text={step.output}
+              host={host}
+              onOpenFile={onOpenFile}
+              onPreviewImage={onPreviewImage}
+            />
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.turnBlock}>
+      {/* Right-aligned User Bubble + Inline Uploaded Images */}
+      {(parsedUser.text || parsedUser.images.length > 0) && (
+        <View style={styles.userRow}>
+          {parsedUser.images.length > 0 && (
+            <View style={styles.userImgList}>
+              {parsedUser.images.map((im, i) => {
+                const thumbUri = authAssetUrl(host, im.url, 480);
+                const fullUri = authAssetUrl(host, im.url);
+                return (
+                  <Pressable
+                    key={`${im.url}-${i}`}
+                    style={[styles.userImgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    onPress={() => onPreviewImage(fullUri, im.name)}
+                  >
+                    <Image source={{ uri: thumbUri }} style={styles.userImg} resizeMode="cover" />
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+          {parsedUser.text ? (
+            <View style={styles.userBubbleRow}>
+              <Pressable
+                hitSlop={8}
+                style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                onPress={() => onCopy(`u:${step.step_id}`, parsedUser.text)}
+              >
+                <Text
+                  style={[
+                    styles.copyChipTxt,
+                    { color: copiedUser ? theme.ok : theme.textMuted },
+                  ]}
+                >
+                  {copiedUser ? "✓" : "⧉"}
+                </Text>
+              </Pressable>
+              <View
+                style={[
+                  styles.userBubble,
+                  { backgroundColor: theme.bgBubble, borderColor: theme.border },
+                  /(?:^|\n)\s*```/.test(parsedUser.text) && styles.userBubbleWide,
+                ]}
+              >
+                {hasRichMarkdown(parsedUser.text) ? (
+                  <MarkdownView
+                    text={parsedUser.text}
+                    host={host}
+                    onOpenFile={onOpenFile}
+                    onPreviewImage={onPreviewImage}
+                  />
+                ) : (
+                  <Text selectable style={[styles.userText, { color: theme.text }]}>
+                    {parsedUser.text}
+                  </Text>
+                )}
+              </View>
+            </View>
+          ) : null}
+        </View>
+      )}
+
+      {/* Collapsible Thinking / Tool Drawer */}
+      {(acts.length > 0 || stepRunning) && (
+        <View style={styles.activityWrap}>
+          <Pressable
+            style={styles.activityToggle}
+            onPress={() => onToggleExpand(step.step_id)}
+          >
+            {stepRunning && (
+              <ActivityIndicator size="small" color={theme.textMuted} style={{ transform: [{ scale: 0.7 }] }} />
+            )}
+            <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
+              {stepRunning
+                ? `Working${dur ? ` for ${dur}` : ""}…`
+                : `Worked${dur ? ` for ${dur}` : ""}`}
+              {acts.length > 0 ? ` · ${acts.length} steps` : ""} {expanded ? "▾" : "›"}
+            </Text>
+          </Pressable>
+
+          {(expanded || (stepRunning && acts.length > 0)) && (
+            <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
+              {(expanded ? acts.slice(-40) : acts.slice(-3)).map((ev) => (
+                <Text
+                  key={ev.id}
+                  style={[
+                    styles.activityLine,
+                    { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
+                  ]}
+                  numberOfLines={expanded ? 4 : 2}
+                >
+                  {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
+                  {ev.text.trim()}
+                </Text>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
+
+      {/* Approval Bar */}
+      {step.status === "waiting_approval" && (
+        <View style={[styles.approvalBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
+          <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
+          <View style={styles.approvalBtns}>
+            <Pressable
+              style={[styles.approveBtn, { backgroundColor: theme.ok }]}
+              onPress={() => onApprove(step.step_id, true)}
+            >
+              <Text style={styles.approveTxt}>Approve</Text>
+            </Pressable>
+            {hasNextWaiting && (
+              <Pressable
+                style={[styles.approveBtn, { backgroundColor: theme.accent }]}
+                onPress={() => onApprove(step.step_id, true, true)}
+              >
+                <Text style={styles.approveTxt}>Approve &amp; Next</Text>
+              </Pressable>
+            )}
+            <Pressable
+              style={[styles.rejectBtn, { borderColor: theme.err }]}
+              onPress={() => onApprove(step.step_id, false)}
+            >
+              <Text style={[styles.rejectTxt, { color: theme.err }]}>Reject</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Interactive HTML Render Cards produced on this turn */}
+      {htmlRenders.length > 0 && (
+        <View style={{ gap: 6 }}>
+          {htmlRenders.map((hr) => (
+            <Pressable
+              key={hr.id}
+              style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              onPress={() => onOpenHtmlPreview(hr.title, hr.url)}
+            >
+              <Text style={[styles.promptTitle, { color: theme.accent }]}>
+                HTML · {hr.title} ↗
+              </Text>
+              <Text style={{ fontSize: 12, color: theme.textMuted }}>
+                Tap to preview or open in browser
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
+
+      {/* Assistant Prose (borderless, calm) */}
+      {step.output ? (
+        <View style={styles.assistantWrap}>
+          <MarkdownView
+            text={step.output}
+            host={host}
+            onOpenFile={onOpenFile}
+            onPreviewImage={onPreviewImage}
+          />
+          <View style={styles.msgCopyRow}>
+            <Pressable
+              hitSlop={8}
+              style={[styles.copyChipBtn, { borderColor: theme.border }]}
+              onPress={() => onCopy(`a:${step.step_id}`, step.output)}
+            >
+              <Text
+                style={[
+                  styles.copyChipTxt,
+                  { color: copiedAssistant ? theme.ok : theme.textMuted },
+                ]}
+              >
+                {copiedAssistant ? "✓ Copied" : "⧉ Copy"}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Step Error + Retry */}
+      {step.error ? (
+        <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
+          <Text selectable style={[styles.stepErrTxt, { color: theme.err }]}>
+            {step.error}
+          </Text>
+          <Pressable
+            style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
+            onPress={() => onRetry(step.step_id)}
+          >
+            <Text style={[styles.retryTxt, { color: theme.text }]}>Retry</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+});
 
 function MobilePromptCard({
   prompt,
@@ -359,6 +904,12 @@ export function ThreadScreen({
   onSelectColumn,
   onGlideColumn,
   onGlideWorkspace,
+  onDragStageX,
+  onSnapStageBackX,
+  onDragDrawerStart,
+  onDragDrawerProgress,
+  onDragDrawerEnd,
+  drawerWidth = 300,
   onStartNewThread,
   onStartRace,
   onVerifyRace,
@@ -371,9 +922,11 @@ export function ThreadScreen({
   onOptimisticSteer,
   onRollbackOptimisticSteer,
   onRefresh,
+  onMoveRunToWorkspace,
   onOpenFile,
 }: ThreadScreenProps) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -397,6 +950,7 @@ export function ThreadScreen({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
+  const [moveWsExpanded, setMoveWsExpanded] = useState(false);
   const [lightbox, setLightbox] = useState<{ uri: string; name: string } | null>(null);
   const [htmlPreview, setHtmlPreview] = useState<{
     title: string;
@@ -414,10 +968,65 @@ export function ThreadScreen({
   const [loopBusy, setLoopBusy] = useState(false);
   const [loopMax, setLoopMax] = useState<number>(detail?.run.verify_loop_max ?? 0);
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
+  const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const prevReplyRef = useRef("");
+  const composerSelRef = useRef(0);
   const isNearBottomRef = useRef(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [visibleTurnCount, setVisibleTurnCount] = useState(12);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [androidKbPad, setAndroidKbPad] = useState(0);
+  const [swipePeek, setSwipePeek] = useState<{ dir: -1 | 1; label: string; ready: boolean } | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const prevPendingPromptsRef = useRef(0);
   const prevRunningRef = useRef(false);
+
+  // Bulletproof keyboard handling across iOS (KeyboardAvoidingView + insets.top) and
+  // Android (Expo Go / edge-to-edge exact screenY overlap detection — zero double padding).
+  useEffect(() => {
+    const showEv = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEv = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+
+    const subShow = Keyboard.addListener(showEv, (e) => {
+      setKeyboardVisible(true);
+      if (Platform.OS === "android") {
+        const kbTop = e.endCoordinates?.screenY ?? 0;
+        const kbH = e.endCoordinates?.height ?? 0;
+        const measureOverlap = () => {
+          wrapRef.current?.measureInWindow((_x: number, y: number, _w: number, h: number) => {
+            if (!h) return;
+            const bottomEdge = y + h;
+            let overlap = 0;
+            if (kbTop > 0 && bottomEdge > kbTop + 2) {
+              overlap = bottomEdge - kbTop;
+            } else if (kbTop === 0 && kbH > 0) {
+              const winH = Dimensions.get("window").height;
+              if (h > winH - kbH + 40) overlap = kbH;
+            }
+            setAndroidKbPad(Math.max(0, Math.round(overlap)));
+          });
+        };
+        measureOverlap();
+        requestAnimationFrame(measureOverlap);
+      }
+      if (isNearBottomRef.current) {
+        requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
+      }
+    });
+
+    const subHide = Keyboard.addListener(hideEv, () => {
+      setKeyboardVisible(false);
+      if (Platform.OS === "android") {
+        setAndroidKbPad(0);
+      }
+    });
+
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, []);
 
   const run = detail?.run ?? null;
   const isRunning = run?.status === "running";
@@ -440,32 +1049,64 @@ export function ThreadScreen({
   onOpenOverviewRef.current = onOpenOverview;
   const onOpenDrawerRef = useRef(onOpenDrawer);
   onOpenDrawerRef.current = onOpenDrawer;
+  const onDragStageXRef = useRef(onDragStageX);
+  onDragStageXRef.current = onDragStageX;
+  const onSnapStageBackXRef = useRef(onSnapStageBackX);
+  onSnapStageBackXRef.current = onSnapStageBackX;
+  const onDragDrawerStartRef = useRef(onDragDrawerStart);
+  onDragDrawerStartRef.current = onDragDrawerStart;
+  const onDragDrawerProgressRef = useRef(onDragDrawerProgress);
+  onDragDrawerProgressRef.current = onDragDrawerProgress;
+  const onDragDrawerEndRef = useRef(onDragDrawerEnd);
+  onDragDrawerEndRef.current = onDragDrawerEnd;
+  const drawerWidthRef = useRef(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
+  const wsColumnsRef = useRef(wsColumns);
+  wsColumnsRef.current = wsColumns;
+  const runIdRef = useRef(run?.id ?? null);
+  runIdRef.current = run?.id ?? null;
 
   const headerPan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gs) =>
-        Math.abs(gs.dx) > 18 || Math.abs(gs.dy) > 18,
+        Math.abs(gs.dx) > 14 || Math.abs(gs.dy) > 16,
+      onPanResponderMove: (_evt, gs) => {
+        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2) {
+          const canGlide = wsColumnsRef.current.length >= 2;
+          onDragStageXRef.current?.(canGlide ? gs.dx * 0.72 : gs.dx * 0.22);
+        }
+      },
       onPanResponderRelease: (_evt, gs) => {
-        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.25) {
-          if (gs.dx < -40) {
+        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.15) {
+          if (gs.dx < -32 || (gs.vx < -0.35 && gs.dx < -16)) {
             void Haptics.selectionAsync();
-            onGlideRef.current(1);
-          } else if (gs.dx > 40) {
-            void Haptics.selectionAsync();
-            onGlideRef.current(-1);
+            onGlideRef.current(1, true);
+            return;
           }
-        } else if (Math.abs(gs.dy) > 34) {
-          if (gs.dy > 96) {
-            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            onOpenOverviewRef.current();
-          } else if (gs.dy > 34) {
+          if (gs.dx > 32 || (gs.vx > 0.35 && gs.dx > 16)) {
             void Haptics.selectionAsync();
-            onGlideWsRef.current(-1);
-          } else if (gs.dy < -34) {
-            void Haptics.selectionAsync();
-            onGlideWsRef.current(1);
+            onGlideRef.current(-1, true);
+            return;
+          }
+          onSnapStageBackXRef.current?.();
+        } else {
+          onSnapStageBackXRef.current?.();
+          if (Math.abs(gs.dy) > 30) {
+            if (gs.dy > 90) {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              onOpenOverviewRef.current();
+            } else if (gs.dy > 30) {
+              void Haptics.selectionAsync();
+              onGlideWsRef.current(-1);
+            } else if (gs.dy < -30) {
+              void Haptics.selectionAsync();
+              onGlideWsRef.current(1);
+            }
           }
         }
+      },
+      onPanResponderTerminate: () => {
+        onSnapStageBackXRef.current?.();
       },
     }),
   ).current;
@@ -498,28 +1139,125 @@ export function ThreadScreen({
     });
   };
 
-  // Full-screen horizontal gesture:
-  // - Left edge swipe right -> open Slide-out Drawer
-  // - Mid-screen clear horizontal swipe -> glide prev/next thread column
+  // Interactive 1:1 horizontal gesture on the chat body:
+  // - Left-edge swipe right (x0 < 36) -> smoothly drags slide-out Drawer 1:1
+  // - Mid-screen horizontal swipe -> live 1:1 finger tracking + neighbor peek + velocity-aware column glide
+  const swipeModeRef = useRef<"none" | "drawer" | "column">("none");
+  const detentFiredRef = useRef(false);
+
+  const neighborLabelForDir = (delta: -1 | 1): string => {
+    const cols = wsColumnsRef.current;
+    if (cols.length < 2) return "";
+    const curId = runIdRef.current;
+    const idx = curId ? cols.findIndex((c) => c.id === curId) : -1;
+    const nextIdx =
+      idx < 0
+        ? delta > 0
+          ? 0
+          : cols.length - 1
+        : (idx + delta + cols.length) % cols.length;
+    const target = cols[nextIdx];
+    if (!target) return "";
+    return (target.title || "").trim() || parseUserTextAndImages(target.prompt).text.slice(0, 26) || "Thread";
+  };
+
   const edgePan = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (evt, gs) => {
-        const fromLeftEdge = evt.nativeEvent.pageX < 34;
+      onMoveShouldSetPanResponder: (_evt, gs) => {
+        if (isHorizontalSwipeLocked()) return false;
+        const absX = Math.abs(gs.dx);
+        const absY = Math.abs(gs.dy);
+        const fromLeftEdge = gs.x0 < 36 && gs.dx > 12;
         if (fromLeftEdge) {
-          return gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4;
+          return absX > absY * 1.15;
         }
-        return Math.abs(gs.dx) > 36 && Math.abs(gs.dx) > Math.abs(gs.dy) * 2.1;
+        return absX > 16 && absX > absY * 1.4;
       },
-      onPanResponderRelease: (evt, gs) => {
-        if (evt.nativeEvent.pageX < 64 && gs.dx > 48 && gs.x0 < 34) {
+      onPanResponderGrant: (_evt, gs) => {
+        detentFiredRef.current = false;
+        if (gs.x0 < 36 && gs.dx >= 0) {
+          swipeModeRef.current = "drawer";
+          onDragDrawerStartRef.current?.();
+        } else {
+          swipeModeRef.current = "column";
+        }
+      },
+      onPanResponderMove: (_evt, gs) => {
+        if (swipeModeRef.current === "none") {
+          if (gs.x0 < 36 && gs.dx > 0) {
+            swipeModeRef.current = "drawer";
+            onDragDrawerStartRef.current?.();
+          } else {
+            swipeModeRef.current = "column";
+          }
+        }
+        if (swipeModeRef.current === "drawer") {
+          const progress = Math.max(0, Math.min(1, gs.dx / drawerWidthRef.current));
+          onDragDrawerProgressRef.current?.(progress);
+          return;
+        }
+        const winW = Dimensions.get("window").width;
+        const canGlide = wsColumnsRef.current.length >= 2;
+        const visualDx = canGlide
+          ? Math.max(-winW * 0.45, Math.min(winW * 0.45, gs.dx * 0.85))
+          : Math.max(-44, Math.min(44, gs.dx * 0.22));
+        onDragStageXRef.current?.(visualDx);
+
+        if (canGlide && Math.abs(gs.dx) > 22) {
+          const dir: -1 | 1 = gs.dx < 0 ? 1 : -1;
+          const threshold = Math.min(92, winW * 0.22);
+          const ready = Math.abs(gs.dx) >= threshold;
+          if (ready && !detentFiredRef.current) {
+            detentFiredRef.current = true;
+            void Haptics.selectionAsync();
+          } else if (!ready) {
+            detentFiredRef.current = false;
+          }
+          const lbl = neighborLabelForDir(dir);
+          setSwipePeek((prev) =>
+            prev && prev.dir === dir && prev.label === lbl && prev.ready === ready
+              ? prev
+              : { dir, label: lbl, ready },
+          );
+        } else {
+          setSwipePeek((prev) => (prev ? null : prev));
+        }
+      },
+      onPanResponderRelease: (_evt, gs) => {
+        const mode = swipeModeRef.current;
+        swipeModeRef.current = "none";
+        detentFiredRef.current = false;
+        setSwipePeek(null);
+
+        if (mode === "drawer") {
+          const shouldOpen = gs.dx > drawerWidthRef.current * 0.22 || gs.vx > 0.38;
+          if (shouldOpen) void Haptics.selectionAsync();
+          onDragDrawerEndRef.current?.(shouldOpen);
+          return;
+        }
+
+        const winW = Dimensions.get("window").width;
+        const threshold = Math.min(92, winW * 0.22);
+        const canGlide = wsColumnsRef.current.length >= 2;
+        if (canGlide && (gs.dx <= -threshold || (gs.vx < -0.35 && gs.dx < -22))) {
           void Haptics.selectionAsync();
-          onOpenDrawerRef.current();
-        } else if (gs.dx < -60) {
+          onGlideRef.current(1, true);
+        } else if (canGlide && (gs.dx >= threshold || (gs.vx > 0.35 && gs.dx > 22))) {
           void Haptics.selectionAsync();
-          onGlideRef.current(1);
-        } else if (gs.dx > 60) {
-          void Haptics.selectionAsync();
-          onGlideRef.current(-1);
+          onGlideRef.current(-1, true);
+        } else {
+          onSnapStageBackXRef.current?.();
+        }
+      },
+      onPanResponderTerminate: () => {
+        const mode = swipeModeRef.current;
+        swipeModeRef.current = "none";
+        detentFiredRef.current = false;
+        setSwipePeek(null);
+        if (mode === "drawer") {
+          onDragDrawerEndRef.current?.(false);
+        } else {
+          onSnapStageBackXRef.current?.();
         }
       },
     }),
@@ -533,6 +1271,19 @@ export function ThreadScreen({
       setSelectedProvider(defaultProvider);
     }
   }, [detail?.run.id, detail?.run.verify_loop_max, defaultProvider]);
+
+  // Snap to latest message when opening/switching threads and reset jump-to-bottom visibility
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
+    setVisibleTurnCount(12);
+    if (detail?.run.id) {
+      const t = setTimeout(() => {
+        scrollRef.current?.scrollToEnd({ animated: false });
+      }, 40);
+      return () => clearTimeout(t);
+    }
+  }, [detail?.run.id]);
 
   const toggleVerifyLoop = async () => {
     if (loopBusy) return;
@@ -610,17 +1361,20 @@ export function ThreadScreen({
     }
   };
 
-  const openHtmlPreview = async (titleText: string, rawUrl: string) => {
-    const fullUrl = authAssetUrl(host, rawUrl);
-    setHtmlPreview({ title: titleText, url: fullUrl, html: "", loading: true, showSource: false });
-    try {
-      const res = await fetch(fullUrl);
-      const txt = await res.text();
-      setHtmlPreview((cur) => (cur ? { ...cur, html: txt, loading: false } : null));
-    } catch {
-      setHtmlPreview((cur) => (cur ? { ...cur, html: "", loading: false } : null));
-    }
-  };
+  const openHtmlPreview = useCallback(
+    async (titleText: string, rawUrl: string) => {
+      const fullUrl = authAssetUrl(host, rawUrl);
+      setHtmlPreview({ title: titleText, url: fullUrl, html: "", loading: true, showSource: false });
+      try {
+        const res = await fetch(fullUrl);
+        const txt = await res.text();
+        setHtmlPreview((cur) => (cur ? { ...cur, html: txt, loading: false } : null));
+      } catch {
+        setHtmlPreview((cur) => (cur ? { ...cur, html: "", loading: false } : null));
+      }
+    },
+    [host],
+  );
 
   const activityByStep = useMemo(() => {
     const map: Record<string, EventRecord[]> = {};
@@ -632,6 +1386,49 @@ export function ThreadScreen({
     return map;
   }, [detail?.events]);
 
+  const htmlRendersByStep = useMemo(() => {
+    const byStep: Record<string, HtmlRenderCardItem[]> = {};
+    const steps = detail?.steps ?? [];
+    if (steps.length === 0) return byStep;
+    const stepIds = new Set(steps.map((s) => s.step_id));
+    const seen = new Set<string>();
+    for (const ev of detail?.events ?? []) {
+      if (ev.kind !== "html_render") continue;
+      let titleText = "Interactive HTML";
+      let url = "";
+      try {
+        const p = JSON.parse(ev.text) as { title?: string; url?: string };
+        if (p.title) titleText = p.title;
+        if (p.url) url = p.url;
+      } catch {
+        continue;
+      }
+      if (!url) continue;
+      let targetStepId = ev.step_id && stepIds.has(ev.step_id) ? ev.step_id : "";
+      if (!targetStepId) {
+        // Attach unmatched/legacy html_render events to the turn active at ev.ts so old visuals never pin to the bottom
+        let matched = steps[0].step_id;
+        if (ev.ts > 0) {
+          for (const s of steps) {
+            if (s.started_at > 0 && s.started_at <= ev.ts + 2000) {
+              matched = s.step_id;
+            }
+          }
+        }
+        targetStepId = matched;
+      }
+      const dedupeKey = `${targetStepId}|${url}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      (byStep[targetStepId] ??= []).push({
+        id: `hr-${ev.id}`,
+        title: titleText,
+        url,
+      });
+    }
+    return byStep;
+  }, [detail?.events, detail?.steps]);
+
   const sendReply = async () => {
     const text = reply.trim();
     if ((!text && attachments.length === 0) || sending) return;
@@ -639,6 +1436,9 @@ export function ThreadScreen({
     const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setReply("");
+    prevReplyRef.current = "";
+    composerSelRef.current = 0;
+    composerInputRef.current?.clear();
     setAttachments([]);
     if (!run) {
       setSending(true);
@@ -717,20 +1517,40 @@ export function ThreadScreen({
     setActionErr("");
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
+      if (!perm.granted && perm.accessPrivileges !== "limited") {
         setActionErr("Photo library permission denied.");
         return;
       }
       const picked = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
         base64: true,
-        quality: 0.85,
+        quality: 0.72,
+        exif: false,
       });
-      if (picked.canceled || !picked.assets[0]?.base64) return;
+      if (picked.canceled || !picked.assets?.length) return;
       const asset = picked.assets[0];
       setUploading(true);
-      const fname = asset.fileName || `photo-${Date.now()}.jpg`;
-      const uploaded = await duetApi.uploadImage(host, fname, asset.base64!);
+      let b64 = asset.base64 || "";
+      if (!b64 && asset.uri) {
+        b64 = await new File(asset.uri).base64();
+      }
+      if (!b64) {
+        setActionErr("Could not read image data from photo library.");
+        return;
+      }
+      let fname = asset.fileName || `photo-${Date.now()}.jpg`;
+      if (!/\.(png|jpe?g|webp|gif)$/i.test(fname)) {
+        const ext =
+          asset.mimeType === "image/png"
+            ? ".png"
+            : asset.mimeType === "image/webp"
+              ? ".webp"
+              : asset.mimeType === "image/gif"
+                ? ".gif"
+                : ".jpg";
+        fname = `${fname.replace(/\.[^.]+$/, "")}${ext}`;
+      }
+      const uploaded = await duetApi.uploadImage(host, fname, b64);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setAttachments((prev) => [...prev, { name: uploaded.name || fname, url: uploaded.url }]);
     } catch (err) {
@@ -758,7 +1578,12 @@ export function ThreadScreen({
         const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
         if (res.ok && res.text.trim()) {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          setReply((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
+          setReply((prev) => {
+            const next = prev ? `${prev} ${res.text.trim()}` : res.text.trim();
+            prevReplyRef.current = next;
+            composerSelRef.current = next.length;
+            return next;
+          });
         } else if (!res.ok) {
           setActionErr(res.error || "Voice transcription failed");
         }
@@ -792,7 +1617,7 @@ export function ThreadScreen({
   };
 
   const [copiedKey, setCopiedKey] = useState("");
-  const copySnippet = (key: string, text: string) => {
+  const copySnippet = useCallback((key: string, text: string) => {
     const clean = text.trim();
     if (!clean) return;
     void Clipboard.setStringAsync(clean);
@@ -801,7 +1626,132 @@ export function ThreadScreen({
     setTimeout(() => {
       setCopiedKey((cur) => (cur === key ? "" : cur));
     }, 1300);
-  };
+  }, []);
+
+  const handleToggleExpandStep = useCallback((stepId: string) => {
+    setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+  }, []);
+
+  const handlePreviewImage = useCallback((uri: string, name: string) => {
+    setLightbox({ uri, name });
+  }, []);
+
+  const handleReplyChange = useCallback((next: string) => {
+    const prev = prevReplyRef.current;
+    let out = next;
+
+    // Auto-indent when starting a list at column 0 (`- `, `* `, `+ `, `1. `)
+    if (next.length === prev.length + 1) {
+      let diffIdx = 0;
+      while (diffIdx < prev.length && prev[diffIdx] === next[diffIdx]) diffIdx++;
+      const ch = next[diffIdx];
+      if (ch === " ") {
+        const lineStart = next.lastIndexOf("\n", diffIdx - 1) + 1;
+        const beforeSpace = next.slice(lineStart, diffIdx);
+        if (/^(?:[-*+]|\d+\.)$/.test(beforeSpace)) {
+          out = next.slice(0, lineStart) + "  " + beforeSpace + " " + next.slice(diffIdx + 1);
+          composerSelRef.current = diffIdx + 3;
+        }
+      } else if (ch === "\n") {
+        // Inside a fenced code block: preserve leading indentation on newline
+        if (isOffsetInsideFence(next, diffIdx)) {
+          const prevLineStart = next.lastIndexOf("\n", diffIdx - 1) + 1;
+          const prevLine = next.slice(prevLineStart, diffIdx);
+          const indent = /^([ \t]+)/.exec(prevLine)?.[1] ?? "";
+          if (indent) {
+            out = next.slice(0, diffIdx + 1) + indent + next.slice(diffIdx + 1);
+            composerSelRef.current = diffIdx + 1 + indent.length;
+          }
+        } else {
+          // Smart list continuation / empty-bullet outdent-or-exit on newline
+          const prevLineStart = next.lastIndexOf("\n", diffIdx - 1) + 1;
+          const prevLine = next.slice(prevLineStart, diffIdx);
+          const emptyM = /^(\s*)(?:[-*+]|\d+\.)\s*$/.exec(prevLine);
+          if (emptyM) {
+            if (emptyM[1].length > 2) {
+              const reduced = prevLine.slice(2);
+              out = next.slice(0, prevLineStart) + reduced + next.slice(diffIdx + 1);
+              composerSelRef.current = prevLineStart + reduced.length;
+            } else {
+              out = next.slice(0, prevLineStart) + next.slice(diffIdx + 1);
+              composerSelRef.current = prevLineStart;
+            }
+          } else {
+            const bulletM = /^(\s*)([-*+])\s+(.+)$/.exec(prevLine);
+            const numM = /^(\s*)(\d+)\.\s+(.+)$/.exec(prevLine);
+            if (bulletM || numM) {
+              const prefix = bulletM
+                ? `${bulletM[1]}${bulletM[2]} `
+                : `${numM![1]}${Number(numM![2]) + 1}. `;
+              out = next.slice(0, diffIdx + 1) + prefix + next.slice(diffIdx + 1);
+              composerSelRef.current = diffIdx + 1 + prefix.length;
+            }
+          }
+        }
+      }
+    }
+
+    prevReplyRef.current = out;
+    setReply(out);
+  }, []);
+
+  const [showCodePreview, setShowCodePreview] = useState(true);
+  const draftCodeBlocks = useMemo(() => extractDraftCodeBlocks(reply), [reply]);
+
+  const indentReplyListLine = useCallback((dir: 1 | -1) => {
+    const cur = prevReplyRef.current;
+    const pos = Math.max(0, Math.min(cur.length, composerSelRef.current || cur.length));
+    const lineStart = cur.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+    const lineEndRaw = cur.indexOf("\n", pos);
+    const lineEnd = lineEndRaw < 0 ? cur.length : lineEndRaw;
+    const curLine = cur.slice(lineStart, lineEnd);
+    const inFence = isOffsetInsideFence(cur, pos);
+    if (!inFence && !/^\s*(?:[-*+]|\d+\.)\s/.test(curLine)) return;
+    let next = cur;
+    let nextPos = pos;
+    if (dir > 0) {
+      next = cur.slice(0, lineStart) + "  " + curLine + cur.slice(lineEnd);
+      nextPos = pos + 2;
+    } else {
+      const strip = curLine.startsWith("  ") ? 2 : curLine.startsWith(" ") || curLine.startsWith("\t") ? 1 : 0;
+      if (strip === 0) return;
+      next = cur.slice(0, lineStart) + curLine.slice(strip) + cur.slice(lineEnd);
+      nextPos = Math.max(lineStart, pos - strip);
+    }
+    void Haptics.selectionAsync();
+    prevReplyRef.current = next;
+    composerSelRef.current = nextPos;
+    setReply(next);
+  }, []);
+
+  const insertCodeFence = useCallback(() => {
+    const cur = prevReplyRef.current;
+    const fenceCount = (cur.match(/^\s*```/gm) ?? []).length;
+    const isUnclosed = fenceCount % 2 === 1;
+    let next: string;
+    if (isUnclosed) {
+      next = cur.endsWith("\n") ? `${cur}\`\`\`\n` : `${cur}\n\`\`\`\n`;
+    } else {
+      const prefix = cur.length > 0 && !cur.endsWith("\n") ? "\n" : "";
+      next = `${cur}${prefix}\`\`\`\n`;
+    }
+    void Haptics.selectionAsync();
+    prevReplyRef.current = next;
+    composerSelRef.current = next.length;
+    setReply(next);
+    setShowCodePreview(true);
+    composerInputRef.current?.focus();
+  }, []);
+
+  const activeLineCanIndent = useMemo(() => {
+    if (!reply) return false;
+    const pos = Math.max(0, Math.min(reply.length, composerSelRef.current || reply.length));
+    if (isOffsetInsideFence(reply, pos)) return true;
+    const lineStart = reply.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+    const lineEndRaw = reply.indexOf("\n", pos);
+    const curLine = reply.slice(lineStart, lineEndRaw < 0 ? reply.length : lineEndRaw);
+    return /^\s*(?:[-*+]|\d+\.)\s/.test(curLine);
+  }, [reply]);
 
   const nextWaitingCol = useMemo(
     () =>
@@ -813,37 +1763,56 @@ export function ThreadScreen({
     [wsColumns, run?.id],
   );
 
-  const handleApprove = async (stepId: string, approve: boolean, jumpNext = false) => {
-    if (!run) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    try {
-      if (approve) await duetApi.approveStep(host, run.id, stepId);
-      else await duetApi.rejectStep(host, run.id, stepId);
-      onRefresh();
-      if (jumpNext && nextWaitingCol) {
-        onSelectColumn(nextWaitingCol);
+  const handleApprove = useCallback(
+    async (stepId: string, approve: boolean, jumpNext = false) => {
+      if (!run) return;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      try {
+        if (approve) await duetApi.approveStep(host, run.id, stepId);
+        else await duetApi.rejectStep(host, run.id, stepId);
+        onRefresh();
+        if (jumpNext && nextWaitingCol) {
+          onSelectColumn(nextWaitingCol);
+        }
+      } catch (err) {
+        setActionErr(err instanceof Error ? err.message : "Action failed");
       }
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Action failed");
-    }
-  };
+    },
+    [run, host, onRefresh, nextWaitingCol, onSelectColumn],
+  );
 
-  const handleRetry = async (stepId: string) => {
-    if (!run) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    try {
-      await duetApi.retryStep(host, run.id, stepId);
-      onRefresh();
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : "Retry failed");
-    }
-  };
+  const handleRetry = useCallback(
+    async (stepId: string) => {
+      if (!run) return;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      try {
+        await duetApi.retryStep(host, run.id, stepId);
+        onRefresh();
+      } catch (err) {
+        setActionErr(err instanceof Error ? err.message : "Retry failed");
+      }
+    },
+    [run, host, onRefresh],
+  );
+
+  const EMPTY_ACTS = useMemo<EventRecord[]>(() => [], []);
+  const EMPTY_HTML_RENDERS = useMemo<HtmlRenderCardItem[]>(() => [], []);
 
   return (
+    <View
+      ref={wrapRef}
+      style={[
+        styles.wrap,
+        {
+          backgroundColor: theme.bg,
+          paddingBottom: Platform.OS === "android" ? androidKbPad : 0,
+        },
+      ]}
+    >
     <KeyboardAvoidingView
-      style={[styles.wrap, { backgroundColor: theme.bg }]}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
-      {...edgePan.panHandlers}
+      style={styles.wrap}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
       {/* Slim Chat-First Header: Drawer ≡ · Title (Swipe L/R to Glide Columns) · Overview ◈ · Tools ⊞ */}
       <View
@@ -895,63 +1864,58 @@ export function ThreadScreen({
         </View>
 
         <View style={styles.headerRight}>
-          {isRunning && run ? (
+          <Pressable
+            style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenOverview();
+            }}
+          >
+            <Text style={[styles.hdrIconTxt, { color: theme.textSoft }]}>◈</Text>
+          </Pressable>
+          {run && (
             <Pressable
-              style={[styles.stopPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+              style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              hitSlop={6}
               onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                void duetApi.cancelRun(host, run.id).then(() => onRefresh());
+                void Haptics.selectionAsync();
+                onNewChat();
               }}
             >
-              <Text style={[styles.stopTxt, { color: theme.err }]}>Stop</Text>
+              <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
             </Pressable>
-          ) : (
-            <>
-              <Pressable
-                style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                hitSlop={6}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onOpenOverview();
-                }}
-              >
-                <Text style={[styles.hdrIconTxt, { color: theme.textSoft }]}>◈</Text>
-              </Pressable>
-              {run && (
-                <Pressable
-                  style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                  hitSlop={6}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    onNewChat();
-                  }}
-                >
-                  <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
-                </Pressable>
-              )}
-              <Pressable
-                style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                hitSlop={6}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onOpenTools();
-                }}
-              >
-                <Text style={[styles.hdrIconTxt, { color: theme.accent }]}>⊞</Text>
-              </Pressable>
-              {run && (
-                <Pressable
-                  style={styles.moreBtn}
-                  hitSlop={8}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setMenuOpen(true);
-                  }}
-                >
-                  <Text style={[styles.moreGlyph, { color: theme.textMuted }]}>···</Text>
-                </Pressable>
-              )}
-            </>
+          )}
+          <Pressable
+            style={[styles.hdrIconBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenTools();
+            }}
+          >
+            <View style={styles.gridIconWrap}>
+              <View style={styles.gridIconRow}>
+                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
+                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
+              </View>
+              <View style={styles.gridIconRow}>
+                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
+                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
+              </View>
+            </View>
+          </Pressable>
+          {run && (
+            <Pressable
+              style={styles.moreBtn}
+              hitSlop={8}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setMenuOpen(true);
+              }}
+            >
+              <Text style={[styles.moreGlyph, { color: theme.textMuted }]}>···</Text>
+            </Pressable>
           )}
         </View>
       </View>
@@ -1095,9 +2059,15 @@ export function ThreadScreen({
         </Pressable>
       ) : null}
 
-      {/* Blank New Chat Canvas OR Live Conversation Stream */}
+      {/* Blank New Chat Canvas OR Live Conversation Stream (with 1:1 horizontal swipe & Jump-to-Bottom) */}
+      <View style={styles.streamStage} {...edgePan.panHandlers}>
       {!detail || !run ? (
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.blankContent}>
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.blankContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="interactive"
+        >
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -1190,11 +2160,16 @@ export function ThreadScreen({
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
-        scrollEventThrottle={80}
+        scrollEventThrottle={48}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
         onScroll={(e) => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
           const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
           isNearBottomRef.current = distFromBottom < 96;
+          const canScroll = contentSize.height > layoutMeasurement.height + 100;
+          const shouldShow = canScroll && distFromBottom > 150;
+          setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
         }}
         onContentSizeChange={() => {
           if (isRunning && isNearBottomRef.current) {
@@ -1202,173 +2177,55 @@ export function ThreadScreen({
           }
         }}
       >
-        {detail.steps.map((step, idx) => {
-          const rawPrompt = idx === 0 && !step.prompt?.trim() ? run.prompt || "" : step.prompt || "";
-          const parsedUser = parseUserTextAndImages(rawPrompt);
-          const acts = activityByStep[step.step_id] ?? [];
-          const expanded = Boolean(expandedSteps[step.step_id]);
-          const stepRunning = step.status === "running";
-          const dur = formatDuration(step.started_at, step.finished_at);
-
+        {(() => {
+          const allSteps = detail.steps;
+          const hiddenCount = Math.max(0, allSteps.length - visibleTurnCount);
+          const visibleSteps = hiddenCount > 0 ? allSteps.slice(hiddenCount) : allSteps;
           return (
-            <View key={step.step_id} style={styles.turnBlock}>
-              {/* Right-aligned User Bubble + Inline Uploaded Images */}
-              {(parsedUser.text || parsedUser.images.length > 0) && (
-                <View style={styles.userRow}>
-                  {parsedUser.images.length > 0 && (
-                    <View style={styles.userImgList}>
-                      {parsedUser.images.map((im, i) => {
-                        const uri = authAssetUrl(host, im.url);
-                        return (
-                          <Pressable
-                            key={`${im.url}-${i}`}
-                            style={[styles.userImgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                            onPress={() => setLightbox({ uri, name: im.name })}
-                          >
-                            <Image source={{ uri }} style={styles.userImg} resizeMode="cover" />
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  )}
-                  {parsedUser.text ? (
-                    <View style={styles.userBubbleRow}>
-                      <Pressable
-                        hitSlop={8}
-                        style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                        onPress={() => copySnippet(`u:${step.step_id}`, parsedUser.text)}
-                      >
-                        <Text
-                          style={[
-                            styles.copyChipTxt,
-                            { color: copiedKey === `u:${step.step_id}` ? theme.ok : theme.textMuted },
-                          ]}
-                        >
-                          {copiedKey === `u:${step.step_id}` ? "✓" : "⧉"}
-                        </Text>
-                      </Pressable>
-                      <View style={[styles.userBubble, { backgroundColor: theme.bgBubble, borderColor: theme.border }]}>
-                        <Text selectable style={[styles.userText, { color: theme.text }]}>
-                          {parsedUser.text}
-                        </Text>
-                      </View>
-                    </View>
-                  ) : null}
-                </View>
-              )}
-
-              {/* Collapsible Thinking / Tool Drawer */}
-              {(acts.length > 0 || stepRunning) && (
-                <View style={styles.activityWrap}>
-                  <Pressable
-                    style={styles.activityToggle}
-                    onPress={() =>
-                      setExpandedSteps((prev) => ({ ...prev, [step.step_id]: !prev[step.step_id] }))
-                    }
-                  >
-                    {stepRunning && <ActivityIndicator size="small" color={theme.textMuted} style={{ transform: [{ scale: 0.7 }] }} />}
-                    <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
-                      {stepRunning
-                        ? `Working${dur ? ` for ${dur}` : ""}…`
-                        : `Worked${dur ? ` for ${dur}` : ""}`}
-                      {acts.length > 0 ? ` · ${acts.length} steps` : ""} {expanded ? "▾" : "›"}
-                    </Text>
-                  </Pressable>
-
-                  {(expanded || (stepRunning && acts.length > 0)) && (
-                    <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
-                      {(expanded ? acts : acts.slice(-3)).map((ev) => (
-                        <Text
-                          key={ev.id}
-                          style={[
-                            styles.activityLine,
-                            { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
-                          ]}
-                          numberOfLines={expanded ? 4 : 2}
-                        >
-                          {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
-                          {ev.text.trim()}
-                        </Text>
-                      ))}
-                    </View>
-                  )}
-                </View>
-              )}
-
-              {/* Approval Bar */}
-              {step.status === "waiting_approval" && (
-                <View style={[styles.approvalBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
-                  <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
-                  <View style={styles.approvalBtns}>
-                    <Pressable
-                      style={[styles.approveBtn, { backgroundColor: theme.ok }]}
-                      onPress={() => void handleApprove(step.step_id, true)}
-                    >
-                      <Text style={styles.approveTxt}>Approve</Text>
-                    </Pressable>
-                    {nextWaitingCol && (
-                      <Pressable
-                        style={[styles.approveBtn, { backgroundColor: theme.accent }]}
-                        onPress={() => void handleApprove(step.step_id, true, true)}
-                      >
-                        <Text style={styles.approveTxt}>Approve &amp; Next</Text>
-                      </Pressable>
-                    )}
-                    <Pressable
-                      style={[styles.rejectBtn, { borderColor: theme.err }]}
-                      onPress={() => void handleApprove(step.step_id, false)}
-                    >
-                      <Text style={[styles.rejectTxt, { color: theme.err }]}>Reject</Text>
-                    </Pressable>
-                  </View>
-                </View>
-              )}
-
-              {/* Assistant Prose (borderless, calm) */}
-              {step.output ? (
-                <View style={styles.assistantWrap}>
-                  <MarkdownView
-                    text={step.output}
-                    host={host}
-                    onOpenFile={onOpenFile}
-                    onPreviewImage={(uri, alt) => setLightbox({ uri, name: alt })}
-                  />
-                  <View style={styles.msgCopyRow}>
-                    <Pressable
-                      hitSlop={8}
-                      style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                      onPress={() => copySnippet(`a:${step.step_id}`, step.output)}
-                    >
-                      <Text
-                        style={[
-                          styles.copyChipTxt,
-                          { color: copiedKey === `a:${step.step_id}` ? theme.ok : theme.textMuted },
-                        ]}
-                      >
-                        {copiedKey === `a:${step.step_id}` ? "✓ Copied" : "⧉ Copy"}
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : null}
-
-              {/* Step Error + Retry */}
-              {step.error ? (
-                <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
-                  <Text selectable style={[styles.stepErrTxt, { color: theme.err }]}>
-                    {step.error}
+            <>
+              {hiddenCount > 0 && (
+                <Pressable
+                  style={[
+                    styles.loadEarlierBtn,
+                    { borderColor: theme.border, backgroundColor: theme.bgCard },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setVisibleTurnCount((c) => c + 12);
+                  }}
+                >
+                  <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
+                    Load earlier turns ({hiddenCount} hidden)
                   </Text>
-                  <Pressable
-                    style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
-                    onPress={() => void handleRetry(step.step_id)}
-                  >
-                    <Text style={[styles.retryTxt, { color: theme.text }]}>Retry</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-            </View>
+                </Pressable>
+              )}
+              {visibleSteps.map((step, localIdx) => {
+                const absIdx = hiddenCount + localIdx;
+                return (
+                  <TurnRow
+                    key={step.step_id}
+                    step={step}
+                    fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
+                    acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
+                    htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
+                    expanded={Boolean(expandedSteps[step.step_id])}
+                    copiedUser={copiedKey === `u:${step.step_id}`}
+                    copiedAssistant={copiedKey === `a:${step.step_id}`}
+                    hasNextWaiting={Boolean(nextWaitingCol)}
+                    host={host}
+                    onToggleExpand={handleToggleExpandStep}
+                    onCopy={copySnippet}
+                    onApprove={handleApprove}
+                    onRetry={handleRetry}
+                    onOpenFile={onOpenFile}
+                    onPreviewImage={handlePreviewImage}
+                    onOpenHtmlPreview={openHtmlPreview}
+                  />
+                );
+              })}
+            </>
           );
-        })}
+        })()}
 
         {/* Live Tasks Progress Card */}
         {(() => {
@@ -1594,38 +2451,10 @@ export function ThreadScreen({
           );
         })()}
 
-        {/* HTML Render Cards (tap to open interactive page) */}
-        {(detail.events ?? [])
-          .filter((e) => e.kind === "html_render")
-          .map((ev) => {
-            let title = "Interactive HTML";
-            let url = "";
-            try {
-              const p = JSON.parse(ev.text) as { title?: string; url?: string };
-              if (p.title) title = p.title;
-              if (p.url) url = p.url;
-            } catch {
-              // ignore
-            }
-            if (!url) return null;
-            return (
-              <Pressable
-                key={`hr-${ev.id}`}
-                style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                onPress={() => void openHtmlPreview(title, url)}
-              >
-                <Text style={[styles.promptTitle, { color: theme.accent }]}>
-                  HTML · {title} ↗
-                </Text>
-                <Text style={{ fontSize: 12, color: theme.textMuted }}>
-                  Tap to preview or open in browser
-                </Text>
-              </Pressable>
-            );
-          })}
-
-        {/* Interactive Multi-Type Prompt Cards */}
-        {(detail.prompts ?? []).map((prm) => (
+        {/* Interactive Multi-Type Prompt Cards (pending prompts only so historical ones don't pile up at bottom) */}
+        {(detail.prompts ?? [])
+          .filter((prm) => prm.status === "pending")
+          .map((prm) => (
           <MobilePromptCard
             key={prm.id}
             prompt={prm}
@@ -1649,6 +2478,61 @@ export function ThreadScreen({
         ))}
       </ScrollView>
       )}
+
+      {/* Floating Jump-to-Bottom Button (centered cleanly above composer, clear of workspace rail) */}
+      {Boolean(detail && run) && showJumpBottom && (
+        <Pressable
+          style={[
+            styles.jumpBottomBtn,
+            {
+              backgroundColor: theme.bgElevated,
+              borderColor: theme.borderStrong,
+            },
+          ]}
+          hitSlop={10}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            isNearBottomRef.current = true;
+            setShowJumpBottom(false);
+            scrollRef.current?.scrollToEnd({ animated: true });
+          }}
+        >
+          <Text style={[styles.jumpBottomArrow, { color: theme.accent }]}>↓</Text>
+          <Text style={[styles.jumpBottomTxt, { color: theme.text }]}>Latest</Text>
+        </Pressable>
+      )}
+
+      {/* Live Swipe Neighbor Peek Pill */}
+      {swipePeek && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.swipePeekWrap,
+            swipePeek.dir > 0 ? styles.swipePeekRight : styles.swipePeekLeft,
+          ]}
+        >
+          <View
+            style={[
+              styles.swipePeekPill,
+              {
+                backgroundColor: swipePeek.ready ? theme.accent : theme.bgElevated,
+                borderColor: swipePeek.ready ? theme.accent : theme.borderStrong,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.swipePeekTxt,
+                { color: swipePeek.ready ? theme.accentText : theme.text },
+              ]}
+              numberOfLines={1}
+            >
+              {swipePeek.dir < 0 ? `‹ ${swipePeek.label}` : `${swipePeek.label} ›`}
+            </Text>
+          </View>
+        </View>
+      )}
+      </View>
 
       {/* Sticky 1-Tap Live Tool Approval Banner (from duet hook-approve) */}
       {(() => {
@@ -1754,7 +2638,16 @@ export function ThreadScreen({
           })}
         </View>
       )}
-      <View style={[styles.composerOuter, { borderTopColor: theme.border, backgroundColor: theme.bg }]}>
+      <View
+        style={[
+          styles.composerOuter,
+          {
+            borderTopColor: theme.border,
+            backgroundColor: theme.bg,
+            paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 10),
+          },
+        ]}
+      >
           {queuedMsgs.length > 0 && (
             <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 4 }}>
               <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
@@ -1822,7 +2715,67 @@ export function ThreadScreen({
             </View>
           ) : (
             <View style={[styles.composerBox, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+              {draftCodeBlocks.length > 0 && (
+                <View
+                  style={[
+                    styles.composerCodeEmbed,
+                    { borderColor: theme.border, backgroundColor: theme.bgCode },
+                  ]}
+                  onTouchStart={() => lockHorizontalSwipe(true)}
+                  onTouchEnd={() => lockHorizontalSwipe(false)}
+                  onTouchCancel={() => lockHorizontalSwipe(false)}
+                >
+                  <View style={[styles.composerCodeEmbedHead, { borderBottomColor: theme.border }]}>
+                    <Text style={[styles.composerCodeEmbedLang, { color: theme.accent }]}>
+                      {"</> "}
+                      {draftCodeBlocks.length === 1
+                        ? `${draftCodeBlocks[0].lang || "code"} · ${Math.max(1, draftCodeBlocks[0].code.split("\n").length)}L${draftCodeBlocks[0].closed ? "" : " · editing"}`
+                        : `${draftCodeBlocks.length} code blocks`}
+                    </Text>
+                    <Pressable
+                      onPress={() => setShowCodePreview((v) => !v)}
+                      hitSlop={8}
+                    >
+                      <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                        {showCodePreview ? "Hide" : "Show"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {showCodePreview && (
+                    <ScrollView
+                      style={styles.composerCodeEmbedScroll}
+                      nestedScrollEnabled
+                      showsVerticalScrollIndicator={false}
+                    >
+                      {draftCodeBlocks.map((blk, bi) => (
+                        <View
+                          key={`draft-cb-${bi}`}
+                          style={bi > 0 ? [styles.composerCodeEmbedSep, { borderTopColor: theme.border }] : undefined}
+                        >
+                          {draftCodeBlocks.length > 1 && (
+                            <Text style={[styles.composerCodeEmbedSubLang, { color: theme.textDim }]}>
+                              {blk.lang || "code"}
+                            </Text>
+                          )}
+                          <ScrollView
+                            horizontal
+                            nestedScrollEnabled
+                            showsHorizontalScrollIndicator={false}
+                            onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+                            onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                          >
+                            <Text style={[styles.composerCodeEmbedTxt, { color: theme.text }]}>
+                              {blk.code || " "}
+                            </Text>
+                          </ScrollView>
+                        </View>
+                      ))}
+                    </ScrollView>
+                  )}
+                </View>
+              )}
               <TextInput
+                ref={composerInputRef}
                 style={[styles.input, { color: theme.text }]}
                 placeholder={
                   !run
@@ -1832,11 +2785,15 @@ export function ThreadScreen({
                       : "Ask a follow-up…"
                 }
                 placeholderTextColor={theme.textDim}
-                value={reply}
-                onChangeText={setReply}
+                onChangeText={handleReplyChange}
+                onSelectionChange={(e) => {
+                  composerSelRef.current = e.nativeEvent.selection.start;
+                }}
                 multiline
                 maxLength={8000}
-              />
+              >
+                {renderLiveMarkdownInput(reply, theme)}
+              </TextInput>
               <View style={styles.composerRow}>
                 <ScrollView
                   horizontal
@@ -1844,6 +2801,44 @@ export function ThreadScreen({
                   style={{ flex: 1 }}
                   contentContainerStyle={styles.composerLeft}
                 >
+                  {activeLineCanIndent && (
+                    <>
+                      <Pressable
+                        style={[styles.toolBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                        onPress={() => indentReplyListLine(-1)}
+                        hitSlop={4}
+                      >
+                        <Text style={[styles.toolTxt, { color: theme.accent }]}>⇤</Text>
+                      </Pressable>
+                      <Pressable
+                        style={[styles.toolBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+                        onPress={() => indentReplyListLine(1)}
+                        hitSlop={4}
+                      >
+                        <Text style={[styles.toolTxt, { color: theme.accent }]}>⇥</Text>
+                      </Pressable>
+                    </>
+                  )}
+                  <Pressable
+                    style={[
+                      styles.toolBtn,
+                      {
+                        borderColor: draftCodeBlocks.some((b) => !b.closed) ? theme.accent : theme.border,
+                        backgroundColor: draftCodeBlocks.some((b) => !b.closed) ? theme.accentBg : "transparent",
+                      },
+                    ]}
+                    onPress={insertCodeFence}
+                    hitSlop={4}
+                  >
+                    <Text
+                      style={[
+                        styles.toolTxt,
+                        { color: draftCodeBlocks.some((b) => !b.closed) ? theme.accent : theme.textSoft, fontFamily: "monospace" },
+                      ]}
+                    >
+                      {"</>"}
+                    </Text>
+                  </Pressable>
                   <Pressable
                     style={[styles.toolBtn, { borderColor: theme.border }]}
                     onPress={() => void handleAttachPhoto()}
@@ -1902,21 +2897,35 @@ export function ThreadScreen({
                   </Pressable>
                 </ScrollView>
 
-                <Pressable
-                  style={[
-                    styles.sendBtn,
-                    {
-                      backgroundColor: theme.accent,
-                      opacity: (reply.trim() || attachments.length > 0) && !sending ? 1 : 0.32,
-                    },
-                  ]}
-                  disabled={(!reply.trim() && attachments.length === 0) || sending}
-                  onPress={() => void sendReply()}
-                >
-                  <Text style={[styles.sendTxt, { color: theme.accentText }]}>
-                    {sending ? "…" : isRunning ? "+" : "↑"}
-                  </Text>
-                </Pressable>
+                <View style={styles.composerRight}>
+                  {isRunning && run && (
+                    <Pressable
+                      style={[styles.composerStopBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+                      hitSlop={6}
+                      onPress={() => {
+                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                        void duetApi.cancelRun(host, run.id).then(() => onRefresh());
+                      }}
+                    >
+                      <Text style={[styles.composerStopTxt, { color: theme.err }]}>■ Stop</Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    style={[
+                      styles.sendBtn,
+                      {
+                        backgroundColor: theme.accent,
+                        opacity: (reply.trim() || attachments.length > 0) && !sending ? 1 : 0.32,
+                      },
+                    ]}
+                    disabled={(!reply.trim() && attachments.length === 0) || sending}
+                    onPress={() => void sendReply()}
+                  >
+                    <Text style={[styles.sendTxt, { color: theme.accentText }]}>
+                      {sending ? "…" : isRunning ? "+" : "↑"}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             </View>
           )}
@@ -2180,18 +3189,107 @@ export function ThreadScreen({
       </Modal>
 
       {/* Overflow Actions Sheet */}
-      <Modal visible={menuOpen && Boolean(run)} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={styles.sheetBackdrop} onPress={() => setMenuOpen(false)}>
+      <Modal
+        visible={menuOpen && Boolean(run)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          setMenuOpen(false);
+          setMoveWsExpanded(false);
+        }}
+      >
+        <Pressable
+          style={styles.sheetBackdrop}
+          onPress={() => {
+            setMenuOpen(false);
+            setMoveWsExpanded(false);
+          }}
+        >
           <View style={[styles.sheetCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
             <Pressable
               style={[styles.sheetRow, { borderBottomColor: theme.border }]}
               onPress={() => {
                 setMenuOpen(false);
+                setMoveWsExpanded(false);
                 void handleSync();
               }}
             >
               <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Refresh Thread</Text>
             </Pressable>
+            {run && onMoveRunToWorkspace && workspaces.length > 1 && (
+              <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }}>
+                <Pressable
+                  style={styles.sheetRow}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setMoveWsExpanded((v) => !v);
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                    Move to Workspace {moveWsExpanded ? "▾" : "›"}
+                  </Text>
+                </Pressable>
+                {moveWsExpanded && (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      gap: 7,
+                      paddingHorizontal: 16,
+                      paddingBottom: 14,
+                    }}
+                  >
+                    {workspaces.map((ws) => {
+                      const current = (run.workspace || "home") === ws;
+                      return (
+                        <Pressable
+                          key={`move-ws-${ws}`}
+                          disabled={current}
+                          style={[
+                            styles.blankWsChip,
+                            {
+                              borderColor: current ? theme.accent : theme.borderStrong,
+                              backgroundColor: current ? theme.accentBg : theme.bgElevated,
+                              opacity: current ? 0.65 : 1,
+                            },
+                          ]}
+                          onPress={() => {
+                            setMenuOpen(false);
+                            setMoveWsExpanded(false);
+                            void onMoveRunToWorkspace(run, ws);
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.blankWsTxt,
+                              { color: current ? theme.accent : theme.text },
+                            ]}
+                          >
+                            {ws === "home" ? "⌂ Home" : `/${ws}`}
+                            {current ? " ✓" : ""}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+            )}
+            {run && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  void Haptics.selectionAsync();
+                  void duetApi
+                    .compactRun(host, run.id)
+                    .then(() => onRefresh())
+                    .catch((err) => setActionErr(err instanceof Error ? err.message : "Compact failed"));
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>⚡ Compact Context</Text>
+              </Pressable>
+            )}
             {run && (
               <Pressable
                 style={[styles.sheetRow, { borderBottomColor: theme.border }]}
@@ -2238,6 +3336,7 @@ export function ThreadScreen({
         </View>
       </Modal>
     </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -2279,7 +3378,57 @@ const styles = StyleSheet.create({
   moreGlyph: { fontSize: 18, fontWeight: "700", letterSpacing: 1 },
   errBanner: { paddingHorizontal: 14, paddingVertical: 8 },
   errText: { fontSize: 12.5 },
+  streamStage: { flex: 1, position: "relative" },
   scroll: { flex: 1 },
+  loadEarlierBtn: {
+    alignSelf: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    marginBottom: 4,
+  },
+  loadEarlierTxt: { fontSize: 12, fontWeight: "600" },
+  jumpBottomBtn: {
+    position: "absolute",
+    bottom: 12,
+    alignSelf: "center",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    zIndex: 12,
+    shadowColor: "#000",
+    shadowOpacity: 0.28,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 5,
+  },
+  jumpBottomArrow: { fontSize: 13.5, fontWeight: "700", lineHeight: 15 },
+  jumpBottomTxt: { fontSize: 12, fontWeight: "600" },
+  swipePeekWrap: {
+    position: "absolute",
+    top: "44%",
+    zIndex: 14,
+  },
+  swipePeekLeft: { left: 12 },
+  swipePeekRight: { right: 12 },
+  swipePeekPill: {
+    maxWidth: 190,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    shadowColor: "#000",
+    shadowOpacity: 0.25,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
+  },
+  swipePeekTxt: { fontSize: 12, fontWeight: "600" },
   scrollContent: { paddingHorizontal: 14, paddingVertical: 12, gap: 14 },
   turnBlock: { gap: 8 },
   userRow: { alignItems: "flex-end", gap: 5 },
@@ -2289,6 +3438,10 @@ const styles = StyleSheet.create({
     borderWidth: 0,
     paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  userBubbleWide: {
+    minWidth: "70%",
+    maxWidth: "94%",
   },
   userText: { fontSize: 14, lineHeight: 20 },
   userImgList: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
@@ -2424,6 +3577,31 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
   },
   composerLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
+  composerRight: { flexDirection: "row", alignItems: "center", gap: 6, marginLeft: 6 },
+  composerStopBtn: {
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 15,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  composerStopTxt: { fontSize: 11.5, fontWeight: "700" },
+  compactCardWrap: { gap: 8, marginVertical: 4 },
+  compactDividerRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  compactLine: { flex: 1, height: StyleSheet.hairlineWidth },
+  compactPill: {
+    paddingHorizontal: 11,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  compactPillTxt: { fontSize: 11.5, fontWeight: "600" },
+  compactBody: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 11,
+  },
   toolBtn: {
     height: 28,
     paddingHorizontal: 9,
@@ -2585,7 +3763,29 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  hdrIconTxt: { fontSize: 15, fontWeight: "600" },
+  hdrIconTxt: {
+    fontSize: 15,
+    lineHeight: 16,
+    fontWeight: "600",
+    textAlign: "center",
+    includeFontPadding: false,
+  },
+  gridIconWrap: {
+    width: 12,
+    height: 12,
+    gap: 2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  gridIconRow: {
+    flexDirection: "row",
+    gap: 2,
+  },
+  gridIconCell: {
+    width: 4.5,
+    height: 4.5,
+    borderRadius: 1.2,
+  },
   blankContent: { padding: 16, gap: 16, flexGrow: 1 },
   blankWsRow: { gap: 6 },
   blankWsChip: {
@@ -2721,4 +3921,43 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   toolApproveBtnTxt: { fontSize: 12, fontWeight: "700" },
+  composerCodeEmbed: {
+    borderRadius: 9,
+    borderWidth: 1,
+    overflow: "hidden",
+    marginBottom: 4,
+  },
+  composerCodeEmbedHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  composerCodeEmbedLang: {
+    fontSize: 11,
+    fontFamily: "monospace",
+    fontWeight: "600",
+  },
+  composerCodeEmbedScroll: {
+    maxHeight: 150,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  composerCodeEmbedSep: {
+    marginTop: 7,
+    paddingTop: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  composerCodeEmbedSubLang: {
+    fontSize: 10,
+    fontFamily: "monospace",
+    marginBottom: 3,
+  },
+  composerCodeEmbedTxt: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontFamily: "monospace",
+  },
 });

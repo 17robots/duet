@@ -211,6 +211,14 @@ export interface TerminalInfo {
   exited: boolean;
 }
 
+export interface TerminalReadResponse {
+  id: string;
+  cursor: number;
+  data: string;
+  exited: boolean;
+  exit_code: number;
+}
+
 export interface UploadResponse {
   ok: boolean;
   name: string;
