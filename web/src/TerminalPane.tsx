@@ -287,7 +287,7 @@ function TerminalSlot(props: {
         ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks, SearchAddon: XSearch }) => {
           if (disposed || !hostRef) return;
           const term = new XTerm({
-            cursorBlink: !props.overviewMode,
+            cursorBlink: props.paneFocused && props.active && !props.overviewMode,
             fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
             fontSize: 13,
             lineHeight: 1.0,
@@ -315,6 +315,29 @@ function TerminalSlot(props: {
             props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
           });
 
+          // Serialized + coalesced input queue: first keystroke sends immediately (0ms delay),
+          // while rapid key-repeat or pastes coalesce into at most 1 in-flight HTTP POST in strict FIFO order.
+          let pendingInput = "";
+          let inputInFlight = false;
+          const flushInput = () => {
+            if (disposed || inputInFlight || !pendingInput) return;
+            const chunk = pendingInput;
+            pendingInput = "";
+            inputInFlight = true;
+            void api
+              .terminalInput(termId, chunk)
+              .catch(() => {})
+              .finally(() => {
+                inputInFlight = false;
+                if (!disposed && pendingInput) flushInput();
+              });
+          };
+          const enqueueInput = (data: string) => {
+            if (!data || props.split.exited) return;
+            pendingInput += data;
+            flushInput();
+          };
+
           const handle: TerminalSlotHandle = {
             get term() {
               return termInstance;
@@ -329,9 +352,7 @@ function TerminalSlot(props: {
             getSelection: () => termInstance?.getSelection() ?? "",
             extractExcerpt: () => (termInstance ? formatTerminalExcerpt(termInstance) : ""),
             sendInput: (data: string) => {
-              if (!props.split.exited && data) {
-                void api.terminalInput(termId, data).catch(() => {});
-              }
+              enqueueInput(data);
             },
             findNext: (query: string, opts: ISearchOptions) => {
               if (!searchInstance || !query) return false;
@@ -363,19 +384,73 @@ function TerminalSlot(props: {
             attributeFilter: ["data-theme", "data-accent"],
           });
 
-          const syncSize = () => {
-            if (props.overviewMode) return;
+          // Coalesce ResizeObserver bursts via rAF and deduplicate/debounce PTY SIGWINCH resizes.
+          let lastSentCols = 0;
+          let lastSentRows = 0;
+          let fitRafId = 0;
+          let resizeTimerId = 0;
+          let initTimerId = 0;
+          let focusTimerId = 0;
+
+          const sendPtyResize = (cols: number, rows: number, immediate: boolean) => {
+            if (cols <= 0 || rows <= 0) return;
+            if (cols === lastSentCols && rows === lastSentRows) return;
+            const commit = () => {
+              resizeTimerId = 0;
+              if (disposed || cols <= 0 || rows <= 0) return;
+              if (cols === lastSentCols && rows === lastSentRows) return;
+              lastSentCols = cols;
+              lastSentRows = rows;
+              void api.terminalResize(termId, cols, rows).catch(() => {});
+            };
+            if (resizeTimerId) {
+              window.clearTimeout(resizeTimerId);
+              resizeTimerId = 0;
+            }
+            if (immediate || lastSentCols === 0) {
+              commit();
+            } else {
+              resizeTimerId = window.setTimeout(commit, 60);
+            }
+          };
+
+          const syncSize = (immediate = false) => {
+            if (disposed || props.overviewMode || !hostRef) return;
+            if (hostRef.clientWidth < 40 || hostRef.clientHeight < 40) return;
             try {
-              fit.fit();
-              if (term.cols > 0 && term.rows > 0) {
-                void api.terminalResize(termId, term.cols, term.rows).catch(() => {});
+              const proposed = fit.proposeDimensions();
+              if (
+                proposed &&
+                proposed.cols >= 4 &&
+                proposed.rows >= 2 &&
+                (proposed.cols !== term.cols || proposed.rows !== term.rows)
+              ) {
+                fit.fit();
+              }
+              if (term.cols >= 4 && term.rows >= 2) {
+                sendPtyResize(term.cols, term.rows, immediate);
               }
             } catch {
               // Ignore layout race
             }
           };
-          requestAnimationFrame(syncSize);
-          setTimeout(syncSize, 120);
+
+          const scheduleSyncSize = () => {
+            if (disposed || props.overviewMode || fitRafId) return;
+            fitRafId = requestAnimationFrame(() => {
+              fitRafId = 0;
+              syncSize(false);
+            });
+          };
+
+          fitRafId = requestAnimationFrame(() => {
+            fitRafId = 0;
+            syncSize(true);
+          });
+          initTimerId = window.setTimeout(() => {
+            initTimerId = 0;
+            syncSize(true);
+          }, 120);
 
           // Let Alt+... and Mod+K / Mod+O workspace shortcuts pass through to window
           term.attachCustomKeyEventHandler((ev) => {
@@ -391,13 +466,31 @@ function TerminalSlot(props: {
 
           const dataDisp = term.onData((data) => {
             if (props.overviewMode || props.split.exited) return;
-            void api.terminalInput(termId, data).catch(() => {});
+            enqueueInput(data);
           });
 
           const ro = new ResizeObserver(() => {
-            syncSize();
+            scheduleSyncSize();
           });
           ro.observe(hostRef);
+
+          // Batch rapid SSE output chunks to at most one term.write() per animation frame
+          // (flushing immediately if buffered output exceeds 32KB so burst streams stay smooth).
+          let pendingOut = "";
+          let writeRafId = 0;
+          const flushOutput = () => {
+            if (writeRafId) {
+              cancelAnimationFrame(writeRafId);
+              writeRafId = 0;
+            }
+            if (disposed || !pendingOut) {
+              pendingOut = "";
+              return;
+            }
+            const chunk = pendingOut;
+            pendingOut = "";
+            term.write(chunk);
+          };
 
           const es = new EventSource(
             resolveStreamUrl(`/api/terminals/${encodeURIComponent(termId)}/stream`),
@@ -405,21 +498,38 @@ function TerminalSlot(props: {
           es.addEventListener("data", (msg) => {
             try {
               const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
-              if (parsed.data) term.write(parsed.data);
+              if (!parsed.data) return;
+              pendingOut += parsed.data;
+              if (pendingOut.length >= 32768) {
+                flushOutput();
+              } else if (!writeRafId) {
+                writeRafId = requestAnimationFrame(flushOutput);
+              }
             } catch {
               // Ignore malformed chunk
             }
           });
           es.addEventListener("exit", () => {
+            flushOutput();
             props.onExited();
             es.close();
           });
 
           if (props.paneFocused && props.active && !props.overviewMode) {
-            setTimeout(() => term.focus(), 60);
+            focusTimerId = window.setTimeout(() => {
+              focusTimerId = 0;
+              if (!disposed) term.focus();
+            }, 60);
           }
 
           cleanupFn = () => {
+            if (fitRafId) cancelAnimationFrame(fitRafId);
+            if (writeRafId) cancelAnimationFrame(writeRafId);
+            if (resizeTimerId) window.clearTimeout(resizeTimerId);
+            if (initTimerId) window.clearTimeout(initTimerId);
+            if (focusTimerId) window.clearTimeout(focusTimerId);
+            pendingInput = "";
+            pendingOut = "";
             props.onRegister(termId, null);
             searchDisp.dispose();
             themeObs.disconnect();
@@ -440,9 +550,19 @@ function TerminalSlot(props: {
     },
   );
 
+  // Only blink the cursor when this terminal slot is actively focused and not in Overview
+  createEffect(
+    () => props.paneFocused && props.active && !props.overviewMode,
+    (shouldBlink) => {
+      if (termInstance && termInstance.options.cursorBlink !== shouldBlink) {
+        termInstance.options.cursorBlink = shouldBlink;
+      }
+    },
+  );
+
   return (
     <div
-      style={`position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;background:var(--surface);${props.multiSplit && props.active ? "outline:1px solid var(--focus-border);outline-offset:-1px;" : ""}`}
+      style={`position:relative;flex:1 1 0%;width:100%;height:100%;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--surface);${props.multiSplit && props.active ? "outline:1px solid var(--focus-border);outline-offset:-1px;" : ""}`}
       onMouseDown={() => {
         props.onActivate();
       }}
@@ -538,6 +658,7 @@ export function TerminalPane(props: TerminalPaneProps) {
     () => props.info.id,
     (newId) => {
       setSplits((prev) => {
+        if (prev[0]?.isPrimary && prev[0].info.id === newId) return prev;
         const rest = prev.filter((s) => !s.isPrimary);
         return [{ info: props.info, isPrimary: true, exited: props.info.exited }, ...rest];
       });

@@ -858,6 +858,58 @@ async function run() {
       JSON.stringify({ termId, termListed, termMatched, termCursor, termIdleDeltaEmpty, ...(termErr ? { termErr } : {}) }),
     );
 
+    // 14b. TerminalPane layout & resize stability: opening a terminal via Alt+T must fill its
+    // flex slot (>= 300px wide, never collapsing to 16px / cols=2) and avoid ResizeObserver storms.
+    let termUiWidth = 0;
+    let termUiResizeCount = 0;
+    let termUiErr = "";
+    const termUiCreated = [];
+    try {
+      const beforeList = await fetch(`${DUET_URL}/api/terminals`).then((r) => r.json());
+      await cdp.send("Network.enable");
+      cdp.on("Network.requestWillBeSent", (p) => {
+        if (p?.request?.url?.includes("/api/terminals/") && p.request.url.includes("/resize")) {
+          termUiResizeCount++;
+        }
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        modifiers: 1,
+        key: "t",
+        code: "KeyT",
+        windowsVirtualKeyCode: 84,
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        modifiers: 1,
+        key: "t",
+        code: "KeyT",
+        windowsVirtualKeyCode: 84,
+      });
+      await sleep(1400);
+      termUiWidth = await cdp.eval(`
+        const h = document.querySelector(".term-host");
+        return h ? Math.round(h.getBoundingClientRect().width) : 0;
+      `);
+      const afterList = await fetch(`${DUET_URL}/api/terminals`).then((r) => r.json());
+      for (const t of afterList) {
+        if (!beforeList.some((b) => b.id === t.id)) termUiCreated.push(t.id);
+      }
+    } catch (e) {
+      termUiErr = String(e?.message || e);
+    } finally {
+      for (const id of termUiCreated) {
+        try {
+          await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(id)}`, { method: "DELETE" });
+        } catch {}
+      }
+    }
+    record(
+      "terminal_pane_no_resize_collapse_storm",
+      termUiWidth >= 300 && termUiResizeCount >= 1 && termUiResizeCount <= 3 && !termUiErr,
+      JSON.stringify({ termUiWidth, termUiResizeCount, ...(termUiErr ? { termUiErr } : {}) }),
+    );
+
     // 15. Upload API returns a real existing absolute path (no stale systemd $PWD bug)
     let uploadAbsOk = false;
     let uploadExistsOk = false;

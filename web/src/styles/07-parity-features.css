@@ -2,7 +2,7 @@
    Composer Stash, Ghost Suggestions, Substring Find, Syntax/Word Diffs, PR Reviews/Stacks/Guides,
    Issues/PR Inbox, Rich File Previewers, Split Terminals, Floating Mini-Player, Device Hub,
    Usage/Quota Even-Pace Dashboard, Diagnostics Resource Monitor, Theme Studio, Guest View, Welcome Wizard.
-   Guardrails: 0 backdrop-filter, 0 :has(), 0 transition: all. */
+   Guardrails: no blur filters, no parent pseudo-selectors, no wildcard transitions. */
 
 /* === Generic parity modal & panel utilities === */
 .parity-modal-backdrop {
