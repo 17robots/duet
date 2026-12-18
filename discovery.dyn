@@ -98,7 +98,7 @@ fn discover_binary(name: str) str in region {
 }
 
 // Finds Antigravity CLI (`agy` or `antigravity`) on PATH, common user dirs, or T3 Code's bundled antigravity-acp versions.
-fn discover_antigravity_binary() str in region {
+fn discover_antigravity_binary() str in region out {
   p1 := discover_binary("agy")
   if p1.len > 0 { return p1 }
   p2 := discover_binary("antigravity")
@@ -108,11 +108,15 @@ fn discover_antigravity_binary() str in region {
   if home.len > 0 {
     archs: [3]str = ["linux-x64", "darwin-arm64", "darwin-x64"]
     for arch in archs {
-      vdir := strings.format("{}/.t3/tools/antigravity-acp/{}/versions", home, arch)
-      entries := fs.list(vdir) catch { continue }
-      for e in entries {
-        cand := strings.format("{}/{}/antigravity", vdir, e.name)
-        if fs.exists(cand) { return cand }
+      region scratch {
+        vdir := strings.format("{}/.t3/tools/antigravity-acp/{}/versions", home, arch)
+        entries := fs.list(vdir) catch { continue }
+        for e in entries {
+          cand := strings.format("{}/{}/antigravity", vdir, e.name)
+          if fs.exists(cand) {
+            in out { return #clone(cand) }
+          }
+        }
       }
     }
   }
@@ -439,29 +443,31 @@ fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region 
   }
 }
 
-fn run_tool_update(eng: *Engine, id: str) UpdateToolResponse in region {
+fn run_tool_update(eng: *Engine, id: str) UpdateToolResponse in region out {
   cat := catalog_items()
   for item in cat {
     if item.id != id { continue }
-    path := discover_binary(item.binary)
-    cmd := suggest_update_cmd(item, path)
-    if cmd.len == 0 {
-      return UpdateToolResponse{ ok: false, error: "No automated updater configured for this tool" }
+    region scratch {
+      path := discover_binary(item.binary)
+      cmd := suggest_update_cmd(item, path)
+      if cmd.len == 0 {
+        return UpdateToolResponse{ ok: false, error: "No automated updater configured for this tool" }
+      }
+      sh_found := process.find_executable("sh") catch ""
+      sh_bin: str = sh_found
+      if sh_bin.len == 0 { sh_bin = "/bin/sh" }
+      argv: [3]str = [sh_bin, "-c", cmd]
+      cap := run_lab_cmd(sh_bin, argv[..], ".") catch err {
+        in out { return UpdateToolResponse{ ok: false, error: strings.format("update failed: {}", err) } }
+      }
+      if cap.exit.code == 0 {
+        _ = run_discovery(eng, true)
+        in out { return UpdateToolResponse{ ok: true, output: #clone(strings.trim(cap.output)) } }
+      }
+      msg := strings.trim(cap.errors)
+      if msg.len == 0 { msg = strings.trim(cap.output) }
+      in out { return UpdateToolResponse{ ok: false, error: #clone(msg) } }
     }
-    sh_found := process.find_executable("sh") catch ""
-    sh_bin: str = sh_found
-    if sh_bin.len == 0 { sh_bin = "/bin/sh" }
-    argv: [3]str = [sh_bin, "-c", cmd]
-    cap := run_lab_cmd(sh_bin, argv[..], ".") catch err {
-      return UpdateToolResponse{ ok: false, error: strings.format("update failed: {}", err) }
-    }
-    if cap.exit.code == 0 {
-      _ = run_discovery(eng, true)
-      return UpdateToolResponse{ ok: true, output: strings.trim(cap.output) }
-    }
-    msg := strings.trim(cap.errors)
-    if msg.len == 0 { msg = strings.trim(cap.output) }
-    return UpdateToolResponse{ ok: false, error: msg }
   }
   return UpdateToolResponse{ ok: false, error: "Unknown tool id" }
 }

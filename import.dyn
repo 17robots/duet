@@ -157,7 +157,7 @@ fn strip_t3_context_images(text: str) str in region {
   return strings.trim(strings.text(&b))
 }
 
-fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region {
+fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region out {
   if home.len == 0 || attachments_json.len < 4 { return "" }
   arr := json.parse(attachments_json) catch { return "" }
   if !json.is_array(arr) { return "" }
@@ -177,42 +177,46 @@ fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region
     is_img := att_type == "image" || strings.starts_with(att_mime, "image/") || is_image_ext(att_name)
     if !is_img { continue }
 
-    pref_ext := image_ext_from_mime(att_mime)
-    src_path: str = ""
-    matched_ext: str = pref_ext
-    cand0 := strings.format("{}/.t3/userdata/attachments/{}{}", home, att_id, pref_ext)
-    if fs.exists(cand0) {
-      src_path = cand0
-    } else {
-      for ex in exts {
-        cand := strings.format("{}/.t3/userdata/attachments/{}{}", home, att_id, ex)
-        if fs.exists(cand) {
-          src_path = cand
-          matched_ext = ex
-          break
+    region scratch {
+      pref_ext := image_ext_from_mime(att_mime)
+      src_path: str = ""
+      matched_ext: str = pref_ext
+      cand0 := strings.format("{}/.t3/userdata/attachments/{}{}", home, att_id, pref_ext)
+      if fs.exists(cand0) {
+        src_path = cand0
+      } else {
+        for ex in exts {
+          cand := strings.format("{}/.t3/userdata/attachments/{}{}", home, att_id, ex)
+          if fs.exists(cand) {
+            src_path = cand
+            matched_ext = ex
+            break
+          }
         }
       }
-    }
-    if src_path.len == 0 { continue }
+      if src_path.len == 0 { continue }
 
-    safe_id := sanitize_upload_name(att_id)
-    dest_fname := strings.format("t3_{}{}", safe_id, matched_ext)
-    copied := copy_local_image_to_uploads(src_path, dest_fname)
-    if copied.len == 0 { continue }
+      safe_id := sanitize_upload_name(att_id)
+      dest_fname := strings.format("t3_{}{}", safe_id, matched_ext)
+      copied := copy_local_image_to_uploads(src_path, dest_fname)
+      if copied.len == 0 { continue }
 
-    disp_name := att_name
-    if disp_name.len == 0 { disp_name = strings.format("image{}", matched_ext) }
-    abs_cwd := cu_resolve_abs_cwd()
-    saved_path := strings.format(".duet/uploads/{}", copied)
-    if abs_cwd.len > 0 {
-      saved_path = strings.format("{}/.duet/uploads/{}", trim_trailing_slash(abs_cwd), copied)
+      disp_name := att_name
+      if disp_name.len == 0 { disp_name = strings.format("image{}", matched_ext) }
+      abs_cwd := cu_resolve_abs_cwd()
+      saved_path := strings.format(".duet/uploads/{}", copied)
+      if abs_cwd.len > 0 {
+        saved_path = strings.format("{}/.duet/uploads/{}", trim_trailing_slash(abs_cwd), copied)
+      }
+      in out {
+        strings.push_format(&b, "[Attached image \"{}\" saved at: {}]\n\n", disp_name, saved_path)
+      }
     }
-    strings.push_format(&b, "[Attached image \"{}\" saved at: {}]\n\n", disp_name, saved_path)
   }
   return strings.text(&b)
 }
 
-fn rewrite_local_markdown_images(text: str) str in region {
+fn rewrite_local_markdown_images(text: str) str in region out {
   if !strings.contains(text, "![") { return text }
   b := strings.make_builder(text.len + 64)
   changed := false
@@ -238,13 +242,21 @@ fn rewrite_local_markdown_images(text: str) str in region {
           local_path = local_path[7..]
         }
         if strings.starts_with(local_path, "/") && !strings.starts_with(local_path, "/api/") && is_image_ext(local_path) {
-          h := fnv1a64_hex(local_path)
-          base := sanitize_upload_name(path_basename(local_path))
-          if base.len > 48 { base = base[base.len - 48..] }
-          dest_fname := strings.format("imp_{}_{}", h, base)
-          copied := copy_local_image_to_uploads(local_path, dest_fname)
-          if copied.len > 0 {
-            strings.push_format(&b, "![{}](/api/uploads/{})", alt, copied)
+          rewritten := false
+          region scratch {
+            h := fnv1a64_hex(local_path)
+            base := sanitize_upload_name(path_basename(local_path))
+            if base.len > 48 { base = base[base.len - 48..] }
+            dest_fname := strings.format("imp_{}_{}", h, base)
+            copied := copy_local_image_to_uploads(local_path, dest_fname)
+            if copied.len > 0 {
+              in out {
+                strings.push_format(&b, "![{}](/api/uploads/{})", alt, copied)
+              }
+              rewritten = true
+            }
+          }
+          if rewritten {
             changed = true
             i = after_br + 1 + close_pr + 1
             continue
@@ -489,37 +501,41 @@ fn extract_mcp_servers_from_object(
   scope: str,
   out: []ImportMcpItem,
   count: *usize,
-) in region {
+) in region out_reg {
   if !json.is_object(mcp_obj) { return }
   cur := mcp_obj.first
   for cur != nil {
     if count.* >= out.len { break }
     if json.is_object(cur) && cur.key.len > 0 {
-      cmd := json_str(cur, "command")
-      args_str := join_json_string_array(json.object_get(cur, "args"))
-      // OpenCode format uses command: ["cmd", "arg1", ...]
-      if cmd.len == 0 {
-        cmd_arr := json.object_get(cur, "command")
-        if json.is_array(cmd_arr) && json.count(cmd_arr) > 0 {
-          first := json.at(cmd_arr, 0)
-          if json.is_string(first) { cmd = first.text }
-          if json.count(cmd_arr) > 1 {
-            b := strings.make_builder(256)
-            for i in 1..json.count(cmd_arr) {
-              it := json.at(cmd_arr, i)
-              if json.is_string(it) {
-                if strings.len(&b) > 0 { strings.push(&b, " ") }
-                strings.push(&b, it.text)
+      region scratch {
+        cmd := json_str(cur, "command")
+        args_str := join_json_string_array(json.object_get(cur, "args"))
+        // OpenCode format uses command: ["cmd", "arg1", ...]
+        if cmd.len == 0 {
+          cmd_arr := json.object_get(cur, "command")
+          if json.is_array(cmd_arr) && json.count(cmd_arr) > 0 {
+            first := json.at(cmd_arr, 0)
+            if json.is_string(first) { cmd = first.text }
+            if json.count(cmd_arr) > 1 {
+              b := strings.make_builder(256)
+              for i in 1..json.count(cmd_arr) {
+                it := json.at(cmd_arr, i)
+                if json.is_string(it) {
+                  if strings.len(&b) > 0 { strings.push(&b, " ") }
+                  strings.push(&b, it.text)
+                }
               }
+              args_str = strings.text(&b)
             }
-            args_str = strings.text(&b)
           }
         }
+        endpoint := json_str(cur, "url")
+        if endpoint.len == 0 { endpoint = json_str(cur, "endpoint") }
+        if endpoint.len == 0 { endpoint = json_str(cur, "serverUrl") }
+        in out_reg {
+          push_import_mcp(eng, out, count, source, cur.key, cmd, args_str, endpoint, scope)
+        }
       }
-      endpoint := json_str(cur, "url")
-      if endpoint.len == 0 { endpoint = json_str(cur, "endpoint") }
-      if endpoint.len == 0 { endpoint = json_str(cur, "serverUrl") }
-      push_import_mcp(eng, out, count, source, cur.key, cmd, args_str, endpoint, scope)
     }
     cur = cur.next
   }
@@ -603,7 +619,7 @@ fn scan_t3_code(
   thread_count: *usize,
   mcps: []ImportMcpItem,
   mcp_count: *usize,
-) ImportSourceSummary in region {
+) ImportSourceSummary in region out {
   db_path := t3_db_path()
   home := home_dir()
   if db_path.len == 0 {
@@ -650,9 +666,13 @@ fn scan_t3_code(
     defer sqlite.finalize(&stmt)
     sqlite.query(&stmt) catch {}
     for sqlite.next(&stmt) catch false {
-      title := sq_text(&stmt, 0)
-      root := sq_text(&stmt, 1)
-      push_import_project(projects, proj_count, "t3code", title, root)
+      region scratch {
+        title := sq_text(&stmt, 0)
+        root := sq_text(&stmt, 1)
+        in out {
+          push_import_project(projects, proj_count, "t3code", title, root)
+        }
+      }
     }
     sqlite.done(&stmt)
   }
@@ -736,61 +756,66 @@ fn scan_t3_code(
   defer sqlite.finalize(&stmt)
   sqlite.query(&stmt) catch {}
   for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-    tid := sq_text(&stmt, 0)
-    raw_title := sq_text(&stmt, 1)
-    cwd := sq_text(&stmt, 2)
-    proj_title := sq_text(&stmt, 3)
-    prov_name := sq_text(&stmt, 4)
-    model_raw := sq_text(&stmt, 5)
-    cursor_json := sq_text(&stmt, 6)
-    fallback_sid := sq_text(&stmt, 7)
-    updated_str := sq_text(&stmt, 8)
-    msg_cnt := sqlite.integer(&stmt, 9)
-    settled_ov := sq_text(&stmt, 10)
-    settled_at_str := sq_text(&stmt, 11)
-    unsettled_at_str := sq_text(&stmt, 12)
-    archived_at_str := sq_text(&stmt, 13)
-    if msg_cnt <= 0 { continue }
+    region scratch {
+      tid := sq_text(&stmt, 0)
+      raw_title := sq_text(&stmt, 1)
+      cwd := sq_text(&stmt, 2)
+      proj_title := sq_text(&stmt, 3)
+      prov_name := sq_text(&stmt, 4)
+      model_raw := sq_text(&stmt, 5)
+      cursor_json := sq_text(&stmt, 6)
+      fallback_sid := sq_text(&stmt, 7)
+      updated_str := sq_text(&stmt, 8)
+      msg_cnt := sqlite.integer(&stmt, 9)
+      settled_ov := sq_text(&stmt, 10)
+      settled_at_str := sq_text(&stmt, 11)
+      unsettled_at_str := sq_text(&stmt, 12)
+      archived_at_str := sq_text(&stmt, 13)
+      if msg_cnt <= 0 { continue }
 
-    is_settled := settled_ov == "settled" ||
-      archived_at_str.len > 0 ||
-      (settled_at_str.len > 0 && unsettled_at_str.len == 0)
+      is_settled := settled_ov == "settled" ||
+        archived_at_str.len > 0 ||
+        (settled_at_str.len > 0 && unsettled_at_str.len == 0)
 
-    model := model_raw
-    if !is_v2_schema { model = parse_t3_model_name(model_raw) }
-    mapped_prov := map_external_provider(eng, prov_name, model)
-    sid := parse_t3_resume_session_id(cursor_json, fallback_sid)
-    if mapped_prov == "antigravity" && !antigravity_cli_has_conversation(sid) {
-      sid = ""
+      model := model_raw
+      if !is_v2_schema { model = parse_t3_model_name(model_raw) }
+      mapped_prov := map_external_provider(eng, prov_name, model)
+      sid := parse_t3_resume_session_id(cursor_json, fallback_sid)
+      if mapped_prov == "antigravity" && !antigravity_cli_has_conversation(sid) {
+        sid = ""
+      }
+      // Mark resumable for CLI providers that natively support resuming by session/conversation ID
+      resumable := sid.len > 0 && (mapped_prov == "claude" || mapped_prov == "codex" || mapped_prov == "antigravity")
+      ext_ref := strings.format("t3code:{}", tid)
+      already := has_imported_external_ref_db(eng, ext_ref, "")
+
+      title := normalize_text_snippet(raw_title, 72)
+      if title.len == 0 { title = "T3 Code Thread" }
+      pname := proj_title
+      if pname.len == 0 { pname = path_basename(cwd) }
+      updated_ms := parse_iso_ms(updated_str)
+
+      in out {
+        threads[thread_count.*] = ImportThreadItem{
+          source: "t3code",
+          external_id: #clone(tid),
+          external_ref: #clone(ext_ref),
+          title: #clone(title),
+          cwd: #clone(cwd),
+          project_name: #clone(pname),
+          provider: #clone(mapped_prov),
+          model: #clone(model),
+          session_id: #clone(sid),
+          resumable: resumable,
+          message_count: msg_cnt,
+          updated_at: updated_ms,
+          already_imported: already,
+          settled: is_settled,
+          source_path: db_path,
+        }
+      }
+      thread_count.* += 1
     }
-    // Mark resumable for CLI providers that natively support resuming by session/conversation ID
-    resumable := sid.len > 0 && (mapped_prov == "claude" || mapped_prov == "codex" || mapped_prov == "antigravity")
-    ext_ref := strings.format("t3code:{}", tid)
-    already := has_imported_external_ref_db(eng, ext_ref, "")
-
-    title := normalize_text_snippet(raw_title, 72)
-    if title.len == 0 { title = "T3 Code Thread" }
-    pname := proj_title
-    if pname.len == 0 { pname = path_basename(cwd) }
-
-    threads[thread_count.*] = ImportThreadItem{
-      source: "t3code",
-      external_id: tid,
-      external_ref: ext_ref,
-      title: title,
-      cwd: cwd,
-      project_name: pname,
-      provider: mapped_prov,
-      model: model,
-      session_id: sid,
-      resumable: resumable,
-      message_count: msg_cnt,
-      updated_at: parse_iso_ms(updated_str),
-      already_imported: already,
-      settled: is_settled,
-      source_path: db_path,
-    }
-    thread_count.* += 1
   }
   sqlite.done(&stmt)
 
@@ -843,7 +868,7 @@ fn load_t3_thread_turns_with_db(
   out_session_id: *str,
   out_settled: *bool,
   out_settled_at: *i64,
-) []ImportedTurn!io.IoErr in region {
+) []ImportedTurn!io.IoErr in region out {
   // Try T3 Code v2 orchestration_v2_projection_threads first, then fall back to legacy v1 projection_threads.
   found_v2 := false
   raw_title: str = ""
@@ -1012,57 +1037,65 @@ fn load_t3_thread_turns_with_db(
   cur_t3_run_id: str = ""
 
   for sqlite.next(&q_stmt) catch false {
-    role := sq_text(&q_stmt, 0)
-    raw_txt := sq_text(&q_stmt, 1)
-    ts := parse_iso_ms(sq_text(&q_stmt, 2))
-    att_json := sq_text(&q_stmt, 3)
-    msg_run_id := sq_text(&q_stmt, 4)
-    txt := strip_leading_wrapper_blocks(raw_txt)
-    att_markers: str = ""
-    if role == "user" {
-      txt = strip_t3_context_images(txt)
-      att_markers = extract_t3_attachment_markers(home, att_json)
-    }
-    if txt.len == 0 && att_markers.len == 0 { continue }
+    region scratch {
+      role := sq_text(&q_stmt, 0)
+      raw_txt := sq_text(&q_stmt, 1)
+      ts := parse_iso_ms(sq_text(&q_stmt, 2))
+      att_json := sq_text(&q_stmt, 3)
+      msg_run_id := sq_text(&q_stmt, 4)
+      txt := strip_leading_wrapper_blocks(raw_txt)
+      att_markers: str = ""
+      if role == "user" {
+        txt = strip_t3_context_images(txt)
+        att_markers = extract_t3_attachment_markers(home, att_json)
+      }
+      if txt.len == 0 && att_markers.len == 0 { continue }
 
-    if role == "user" {
-      // T3 Code provider-native subagents write both a prompt message and a step:0:user
-      // transcript message with identical text; skip consecutive duplicate user prompts.
-      if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && txt == strings.text(&cur_user) {
-        if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
-        if ts > cur_finished { cur_finished = ts }
-        continue
-      }
-      if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
-        turns[t_cnt] = ImportedTurn{
-          user_text: strings.text(&cur_user),
-          assistant_text: strings.text(&cur_asst),
-          provider: mapped_prov,
-          model: model,
-          started_at: cur_started,
-          finished_at: cur_finished,
-          t3_run_id: cur_t3_run_id,
-          is_running: false,
+      if role == "user" {
+        // T3 Code provider-native subagents write both a prompt message and a step:0:user
+        // transcript message with identical text; skip consecutive duplicate user prompts.
+        if strings.len(&cur_user) > 0 && strings.len(&cur_asst) == 0 && att_markers.len == 0 && txt == strings.text(&cur_user) {
+          if msg_run_id.len > 0 { in out { cur_t3_run_id = #clone(msg_run_id) } }
+          if ts > cur_finished { cur_finished = ts }
+          continue
         }
-        t_cnt += 1
-        cur_user = strings.make_builder(256)
-        cur_asst = strings.make_builder(256)
-        cur_started = 0
-        cur_finished = 0
-        cur_t3_run_id = ""
+        if (strings.len(&cur_user) > 0 || strings.len(&cur_asst) > 0) && t_cnt < turns.len {
+          turns[t_cnt] = ImportedTurn{
+            user_text: strings.text(&cur_user),
+            assistant_text: strings.text(&cur_asst),
+            provider: mapped_prov,
+            model: model,
+            started_at: cur_started,
+            finished_at: cur_finished,
+            t3_run_id: cur_t3_run_id,
+            is_running: false,
+          }
+          t_cnt += 1
+          in out {
+            cur_user = strings.make_builder(256)
+            cur_asst = strings.make_builder(256)
+          }
+          cur_started = 0
+          cur_finished = 0
+          cur_t3_run_id = ""
+        }
+        in out {
+          if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
+          if att_markers.len > 0 { strings.push(&cur_user, att_markers) }
+          if txt.len > 0 { strings.push(&cur_user, txt) }
+          if msg_run_id.len > 0 { cur_t3_run_id = #clone(msg_run_id) }
+        }
+        if cur_started == 0 { cur_started = ts }
+        cur_finished = ts
+      } else if role == "assistant" {
+        in out {
+          if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
+          strings.push(&cur_asst, txt)
+          if msg_run_id.len > 0 { cur_t3_run_id = #clone(msg_run_id) }
+        }
+        if cur_started == 0 { cur_started = ts }
+        cur_finished = ts
       }
-      if strings.len(&cur_user) > 0 { strings.push(&cur_user, "\n\n") }
-      if att_markers.len > 0 { strings.push(&cur_user, att_markers) }
-      if txt.len > 0 { strings.push(&cur_user, txt) }
-      if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
-      if cur_started == 0 { cur_started = ts }
-      cur_finished = ts
-    } else if role == "assistant" {
-      if strings.len(&cur_asst) > 0 { strings.push(&cur_asst, "\n\n") }
-      strings.push(&cur_asst, txt)
-      if msg_run_id.len > 0 { cur_t3_run_id = msg_run_id }
-      if cur_started == 0 { cur_started = ts }
-      cur_finished = ts
     }
   }
   sqlite.done(&q_stmt)
@@ -1250,7 +1283,7 @@ fn load_t3_activities_with_db(
   thread_id: str,
   duet_run_id: str,
   turns: []ImportedTurn,
-) []EventRecord in region {
+) []EventRecord in region out_reg {
   empty: []EventRecord
   if turns.len == 0 { return empty }
   prep_ok := true
@@ -1292,173 +1325,179 @@ fn load_t3_activities_with_db(
   cnt: usize = 0
   earliest_turn_ts := turns[0].started_at
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
-    item_rid := sq_text(&stmt, 0)
-    item_type := sq_text(&stmt, 1)
-    item_status := sq_text(&stmt, 2)
-    ts := parse_iso_ms(sq_text(&stmt, 3))
-    p_text := strings.trim(sq_text(&stmt, 4))
-    p_title := strings.trim(sq_text(&stmt, 5))
-    p_input := strings.trim(sq_text(&stmt, 6))
-    p_tool := strings.trim(sq_text(&stmt, 7))
-    p_output := strings.trim(sq_text(&stmt, 8))
-    p_steps := strings.trim(sq_text(&stmt, 9))
-    p_query := strings.trim(sq_text(&stmt, 10))
-    p_path := strings.trim(sq_text(&stmt, 11))
+    region scratch {
+      item_rid := sq_text(&stmt, 0)
+      item_type := sq_text(&stmt, 1)
+      item_status := sq_text(&stmt, 2)
+      ts := parse_iso_ms(sq_text(&stmt, 3))
+      p_text := strings.trim(sq_text(&stmt, 4))
+      p_title := strings.trim(sq_text(&stmt, 5))
+      p_input := strings.trim(sq_text(&stmt, 6))
+      p_tool := strings.trim(sq_text(&stmt, 7))
+      p_output := strings.trim(sq_text(&stmt, 8))
+      p_steps := strings.trim(sq_text(&stmt, 9))
+      p_query := strings.trim(sq_text(&stmt, 10))
+      p_path := strings.trim(sq_text(&stmt, 11))
 
-    // Match item's T3 run_id to one of our imported turns; if a turn spanned multiple
-    // T3 runs (continuation/wakeup/subagent resume) or run_id is empty, fall back to
-    // timestamp window matching while skipping items older than the loaded turn window.
-    matched_idx: i64 = -1
-    if item_rid.len > 0 {
-      j := turns.len
-      for j > 0 {
-        j -= 1
-        if turns[j].t3_run_id == item_rid {
-          matched_idx = #cast(i64, j)
-          break
+      // Match item's T3 run_id to one of our imported turns; if a turn spanned multiple
+      // T3 runs (continuation/wakeup/subagent resume) or run_id is empty, fall back to
+      // timestamp window matching while skipping items older than the loaded turn window.
+      matched_idx: i64 = -1
+      if item_rid.len > 0 {
+        j := turns.len
+        for j > 0 {
+          j -= 1
+          if turns[j].t3_run_id == item_rid {
+            matched_idx = #cast(i64, j)
+            break
+          }
         }
       }
-    }
-    if matched_idx < 0 && turns.len > 0 {
-      if earliest_turn_ts > 0 && ts > 0 && ts + 5000 < earliest_turn_ts { continue }
-      matched_idx = 0
-      j := turns.len
-      for j > 0 {
-        j -= 1
-        if turns[j].started_at == 0 || ts == 0 || turns[j].started_at <= ts + 2000 {
-          matched_idx = #cast(i64, j)
-          break
+      if matched_idx < 0 && turns.len > 0 {
+        if earliest_turn_ts > 0 && ts > 0 && ts + 5000 < earliest_turn_ts { continue }
+        matched_idx = 0
+        j := turns.len
+        for j > 0 {
+          j -= 1
+          if turns[j].started_at == 0 || ts == 0 || turns[j].started_at <= ts + 2000 {
+            matched_idx = #cast(i64, j)
+            break
+          }
         }
       }
-    }
-    if matched_idx < 0 { continue }
+      if matched_idx < 0 { continue }
 
-    kind: str = "tool"
-    ev_text: str = ""
-    if item_type == "reasoning" {
-      kind = "thought"
-      ev_text = truncate_utf8_bytes(p_text, 2400)
-    } else if item_type == "command_execution" {
-      kind = "command"
-      if p_input.len > 0 {
-        ev_text = p_input
-      } else if p_title.len > 0 {
-        ev_text = p_title
-      } else {
-        ev_text = "Ran command"
-      }
-      ev_text = truncate_utf8_bytes(ev_text, 260)
-      // If a command (e.g. `gh pr create`) printed a GitHub PR URL, also pin a pr_linked event to this exact turn
-      if cnt + 1 < out.len && strings.contains(p_output, "github.com/") && strings.contains(p_output, "/pull/") {
+      kind: str = "tool"
+      ev_text: str = ""
+      if item_type == "reasoning" {
+        kind = "thought"
+        ev_text = truncate_utf8_bytes(p_text, 2400)
+      } else if item_type == "command_execution" {
+        kind = "command"
+        if p_input.len > 0 {
+          ev_text = p_input
+        } else if p_title.len > 0 {
+          ev_text = p_title
+        } else {
+          ev_text = "Ran command"
+        }
+        ev_text = truncate_utf8_bytes(ev_text, 260)
+        // If a command (e.g. `gh pr create`) printed a GitHub PR URL, also pin a pr_linked event to this exact turn
+        if cnt + 1 < out.len && strings.contains(p_output, "github.com/") && strings.contains(p_output, "/pull/") {
+          pr_u := extract_first_github_pr_url(p_output)
+          if pr_u.len > 0 {
+            step_id_cmd := imported_turn_step_id(turns, #cast(usize, matched_idx))
+            in out_reg {
+              out[cnt] = EventRecord{
+                run_id: duet_run_id,
+                step_id: #clone(step_id_cmd),
+                kind: "pr_linked",
+                text: #clone(pr_u),
+                ts: ts,
+              }
+            }
+            cnt += 1
+          }
+        }
+      } else if item_type == "dynamic_tool" &&
+        (strings.contains(p_tool, "link_pull_request") || strings.contains(p_tool, "pull_request_create")) &&
+        (strings.contains(p_output, "/pull/") || strings.contains(p_input, "/pull/")) {
         pr_u := extract_first_github_pr_url(p_output)
+        if pr_u.len == 0 { pr_u = extract_first_github_pr_url(p_input) }
         if pr_u.len > 0 {
-          step_id_cmd := imported_turn_step_id(turns, #cast(usize, matched_idx))
-          out[cnt] = EventRecord{
-            run_id: duet_run_id,
-            step_id: step_id_cmd,
-            kind: "pr_linked",
-            text: pr_u,
-            ts: ts,
-          }
-          cnt += 1
+          kind = "pr_linked"
+          ev_text = pr_u
+        } else {
+          kind = "tool"
+          ev_text = p_tool
         }
-      }
-    } else if item_type == "dynamic_tool" &&
-      (strings.contains(p_tool, "link_pull_request") || strings.contains(p_tool, "pull_request_create")) &&
-      (strings.contains(p_output, "/pull/") || strings.contains(p_input, "/pull/")) {
-      pr_u := extract_first_github_pr_url(p_output)
-      if pr_u.len == 0 { pr_u = extract_first_github_pr_url(p_input) }
-      if pr_u.len > 0 {
-        kind = "pr_linked"
-        ev_text = pr_u
-      } else {
+      } else if item_type == "web_search" {
         kind = "tool"
-        ev_text = p_tool
-      }
-    } else if item_type == "web_search" {
-      kind = "tool"
-      if p_query.len > 0 {
-        ev_text = strings.format("Search: {}", truncate_utf8_bytes(p_query, 200))
-      } else if p_input.len > 0 {
-        ev_text = strings.format("Search: {}", truncate_utf8_bytes(p_input, 200))
-      } else if p_title.len > 0 {
-        ev_text = truncate_utf8_bytes(p_title, 220)
-      } else {
-        ev_text = "Web search"
-      }
-    } else if item_type == "file_change" {
-      kind = "tool"
-      if p_path.len > 0 {
-        ev_text = strings.format("Edit {}", truncate_utf8_bytes(p_path, 200))
-      } else if p_title.len > 0 {
-        ev_text = truncate_utf8_bytes(p_title, 220)
-      } else {
-        ev_text = "Changed files"
-      }
-    } else if item_type == "dynamic_tool" && strings.contains(p_tool, "html_render") && p_output.len > 0 {
-      // Import T3 Code html_render attachments into native Duet interactive HTML cards
-      out_val := json.parse(p_output) catch nil
-      hr := json.object_get(out_val, "htmlRender")
-      att_id := json_str(hr, "attachmentId")
-      hr_title := json_str(hr, "title")
-      if hr_title.len == 0 { hr_title = "Interactive HTML" }
-      hr_h: i64 = 480
-      hv := json.object_get(hr, "height")
-      if hv != nil && hv.text.len > 0 {
-        hr_h = parse.value<i64>(hv.text) catch 480
-      }
-      if hr_h < 120 { hr_h = 480 }
-      if hr_h > 2000 { hr_h = 2000 }
-      if att_id.len > 0 && home.len > 0 {
-        src_html := strings.format("{}/.t3/userdata/attachments/{}.html", home, att_id)
-        if fs.exists(src_html) {
-          safe_id := sanitize_upload_name(att_id)
-          dest_name := strings.format("t3_{}.html", safe_id)
-          copied := copy_local_image_to_uploads(src_html, dest_name)
-          if copied.len > 0 {
-            kind = "html_render"
-            ev_text = strings.format(
-              `{{"id":{},"title":{},"url":{},"height":{}}}`,
-              marshal_json_str(safe_id, `""`),
-              marshal_json_str(hr_title, `"Interactive HTML"`),
-              marshal_json_str(strings.format("/api/uploads/{}", copied), `""`),
-              hr_h,
-            )
+        if p_query.len > 0 {
+          ev_text = strings.format("Search: {}", truncate_utf8_bytes(p_query, 200))
+        } else if p_input.len > 0 {
+          ev_text = strings.format("Search: {}", truncate_utf8_bytes(p_input, 200))
+        } else if p_title.len > 0 {
+          ev_text = truncate_utf8_bytes(p_title, 220)
+        } else {
+          ev_text = "Web search"
+        }
+      } else if item_type == "file_change" {
+        kind = "tool"
+        if p_path.len > 0 {
+          ev_text = strings.format("Edit {}", truncate_utf8_bytes(p_path, 200))
+        } else if p_title.len > 0 {
+          ev_text = truncate_utf8_bytes(p_title, 220)
+        } else {
+          ev_text = "Changed files"
+        }
+      } else if item_type == "dynamic_tool" && strings.contains(p_tool, "html_render") && p_output.len > 0 {
+        // Import T3 Code html_render attachments into native Duet interactive HTML cards
+        out_val := json.parse(p_output) catch nil
+        hr := json.object_get(out_val, "htmlRender")
+        att_id := json_str(hr, "attachmentId")
+        hr_title := json_str(hr, "title")
+        if hr_title.len == 0 { hr_title = "Interactive HTML" }
+        hr_h: i64 = 480
+        hv := json.object_get(hr, "height")
+        if hv != nil && hv.text.len > 0 {
+          hr_h = parse.value<i64>(hv.text) catch 480
+        }
+        if hr_h < 120 { hr_h = 480 }
+        if hr_h > 2000 { hr_h = 2000 }
+        if att_id.len > 0 && home.len > 0 {
+          src_html := strings.format("{}/.t3/userdata/attachments/{}.html", home, att_id)
+          if fs.exists(src_html) {
+            safe_id := sanitize_upload_name(att_id)
+            dest_name := strings.format("t3_{}.html", safe_id)
+            copied := copy_local_image_to_uploads(src_html, dest_name)
+            if copied.len > 0 {
+              kind = "html_render"
+              ev_text = strings.format(
+                `{{"id":{},"title":{},"url":{},"height":{}}}`,
+                marshal_json_str(safe_id, `""`),
+                marshal_json_str(hr_title, `"Interactive HTML"`),
+                marshal_json_str(strings.format("/api/uploads/{}", copied), `""`),
+                hr_h,
+              )
+            }
           }
         }
-      }
-      if ev_text.len == 0 {
-        kind = "tool"
-        ev_text = p_tool
-      }
-    } else if item_type == "todo_list" && p_steps.len > 2 {
-      kind = "tasks"
-      ev_text = p_steps
-    } else {
-      kind = "tool"
-      if p_title.len > 0 {
-        ev_text = p_title
-      } else if p_tool.len > 0 {
-        ev_text = p_tool
+        if ev_text.len == 0 {
+          kind = "tool"
+          ev_text = p_tool
+        }
+      } else if item_type == "todo_list" && p_steps.len > 2 {
+        kind = "tasks"
+        ev_text = p_steps
       } else {
-        ev_text = item_type
+        kind = "tool"
+        if p_title.len > 0 {
+          ev_text = p_title
+        } else if p_tool.len > 0 {
+          ev_text = p_tool
+        } else {
+          ev_text = item_type
+        }
+        if item_status == "running" && !strings.starts_with(ev_text, "Running") {
+          ev_text = strings.format("{}…", ev_text)
+        }
+        ev_text = truncate_utf8_bytes(ev_text, 240)
       }
-      if item_status == "running" && !strings.starts_with(ev_text, "Running") {
-        ev_text = strings.format("{}…", ev_text)
-      }
-      ev_text = truncate_utf8_bytes(ev_text, 240)
-    }
-    if ev_text.len == 0 { continue }
+      if ev_text.len == 0 { continue }
 
-    step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
-    out[cnt] = EventRecord{
-      run_id: duet_run_id,
-      step_id: step_id,
-      kind: kind,
-      text: ev_text,
-      ts: ts,
+      step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
+      in out_reg {
+        out[cnt] = EventRecord{
+          run_id: duet_run_id,
+          step_id: #clone(step_id),
+          kind: kind,
+          text: #clone(ev_text),
+          ts: ts,
+        }
+      }
+      cnt += 1
     }
-    cnt += 1
   }
   return out[..cnt]
 }
@@ -1469,7 +1508,7 @@ fn load_t3_prompts_with_db(
   duet_run_id: str,
   turns: []ImportedTurn,
   out_has_pending: *bool,
-) []RunPromptRecord in region {
+) []RunPromptRecord in region out_reg {
   out_has_pending.* = false
   empty: []RunPromptRecord
   if turns.len == 0 { return empty }
@@ -1517,113 +1556,117 @@ fn load_t3_prompts_with_db(
   out := #alloc([]RunPromptRecord, 32)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
-    item_id := sq_text(&stmt, 0)
-    item_rid := sq_text(&stmt, 1)
-    item_type := sq_text(&stmt, 2)
-    ti_st := sq_text(&stmt, 3)
-    created_ms := parse_iso_ms(sq_text(&stmt, 4))
-    completed_ms := parse_iso_ms(sq_text(&stmt, 5))
-    q_json := strings.trim(sq_text(&stmt, 6))
-    ti_ans := strings.trim(sq_text(&stmt, 7))
-    rr_st := sq_text(&stmt, 8)
-    rr_ans := strings.trim(sq_text(&stmt, 9))
-    raw_title := strings.trim(sq_text(&stmt, 10))
-    raw_label := strings.trim(sq_text(&stmt, 11))
-    raw_reason := strings.trim(sq_text(&stmt, 12))
+    region scratch {
+      item_id := sq_text(&stmt, 0)
+      item_rid := sq_text(&stmt, 1)
+      item_type := sq_text(&stmt, 2)
+      ti_st := sq_text(&stmt, 3)
+      created_ms := parse_iso_ms(sq_text(&stmt, 4))
+      completed_ms := parse_iso_ms(sq_text(&stmt, 5))
+      q_json := strings.trim(sq_text(&stmt, 6))
+      ti_ans := strings.trim(sq_text(&stmt, 7))
+      rr_st := sq_text(&stmt, 8)
+      rr_ans := strings.trim(sq_text(&stmt, 9))
+      raw_title := strings.trim(sq_text(&stmt, 10))
+      raw_label := strings.trim(sq_text(&stmt, 11))
+      raw_reason := strings.trim(sq_text(&stmt, 12))
 
-    is_pending := rr_st == "pending" || ti_st == "waiting" || ti_st == "pending"
-    is_dismissed := rr_st == "cancelled" || rr_st == "rejected" || ti_st == "cancelled" || ti_st == "failed"
+      is_pending := rr_st == "pending" || ti_st == "waiting" || ti_st == "pending"
+      is_dismissed := rr_st == "cancelled" || rr_st == "rejected" || ti_st == "cancelled" || ti_st == "failed"
 
-    // Map strictly to the turn that issued this prompt.
-    // Only fall back to the latest turn for actively pending prompts so older historical
-    // answered prompts from pruned turns never pile up at the bottom of the thread.
-    matched_idx: i64 = -1
-    if item_rid.len > 0 {
-      j := turns.len
-      for j > 0 {
-        j -= 1
-        if turns[j].t3_run_id == item_rid {
-          matched_idx = #cast(i64, j)
-          break
-        }
-      }
-    }
-    if matched_idx < 0 && created_ms > 0 {
-      // Fallback timestamp match only if within the loaded turns' time range
-      first_ts := turns[0].started_at
-      if first_ts == 0 || created_ms >= first_ts {
+      // Map strictly to the turn that issued this prompt.
+      // Only fall back to the latest turn for actively pending prompts so older historical
+      // answered prompts from pruned turns never pile up at the bottom of the thread.
+      matched_idx: i64 = -1
+      if item_rid.len > 0 {
         j := turns.len
         for j > 0 {
           j -= 1
-          if turns[j].started_at > 0 && turns[j].started_at <= created_ms {
+          if turns[j].t3_run_id == item_rid {
             matched_idx = #cast(i64, j)
             break
           }
         }
       }
-    }
-    if matched_idx < 0 {
+      if matched_idx < 0 && created_ms > 0 {
+        // Fallback timestamp match only if within the loaded turns' time range
+        first_ts := turns[0].started_at
+        if first_ts == 0 || created_ms >= first_ts {
+          j := turns.len
+          for j > 0 {
+            j -= 1
+            if turns[j].started_at > 0 && turns[j].started_at <= created_ms {
+              matched_idx = #cast(i64, j)
+              break
+            }
+          }
+        }
+      }
+      if matched_idx < 0 {
+        if is_pending {
+          matched_idx = #cast(i64, turns.len - 1)
+        } else {
+          continue
+        }
+      }
+      step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
+      pid := strings.format("t3prm_{}", fnv1a64_hex(item_id))
+
+      status: str = "answered"
       if is_pending {
-        matched_idx = #cast(i64, turns.len - 1)
+        status = "pending"
+        out_has_pending.* = true
+      } else if is_dismissed {
+        status = "dismissed"
+      }
+
+      is_secret := item_type == "secret_request"
+      spec_json: str = ""
+      resp_json: str = ""
+      title := raw_title
+      desc: str = ""
+
+      if is_secret {
+        if title.len == 0 { title = raw_label }
+        if title.len == 0 { title = "Secret Input" }
+        desc = raw_reason
+        q_esc := marshal_json_str(title, `"Secret Input"`)
+        spec_json = strings.format(`{{"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{}}}]}}`, q_esc)
+        if status == "answered" {
+          resp_json = `{"redacted":true}`
+        }
       } else {
-        continue
+        if q_json.len == 0 || q_json[0] != '[' { continue }
+        if title.len == 0 { title = "Input requested" }
+        spec_json = strings.format(`{{"questions":{}}}`, q_json)
+        ans := rr_ans
+        if ans.len == 0 { ans = ti_ans }
+        if ans.len > 0 {
+          resp_json = strings.format(`{{"answers":{}}}`, ans)
+        }
       }
-    }
-    step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
-    pid := strings.format("t3prm_{}", fnv1a64_hex(item_id))
 
-    status: str = "answered"
-    if is_pending {
-      status = "pending"
-      out_has_pending.* = true
-    } else if is_dismissed {
-      status = "dismissed"
-    }
+      if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
+      ans_ts := completed_ms
+      if status == "pending" { ans_ts = 0 }
 
-    is_secret := item_type == "secret_request"
-    spec_json: str = ""
-    resp_json: str = ""
-    title := raw_title
-    desc: str = ""
-
-    if is_secret {
-      if title.len == 0 { title = raw_label }
-      if title.len == 0 { title = "Secret Input" }
-      desc = raw_reason
-      q_esc := marshal_json_str(title, `"Secret Input"`)
-      spec_json = strings.format(`{{"is_secret":true,"questions":[{{"id":"secret","type":"secret","question":{}}}]}}`, q_esc)
-      if status == "answered" {
-        resp_json = `{"redacted":true}`
+      in out_reg {
+        out[cnt] = RunPromptRecord{
+          id: #clone(pid),
+          run_id: duet_run_id,
+          step_id: #clone(step_id),
+          title: #clone(title),
+          description: #clone(desc),
+          spec_json: #clone(spec_json),
+          status: status,
+          response_json: #clone(resp_json),
+          is_secret: is_secret,
+          created_at: created_ms,
+          answered_at: ans_ts,
+        }
       }
-    } else {
-      if q_json.len == 0 || q_json[0] != '[' { continue }
-      if title.len == 0 { title = "Input requested" }
-      spec_json = strings.format(`{{"questions":{}}}`, q_json)
-      ans := rr_ans
-      if ans.len == 0 { ans = ti_ans }
-      if ans.len > 0 {
-        resp_json = strings.format(`{{"answers":{}}}`, ans)
-      }
+      cnt += 1
     }
-
-    if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
-    ans_ts := completed_ms
-    if status == "pending" { ans_ts = 0 }
-
-    out[cnt] = RunPromptRecord{
-      id: pid,
-      run_id: duet_run_id,
-      step_id: step_id,
-      title: title,
-      description: desc,
-      spec_json: spec_json,
-      status: status,
-      response_json: resp_json,
-      is_secret: is_secret,
-      created_at: created_ms,
-      answered_at: ans_ts,
-    }
-    cnt += 1
   }
   return out[..cnt]
 }
@@ -1775,7 +1818,7 @@ fn scan_claude_code(
   thread_count: *usize,
   mcps: []ImportMcpItem,
   mcp_count: *usize,
-) ImportSourceSummary in region {
+) ImportSourceSummary in region out {
   home := home_dir()
   if home.len == 0 {
     return ImportSourceSummary{ id: "claude", label: "Claude Code", detected: false }
@@ -1829,30 +1872,51 @@ fn scan_claude_code(
     pdirs := fs.list(projects_dir) catch empty_entries
     for pdir in pdirs {
       if pdir.kind != .Directory { continue }
-      sub := strings.format("{}/{}", projects_dir, pdir.name)
-      files := fs.list(sub) catch empty_entries
-      for f in files {
-        if f.kind != .File || !strings.ends_with(f.name, ".jsonl") { continue }
-        if strings.starts_with(f.name, "agent-") { continue }
-        full := strings.format("{}/{}", sub, f.name)
-        meta := inspect_claude_jsonl_meta(full)
-        if !meta.valid { continue }
-        if meta.cwd.len > 0 {
-          push_import_project(projects, proj_count, "claude", "", meta.cwd)
-        }
-        if col_cnt < collected.len {
-          collected[col_cnt] = meta
-          col_cnt += 1
-        } else {
-          // Replace oldest entry if this one is newer
-          oldest_idx: usize = 0
-          for i in 1..col_cnt {
-            if collected[i].updated_at < collected[oldest_idx].updated_at {
-              oldest_idx = i
+      region dir_scratch {
+        sub := strings.format("{}/{}", projects_dir, pdir.name)
+        files := fs.list(sub) catch empty_entries
+        for f in files {
+          if f.kind != .File || !strings.ends_with(f.name, ".jsonl") { continue }
+          if strings.starts_with(f.name, "agent-") { continue }
+          region scratch {
+            full := strings.format("{}/{}", sub, f.name)
+            meta := inspect_claude_jsonl_meta(full)
+            if !meta.valid { continue }
+            if meta.cwd.len > 0 {
+              in out {
+                push_import_project(projects, proj_count, "claude", "", meta.cwd)
+              }
             }
-          }
-          if meta.updated_at > collected[oldest_idx].updated_at {
-            collected[oldest_idx] = meta
+            keep_idx: isize = -1
+            if col_cnt < collected.len {
+              keep_idx = #cast(isize, col_cnt)
+              col_cnt += 1
+            } else {
+              // Replace oldest entry if this one is newer
+              oldest_idx: usize = 0
+              for i in 1..col_cnt {
+                if collected[i].updated_at < collected[oldest_idx].updated_at {
+                  oldest_idx = i
+                }
+              }
+              if meta.updated_at > collected[oldest_idx].updated_at {
+                keep_idx = #cast(isize, oldest_idx)
+              }
+            }
+            if keep_idx >= 0 {
+              in out {
+                collected[#cast(usize, keep_idx)] = ClaudeSessionMeta{
+                  valid: meta.valid,
+                  session_id: #clone(meta.session_id),
+                  cwd: #clone(meta.cwd),
+                  title: #clone(meta.title),
+                  model: #clone(meta.model),
+                  message_count: meta.message_count,
+                  updated_at: meta.updated_at,
+                  file_path: #clone(meta.file_path),
+                }
+              }
+            }
           }
         }
       }
@@ -2173,7 +2237,7 @@ fn scan_codex(
   thread_count: *usize,
   mcps: []ImportMcpItem,
   mcp_count: *usize,
-) ImportSourceSummary in region {
+) ImportSourceSummary in region out {
   home := home_dir()
   if home.len == 0 { return ImportSourceSummary{ id: "codex", label: "Codex", detected: false } }
   codex_dir := strings.format("{}/.codex", home)
@@ -2219,36 +2283,44 @@ fn scan_codex(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt) catch {}
         for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-          tid := sq_text(&stmt, 0)
-          raw_title := sq_text(&stmt, 1)
-          cwd := sq_text(&stmt, 2)
-          rollout := sq_text(&stmt, 3)
-          upd := sqlite.integer(&stmt, 4)
-          if upd > 0 && upd < 100000000000 { upd = upd * 1000 }
-          if cwd.len > 0 {
-            push_import_project(projects, proj_count, "codex", "", cwd)
+          region scratch {
+            tid := sq_text(&stmt, 0)
+            raw_title := sq_text(&stmt, 1)
+            cwd := sq_text(&stmt, 2)
+            rollout := sq_text(&stmt, 3)
+            upd := sqlite.integer(&stmt, 4)
+            if upd > 0 && upd < 100000000000 { upd = upd * 1000 }
+            if cwd.len > 0 {
+              in out {
+                push_import_project(projects, proj_count, "codex", "", cwd)
+              }
+            }
+            title := normalize_text_snippet(raw_title, 72)
+            if title.len == 0 { title = "Codex Thread" }
+            ext_ref := strings.format("codex:{}", tid)
+            already := has_imported_external_ref_db(eng, ext_ref, tid)
+            in out {
+              tid_c := #clone(tid)
+              cwd_c := #clone(cwd)
+              threads[thread_count.*] = ImportThreadItem{
+                source: "codex",
+                external_id: tid_c,
+                external_ref: #clone(ext_ref),
+                title: #clone(title),
+                cwd: cwd_c,
+                project_name: path_basename(cwd_c),
+                provider: "codex",
+                model: "",
+                session_id: tid_c,
+                resumable: true,
+                message_count: 1,
+                updated_at: upd,
+                already_imported: already,
+                source_path: #clone(rollout),
+              }
+            }
+            thread_count.* += 1
           }
-          title := normalize_text_snippet(raw_title, 72)
-          if title.len == 0 { title = "Codex Thread" }
-          ext_ref := strings.format("codex:{}", tid)
-          already := has_imported_external_ref_db(eng, ext_ref, tid)
-          threads[thread_count.*] = ImportThreadItem{
-            source: "codex",
-            external_id: tid,
-            external_ref: ext_ref,
-            title: title,
-            cwd: cwd,
-            project_name: path_basename(cwd),
-            provider: "codex",
-            model: "",
-            session_id: tid,
-            resumable: true,
-            message_count: 1,
-            updated_at: upd,
-            already_imported: already,
-            source_path: rollout,
-          }
-          thread_count.* += 1
         }
         sqlite.done(&stmt)
       }
@@ -2474,7 +2546,7 @@ fn scan_opencode(
   thread_count: *usize,
   mcps: []ImportMcpItem,
   mcp_count: *usize,
-) ImportSourceSummary in region {
+) ImportSourceSummary in region out {
   home := home_dir()
   if home.len == 0 {
     return ImportSourceSummary{ id: "opencode", label: "OpenCode", detected: false }
@@ -2551,37 +2623,43 @@ fn scan_opencode(
         defer sqlite.finalize(&stmt)
         sqlite.query(&stmt) catch {}
         for (sqlite.next(&stmt) catch false) && thread_count.* < threads.len {
-          sid := sq_text(&stmt, 0)
-          raw_title := sq_text(&stmt, 1)
-          dir := sq_text(&stmt, 2)
-          model := sq_text(&stmt, 3)
-          upd := sqlite.integer(&stmt, 4)
-          msg_cnt := sqlite.integer(&stmt, 5)
-          t_arch := sqlite.integer(&stmt, 6)
-          if msg_cnt <= 0 { continue }
+          region scratch {
+            sid := sq_text(&stmt, 0)
+            raw_title := sq_text(&stmt, 1)
+            dir := sq_text(&stmt, 2)
+            model := sq_text(&stmt, 3)
+            upd := sqlite.integer(&stmt, 4)
+            msg_cnt := sqlite.integer(&stmt, 5)
+            t_arch := sqlite.integer(&stmt, 6)
+            if msg_cnt <= 0 { continue }
 
-          title := normalize_text_snippet(raw_title, 72)
-          if title.len == 0 { title = "OpenCode Session" }
-          ext_ref := strings.format("opencode:{}", sid)
-          already := has_imported_external_ref_db(eng, ext_ref, "")
-          threads[thread_count.*] = ImportThreadItem{
-            source: "opencode",
-            external_id: sid,
-            external_ref: ext_ref,
-            title: title,
-            cwd: dir,
-            project_name: path_basename(dir),
-            provider: map_external_provider(eng, "", model),
-            model: model,
-            session_id: "",
-            resumable: false,
-            message_count: msg_cnt,
-            updated_at: upd,
-            already_imported: already,
-            settled: t_arch > 0,
-            source_path: db_path,
+            title := normalize_text_snippet(raw_title, 72)
+            if title.len == 0 { title = "OpenCode Session" }
+            ext_ref := strings.format("opencode:{}", sid)
+            already := has_imported_external_ref_db(eng, ext_ref, "")
+            prov := map_external_provider(eng, "", model)
+            in out {
+              dir_c := #clone(dir)
+              threads[thread_count.*] = ImportThreadItem{
+                source: "opencode",
+                external_id: #clone(sid),
+                external_ref: #clone(ext_ref),
+                title: #clone(title),
+                cwd: dir_c,
+                project_name: path_basename(dir_c),
+                provider: #clone(prov),
+                model: #clone(model),
+                session_id: "",
+                resumable: false,
+                message_count: msg_cnt,
+                updated_at: upd,
+                already_imported: already,
+                settled: t_arch > 0,
+                source_path: db_path,
+              }
+            }
+            thread_count.* += 1
           }
-          thread_count.* += 1
         }
         sqlite.done(&stmt)
       }
@@ -3826,23 +3904,35 @@ fn sync_t3_subagents_for_parent(
     if !q_ok { return false }
     defer sqlite.done(&stmt)
     for (sqlite.next(&stmt) catch false) && cnt < list.len {
-      raw_title := sq_text(&stmt, 1)
-      t := normalize_text_snippet(raw_title, 72)
-      if t.len == 0 { t = "Subagent" }
-      run_st := sq_text(&stmt, 6)
-      node_st := sq_text(&stmt, 7)
-      list[cnt] = T3SubagentMeta{
-        thread_id: sq_text(&stmt, 0),
-        title: t,
-        provider: sq_text(&stmt, 2),
-        model: sq_text(&stmt, 3),
-        created_ms: parse_iso_ms(sq_text(&stmt, 4)),
-        updated_ms: parse_iso_ms(sq_text(&stmt, 5)),
-        status: map_t3_subagent_status(run_st, node_st),
-        started_ms: parse_iso_ms(sq_text(&stmt, 8)),
-        completed_ms: parse_iso_ms(sq_text(&stmt, 9)),
+      region scratch {
+        raw_title := sq_text(&stmt, 1)
+        t := normalize_text_snippet(raw_title, 72)
+        if t.len == 0 { t = "Subagent" }
+        run_st := sq_text(&stmt, 6)
+        node_st := sq_text(&stmt, 7)
+        tid := sq_text(&stmt, 0)
+        prov := sq_text(&stmt, 2)
+        mdl := sq_text(&stmt, 3)
+        created_ms := parse_iso_ms(sq_text(&stmt, 4))
+        updated_ms := parse_iso_ms(sq_text(&stmt, 5))
+        st := map_t3_subagent_status(run_st, node_st)
+        started_ms := parse_iso_ms(sq_text(&stmt, 8))
+        completed_ms := parse_iso_ms(sq_text(&stmt, 9))
+        in out {
+          list[cnt] = T3SubagentMeta{
+            thread_id: #clone(tid),
+            title: #clone(t),
+            provider: #clone(prov),
+            model: #clone(mdl),
+            created_ms: created_ms,
+            updated_ms: updated_ms,
+            status: st,
+            started_ms: started_ms,
+            completed_ms: completed_ms,
+          }
+        }
+        cnt += 1
       }
-      cnt += 1
     }
   }
   if cnt == 0 { return false }

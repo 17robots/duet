@@ -997,9 +997,13 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     for w in ws_list {
       if w.workspace == "home" || w.cwd.len == 0 || w.cwd == "." { continue }
       if seen_cnt >= 4 || total >= 36 { break }
-      git_dir := strings.format("{}/.git", trim_trailing_slash(w.cwd))
-      jj_dir := strings.format("{}/.jj", trim_trailing_slash(w.cwd))
-      if !fs.exists(git_dir) && !fs.exists(jj_dir) { continue }
+      is_repo := false
+      region scratch {
+        git_dir := strings.format("{}/.git", trim_trailing_slash(w.cwd))
+        jj_dir := strings.format("{}/.jj", trim_trailing_slash(w.cwd))
+        is_repo = fs.exists(git_dir) || fs.exists(jj_dir)
+      }
+      if !is_repo { continue }
       dup := false
       for j in 0..seen_cnt {
         if seen_dirs[j] == w.cwd {
@@ -1088,7 +1092,7 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
 }
 
 fn api_race_scorecard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
+  region out_reg {
     req := json.unmarshal_bytes<RaceScorecardRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON body")
       return
@@ -1096,53 +1100,57 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
     out := #alloc([]RaceEntryResult, req.run_ids.len)
     cnt: usize = 0
     for rid in req.run_ids {
-      run := get_run(app.eng, rid) catch { continue }
-      steps := get_run_steps(app.eng, rid)
-      prov: str = ""
-      mod: str = ""
-      if steps.len > 0 {
-        prov = steps[0].provider
-        mod = steps[0].model
+      region scratch {
+        run := get_run(app.eng, rid) catch { continue }
+        steps := get_run_steps(app.eng, rid)
+        prov: str = ""
+        mod: str = ""
+        if steps.len > 0 {
+          prov = steps[0].provider
+          mod = steps[0].model
+        }
+        dir := run.worktree_path
+        if dir.len == 0 { dir = run.cwd }
+        ds := get_git_diffstat(dir)
+        v_ran := false
+        v_ok := false
+        v_ms: i64 = 0
+        v_out: str = ""
+        if req.run_verify && dir.len > 0 {
+          vres := run_project_verify(&ProjectVerifyRequest{ cwd: dir, command: req.command })
+          v_ran = true
+          v_ok = vres.ok
+          v_ms = vres.duration_ms
+          v_out = vres.output
+          if v_out.len > 600 { v_out = v_out[v_out.len - 600..] }
+        }
+        dur: i64 = 0
+        if run.finished_at > run.created_at {
+          dur = run.finished_at - run.created_at
+        } else if run.created_at > 0 {
+          dur = unix_ms() - run.created_at
+        }
+        in out_reg {
+          out[cnt] = RaceEntryResult{
+            run_id: #clone(run.id),
+            provider: #clone(prov),
+            model: #clone(mod),
+            status: #clone(run.status),
+            worktree_branch: #clone(run.worktree_branch),
+            worktree_path: #clone(run.worktree_path),
+            additions: #cast(i64, ds.insertions),
+            deletions: #cast(i64, ds.deletions),
+            files_changed: #cast(i64, ds.files),
+            verify_ran: v_ran,
+            verify_ok: v_ok,
+            verify_ms: v_ms,
+            verify_output: #clone(v_out),
+            duration_ms: dur,
+            cost_micros: run.cost_micros,
+          }
+        }
+        cnt += 1
       }
-      dir := run.worktree_path
-      if dir.len == 0 { dir = run.cwd }
-      ds := get_git_diffstat(dir)
-      v_ran := false
-      v_ok := false
-      v_ms: i64 = 0
-      v_out: str = ""
-      if req.run_verify && dir.len > 0 {
-        vres := run_project_verify(&ProjectVerifyRequest{ cwd: dir, command: req.command })
-        v_ran = true
-        v_ok = vres.ok
-        v_ms = vres.duration_ms
-        v_out = vres.output
-        if v_out.len > 600 { v_out = v_out[v_out.len - 600..] }
-      }
-      dur: i64 = 0
-      if run.finished_at > run.created_at {
-        dur = run.finished_at - run.created_at
-      } else if run.created_at > 0 {
-        dur = unix_ms() - run.created_at
-      }
-      out[cnt] = RaceEntryResult{
-        run_id: run.id,
-        provider: prov,
-        model: mod,
-        status: run.status,
-        worktree_branch: run.worktree_branch,
-        worktree_path: run.worktree_path,
-        additions: #cast(i64, ds.insertions),
-        deletions: #cast(i64, ds.deletions),
-        files_changed: #cast(i64, ds.files),
-        verify_ran: v_ran,
-        verify_ok: v_ok,
-        verify_ms: v_ms,
-        verify_output: v_out,
-        duration_ms: dur,
-        cost_micros: run.cost_micros,
-      }
-      cnt += 1
     }
     try send_json_value<RaceScorecardResponse>(response, 200, RaceScorecardResponse{ entries: out[..cnt] })
   }
@@ -2591,7 +2599,7 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
 }
 
 fn api_permissions_audit_get(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
-  region {
+  region out_reg {
     raw := fs.read_text(".duet/approval-audit.jsonl") catch ""
     // Count lines and parse newest-first (up to 60 entries)
     parsed_buf: [64]ApprovalAuditEntry
@@ -2635,32 +2643,36 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
       if !strings.starts_with(de.name, "duet-allow-") || !strings.ends_with(de.name, ".txt") { continue }
       rid := de.name[11..de.name.len - 4]
       if rid.len == 0 { continue }
-      fpath := strings.format("/tmp/{}", de.name)
-      fraw := fs.read_text(fpath) catch ""
-      t_buf: [24]str
-      t_cnt: usize = 0
-      tp: usize = 0
-      for tp < fraw.len && t_cnt < t_buf.len {
-        tnl := strings.find_byte(fraw[tp..], '\n') catch (fraw.len - tp)
-        tok := strings.trim(fraw[tp..tp + tnl])
-        if tok.len > 0 {
-          dup := false
-          for j in 0..t_cnt {
-            if t_buf[j] == tok { dup = true }
+      region scratch {
+        fpath := strings.format("/tmp/{}", de.name)
+        fraw := fs.read_text(fpath) catch ""
+        t_buf: [24]str
+        t_cnt: usize = 0
+        tp: usize = 0
+        for tp < fraw.len && t_cnt < t_buf.len {
+          tnl := strings.find_byte(fraw[tp..], '\n') catch (fraw.len - tp)
+          tok := strings.trim(fraw[tp..tp + tnl])
+          if tok.len > 0 {
+            dup := false
+            for j in 0..t_cnt {
+              if t_buf[j] == tok { dup = true }
+            }
+            if !dup {
+              t_buf[t_cnt] = tok
+              t_cnt += 1
+            }
           }
-          if !dup {
-            t_buf[t_cnt] = tok
-            t_cnt += 1
-          }
+          if tp + tnl >= fraw.len { break }
+          tp += tnl + 1
         }
-        if tp + tnl >= fraw.len { break }
-        tp += tnl + 1
-      }
-      if t_cnt > 0 {
-        tools := #alloc([]str, t_cnt)
-        for j in 0..t_cnt { tools[j] = t_buf[j] }
-        allow_buf[al_cnt] = ActiveThreadAllowlist{ run_id: rid, tools: tools }
-        al_cnt += 1
+        if t_cnt > 0 {
+          in out_reg {
+            tools := #alloc([]str, t_cnt)
+            for j in 0..t_cnt { tools[j] = #clone(t_buf[j]) }
+            allow_buf[al_cnt] = ActiveThreadAllowlist{ run_id: rid, tools: tools }
+          }
+          al_cnt += 1
+        }
       }
     }
     allowlists := #alloc([]ActiveThreadAllowlist, al_cnt)
@@ -2804,23 +2816,25 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, _app
         if b_count >= 64 { break }
         line := strings.trim(raw)
         if line.len == 0 { continue }
-        cols := strings.split(raw, "\t")
-        if cols.len < 2 { continue }
-        is_cur := strings.trim(cols[0]) == "*"
-        bname := strings.trim(cols[1])
-        if bname.len == 0 { continue }
-        up := ""
-        if cols.len >= 3 { up = strings.trim(cols[2]) }
-        subj := ""
-        if cols.len >= 4 { subj = strings.trim(cols[3]) }
-        if is_cur { cur_branch = bname }
-        b_list[b_count] = GitBranchInfo{
-          name: bname,
-          current: is_cur,
-          upstream: up,
-          subject: subj,
+        region scratch {
+          cols := strings.split(raw, "\t")
+          if cols.len < 2 { continue }
+          is_cur := strings.trim(cols[0]) == "*"
+          bname := strings.trim(cols[1])
+          if bname.len == 0 { continue }
+          up := ""
+          if cols.len >= 3 { up = strings.trim(cols[2]) }
+          subj := ""
+          if cols.len >= 4 { subj = strings.trim(cols[3]) }
+          if is_cur { cur_branch = bname }
+          b_list[b_count] = GitBranchInfo{
+            name: bname,
+            current: is_cur,
+            upstream: up,
+            subject: subj,
+          }
+          b_count += 1
         }
-        b_count += 1
       }
     }
     argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
@@ -3979,11 +3993,13 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         events := get_events_after(app.eng, cursor, 100)
         if events.len > 0 {
           for ev in events {
-            encoded := json.marshal<EventRecord>(ev) catch { continue }
-            id_text := strings.format_i64(ev.id)
-            frame := http.sse_event(frame_buf, "duet", id_text, encoded) catch { continue }
-            io.write(writer, frame) catch { return }
-            cursor = ev.id
+            region scratch {
+              encoded := json.marshal<EventRecord>(ev) catch { continue }
+              id_text := strings.format_i64(ev.id)
+              frame := http.sse_event(frame_buf, "duet", id_text, encoded) catch { continue }
+              io.write(writer, frame) catch { return }
+              cursor = ev.id
+            }
           }
           if once_mode { return }
           continue

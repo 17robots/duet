@@ -663,12 +663,12 @@ fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
 // Refresh provider detection cache (called on boot and periodically by the background scheduler).
 fn refresh_providers_cache(eng: *Engine) []ProviderStatus in region {
   fresh := detect_all_providers_uncached(eng)
+  encoded: str = json.marshal<[]ProviderStatus>(fresh) catch ""
   sync.lock(&eng.providers_lock)
-  #clear(&eng.providers_cache.mem)
-  in eng.providers_cache.mem {
-    encoded: str = json.marshal<[]ProviderStatus>(fresh) catch ""
-    if encoded.len > 0 {
-      eng.providers_cache.json = encoded
+  if encoded.len > 0 {
+    #clear(&eng.providers_cache.mem)
+    in eng.providers_cache.mem {
+      eng.providers_cache.json = #clone(encoded)
       eng.providers_cache_at = unix_ms()
     }
   }

@@ -233,11 +233,13 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   for strings.next_line(&num_lines) {
     line := num_lines.item
     if line.len == 0 { continue }
-    parts := strings.split(line, "\t")
-    if parts.len >= 3 {
-      files += 1
-      if parts[0] != "-" { ins += parse_u64_simple(parts[0]) }
-      if parts[1] != "-" { del += parse_u64_simple(parts[1]) }
+    region scratch {
+      parts := strings.split(line, "\t")
+      if parts.len >= 3 {
+        files += 1
+        if parts[0] != "-" { ins += parse_u64_simple(parts[0]) }
+        if parts[1] != "-" { del += parse_u64_simple(parts[1]) }
+      }
     }
   }
   return GitDiffStatResponse{
@@ -670,14 +672,16 @@ fn ensure_duet_git_exclude(git_b: str, repo_root: str) in region {
   fs.write_all(excl_path, next_body) catch {}
 }
 
-fn copy_worktree_env_files(repo_root: str, wt_path: str) in region {
+fn copy_worktree_env_files(repo_root: str, wt_path: str) {
   names: [3]str = [".env", ".env.local", ".env.development.local"]
   for name in names {
-    src := strings.format("{}/{}", repo_root, name)
-    dst := strings.format("{}/{}", wt_path, name)
-    if fs.exists(src) && !fs.exists(dst) {
-      raw := read_text_capped(src, 512 * KiB) catch { continue }
-      fs.write_all(dst, raw) catch {}
+    region scratch {
+      src := strings.format("{}/{}", repo_root, name)
+      dst := strings.format("{}/{}", wt_path, name)
+      if fs.exists(src) && !fs.exists(dst) {
+        raw := read_text_capped(src, 512 * KiB) catch { continue }
+        fs.write_all(dst, raw) catch {}
+      }
     }
   }
 }
@@ -1372,8 +1376,12 @@ fn inspect_project_context(raw_cwd: str) ProjectContextResponse in region {
   rules := #alloc([]str, 5)
   rcnt: usize = 0
   for name in candidates {
-    full := strings.format("{}/{}", cwd, name)
-    if fs.exists(full) {
+    exists := false
+    region scratch {
+      full := strings.format("{}/{}", cwd, name)
+      exists = fs.exists(full)
+    }
+    if exists {
       rules[rcnt] = name
       rcnt += 1
     }
@@ -2002,6 +2010,54 @@ fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionRespons
   }
 }
 
+fn parse_issue_labels(labels_v: *const json.Value, name_key: str) []str in region {
+  empty_lbls: []str
+  if !json.is_array(labels_v) { return empty_lbls }
+  ln := json.count(labels_v)
+  if ln == 0 { return empty_lbls }
+  lbuf := #alloc([]str, ln)
+  lc: usize = 0
+  for j in 0..ln {
+    lv := json.at(labels_v, j)
+    nm: str = ""
+    if name_key.len > 0 {
+      nm = json_str(lv, name_key)
+    } else if lv != nil {
+      nm = lv.text
+    }
+    if nm.len > 0 {
+      lbuf[lc] = nm
+      lc += 1
+    }
+  }
+  return lbuf[..lc]
+}
+
+fn clone_issue_summary(it: IssueSummary) IssueSummary in region {
+  empty_lbls: []str
+  lbls := empty_lbls
+  if it.labels.len > 0 {
+    lbuf := #alloc([]str, it.labels.len)
+    for j in 0..it.labels.len {
+      lbuf[j] = #clone(it.labels[j])
+    }
+    lbls = lbuf
+  }
+  return IssueSummary{
+    source: #clone(it.source),
+    key: #clone(it.key),
+    number: it.number,
+    title: #clone(it.title),
+    state: #clone(it.state),
+    author: #clone(it.author),
+    labels: lbls,
+    url: #clone(it.url),
+    updated_at: #clone(it.updated_at),
+    workspace: #clone(it.workspace),
+    dir: #clone(it.dir),
+  }
+}
+
 fn parse_github_issues_json(
   raw_json: str,
   workspace: str,
@@ -2026,25 +2082,6 @@ fn parse_github_issues_json(
     author_v := json.object_get(item, "author")
     author: str = ""
     if author_v != nil { author = json_str(author_v, "login") }
-    labels_v := json.object_get(item, "labels")
-    empty_lbls: []str
-    lbls := empty_lbls
-    if json.is_array(labels_v) {
-      ln := json.count(labels_v)
-      if ln > 0 {
-        lbuf := #alloc([]str, ln)
-        lc: usize = 0
-        for j in 0..ln {
-          lv := json.at(labels_v, j)
-          nm := json_str(lv, "name")
-          if nm.len > 0 {
-            lbuf[lc] = nm
-            lc += 1
-          }
-        }
-        lbls = lbuf[..lc]
-      }
-    }
     out[cnt] = IssueSummary{
       source: "github",
       key: strings.format("#{}", num),
@@ -2052,7 +2089,7 @@ fn parse_github_issues_json(
       title: title,
       state: json_str(item, "state"),
       author: author,
-      labels: lbls,
+      labels: parse_issue_labels(json.object_get(item, "labels"), "name"),
       url: json_str(item, "url"),
       updated_at: json_str(item, "updatedAt"),
       workspace: workspace,
@@ -2121,24 +2158,6 @@ fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in reg
     user_v := json.object_get(item, "user")
     author: str = ""
     if user_v != nil { author = json_str(user_v, "login") }
-    labels_v := json.object_get(item, "labels")
-    empty_lbls: []str
-    lbls := empty_lbls
-    if json.is_array(labels_v) {
-      ln := json.count(labels_v)
-      if ln > 0 {
-        lbuf := #alloc([]str, ln)
-        lc: usize = 0
-        for j in 0..ln {
-          nm := json_str(json.at(labels_v, j), "name")
-          if nm.len > 0 {
-            lbuf[lc] = nm
-            lc += 1
-          }
-        }
-        lbls = lbuf[..lc]
-      }
-    }
     out[cnt] = IssueSummary{
       source: "github",
       key: strings.format("#{}", num),
@@ -2146,7 +2165,7 @@ fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in reg
       title: title,
       state: json_str(item, "state"),
       author: author,
-      labels: lbls,
+      labels: parse_issue_labels(json.object_get(item, "labels"), "name"),
       url: json_str(item, "html_url"),
       updated_at: json_str(item, "updated_at"),
       workspace: repo,
@@ -2157,7 +2176,7 @@ fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in reg
   return out[..cnt]
 }
 
-fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region {
+fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region out {
   empty_items: []IssueSummary
   raw_repos := strings.trim(repos_csv)
   if raw_repos.len == 0 { return empty_items }
@@ -2172,37 +2191,41 @@ fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region 
       repo := strings.trim(raw_repos[start..i])
       start = i + 1
       if repo.len == 0 || !strings.contains(repo, "/") || total >= 20 { continue }
-      url := strings.format("https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
-      tok := strings.trim(token)
-      cap := CmdCaptured{}
-      if tok.len > 0 {
-        auth_h := strings.format("Authorization: Bearer {}", tok)
-        argv: [10]str = [
-          curl, "-sS", "--max-time", "8",
-          "-H", "Accept: application/vnd.github+json",
-          "-H", auth_h,
-          "-H", "User-Agent: duet",
-        ]
-        argv11: [11]str = [
-          argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
-          argv[6], argv[7], argv[8], argv[9], url,
-        ]
-        cap = run_lab_cmd(curl, argv11[..], ".") catch { break CmdCaptured{} }
-      } else {
-        argv9: [9]str = [
-          curl, "-sS", "--max-time", "8",
-          "-H", "Accept: application/vnd.github+json",
-          "-H", "User-Agent: duet",
-          url,
-        ]
-        cap = run_lab_cmd(curl, argv9[..], ".") catch { break CmdCaptured{} }
-      }
-      if cap.exit.code != 0 || cap.output.len == 0 { continue }
-      items := parse_github_rest_issues_json(cap.output, repo)
-      for it in items {
-        if total >= 20 { break }
-        buf[total] = it
-        total += 1
+      region scratch {
+        url := strings.format("https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
+        tok := strings.trim(token)
+        cap := CmdCaptured{}
+        if tok.len > 0 {
+          auth_h := strings.format("Authorization: Bearer {}", tok)
+          argv: [10]str = [
+            curl, "-sS", "--max-time", "8",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", auth_h,
+            "-H", "User-Agent: duet",
+          ]
+          argv11: [11]str = [
+            argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+            argv[6], argv[7], argv[8], argv[9], url,
+          ]
+          cap = run_lab_cmd(curl, argv11[..], ".") catch { break CmdCaptured{} }
+        } else {
+          argv9: [9]str = [
+            curl, "-sS", "--max-time", "8",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "User-Agent: duet",
+            url,
+          ]
+          cap = run_lab_cmd(curl, argv9[..], ".") catch { break CmdCaptured{} }
+        }
+        if cap.exit.code != 0 || cap.output.len == 0 { continue }
+        items := parse_github_rest_issues_json(cap.output, repo)
+        for it in items {
+          if total >= 20 { break }
+          in out {
+            buf[total] = clone_issue_summary(it)
+          }
+          total += 1
+        }
       }
     }
   }
@@ -2247,23 +2270,6 @@ fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
     if assignee_v != nil { author = json_str(assignee_v, "name") }
     labels_obj := json.object_get(nd, "labels")
     labels_nodes := json.object_get(labels_obj, "nodes")
-    empty_lbls: []str
-    lbls := empty_lbls
-    if json.is_array(labels_nodes) {
-      ln := json.count(labels_nodes)
-      if ln > 0 {
-        lbuf := #alloc([]str, ln)
-        lc: usize = 0
-        for j in 0..ln {
-          nm := json_str(json.at(labels_nodes, j), "name")
-          if nm.len > 0 {
-            lbuf[lc] = nm
-            lc += 1
-          }
-        }
-        lbls = lbuf[..lc]
-      }
-    }
     out[cnt] = IssueSummary{
       source: "linear",
       key: ident,
@@ -2271,7 +2277,7 @@ fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
       title: title,
       state: st_name,
       author: author,
-      labels: lbls,
+      labels: parse_issue_labels(labels_nodes, "name"),
       url: json_str(nd, "url"),
       updated_at: json_str(nd, "updatedAt"),
       workspace: team_key,
@@ -2337,24 +2343,6 @@ fn parse_gitlab_issues_json(raw_json: str) []IssueSummary in region {
     author_v := json.object_get(item, "author")
     author: str = ""
     if author_v != nil { author = json_str(author_v, "username") }
-    labels_v := json.object_get(item, "labels")
-    empty_lbls: []str
-    lbls := empty_lbls
-    if json.is_array(labels_v) {
-      ln := json.count(labels_v)
-      if ln > 0 {
-        lbuf := #alloc([]str, ln)
-        lc: usize = 0
-        for j in 0..ln {
-          lv := json.at(labels_v, j)
-          if lv != nil && lv.text.len > 0 {
-            lbuf[lc] = lv.text
-            lc += 1
-          }
-        }
-        lbls = lbuf[..lc]
-      }
-    }
     out[cnt] = IssueSummary{
       source: "gitlab",
       key: key,
@@ -2362,7 +2350,7 @@ fn parse_gitlab_issues_json(raw_json: str) []IssueSummary in region {
       title: title,
       state: json_str(item, "state"),
       author: author,
-      labels: lbls,
+      labels: parse_issue_labels(json.object_get(item, "labels"), ""),
       url: json_str(item, "web_url"),
       updated_at: json_str(item, "updated_at"),
       workspace: "gitlab",
@@ -2420,24 +2408,6 @@ fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in re
       pk := json_str(proj_v, "key")
       if pk.len > 0 { ws_name = pk }
     }
-    labels_v := json.object_get(fields, "labels")
-    empty_lbls: []str
-    lbls := empty_lbls
-    if json.is_array(labels_v) {
-      ln := json.count(labels_v)
-      if ln > 0 {
-        lbuf := #alloc([]str, ln)
-        lc: usize = 0
-        for j in 0..ln {
-          lv := json.at(labels_v, j)
-          if lv != nil && lv.text.len > 0 {
-            lbuf[lc] = lv.text
-            lc += 1
-          }
-        }
-        lbls = lbuf[..lc]
-      }
-    }
     url := strings.format("{}/browse/{}", base, key)
     out[cnt] = IssueSummary{
       source: "jira",
@@ -2446,7 +2416,7 @@ fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in re
       title: title,
       state: st_name,
       author: author,
-      labels: lbls,
+      labels: parse_issue_labels(json.object_get(fields, "labels"), ""),
       url: url,
       updated_at: json_str(fields, "updated"),
       workspace: ws_name,
@@ -2659,7 +2629,7 @@ fn apply_worktree_to_base(
   }
 }
 
-fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region {
+fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   specs: [3][3]str = [
@@ -2669,12 +2639,16 @@ fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region {
   ]
   out := #alloc([]KnowledgeDocItem, 3)
   for sp, i in specs {
-    full := strings.format("{}/{}", cwd, sp[2])
-    ex := fs.exists(full)
+    ex := false
     body: str = ""
-    if ex {
-      raw := read_text_capped(full, 256 * KiB) catch ""
-      body = raw
+    region scratch {
+      full := strings.format("{}/{}", cwd, sp[2])
+      ex = fs.exists(full)
+      if ex {
+        in out_reg {
+          body = read_text_capped(full, 256 * KiB) catch ""
+        }
+      }
     }
     out[i] = KnowledgeDocItem{
       id: sp[0],

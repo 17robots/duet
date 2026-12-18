@@ -141,22 +141,24 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
         "vivaldi",
       ]
       for name in browsers {
-        exe := process.find_executable(name) catch ""
-        if exe.len == 0 { continue }
-        app_flag := strings.format("--app={}", url)
-        argv: [4]str = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
-        _ = process.spawn(
-          exe,
-          argv[..],
-          process.Options{
-            input: redir,
-            output: redir,
-            error: redir,
-            environment: env,
-            group: true,
-          },
-        ) catch { continue }
-        return
+        region scratch {
+          exe := process.find_executable(name) catch ""
+          if exe.len == 0 { continue }
+          app_flag := strings.format("--app={}", url)
+          argv: [4]str = [exe, app_flag, "--class=duet", "--ozone-platform-hint=auto"]
+          _ = process.spawn(
+            exe,
+            argv[..],
+            process.Options{
+              input: redir,
+              output: redir,
+              error: redir,
+              environment: env,
+              group: true,
+            },
+          ) catch { continue }
+          return
+        }
       }
     }
 

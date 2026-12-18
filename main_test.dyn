@@ -1331,3 +1331,195 @@ fn test_tail_step_windowing_and_runs_etag() {
     testing.expect(!detail_full.has_earlier_steps, "full detail should set has_earlier_steps=false")
   }
 }
+
+struct RelayHandoffWorkerCtx {
+  app: *RelayServerApp,
+  rounds: usize,
+  ok_count: usize,
+}
+
+fn relay_handoff_test_worker(ctx: *RelayHandoffWorkerCtx) {
+  app := ctx.app
+  mid := "test-machine-1"
+  for _ in 0..ctx.rounds {
+    region {
+      // Simulate relay_api_poll unlocked clone
+      found_idx: isize = -1
+      sync.lock(&app.lock)
+      for found_idx < 0 {
+        for i in 0..MaxRelayPending {
+          p := &app.pending[i]
+          if p.active && p.ready && !p.picked && !p.releasing && strings.from_bytes(p.machine_id[..p.machine_id_len]) == mid {
+            p.picked = true
+            p.polling = true
+            found_idx = #cast(isize, i)
+            break
+          }
+        }
+        if found_idx < 0 {
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+        }
+      }
+      p := &app.pending[#cast(usize, found_idx)]
+      sync.unlock(&app.lock)
+
+      req_id := #clone(strings.from_bytes(p.req_id[..p.req_id_len]))
+      body_b64 := #clone(p.body_b64)
+
+      sync.lock(&app.lock)
+      p.polling = false
+      sync.condition_broadcast(&app.cond)
+      sync.unlock(&app.lock)
+
+      // Simulate relay_api_respond unlocked clone
+      resp_idx: isize = -1
+      sync.lock(&app.lock)
+      for i in 0..MaxRelayPending {
+        q := &app.pending[i]
+        if q.active && q.ready && !q.done && !q.responding && !q.releasing && strings.from_bytes(q.req_id[..q.req_id_len]) == req_id {
+          q.responding = true
+          resp_idx = #cast(isize, i)
+          break
+        }
+      }
+      sync.unlock(&app.lock)
+
+      if resp_idx >= 0 {
+        q := &app.pending[#cast(usize, resp_idx)]
+        q.resp_status = 200
+        #clear(&q.resp_mem)
+        in q.resp_mem {
+          q.resp_ct = #clone("application/json")
+          q.resp_body_b64 = #clone(body_b64)
+        }
+        sync.lock(&app.lock)
+        q.done = true
+        q.responding = false
+        sync.condition_broadcast(&app.cond)
+        sync.unlock(&app.lock)
+        ctx.ok_count += 1
+      }
+    }
+  }
+}
+
+fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
+  region {
+    // 1. Concurrent multi-threaded relay slot handoff (large base64 payload cloned outside global &app.lock)
+    app := #alloc(RelayServerApp)
+    app.lock = sync.mutex()
+    app.cond = sync.condition()
+
+    payload_b := strings.make_builder(8192)
+    for _ in 0..128 {
+      strings.push(&payload_b, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+    big_raw := strings.text(&payload_b)
+    big_b64 := encode_base64(big_raw)
+
+    ctx := #alloc(RelayHandoffWorkerCtx)
+    ctx.app = app
+    ctx.rounds = 8
+    ctx.ok_count = 0
+
+    worker := posix.spawn<RelayHandoffWorkerCtx>(relay_handoff_test_worker, ctx, thread.SpawnOptions{}) catch {
+      testing.expect(false, "failed to spawn relay handoff worker")
+      return
+    }
+
+    for r in 0..8 {
+      region scratch {
+        sync.lock(&app.lock)
+        slot_idx: isize = -1
+        for i in 0..MaxRelayPending {
+          if !app.pending[i].active {
+            slot_idx = #cast(isize, i)
+            break
+          }
+        }
+        testing.expect(slot_idx >= 0, "should find free relay slot")
+        app.req_seq += 1
+        req_seq := app.req_seq
+        slot := &app.pending[#cast(usize, slot_idx)]
+        slot.active = true
+        slot.ready = false
+        slot.picked = false
+        slot.polling = false
+        slot.responding = false
+        slot.releasing = false
+        slot.done = false
+        slot.req_id_len = 0
+        slot.machine_id_len = 0
+        sync.unlock(&app.lock)
+
+        rid := strings.format("r-test-{}-{}", r, req_seq)
+        #clear(&slot.req_mem)
+        #clear(&slot.resp_mem)
+        in slot.req_mem {
+          slot.method = #clone("POST")
+          slot.path = #clone("/api/test")
+          slot.content_type = #clone("application/json")
+          slot.auth_header = #clone("")
+          slot.body_b64 = #clone(big_b64)
+        }
+
+        sync.lock(&app.lock)
+        slot.req_id_len = copy_fixed(slot.req_id[..], rid)
+        slot.machine_id_len = copy_fixed(slot.machine_id[..], "test-machine-1")
+        slot.ready = true
+        sync.condition_broadcast(&app.cond)
+
+        for !slot.done {
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+        }
+        slot.releasing = true
+        for slot.polling || slot.responding {
+          _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+        }
+        done := slot.done
+        sync.unlock(&app.lock)
+
+        testing.expect(done, "relay slot should complete")
+        rct := #clone(slot.resp_ct)
+        rb64 := #clone(slot.resp_body_b64)
+        slot.method = ""
+        slot.path = ""
+        slot.content_type = ""
+        slot.auth_header = ""
+        slot.body_b64 = ""
+        slot.resp_ct = ""
+        slot.resp_body_b64 = ""
+        #clear(&slot.req_mem)
+        #clear(&slot.resp_mem)
+
+        sync.lock(&app.lock)
+        slot.active = false
+        slot.ready = false
+        slot.picked = false
+        slot.done = false
+        slot.releasing = false
+        slot.req_id_len = 0
+        slot.machine_id_len = 0
+        sync.unlock(&app.lock)
+
+        testing.expect(rct == "application/json", "relay response content_type should match")
+        testing.expect(strings.from_bytes(decode_base64(rb64)) == big_raw, "relay base64 payload roundtrip should match 8KB body")
+      }
+    }
+
+    posix.join(worker) catch {}
+    testing.expect(ctx.ok_count == 8, "worker should complete all 8 relay rounds")
+
+    // 2. Verify refactored issue label parsers and clone_issue_summary
+    gh := parse_github_rest_issues_json(`[{"number":42,"title":"Fix lock","state":"open","user":{"login":"alice"},"labels":[{"name":"perf"},{"name":"bug"}],"html_url":"https://github.com/a/b/issues/42","updated_at":"2026-12-18T00:00:00Z"}]`, "a/b")
+    testing.expect(gh.len == 1 && gh[0].labels.len == 2 && gh[0].labels[0] == "perf" && gh[0].labels[1] == "bug", "parse_github_rest_issues_json should parse labels")
+    cloned := clone_issue_summary(gh[0])
+    testing.expect(cloned.key == "#42" && cloned.labels.len == 2 && cloned.labels[1] == "bug", "clone_issue_summary should preserve labels and fields")
+
+    gl := parse_gitlab_issues_json(`[{"iid":7,"title":"GL issue","state":"opened","author":{"username":"bob"},"labels":["backend"],"web_url":"https://gitlab.com/a/b/-/issues/7","updated_at":"2026-12-18"}]`)
+    testing.expect(gl.len == 1 && gl[0].labels.len == 1 && gl[0].labels[0] == "backend", "parse_gitlab_issues_json should parse string labels")
+
+    jr := parse_jira_issues_json(`{"issues":[{"key":"DUET-9","fields":{"summary":"Jira task","status":{"name":"In Progress"},"assignee":{"displayName":"Cara"},"project":{"key":"DUET"},"labels":["ops"],"updated":"2026-12-18"}}]}`, "https://example.atlassian.net")
+    testing.expect(jr.len == 1 && jr[0].key == "DUET-9" && jr[0].labels.len == 1 && jr[0].labels[0] == "ops", "parse_jira_issues_json should parse labels")
+  }
+}

@@ -127,11 +127,16 @@ fn load_relay_status(eng: *Engine) RelayStatusResponse in region {
     pub_url = strings.format("{}/m/{}", url, mid)
   }
 
+  err_tmp: [256]u8
+  err_n: usize = 0
   sync.lock(&g_relay_rt.lock)
   conn := g_relay_rt.connected
   ping_at := g_relay_rt.last_ping_at
-  err_copy := #clone(strings.from_bytes(g_relay_rt.err_buf[..g_relay_rt.err_len]))
+  err_n = g_relay_rt.err_len
+  if err_n > err_tmp.len { err_n = err_tmp.len }
+  for i in 0..err_n { err_tmp[i] = g_relay_rt.err_buf[i] }
   sync.unlock(&g_relay_rt.lock)
+  err_copy := #clone(strings.from_bytes(err_tmp[..err_n]))
 
   return RelayStatusResponse{
     enabled: enabled,
@@ -394,7 +399,11 @@ struct RelayMachineSlot {
 
 struct RelayPendingReq {
   active: bool,
+  ready: bool,
   picked: bool,
+  polling: bool,
+  responding: bool,
+  releasing: bool,
   done: bool,
   req_id: [48]u8,
   req_id_len: usize,
@@ -408,7 +417,8 @@ struct RelayPendingReq {
   resp_status: u16,
   resp_ct: str,
   resp_body_b64: str,
-  mem: region,
+  req_mem: region,
+  resp_mem: region,
 }
 
 struct RelayConnSlot {
@@ -522,24 +532,29 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
     }
 
     now := unix_ms()
-    list := #alloc([]RelayMachineInfo, MaxRelayMachines)
+    snap: [MaxRelayMachines]RelayMachineSlot
     cnt: usize = 0
     sync.lock(&app.lock)
     for i in 0..MaxRelayMachines {
       if !app.machines[i].active { continue }
-      id_s := #clone(strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]))
-      nm_s := #clone(strings.from_bytes(app.machines[i].name[..app.machines[i].name_len]))
-      online := (now - app.machines[i].last_seen) < 45000
-      list[cnt] = RelayMachineInfo{
-        id: id_s,
-        name: nm_s,
-        online: online,
-        last_seen: app.machines[i].last_seen,
-        url: strings.format("/m/{}", id_s),
-      }
+      snap[cnt] = app.machines[i]
       cnt += 1
     }
     sync.unlock(&app.lock)
+
+    list := #alloc([]RelayMachineInfo, cnt)
+    for i in 0..cnt {
+      id_s := #clone(strings.from_bytes(snap[i].id[..snap[i].id_len]))
+      nm_s := #clone(strings.from_bytes(snap[i].name[..snap[i].name_len]))
+      online := (now - snap[i].last_seen) < 45000
+      list[i] = RelayMachineInfo{
+        id: id_s,
+        name: nm_s,
+        online: online,
+        last_seen: snap[i].last_seen,
+        url: strings.format("/m/{}", id_s),
+      }
+    }
 
     hdrs := relay_cors_headers()
     body := json.marshal<RelayMachinesResponse>(RelayMachinesResponse{
@@ -579,14 +594,16 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
       found_idx: isize = -1
       for i in 0..MaxRelayPending {
         p := &app.pending[i]
-        if p.active && !p.picked && strings.from_bytes(p.machine_id[..p.machine_id_len]) == mid {
+        if p.active && p.ready && !p.picked && !p.releasing && strings.from_bytes(p.machine_id[..p.machine_id_len]) == mid {
           p.picked = true
+          p.polling = true
           found_idx = #cast(isize, i)
           break
         }
       }
       if found_idx >= 0 {
         p := &app.pending[#cast(usize, found_idx)]
+        sync.unlock(&app.lock)
         out := RelayPollResponse{
           has_request: true,
           req_id: #clone(strings.from_bytes(p.req_id[..p.req_id_len])),
@@ -596,6 +613,9 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
           auth_header: #clone(p.auth_header),
           body_b64: #clone(p.body_b64),
         }
+        sync.lock(&app.lock)
+        p.polling = false
+        sync.condition_broadcast(&app.cond)
         sync.unlock(&app.lock)
         try send_json_value<RelayPollResponse>(response, 200, out)
         return
@@ -620,21 +640,31 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 401, "invalid relay secret")
       return
     }
+    slot_idx: isize = -1
     sync.lock(&app.lock)
     for i in 0..MaxRelayPending {
       p := &app.pending[i]
-      if p.active && strings.from_bytes(p.req_id[..p.req_id_len]) == req.req_id {
-        p.resp_status = req.status
-        in p.mem {
-          p.resp_ct = #clone(req.content_type)
-          p.resp_body_b64 = #clone(req.body_b64)
-        }
-        p.done = true
-        sync.condition_broadcast(&app.cond)
+      if p.active && p.ready && !p.done && !p.responding && !p.releasing && strings.from_bytes(p.req_id[..p.req_id_len]) == req.req_id {
+        p.responding = true
+        slot_idx = #cast(isize, i)
         break
       }
     }
     sync.unlock(&app.lock)
+    if slot_idx >= 0 {
+      p := &app.pending[#cast(usize, slot_idx)]
+      p.resp_status = req.status
+      #clear(&p.resp_mem)
+      in p.resp_mem {
+        p.resp_ct = #clone(req.content_type)
+        p.resp_body_b64 = #clone(req.body_b64)
+      }
+      sync.lock(&app.lock)
+      p.done = true
+      p.responding = false
+      sync.condition_broadcast(&app.cond)
+      sync.unlock(&app.lock)
+    }
     try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json" })
   }
 }
@@ -681,12 +711,21 @@ fn relay_proxy_machine_request(
       return
     }
     app.req_seq += 1
-    rid := strings.format("r-{}-{}", unix_ms(), app.req_seq)
+    req_seq := app.req_seq
     si := #cast(usize, slot_idx)
     slot := &app.pending[si]
     slot.active = true
+    slot.ready = false
     slot.picked = false
+    slot.polling = false
+    slot.responding = false
+    slot.releasing = false
     slot.done = false
+    slot.req_id_len = 0
+    slot.machine_id_len = 0
+    sync.unlock(&app.lock)
+
+    rid := strings.format("r-{}-{}", unix_ms(), req_seq)
     slot.method = ""
     slot.path = ""
     slot.content_type = ""
@@ -695,27 +734,41 @@ fn relay_proxy_machine_request(
     slot.resp_status = 504
     slot.resp_ct = "application/json"
     slot.resp_body_b64 = ""
-    #clear(&slot.mem)
-    in slot.mem {
+    #clear(&slot.req_mem)
+    #clear(&slot.resp_mem)
+    in slot.req_mem {
       slot.method = #clone(request.method)
       slot.path = #clone(full_sub)
       slot.content_type = #clone(ct)
       slot.auth_header = #clone(auth)
       slot.body_b64 = #clone(b64)
     }
+
+    sync.lock(&app.lock)
     slot.req_id_len = copy_fixed(slot.req_id[..], rid)
     slot.machine_id_len = copy_fixed(slot.machine_id[..], mid)
+    slot.ready = true
     sync.condition_broadcast(&app.cond)
 
     deadline := unix_ms() + 24000
     for !slot.done && unix_ms() < deadline {
       _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
     }
+    slot.releasing = true
+    for slot.polling || slot.responding {
+      _ = sync.condition_wait_timeout(&app.cond, &app.lock, 500 * time.Millisecond) catch .TimedOut
+    }
     done := slot.done
-    st := slot.resp_status
-    rct := #clone(slot.resp_ct)
-    rb64 := #clone(slot.resp_body_b64)
-    slot.active = false
+    sync.unlock(&app.lock)
+
+    st: u16 = 504
+    rct: str = ""
+    rb64: str = ""
+    if done {
+      st = slot.resp_status
+      rct = #clone(slot.resp_ct)
+      rb64 = #clone(slot.resp_body_b64)
+    }
     slot.method = ""
     slot.path = ""
     slot.content_type = ""
@@ -723,7 +776,17 @@ fn relay_proxy_machine_request(
     slot.body_b64 = ""
     slot.resp_ct = ""
     slot.resp_body_b64 = ""
-    #clear(&slot.mem)
+    #clear(&slot.req_mem)
+    #clear(&slot.resp_mem)
+
+    sync.lock(&app.lock)
+    slot.active = false
+    slot.ready = false
+    slot.picked = false
+    slot.done = false
+    slot.releasing = false
+    slot.req_id_len = 0
+    slot.machine_id_len = 0
     sync.unlock(&app.lock)
 
     hdrs := relay_cors_headers()
@@ -881,9 +944,11 @@ fn run_relay_server(port: u16, secret: str, web_dir: str) !io.IoErr in region {
     slot.app = app
     slot.conn = conn
     slot.tmem.thread = nil
+    sync.unlock(&app.conn_lock)
     #clear(&slot.tmem.mem)
     in slot.tmem.mem {
       slot.tmem.thread = posix.spawn<RelayConnSlot>(relay_conn_worker, slot, thread.SpawnOptions{}) catch {
+        sync.lock(&app.conn_lock)
         slot.active = false
         slot.needs_join = false
         sync.unlock(&app.conn_lock)
@@ -891,6 +956,7 @@ fn run_relay_server(port: u16, secret: str, web_dir: str) !io.IoErr in region {
         continue
       }
     }
+    sync.lock(&app.conn_lock)
     slot.needs_join = true
     sync.unlock(&app.conn_lock)
   }

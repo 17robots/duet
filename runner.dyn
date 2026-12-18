@@ -918,8 +918,10 @@ fn cleanup_stale_secret_files(now_ms: i64) in region {
     mid := name[12..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
-      full := strings.format("/tmp/{}", name)
-      fs.remove(full) catch {}
+      region scratch {
+        full := strings.format("/tmp/{}", name)
+        fs.remove(full) catch {}
+      }
     }
   }
 }

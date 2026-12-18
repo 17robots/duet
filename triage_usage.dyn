@@ -442,34 +442,44 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
 // THREAD GROUPS, SAVED VIEWS & PROJECT META
 // ============================================================
 
+struct ThreadGroupItem {
+  id: str,
+  name: str,
+  icon: str,
+  color: str,
+  tint: bool,
+  created_at: i64,
+}
+
+struct ThreadGroupsListResponse {
+  groups: []ThreadGroupItem,
+}
+
 fn api_thread_groups_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    rows := #alloc([]ThreadGroupItem, 512)
+    cnt: usize = 0
     sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"groups":[`)
     prep := sq_prepare(app.eng.db, "SELECT id, name, icon, color, tint, created_at FROM thread_groups ORDER BY created_at ASC") catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"groups":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, `{"id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
-      strings.push(&b, `,"name":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
-      strings.push(&b, `,"icon":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
-      strings.push(&b, `,"color":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
-      strings.push(&b, strings.format(`,"tint":{},"created_at":{}}}`, if sqlite.integer(&stmt, 4) != 0 { "true" } else { "false" }, sqlite.integer(&stmt, 5)))
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = ThreadGroupItem{
+        id: sq_text(&stmt, 0),
+        name: sq_text(&stmt, 1),
+        icon: sq_text(&stmt, 2),
+        color: sq_text(&stmt, 3),
+        tint: sqlite.integer(&stmt, 4) != 0,
+        created_at: sqlite.integer(&stmt, 5),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ThreadGroupsListResponse>(response, 200, ThreadGroupsListResponse{ groups: rows[..cnt] })
   }
 }
 
@@ -529,41 +539,49 @@ fn api_thread_groups_delete(response: *http.Response, request: *const http.Reque
   }
 }
 
+struct SavedViewItem {
+  id: str,
+  kind: str,
+  name: str,
+  filters_json: str,
+  updated_at: i64,
+}
+
+struct SavedViewsListResponse {
+  views: []SavedViewItem,
+}
+
 fn api_saved_views_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     kind := qparam(request, "kind", "")
-    sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"views":[`)
+    rows := #alloc([]SavedViewItem, 512)
+    cnt: usize = 0
     sql := if kind.len > 0 {
       "SELECT id, kind, name, filters_json, updated_at FROM saved_views WHERE kind = ?1 ORDER BY updated_at DESC"
     } else {
       "SELECT id, kind, name, filters_json, updated_at FROM saved_views ORDER BY updated_at DESC"
     }
+    sync.lock(&app.eng.lock)
     prep := sq_prepare(app.eng.db, sql) catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"views":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
     if kind.len > 0 { sqlite.query(&stmt, kind) catch {} }
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, `{"id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
-      strings.push(&b, `,"kind":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
-      strings.push(&b, `,"name":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
-      strings.push(&b, `,"filters_json":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `"{}"`))
-      strings.push(&b, strings.format(`,"updated_at":{}}}`, sqlite.integer(&stmt, 4)))
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = SavedViewItem{
+        id: sq_text(&stmt, 0),
+        kind: sq_text(&stmt, 1),
+        name: sq_text(&stmt, 2),
+        filters_json: sq_text(&stmt, 3),
+        updated_at: sqlite.integer(&stmt, 4),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<SavedViewsListResponse>(response, 200, SavedViewsListResponse{ views: rows[..cnt] })
   }
 }
 
@@ -610,43 +628,52 @@ fn api_saved_views_delete(response: *http.Response, request: *const http.Request
   }
 }
 
+struct ProjectMetaItem {
+  workspace: str,
+  icon: str,
+  color: str,
+  favicon: str,
+  pinned: bool,
+  archived: bool,
+  custom_title: str,
+  scripts_json: str,
+  defaults_json: str,
+  worktree_root: str,
+}
+
+struct ProjectMetaListResponse {
+  projects: []ProjectMetaItem,
+}
+
 fn api_project_meta_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    rows := #alloc([]ProjectMetaItem, 512)
+    cnt: usize = 0
     sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"projects":[`)
     prep := sq_prepare(app.eng.db, "SELECT workspace, icon, color, favicon, pinned, archived, custom_title, scripts_json, defaults_json, worktree_root FROM project_meta") catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"projects":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, `{"workspace":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
-      strings.push(&b, `,"icon":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
-      strings.push(&b, `,"color":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
-      strings.push(&b, `,"favicon":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
-      strings.push(&b, strings.format(`,"pinned":{},"archived":{},`, if sqlite.integer(&stmt, 4) != 0 { "true" } else { "false" }, if sqlite.integer(&stmt, 5) != 0 { "true" } else { "false" }))
-      strings.push(&b, `"custom_title":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `""`))
-      strings.push(&b, `,"scripts_json":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"[]"`))
-      strings.push(&b, `,"defaults_json":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `"{}"`))
-      strings.push(&b, `,"worktree_root":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 9), `""`))
-      strings.push(&b, `}`)
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = ProjectMetaItem{
+        workspace: sq_text(&stmt, 0),
+        icon: sq_text(&stmt, 1),
+        color: sq_text(&stmt, 2),
+        favicon: sq_text(&stmt, 3),
+        pinned: sqlite.integer(&stmt, 4) != 0,
+        archived: sqlite.integer(&stmt, 5) != 0,
+        custom_title: sq_text(&stmt, 6),
+        scripts_json: sq_text(&stmt, 7),
+        defaults_json: sq_text(&stmt, 8),
+        worktree_root: sq_text(&stmt, 9),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ProjectMetaListResponse>(response, 200, ProjectMetaListResponse{ projects: rows[..cnt] })
   }
 }
 
@@ -919,44 +946,52 @@ struct ProviderInstanceRequest {
   model: str,
 }
 
+struct ProviderInstanceItem {
+  id: str,
+  driver: str,
+  display_name: str,
+  instance_label: str,
+  accent_color: str,
+  shadow_home: str,
+  cli_args: str,
+  env_json: str,
+  model: str,
+  created_at: i64,
+}
+
+struct ProviderInstancesListResponse {
+  instances: []ProviderInstanceItem,
+}
+
 fn api_provider_instances_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    rows := #alloc([]ProviderInstanceItem, 512)
+    cnt: usize = 0
     sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"instances":[`)
     prep := sq_prepare(app.eng.db, "SELECT id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at FROM provider_instances ORDER BY created_at ASC") catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"instances":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, `{"id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
-      strings.push(&b, `,"driver":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
-      strings.push(&b, `,"display_name":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
-      strings.push(&b, `,"instance_label":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
-      strings.push(&b, `,"accent_color":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
-      strings.push(&b, `,"shadow_home":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
-      strings.push(&b, `,"cli_args":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `""`))
-      strings.push(&b, `,"env_json":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"{}"`))
-      strings.push(&b, `,"model":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `""`))
-      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 9)))
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = ProviderInstanceItem{
+        id: sq_text(&stmt, 0),
+        driver: sq_text(&stmt, 1),
+        display_name: sq_text(&stmt, 2),
+        instance_label: sq_text(&stmt, 3),
+        accent_color: sq_text(&stmt, 4),
+        shadow_home: sq_text(&stmt, 5),
+        cli_args: sq_text(&stmt, 6),
+        env_json: sq_text(&stmt, 7),
+        model: sq_text(&stmt, 8),
+        created_at: sqlite.integer(&stmt, 9),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ProviderInstancesListResponse>(response, 200, ProviderInstancesListResponse{ instances: rows[..cnt] })
   }
 }
 
@@ -1118,37 +1153,48 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
   }
 }
 
+struct ScheduleDeliveryItem {
+  id: i64,
+  status: str,
+  signature_ok: bool,
+  payload_preview: str,
+  rendered_prompt: str,
+  run_id: str,
+  created_at: i64,
+}
+
+struct ScheduleDeliveriesResponse {
+  deliveries: []ScheduleDeliveryItem,
+}
+
 fn api_schedules_deliveries(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
+    rows := #alloc([]ScheduleDeliveryItem, 32)
+    cnt: usize = 0
     sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"deliveries":[`)
     prep := sq_prepare(app.eng.db, "SELECT id, status, signature_ok, payload_preview, rendered_prompt, run_id, created_at FROM schedule_deliveries WHERE schedule_id = ?1 ORDER BY created_at DESC LIMIT 30") catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"deliveries":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
     sqlite.query(&stmt, id) catch {}
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, strings.format(`{{"id":{},"status":`, sqlite.integer(&stmt, 0)))
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `"ok"`))
-      strings.push(&b, strings.format(`,"signature_ok":{},`, if sqlite.integer(&stmt, 2) != 0 { "true" } else { "false" }))
-      strings.push(&b, `"payload_preview":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
-      strings.push(&b, `,"rendered_prompt":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
-      strings.push(&b, `,"run_id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
-      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 6)))
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = ScheduleDeliveryItem{
+        id: sqlite.integer(&stmt, 0),
+        status: sq_text(&stmt, 1),
+        signature_ok: sqlite.integer(&stmt, 2) != 0,
+        payload_preview: sq_text(&stmt, 3),
+        rendered_prompt: sq_text(&stmt, 4),
+        run_id: sq_text(&stmt, 5),
+        created_at: sqlite.integer(&stmt, 6),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<ScheduleDeliveriesResponse>(response, 200, ScheduleDeliveriesResponse{ deliveries: rows[..cnt] })
   }
 }
 
@@ -1161,46 +1207,54 @@ struct WorkflowQuestionAnswerRequest {
   reason: str,
 }
 
+struct WorkflowQuestionItem {
+  id: str,
+  run_id: str,
+  workflow_name: str,
+  kind: str,
+  title: str,
+  body: str,
+  choices_json: str,
+  status: str,
+  answer_choice: str,
+  answer_reason: str,
+  created_at: i64,
+}
+
+struct WorkflowQuestionsListResponse {
+  questions: []WorkflowQuestionItem,
+}
+
 fn api_workflow_questions_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    rows := #alloc([]WorkflowQuestionItem, 64)
+    cnt: usize = 0
     sync.lock(&app.eng.lock)
-    defer sync.unlock(&app.eng.lock)
-    b := strings.make_builder(512)
-    strings.push(&b, `{"questions":[`)
     prep := sq_prepare(app.eng.db, "SELECT id, run_id, workflow_name, kind, title, body, choices_json, status, answer_choice, answer_reason, created_at FROM workflow_questions ORDER BY created_at DESC LIMIT 64") catch {
+      sync.unlock(&app.eng.lock)
       try http.json(response, 200, `{"questions":[]}`)
       return
     }
     stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    first := true
-    for (sqlite.next(&stmt) catch false) {
-      if !first { strings.push(&b, ",") }
-      first = false
-      strings.push(&b, `{"id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 0), `""`))
-      strings.push(&b, `,"run_id":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 1), `""`))
-      strings.push(&b, `,"workflow_name":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 2), `""`))
-      strings.push(&b, `,"kind":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 3), `""`))
-      strings.push(&b, `,"title":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 4), `""`))
-      strings.push(&b, `,"body":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 5), `""`))
-      strings.push(&b, `,"choices_json":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 6), `"[]"`))
-      strings.push(&b, `,"status":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 7), `"pending"`))
-      strings.push(&b, `,"answer_choice":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 8), `""`))
-      strings.push(&b, `,"answer_reason":`)
-      strings.push(&b, marshal_json_str(sq_text(&stmt, 9), `""`))
-      strings.push(&b, strings.format(`,"created_at":{}}}`, sqlite.integer(&stmt, 10)))
+    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+      rows[cnt] = WorkflowQuestionItem{
+        id: sq_text(&stmt, 0),
+        run_id: sq_text(&stmt, 1),
+        workflow_name: sq_text(&stmt, 2),
+        kind: sq_text(&stmt, 3),
+        title: sq_text(&stmt, 4),
+        body: sq_text(&stmt, 5),
+        choices_json: sq_text(&stmt, 6),
+        status: sq_text(&stmt, 7),
+        answer_choice: sq_text(&stmt, 8),
+        answer_reason: sq_text(&stmt, 9),
+        created_at: sqlite.integer(&stmt, 10),
+      }
+      cnt += 1
     }
-    strings.push(&b, `]}`)
-    try http.json(response, 200, strings.text(&b))
+    sqlite.finalize(&stmt)
+    sync.unlock(&app.eng.lock)
+    try send_json_value<WorkflowQuestionsListResponse>(response, 200, WorkflowQuestionsListResponse{ questions: rows[..cnt] })
   }
 }
 

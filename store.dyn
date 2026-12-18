@@ -2755,7 +2755,7 @@ fn make_snippet(text: str, q_lower: str) str in region {
   return strings.format("{}{}{}", prefix, strings.trim(strings.from_bytes(sub)), suffix)
 }
 
-fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in region {
+fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in region out_reg {
   q := strings.trim(raw_query)
   if q.len == 0 {
     empty: []RunSearchHit
@@ -2771,11 +2771,10 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
   max_hits := limit
   if max_hits == 0 || max_hits > 40 { max_hits = 25 }
   hits := #alloc([]RunSearchHit, max_hits)
+  matched_steps := #alloc([]str, max_hits)
   hit_cnt: usize = 0
 
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-
   prep := sq_prepare(
     eng.db,
     `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
@@ -2795,39 +2794,48 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
      ORDER BY r.pinned DESC, r.updated_at DESC
      LIMIT ?2`,
   ) catch {
+    sync.unlock(&eng.lock)
     empty: []RunSearchHit
     return empty
   }
   stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, pattern, #cast(i64, max_hits)) catch {
-    empty: []RunSearchHit
-    return empty
+  q_ok := true
+  sqlite.query(&stmt, pattern, #cast(i64, max_hits)) catch { q_ok = false }
+  if q_ok {
+    for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
+      hits[hit_cnt] = RunSearchHit{
+        run: read_run_row(&stmt),
+        snippet: "",
+        match_source: "prompt",
+      }
+      matched_steps[hit_cnt] = sq_text(&stmt, 41)
+      hit_cnt += 1
+    }
+    sqlite.done(&stmt)
   }
-  defer sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  sync.unlock(&eng.lock)
 
-  for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
-    run := read_run_row(&stmt)
-    matched_step := sq_text(&stmt, 41)
-    q_low_str := strings.from_bytes(q_low)
-    src: str = "prompt"
-    snip := make_snippet(run.prompt, q_low_str)
-    if matched_step.len > 0 {
-      src = "transcript"
-      snip = make_snippet(matched_step, q_low_str)
-    } else if run.settle_note.len > 0 {
-      note_snip := make_snippet(run.settle_note, q_low_str)
-      if note_snip.len > 0 {
-        src = "settle_note"
-        snip = note_snip
+  q_low_str := strings.from_bytes(q_low)
+  for i in 0..hit_cnt {
+    region scratch {
+      src: str = "prompt"
+      snip := make_snippet(hits[i].run.prompt, q_low_str)
+      if matched_steps[i].len > 0 {
+        src = "transcript"
+        snip = make_snippet(matched_steps[i], q_low_str)
+      } else if hits[i].run.settle_note.len > 0 {
+        note_snip := make_snippet(hits[i].run.settle_note, q_low_str)
+        if note_snip.len > 0 {
+          src = "settle_note"
+          snip = note_snip
+        }
+      }
+      in out_reg {
+        hits[i].snippet = #clone(snip)
+        hits[i].match_source = src
       }
     }
-    hits[hit_cnt] = RunSearchHit{
-      run: run,
-      snippet: snip,
-      match_source: src,
-    }
-    hit_cnt += 1
   }
   return hits[..hit_cnt]
 }
