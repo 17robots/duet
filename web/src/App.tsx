@@ -196,11 +196,14 @@ export function App() {
   const [activeWorkspace, _setActiveWorkspace] = createSignal<string>(
     savedLayout?.activeWorkspace || "main",
   );
-  // Keep up to 2 most-recently visited workspaces mounted in DOM (hidden via display:none)
-  // so toggling between active workspaces (e.g. Home <-> /dyn or /dyn <-> /duet) is instant (<10ms).
-  const [warmWorkspaces, setWarmWorkspaces] = createSignal<string[]>([
-    savedLayout?.activeWorkspace || "main",
-  ]);
+  // Keep up to 5 most-recently visited workspaces mounted in DOM (isolated via
+  // content-visibility: hidden + contain: strict) so cycling across workspaces is instant.
+  // Maintain stable array slot order (evict LRU in-place) so Solid <For> never moves DOM nodes.
+  const MAX_WARM_WORKSPACES = 5;
+  const initialWs = savedLayout?.activeWorkspace || "main";
+  const [warmWorkspaces, setWarmWorkspaces] = createSignal<string[]>([initialWs]);
+  const warmWsLru: string[] = [initialWs];
+  const stripScrollLeftByWs = new Map<string, number>();
   // Progressive 2-phase hydration on cold workspace switch: Frame 0 mounts only the focused
   // column (~3x faster first paint), then Frame 1 hydrates immediate left/right neighbors.
   const [wsHydrateReady, setWsHydrateReady] = createSignal(true);
@@ -220,10 +223,39 @@ export function App() {
       setLastProjectWs(target);
     }
     if (target !== prev) {
+      // Snapshot outgoing strip scrollLeft before it becomes content-visibility: hidden
+      const prevStrip = stripRefs.get(prev);
+      if (prevStrip && prevStrip.isConnected) {
+        stripScrollLeftByWs.set(prev, prevStrip.scrollLeft);
+      }
+      const lruIdx = warmWsLru.indexOf(target);
+      if (lruIdx >= 0) warmWsLru.splice(lruIdx, 1);
+      warmWsLru.push(target);
+
       const wasWarm = warmWorkspaces().includes(target);
       setWarmWorkspaces((cur) => {
         if (cur.includes(target)) return cur;
-        return prev && cur.includes(prev) ? [prev, target] : [target];
+        if (cur.length < MAX_WARM_WORKSPACES) return [...cur, target];
+        // Evict the least-recently-used warm workspace (never evict prev) in-place
+        let victimIdx = -1;
+        for (const candidate of warmWsLru) {
+          if (candidate === target || candidate === prev) continue;
+          const idx = cur.indexOf(candidate);
+          if (idx >= 0) {
+            victimIdx = idx;
+            break;
+          }
+        }
+        if (victimIdx < 0) {
+          victimIdx = cur.findIndex((w) => w !== prev && w !== target);
+        }
+        if (victimIdx < 0) return [prev, target];
+        const nextWarm = cur.slice();
+        const evicted = nextWarm[victimIdx];
+        nextWarm[victimIdx] = target;
+        const evLru = warmWsLru.indexOf(evicted);
+        if (evLru >= 0) warmWsLru.splice(evLru, 1);
+        return nextWarm;
       });
       if (!wasWarm) {
         setWsHydrateReady(false);
@@ -232,6 +264,19 @@ export function App() {
           wsHydrateRaf = null;
           setWsHydrateReady(true);
         });
+      } else {
+        // Ensure scrollLeft stays intact when un-hiding a warm workspace
+        const savedLeft = stripScrollLeftByWs.get(target);
+        if (savedLeft !== undefined) {
+          queueMicrotask(() => {
+            if (activeWorkspace() !== target) return;
+            const s = stripRefs.get(target);
+            if (s && s.isConnected && Math.abs(s.scrollLeft - savedLeft) > 2) {
+              ignoreStripScrollUntil = performance.now() + 120;
+              s.scrollLeft = savedLeft;
+            }
+          });
+        }
       }
     }
     _setActiveWorkspace(target);
@@ -1064,6 +1109,8 @@ export function App() {
   let resizeGlideTimer: number | null = null;
   let focusComposerSeq = 0;
 
+  let lastStripInnerW = -1;
+  let lastStripShellEl: HTMLElement | null = null;
   const syncStripInnerWidth = () => {
     const shell = stripShellRef;
     const strip = getActiveStrip();
@@ -1071,7 +1118,9 @@ export function App() {
     const cs = getComputedStyle(strip);
     const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
     const innerW = Math.max(320, Math.floor(strip.clientWidth - padX));
-    if (innerW > 0) {
+    if (innerW > 0 && (innerW !== lastStripInnerW || shell !== lastStripShellEl)) {
+      lastStripInnerW = innerW;
+      lastStripShellEl = shell;
       shell.style.setProperty("--strip-inner-w", `${innerW}px`);
     }
   };
@@ -1533,13 +1582,17 @@ export function App() {
         }
       }
 
-      // 2. Hidden keep-alive workspace (at most 1): preserve its focused + neighbor columns so
-      // toggling back doesn't destroy and recreate thousands of DOM nodes.
+      // 2. Hidden keep-alive workspaces: preserve their hydrated columns so toggling back
+      // doesn't destroy and recreate thousands of DOM nodes.
       const fMap = focusedColByWs();
       for (const w of warmWorkspaces()) {
         if (w === curWs) continue;
         const wCols = columnsForWorkspace(w);
         if (wCols.length === 0) continue;
+        if (wCols.length <= 4) {
+          for (const c of wCols) out.add(c.id);
+          continue;
+        }
         const wfId = fMap[w] ?? wCols[wCols.length - 1]?.id ?? "";
         const wfIdx = Math.max(
           0,
@@ -9247,7 +9300,8 @@ export function App() {
                     workflows={workflows()}
                     focused={isFocusedPane() && isVisibleWs()}
                     zenFocused={isZen}
-                    overviewMode={overviewMode() || !isVisibleWs()}
+                    overviewMode={overviewMode()}
+                    hidden={!isVisibleWs()}
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
                     isLiveMirror={col().id.startsWith("live-")}
@@ -12117,7 +12171,7 @@ export function App() {
                           isWsActive,
                         )}
                       </Show>
-                      <Show when={isWsActive() && !isCollapsed()}>
+                      <Show when={!isCollapsed()}>
                         <div
                           class="col-resize-handle"
                           title="Drag to resize column width · Double-click to reset to preset"

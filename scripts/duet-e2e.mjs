@@ -1043,6 +1043,59 @@ async function run() {
       ),
       JSON.stringify({ ...tiState, newPageErrors: tiNewPageErrs, newConsoleErrors: tiNewConsErrs }),
     );
+
+    // 18. Multi-workspace cycling keeps 3+ workspaces warm with zero DOM rebuild on return
+    const wsErrBefore = pageErrors.length;
+    const wsWarmCheck = await cdp.eval(`
+      // Close sidebar if open from previous test
+      if (document.querySelector(".vtabs-sidebar")) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      // Step down 3 workspaces to warm them
+      for (let i = 0; i < 3; i++) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 220));
+      }
+      const warmStrips = document.querySelectorAll(".ws-strip, .ws-strip-warm").length;
+      const addedCounts = [];
+      let maxFrameMs = 0;
+      // Now step back up 3 workspaces and assert zero DOM remount storm
+      for (let i = 0; i < 3; i++) {
+        let added = 0;
+        const mo = new MutationObserver((list) => {
+          for (const m of list) added += m.addedNodes.length;
+        });
+        mo.observe(document.body, { childList: true, subtree: true });
+        let lastT = performance.now();
+        let rafId = 0;
+        const tick = (t) => {
+          const dt = t - lastT;
+          if (dt > maxFrameMs) maxFrameMs = dt;
+          lastT = t;
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 220));
+        cancelAnimationFrame(rafId);
+        mo.disconnect();
+        addedCounts.push(added);
+      }
+      const maxAdded = Math.max(0, ...addedCounts);
+      return { warmStrips, addedCounts, maxAdded, maxFrameMs: Number(maxFrameMs.toFixed(1)) };
+    `);
+    const wsNewErrs = pageErrors.length - wsErrBefore;
+    record(
+      "workspace_switch_warm_lru_no_remount_storm",
+      Boolean(
+        wsWarmCheck.warmStrips >= 3 &&
+          wsWarmCheck.maxAdded <= 40 &&
+          wsWarmCheck.maxFrameMs < 60 &&
+          wsNewErrs === 0,
+      ),
+      JSON.stringify({ ...wsWarmCheck, newPageErrors: wsNewErrs }),
+    );
   } finally {
     cdp?.close();
     try {

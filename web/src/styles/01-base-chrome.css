@@ -858,22 +858,19 @@ body.is-pointer-dragging * {
 
 .ws-strip {
   position: relative;
-  z-index: 1;
+  z-index: 2;
+  opacity: 1;
+  transform: none;
 }
 
-/* Keep-alive previous workspace preserves full layout tree & scroll offsets without painting */
+/* Keep-alive warm workspaces use ONLY non-inherited GPU properties (no visibility/pointer-events
+   recalc across thousands of descendants) so switching between warm workspaces is <1ms. */
 .ws-strip-warm {
   position: absolute;
   inset: 0;
-  visibility: hidden;
-  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(-200%, 0, 0);
   z-index: -1;
-}
-
-.ws-strip-warm *,
-.ws-strip-warm *::before,
-.ws-strip-warm *::after {
-  animation-play-state: paused !important;
 }
 
 .ws-strip::-webkit-scrollbar,

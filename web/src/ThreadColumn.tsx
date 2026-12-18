@@ -67,6 +67,14 @@ export const MODEL_PRESETS: Record<string, string[]> = {
 
 const COMPOSER_STASH_KEY = "duet.composerStash.v1";
 
+// Short-lived module caches to eliminate redundant HTTP storms during rapid workspace/thread switching
+const DIFFSTAT_TTL_MS = 8000;
+const diffStatCache = new Map<string, { ts: number; data: GitDiffStatResponse | null }>();
+const BOARD_TTL_MS = 10000;
+const boardListCache = new Map<string, { ts: number; notes: BoardNoteRecord[] }>();
+const boardListInFlight = new Map<string, Promise<BoardNoteRecord[]>>();
+const suggestPromptCache = new Map<string, string>();
+
 interface ComposerStashItem {
   id: string;
   text: string;
@@ -427,6 +435,7 @@ export interface ThreadPaneProps {
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
+  hidden?: boolean;
   columnWidth: ColumnWidthPreset;
   isStacked: boolean;
   canConsumeRight: boolean;
@@ -776,10 +785,12 @@ export function ThreadPane(props: ThreadPaneProps) {
     scrollToTurn(matches[next]);
   };
 
+  const isInactive = () => Boolean(props.overviewMode || props.hidden);
+
   createEffect(
-    () => ({ focused: props.focused, ov: props.overviewMode }),
-    ({ focused, ov }) => {
-      if (!focused || ov) return;
+    () => props.focused && !isInactive(),
+    (active) => {
+      if (!active) return;
       const onKey = (e: KeyboardEvent) => {
         if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
           e.preventDefault();
@@ -1001,10 +1012,19 @@ export function ThreadPane(props: ThreadPaneProps) {
   let userScrollIntentUntil = 0;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
+  let pinBottomQueued = false;
   const pinStreamToBottom = () => {
-    if (!streamRef || props.overviewMode || !stickBottom()) return;
+    if (!streamRef || isInactive() || !stickBottom()) return;
     programmaticScrollUntil = performance.now() + 180;
     streamRef.scrollTop = streamRef.scrollHeight;
+  };
+  const schedulePinBottom = () => {
+    if (pinBottomQueued || !streamRef || isInactive() || !stickBottom()) return;
+    pinBottomQueued = true;
+    queueMicrotask(() => {
+      pinBottomQueued = false;
+      pinStreamToBottom();
+    });
   };
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
@@ -1157,18 +1177,38 @@ export function ThreadPane(props: ThreadPaneProps) {
   // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
   const [diffStat, setDiffStat] = createSignal<GitDiffStatResponse | null>(null);
   createEffect(
-    () => [props.focused && !props.overviewMode, run().worktree_path || run().cwd || "", run().status, steps().length] as const,
-    ([shouldPoll, dir]) => {
-      if (!shouldPoll || !dir || dir === "." || props.projectFree || run().workspace === "home") return;
+    () => {
+      const shouldPoll = props.focused && !isInactive();
+      const dir = run().worktree_path || run().cwd || "";
+      if (!shouldPoll || !dir || dir === "." || props.projectFree || run().workspace === "home") {
+        return "";
+      }
+      return `${dir}|${run().status}|${steps().length}`;
+    },
+    (key) => {
+      if (!key) return;
+      const dir = key.slice(0, key.indexOf("|"));
+      const cached = diffStatCache.get(dir);
+      const now = Date.now();
+      if (cached && now - cached.ts < DIFFSTAT_TTL_MS) {
+        setDiffStat(cached.data);
+        return;
+      }
       let cancelled = false;
-      void api
-        .gitDiffStat(dir)
-        .then((res) => {
-          if (!cancelled) setDiffStat(res.is_repo && res.files > 0 ? res : null);
-        })
-        .catch(() => {});
+      const timer = window.setTimeout(() => {
+        if (cancelled) return;
+        void api
+          .gitDiffStat(dir)
+          .then((res) => {
+            const val = res.is_repo && res.files > 0 ? res : null;
+            diffStatCache.set(dir, { ts: Date.now(), data: val });
+            if (!cancelled) setDiffStat(val);
+          })
+          .catch(() => {});
+      }, 180);
       return () => {
         cancelled = true;
+        window.clearTimeout(timer);
       };
     },
   );
@@ -1218,15 +1258,45 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Also fetch board count quietly when in Conductor mode or subagents exist
+  // Also fetch board count quietly when in Conductor mode or subagents exist (deduped & scalar-keyed)
   createEffect(
-    () => [isConductorThread() || subagents().length > 0, run().id, subagents().length] as const,
-    ([active, rid]) => {
-      if (!active || !rid) return;
-      void api
-        .runBoardList(rid)
-        .then((notes) => setBoardNotes(notes))
+    () => {
+      if (isInactive()) return "";
+      const active = isConductorThread() || subagents().length > 0;
+      const rid = run().id;
+      if (!active || !rid) return "";
+      return `${rid}:${subagents().length}`;
+    },
+    (key) => {
+      if (!key) return;
+      const rid = key.slice(0, key.indexOf(":"));
+      const cached = boardListCache.get(rid);
+      if (cached && Date.now() - cached.ts < BOARD_TTL_MS) {
+        setBoardNotes(cached.notes);
+        return;
+      }
+      let cancelled = false;
+      let req = boardListInFlight.get(rid);
+      if (!req) {
+        req = api
+          .runBoardList(rid)
+          .then((notes) => {
+            boardListCache.set(rid, { ts: Date.now(), notes });
+            return notes;
+          })
+          .finally(() => {
+            boardListInFlight.delete(rid);
+          });
+        boardListInFlight.set(rid, req);
+      }
+      void req
+        .then((notes) => {
+          if (!cancelled) setBoardNotes(notes);
+        })
         .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
     },
   );
 
@@ -1313,7 +1383,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   createEffect(
     () => [run().id, streamSignature()] as const,
     ([rid, sig]) => {
-      if (!streamRef || props.overviewMode) return;
+      if (!streamRef || isInactive()) return;
       if (initialScrollAppliedForRun !== rid) {
         initialScrollAppliedForRun = rid;
         lastStreamSig = sig;
@@ -1334,7 +1404,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         }
         setStickBottom(true);
         setHasUnreadBelow(false);
-        pinStreamToBottom();
+        schedulePinBottom();
         requestAnimationFrame(() => {
           if (stickBottom()) pinStreamToBottom();
         });
@@ -1347,8 +1417,9 @@ export function ThreadPane(props: ThreadPaneProps) {
         return;
       }
       setHasUnreadBelow(false);
-      // Pin synchronously before Frame 0 paints so freshly mounted threads never flash at scrollTop=0
-      pinStreamToBottom();
+      // Batch before Frame 0 paints so freshly mounted threads never flash at scrollTop=0
+      // without interleaving synchronous forced layouts across sibling panes
+      schedulePinBottom();
       requestAnimationFrame(() => {
         if (stickBottom()) pinStreamToBottom();
       });
@@ -1359,12 +1430,13 @@ export function ThreadPane(props: ThreadPaneProps) {
   // (e.g. TaskProgressCard / QueueStrip appearing above composer, tall screenshots decoding,
   // or live activity peek lines expanding) while stickBottom is true.
   createEffect(
-    () => [props.overviewMode, run().id] as const,
-    ([isOverview]) => {
-      if (isOverview || !streamRef || !streamInnerRef || typeof ResizeObserver === "undefined") return;
+    () => (props.overviewMode ? "" : run().id),
+    (visibleRid) => {
+      if (!visibleRid || !streamRef || !streamInnerRef || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver(() => {
-        if (!streamRef || autoLoadingHistory) return;
-        if (stickBottom()) {
+        if (!streamRef || autoLoadingHistory || isInactive()) return;
+        if (performance.now() < programmaticScrollUntil) return;
+        if (stickBottom() && streamRef.clientHeight > 0) {
           pinStreamToBottom();
         }
       });
@@ -1376,7 +1448,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   // Auto-focus composer gently (without disrupting strip scroll) when a thread gains focus.
   createEffect(
-    () => props.focused && !props.overviewMode,
+    () => props.focused && !isInactive(),
     (isFocused) => {
       if (!isFocused) return;
       const tryFocus = () => {
@@ -1405,7 +1477,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   // Keyboard turn-by-turn navigation (default Alt+Shift+[ / Alt+Shift+], customizable in Keybinds)
   createEffect(
-    () => props.focused && !props.overviewMode,
+    () => props.focused && !isInactive(),
     (isFocused) => {
       if (!isFocused) return;
       const onTurnNav = (e: KeyboardEvent) => {
@@ -1484,6 +1556,11 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const handleStreamScroll = () => {
     if (!streamRef) return;
+    const now = performance.now();
+    const inProgrammatic = now < programmaticScrollUntil;
+    // Fast-path: ignore scroll events fired by our own pinStreamToBottom() to avoid
+    // synchronous scrollHeight/clientHeight forced layout and turn-rail scans during mount.
+    if (inProgrammatic && stickBottom() && !selectionPop()) return;
     if (selectionPop()) setSelectionPop(null);
     const curTop = streamRef.scrollTop;
     const curHeight = streamRef.scrollHeight;
@@ -1495,8 +1572,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     // (wheel, touch drag, scrollbar thumb drag, or PageUp/ArrowUp/Home). Passive layout
     // shifts — including ActivityWindow shrinking/expanding or TaskProgressCard changing
     // height during live sync — must NEVER falsely unstick the viewport.
-    const now = performance.now();
-    const inProgrammatic = now < programmaticScrollUntil;
     const hasUserScrollIntent = now < userScrollIntentUntil;
 
     let pinnedNow = false;
@@ -2353,24 +2428,21 @@ export function ThreadPane(props: ThreadPaneProps) {
     activeFindMarks = [];
   });
 
-  // Predictive next-prompt ghost suggestion when a run finishes
+  // Predictive next-prompt ghost suggestion when a run finishes (debounced & cached)
   createEffect(
     () => {
+      if (isInactive() || !props.focused) return "";
       const r = run();
+      if (!r.id) return "";
+      const isFinished = r.status === "completed" || r.status === "failed";
+      if (!isFinished) return `clear:${r.id}`;
       const list = steps();
       const last = list[list.length - 1];
-      return {
-        runId: r.id,
-        status: r.status,
-        stepId: last?.step_id || "",
-        focused: props.focused,
-        overview: props.overviewMode,
-      };
+      return `${r.id}:${last?.step_id || ""}:${r.status}`;
     },
-    (st) => {
-      if (st.overview || !st.runId) return;
-      const isFinished = st.status === "completed" || st.status === "failed";
-      if (!isFinished) {
+    (key) => {
+      if (!key) return;
+      if (key.startsWith("clear:")) {
         setGhostSuggestion("");
         return;
       }
@@ -2383,21 +2455,30 @@ export function ThreadPane(props: ThreadPaneProps) {
         setGhostSuggestion("");
         return;
       }
-      const key = `${st.runId}:${st.stepId}:${st.status}`;
+      const cached = suggestPromptCache.get(key);
+      if (cached !== undefined) {
+        lastSuggestedKey = key;
+        setGhostSuggestion(cached);
+        return;
+      }
       if (key === lastSuggestedKey) return;
-      if (!st.focused) return;
-      lastSuggestedKey = key;
+      const runId = key.slice(0, key.indexOf(":"));
       let cancelled = false;
-      void api
-        .suggestPrompt(st.runId)
-        .then((res) => {
-          if (cancelled) return;
-          const suggestion = (res?.suggestion || "").trim();
-          setGhostSuggestion(suggestion);
-        })
-        .catch(() => {});
+      const timer = window.setTimeout(() => {
+        if (cancelled) return;
+        lastSuggestedKey = key;
+        void api
+          .suggestPrompt(runId)
+          .then((res) => {
+            const suggestion = (res?.suggestion || "").trim();
+            suggestPromptCache.set(key, suggestion);
+            if (!cancelled) setGhostSuggestion(suggestion);
+          })
+          .catch(() => {});
+      }, 350);
       return () => {
         cancelled = true;
+        window.clearTimeout(timer);
       };
     },
   );
@@ -5615,7 +5696,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
               <VoiceInputButton
                 soundEnabled={props.soundEnabled}
-                activeShortcut={props.focused && !props.overviewMode}
+                activeShortcut={props.focused && !isInactive()}
                 shortcutChord={props.keybinds?.toggleVoice || "Alt+Space"}
                 speakEnabled={speakReplies()}
                 onSpeakToggle={(en) => {

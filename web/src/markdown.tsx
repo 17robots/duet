@@ -76,7 +76,7 @@ type Segment =
   | { kind: "markdown"; text: string }
   | { kind: "code"; lang: string; text: string; closed: boolean };
 
-const MAX_SEGMENTS_CACHE = 100;
+const MAX_SEGMENTS_CACHE = 400;
 const segmentsCache = new Map<string, Segment[]>();
 
 /**
@@ -525,7 +525,7 @@ async function copyTableAsPng(table: HTMLTableElement): Promise<void> {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const MAX_PROSE_CACHE = 160;
+const MAX_PROSE_CACHE = 800;
 const proseHtmlCache = new Map<string, string>();
 
 function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = false): string {
