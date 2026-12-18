@@ -1,11 +1,11 @@
 import * as Haptics from "expo-haptics";
-import React, { memo, useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
+  FlatList,
   PanResponder,
   Pressable,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -15,6 +15,7 @@ import { pressStyle, PulseDot } from "./ui";
 import { importSourceLabel, type RunRecord } from "./types";
 
 interface OverviewScreenProps {
+  isVisible: boolean;
   workspaces: string[];
   runs: RunRecord[];
   activeRunId: string | null;
@@ -45,23 +46,39 @@ interface DragState {
 
 const GHOST_W = 216;
 const GHOST_H = 74;
+const CARD_STEP_W = 220; // 210 card width + 10 marginRight
 
-export const OverviewScreen = memo(function OverviewScreen({
-  workspaces,
-  runs,
-  activeRunId,
-  refreshing,
-  onRefresh,
-  onSelectRun,
-  onNewInWorkspace,
-  onOpenToolForWorkspace,
-  onMoveRunToWorkspace,
-  onClose,
-  onPinchOutProgress,
-  onPinchOutEnd,
-}: OverviewScreenProps) {
+export const OverviewScreen = memo(
+  function OverviewScreen({
+    isVisible,
+    workspaces,
+    runs,
+    activeRunId,
+    refreshing,
+    onRefresh,
+    onSelectRun,
+    onNewInWorkspace,
+    onOpenToolForWorkspace,
+    onMoveRunToWorkspace,
+    onClose,
+    onPinchOutProgress,
+    onPinchOutEnd,
+  }: OverviewScreenProps) {
   const { theme } = useTheme();
-  const activeRuns = runs.filter((r) => !r.archived && r.thread_kind !== "subagent");
+  const activeRuns = useMemo(
+    () => runs.filter((r) => !r.archived && r.thread_kind !== "subagent"),
+    [runs],
+  );
+  const runsByWs = useMemo(() => {
+    const map = new Map<string, RunRecord[]>();
+    for (const r of activeRuns) {
+      const ws = r.workspace || "home";
+      const list = map.get(ws);
+      if (list) list.push(r);
+      else map.set(ws, [r]);
+    }
+    return map;
+  }, [activeRuns]);
   const canMoveWorkspaces = workspaces.length > 1;
 
   const [dragging, setDragging] = useState<DragState | null>(null);
@@ -69,7 +86,7 @@ export const OverviewScreen = memo(function OverviewScreen({
 
   const rootRef = useRef<React.ComponentRef<typeof View>>(null);
   const scrollWrapRef = useRef<React.ComponentRef<typeof View>>(null);
-  const vScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const vScrollRef = useRef<FlatList<string>>(null);
   const wsRowRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
   const wsRectsRef = useRef<Record<string, { y: number; height: number }>>({});
   const rootRectRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
@@ -250,7 +267,7 @@ export const OverviewScreen = memo(function OverviewScreen({
         const nextOff = Math.max(0, Math.min(maxOff, scrollOffsetRef.current + delta));
         if (nextOff !== scrollOffsetRef.current) {
           scrollOffsetRef.current = nextOff;
-          vScrollRef.current?.scrollTo({ y: nextOff, animated: false });
+          vScrollRef.current?.scrollToOffset({ offset: nextOff, animated: false });
           measureDropTargets();
           const hit = hitTestWorkspace(y);
           if (hit !== hoverWsRef.current) {
@@ -456,10 +473,15 @@ export const OverviewScreen = memo(function OverviewScreen({
           });
         }}
       >
-      <ScrollView
+      <FlatList
         ref={vScrollRef}
+        data={workspaces}
+        keyExtractor={(ws) => ws}
         scrollEnabled={!dragging}
         scrollEventThrottle={16}
+        windowSize={5}
+        initialNumToRender={6}
+        maxToRenderPerBatch={6}
         onContentSizeChange={(_w, h) => {
           scrollContentHRef.current = h;
         }}
@@ -470,9 +492,8 @@ export const OverviewScreen = memo(function OverviewScreen({
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
         }
-      >
-        {workspaces.map((ws) => {
-          const wsRuns = activeRuns.filter((r) => (r.workspace || "home") === ws);
+        renderItem={({ item: ws }) => {
+          const wsRuns = runsByWs.get(ws) ?? [];
           const isHome = ws === "home";
           const runningCnt = wsRuns.filter((r) => r.status === "running").length;
           const approvalCnt = wsRuns.filter((r) => r.status === "waiting_approval").length;
@@ -480,7 +501,6 @@ export const OverviewScreen = memo(function OverviewScreen({
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
           return (
             <View
-              key={ws}
               ref={(el) => {
                 wsRowRefs.current[ws] = el;
               }}
@@ -507,14 +527,14 @@ export const OverviewScreen = memo(function OverviewScreen({
                     </View>
                   ) : approvalCnt > 0 ? (
                     <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.err} size={6} active />
+                      <PulseDot color={theme.err} size={6} active={isVisible} />
                       <Text style={[styles.livePillTxt, { color: theme.err }]}>
                         {approvalCnt} needs approval
                       </Text>
                     </View>
                   ) : runningCnt > 0 ? (
                     <View style={[styles.livePill, { backgroundColor: theme.warnBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.warn} size={6} active />
+                      <PulseDot color={theme.warn} size={6} active={isVisible} />
                       <Text style={[styles.livePillTxt, { color: theme.warn }]}>
                         {runningCnt} running
                       </Text>
@@ -553,13 +573,22 @@ export const OverviewScreen = memo(function OverviewScreen({
                 )}
               </View>
 
-              <ScrollView
+              <FlatList
                 horizontal
+                data={wsRuns}
+                keyExtractor={(r) => r.id}
                 scrollEnabled={!dragging}
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.stripRow}
-              >
-                {wsRuns.map((run) => {
+                windowSize={5}
+                initialNumToRender={4}
+                maxToRenderPerBatch={4}
+                getItemLayout={(_data, index) => ({
+                  length: CARD_STEP_W,
+                  offset: 14 + index * CARD_STEP_W,
+                  index,
+                })}
+                renderItem={({ item: run }) => {
                   const focused = activeRunId === run.id;
                   const isLifted = dragging?.run.id === run.id;
                   const title =
@@ -583,7 +612,6 @@ export const OverviewScreen = memo(function OverviewScreen({
                           : theme.ok;
                   return (
                     <Pressable
-                      key={run.id}
                       style={({ pressed }) => [
                         styles.miniCard,
                         {
@@ -616,7 +644,7 @@ export const OverviewScreen = memo(function OverviewScreen({
                       }}
                     >
                       <View style={styles.miniCardTop}>
-                        <PulseDot color={dotCol} size={8} active={isLive} />
+                        <PulseDot color={dotCol} size={8} active={isVisible && isLive} />
                         <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
@@ -664,29 +692,29 @@ export const OverviewScreen = memo(function OverviewScreen({
                       </View>
                     </Pressable>
                   );
-                })}
-
-                {/* + New Column Slot at the end of every workspace row */}
-                <Pressable
-                  style={({ pressed }) => [
-                    styles.addSlot,
-                    { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
-                    pressStyle(pressed, 0.95),
-                  ]}
-                  onPress={() => {
-                    if (draggingRef.current) return;
-                    void Haptics.selectionAsync();
-                    onNewInWorkspace(ws);
-                  }}
-                >
-                  <Text style={[styles.addPlus, { color: theme.accent }]}>+</Text>
-                  <Text style={[styles.addLbl, { color: theme.textMuted }]}>New</Text>
-                </Pressable>
-              </ScrollView>
+                }}
+                ListFooterComponent={
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.addSlot,
+                      { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
+                      pressStyle(pressed, 0.95),
+                    ]}
+                    onPress={() => {
+                      if (draggingRef.current) return;
+                      void Haptics.selectionAsync();
+                      onNewInWorkspace(ws);
+                    }}
+                  >
+                    <Text style={[styles.addPlus, { color: theme.accent }]}>+</Text>
+                    <Text style={[styles.addLbl, { color: theme.textMuted }]}>New</Text>
+                  </Pressable>
+                }
+              />
             </View>
           );
-        })}
-      </ScrollView>
+        }}
+      />
       </View>
 
       {/* Floating Drag Ghost Card */}
@@ -730,7 +758,9 @@ export const OverviewScreen = memo(function OverviewScreen({
       )}
     </View>
   );
-});
+  },
+  (prev, next) => !prev.isVisible && !next.isVisible,
+);
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, position: "relative" },
@@ -777,10 +807,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   wsToolTxt: { fontSize: 11, fontWeight: "500" },
-  stripRow: { paddingHorizontal: 14, gap: 10 },
+  stripRow: { paddingHorizontal: 14 },
   miniCard: {
     width: 210,
     height: 126,
+    marginRight: 10,
     borderRadius: 14,
     borderWidth: 1,
     padding: 11,

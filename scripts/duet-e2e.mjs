@@ -1096,6 +1096,150 @@ async function run() {
       ),
       JSON.stringify({ ...wsWarmCheck, newPageErrors: wsNewErrs }),
     );
+
+    // 19. Motion regressions: 0 animations ticking in hidden warm strips, Overview keeps ThreadPane toolbars mounted, Zen Focus keeps .ws-strip-shell mounted
+    const motionErrBefore = pageErrors.length;
+    const motionCheck = await cdp.eval(`
+      const warmAnims = document.getAnimations().filter((a) => {
+        const t = a.effect?.target;
+        return a.playState === "running" && Boolean(t?.closest?.(".ws-strip-warm"));
+      });
+      const animsInWarm = warmAnims.length;
+      const animNames = warmAnims.slice(0, 8).map((a) => (a.animationName || a.transitionProperty || a.constructor?.name) + ":" + (a.effect?.target?.className || a.effect?.target?.tagName));
+      const actionsBeforeOv = document.querySelectorAll(".thread-pane .tp-actions").length;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 220));
+      const actionsDuringOv = document.querySelectorAll(".thread-pane .tp-actions").length;
+      const stripSettledHidden = Boolean(document.querySelector(".strip-main-view.overview-settled"));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 240));
+
+      const shellEl = document.querySelector(".ws-strip-shell");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 180));
+      const shellKeptDuringZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 180));
+      const shellSameAfterZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
+      return { animsInWarm, animNames, actionsBeforeOv, actionsDuringOv, stripSettledHidden, shellKeptDuringZen, shellSameAfterZen };
+    `);
+    const motionNewErrs = pageErrors.length - motionErrBefore;
+    record(
+      "motion_warm_anim_pause_and_zero_teardown_overview_zen",
+      Boolean(
+        motionCheck.animsInWarm === 0 &&
+          motionCheck.actionsBeforeOv === motionCheck.actionsDuringOv &&
+          motionCheck.stripSettledHidden &&
+          motionCheck.shellKeptDuringZen &&
+          motionCheck.shellSameAfterZen &&
+          motionNewErrs === 0,
+      ),
+      JSON.stringify({ ...motionCheck, newPageErrors: motionNewErrs }),
+    );
+
+    // 20. Sending a half-width draft or side chat never duplicates the column to the right when SSE/refresh races ahead of POST /api/runs
+    const dupErrBefore = pageErrors.length;
+    const dupCheck = await cdp.eval(`
+      // Pick active workspace with at least 1 real thread, or spawn a draft directly via Alt+N
+      const origFetch = window.fetch.bind(window);
+      const fakeRunId = "run-e2e-nodup-" + Date.now();
+      let createCalled = false;
+      let capturedWs = "main";
+      let fakeRun = null;
+
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : (input?.url || "");
+        const method = (init?.method || (typeof input !== "string" ? input?.method : "GET") || "GET").toUpperCase();
+        if (method === "POST" && url.includes("/api/runs") && !url.includes("/steer")) {
+          createCalled = true;
+          const body = JSON.parse(String(init?.body || "{}"));
+          capturedWs = body.workspace || "main";
+          const now = Date.now();
+          fakeRun = {
+            id: fakeRunId,
+            workspace: capturedWs,
+            workflow_name: body.workflow || "quick",
+            title: "No-Dup E2E Thread",
+            prompt: body.prompt || "hello",
+            cwd: body.cwd || ".",
+            status: "running",
+            parent_run_id: body.parent_run_id || "",
+            thread_kind: body.thread_kind || "main",
+            archived: false,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            started_at: now,
+            finished_at: 0,
+          };
+          // Simulate backend broadcasting/syncing the new run BEFORE POST /api/runs resolves!
+          window.dispatchEvent(new Event("focus"));
+          await new Promise((r) => setTimeout(r, 80));
+          return new Response(
+            JSON.stringify({ run: fakeRun, steps: [], events: [], children: [], prompts: [] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && /\\/api\\/runs(\\?|$)/.test(url) && fakeRun) {
+          const resp = await origFetch(input, init);
+          const data = await resp.json();
+          const list = Array.isArray(data) ? [fakeRun, ...data] : data;
+          return new Response(JSON.stringify(list), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (method === "GET" && url.includes("/api/runs/" + fakeRunId)) {
+          return new Response(
+            JSON.stringify({ run: fakeRun, steps: [], events: [], children: [], prompts: [] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return origFetch(input, init);
+      };
+
+      try {
+        // Spawn a new draft column (Alt+N)
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", code: "KeyN", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 220));
+        const draftPane = document.querySelector('.ws-strip .draft-pane');
+        const draftTa = draftPane?.querySelector('textarea[data-draft-input]');
+        const colsBefore = document.querySelectorAll('.ws-strip .strip-col').length;
+        let colsAfter = -1;
+        let matchingCols = -1;
+        let btnDisabled = null;
+        if (draftTa) {
+          draftTa.focus();
+          draftTa.value = "Verify no duplicate column on send";
+          draftTa.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: "Verify no duplicate column on send", inputType: "insertText" }));
+          await new Promise((r) => setTimeout(r, 100));
+          const submitBtn = draftPane?.querySelector('button[type="submit"]');
+          btnDisabled = submitBtn ? submitBtn.disabled : null;
+          if (submitBtn && !submitBtn.disabled) {
+            submitBtn.click();
+          } else {
+            draftTa.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+          }
+          await new Promise((r) => setTimeout(r, 550));
+          colsAfter = document.querySelectorAll('.ws-strip .strip-col').length;
+          const saved = JSON.parse(localStorage.getItem("duet.strip.layout.v1") || "{}");
+          const wsCols = saved?.columnsByWs?.[capturedWs] || [];
+          matchingCols = wsCols.filter((c) => Array.isArray(c.runIds) && c.runIds.includes(fakeRunId)).length;
+        }
+        return { createCalled, hasDraftTa: Boolean(draftTa), btnDisabled, colsBefore, colsAfter, matchingCols };
+      } finally {
+        window.fetch = origFetch;
+      }
+    `);
+    const dupNewErrs = pageErrors.length - dupErrBefore;
+    record(
+      "draft_and_side_chat_send_no_duplicate_column",
+      Boolean(
+        dupCheck.hasDraftTa &&
+          dupCheck.createCalled &&
+          dupCheck.colsAfter === dupCheck.colsBefore &&
+          dupCheck.matchingCols === 1 &&
+          dupNewErrs === 0,
+      ),
+      JSON.stringify({ ...dupCheck, newPageErrors: dupNewErrs }),
+    );
   } finally {
     cdp?.close();
     try {

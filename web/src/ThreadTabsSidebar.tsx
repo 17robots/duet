@@ -776,7 +776,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         setStatusFilter("all");
         setNowTick(Date.now());
         void loadSidebarMetadata();
-        requestAnimationFrame(() => searchRef?.focus());
+        requestAnimationFrame(() => searchRef?.focus({ preventScroll: true }));
         const tickId = setInterval(() => setNowTick(Date.now()), 30000);
         return () => clearInterval(tickId);
       } else {

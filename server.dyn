@@ -3922,14 +3922,17 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
   region {
     // Support Last-Event-ID header or ?after=<id> query parameter for seamless reconnect.
     cursor: i64 = 0
+    had_client_cursor := false
     after_buf: [32]u8
     after_text := http.query_or(request, "after", after_buf[..], "") catch ""
     if after_text.len > 0 {
       cursor = parse.value<i64>(after_text) catch 0
+      had_client_cursor = true
     } else {
       last_hdr := http.request_header(request, "Last-Event-ID") catch ""
       if last_hdr.len > 0 {
         cursor = parse.value<i64>(last_hdr) catch 0
+        had_client_cursor = true
       } else {
         sync.lock(&app.eng.lock)
         cursor = app.eng.last_event_id
@@ -3956,8 +3959,8 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     )
     writer := http.body_writer(&body)
 
-    // Send reconnect hint + initial ready frame with boot_id, last_event_id & sync_version
-    // so Desktop & Mobile clients immediately detect restarts or missed events on reconnect.
+    // Send reconnect hint + initial ready frame with boot_id, last_event_id, sync_version & resync hint
+    // so Desktop & Mobile clients immediately detect restarts or missed ring events on reconnect.
     if once_mode {
       try io.write(writer, "retry: 150\n\n")
     } else {
@@ -3966,13 +3969,16 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     sync.lock(&app.eng.lock)
     head_event_id := app.eng.last_event_id
     srv_boot_id := app.eng.boot_id
+    ring_min := app.eng.ring_min_id
     sync.unlock(&app.eng.lock)
+    resync_needed := had_client_cursor && ring_min > 0 && cursor + 1 < ring_min
     sync_state_head := get_sync_state_db(app.eng)
     ready_payload := strings.format(
-      `{{"connected":true,"boot_id":{},"last_event_id":{},"sync_version":{}}}`,
+      `{{"connected":true,"boot_id":{},"last_event_id":{},"sync_version":{},"resync":{}}}`,
       srv_boot_id,
       head_event_id,
       sync_state_head.version,
+      resync_needed,
     )
     init_buf: [512]u8
     init_frame := try http.sse_event(init_buf[..], "ready", "", ready_payload)
@@ -3987,9 +3993,40 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         if events.len > 0 {
           for ev in events {
             region scratch {
-              encoded := json.marshal<EventRecord>(ev) catch { continue }
               id_text := strings.format_i64(ev.id)
-              frame := http.sse_event(frame_buf, "duet", id_text, encoded) catch { continue }
+              encoded := json.marshal<EventRecord>(ev) catch {
+                cursor = ev.id
+                continue
+              }
+              // Guard against oversized payloads (> 64 KiB) stalling the stream forever:
+              // dynamically size scratch buffer up to 2 MiB, or fall back to a compact run_synced ping.
+              if encoded.len > 2 * MiB {
+                if ev.run_id.len > 0 {
+                  fallback_ev := EventRecord{
+                    id: ev.id,
+                    run_id: ev.run_id,
+                    step_id: ev.step_id,
+                    kind: "run_synced",
+                    text: "oversize_sse_sync",
+                    ts: ev.ts,
+                  }
+                  encoded = json.marshal<EventRecord>(fallback_ev) catch {
+                    cursor = ev.id
+                    continue
+                  }
+                } else {
+                  cursor = ev.id
+                  continue
+                }
+              }
+              target_buf := frame_buf
+              if encoded.len + 512 > frame_buf.len {
+                target_buf = #alloc([]u8, encoded.len + 512)
+              }
+              frame := http.sse_event(target_buf, "duet", id_text, encoded) catch {
+                cursor = ev.id
+                continue
+              }
               io.write(writer, frame) catch { return }
               cursor = ev.id
             }
@@ -4017,6 +4054,12 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
             io.write(writer, ": ping\n\n") catch { return }
           }
         } else {
+          // Never busy-spin if no events were returned despite last_event_id > cursor.
+          if app.eng.ring_min_id > 0 && cursor + 1 < app.eng.ring_min_id {
+            cursor = app.eng.ring_min_id - 1
+          } else {
+            cursor = app.eng.last_event_id
+          }
           sync.unlock(&app.eng.lock)
         }
       }

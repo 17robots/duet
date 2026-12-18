@@ -13,6 +13,7 @@ import {
   ActivityIndicator,
   Animated,
   Dimensions,
+  FlatList,
   Image,
   Keyboard,
   KeyboardAvoidingView,
@@ -149,7 +150,7 @@ interface ThreadScreenProps {
   onBack: () => void;
   onOptimisticSteer?: (runId: string, prompt: string, provider?: string) => string;
   onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onHydrateRun?: (runId: string) => void;
   onMoveRunToWorkspace?: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
@@ -1234,7 +1235,7 @@ export function ThreadScreen({
   const [tts, setTts] = useState<MobileTtsState>(() => getTtsState());
   const [suggestedPrompt, setSuggestedPrompt] = useState("");
   const lastSuggestKeyRef = useRef("");
-  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const scrollRef = useRef<FlatList<StepRecord>>(null);
 
   useEffect(() => {
     const unsub = subscribeTts(setTts);
@@ -1318,6 +1319,8 @@ export function ThreadScreen({
   const colPillLayoutsRef = useRef<Record<string, { x: number; width: number }>>({});
   const [visibleTurnCount, setVisibleTurnCount] = useState(12);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const keyboardVisibleRef = useRef(false);
+  keyboardVisibleRef.current = keyboardVisible;
   const [androidKbPad, setAndroidKbPad] = useState(0);
   const [swipePeek, setSwipePeek] = useState<{ dir: -1 | 1; label: string; ready: boolean } | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1371,7 +1374,24 @@ export function ThreadScreen({
   }, []);
 
   const run = detail?.run ?? null;
-  const isRunning = run?.status === "running";
+  const isRunning = run?.status === "running" || run?.status === "pending";
+  const headerStatus = !connected
+    ? { label: "Reconnecting…", color: theme.warn, pulse: true }
+    : !run
+      ? { label: "", color: theme.ok, pulse: false }
+      : run.status === "waiting_approval"
+        ? { label: "Needs approval", color: theme.err, pulse: true }
+        : run.status === "waiting_input"
+          ? { label: "Needs input", color: theme.warn, pulse: true }
+          : run.status === "running" || run.status === "pending"
+            ? { label: "Working…", color: theme.accent, pulse: true }
+            : run.status === "rate_limited"
+              ? { label: "Rate limited", color: theme.warn, pulse: true }
+              : run.status === "failed"
+                ? { label: "Failed", color: theme.err, pulse: false }
+                : run.status === "cancelled"
+                  ? { label: "Stopped", color: theme.textMuted, pulse: false }
+                  : { label: "Done", color: theme.ok, pulse: false };
   const isT3Synced = Boolean(run && isT3SyncedRun(run.external_ref));
   const sourceLabel = run ? importSourceLabel(run.external_ref, run.workflow_name) : "";
   const title = run
@@ -1414,6 +1434,9 @@ export function ThreadScreen({
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gs) =>
         Math.abs(gs.dx) > 14 || Math.abs(gs.dy) > 16,
+      onPanResponderGrant: () => {
+        if (keyboardVisibleRef.current) Keyboard.dismiss();
+      },
       onPanResponderMove: (_evt, gs) => {
         if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2) {
           const canGlide = wsColumnsRef.current.length >= 2;
@@ -1534,6 +1557,7 @@ export function ThreadScreen({
         return absX > 16 && absX > absY * 1.4;
       },
       onPanResponderGrant: (_evt, gs) => {
+        if (keyboardVisibleRef.current) Keyboard.dismiss();
         detentFiredRef.current = false;
         if (gs.x0 < 36 && gs.dx >= 0) {
           swipeModeRef.current = "drawer";
@@ -1739,7 +1763,12 @@ export function ThreadScreen({
   const activityByStep = useMemo(() => {
     const map: Record<string, EventRecord[]> = {};
     for (const ev of detail?.events ?? []) {
-      if (ev.kind === "thought" || ev.kind === "command" || ev.kind === "tool") {
+      if (
+        ev.kind === "thought" ||
+        ev.kind === "command" ||
+        ev.kind === "tool" ||
+        (ev.kind === "info" && ev.text && !ev.text.startsWith("POST "))
+      ) {
         (map[ev.step_id] ??= []).push(ev);
       }
     }
@@ -1923,6 +1952,7 @@ export function ThreadScreen({
 
   const openThreadInfoSheet = useCallback(
     (initialPr: PrReference | null = null) => {
+      Keyboard.dismiss();
       void Haptics.selectionAsync();
       setInfoInitialPr(initialPr);
       setInfoOpen(true);
@@ -2402,15 +2432,19 @@ export function ThreadScreen({
             </View>
           )}
         </Pressable>
-        <View style={styles.headerMid}>
+        <Pressable
+          style={styles.headerMid}
+          disabled={!keyboardVisible}
+          onPress={() => Keyboard.dismiss()}
+        >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
             {title}
           </Text>
           <View style={styles.headerMetaRow}>
             <PulseDot
-              color={isRunning ? theme.accent : connected ? theme.ok : theme.warn}
+              color={headerStatus.color}
               size={6}
-              active={isRunning || !connected}
+              active={headerStatus.pulse}
             />
             <Text style={[styles.headerWs, { color: theme.textMuted }]} numberOfLines={1}>
               {run
@@ -2418,8 +2452,10 @@ export function ThreadScreen({
                     run.workflow_name && run.workflow_name !== "quick" && run.workflow_name !== "imported"
                       ? ` · ⑂ ${run.workflow_name}`
                       : ""
-                  }${isRunning ? " · Live" : ""}`
-                : host.name}
+                  }${headerStatus.label ? ` · ${headerStatus.label}` : ""}`
+                : connected
+                  ? host.name
+                  : `${host.name} · Reconnecting…`}
             </Text>
             {sourceLabel ? (
               <Pressable
@@ -2437,7 +2473,7 @@ export function ThreadScreen({
               </Pressable>
             ) : null}
           </View>
-        </View>
+        </Pressable>
 
         <View style={styles.headerRight}>
           {run && (
@@ -2694,8 +2730,16 @@ export function ThreadScreen({
           contentContainerStyle={styles.blankContent}
           scrollEnabled={!scrollLocked}
           keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
+          keyboardDismissMode="on-drag"
+          onScrollBeginDrag={() => {
+            if (keyboardVisibleRef.current) Keyboard.dismiss();
+          }}
         >
+          <Pressable
+            disabled={!keyboardVisible}
+            onPress={() => Keyboard.dismiss()}
+            style={{ flexGrow: 1, gap: 16 }}
+          >
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -2798,16 +2842,30 @@ export function ThreadScreen({
               })}
             </View>
           )}
+          </Pressable>
         </ScrollView>
       ) : (
-      <ScrollView
+      <FlatList
         ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
         scrollEnabled={!scrollLocked}
         scrollEventThrottle={48}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="interactive"
+        keyboardDismissMode="on-drag"
+        onScrollBeginDrag={() => {
+          if (keyboardVisibleRef.current) Keyboard.dismiss();
+        }}
+        windowSize={7}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        removeClippedSubviews={Platform.OS === "android"}
+        data={
+          detail.steps.length > visibleTurnCount
+            ? detail.steps.slice(detail.steps.length - visibleTurnCount)
+            : detail.steps
+        }
+        keyExtractor={(step) => step.step_id}
         refreshControl={
           <RefreshControl
             refreshing={pullRefreshing}
@@ -2816,8 +2874,16 @@ export function ThreadScreen({
             onRefresh={() => {
               void Haptics.selectionAsync();
               setPullRefreshing(true);
-              onRefresh();
-              setTimeout(() => setPullRefreshing(false), 650);
+              void (async () => {
+                try {
+                  if (run && sourceLabel) {
+                    await duetApi.syncRun(host, run.id).catch(() => {});
+                  }
+                  await onRefresh();
+                } finally {
+                  setPullRefreshing(false);
+                }
+              })();
             }}
           />
         }
@@ -2834,64 +2900,61 @@ export function ThreadScreen({
             scrollRef.current?.scrollToEnd({ animated: false });
           }
         }}
-      >
-        {(() => {
-          const allSteps = detail.steps;
-          const hiddenCount = Math.max(0, allSteps.length - visibleTurnCount);
-          const visibleSteps = hiddenCount > 0 ? allSteps.slice(hiddenCount) : allSteps;
+        ListHeaderComponent={
+          detail.steps.length > visibleTurnCount ? (
+            <Pressable
+              style={[
+                styles.loadEarlierBtn,
+                { borderColor: theme.border, backgroundColor: theme.bgCard },
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setVisibleTurnCount((c) => c + 12);
+              }}
+            >
+              <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
+                Load earlier turns ({detail.steps.length - visibleTurnCount} hidden)
+              </Text>
+            </Pressable>
+          ) : undefined
+        }
+        renderItem={({ item: step, index: localIdx }) => {
+          const hiddenCount = Math.max(0, detail.steps.length - visibleTurnCount);
+          const absIdx = hiddenCount + localIdx;
           return (
-            <>
-              {hiddenCount > 0 && (
-                <Pressable
-                  style={[
-                    styles.loadEarlierBtn,
-                    { borderColor: theme.border, backgroundColor: theme.bgCard },
-                  ]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setVisibleTurnCount((c) => c + 12);
-                  }}
-                >
-                  <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
-                    Load earlier turns ({hiddenCount} hidden)
-                  </Text>
-                </Pressable>
-              )}
-              {visibleSteps.map((step, localIdx) => {
-                const absIdx = hiddenCount + localIdx;
-                return (
-                  <TurnRow
-                    key={step.step_id}
-                    runId={run.id}
-                    step={step}
-                    fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
-                    acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
-                    approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
-                    htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
-                    prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
-                    expanded={Boolean(expandedSteps[step.step_id])}
-                    copiedUser={copiedKey === `u:${step.step_id}`}
-                    copiedAssistant={copiedKey === `a:${step.step_id}`}
-                    speakingAssistant={tts.speaking && tts.activeId === step.step_id}
-                    ttsSupported={tts.supported}
-                    hasNextWaiting={Boolean(nextWaitingCol)}
-                    host={host}
-                    onToggleExpand={handleToggleExpandStep}
-                    onCopy={copySnippet}
-                    onSpeak={handleSpeakTurn}
-                    onImplementPlan={(content) => void handleImplementPlan(content)}
-                    onApprove={handleApprove}
-                    onRetry={handleRetry}
-                    onOpenFile={onOpenFile}
-                    onPreviewImage={handlePreviewImage}
-                    onOpenHtmlPreview={openHtmlPreview}
-                    onOpenPr={(pr) => openThreadInfoSheet(pr)}
-                  />
-                );
-              })}
-            </>
+            <Pressable disabled={!keyboardVisible} onPress={() => Keyboard.dismiss()}>
+              <TurnRow
+                runId={run.id}
+                step={step}
+                fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
+                acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
+                approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
+                htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
+                prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
+                expanded={Boolean(expandedSteps[step.step_id])}
+                copiedUser={copiedKey === `u:${step.step_id}`}
+                copiedAssistant={copiedKey === `a:${step.step_id}`}
+                speakingAssistant={tts.speaking && tts.activeId === step.step_id}
+                ttsSupported={tts.supported}
+                hasNextWaiting={Boolean(nextWaitingCol)}
+                host={host}
+                onToggleExpand={handleToggleExpandStep}
+                onCopy={copySnippet}
+                onSpeak={handleSpeakTurn}
+                onImplementPlan={(content) => void handleImplementPlan(content)}
+                onApprove={handleApprove}
+                onRetry={handleRetry}
+                onOpenFile={onOpenFile}
+                onPreviewImage={handlePreviewImage}
+                onOpenHtmlPreview={openHtmlPreview}
+                onOpenPr={(pr) => openThreadInfoSheet(pr)}
+              />
+            </Pressable>
           );
-        })()}
+        }}
+        ListFooterComponentStyle={{ flexGrow: 1 }}
+        ListFooterComponent={
+          <>
 
         {/* Live Tasks Progress Card */}
         {(() => {
@@ -3141,7 +3204,15 @@ export function ThreadScreen({
             }}
           />
         ))}
-      </ScrollView>
+            {keyboardVisible && (
+              <Pressable
+                style={{ flexGrow: 1, minHeight: 24 }}
+                onPress={() => Keyboard.dismiss()}
+              />
+            )}
+          </>
+        }
+      />
       )}
 
       {/* Floating Jump-to-Bottom Button (smooth spring slide+fade) */}
@@ -3701,6 +3772,23 @@ export function ThreadScreen({
                 </ScrollView>
 
                 <View style={styles.composerRight}>
+                  {keyboardVisible && (
+                    <Pressable
+                      accessibilityLabel="Hide keyboard"
+                      style={({ pressed }) => [
+                        styles.kbDismissBtn,
+                        { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                        pressStyle(pressed, 0.9),
+                      ]}
+                      hitSlop={6}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        Keyboard.dismiss();
+                      }}
+                    >
+                      <Text style={[styles.kbDismissTxt, { color: theme.textMuted }]}>⌄</Text>
+                    </Pressable>
+                  )}
                   {isRunning && run && (
                     <Pressable
                       style={({ pressed }) => [
@@ -4361,7 +4449,7 @@ const styles = StyleSheet.create({
     elevation: 4,
   },
   swipePeekTxt: { fontSize: 12, fontWeight: "600" },
-  scrollContent: { paddingHorizontal: 14, paddingVertical: 12, gap: 14 },
+  scrollContent: { flexGrow: 1, paddingHorizontal: 14, paddingVertical: 12, gap: 14 },
   turnBlock: { gap: 8 },
   userRow: { alignItems: "flex-end", gap: 5 },
   userBubble: {
@@ -4558,6 +4646,20 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     alignItems: "center",
     justifyContent: "center",
+  },
+  kbDismissBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  kbDismissTxt: {
+    fontSize: 16,
+    fontWeight: "600",
+    lineHeight: 18,
+    marginTop: -2,
   },
   sendTxt: { fontSize: 16, fontWeight: "700" },
   voiceBar: {

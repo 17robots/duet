@@ -166,6 +166,26 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
       }
       return
     }
+    if kind == "item.started" {
+      item := json.object_get(root, "item")
+      item_type := json_str(item, "type")
+      case item_type {
+        "command_execution" => {
+          cmd := json_str(item, "command")
+          if cmd.len > 0 {
+            emit_event(eng, run_id, step_id, "command", strings.format("$ {}", cmd))
+          }
+        }
+        "mcp_tool_call" => {
+          tname := json_str(item, "tool")
+          if tname.len > 0 {
+            emit_event(eng, run_id, step_id, "tool", strings.format("MCP {}", tname))
+          }
+        }
+        _ => {}
+      }
+      return
+    }
     if kind == "item.completed" {
       item := json.object_get(root, "item")
       item_type := json_str(item, "type")
@@ -181,9 +201,12 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
           }
         }
         "command_execution" => {
-          cmd := json_str(item, "command")
-          if cmd.len > 0 {
-            emit_event(eng, run_id, step_id, "command", strings.format("$ {}", cmd))
+          // Already emitted on item.started; emit concise failure note if exit_code != 0.
+          ec_v := json.object_get(item, "exit_code")
+          if ec_v != nil && ec_v.text.len > 0 && ec_v.text != "0" {
+            cmd := json_str(item, "command")
+            if cmd.len > 90 { cmd = cmd[..90] }
+            emit_event(eng, run_id, step_id, "info", strings.format("Command exited {}: {}", ec_v.text, cmd))
           }
         }
         "file_change" => {
@@ -192,12 +215,7 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
             emit_event(eng, run_id, step_id, "tool", strings.format("Edit {}", fpath))
           }
         }
-        "mcp_tool_call" => {
-          tname := json_str(item, "tool")
-          if tname.len > 0 {
-            emit_event(eng, run_id, step_id, "tool", strings.format("MCP {}", tname))
-          }
-        }
+        "mcp_tool_call" => {}
         "reasoning" => {
           text := json_str(item, "text")
           if text.len > 0 {
@@ -298,14 +316,119 @@ struct AntigravityResultEvent {
   result: AntigravityResultWrap,
 }
 
+struct AntigravityStreamState {
+  conv_id: [128]u8,
+  conv_id_len: usize,
+  transcript_offset: usize,
+  initialized_offset: bool,
+}
+
+fn agy_set_conv_id(st: *AntigravityStreamState, cid: str) {
+  if st == nil || cid.len == 0 { return }
+  n := cid.len
+  if n > st.conv_id.len { n = st.conv_id.len }
+  same := n == st.conv_id_len
+  if same {
+    for i in 0..n {
+      if st.conv_id[i] != cid[i] {
+        same = false
+        break
+      }
+    }
+  }
+  if same { return }
+  for i in 0..n {
+    st.conv_id[i] = cid[i]
+  }
+  st.conv_id_len = n
+  st.transcript_offset = 0
+  st.initialized_offset = false
+}
+
+// Antigravity's `--output-format stream-json` omits model thinking text from stdout,
+// but writes each completed PLANNER_RESPONSE (with its `thinking` summary) immediately
+// to `~/.gemini/antigravity-cli/brain/<cid>/.system_generated/logs/transcript.jsonl`.
+// Tail only newly appended bytes so resumed sessions never replay historical thoughts.
+fn sync_antigravity_live_thoughts(
+  eng: *Engine,
+  run_id: str,
+  step_id: str,
+  st: *AntigravityStreamState,
+  seed_only: bool,
+) {
+  if st == nil || st.conv_id_len == 0 { return }
+  region {
+    home := home_dir()
+    if home.len == 0 { return }
+    cid := strings.from_bytes(st.conv_id[..st.conv_id_len])
+    tpath := strings.format(
+      "{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl",
+      trim_trailing_slash(home),
+      cid,
+    )
+    if !fs.exists(tpath) {
+      if seed_only {
+        st.transcript_offset = 0
+        st.initialized_offset = true
+      }
+      return
+    }
+    raw := read_text_capped(tpath, 16 * MiB) catch { return }
+    if seed_only || !st.initialized_offset {
+      st.transcript_offset = raw.len
+      st.initialized_offset = true
+      return
+    }
+    if raw.len <= st.transcript_offset { return }
+
+    pos := st.transcript_offset
+    consumed := pos
+    for pos < raw.len {
+      nl := strings.find_byte(raw[pos..], '\n') catch { break }
+      line := strings.trim(raw[pos..pos + nl])
+      pos += nl + 1
+      consumed = pos
+      if line.len == 0 || line[0] != '{' { continue }
+      region scratch {
+        obj := json.parse(line) catch { continue }
+        if !json.is_object(obj) { continue }
+        if json_str(obj, "type") != "PLANNER_RESPONSE" { continue }
+        th := strings.trim(json_str(obj, "thinking"))
+        if th.len > 0 {
+          if th.len > 1200 { th = th[..1200] }
+          emit_event(eng, run_id, step_id, "thought", th)
+        }
+      }
+    }
+    st.transcript_offset = consumed
+  }
+}
+
 // Parses one NDJSON line from Antigravity CLI (`antigravity --output-format stream-json --print=...`).
 // Event envelope: {"event":"init"|"step_update"|"result", ...}
 fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *strings.Builder) in region out_reg {
+  in out_reg {
+    handle_antigravity_line_with_state(eng, run_id, step_id, line, out, nil)
+  }
+}
+
+fn handle_antigravity_line_with_state(
+  eng: *Engine,
+  run_id: str,
+  step_id: str,
+  line: str,
+  out: *strings.Builder,
+  st: *AntigravityStreamState,
+) in region out_reg {
   trimmed := strings.trim(line)
   if trimmed.len == 0 { return }
   region {
     root := json.parse(trimmed) catch {
-      emit_event(eng, run_id, step_id, "log", trimmed)
+      if strings.contains(trimmed, "waiting for") || strings.contains(trimmed, "background task") {
+        emit_event(eng, run_id, step_id, "info", trimmed)
+      } else {
+        emit_event(eng, run_id, step_id, "log", trimmed)
+      }
       return
     }
 
@@ -313,16 +436,21 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
     if cid.len == 0 { cid = json_str(root, "session_id") }
     if cid.len > 0 {
       set_run_session_id(eng, run_id, cid)
+      agy_set_conv_id(st, cid)
     }
 
     ev := json_str(root, "event")
-    if ev == "init" { return }
+    if ev == "init" {
+      sync_antigravity_live_thoughts(eng, run_id, step_id, st, true)
+      return
+    }
 
     if ev == "step_update" {
       su := json.object_get(root, "step_update")
       su_cid := json_str(su, "conversation_id")
       if su_cid.len > 0 {
         set_run_session_id(eng, run_id, su_cid)
+        agy_set_conv_id(st, su_cid)
       }
 
       th := json_str(su, "thinking_delta")
@@ -334,19 +462,49 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
         emit_event(eng, run_id, step_id, "thought", th)
       }
 
+      st_type := json_str(su, "step_type")
+      state := json_str(su, "state")
+
       td := json_str(su, "text_delta")
       if td.len > 0 {
         in out_reg { strings.push(out, td) }
         emit_event(eng, run_id, step_id, "chunk", td)
+        if st_type == "agent_response" && (state == "DONE" || state == "COMPLETED") {
+          sync_antigravity_live_thoughts(eng, run_id, step_id, st, false)
+        }
         return
       }
 
-      st_type := json_str(su, "step_type")
-      state := json_str(su, "state")
+      if st_type == "agent_response" && (state == "DONE" || state == "COMPLETED") {
+        sync_antigravity_live_thoughts(eng, run_id, step_id, st, false)
+        return
+      }
+
       tool_info := json.object_get(su, "tool_info")
       params := json.object_get(tool_info, "parameters")
       if st_type != "user_input" && st_type != "agent_response" && st_type.len > 0 {
         if state == "ACTIVE" || state == "RUNNING" || state == "PENDING" {
+          raw_tname := json_str(su, "tool_name")
+          if raw_tname.len == 0 { raw_tname = json_str(tool_info, "name") }
+          if raw_tname == "update_steps" {
+            steps_arr := json.object_get(params, "steps")
+            if steps_arr != nil && steps_arr.kind == .Array {
+              emit_event(eng, run_id, step_id, "tasks", json_value_to_string(steps_arr))
+              // Also surface the active step title in the live activity peek
+              sn := json.count(steps_arr)
+              for si in 0..sn {
+                sitem := json.at(steps_arr, si)
+                if json_str(sitem, "status") == "in_progress" {
+                  stitle := strings.trim(json_str(sitem, "title"))
+                  if stitle.len > 0 {
+                    emit_event(eng, run_id, step_id, "info", strings.format("Step: {}", stitle))
+                    break
+                  }
+                }
+              }
+            }
+            return
+          }
           cmd := json_str(su, "command")
           if cmd.len == 0 { cmd = json_str(params, "CommandLine") }
           if cmd.len == 0 { cmd = json_str(params, "command") }
@@ -354,8 +512,7 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
             emit_event(eng, run_id, step_id, "command", strings.format("$ {}", cmd))
           } else {
             tname := json_str(su, "title")
-            if tname.len == 0 { tname = json_str(su, "tool_name") }
-            if tname.len == 0 { tname = json_str(tool_info, "name") }
+            if tname.len == 0 { tname = raw_tname }
             if tname.len == 0 { tname = json_str(su, "name") }
             if tname.len == 0 { tname = st_type }
             tpath := json_str(su, "path")
@@ -365,6 +522,15 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
             if tpath.len == 0 { tpath = json_str(params, "file_path") }
             if tpath.len == 0 && tname == "invoke_subagent" {
               tpath = strip_outer_quotes(json_str(params, "Role"))
+            }
+            if tpath.len == 0 && tname == "manage_task" {
+              tpath = strip_outer_quotes(json_str(params, "Action"))
+            }
+            if tpath.len == 0 && tname == "search_web" {
+              tpath = strip_outer_quotes(json_str(params, "query"))
+            }
+            if tpath.len == 0 && tname == "run_workflow" {
+              tpath = strip_outer_quotes(json_str(params, "Description"))
             }
             if tpath.len > 0 && !strings.contains(tname, tpath) {
               emit_event(eng, run_id, step_id, "tool", strings.format("{} {}", tname, tpath))
@@ -392,6 +558,20 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
                 false,
               )
             }
+          } else {
+            out_txt := json_str(tool_info, "output")
+            if strings.contains(out_txt, "running as a background task") {
+              emit_event(eng, run_id, step_id, "info", "Command running in background…")
+            } else if strings.starts_with(out_txt, "Command exited with code ") &&
+              !strings.starts_with(out_txt, "Command exited with code 0")
+            {
+              nl := strings.find_byte(out_txt, '\n') catch out_txt.len
+              first_line := strings.trim(out_txt[..nl])
+              if first_line.len > 180 { first_line = first_line[..180] }
+              if first_line.len > 0 {
+                emit_event(eng, run_id, step_id, "info", first_line)
+              }
+            }
           }
         } else if state == "ERROR" {
           err_obj := json.object_get(tool_info, "error")
@@ -415,7 +595,9 @@ fn handle_antigravity_line(eng: *Engine, run_id: str, step_id: str, line: str, o
       r_cid := json_str(res_obj, "conversation_id")
       if r_cid.len > 0 {
         set_run_session_id(eng, run_id, r_cid)
+        agy_set_conv_id(st, r_cid)
       }
+      sync_antigravity_live_thoughts(eng, run_id, step_id, st, false)
       parent_ok := true
       parent_run := get_run(eng, run_id) catch {
         parent_ok = false
@@ -847,6 +1029,7 @@ fn run_streaming_process_with_perm(
   raw_all := strings.make_builder(4096)
   non_json_notes := strings.make_builder(256)
   seen_json_lines: usize = 0
+  agy_state := AntigravityStreamState{}
   buf: [4096]u8
 
   for {
@@ -864,7 +1047,7 @@ fn run_streaming_process_with_perm(
           .Claude => handle_claude_line(eng, run_id, step_id, line, &out)
           .Codex => handle_codex_line(eng, run_id, step_id, line, &out)
           .Gemini => handle_gemini_line(eng, run_id, step_id, line, &out)
-          .Antigravity => handle_antigravity_line(eng, run_id, step_id, line, &out)
+          .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, line, &out, &agy_state)
           .OpenCode => handle_opencode_line(eng, run_id, step_id, line, &out)
           .Pi => handle_pi_line(eng, run_id, step_id, line, &out)
           .Plain => handle_plain_line(eng, run_id, step_id, line, &out)
@@ -884,7 +1067,7 @@ fn run_streaming_process_with_perm(
       .Claude => handle_claude_line(eng, run_id, step_id, tail, &out)
       .Codex => handle_codex_line(eng, run_id, step_id, tail, &out)
       .Gemini => handle_gemini_line(eng, run_id, step_id, tail, &out)
-      .Antigravity => handle_antigravity_line(eng, run_id, step_id, tail, &out)
+      .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, tail, &out, &agy_state)
       .OpenCode => handle_opencode_line(eng, run_id, step_id, tail, &out)
       .Pi => handle_pi_line(eng, run_id, step_id, tail, &out)
       .Plain => handle_plain_line(eng, run_id, step_id, tail, &out)
@@ -1954,7 +2137,7 @@ fn build_duet_host_prompt(
   } else {
     strings.push(&b, "- Ordinary tasks need no orchestration tools. For independent parallel or cross-provider work, you may spawn a subagent with `duet delegate --role \"<role>\" --prompt \"<task>\" [--provider claude|codex|antigravity]` (`DUET_RUN_ID` and `DUET_URL` are set).\n")
   }
-  strings.push(&b, "- Keep responses concise and direct. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
+  strings.push(&b, "- Keep responses concise and direct. On longer multi-step tasks, share brief 1-line progress updates between major phases (and keep `update_steps` / `update_tasks` updated) so the user can follow along live. Link referenced or modified files as `[basename:line](/abs/path/to/file#Lline)` so clicking opens them in duet.\n")
   strings.push(&b, "- Use standard GFM Markdown, fenced code blocks with language tags, and `mermaid` blocks for diagrams.\n")
   if is_subagent {
     strings.push(&b, "- Native Duet MCP tools (auto-injected as `duet`): `ask_question`, `request_secret` (`delivery: \"file\"` writes 0600 file for sudo stdin), `html_preview`, `html_render`, `update_tasks`, `board_post`, `board_read`, `verify_project`, and `preview_status`/`preview_open`/`preview_snapshot`/`preview_click`/`preview_fill`/`preview_evaluate` (shared browser).\n")

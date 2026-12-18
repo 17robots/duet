@@ -14,8 +14,8 @@ use "vendor/sqlite"
 const MaxActiveChildren: usize = 64
 const MaxStepWorkers: usize = 128
 const MaxPushWorkers: usize = 32
-const EventRingHalf: usize = 256
-const EventRingCap: usize = 512
+const EventRingHalf: usize = 1024
+const EventRingCap: usize = 2048
 
 struct ActiveChild {
   active: bool,
@@ -2151,6 +2151,44 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   return rows[..idx]
 }
 
+fn ring_read_after_locked(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
+  start: usize = 0
+  valid := ring_valid_window_locked(eng, &start)
+  max_take := #cast(usize, limit)
+  cnt: usize = 0
+  for k in 0..valid {
+    pos := (start + k) % EventRingCap
+    if eng.ring_halves[pos / EventRingHalf].items[pos % EventRingHalf].id > after_id {
+      cnt += 1
+      if cnt >= max_take { break }
+    }
+  }
+  if cnt == 0 {
+    empty: []EventRecord
+    return empty
+  }
+  out := #alloc([]EventRecord, cnt)
+  oi: usize = 0
+  for k in 0..valid {
+    pos := (start + k) % EventRingCap
+    rh := &eng.ring_halves[pos / EventRingHalf]
+    slot := pos % EventRingHalf
+    if rh.items[slot].id > after_id {
+      out[oi] = EventRecord{
+        id: rh.items[slot].id,
+        run_id: #clone(rh.items[slot].run_id),
+        step_id: #clone(rh.items[slot].step_id),
+        kind: #clone(rh.items[slot].kind),
+        text: #clone(rh.items[slot].text),
+        ts: rh.items[slot].ts,
+      }
+      oi += 1
+      if oi >= cnt { break }
+    }
+  }
+  return out[..oi]
+}
+
 fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
@@ -2162,44 +2200,13 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
 
   // Fast path: serve live SSE stream directly from the in-memory ring buffer (0 SQLite queries!).
   if eng.ring_min_id > 0 && after_id + 1 >= eng.ring_min_id {
-    start: usize = 0
-    valid := ring_valid_window_locked(eng, &start)
-    max_take := #cast(usize, limit)
-    cnt: usize = 0
-    for k in 0..valid {
-      pos := (start + k) % EventRingCap
-      if eng.ring_halves[pos / EventRingHalf].items[pos % EventRingHalf].id > after_id {
-        cnt += 1
-        if cnt >= max_take { break }
-      }
-    }
-    if cnt == 0 {
-      empty: []EventRecord
-      return empty
-    }
-    out := #alloc([]EventRecord, cnt)
-    oi: usize = 0
-    for k in 0..valid {
-      pos := (start + k) % EventRingCap
-      rh := &eng.ring_halves[pos / EventRingHalf]
-      slot := pos % EventRingHalf
-      if rh.items[slot].id > after_id {
-        out[oi] = EventRecord{
-          id: rh.items[slot].id,
-          run_id: #clone(rh.items[slot].run_id),
-          step_id: #clone(rh.items[slot].step_id),
-          kind: #clone(rh.items[slot].kind),
-          text: #clone(rh.items[slot].text),
-          ts: rh.items[slot].ts,
-        }
-        oi += 1
-        if oi >= cnt { break }
-      }
-    }
-    return out[..oi]
+    return ring_read_after_locked(eng, after_id, limit)
   }
 
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM (SELECT id FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2)") catch {
+    if eng.ring_min_id > 0 {
+      return ring_read_after_locked(eng, after_id, limit)
+    }
     empty: []EventRecord
     return empty
   }
@@ -2210,6 +2217,11 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
   }
   sqlite.finalize(&stmt_cnt)
   if total == 0 {
+    // All events after `after_id` were ephemeral RAM-only chunks (never written to SQLite).
+    // Serve whatever remains in the in-memory ring so SSE never spins or drops live tokens!
+    if eng.ring_min_id > 0 {
+      return ring_read_after_locked(eng, after_id, limit)
+    }
     empty: []EventRecord
     return empty
   }

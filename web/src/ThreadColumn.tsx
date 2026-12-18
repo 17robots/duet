@@ -1451,10 +1451,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     () => props.focused && !isInactive(),
     (isFocused) => {
       if (!isFocused) return;
-      const tryFocus = () => {
-        if (document.querySelector(".modal-backdrop")) return;
+      const tryFocus = (): boolean => {
+        if (document.querySelector(".modal-backdrop")) return true;
         const sel = window.getSelection();
-        if (sel && sel.type === "Range" && sel.toString().length > 0) return;
+        if (sel && sel.type === "Range" && sel.toString().length > 0) return true;
         const thisPane = composerWrapRef?.closest(".thread-pane");
         const ae = document.activeElement as HTMLElement | null;
         if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) {
@@ -1464,14 +1464,21 @@ export function ThreadPane(props: ThreadPaneProps) {
             ae.closest(".modal-backdrop, .glass-menu, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud") ||
             (thisPane && thisPane.contains(ae))
           ) {
-            return;
+            return true;
           }
         }
         const ta = composerWrapRef?.querySelector("textarea") as HTMLTextAreaElement | null;
-        ta?.focus({ preventScroll: true });
+        if (ta) {
+          ta.focus({ preventScroll: true });
+          return true;
+        }
+        return false;
       };
-      tryFocus();
-      requestAnimationFrame(tryFocus);
+      if (!tryFocus()) {
+        requestAnimationFrame(() => {
+          if (props.focused && !isInactive()) tryFocus();
+        });
+      }
     },
   );
 
@@ -1669,8 +1676,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     const stepIds = new Set(list.map((s) => s.step_id));
     const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
     for (const ev of events()) {
-      // Strictly allow only genuine thinking, command, and tool events into the thinking drawer
-      if (ev.kind !== "thought" && ev.kind !== "command" && ev.kind !== "tool") continue;
+      // Surface genuine thinking, commands, tools, and live status info (background tasks, active checklist step, errors)
+      if (
+        ev.kind !== "thought" &&
+        ev.kind !== "command" &&
+        ev.kind !== "tool" &&
+        !(ev.kind === "info" && ev.text && !ev.text.startsWith("POST "))
+      ) {
+        continue;
+      }
       const targetStepId = ev.step_id && stepIds.has(ev.step_id) ? ev.step_id : lastStepId;
       if (!targetStepId) continue;
       const bucket = map.get(targetStepId) ?? [];
@@ -4523,9 +4537,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                           ? extractProposedPlan(step().output)
                           : null,
                       );
-                      const renderRichBlock = (txt: string) => (
+                      const renderRichBlock = (getTxt: () => string) => (
                         <RichText
-                          text={txt}
+                          text={getTxt()}
                           mono={step().kind === "shell"}
                           onOpenFile={props.onOpenFileRef}
                           onOpenThreadRef={(refId) => {
@@ -4564,12 +4578,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <div class={showStepHead() ? "turn-body" : "turn-body-plain"}>
                         <Show
                           when={extractedPlan()}
-                          fallback={renderRichBlock(step().output)}
+                          fallback={renderRichBlock(() => step().output)}
                         >
                           {(plan) => (
                             <>
                               <Show when={plan().before}>
-                                {renderRichBlock(plan().before)}
+                                {renderRichBlock(() => plan().before)}
                               </Show>
                               <ProposedPlanCard
                                 runId={run().id}
@@ -4587,7 +4601,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                                 onOpenFile={props.onOpenFileRef}
                               />
                               <Show when={plan().after}>
-                                {renderRichBlock(plan().after)}
+                                {renderRichBlock(() => plan().after)}
                               </Show>
                             </>
                           )}

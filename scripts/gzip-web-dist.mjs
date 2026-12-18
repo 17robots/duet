@@ -8,7 +8,9 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const distDir = path.resolve(__dirname, "../web/dist");
+const distDir = process.argv[2]
+  ? path.resolve(process.argv[2])
+  : path.resolve(__dirname, "../web/dist");
 const COMPRESSIBLE_EXTS = new Set([".js", ".css", ".html", ".svg", ".json", ".webmanifest"]);
 const MIN_BYTES = 1024;
 

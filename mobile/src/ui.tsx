@@ -4,6 +4,7 @@ import {
   Animated,
   Dimensions,
   Easing,
+  Keyboard,
   Modal,
   PanResponder,
   Pressable,
@@ -242,6 +243,7 @@ export function SheetModal({
 
   useEffect(() => {
     if (visible) {
+      Keyboard.dismiss();
       dragY.setValue(0);
     }
   }, [visible, dragY]);

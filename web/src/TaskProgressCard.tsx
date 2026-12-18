@@ -81,7 +81,7 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
             {doneCount()}/{props.tasks.length}
           </span>
           <span class="tasks-mini-track" aria-hidden="true">
-            <span class="tasks-mini-fill" style={{ width: `${pct()}%` }} />
+            <span class="tasks-mini-fill" style={{ transform: `scaleX(${Math.max(0, Math.min(1, pct() / 100))})` }} />
           </span>
           <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
             <IconChevronDown size={11} />

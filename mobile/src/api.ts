@@ -42,19 +42,46 @@ import type {
   WorkflowFileInfo,
 } from "./types";
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  if (typeof AbortController === "undefined" || timeoutMs <= 0) {
+    return fetch(url, init);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (err) {
+    if (ctrl.signal.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function hostFetch<T>(
   host: PairedHost,
   path: string,
   init?: RequestInit,
+  timeoutMs = 15_000,
 ): Promise<T> {
-  const res = await fetch(`${host.activeUrl}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${host.token}`,
-      ...(init?.headers ?? {}),
+  const res = await fetchWithTimeout(
+    `${host.activeUrl}${path}`,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${host.token}`,
+        ...(init?.headers ?? {}),
+      },
     },
-  });
+    timeoutMs,
+  );
   const raw = await res.text();
   let data: unknown = null;
   if (raw) {
@@ -114,7 +141,7 @@ export const duetApi = {
     if (cached?.etag) {
       headers["If-None-Match"] = cached.etag;
     }
-    const res = await fetch(`${host.activeUrl}/api/runs`, { headers });
+    const res = await fetchWithTimeout(`${host.activeUrl}/api/runs`, { headers }, 12_000);
     if (res.status === 304 && cached) {
       return cached.runs;
     }
@@ -283,15 +310,25 @@ export const duetApi = {
       body: JSON.stringify({ push_token }),
     }),
   uploadImage: (host: PairedHost, name: string, data_base64: string) =>
-    hostFetch<UploadResponse>(host, "/api/uploads", {
-      method: "POST",
-      body: JSON.stringify({ name, data_base64 }),
-    }),
+    hostFetch<UploadResponse>(
+      host,
+      "/api/uploads",
+      {
+        method: "POST",
+        body: JSON.stringify({ name, data_base64 }),
+      },
+      60_000,
+    ),
   transcribeVoice: (host: PairedHost, mime_type: string, data_base64: string) =>
-    hostFetch<VoiceTranscribeResponse>(host, "/api/voice/transcribe", {
-      method: "POST",
-      body: JSON.stringify({ mime_type, data_base64 }),
-    }),
+    hostFetch<VoiceTranscribeResponse>(
+      host,
+      "/api/voice/transcribe",
+      {
+        method: "POST",
+        body: JSON.stringify({ mime_type, data_base64 }),
+      },
+      60_000,
+    ),
   filesTree: (host: PairedHost, dir = ".") =>
     hostFetch<FileTreeEntry[]>(host, `/api/files/tree?dir=${encodeURIComponent(dir)}`),
   filesRead: (host: PairedHost, path: string, dir = ".") =>
@@ -1040,6 +1077,7 @@ export function subscribeTerminalStream(
 export interface DuetStreamReadyInfo {
   boot_id?: number;
   last_event_id?: number;
+  resync?: boolean;
   sync_version?: number;
 }
 
@@ -1059,14 +1097,14 @@ export function subscribeDuetStream(
 ): () => void {
   let closed = false;
   let lastId = 0;
-  let retryDelay = 500;
+  let retryDelay = 450;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let readyCount = 0;
   let wasDisconnected = false;
   const isRelayTarget = host.activeUrl.includes("/m/");
-  const WATCHDOG_MS = isRelayTarget ? 22_000 : 35_000;
+  const WATCHDOG_MS = isRelayTarget ? 18_000 : 25_000;
 
   const clearWatchdog = () => {
     if (watchdogTimer) {
@@ -1075,13 +1113,30 @@ export function subscribeDuetStream(
     }
   };
 
+  const scheduleReconnect = (delayMs: number) => {
+    if (closed) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delayMs);
+  };
+
   const connect = () => {
     if (closed) return;
     clearWatchdog();
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     const req = new XMLHttpRequest();
     xhr = req;
     let offset = 0;
     let buffer = "";
+    let rotating = false;
 
     const armWatchdog = () => {
       clearWatchdog();
@@ -1089,13 +1144,14 @@ export function subscribeDuetStream(
       watchdogTimer = setTimeout(() => {
         if (closed || xhr !== req) return;
         wasDisconnected = true;
+        xhr = null;
         try {
           req.abort();
         } catch {}
         handlers.onStatus(false);
         handlers.onDisconnect?.();
         retryDelay = 400;
-        retryTimer = setTimeout(connect, 150);
+        scheduleReconnect(150);
       }, WATCHDOG_MS);
     };
 
@@ -1119,20 +1175,6 @@ export function subscribeDuetStream(
       buffer += text.slice(offset).replace(/\r\n/g, "\n");
       offset = text.length;
 
-      // Rotate XHR once responseText grows past 256 KB so React Native doesn't copy
-      // multi-megabyte accumulated strings over the bridge on every streaming chunk.
-      if (offset > 262_144 && !closed && req.readyState === 3) {
-        const curReq = req;
-        setTimeout(() => {
-          if (closed || xhr !== curReq) return;
-          try {
-            curReq.abort();
-          } catch {}
-          retryDelay = 200;
-          retryTimer = setTimeout(connect, 80);
-        }, 0);
-      }
-
       let sep = buffer.indexOf("\n\n");
       while (sep >= 0) {
         const block = buffer.slice(0, sep);
@@ -1154,23 +1196,32 @@ export function subscribeDuetStream(
           if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
         }
         if (evName === "ready") {
-          retryDelay = 500;
+          retryDelay = 450;
           handlers.onStatus(true);
           readyCount += 1;
           let info: DuetStreamReadyInfo = {};
+          let gapDetected = false;
           if (dataLines.length > 0) {
             try {
               info = JSON.parse(dataLines.join("\n")) as DuetStreamReadyInfo;
-              if (typeof info.last_event_id === "number" && info.last_event_id > lastId && lastId === 0) {
-                lastId = info.last_event_id;
+              if (info.resync) {
+                gapDetected = true;
+              }
+              if (typeof info.last_event_id === "number") {
+                if (lastId === 0 && info.last_event_id > 0) {
+                  lastId = info.last_event_id;
+                } else if (lastId > 0 && info.last_event_id > lastId + 80) {
+                  // Server moved far ahead of our cursor (e.g. sleep/relay gap) — force full reconcile
+                  gapDetected = true;
+                }
               }
             } catch {}
           }
-          const isReconnect = wasDisconnected || (!isRelayTarget && readyCount > 1);
+          const isReconnect = wasDisconnected || gapDetected || (!isRelayTarget && readyCount > 1);
           wasDisconnected = false;
           handlers.onReady?.(info, isReconnect);
         } else if (evName === "duet" && dataLines.length > 0) {
-          retryDelay = 500;
+          retryDelay = 450;
           handlers.onStatus(true);
           try {
             const parsed = JSON.parse(dataLines.join("\n")) as EventRecord;
@@ -1180,6 +1231,23 @@ export function subscribeDuetStream(
             // ignore malformed frame
           }
         }
+      }
+
+      // Rotate XHR cleanly once responseText grows past 256 KB so React Native doesn't copy
+      // multi-megabyte accumulated strings over the bridge on every streaming chunk.
+      if (offset > 262_144 && !closed && !rotating && req.readyState === 3) {
+        rotating = true;
+        const curReq = req;
+        setTimeout(() => {
+          if (closed || xhr !== curReq) return;
+          clearWatchdog();
+          xhr = null;
+          try {
+            curReq.abort();
+          } catch {}
+          retryDelay = 200;
+          scheduleReconnect(40);
+        }, 0);
       }
     };
 
@@ -1193,26 +1261,24 @@ export function subscribeDuetStream(
       } else if (req.readyState === 4) {
         clearWatchdog();
         flushFrames();
+        if (rotating) return;
+        xhr = null;
         // Clean relay once=1 burst completion: reconnect immediately without flashing offline
         if (isRelayTarget && req.status === 200) {
-          retryDelay = 500;
-          if (!closed) {
-            retryTimer = setTimeout(connect, 120);
-          }
+          retryDelay = 450;
+          scheduleReconnect(90);
           return;
         }
         wasDisconnected = true;
         handlers.onStatus(false);
         handlers.onDisconnect?.();
-        if (!closed) {
-          const wait = retryDelay;
-          retryDelay = Math.min(10_000, Math.round(retryDelay * 1.8));
-          retryTimer = setTimeout(connect, wait);
-        }
+        const wait = retryDelay;
+        retryDelay = Math.min(8_000, Math.round(retryDelay * 1.7));
+        scheduleReconnect(wait);
       }
     };
     req.onerror = () => {
-      if (closed || xhr !== req) return;
+      if (closed || xhr !== req || rotating) return;
       clearWatchdog();
       wasDisconnected = true;
       handlers.onStatus(false);
@@ -1222,9 +1288,10 @@ export function subscribeDuetStream(
       req.send();
     } catch {
       clearWatchdog();
+      xhr = null;
       wasDisconnected = true;
       handlers.onStatus(false);
-      if (!closed) retryTimer = setTimeout(connect, 2500);
+      scheduleReconnect(2000);
     }
   };
 

@@ -874,51 +874,58 @@
   margin: 4px 0 10px;
 }
 
-/* T3 Code-style seamless frameless inline HTML embed */
+/* Seamless inline HTML embed with non-overlapping slim control header above the iframe */
 .html-render-embed {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   border-radius: 10px;
   background: transparent;
   overflow: visible;
-  margin: 4px 0;
+  margin: 6px 0;
 }
 
 .html-render-embed.is-source {
+  gap: 0;
   border: 1px solid var(--border);
   background: var(--surface);
   overflow: hidden;
 }
 
 .html-render-float-bar {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 6;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 3px;
-  padding: 3px 4px;
+  min-height: 30px;
+  padding: 3px 6px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface-2);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms var(--ease);
+  opacity: 0.78;
+  transition: opacity 120ms var(--ease), border-color 120ms var(--ease);
 }
 
 .html-render-embed:hover .html-render-float-bar,
 .html-render-embed:focus-within .html-render-float-bar,
 .html-render-embed.is-source .html-render-float-bar {
   opacity: 1;
-  pointer-events: auto;
+  border-color: var(--border-hi, var(--border));
+}
+
+.html-render-embed.is-source .html-render-float-bar {
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
 }
 
 .html-render-float-title {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   font-weight: 500;
   color: var(--text-soft);
-  max-width: 180px;
   padding: 0 6px 0 4px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -994,7 +1001,7 @@
   max-height: 440px;
   overflow: auto;
   margin: 0;
-  padding-top: 38px;
+  padding-top: 10px;
 }
 
 .html-modal-backdrop {
@@ -1793,10 +1800,12 @@
 }
 
 .pr-viewed-fill {
+  width: 100%;
   height: 100%;
   background: var(--green);
   border-radius: 999px;
-  transition: width 160ms var(--ease-out);
+  transform-origin: left center;
+  transition: transform 160ms var(--ease-out);
 }
 
 .pr-file-cards {
@@ -1968,10 +1977,12 @@
 
 .tasks-mini-fill {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 180ms var(--ease-out);
+  transform-origin: left center;
+  transition: transform 180ms var(--ease-out);
 }
 
 .tasks-card.all-done .tasks-mini-fill {

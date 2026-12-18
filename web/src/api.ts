@@ -135,14 +135,35 @@ export function resolveAssetUrl(rawUrl: string): string {
   return `${activeApiTarget.url}${p}${tok}`;
 }
 
-async function localJsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  if (timeoutMs <= 0 || init?.signal || typeof AbortController === "undefined") {
+    return fetch(url, init);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function localJsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0): Promise<T> {
+  const res = await fetchWithTimeout(
+    url,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
     },
-  });
+    timeoutMs,
+  );
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `HTTP ${res.status}`);
@@ -150,21 +171,25 @@ async function localJsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+async function jsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0): Promise<T> {
   const fullUrl =
     activeApiTarget && url.startsWith("/") ? `${activeApiTarget.url}${url}` : url;
   const authHeader: Record<string, string> =
     activeApiTarget && activeApiTarget.token
       ? { Authorization: `Bearer ${activeApiTarget.token}` }
       : {};
-  const res = await fetch(fullUrl, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeader,
-      ...(init?.headers ?? {}),
+  const res = await fetchWithTimeout(
+    fullUrl,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeader,
+        ...(init?.headers ?? {}),
+      },
     },
-  });
+    timeoutMs,
+  );
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `HTTP ${res.status}`);
@@ -253,7 +278,7 @@ export const api = {
     if (runsEtagCache && runsEtagCache.targetKey === targetKey && runsEtagCache.etag) {
       headers["If-None-Match"] = runsEtagCache.etag;
     }
-    const res = await fetch(fullUrl, { headers });
+    const res = await fetchWithTimeout(fullUrl, { headers }, 15_000);
     if (res.status === 304 && runsEtagCache && runsEtagCache.targetKey === targetKey) {
       return runsEtagCache.data;
     }
@@ -285,7 +310,11 @@ export const api = {
     const qs = wantFull
       ? ""
       : `?tail_steps=${opts?.tailSteps ?? 20}&tail_events=${opts?.tailEvents ?? 300}`;
-    return jsonFetch<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}${qs}`);
+    return jsonFetch<RunDetailResponse>(
+      `/api/runs/${encodeURIComponent(id)}${qs}`,
+      undefined,
+      20_000,
+    );
   },
   createRun: (payload: {
     workspace?: string;

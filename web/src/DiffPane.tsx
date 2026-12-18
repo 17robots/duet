@@ -3394,7 +3394,7 @@ export function DiffPane(props: DiffPaneProps) {
                               <div
                                 class="pr-viewed-fill"
                                 style={{
-                                  width: `${Math.round((viewedCnt() / Math.max(1, chunks().length)) * 100)}%`,
+                                  transform: `scaleX(${Math.max(0, Math.min(1, viewedCnt() / Math.max(1, chunks().length)))})`,
                                 }}
                               />
                             </div>

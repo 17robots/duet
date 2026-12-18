@@ -61,13 +61,27 @@ function summarizeApprovalPrompt(p: RunPromptRecord): {
   return { badge: choice, tone: "ok" };
 }
 
+function latestSummaryLine(text: string): string {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const clean = lines[i].trim();
+    if (clean) {
+      return clean.length > 140 ? `${clean.slice(0, 140)}…` : clean;
+    }
+  }
+  return "";
+}
+
 function parseEntryMeta(category: TimelineEntry["category"], text: string): {
   summary: string;
   failed: boolean;
   exitCode: number | null;
   mcpServer: string;
 } {
-  const firstLine = (text.split("\n")[0] || "").trim();
+  const firstLine =
+    category === "thought"
+      ? latestSummaryLine(text)
+      : (text.split("\n")[0] || "").trim();
   const summary = firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
 
   let exitCode: number | null = null;
@@ -115,6 +129,7 @@ function normalizeTimeline(events: EventRecord[], approvals?: RunPromptRecord[])
           prev.text.length > 24 &&
           /[.!?:\n]$/.test(prev.text.trim()));
       prev.text = needsBreak ? `${prev.text}\n\n${ev.text}` : `${prev.text}${ev.text}`;
+      prev.summary = latestSummaryLine(prev.text) || prev.summary;
       prev.ts = ev.ts;
       continue;
     }
@@ -315,7 +330,11 @@ export function ActivityWindow(props: ActivityWindowProps) {
         return `Running ${clean.length > 44 ? `${clean.slice(0, 44)}…` : clean}`;
       }
       if (last?.category === "tool") {
-        return last.summary.length > 48 ? `${last.summary.slice(0, 48)}…` : last.summary;
+        return last.summary.length > 52 ? `${last.summary.slice(0, 52)}…` : last.summary;
+      }
+      if (last?.category === "thought" && last.summary) {
+        const snip = last.summary.length > 56 ? `${last.summary.slice(0, 56)}…` : last.summary;
+        return `Thinking: ${snip}`;
       }
       return "Thinking…";
     }

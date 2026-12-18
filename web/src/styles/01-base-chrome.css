@@ -232,13 +232,13 @@ select {
   position: absolute;
   top: 2px;
   left: 50%;
-  width: 44px;
+  width: 68px;
   height: 3px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.22);
-  transform: translate3d(-50%, 0, 0);
+  transform: translate3d(-50%, 0, 0) scaleX(0.65);
   opacity: 0.72;
-  transition: width 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition: transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .topbar-hover-edge.st-running::after {
@@ -250,7 +250,7 @@ select {
 }
 
 .topbar-hover-edge:hover::after {
-  width: 68px;
+  transform: translate3d(-50%, 0, 0) scaleX(1);
   background: var(--accent);
   opacity: 1;
 }
@@ -336,7 +336,6 @@ select {
   opacity: 0;
   transform: translate3d(-50%, -4px, 0) scale3d(0.92, 0.92, 1);
   transition: opacity 95ms var(--ease-neovide), transform 110ms var(--ease-neovide);
-  will-change: transform, opacity;
 }
 
 .alt-kbd-hint.align-right {
@@ -348,6 +347,7 @@ select {
 .compositor-shell.alt-peek .alt-kbd-hint {
   opacity: 1;
   transform: translate3d(-50%, 0, 0) scale3d(1, 1, 1);
+  will-change: transform, opacity;
 }
 
 .compositor-shell.alt-peek .alt-kbd-hint.align-right {
@@ -597,21 +597,21 @@ select {
 
 .ws-dot-pill {
   width: 5px;
-  height: 5px;
+  height: 20px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.2);
-  transition: height var(--dur-ui) var(--ease-snap), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transform: scale3d(1, 0.25, 1);
+  transform-origin: center center;
+  transition: transform var(--dur-ui) var(--ease-snap), background-color var(--dur-fast) var(--ease);
 }
 
 .ws-dot-btn.active .ws-dot-pill {
-  height: 20px;
+  transform: scale3d(1, 1, 1);
   background: var(--accent);
-  box-shadow: 0 0 10px var(--focus-ring);
 }
 
 .ws-dot-btn.st-warn .ws-dot-pill {
   background: var(--warn);
-  box-shadow: 0 0 10px rgba(251, 191, 36, 0.7);
 }
 
 .ws-dot-btn.st-running:not(.active) .ws-dot-pill {
@@ -623,10 +623,8 @@ select {
 }
 
 .ws-dot-btn.drop-hover .ws-dot-pill {
-  height: 16px;
-  width: 7px;
+  transform: scale3d(1.4, 0.8, 1);
   background: var(--accent);
-  box-shadow: 0 0 10px var(--focus-ring);
 }
 
 .ws-dot-btn.drop-hover .ws-home-glyph {
@@ -731,8 +729,11 @@ body.is-pointer-dragging * {
   color: var(--accent);
 }
 
-/* Single-Thread Zen Focus Mode (Alt+F) */
+/* Single-Thread Zen Focus Mode (Alt+F) — layered cleanly over kept-warm strip */
 .zen-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
   height: 100%;
   min-width: 0;
   padding: 6px 8px 8px 8px;
@@ -741,6 +742,14 @@ body.is-pointer-dragging * {
   background: var(--canvas);
   animation: zen-in 135ms var(--ease-neovide);
   will-change: transform, opacity;
+}
+
+.ws-strip-shell.zen-behind {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  opacity: 0;
+  content-visibility: hidden;
 }
 
 @keyframes zen-in {
@@ -793,6 +802,7 @@ body.is-pointer-dragging * {
 .strip-main-view {
   grid-column: -2 / -1;
   grid-row: 1;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -801,24 +811,22 @@ body.is-pointer-dragging * {
   overflow: hidden;
   transform-origin: center center;
   opacity: 1;
-  transform: scale3d(1, 1, 1);
-  visibility: visible;
-  backface-visibility: hidden;
+}
+
+.strip-main-view.overview-anim {
+  will-change: transform, opacity;
   transition:
     opacity 150ms var(--ease),
-    transform 190ms var(--ease-neovide),
-    visibility 0s linear 0s;
+    transform 185ms var(--ease-neovide);
 }
 
 .strip-main-view.overview-behind {
   opacity: 0;
   transform: scale3d(0.965, 0.965, 1);
-  pointer-events: none;
-  visibility: hidden;
-  transition:
-    opacity 130ms var(--ease),
-    transform 170ms var(--ease-neovide),
-    visibility 0s linear 170ms;
+}
+
+.strip-main-view.overview-settled {
+  content-visibility: hidden;
 }
 
 .ws-strip-shell {
@@ -831,12 +839,19 @@ body.is-pointer-dragging * {
   overflow: hidden;
 }
 
-.ws-strip,
-.ws-strip-warm {
-  --strip-gap: 8px;
+.ws-strip-stage {
+  position: relative;
   flex: 1 1 0;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
+}
+
+.ws-strip,
+.ws-strip-warm {
+  --strip-gap: 8px;
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: stretch;
   gap: var(--strip-gap);
@@ -847,30 +862,45 @@ body.is-pointer-dragging * {
   contain: strict;
 }
 
-.ws-strip.single-col {
-  padding: 4px 6px 6px 6px;
+.ws-strip.single-col,
+.ws-strip-warm.single-col {
+  padding: 4px 8px 6px 8px;
 }
 
-.ws-strip.single-col.center-single > .strip-col {
+.ws-strip.single-col.center-single > .strip-col,
+.ws-strip-warm.single-col.center-single > .strip-col-warm {
   margin-left: auto;
   margin-right: auto;
 }
 
 .ws-strip {
-  position: relative;
   z-index: 2;
   opacity: 1;
-  transform: none;
+  content-visibility: visible;
 }
 
-/* Keep-alive warm workspaces use ONLY non-inherited GPU properties (no visibility/pointer-events
-   recalc across thousands of descendants) so switching between warm workspaces is <1ms. */
+/* Keep-alive warm workspaces use non-inherited content-visibility: hidden (zero descendant style
+   recalc, skips layout/paint/compositing/animations, releases WebKitGTK GPU tile backing stores)
+   so switching warm workspaces is <1ms and idle warm strips burn 0% CPU/GPU. */
 .ws-strip-warm {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  transform: translate3d(-200%, 0, 0);
   z-index: -1;
+  opacity: 0;
+  content-visibility: hidden;
+}
+
+/* Stop infinite GPU/compositor ticks inside hidden warm workspaces without universal * selectors */
+.ws-strip-warm .t-dot,
+.ws-strip-warm .mini-spinner,
+.ws-strip-warm .shimmer-text,
+.ws-strip-warm .shimmer-text-soft,
+.ws-strip-warm .wave-dots span,
+.ws-strip-warm .subagent-live-dot,
+.ws-strip-warm .turn-block {
+  animation: none !important;
+}
+
+.ws-strip-warm .thread-pane {
+  transition: none !important;
 }
 
 .ws-strip::-webkit-scrollbar,
@@ -890,6 +920,13 @@ body.is-pointer-dragging * {
   gap: 6px;
   min-height: 0;
   contain: layout style;
+}
+
+.strip-col {
+  transition: opacity var(--dur-ui) var(--ease-snap);
+}
+
+.strip-col.is-width-anim {
   transition: width var(--dur-layout) var(--ease-snap), opacity var(--dur-ui) var(--ease-snap);
 }
 
@@ -948,7 +985,7 @@ body.is-pointer-dragging * {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease);
 }
 
 .strip-tab-rail-seg:hover {
@@ -1182,11 +1219,13 @@ body.is-pointer-dragging * {
 }
 
 /* workspace column gaps setting (`data-gaps`) */
-[data-gaps="compact"] .ws-strip {
+[data-gaps="compact"] .ws-strip,
+[data-gaps="compact"] .ws-strip-warm {
   --strip-gap: 6px;
   padding: 6px 6px 8px 6px;
 }
-[data-gaps="none"] .ws-strip {
+[data-gaps="none"] .ws-strip,
+[data-gaps="none"] .ws-strip-warm {
   --strip-gap: 0px;
   padding: 0px;
 }
@@ -1327,7 +1366,7 @@ body.is-pointer-dragging * {
   background: rgba(255, 255, 255, 0.16);
   cursor: pointer;
   padding: 0;
-  transition: width 115ms var(--ease-neovide), transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition: transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .mini-bar.w-narrow {
@@ -1575,6 +1614,11 @@ body.is-pointer-dragging * {
   transform: scale3d(1, 1, 1);
 }
 
+.compositor-shell.vtabs-overlay-open .col-idx-badge {
+  opacity: 0;
+  transform: scale3d(0.88, 0.88, 1);
+}
+
 .ov-ribbon.drop-hover .ov-ws-label {
   color: var(--accent);
 }
@@ -1685,7 +1729,7 @@ body.is-pointer-dragging * {
   background: var(--surface);
   outline: 1px solid var(--border);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
-  transition: transform 105ms var(--ease-neovide), outline-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition: transform 105ms var(--ease-neovide), outline-color var(--dur-fast) var(--ease);
 }
 
 .ov-window-slot:hover {
