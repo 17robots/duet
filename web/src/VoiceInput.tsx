@@ -1167,7 +1167,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               {(lvl) => (
                 <span
                   class="codex-wave-bar"
-                  style={{ height: `${Math.round(lvl * 18)}px` }}
+                  style={{ transform: `scaleY(${Math.max(0.16, Math.min(1, lvl))})` }}
                 />
               )}
             </For>

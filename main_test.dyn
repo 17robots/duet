@@ -522,14 +522,17 @@ fn test_instant_sse_sync_payloads() {
     testing.expect(after_steer.status == "running", "append_steer_step must immediately flip run status to running")
     testing.expect(!after_steer.archived, "append_steer_step must immediately unarchive settled run")
 
-    // Verify in-memory SSE event ring serves chunk tokens with 0 SQLite writes and survives >512 wraparound
+    // Verify in-memory SSE event ring serves chunk tokens with 0 SQLite writes and survives >2048 wraparound
     base_id := eng.last_event_id
-    for i in 0..600 {
+    for i in 0..2200 {
       emit_event(eng, rid, sid, "chunk", "tok")
     }
     tail := get_events_after(eng, eng.last_event_id - 10, 20)
     testing.expect(tail.len == 10 && tail[9].kind == "chunk", "SSE ring should serve latest 10 chunk events after wraparound")
-    testing.expect(eng.last_event_id == base_id + 600, "monotonic event id should advance across 600 in-memory chunks")
+    testing.expect(eng.last_event_id == base_id + 2200, "monotonic event id should advance across 2200 in-memory chunks")
+    // Verify a client whose cursor fell behind ring_min_id still recovers live ring chunks (never returns empty/spins)
+    lapped := get_events_after(eng, base_id, 20)
+    testing.expect(lapped.len == 20 && lapped[0].kind == "chunk", "lapped cursor behind ring_min_id must still recover ring chunks when SQLite has no newer rows")
     // Confirm zero chunk rows were written to SQLite
     db_evs := get_run_events(eng, rid, 0, 50)
     for de in db_evs {
@@ -1070,6 +1073,35 @@ fn test_antigravity_stream_no_raw_ndjson_leak() {
     parsed := strings.text(&out)
     testing.expect(strings.contains(parsed, "Bash"), "denied_actions should mention denied tool display_name")
     testing.expect(!strings.contains(parsed, "\"event\""), "parsed output must never contain raw NDJSON")
+
+    // 4. Antigravity update_steps emits live tasks checklist + active step info; background wait emits info
+    steps_out := strings.make_builder(64)
+    steps_line := "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"update_steps\",\"tool_info\":{\"name\":\"update_steps\",\"parameters\":{\"steps\":[{\"status\":\"in_progress\",\"title\":\"Run benchmarks\"},{\"status\":\"pending\",\"title\":\"Summarize\"}]}}}}"
+    handle_antigravity_line(eng, "run-agy-live", "steer_1", steps_line, &steps_out)
+    handle_antigravity_line(eng, "run-agy-live", "steer_1", "root agent idle; waiting for 1 background task(s) to finish", &steps_out)
+    live_evs := get_run_events(eng, "run-agy-live", 0, 20)
+    saw_tasks := false
+    saw_step_info := false
+    saw_bg_info := false
+    for e in live_evs {
+      if e.kind == "tasks" && strings.contains(e.text, "Run benchmarks") { saw_tasks = true }
+      if e.kind == "info" && strings.contains(e.text, "Step: Run benchmarks") { saw_step_info = true }
+      if e.kind == "info" && strings.contains(e.text, "background task") { saw_bg_info = true }
+    }
+    testing.expect(saw_tasks, "Antigravity update_steps must emit tasks event for TaskProgressCard")
+    testing.expect(saw_step_info, "Antigravity update_steps must emit active Step info event")
+    testing.expect(saw_bg_info, "Antigravity background task wait must surface as info event")
+
+    // 5. Codex item.started emits live command before item.completed
+    codex_out := strings.make_builder(64)
+    codex_start := "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"cargo test\"}}"
+    handle_codex_line(eng, "run-codex-live", "steer_1", codex_start, &codex_out)
+    codex_evs := get_run_events(eng, "run-codex-live", 0, 10)
+    saw_codex_cmd := false
+    for e in codex_evs {
+      if e.kind == "command" && e.text == "$ cargo test" { saw_codex_cmd = true }
+    }
+    testing.expect(saw_codex_cmd, "Codex item.started must immediately emit live command event")
   }
 }
 

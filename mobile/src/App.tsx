@@ -85,11 +85,13 @@ function DuetMobileInner() {
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewMounted, setOverviewMounted] = useState(false);
+  const [overviewPeeking, setOverviewPeeking] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
   const openControlsOn = useCallback((tab: ControlsTab) => {
+    Keyboard.dismiss();
     setControlsTab(tab);
     setControlsOpen(true);
   }, []);
@@ -154,6 +156,10 @@ function DuetMobileInner() {
   }, [activeHostId, overviewMounted]);
 
   useEffect(() => {
+    if (activeTool) Keyboard.dismiss();
+  }, [activeTool]);
+
+  useEffect(() => {
     const s1 = Keyboard.addListener("keyboardDidShow", () => {
       keyboardOpenRef.current = true;
     });
@@ -168,7 +174,9 @@ function DuetMobileInner() {
 
   const openOverviewAnimated = useCallback(
     (velocity = 0) => {
+      Keyboard.dismiss();
       setOverviewMounted(true);
+      setOverviewPeeking(false);
       setOverviewOpen(true);
       overviewProgress.stopAnimation();
       Animated.spring(overviewProgress, {
@@ -186,6 +194,7 @@ function DuetMobileInner() {
   const closeOverviewAnimated = useCallback(
     (velocity = 0) => {
       setOverviewOpen(false);
+      setOverviewPeeking(false);
       overviewProgress.stopAnimation();
       Animated.spring(overviewProgress, {
         toValue: 0,
@@ -334,6 +343,7 @@ function DuetMobileInner() {
   );
 
   const openDrawer = useCallback(() => {
+    Keyboard.dismiss();
     setDrawerOpen(true);
     Animated.spring(drawerAnim, {
       toValue: 1,
@@ -353,6 +363,7 @@ function DuetMobileInner() {
   }, [drawerAnim]);
 
   const startDrawerDrag = useCallback(() => {
+    Keyboard.dismiss();
     setDrawerOpen(true);
   }, []);
 
@@ -669,6 +680,7 @@ function DuetMobileInner() {
 
   const enterWsScrub = (anchorY: number, fromHold: boolean) => {
     if (workspacesRef.current.length < 2) return;
+    Keyboard.dismiss();
     clearMultiHoldTimer();
     clearSingleHoldTimer();
     multiModeRef.current = "ws_scrub";
@@ -745,6 +757,9 @@ function DuetMobileInner() {
     multiDetentRef.current = false;
     if (!keepDeckOpen) {
       closeWsDeck();
+    }
+    if (prevMode === "pinch") {
+      setOverviewPeeking(false);
     }
     if (animateBack) {
       const anims: Animated.CompositeAnimation[] = [
@@ -914,11 +929,13 @@ function DuetMobileInner() {
         if (multiModeRef.current === "pending") {
           if (dd <= -9 && Math.abs(dd) > Math.abs(midDy) * 0.7) {
             clearMultiHoldTimer();
+            Keyboard.dismiss();
             multiModeRef.current = "pinch";
             multiLastPinchTimeRef.current = Date.now();
             multiLastProgressRef.current = 0;
             multiPinchVelRef.current = 0;
             overviewProgress.stopAnimation();
+            setOverviewPeeking(true);
           } else if (
             workspacesRef.current.length >= 2 &&
             Math.abs(midDy) >= 16 &&
@@ -1011,22 +1028,64 @@ function DuetMobileInner() {
     })();
   }, []);
 
+  const detailReqSeqRef = useRef<Record<string, number>>({});
+  const lastRunEventAtRef = useRef<Record<string, number>>({});
+  const lastRunsRefreshAtRef = useRef<number>(0);
+  const reconcileInFlightRef = useRef(false);
+  const appStateRef = useRef<string>(AppState.currentState || "active");
+  const activeHostRef = useRef<PairedHost | null>(null);
+  activeHostRef.current = activeHost;
+
   const loadRunDetail = useCallback(
     async (runId: string) => {
       if (!activeHost) return;
+      const nextSeq = (detailReqSeqRef.current[runId] ?? 0) + 1;
+      detailReqSeqRef.current[runId] = nextSeq;
+      const reqStartedAt = Date.now();
       try {
         const d = await duetApi.runDetail(activeHost, runId);
+        // Ignore stale out-of-order response if a newer detail request was launched
+        if (detailReqSeqRef.current[runId] !== nextSeq) return;
+        const sseAdvancedDuringFetch = (lastRunEventAtRef.current[runId] ?? 0) > reqStartedAt;
         setDetailsMap((prev) => {
           const cur = prev[runId];
           let nextDetail = d;
           if (cur) {
-            const pendingOpts = cur.steps.filter(
-              (s) =>
-                s.step_id.startsWith("opt-") &&
-                !d.steps.some((ns) => ns.prompt === s.prompt && ns.seq >= cur.steps.length - 1),
-            );
+            let mergedSteps = d.steps;
+            // Preserve live SSE chunks received while this HTTP fetch was in flight
+            if (sseAdvancedDuringFetch && d.run.status === "running") {
+              mergedSteps = d.steps.map((ns) => {
+                const prevStep = cur.steps.find((ps) => ps.step_id === ns.step_id);
+                if (
+                  prevStep &&
+                  prevStep.status === "running" &&
+                  ns.status === "running" &&
+                  prevStep.output.length > ns.output.length &&
+                  prevStep.output.startsWith(ns.output)
+                ) {
+                  return { ...ns, output: prevStep.output };
+                }
+                return ns;
+              });
+            }
+            const now = Date.now();
+            const pendingOpts = cur.steps.filter((s) => {
+              if (!s.step_id.startsWith("opt-")) return false;
+              // Expire unconfirmed optimistic bubbles after 20s so they never get stuck forever
+              if (now - (s.started_at || 0) > 20_000) return false;
+              const optPrompt = s.prompt.trim();
+              const alreadyCommitted = mergedSteps.some(
+                (ns) =>
+                  ns.prompt.trim() === optPrompt &&
+                  (ns.started_at >= (s.started_at || 0) - 5_000 || ns.seq >= cur.steps.length - 1),
+              );
+              return !alreadyCommitted;
+            });
             if (pendingOpts.length > 0) {
-              nextDetail = { ...d, steps: [...d.steps, ...pendingOpts] };
+              mergedSteps = [...mergedSteps, ...pendingOpts];
+            }
+            if (mergedSteps !== d.steps) {
+              nextDetail = { ...d, steps: mergedSteps };
             }
           }
           const next: Record<string, RunDetailResponse> = { ...prev, [runId]: nextDetail };
@@ -1042,51 +1101,139 @@ function DuetMobileInner() {
           }
           return next;
         });
+        // Keep runs list in sync with freshly fetched detail so Drawer/Overview/Strip reflect exact status
+        setRuns((prev) => {
+          const idx = prev.findIndex((r) => r.id === runId);
+          if (idx < 0) return [d.run, ...prev];
+          const cur = prev[idx];
+          if (
+            cur.status === d.run.status &&
+            cur.updated_at === d.run.updated_at &&
+            cur.title === d.run.title &&
+            cur.archived === d.run.archived &&
+            cur.workspace === d.run.workspace
+          ) {
+            return prev;
+          }
+          const next = prev.slice();
+          next[idx] = d.run;
+          return next;
+        });
       } catch {}
     },
     [activeHost],
   );
 
-  const fetchHostData = useCallback(async (host: PairedHost) => {
-    try {
-      const [boot, sync, iss, wfList] = await Promise.all([
-        duetApi.bootstrap(host),
-        duetApi.syncState(host).catch(() => null),
-        duetApi.issuesList(host).catch(() => null),
-        duetApi.workflows(host).catch(() => null),
-      ]);
-      setProviders(boot.providers ?? []);
-      setWorkflows(wfList ?? boot.workflows ?? []);
-      setDefaultProvider(boot.default_provider || "claude");
-      setRuns(boot.runs ?? []);
-      if (iss?.items) setIssues(iss.items);
-      setConnected(true);
-
-      if (sync?.workspaces_json) {
-        try {
-          const wsList = JSON.parse(sync.workspaces_json) as string[];
-          const dirs = sync.workspace_dirs_json
-            ? (JSON.parse(sync.workspace_dirs_json) as Record<string, string>)
-            : {};
-          if (Array.isArray(wsList) && wsList.length > 0) {
-            setWorkspaces(wsList);
-            setWorkspaceDirs(dirs);
+  const syncDetailsFromRunsList = useCallback(
+    (freshRuns: RunRecord[]) => {
+      const byId = new Map<string, RunRecord>();
+      for (const r of freshRuns) byId.set(r.id, r);
+      let openNeedsDetailReload = false;
+      const curOpenId = openRunIdRef.current;
+      if (curOpenId) {
+        const freshOpen = byId.get(curOpenId);
+        const cachedOpen = detailsMapRef.current[curOpenId];
+        if (
+          freshOpen &&
+          (!cachedOpen ||
+            cachedOpen.run.status !== freshOpen.status ||
+            (freshOpen.updated_at || 0) > (cachedOpen.run.updated_at || 0) ||
+            (freshOpen.finished_at || 0) !== (cachedOpen.run.finished_at || 0))
+        ) {
+          openNeedsDetailReload = true;
+        }
+      }
+      setDetailsMap((prev) => {
+        let changed = false;
+        const next: Record<string, RunDetailResponse> = { ...prev };
+        for (const [rid, cur] of Object.entries(prev)) {
+          const fresh = byId.get(rid);
+          if (!fresh) continue;
+          if (
+            cur.run.status !== fresh.status ||
+            cur.run.title !== fresh.title ||
+            cur.run.archived !== fresh.archived ||
+            cur.run.workspace !== fresh.workspace ||
+            (fresh.updated_at || 0) > (cur.run.updated_at || 0)
+          ) {
+            next[rid] = { ...cur, run: { ...cur.run, ...fresh } };
+            changed = true;
           }
-        } catch {}
+        }
+        return changed ? next : prev;
+      });
+      if (openNeedsDetailReload && curOpenId) {
+        void loadRunDetail(curOpenId);
       }
-    } catch {
-      const fallback = await pickReachableUrl(host.urls);
-      if (fallback && fallback.url !== host.activeUrl) {
-        setHosts((prev) => {
-          const next = prev.map((h) => (h.id === host.id ? { ...h, activeUrl: fallback.url } : h));
-          void savePairedHosts(next, host.id);
-          return next;
-        });
-      } else {
-        setConnected(false);
+    },
+    [loadRunDetail],
+  );
+
+  const reconcileRuns = useCallback(
+    async (host: PairedHost, force = false) => {
+      if (reconcileInFlightRef.current && !force) return;
+      reconcileInFlightRef.current = true;
+      try {
+        const freshRuns = await duetApi.runs(host, force);
+        lastRunsRefreshAtRef.current = Date.now();
+        setRuns(freshRuns);
+        setConnected(true);
+        syncDetailsFromRunsList(freshRuns);
+      } catch {
+        // Leave connection state to SSE/fetchHostData failover
+      } finally {
+        reconcileInFlightRef.current = false;
       }
-    }
-  }, []);
+    },
+    [syncDetailsFromRunsList],
+  );
+
+  const fetchHostData = useCallback(
+    async (host: PairedHost) => {
+      try {
+        const [boot, sync, iss, wfList] = await Promise.all([
+          duetApi.bootstrap(host),
+          duetApi.syncState(host).catch(() => null),
+          duetApi.issuesList(host).catch(() => null),
+          duetApi.workflows(host).catch(() => null),
+        ]);
+        const freshRuns = boot.runs ?? [];
+        lastRunsRefreshAtRef.current = Date.now();
+        setProviders(boot.providers ?? []);
+        setWorkflows(wfList ?? boot.workflows ?? []);
+        setDefaultProvider(boot.default_provider || "claude");
+        setRuns(freshRuns);
+        if (iss?.items) setIssues(iss.items);
+        setConnected(true);
+        syncDetailsFromRunsList(freshRuns);
+
+        if (sync?.workspaces_json) {
+          try {
+            const wsList = JSON.parse(sync.workspaces_json) as string[];
+            const dirs = sync.workspace_dirs_json
+              ? (JSON.parse(sync.workspace_dirs_json) as Record<string, string>)
+              : {};
+            if (Array.isArray(wsList) && wsList.length > 0) {
+              setWorkspaces(wsList);
+              setWorkspaceDirs(dirs);
+            }
+          } catch {}
+        }
+      } catch {
+        const fallback = await pickReachableUrl(host.urls);
+        if (fallback && fallback.url !== host.activeUrl) {
+          setHosts((prev) => {
+            const next = prev.map((h) => (h.id === host.id ? { ...h, activeUrl: fallback.url } : h));
+            void savePairedHosts(next, host.id);
+            return next;
+          });
+        } else {
+          setConnected(false);
+        }
+      }
+    },
+    [syncDetailsFromRunsList],
+  );
 
   const [streamEpoch, setStreamEpoch] = useState(0);
   const connectedRef = useRef(false);
@@ -1097,10 +1244,19 @@ function DuetMobileInner() {
     connectedRef.current = connected;
   }, [connected]);
 
+  // Immediately refresh runs when opening Expanded View (Overview) or Drawer so statuses are always fresh
+  useEffect(() => {
+    if (!activeHost || (!overviewOpen && !drawerOpen)) return;
+    if (Date.now() - lastRunsRefreshAtRef.current > 1_200) {
+      void reconcileRuns(activeHost);
+    }
+  }, [activeHost, overviewOpen, drawerOpen, reconcileRuns]);
+
   // Re-sync immediately when returning from phone sleep / background and revive stale XHR SSE sockets
   useEffect(() => {
     if (!activeHost) return;
     const sub = AppState.addEventListener("change", (nextState) => {
+      appStateRef.current = nextState;
       if (nextState === "background" || nextState === "inactive") {
         backgroundedAtRef.current = Date.now();
       } else if (nextState === "active") {
@@ -1110,13 +1266,49 @@ function DuetMobileInner() {
         if (openRunIdRef.current) {
           void loadRunDetail(openRunIdRef.current);
         }
-        if (!connectedRef.current || awayMs > 4000) {
+        if (!connectedRef.current || awayMs > 3000) {
           setStreamEpoch((v) => v + 1);
         }
       }
     });
     return () => sub.remove();
   }, [activeHost, fetchHostData, loadRunDetail]);
+
+  // Lightweight foreground reconciliation so chats never get stuck if an SSE event or relay burst is missed
+  useEffect(() => {
+    if (!activeHost) return;
+    const timer = setInterval(() => {
+      if (appStateRef.current !== "active") return;
+      const now = Date.now();
+      const curOpenId = openRunIdRef.current;
+      if (curOpenId) {
+        const cached = detailsMapRef.current[curOpenId];
+        const runStatus = cached?.run.status ?? runsRef.current.find((r) => r.id === curOpenId)?.status;
+        const hasPendingOpt = Boolean(cached?.steps.some((s) => s.step_id.startsWith("opt-")));
+        const isLive =
+          runStatus === "running" ||
+          runStatus === "pending" ||
+          runStatus === "waiting_approval" ||
+          runStatus === "waiting_input";
+        const lastEvAt = lastRunEventAtRef.current[curOpenId] ?? 0;
+        const silentMs = now - lastEvAt;
+        if (
+          !cached ||
+          (hasPendingOpt && silentMs > 2_000) ||
+          (isLive && silentMs > 3_500) ||
+          (!connectedRef.current && silentMs > 4_000)
+        ) {
+          void loadRunDetail(curOpenId);
+        }
+      }
+      const runsIntervalMs =
+        !connectedRef.current || overviewOpenRef.current || drawerOpenRef.current ? 4_500 : 10_000;
+      if (now - lastRunsRefreshAtRef.current >= runsIntervalMs) {
+        void reconcileRuns(activeHost);
+      }
+    }, 3_000);
+    return () => clearInterval(timer);
+  }, [activeHost, loadRunDetail, reconcileRuns]);
 
   useEffect(() => {
     if (!activeHost) {
@@ -1294,6 +1486,7 @@ function DuetMobileInner() {
         else byRun.set(ev.run_id, [ev]);
       }
       if (byRun.size === 0) return;
+      const missingStepRuns = new Set<string>();
       setDetailsMap((prev) => {
         let changed = false;
         const nextMap: Record<string, RunDetailResponse> = { ...prev };
@@ -1304,6 +1497,20 @@ function DuetMobileInner() {
             if (patched) {
               nextMap[rid] = patched;
               changed = true;
+            }
+            const stepsNow = patched ? patched.steps : cur.steps;
+            for (const ev of evs) {
+              if (
+                ev.step_id &&
+                (ev.kind === "chunk" ||
+                  ev.kind === "step_started" ||
+                  ev.kind === "step_completed" ||
+                  ev.kind === "step_failed") &&
+                !stepsNow.some((s) => s.step_id === ev.step_id)
+              ) {
+                missingStepRuns.add(rid);
+                break;
+              }
             }
           }
           for (const [pid, parent] of Object.entries(prev)) {
@@ -1320,6 +1527,17 @@ function DuetMobileInner() {
         }
         return changed ? nextMap : prev;
       });
+      if (missingStepRuns.size > 0) {
+        for (const rid of missingStepRuns) {
+          if (rid === openRunIdRef.current) {
+            const now = Date.now();
+            if (now - lastSyncFetchAt > 400) {
+              lastSyncFetchAt = now;
+              void loadRunDetail(rid);
+            }
+          }
+        }
+      }
     };
 
     const unsubscribe = subscribeDuetStream(activeHost, {
@@ -1358,6 +1576,9 @@ function DuetMobileInner() {
         });
       },
       onEvent: (ev) => {
+        if (ev.run_id) {
+          lastRunEventAtRef.current[ev.run_id] = Date.now();
+        }
         if (ev.kind === "sync_state") {
           try {
             const p = JSON.parse(ev.text) as {
@@ -1682,8 +1903,11 @@ function DuetMobileInner() {
       delete next[run.id];
       return next;
     });
+    // Always fetch fresh detail so switching back to a cached thread never shows stale turns/status
     if (!detailsMap[run.id]) {
       await loadRunDetail(run.id);
+    } else {
+      void loadRunDetail(run.id);
     }
   };
 
@@ -2549,8 +2773,16 @@ function DuetMobileInner() {
           onBack={() => startBlankChat()}
           onOptimisticSteer={handleOptimisticSteer}
           onRollbackOptimisticSteer={handleRollbackOptimisticSteer}
-          onRefresh={() => {
-            if (openRunId) void loadRunDetail(openRunId);
+          onRefresh={async () => {
+            if (!activeHost) return;
+            if (!connectedRef.current) {
+              setStreamEpoch((v) => v + 1);
+            }
+            const tasks: Promise<unknown>[] = [reconcileRuns(activeHost, true)];
+            if (openRunId) {
+              tasks.push(loadRunDetail(openRunId));
+            }
+            await Promise.all(tasks);
           }}
           onHydrateRun={(id) => {
             if (!detailsMap[id]) void loadRunDetail(id);
@@ -2579,13 +2811,17 @@ function DuetMobileInner() {
         >
           <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
             <OverviewScreen
+              isVisible={overviewOpen || overviewPeeking}
               workspaces={workspaces}
               runs={runs}
               activeRunId={openRunId}
               refreshing={refreshing}
               onRefresh={() => {
                 setRefreshing(true);
-                void fetchHostData(activeHost).finally(() => setRefreshing(false));
+                if (!connectedRef.current) setStreamEpoch((v) => v + 1);
+                const tasks: Promise<unknown>[] = [fetchHostData(activeHost)];
+                if (openRunIdRef.current) tasks.push(loadRunDetail(openRunIdRef.current));
+                void Promise.all(tasks).finally(() => setRefreshing(false));
               }}
               onSelectRun={(run) => {
                 void openThread(run);

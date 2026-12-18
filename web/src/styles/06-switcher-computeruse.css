@@ -510,25 +510,27 @@
 
 .turn-tick-bar {
   display: block;
-  width: 6px;
+  width: 14px;
   height: 2px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.28);
-  transition: width var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+  transform-origin: left center;
+  transform: scaleX(0.43);
+  transition: transform var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 
 .turn-tick:hover .turn-tick-bar {
-  width: 14px;
+  transform: scaleX(1);
   background: rgba(255, 255, 255, 0.72);
 }
 
 .turn-tick.active .turn-tick-bar {
-  width: 14px;
+  transform: scaleX(1);
   background: var(--accent);
 }
 
 .turn-tick.running .turn-tick-bar {
-  width: 14px;
+  transform: scaleX(1);
   background: var(--ok);
 }
 
@@ -645,11 +647,12 @@
 
 .codex-wave-bar {
   width: 2px;
-  min-height: 3px;
+  height: 18px;
   border-radius: 999px;
   background: var(--text);
   opacity: 0.86;
-  transition: height 70ms linear;
+  transform-origin: center;
+  transition: transform 70ms linear;
 }
 
 .codex-voice-timer {

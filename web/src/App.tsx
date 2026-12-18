@@ -196,10 +196,11 @@ export function App() {
   const [activeWorkspace, _setActiveWorkspace] = createSignal<string>(
     savedLayout?.activeWorkspace || "main",
   );
-  // Keep up to 5 most-recently visited workspaces mounted in DOM (isolated via
-  // content-visibility: hidden + contain: strict) so cycling across workspaces is instant.
+  // Keep up to 4 most-recently visited workspaces mounted in DOM (isolated via
+  // content-visibility: hidden + contain: strict) so cycling across workspaces is instant
+  // without bloating WebKitGTK memory/GPU pools.
   // Maintain stable array slot order (evict LRU in-place) so Solid <For> never moves DOM nodes.
-  const MAX_WARM_WORKSPACES = 5;
+  const MAX_WARM_WORKSPACES = 4;
   const initialWs = savedLayout?.activeWorkspace || "main";
   const [warmWorkspaces, setWarmWorkspaces] = createSignal<string[]>([initialWs]);
   const warmWsLru: string[] = [initialWs];
@@ -975,8 +976,11 @@ export function App() {
   const [overviewMode, setOverviewMode] = createSignal(false);
   const [overviewMounted, setOverviewMounted] = createSignal(false);
   const [overviewClosing, setOverviewClosing] = createSignal(false);
+  const [overviewAnim, setOverviewAnim] = createSignal(false);
+  const [overviewSettled, setOverviewSettled] = createSignal(false);
   const [ovExitOrigin, setOvExitOrigin] = createSignal<string>("");
   let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  let overviewSettleTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
 
   // Named Workspace Switcher / Creator Popover
@@ -1113,11 +1117,10 @@ export function App() {
   let lastStripShellEl: HTMLElement | null = null;
   const syncStripInnerWidth = () => {
     const shell = stripShellRef;
-    const strip = getActiveStrip();
-    if (!shell || !strip || !strip.isConnected) return;
-    const cs = getComputedStyle(strip);
-    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-    const innerW = Math.max(320, Math.floor(strip.clientWidth - padX));
+    if (!shell || !shell.isConnected) return;
+    const gaps = appearance().columnGaps;
+    const padX = gaps === "none" ? 0 : gaps === "compact" ? 12 : 16;
+    const innerW = Math.max(320, Math.floor(shell.clientWidth - padX));
     if (innerW > 0 && (innerW !== lastStripInnerW || shell !== lastStripShellEl)) {
       lastStripInnerW = innerW;
       lastStripShellEl = shell;
@@ -1174,7 +1177,6 @@ export function App() {
       if (attempt < 8) requestAnimationFrame(() => tryFocus(attempt + 1));
     };
     tryFocus(0);
-    requestAnimationFrame(() => tryFocus(1));
   };
 
   const scrollOvStrip = (ws: string, direction: -1 | 1) => {
@@ -1513,13 +1515,48 @@ export function App() {
     return curIdx >= 0 ? curIdx + 1 : list.length;
   };
 
+  // Track in-flight local api.createRun calls so SSE `run_created` doesn't race ahead of
+  // in-place draft replacement / targeted insertion and append a duplicate column to the right.
+  let pendingLocalCreates = 0;
+  let deferredRunCreatedSync = false;
+  const beginLocalCreate = () => {
+    pendingLocalCreates += 1;
+  };
+  const finishLocalCreate = () => {
+    pendingLocalCreates = Math.max(0, pendingLocalCreates - 1);
+    if (pendingLocalCreates === 0 && deferredRunCreatedSync) {
+      deferredRunCreatedSync = false;
+      syncRunsIntoColumns(runs());
+    }
+  };
+
   const insertColumnsAfterFocused = (ws: string, newCols: StripColumn[]) => {
     if (newCols.length === 0) return;
+    const incomingIds = new Set<string>();
+    for (const c of newCols) {
+      for (const id of c.runIds) incomingIds.add(id);
+    }
     setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
+      const next: Record<string, StripColumn[]> = {};
+      for (const [k, cols] of Object.entries(prev)) {
+        const cleaned: StripColumn[] = [];
+        for (const c of cols) {
+          const rem = c.runIds.filter((id) => !incomingIds.has(id));
+          if (rem.length > 0) {
+            cleaned.push(
+              rem.length === c.runIds.length
+                ? c
+                : { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) },
+            );
+          }
+        }
+        next[k] = cleaned;
+      }
+      const list = [...(next[ws] ?? [])];
       const insertAt = resolveInsertIndex(ws, list);
       list.splice(insertAt, 0, ...newCols);
-      return { ...prev, [ws]: list };
+      next[ws] = list;
+      return next;
     });
   };
 
@@ -1582,8 +1619,8 @@ export function App() {
         }
       }
 
-      // 2. Hidden keep-alive workspaces: preserve their hydrated columns so toggling back
-      // doesn't destroy and recreate thousands of DOM nodes.
+      // 2. Hidden keep-alive workspaces: preserve focused + immediate neighbors so toggling back
+      // doesn't rebuild visible columns while keeping warm DOM/GPU footprint bounded.
       const fMap = focusedColByWs();
       for (const w of warmWorkspaces()) {
         if (w === curWs) continue;
@@ -1808,12 +1845,15 @@ export function App() {
     }
   };
 
+  const [widthAnimColId, setWidthAnimColId] = createSignal<string | null>(null);
   // Re-center after a column width preset changes (accounts for the 155ms CSS width transition)
   const glideAfterWidthChange = (colId: string) => {
+    setWidthAnimColId(colId);
     glideToColumn(colId);
     if (widthGlideTimer !== null) window.clearTimeout(widthGlideTimer);
     widthGlideTimer = window.setTimeout(() => {
       widthGlideTimer = null;
+      setWidthAnimColId(null);
       if (focusedColId() === colId && !overviewMode() && !zenFocusMode()) {
         glideToColumn(colId);
       }
@@ -1828,7 +1868,7 @@ export function App() {
       appearance().columnGaps,
       railHidden(),
       vtabsPinned(),
-      settledDrawerOpen(),
+      settledDrawerOpen() && vtabsPinned(),
       overviewMode(),
       zenFocusMode(),
       activeColumns().length,
@@ -1874,8 +1914,8 @@ export function App() {
 
   // Smooth GPU-composited Overview open/close lifecycle:
   // - Keeps .strip-main-view mounted & laid out underneath (no display:none teardown/recalc)
-  // - Pre-positions scrollLeft synchronously using untransformed offsets before Frame 0 paint
-  // - Runs a brief 175ms dissolve/zoom-out on .strip-overview so exiting never hard-cuts
+  // - Avoids inherited visibility/pointer-events cascades across thousands of descendants
+  // - Uses content-visibility: hidden once settled so Overview burns zero background paint/GPU
   createEffect(
     () => overviewMode(),
     (isOv, prevOv) => {
@@ -1883,27 +1923,47 @@ export function App() {
         clearTimeout(overviewCloseTimer);
         overviewCloseTimer = null;
       }
+      if (overviewSettleTimer) {
+        clearTimeout(overviewSettleTimer);
+        overviewSettleTimer = null;
+      }
       if (isOv) {
         setOverviewClosing(false);
         setOvExitOrigin("");
         setOverviewMounted(true);
         scrollOvToTarget(activeWorkspace(), focusedColId(), true);
+        if (appearance().motion === "reduced") {
+          setOverviewAnim(false);
+          setOverviewSettled(true);
+        } else {
+          setOverviewAnim(true);
+          setOverviewSettled(false);
+          overviewSettleTimer = setTimeout(() => {
+            setOverviewAnim(false);
+            setOverviewSettled(true);
+            overviewSettleTimer = null;
+          }, 190);
+        }
       } else if (prevOv) {
+        setOverviewSettled(false);
         if (!zenFocusMode()) {
           const cur = focusedColId();
           if (cur) glideToColumn(cur, true);
         }
         if (appearance().motion === "reduced") {
+          setOverviewAnim(false);
           setOverviewClosing(false);
           setOverviewMounted(false);
         } else {
+          setOverviewAnim(true);
           setOverviewClosing(true);
           overviewCloseTimer = setTimeout(() => {
+            setOverviewAnim(false);
             setOverviewClosing(false);
             setOverviewMounted(false);
             setOvExitOrigin("");
             overviewCloseTimer = null;
-          }, 180);
+          }, 185);
         }
       }
     },
@@ -2337,7 +2397,27 @@ export function App() {
   const pendingRefetchDetails = new Set<string>();
   const fullHistoryLoaded = new Set<string>();
   const detailAccessOrder = new Map<string, number>();
+  const detailReqSeq = new Map<string, number>();
+  const detailRetryCounts = new Map<string, number>();
+  const detailRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const lastSseRunEventAt = new Map<string, number>();
+  const pendingDbConfirmAfterComplete = new Set<string>();
   const MAX_CACHED_RUN_DETAILS = 32;
+
+  const bumpDetailSeq = (runId: string) => {
+    const next = (detailReqSeq.get(runId) ?? 0) + 1;
+    detailReqSeq.set(runId, next);
+    return next;
+  };
+
+  const clearDetailRetry = (runId: string) => {
+    detailRetryCounts.delete(runId);
+    const t = detailRetryTimers.get(runId);
+    if (t !== undefined) {
+      clearTimeout(t);
+      detailRetryTimers.delete(runId);
+    }
+  };
 
   const ensureRunDetail = async (runId: string, force = true, full = false) => {
     if (!runId || isVirtualPaneId(runId)) return;
@@ -2354,8 +2434,15 @@ export function App() {
     }
     inFlightDetails.add(runId);
     pendingRefetchDetails.delete(runId);
+    const reqSeq = bumpDetailSeq(runId);
     try {
       const incoming = await api.runDetail(runId, wantFull ? { full: true } : undefined);
+      // Discard stale out-of-order response (e.g. if evicted off-screen or superseded)
+      if (detailReqSeq.get(runId) !== reqSeq) return;
+      clearDetailRetry(runId);
+      if (incoming.run.status !== "running") {
+        pendingDbConfirmAfterComplete.delete(runId);
+      }
       if (!incoming.has_earlier_steps) {
         fullHistoryLoaded.add(runId);
       }
@@ -2373,11 +2460,20 @@ export function App() {
           let stepsChanged = cur.steps.length !== incoming.steps.length;
           const mergedSteps = incoming.steps.map((ns, idx) => {
             const os = prevStepMap.get(ns.step_id);
+            // Backend persists step.output on step completion, while live SSE chunks stream in RAM.
+            // Never wipe in-progress streamed assistant output back to "" during a mid-turn refetch.
+            const keepLiveOutput =
+              ns.status === "running" &&
+              os &&
+              os.status === "running" &&
+              os.output.length > ns.output.length &&
+              (!ns.output || os.output.startsWith(ns.output));
+            const effectiveOutput = keepLiveOutput ? os.output : ns.output;
             if (
               os &&
               os.status === ns.status &&
               os.prompt === ns.prompt &&
-              os.output === ns.output &&
+              os.output === effectiveOutput &&
               os.error === ns.error &&
               os.finished_at === ns.finished_at &&
               os.started_at === ns.started_at &&
@@ -2388,13 +2484,13 @@ export function App() {
               return os;
             }
             stepsChanged = true;
-            return ns;
+            return keepLiveOutput ? { ...ns, output: effectiveOutput } : ns;
           });
-          // Preserve any newer SSE-synthesized steer steps if this fetch started before the steer arrived
+          // Preserve any newer SSE-synthesized steps if this fetch started before the steer/chunk arrived
           if (pendingRefetchDetails.has(runId)) {
             const incomingIds = new Set(mergedSteps.map((s) => s.step_id));
             for (const os of cur.steps) {
-              if (os.step_id.startsWith("steer_") && !incomingIds.has(os.step_id)) {
+              if ((os.step_id.startsWith("steer_") || os.status === "running") && !incomingIds.has(os.step_id)) {
                 mergedSteps.push(os);
                 stepsChanged = true;
               }
@@ -2530,12 +2626,55 @@ export function App() {
         return copy;
       });
     } catch {
-      // Ignore transient misses
+      // Schedule a bounded retry for hydrated columns so a transient error never leaves
+      // a thread stuck on "Loading thread…" or missing a freshly completed AI response.
+      if (hydratedRunIds().has(runId)) {
+        const attempts = (detailRetryCounts.get(runId) ?? 0) + 1;
+        if (attempts <= 3) {
+          detailRetryCounts.set(runId, attempts);
+          const delayMs = attempts === 1 ? 1500 : attempts === 2 ? 4000 : 8000;
+          const prevT = detailRetryTimers.get(runId);
+          if (prevT !== undefined) clearTimeout(prevT);
+          detailRetryTimers.set(
+            runId,
+            setTimeout(() => {
+              detailRetryTimers.delete(runId);
+              if (hydratedRunIds().has(runId)) {
+                void ensureRunDetail(runId, force, full);
+              }
+            }, delayMs),
+          );
+        }
+      }
     } finally {
       inFlightDetails.delete(runId);
       if (pendingRefetchDetails.has(runId)) {
         pendingRefetchDetails.delete(runId);
         void ensureRunDetail(runId, true);
+      }
+    }
+  };
+
+  // Reconcile any currently hydrated thread whose server-side run metadata advanced
+  // (e.g. finished while SSE was quiet, or updated while in another workspace).
+  const reconcileHydratedRunsFromList = (list: RunRecord[]) => {
+    const hyd = hydratedRunIds();
+    if (hyd.size === 0) return;
+    const det = detailsMap();
+    const byId = new Map<string, RunRecord>();
+    for (const r of list) byId.set(r.id, r);
+    for (const id of hyd) {
+      const r = byId.get(id);
+      if (!r) continue;
+      const d = det[id];
+      if (
+        !d ||
+        d.run.status !== r.status ||
+        (r.updated_at || 0) > (d.run.updated_at || 0) ||
+        (r.finished_at || 0) > (d.run.finished_at || 0) ||
+        pendingDbConfirmAfterComplete.has(id)
+      ) {
+        void ensureRunDetail(id, true);
       }
     }
   };
@@ -2566,9 +2705,23 @@ export function App() {
     },
     (ids) => {
       const curDetails = detailsMap();
+      const byId = runsById();
       for (const id of ids) {
-        if (!curDetails[id]) {
+        const d = curDetails[id];
+        if (!d) {
           void ensureRunDetail(id, false);
+          continue;
+        }
+        const rec = byId.get(id);
+        if (
+          d.run.status === "running" ||
+          pendingDbConfirmAfterComplete.has(id) ||
+          (rec &&
+            (rec.status !== d.run.status ||
+              (rec.updated_at || 0) > (d.run.updated_at || 0) ||
+              (rec.finished_at || 0) > (d.run.finished_at || 0)))
+        ) {
+          void ensureRunDetail(id, true);
         }
       }
     },
@@ -3037,6 +3190,7 @@ export function App() {
       stepOutput.slice(0, 4500),
     ].join("\n");
 
+    beginLocalCreate();
     try {
       const created = await api.createRun({
         workspace: ws,
@@ -3057,7 +3211,15 @@ export function App() {
       setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== sideId)]);
       const colId = makeColId();
       setColumnsByWs((prev) => {
-        const list = [...(prev[ws] ?? [])];
+        const list = (prev[ws] ?? [])
+          .map((c) => {
+            if (!c.runIds.includes(sideId)) return c;
+            const rem = c.runIds.filter((id) => id !== sideId);
+            return rem.length > 0
+              ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) }
+              : null;
+          })
+          .filter((c): c is StripColumn => c !== null);
         const pIdx = list.findIndex((c) => c.runIds.includes(parentRunId));
         const insertAt = pIdx >= 0 ? pIdx + 1 : list.length;
         list.splice(insertAt, 0, {
@@ -3075,6 +3237,8 @@ export function App() {
       showToast(`Asked ${chosen.label} for a second opinion`);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed launching second opinion");
+    } finally {
+      finishLocalCreate();
     }
   };
 
@@ -3223,6 +3387,7 @@ export function App() {
     setColumnsByWs((prev) => {
       let anyChanged = false;
       const next: Record<string, StripColumn[]> = {};
+      const seenRunIds = new Set<string>();
       for (const ws of wsList) {
         const prevList = prev[ws];
         if (!prevList) {
@@ -3235,18 +3400,23 @@ export function App() {
         for (const col of prevList) {
           let colChanged = false;
           for (const id of col.runIds) {
-            if (minSet.has(id) || (!isVirtualPaneId(id) && !activeIds.has(id))) {
+            if (seenRunIds.has(id) || minSet.has(id) || (!isVirtualPaneId(id) && !activeIds.has(id))) {
               colChanged = true;
               break;
             }
           }
           if (!colChanged) {
+            for (const id of col.runIds) seenRunIds.add(id);
             cleanedCols.push(col);
           } else {
             wsChanged = true;
-            const keptIds = col.runIds.filter(
-              (id) => !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id)),
-            );
+            const keptIds: string[] = [];
+            for (const id of col.runIds) {
+              if (!seenRunIds.has(id) && !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id))) {
+                seenRunIds.add(id);
+                keptIds.push(id);
+              }
+            }
             if (keptIds.length > 0) {
               cleanedCols.push({
                 ...col,
@@ -3259,11 +3429,18 @@ export function App() {
         next[ws] = wsChanged ? cleanedCols : prevList;
         if (wsChanged) anyChanged = true;
       }
-      const placed = new Set<string>();
-      for (const ws of wsList) {
-        for (const col of next[ws]) {
-          for (const rid of col.runIds) placed.add(rid);
+      const placed = seenRunIds;
+      // Defer auto-placing newly created unplaced runs while a local api.createRun() is in flight
+      // so SSE `run_created` never races ahead of in-place draft replacement or targeted insertion.
+      if (pendingLocalCreates > 0) {
+        for (const r of activeRuns) {
+          if (!placed.has(r.id) && !minSet.has(r.id)) {
+            deferredRunCreatedSync = true;
+            break;
+          }
         }
+        computedCols = anyChanged ? next : prev;
+        return computedCols;
       }
       // Place ALL non-archived, non-minimized runs (including all imported threads) onto their workspace strip;
       // horizontal viewport virtualization keeps 100+ columns smooth at 60fps.
@@ -4287,6 +4464,7 @@ export function App() {
     const targetWs = quickLaunchWs();
     const targetDir = workspaceDirOf(targetWs) || ".";
     const inBg = quickLaunchBackground();
+    beginLocalCreate();
     try {
       const fullPrompt = await buildTaggedPrompt(raw, tags, targetDir);
       ensureWorkspaceRegistered(targetWs);
@@ -4396,6 +4574,7 @@ export function App() {
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to spin up chat");
     } finally {
+      finishLocalCreate();
       setQuickLaunchSending(false);
     }
   };
@@ -4429,6 +4608,7 @@ export function App() {
     const text = (overridePrompt ?? homeQuickPrompt()).trim();
     if (!text || homeQuickSending()) return;
     setHomeQuickSending(true);
+    beginLocalCreate();
     try {
       const pref = wsDefaultModelPref(HOME_WS);
       const chosenMode = forceConductor ? "conductor" : homeMode();
@@ -4454,6 +4634,7 @@ export function App() {
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to start Home chat");
     } finally {
+      finishLocalCreate();
       setHomeQuickSending(false);
     }
   };
@@ -4742,12 +4923,18 @@ export function App() {
         refreshBudgetStatus();
         let readyBootId = 0;
         let readySyncVer: number | undefined;
+        let readyResync = false;
         try {
           const raw = (msg as MessageEvent).data;
           if (typeof raw === "string" && raw.trim().startsWith("{")) {
-            const parsed = JSON.parse(raw) as { boot_id?: number; sync_version?: number };
+            const parsed = JSON.parse(raw) as {
+              boot_id?: number;
+              sync_version?: number;
+              resync?: boolean;
+            };
             if (typeof parsed.boot_id === "number" && parsed.boot_id > 0) readyBootId = parsed.boot_id;
             if (typeof parsed.sync_version === "number") readySyncVer = parsed.sync_version;
+            if (parsed.resync) readyResync = true;
           }
         } catch {}
         if (readyBootId > 0) {
@@ -4769,7 +4956,7 @@ export function App() {
             })
             .catch(() => {});
         }
-        if (readyCount > 1) {
+        if (readyCount > 1 || readyResync) {
           reconcileOnReconnect(readySyncVer);
         } else if (readySyncVer !== undefined) {
           seenSyncVersion = readySyncVer;
@@ -4803,7 +4990,12 @@ export function App() {
         for (const [runId, evs] of batch) {
           for (let i = evs.length - 1; i >= 0; i--) {
             const ev = evs[i];
-            if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
+            if (
+              ev.kind === "command" ||
+              ev.kind === "tool" ||
+              ev.kind === "thought" ||
+              (ev.kind === "info" && ev.text && !ev.text.startsWith("POST "))
+            ) {
               const txt = (ev.text || "").replace(/\s+/g, " ").trim();
               if (!txt) continue;
               const prefix = ev.kind === "command" ? "$ " : "";
@@ -4817,7 +5009,10 @@ export function App() {
           const patch = hintPatch;
           setLiveActivityHints((prev) => ({ ...prev, ...patch }));
         }
+        const missingStepRuns = new Set<string>();
+        const missingHydratedRuns = new Set<string>();
         const mergeIntoEventsAndSteps = (
+          runId: string,
           events: EventRecord[],
           steps: RunDetailResponse["steps"],
           incoming: EventRecord[],
@@ -4825,10 +5020,12 @@ export function App() {
           const lastExistingId = events.length > 0 ? events[events.length - 1].id : -1;
           const fresh: EventRecord[] = [];
           const chunkDeltas = new Map<string, string>();
+          let latestChunkTs = 0;
           for (const ev of incoming) {
             if (ev.kind === "chunk") {
               if (ev.step_id) {
                 chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
+                if (ev.ts > latestChunkTs) latestChunkTs = ev.ts;
               }
               continue;
             }
@@ -4839,15 +5036,52 @@ export function App() {
           // Preserve exact events[] array reference on pure token chunks so eventsByStep /
           // htmlRendersByStep / latestTasks / ActivityWindow never re-scan on streamed tokens.
           const nextEvents = fresh.length > 0 ? events.concat(fresh) : events;
-          const nextSteps =
-            chunkDeltas.size > 0
-              ? steps.map((s) => {
-                  const delta = chunkDeltas.get(s.step_id);
-                  return delta ? { ...s, output: s.output + delta } : s;
-                })
-              : steps;
+          let nextSteps = steps;
+          if (chunkDeltas.size > 0) {
+            const matched = new Set<string>();
+            nextSteps = steps.map((s) => {
+              const delta = chunkDeltas.get(s.step_id);
+              if (!delta) return s;
+              matched.add(s.step_id);
+              return { ...s, output: s.output + delta };
+            });
+            // Never silently drop chunks for a newly started step not yet in cur.steps:
+            // synthesize a live placeholder step and schedule a background detail reconcile.
+            if (matched.size < chunkDeltas.size) {
+              const appended = nextSteps === steps ? steps.slice() : nextSteps;
+              const ts = latestChunkTs || Date.now();
+              for (const [sid, delta] of chunkDeltas) {
+                if (matched.has(sid)) continue;
+                appended.push({
+                  run_id: runId,
+                  step_id: sid,
+                  title: sid.startsWith("steer_") ? "Reply" : "Respond",
+                  kind: "agent",
+                  provider: steps[0]?.provider || defaultProvider(),
+                  model: steps[0]?.model || "",
+                  needs: [],
+                  prompt: "",
+                  system: "",
+                  command: "",
+                  status: "running",
+                  approval_required: false,
+                  approved: true,
+                  retry_max: 0,
+                  attempt: 1,
+                  output: delta,
+                  error: "",
+                  started_at: ts,
+                  finished_at: 0,
+                  seq: appended.length + 1,
+                });
+                missingStepRuns.add(runId);
+              }
+              nextSteps = appended;
+            }
+          }
           return { nextEvents, nextSteps };
         };
+        const hydNow = hydratedRunIds();
         setDetailsMap((prev) => {
           let nextMap: Record<string, RunDetailResponse> | null = null;
           for (const [runId, incoming] of batch) {
@@ -4855,11 +5089,13 @@ export function App() {
             const mapNow = nextMap ?? prev;
             const cur = mapNow[runId];
             if (cur) {
-              const merged = mergeIntoEventsAndSteps(cur.events, cur.steps, incoming);
+              const merged = mergeIntoEventsAndSteps(runId, cur.events, cur.steps, incoming);
               if (merged) {
                 if (!nextMap) nextMap = { ...prev };
                 nextMap[runId] = { ...cur, steps: merged.nextSteps, events: merged.nextEvents };
               }
+            } else if (hydNow.has(runId)) {
+              missingHydratedRuns.add(runId);
             }
             // Also live-patch any loaded parent thread whose children[] contains this subagent
             const currentMap = nextMap ?? prev;
@@ -4869,7 +5105,7 @@ export function App() {
               const childIdx = parent.children.findIndex((c) => c.run.id === runId);
               if (childIdx < 0) continue;
               const child = parent.children[childIdx];
-              const merged = mergeIntoEventsAndSteps(child.events, child.steps, incoming);
+              const merged = mergeIntoEventsAndSteps(runId, child.events, child.steps, incoming);
               if (!merged) continue;
               if (!nextMap) nextMap = { ...prev };
               const nextChildren = parent.children.slice();
@@ -4883,6 +5119,12 @@ export function App() {
           }
           return nextMap ?? prev;
         });
+        for (const rid of missingStepRuns) {
+          void ensureRunDetail(rid, true);
+        }
+        for (const rid of missingHydratedRuns) {
+          void ensureRunDetail(rid, true);
+        }
       };
 
       const enqueueStreamEvent = (ev: EventRecord) => {
@@ -4930,6 +5172,8 @@ export function App() {
                 if (!next) next = { ...prev };
                 delete next[id];
                 detailAccessOrder.delete(id);
+                // Invalidate any stale in-flight fetch so it cannot resurrect outdated data
+                bumpDetailSeq(id);
               }
             }
             return next ?? prev;
@@ -4953,6 +5197,7 @@ export function App() {
               .then((all) => {
                 setRuns(all);
                 syncRunsIntoColumns(all);
+                reconcileHydratedRunsFromList(all);
               })
               .catch(() => {});
           }
@@ -5015,11 +5260,36 @@ export function App() {
           }
           nextRun = { ...cur.run, status: "running", archived: false, updated_at: ts };
         } else if (ev.kind === "step_started" && ev.step_id) {
-          nextSteps = cur.steps.map((s) =>
-            s.step_id === ev.step_id
-              ? { ...s, status: "running", started_at: s.started_at || ts }
-              : s,
-          );
+          if (cur.steps.some((s) => s.step_id === ev.step_id)) {
+            nextSteps = cur.steps.map((s) =>
+              s.step_id === ev.step_id
+                ? { ...s, status: "running", started_at: s.started_at || ts }
+                : s,
+            );
+          } else {
+            nextSteps = cur.steps.concat({
+              run_id: ev.run_id,
+              step_id: ev.step_id,
+              title: ev.step_id.startsWith("steer_") ? "Reply" : "Respond",
+              kind: "agent",
+              provider: cur.steps[0]?.provider || defaultProvider(),
+              model: cur.steps[0]?.model || "",
+              needs: [],
+              prompt: "",
+              system: "",
+              command: "",
+              status: "running",
+              approval_required: false,
+              approved: true,
+              retry_max: 0,
+              attempt: 1,
+              output: "",
+              error: "",
+              started_at: ts,
+              finished_at: 0,
+              seq: cur.steps.length + 1,
+            });
+          }
           if (cur.run.status !== "running") {
             nextRun = { ...cur.run, status: "running", updated_at: ts };
           }
@@ -5095,6 +5365,17 @@ export function App() {
         setConnected(true);
         try {
           const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
+          if (ev.run_id) {
+            lastSseRunEventAt.set(ev.run_id, Date.now());
+            if (
+              ev.kind === "step_completed" ||
+              ev.kind === "run_completed" ||
+              ev.kind === "step_failed" ||
+              ev.kind === "run_failed"
+            ) {
+              pendingDbConfirmAfterComplete.add(ev.run_id);
+            }
+          }
           if (ev.kind === "config_reloaded") {
             void api.providers().then((p) => setProviders(p)).catch(() => {});
             return;
@@ -5616,9 +5897,19 @@ export function App() {
         document.documentElement.classList.toggle("doc-hidden", isHidden);
         if (isHidden) {
           hiddenAt = Date.now();
-        } else if (hiddenAt > 0 && Date.now() - hiddenAt > 8000) {
+        } else {
+          const elapsed = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
           hiddenAt = 0;
-          runWakeCatchUp(false);
+          const det = detailsMap();
+          const hasLiveOrUnloaded = Array.from(hydratedRunIds()).some(
+            (id) =>
+              !det[id] ||
+              det[id].run.status === "running" ||
+              pendingDbConfirmAfterComplete.has(id),
+          );
+          if (elapsed > 2000 || hasLiveOrUnloaded) {
+            runWakeCatchUp(false);
+          }
         }
       };
       const onNetworkOnline = () => {
@@ -5627,25 +5918,42 @@ export function App() {
       onVisibility();
       document.addEventListener("visibilitychange", onVisibility);
       window.addEventListener("online", onNetworkOnline);
-      let agyPollTick = 0;
+      let reconcileTick = 0;
       const clock = setInterval(() => {
         if (document.hidden) return;
         const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
         if (active) setNowMs(Date.now());
-        // Every 5s, quietly reconcile hydrated running threads that have invoke_subagent / live subagents
-        // so Antigravity native subagent spawns and progress stay 100% live on desktop.
-        agyPollTick = (agyPollTick + 1) % 5;
-        if (agyPollTick === 0 && active) {
+        reconcileTick = (reconcileTick + 1) % 12;
+        const now = Date.now();
+        // Every 3s: auto-heal any hydrated column whose initial detail load transiently failed
+        if (reconcileTick % 3 === 0) {
+          const det = detailsMap();
+          for (const id of hydratedRunIds()) {
+            if (!det[id] && !inFlightDetails.has(id)) {
+              void ensureRunDetail(id, false);
+            }
+          }
+        }
+        // Every 4s: reconcile hydrated running threads whose SSE stream has been quiet (or
+        // have live subagents / unconfirmed completion) so AI replies never stall until reload.
+        if (reconcileTick % 4 === 0) {
           const det = detailsMap();
           for (const id of hydratedRunIds()) {
             const d = det[id];
-            if (!d || d.run.status !== "running") continue;
+            if (!d) continue;
+            if (pendingDbConfirmAfterComplete.has(id)) {
+              void ensureRunDetail(id, true);
+              continue;
+            }
+            const isStepRunning = d.steps.some((s) => s.status === "running" || s.status === "pending");
+            if (d.run.status !== "running" && !isStepRunning) continue;
             const hasSubActivity =
               (d.children ?? []).some(
                 (c) => c.run.thread_kind === "subagent" && (c.run.status === "running" || c.run.status === "pending"),
               ) ||
               (d.events ?? []).slice(-40).some((e) => e.kind === "tool" && (e.text || "").includes("invoke_subagent"));
-            if (hasSubActivity) {
+            const sseQuietMs = now - (lastSseRunEventAt.get(id) ?? 0);
+            if (hasSubActivity || sseQuietMs >= 4000) {
               void ensureRunDetail(id, true);
             }
           }
@@ -7588,13 +7896,14 @@ export function App() {
 
   const launchDraftInPlace = async (colId: string, draftId: string, ws: string) => {
     const draft = drafts()[draftId];
-    if (!draft) return;
+    if (!draft || draft.launching) return;
     const prompt = draft.prompt.trim();
     if (!prompt && draft.workflow === "quick" && draft.tags.length === 0) {
       showError("Type a prompt or choose a workflow to launch.");
       return;
     }
     setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
+    beginLocalCreate();
     try {
       const cwd = draft.cwd.trim() || ".";
       const basePrompt = prompt || (draft.workflow === "quick" ? "" : `Run ${draft.workflow}`);
@@ -7615,25 +7924,42 @@ export function App() {
         effort: draft.effort,
         mode: draft.mode,
       });
+      const newRunId = detail.run.id;
       if (draft.sideOf) {
         setSideMeta((prev) => ({
           ...prev,
-          [detail.run.id]: {
+          [newRunId]: {
             parentRunId: draft.sideOf!.parentRunId,
             parentTitle: draft.sideOf!.parentTitle,
           },
         }));
       }
-      setDetailsMap((prev) => ({ ...prev, [detail.run.id]: detail }));
-      setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== detail.run.id)]);
-      setColumnsByWs((prev) => ({
-        ...prev,
-        [ws]: (prev[ws] ?? []).map((c) =>
-          c.id === colId
-            ? { ...c, runIds: c.runIds.map((id) => (id === draftId ? detail.run.id : id)) }
-            : c,
-        ),
-      }));
+      setDetailsMap((prev) => ({ ...prev, [newRunId]: detail }));
+      setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== newRunId)]);
+      setColumnsByWs((prev) => {
+        const next: Record<string, StripColumn[]> = {};
+        for (const [k, cols] of Object.entries(prev)) {
+          const cleaned: StripColumn[] = [];
+          for (const c of cols) {
+            if (k === ws && c.id === colId) {
+              const mapped = Array.from(
+                new Set(c.runIds.map((id) => (id === draftId ? newRunId : id))),
+              );
+              cleaned.push({ ...c, runIds: mapped, activePane: Math.min(c.activePane, mapped.length - 1) });
+            } else if (c.runIds.includes(newRunId)) {
+              // Strip any stray duplicate column that could have been placed for newRunId
+              const rem = c.runIds.filter((id) => id !== newRunId);
+              if (rem.length > 0) {
+                cleaned.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+              }
+            } else {
+              cleaned.push(c);
+            }
+          }
+          next[k] = cleaned;
+        }
+        return next;
+      });
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[draftId];
@@ -7643,6 +7969,8 @@ export function App() {
     } catch (err) {
       setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: false } }));
       showError(err instanceof Error ? err.message : "Failed to start thread");
+    } finally {
+      finishLocalCreate();
     }
   };
 
@@ -7653,6 +7981,7 @@ export function App() {
         setRuns(all);
         syncRunsIntoColumns(all);
       }
+      reconcileHydratedRunsFromList(all);
       setUsageSummary(u);
     } catch {}
   };
@@ -8414,7 +8743,7 @@ export function App() {
                                 dir={prInfo().dir}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -8478,7 +8807,7 @@ export function App() {
                                 name={imgInfo().name}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -8509,7 +8838,7 @@ export function App() {
                           <ComputerUsePane
                             paneId={rid()}
                             focused={isFocusedPane()}
-                            overviewMode={overviewMode()}
+                            overviewMode={false}
                             columnWidth={col().width}
                             onFocus={() => focusPane(col().id, paneIdx(), ws())}
                             onCycleWidth={() => cycleColumnWidth(col().id, ws())}
@@ -8533,7 +8862,7 @@ export function App() {
                                 onFloatPreview={(url) => setFloatingPreviewUrl(url)}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -8590,7 +8919,7 @@ export function App() {
                                 initialLine={finfo().line}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -8679,7 +9008,7 @@ export function App() {
                                 }}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -8735,7 +9064,7 @@ export function App() {
                                 info={tinfo()}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
-                                overviewMode={overviewMode()}
+                                overviewMode={false}
                                 columnWidth={col().width}
                                 isStacked={col().runIds.length > 1}
                                 canConsumeRight={colIndex() < totalCols() - 1}
@@ -9298,10 +9627,10 @@ export function App() {
                     onRefreshRuns={() => void refreshRunsAndUsage()}
                     providers={pickerProviders()}
                     workflows={workflows()}
-                    focused={isFocusedPane() && isVisibleWs()}
+                    focused={isFocusedPane() && isVisibleWs() && (isZen || !zenFocusMode())}
                     zenFocused={isZen}
-                    overviewMode={overviewMode()}
-                    hidden={!isVisibleWs()}
+                    overviewMode={false}
+                    hidden={!isVisibleWs() || overviewMode() || (!isZen && zenFocusMode())}
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
                     isLiveMirror={col().id.startsWith("live-")}
@@ -9804,7 +10133,7 @@ export function App() {
 
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${settledDrawerOpen() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
     >
       {/* Top-edge hover trigger + subtle edge handle when Top Chrome Bar is hidden */}
       <Show when={topbarHidden()}>
@@ -11581,23 +11910,23 @@ export function App() {
             </div>
         </Show>
 
-        <div class={`strip-main-view ${overviewMode() ? "overview-behind" : ""}`}>
-          {/* View 2: Single-Thread Zen Focus Mode (Alt+F) vs View 3: Full Horizontal Workspace Strip */}
-          <Show
-            when={!zenFocusMode() || !focusedCol()}
-            fallback={
+        <div
+          class={`strip-main-view ${overviewMode() ? "overview-behind" : ""} ${overviewAnim() ? "overview-anim" : ""} ${overviewSettled() ? "overview-settled" : ""}`}
+        >
+          {/* View 2: Single-Thread Zen Focus Mode (Alt+F) layered over kept-warm strip */}
+          <Show when={zenFocusMode() && focusedCol()}>
+            {(col) => (
               <div class="zen-stage" data-ws-dir={wsEnterDir() || undefined}>
-                <Show when={focusedCol()}>
-                  {(col) => (
-                    <div class="zen-column">
-                      {renderColumnInner(col, activeWorkspace, () => 0, () => 1, true)}
-                    </div>
-                  )}
-                </Show>
+                <div class="zen-column">
+                  {renderColumnInner(col, activeWorkspace, () => 0, () => 1, true)}
+                </div>
               </div>
-            }
+            )}
+          </Show>
+          <div
+            class={`ws-strip-shell ${zenFocusMode() && focusedCol() ? "zen-behind" : ""}`}
+            ref={(el) => (stripShellRef = el)}
           >
-            <div class="ws-strip-shell" ref={(el) => (stripShellRef = el)}>
             <Show when={activeRaceGroup()}>
               {(race) => {
                 const entries = () => raceScorecards()[race().gid] ?? [];
@@ -11698,6 +12027,7 @@ export function App() {
                 );
               }}
             </Show>
+            <div class="ws-strip-stage">
             <For each={warmWorkspaces()} keyed={(w) => w}>
               {(stripWs) => {
                 const isWsActive = () => activeWorkspace() === stripWs();
@@ -12088,7 +12418,7 @@ export function App() {
                       ref={(el) => colElementRefs.set(col().id, el)}
                       data-strip-drop-col={col().id}
                       data-strip-drop-ws={stripWs()}
-                      class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
+                      class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""} ${widthAnimColId() === col().id ? "is-width-anim" : ""}`}
                       style={!isCollapsed() && customW() ? `width: ${customW()}px;` : undefined}
                       onMouseDown={() => focusColumn(col().id, stripWs(), false, false)}
                       onClick={(e) => {
@@ -12101,7 +12431,7 @@ export function App() {
                         focusColumnComposer(col().id, stripWs());
                       }}
                     >
-                      <Show when={isWsActive() && !(settledDrawerOpen() && !vtabsPinned()) && (idx() < 8 || idx() === wsCols().length - 1)}>
+                      <Show when={idx() < 8 || idx() === wsCols().length - 1}>
                         <span class="ctrl-idx-badge col-idx-badge" aria-hidden="true">
                           {idx() < 8 ? idx() + 1 : 9}
                         </span>
@@ -12192,9 +12522,10 @@ export function App() {
               }}
             </For>
             </div>
+            </div>
 
             {/* Hold-Ctrl Horizontal Row Switcher HUD (shows every column 1..9 in current row even at 100% width) */}
-            <Show when={!overviewMode() && ctrlPeek() && !(settledDrawerOpen() && !vtabsPinned()) && activeColumns().length > 1}>
+            <Show when={!overviewMode() && !zenFocusMode() && ctrlPeek() && !(settledDrawerOpen() && !vtabsPinned()) && activeColumns().length > 1}>
               <div class="ctrl-row-hud" role="navigation" aria-label="Row columns">
                 <For each={activeColumns().slice(0, 9)} keyed={(c) => c.id}>
                   {(col, i) => {
@@ -12237,7 +12568,7 @@ export function App() {
             </Show>
 
             {/* Whisper-quiet Floating Pill Minimap with always-visible column position counter (e.g. 2 / 4) */}
-            <Show when={!overviewMode() && activeColumns().length > 1}>
+            <Show when={!overviewMode() && !zenFocusMode() && activeColumns().length > 1}>
               <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
                 <button
                   type="button"
@@ -12290,7 +12621,7 @@ export function App() {
               </div>
             </Show>
             {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
-            <Show when={!overviewMode() && (minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0)}>
+            <Show when={!overviewMode() && !zenFocusMode() && (minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0)}>
               <div class="right-dock-cluster">
                 <Show when={minimizedThreads().length > 0}>
                   <div class="min-dock-anchor">
@@ -12491,7 +12822,6 @@ export function App() {
                 </Show>
               </div>
             </Show>
-          </Show>
         </div>
       </main>
 

@@ -1092,7 +1092,6 @@
 .tp-input {
   overflow-y: auto;
   max-height: 190px;
-  transition: height 90ms var(--ease);
 }
 
 .tp-input.md-live-ta {
@@ -1483,9 +1482,9 @@
   height: 44px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.22);
-  transform: translate3d(0, -50%, 0);
+  transform: translate3d(0, -50%, 0) scaleY(1);
   opacity: 0.72;
-  transition: height 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition: transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
 .ws-dots-rail.is-hidden.st-running::after {
@@ -1497,7 +1496,7 @@
 }
 
 .ws-dots-rail.is-hidden:hover::after {
-  height: 68px;
+  transform: translate3d(0, -50%, 0) scaleY(1.55);
   background: var(--accent);
   opacity: 1;
 }
@@ -1630,6 +1629,7 @@
   background: var(--canvas);
   border-right: 1px solid var(--border);
   box-shadow: 10px 0 30px rgba(0, 0, 0, 0.45);
+  contain: layout style paint;
   animation: vtabsSlideIn 105ms var(--ease-neovide);
 }
 
@@ -4090,13 +4090,14 @@
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.18);
   opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease), height 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease);
+  transform: scaleY(1);
+  transition: opacity var(--dur-fast) var(--ease), transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease);
 }
 
 .col-resize-handle:hover::after,
 .strip-col.is-resizing .col-resize-handle::after {
   opacity: 1;
-  height: 72px;
+  transform: scaleY(2);
   background: var(--accent);
 }
 
@@ -4299,7 +4300,7 @@
 }
 
 .turn-tick.bookmarked .turn-tick-bar {
-  width: 11px;
+  transform: scaleX(0.79);
   background: var(--warn);
   opacity: 0.92;
 }

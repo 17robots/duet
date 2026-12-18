@@ -2384,11 +2384,11 @@ button.conn-badge.clickable:hover {
   80%,
   100% {
     opacity: 0.28;
-    transform: translateY(0) scale(0.85);
+    transform: translate3d(0, 0, 0) scale3d(0.85, 0.85, 1);
   }
   40% {
     opacity: 1;
-    transform: translateY(-2px) scale(1.1);
+    transform: translate3d(0, -2px, 0) scale3d(1.1, 1.1, 1);
   }
 }
 
@@ -2435,11 +2435,13 @@ button.conn-badge.clickable:hover {
 .shimmer-text {
   color: var(--accent);
   animation: thinkShimmer 1.8s ease-in-out infinite;
+  will-change: opacity;
 }
 
 .shimmer-text-soft {
   color: var(--text-soft);
   animation: thinkShimmer 2.0s ease-in-out infinite;
+  will-change: opacity;
 }
 
 [data-theme="paper"] .shimmer-text {
@@ -2461,6 +2463,7 @@ button.conn-badge.clickable:hover {
   border-radius: 999px;
   background: var(--accent);
   animation: waveDot 0.95s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
 .wave-dots span:nth-child(2) {
@@ -2628,7 +2631,6 @@ button.conn-badge.clickable:hover {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  transition: max-height 115ms var(--ease-snap);
 }
 
 .t3-think.compact .t3-think-scroll {
@@ -3103,7 +3105,7 @@ button.conn-badge.clickable:hover {
   background: rgba(255, 255, 255, 0.09);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background var(--dur-ui) var(--ease-snap), border-color var(--dur-ui) var(--ease-snap), box-shadow var(--dur-ui) var(--ease-snap);
+  transition: background-color var(--dur-ui) var(--ease-snap), border-color var(--dur-ui) var(--ease-snap);
 }
 
 .toggle-switch:hover {
@@ -3195,7 +3197,7 @@ kbd {
 .settings-path-input {
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  transition: border-color var(--dur-ui) var(--ease), box-shadow var(--dur-ui) var(--ease);
+  transition: border-color var(--dur-ui) var(--ease);
 }
 
 .settings-select:focus,
@@ -3268,7 +3270,7 @@ kbd {
   overflow: hidden;
   text-align: left;
   cursor: pointer;
-  transition: transform var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease), box-shadow var(--dur-ui) var(--ease);
+  transition: transform var(--dur-ui) var(--ease), border-color var(--dur-ui) var(--ease);
 }
 
 .theme-card:hover {

@@ -585,15 +585,14 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
 
   // Configure WebKitGTK MemoryPressureHandler BEFORE spawning WebKitWebProcess so
   // runaway memory is still reclaimed without tripping constant GC/JIT-discard stalls
-  // during normal ~120-250 MB operation (a 128 MB cap with 0.65 strict = 83 MB forced
-  // stop-the-world GC + JIT purge every 3 seconds!).
+  // during normal multi-workspace sessions (~300-700 MB RSS with warm workspaces).
   mps := mem_pressure_new()
   if mps != nil {
-    mem_pressure_set_limit(mps, 512)
-    mem_pressure_set_conservative(mps, 0.75)
-    mem_pressure_set_strict(mps, 0.90)
+    mem_pressure_set_limit(mps, 1024)
+    mem_pressure_set_conservative(mps, 0.80)
+    mem_pressure_set_strict(mps, 0.92)
     mem_pressure_set_kill(mps, 0.0)
-    mem_pressure_set_poll(mps, 15.0)
+    mem_pressure_set_poll(mps, 30.0)
     data_manager_set_mem_pressure(mps)
     mem_pressure_free(mps)
   }

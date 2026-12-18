@@ -4,6 +4,9 @@ import { App } from "./App";
 import { DRAFTS_STORAGE_KEY, LAYOUT_STORAGE_KEY } from "./stripState";
 import "./styles.css";
 
+const CHUNK_RELOAD_KEY = "duet.chunkReloadAt";
+const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
+
 function formatError(err: unknown): { name: string; message: string; stack: string } {
   if (err instanceof Error) {
     return {
@@ -19,6 +22,40 @@ function formatError(err: unknown): { name: string; message: string; stack: stri
   };
 }
 
+function isModuleLoadError(err: unknown): boolean {
+  const info = formatError(err);
+  const haystack = `${info.name} ${info.message}`.toLowerCase();
+  return (
+    haystack.includes("importing a module script failed") ||
+    haystack.includes("failed to fetch dynamically imported module") ||
+    haystack.includes("error loading dynamically imported module") ||
+    haystack.includes("unable to preload css") ||
+    haystack.includes("chunkloaderror")
+  );
+}
+
+function tryAutoReloadForStaleChunk(): boolean {
+  try {
+    const now = Date.now();
+    const prev = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || "0");
+    if (Number.isFinite(prev) && prev > 0 && now - prev < CHUNK_RELOAD_COOLDOWN_MS) {
+      return false;
+    }
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now));
+  } catch {
+    /* ignore sessionStorage errors */
+  }
+  window.location.reload();
+  return true;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vite:preloadError", (event) => {
+    event.preventDefault();
+    tryAutoReloadForStaleChunk();
+  });
+}
+
 function resetSavedLayoutAndReload() {
   try {
     localStorage.removeItem(LAYOUT_STORAGE_KEY);
@@ -31,6 +68,7 @@ function resetSavedLayoutAndReload() {
 
 function CrashFallback(props: { err: unknown; reset?: () => void }) {
   const info = () => formatError(props.err);
+  const staleChunk = () => isModuleLoadError(props.err);
   const copyDetails = () => {
     const d = info();
     const text = `${d.name}: ${d.message}\n\n${d.stack}`.trim();
@@ -40,11 +78,14 @@ function CrashFallback(props: { err: unknown; reset?: () => void }) {
   return (
     <div class="duet-crash-fallback" data-crash-fallback="1" role="alert">
       <div class="duet-crash-card">
-        <div class="duet-crash-badge">UI Recovery</div>
-        <h1 class="duet-crash-title">Duet hit an unexpected UI error</h1>
+        <div class="duet-crash-badge">{staleChunk() ? "UI Update Required" : "UI Recovery"}</div>
+        <h1 class="duet-crash-title">
+          {staleChunk() ? "Duet UI was updated" : "Duet hit an unexpected UI error"}
+        </h1>
         <p class="duet-crash-desc">
-          Your server, threads, and workspace files are safe. You can retry rendering, reload the
-          window, or reset only the saved strip layout if cached layout state triggered this error.
+          {staleChunk()
+            ? "A lazily loaded panel couldn't be fetched because the frontend bundle was rebuilt or the server restarted. Reload to load the latest UI — your threads and files are safe."
+            : "Your server, threads, and workspace files are safe. You can retry rendering, reload the window, or reset only the saved strip layout if cached layout state triggered this error."}
         </p>
         <div class="duet-crash-error">
           <strong>{info().name}:</strong> {info().message}
@@ -56,14 +97,14 @@ function CrashFallback(props: { err: unknown; reset?: () => void }) {
           </details>
         ) : null}
         <div class="duet-crash-actions">
-          {props.reset ? (
+          {props.reset && !staleChunk() ? (
             <button type="button" class="duet-crash-btn primary" onClick={() => props.reset?.()}>
               Retry
             </button>
           ) : null}
           <button
             type="button"
-            class="duet-crash-btn"
+            class={staleChunk() ? "duet-crash-btn primary" : "duet-crash-btn"}
             onClick={() => window.location.reload()}
           >
             Reload App
@@ -154,8 +195,22 @@ try {
     () => (
       <Errored
         fallback={(err, reset) => {
-          console.error("[duet] UI ErrorBoundary caught:", err());
-          return <CrashFallback err={err()} reset={reset} />;
+          const caught = err();
+          console.error("[duet] UI ErrorBoundary caught:", caught);
+          if (isModuleLoadError(caught) && tryAutoReloadForStaleChunk()) {
+            return (
+              <div class="duet-crash-fallback" role="status">
+                <div class="duet-crash-card">
+                  <div class="duet-crash-badge">Updating UI</div>
+                  <h1 class="duet-crash-title">Reloading latest Duet UI…</h1>
+                  <p class="duet-crash-desc">
+                    The frontend bundle was updated in the background. Reloading cleanly now.
+                  </p>
+                </div>
+              </div>
+            );
+          }
+          return <CrashFallback err={caught} reset={reset} />;
         }}
       >
         <App />

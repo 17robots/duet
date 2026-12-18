@@ -630,7 +630,7 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   if (glassVal < 100) {
     const pct = Math.max(30, Math.min(100, glassVal));
     typoRules.push(
-      `.glass-dialog, .ql-modal, .connect-modal { background: color-mix(in srgb, var(--surface) ${pct}%, transparent); backdrop-filter: blur(18px) saturate(1.15); }`,
+      `.glass-dialog, .ql-modal, .connect-modal { background: color-mix(in srgb, var(--surface) ${pct}%, var(--canvas)); }`,
     );
   }
   if (contrastVal > 105 && !customVars?.["--border"]) {
