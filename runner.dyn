@@ -12,16 +12,50 @@ use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
-// Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders.
+// Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders in a single O(N) pass.
 fn render_template(template: str, input: str, steps: []const StepRecord) str in region {
-  current := strings.replace(template, "{{input}}", input)
-  for step in steps {
-    token := strings.format("{{{{steps.{}.output}}}}", step.step_id)
-    if strings.contains(current, token) {
-      current = strings.replace(current, token, step.output)
+  b := strings.make_builder(template.len + input.len)
+  pos: usize = 0
+  for pos < template.len {
+    rel := strings.find(template[pos..], "{{") catch {
+      strings.push(&b, template[pos..])
+      break
     }
+    open := pos + rel
+    if open > pos {
+      strings.push(&b, template[pos..open])
+    }
+    rest := template[open + 2..]
+    if strings.starts_with(rest, "input}}") {
+      strings.push(&b, input)
+      pos = open + 9
+      continue
+    }
+    if strings.starts_with(rest, "steps.") {
+      close_rel := strings.find(rest[6..], "}}") catch rest.len
+      if close_rel < rest.len {
+        inner := rest[6..6 + close_rel]
+        if strings.ends_with(inner, ".output") && inner.len > 7 {
+          sid := inner[..inner.len - 7]
+          matched := false
+          for step in steps {
+            if step.step_id == sid {
+              strings.push(&b, step.output)
+              matched = true
+              break
+            }
+          }
+          if matched {
+            pos = open + 2 + 6 + close_rel + 2
+            continue
+          }
+        }
+      }
+    }
+    strings.push(&b, template[open..open + 1])
+    pos = open + 1
   }
-  return current
+  return strings.text(&b)
 }
 
 struct StepWorkerArgs {
@@ -318,7 +352,7 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
   sync.lock(&eng.worker_lock)
   slot_idx: isize = -1
   for *slot, i in eng.step_workers[..] {
-    if !slot.active {
+    if !slot.active && !slot.starting {
       if slot.needs_join && slot.tmem.thread != nil {
         slot.needs_join = false
         sync.unlock(&eng.worker_lock)
@@ -326,7 +360,7 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
         sync.lock(&eng.worker_lock)
         slot.tmem.thread = nil
       }
-      if !slot.active {
+      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
@@ -338,22 +372,29 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
   }
   slot := &eng.step_workers[#cast(usize, slot_idx)]
   slot.active = true
+  slot.starting = true
   slot.done = false
   slot.eng = eng
   slot.run_id_len = copy_small(slot.run_id[..], run_id)
   slot.step_id_len = copy_small(slot.step_id[..], step_id)
   slot.cwd_len = copy_small(slot.cwd[..], cwd)
   slot.tmem.thread = nil
+  sync.unlock(&eng.worker_lock)
+
   #clear(&slot.tmem.mem)
   in slot.tmem.mem {
     slot.tmem.thread = posix.spawn<StepWorkerSlot>(step_worker_entry, slot, thread.SpawnOptions{}) catch err {
+      sync.lock(&eng.worker_lock)
       slot.active = false
+      slot.starting = false
       slot.needs_join = false
       sync.unlock(&eng.worker_lock)
       fail err
     }
   }
+  sync.lock(&eng.worker_lock)
   slot.needs_join = true
+  slot.starting = false
   sync.unlock(&eng.worker_lock)
 }
 
@@ -614,7 +655,7 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
   }
   slot_idx: isize = -1
   for *slot, i in eng.coordinators[..] {
-    if !slot.active {
+    if !slot.active && !slot.starting {
       if slot.needs_join && slot.tmem.thread != nil {
         slot.needs_join = false
         sync.unlock(&eng.lock)
@@ -622,7 +663,7 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
         sync.lock(&eng.lock)
         slot.tmem.thread = nil
       }
-      if !slot.active {
+      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
@@ -634,21 +675,28 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
   }
   slot := &eng.coordinators[#cast(usize, slot_idx)]
   slot.active = true
+  slot.starting = true
   slot.done = false
   slot.eng = eng
   slot.run_id_len = copy_small(slot.run_id_buf[..], run_id)
   slot.tmem.thread = nil
+  sync.unlock(&eng.lock)
+
   #clear(&slot.tmem.mem)
   in slot.tmem.mem {
     slot.tmem.thread = posix.spawn<ActiveCoordinator>(detached_run_entry, slot, thread.SpawnOptions{}) catch err {
+      sync.lock(&eng.lock)
       slot.active = false
+      slot.starting = false
       slot.needs_join = false
       slot.run_id_len = 0
       sync.unlock(&eng.lock)
       fail err
     }
   }
+  sync.lock(&eng.lock)
   slot.needs_join = true
+  slot.starting = false
   sync.unlock(&eng.lock)
 }
 
@@ -1316,12 +1364,14 @@ fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
   entries := fs.list(".duet/uploads") catch empty_entries
   max_age_ms: i64 = 24 * 60 * 60 * 1000
   for ent in entries {
-    name := ent.name
-    if !strings.starts_with(name, "cu-") || !strings.ends_with(name, ".png") { continue }
-    mid := name[3..name.len - 4]
-    ts := parse.value<i64>(mid) catch 0
-    if ts > 0 && now_ms - ts > max_age_ms {
-      fs.remove(strings.format(".duet/uploads/{}", name)) catch {}
+    region scratch {
+      name := ent.name
+      if !strings.starts_with(name, "cu-") || !strings.ends_with(name, ".png") { continue }
+      mid := name[3..name.len - 4]
+      ts := parse.value<i64>(mid) catch 0
+      if ts > 0 && now_ms - ts > max_age_ms {
+        fs.remove(strings.format(".duet/uploads/{}", name)) catch {}
+      }
     }
   }
 }

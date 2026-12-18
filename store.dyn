@@ -1,5 +1,6 @@
 // Thread-safe SQLite store, live event pub/sub, and active child process registry.
 
+use "core/fmt"
 use "core/io"
 use "heap/encoding/json"
 use "heap/strings"
@@ -32,6 +33,7 @@ struct ThreadMem {
 
 struct ActiveCoordinator {
   active: bool,
+  starting: bool,
   done: bool,
   needs_join: bool,
   eng: *Engine,
@@ -42,6 +44,7 @@ struct ActiveCoordinator {
 
 struct StepWorkerSlot {
   active: bool,
+  starting: bool,
   done: bool,
   needs_join: bool,
   eng: *Engine,
@@ -56,6 +59,7 @@ struct StepWorkerSlot {
 
 struct PushWorkerSlot {
   active: bool,
+  starting: bool,
   done: bool,
   needs_join: bool,
   eng: *Engine,
@@ -80,6 +84,9 @@ struct EventRingHalfBox {
 
 nocopy struct Engine {
   config_lock: sync.Mutex,
+  config_cond: sync.Condition,
+  config_writing: bool,
+  config_write_seq: u64,
   config_box: ConfigBox,
   config_path: str,
   providers_schema: str,
@@ -118,6 +125,39 @@ fn eng_set_config(eng: *Engine, cfg: *const DuetConfig) {
   in eng.config_box.mem {
     eng.config_box.value = #clone(cfg.*)
   }
+  sync.unlock(&eng.config_lock)
+}
+
+// Atomically writes updated DCF source to disk outside all mutexes while serializing
+// concurrent config saves so disk state and in-memory config_box stay strictly in sync.
+fn eng_persist_config(eng: *Engine, source: str, cfg: *const DuetConfig) !io.IoErr {
+  sync.lock(&eng.config_lock)
+  for eng.config_writing {
+    sync.condition_wait(&eng.config_cond, &eng.config_lock)
+  }
+  eng.config_writing = true
+  eng.config_write_seq += 1
+  seq := eng.config_write_seq
+  sync.unlock(&eng.config_lock)
+
+  region scratch {
+    tmp_path := strings.format("{}.tmp-{}", eng.config_path, seq)
+    fs.write_atomic_text(eng.config_path, tmp_path, source) catch err {
+      sync.lock(&eng.config_lock)
+      eng.config_writing = false
+      sync.condition_broadcast(&eng.config_cond)
+      sync.unlock(&eng.config_lock)
+      fail err
+    }
+  }
+
+  sync.lock(&eng.config_lock)
+  #clear(&eng.config_box.mem)
+  in eng.config_box.mem {
+    eng.config_box.value = #clone(cfg.*)
+  }
+  eng.config_writing = false
+  sync.condition_broadcast(&eng.config_cond)
   sync.unlock(&eng.config_lock)
 }
 
@@ -577,6 +617,9 @@ fn init_engine_with_db_path(
 
   eng := #alloc(Engine)
   eng.config_lock = sync.mutex()
+  eng.config_cond = sync.condition()
+  eng.config_writing = false
+  eng.config_write_seq = 0
   eng_set_config(eng, &cfg)
   eng.config_path = config_path
   eng.providers_schema = providers_schema
@@ -939,14 +982,23 @@ fn derive_auto_title(prompt: str, workflow_name: str) str in region {
 }
 
 fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-
-  region {
+  region prep_mem {
     auto_title := run.title
     if strings.trim(auto_title).len == 0 {
       auto_title = derive_auto_title(run.prompt, run.workflow_name)
     }
+    step_needs := #alloc([]str, steps.len)
+    for step, i in steps {
+      needs_encoded := json.marshal<[]str>(step.needs) catch ""
+      if needs_encoded.len > 0 {
+        step_needs[i] = needs_encoded
+      } else {
+        step_needs[i] = "[]"
+      }
+    }
+
+    sync.lock(&eng.lock)
+    defer sync.unlock(&eng.lock)
 
     prep_run := try sq_prepare(
       eng.db,
@@ -988,24 +1040,19 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
       run.verify_loop_max,
       run.verify_loop_cmd,
     )
-  }
 
-  prep_step := try sq_prepare(
-    eng.db,
-    `INSERT INTO run_steps(
+    prep_step := try sq_prepare(
+      eng.db,
+      `INSERT INTO run_steps(
       run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
-  )
-  stmt_step := prep_step.statement
-  defer sqlite.finalize(&stmt_step)
+    )
+    stmt_step := prep_step.statement
+    defer sqlite.finalize(&stmt_step)
 
-  for step in steps {
-    region {
-      needs_encoded := json.marshal<[]str>(step.needs) catch ""
-      needs_json: str = "[]"
-      if needs_encoded.len > 0 { needs_json = needs_encoded }
+    for step, i in steps {
       req_int: i64 = 0
       if step.approval_required { req_int = 1 }
       app_int: i64 = 0
@@ -1018,7 +1065,7 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
         step.kind,
         step.provider,
         step.model,
-        needs_json,
+        step_needs[i],
         step.prompt,
         step.system,
         step.command,
@@ -1268,11 +1315,10 @@ fn settle_run_db(eng: *Engine, run_id: str, note: str) bool {
 
 fn settle_all_finished_db(eng: *Engine, workspace: str, note: str) []str in region {
   now := unix_ms()
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-
   ids_buf := #alloc([]str, 128)
   count: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
 
   if workspace.len > 0 {
     prep_sel := sq_prepare(
@@ -1372,11 +1418,15 @@ fn update_run_meta_db(eng: *Engine, run_id: str, req: *const UpdateRunMetaReques
 fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model: str) str in region {
   prov := provider
   if prov.len == 0 { prov = eng_default_provider(eng) }
+  id_storage: [64]u8
+  id_buf := fmt.buffer(id_storage[..])
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
 
   // Compute next sequence (1-based, strictly after MAX(seq)) and step id.
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch { return "" }
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+    sync.unlock(&eng.lock)
+    return ""
+  }
   stmt_cnt := prep_cnt.statement
   cnt: i64 = 0
   max_seq: i64 = 0
@@ -1390,7 +1440,8 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   if next_seq <= cnt { next_seq = cnt + 1 }
   now := unix_ms()
 
-  step_id := strings.format("steer_{}", next_seq)
+  fmt.print(&id_buf, "steer_{}", next_seq)
+  step_id := fmt.text(&id_buf)
 
   prep_ins := sq_prepare(
     eng.db,
@@ -1399,10 +1450,18 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
     ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', ?6, 0, ?7)`,
-  ) catch { return "" }
+  ) catch {
+    sync.unlock(&eng.lock)
+    return ""
+  }
   stmt_ins := prep_ins.statement
-  defer sqlite.finalize(&stmt_ins)
-  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { return "" }
+  ins_ok := true
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { ins_ok = false }
+  sqlite.finalize(&stmt_ins)
+  if !ins_ok {
+    sync.unlock(&eng.lock)
+    return ""
+  }
 
   // Clear any stale imported T3 step left in 'running' so the local coordinator doesn't wait on it forever.
   prep_clr := sq_prepare(
@@ -1426,7 +1485,8 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   }
 
   sync.condition_broadcast(&eng.event_cond)
-  return step_id
+  sync.unlock(&eng.lock)
+  return #clone(step_id)
 }
 
 fn append_verify_loop_step(
@@ -1439,10 +1499,15 @@ fn append_verify_loop_step(
 ) str in region {
   prov := provider
   if prov.len == 0 { prov = eng_default_provider(eng) }
+  title := strings.format("Verify Fix #{}", iter)
+  id_storage: [64]u8
+  id_buf := fmt.buffer(id_storage[..])
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
 
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch { return "" }
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+    sync.unlock(&eng.lock)
+    return ""
+  }
   stmt_cnt := prep_cnt.statement
   cnt: i64 = 0
   max_seq: i64 = 0
@@ -1456,8 +1521,8 @@ fn append_verify_loop_step(
   if next_seq <= cnt { next_seq = cnt + 1 }
   now := unix_ms()
 
-  step_id := strings.format("loop_{}_{}", iter, next_seq)
-  title := strings.format("Verify Fix #{}", iter)
+  fmt.print(&id_buf, "loop_{}_{}", iter, next_seq)
+  step_id := fmt.text(&id_buf)
 
   prep_ins := sq_prepare(
     eng.db,
@@ -1466,13 +1531,22 @@ fn append_verify_loop_step(
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
     ) VALUES(?1, ?2, ?3, 'agent', ?4, ?5, '[]', ?6, '', '', 'pending', 0, 1, 0, 0, '', '', ?7, 0, ?8)`,
-  ) catch { return "" }
+  ) catch {
+    sync.unlock(&eng.lock)
+    return ""
+  }
   stmt_ins := prep_ins.statement
-  defer sqlite.finalize(&stmt_ins)
-  sqlite.run(&stmt_ins, run_id, step_id, title, prov, model, prompt, now, next_seq) catch { return "" }
+  ins_ok := true
+  sqlite.run(&stmt_ins, run_id, step_id, title, prov, model, prompt, now, next_seq) catch { ins_ok = false }
+  sqlite.finalize(&stmt_ins)
+  if !ins_ok {
+    sync.unlock(&eng.lock)
+    return ""
+  }
 
   sync.condition_broadcast(&eng.event_cond)
-  return step_id
+  sync.unlock(&eng.lock)
+  return #clone(step_id)
 }
 
 fn set_run_verify_loop_db(eng: *Engine, run_id: str, max_iters: i64, cmd: str) bool {
@@ -1669,27 +1743,37 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
 }
 
 fn runs_list_etag(eng: *Engine, limit: i64) str in region {
+  found := false
+  cnt: i64 = 0
+  max_u: i64 = 0
+  max_c: i64 = 0
+  sum_a: i64 = 0
+  sum_p: i64 = 0
+  sum_t: i64 = 0
+  sum_l: i64 = 0
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(MAX(created_at), 0), COALESCE(SUM(archived), 0), COALESCE(SUM(pinned), 0), COALESCE(SUM(input_tokens + output_tokens + context_tokens), 0), COALESCE(SUM(LENGTH(title) + LENGTH(workspace) + LENGTH(status)), 0) FROM runs",
   ) catch {
+    sync.unlock(&eng.lock)
     return ""
   }
   stmt := prep.statement
-  defer sqlite.finalize(&stmt)
   if sqlite.first(&stmt) catch false {
-    cnt := sqlite.integer(&stmt, 0)
-    max_u := sqlite.integer(&stmt, 1)
-    max_c := sqlite.integer(&stmt, 2)
-    sum_a := sqlite.integer(&stmt, 3)
-    sum_p := sqlite.integer(&stmt, 4)
-    sum_t := sqlite.integer(&stmt, 5)
-    sum_l := sqlite.integer(&stmt, 6)
-    return strings.format("W/\"{}-{}-{}-{}-{}-{}-{}-{}\"", limit, cnt, max_u, max_c, sum_a, sum_p, sum_t, sum_l)
+    found = true
+    cnt = sqlite.integer(&stmt, 0)
+    max_u = sqlite.integer(&stmt, 1)
+    max_c = sqlite.integer(&stmt, 2)
+    sum_a = sqlite.integer(&stmt, 3)
+    sum_p = sqlite.integer(&stmt, 4)
+    sum_t = sqlite.integer(&stmt, 5)
+    sum_l = sqlite.integer(&stmt, 6)
   }
-  return ""
+  sqlite.finalize(&stmt)
+  sync.unlock(&eng.lock)
+  if !found { return "" }
+  return strings.format("W/\"{}-{}-{}-{}-{}-{}-{}-{}\"", limit, cnt, max_u, max_c, sum_a, sum_p, sum_t, sum_l)
 }
 
 fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
@@ -1742,9 +1826,17 @@ fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
 }
 
 fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
+  needs_bytes: [4096]u8
+  needs_row: [256]usize
+  needs_off: [256]usize
+  needs_len: [256]usize
+  ncnt: usize = 0
+  nused: usize = 0
+  empty_needs: []str
+
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
@@ -1755,6 +1847,7 @@ fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
   }
   sqlite.finalize(&stmt_cnt)
   if total == 0 {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
@@ -1768,21 +1861,30 @@ fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
      WHERE run_id = ?1
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`,
   ) catch {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
   stmt := prep.statement
-  defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, run_id) catch {
+    sqlite.finalize(&stmt)
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
-  defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
     needs_raw := sqlite.bytes(&stmt, 6)
-    empty_needs: []str
-    needs := json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
+    if needs_raw.len > 2 && ncnt < 256 && nused + needs_raw.len <= needs_bytes.len {
+      for b, bi in needs_raw {
+        needs_bytes[nused + bi] = b
+      }
+      needs_row[ncnt] = idx
+      needs_off[ncnt] = nused
+      needs_len[ncnt] = needs_raw.len
+      nused += needs_raw.len
+      ncnt += 1
+    }
     rows[idx] = StepRecord{
       run_id: sq_text(&stmt, 0),
       step_id: sq_text(&stmt, 1),
@@ -1790,7 +1892,7 @@ fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
       kind: sq_text(&stmt, 3),
       provider: sq_text(&stmt, 4),
       model: sq_text(&stmt, 5),
-      needs: needs,
+      needs: empty_needs,
       prompt: sq_text(&stmt, 7),
       system: sq_text(&stmt, 8),
       command: sq_text(&stmt, 9),
@@ -1808,6 +1910,14 @@ fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
       seq: sqlite.integer(&stmt, 21),
     }
     idx += 1
+  }
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  sync.unlock(&eng.lock)
+  for k in 0..ncnt {
+    off := needs_off[k]
+    ln := needs_len[k]
+    rows[needs_row[k]].needs = json.unmarshal_bytes<[]str>(needs_bytes[off..off + ln]) catch empty_needs
   }
   return rows[..idx]
 }
@@ -1830,9 +1940,17 @@ fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord i
   if tail_limit <= 0 {
     return get_run_steps(eng, run_id)
   }
+  needs_bytes: [4096]u8
+  needs_row: [256]usize
+  needs_off: [256]usize
+  needs_len: [256]usize
+  ncnt: usize = 0
+  nused: usize = 0
+  empty_needs: []str
+
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
@@ -1843,6 +1961,7 @@ fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord i
   }
   sqlite.finalize(&stmt_cnt)
   if total_all <= 0 {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
@@ -1866,21 +1985,30 @@ fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord i
      )
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, _rid ASC`,
   ) catch {
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
   stmt := prep.statement
-  defer sqlite.finalize(&stmt)
   sqlite.query(&stmt, run_id, tail_limit) catch {
+    sqlite.finalize(&stmt)
+    sync.unlock(&eng.lock)
     empty: []StepRecord
     return empty
   }
-  defer sqlite.done(&stmt)
   idx: usize = 0
   for (sqlite.next(&stmt) catch false) && idx < total {
     needs_raw := sqlite.bytes(&stmt, 6)
-    empty_needs: []str
-    needs := json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
+    if needs_raw.len > 2 && ncnt < 256 && nused + needs_raw.len <= needs_bytes.len {
+      for b, bi in needs_raw {
+        needs_bytes[nused + bi] = b
+      }
+      needs_row[ncnt] = idx
+      needs_off[ncnt] = nused
+      needs_len[ncnt] = needs_raw.len
+      nused += needs_raw.len
+      ncnt += 1
+    }
     rows[idx] = StepRecord{
       run_id: sq_text(&stmt, 0),
       step_id: sq_text(&stmt, 1),
@@ -1888,7 +2016,7 @@ fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord i
       kind: sq_text(&stmt, 3),
       provider: sq_text(&stmt, 4),
       model: sq_text(&stmt, 5),
-      needs: needs,
+      needs: empty_needs,
       prompt: sq_text(&stmt, 7),
       system: sq_text(&stmt, 8),
       command: sq_text(&stmt, 9),
@@ -1906,6 +2034,14 @@ fn get_run_steps_tail(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord i
       seq: sqlite.integer(&stmt, 21),
     }
     idx += 1
+  }
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+  sync.unlock(&eng.lock)
+  for k in 0..ncnt {
+    off := needs_off[k]
+    ln := needs_len[k]
+    rows[needs_row[k]].needs = json.unmarshal_bytes<[]str>(needs_bytes[off..off + ln]) catch empty_needs
   }
   return rows[..idx]
 }
@@ -2180,10 +2316,6 @@ fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleR
   now := unix_ms()
   mins := req.interval_mins
   if mins < 1 { mins = 60 }
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-  eng.run_seq += 1
-  id := strings.format("sched-{}-{}", now, eng.run_seq)
   ws := req.workspace
   if ws.len == 0 { ws = "main" }
   wf := req.workflow
@@ -2195,6 +2327,14 @@ fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleR
   name := req.name
   if name.len == 0 { name = "Scheduled Run" }
   next_at := now + mins * 60 * 1000
+  sync.lock(&eng.lock)
+  eng.run_seq += 1
+  seq := eng.run_seq
+  sync.unlock(&eng.lock)
+  id := strings.format("sched-{}-{}", now, seq)
+
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
 
   prep := try sq_prepare(
     eng.db,
@@ -2353,12 +2493,13 @@ fn get_connection(eng: *Engine, id: str) ConnectionRecord!io.IoErr in region {
 
 fn upsert_connection_db(eng: *Engine, req: *const UpsertConnectionRequest) ConnectionRecord!io.IoErr in region {
   now := unix_ms()
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   id := req.id
   if id.len == 0 {
+    sync.lock(&eng.lock)
     eng.run_seq += 1
-    id = strings.format("conn-{}-{}", now, eng.run_seq)
+    seq := eng.run_seq
+    sync.unlock(&eng.lock)
+    id = strings.format("conn-{}-{}", now, seq)
   }
   kind := req.kind
   if kind.len == 0 { kind = "provider" }
@@ -2368,6 +2509,9 @@ fn upsert_connection_db(eng: *Engine, req: *const UpsertConnectionRequest) Conne
   if scope.len == 0 { scope = "global" }
   en_int: i64 = 1
   if !req.enabled { en_int = 0 }
+
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
 
   prep := try sq_prepare(
     eng.db,
@@ -3388,6 +3532,8 @@ fn build_run_markdown_export(eng: *Engine, run_id: str) RunExportResponse!io.IoE
 }
 
 fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
+  ws_buf := #alloc([]UsageBucket, 32)
+  prov_buf := #alloc([]UsageBucket, 32)
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
 
@@ -3416,7 +3562,6 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   sqlite.finalize(&s_tot)
 
   // By workspace
-  ws_buf := #alloc([]UsageBucket, 32)
   ws_cnt: usize = 0
   p_ws := sq_prepare(
     eng.db,
@@ -3446,7 +3591,6 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   res.by_workspace = ws_buf[..ws_cnt]
 
   // By provider (using first step's provider per run)
-  prov_buf := #alloc([]UsageBucket, 32)
   prov_cnt: usize = 0
   p_pr := sq_prepare(
     eng.db,
@@ -3661,6 +3805,7 @@ fn clip_utf8_preview(text: str, max_bytes: usize) str in region {
 }
 
 fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region {
+  out := #alloc([]StepRecord, 1)
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   // Fetch first step's provider/model and latest non-empty output in 2 fast indexed queries
@@ -3687,7 +3832,6 @@ fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region 
     empty: []StepRecord
     return empty
   }
-  out := #alloc([]StepRecord, 1)
   empty_needs: []str
   out[0] = StepRecord{
     run_id: run_id,
@@ -3709,6 +3853,7 @@ fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region 
 }
 
 fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in region {
+  out := #alloc([]EventRecord, 1)
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   prep := sq_prepare(
@@ -3733,7 +3878,6 @@ fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in regi
     empty: []EventRecord
     return empty
   }
-  out := #alloc([]EventRecord, 1)
   out[0] = EventRecord{
     id: sqlite.integer(&stmt, 0),
     run_id: sq_text(&stmt, 1),
@@ -3811,12 +3955,12 @@ struct SyncCandidateRun {
 }
 
 fn list_active_imported_runs_db(eng: *Engine, max_count: usize) []SyncCandidateRun in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   cap := max_count
   if cap == 0 { cap = 1 }
   out := #alloc([]SyncCandidateRun, cap)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
@@ -3858,10 +4002,10 @@ fn replace_imported_steps_db(
   steps: []StepRecord,
   activities: []EventRecord,
 ) !io.IoErr {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-
   region {
+    sync.lock(&eng.lock)
+    defer sync.unlock(&eng.lock)
+
     tx_buf: [64]u8
     sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
 
@@ -4374,10 +4518,10 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
 }
 
 fn list_paired_devices_db(eng: *Engine) []PairedDeviceRecord in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]PairedDeviceRecord, 64)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     `SELECT id, name, platform, last_ip, created_at, last_seen_at
@@ -4541,10 +4685,10 @@ fn save_device_push_token_db(eng: *Engine, bearer_token: str, push_token: str) b
 }
 
 fn list_active_push_tokens_db(eng: *Engine) []str in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]str, 32)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     "SELECT DISTINCT push_token FROM paired_devices WHERE revoked = 0 AND push_token != '' LIMIT 32",
@@ -4579,10 +4723,10 @@ fn upsert_linked_host_db(eng: *Engine, id: str, name: str, url: str, token: str)
 }
 
 fn list_linked_hosts_db(eng: *Engine) []LinkedRemoteHost in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]LinkedRemoteHost, 32)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     "SELECT id, name, url, created_at FROM linked_hosts ORDER BY created_at DESC LIMIT 32",
@@ -4706,10 +4850,10 @@ fn get_run_prompt_db(eng: *Engine, run_id: str, prompt_id: str) RunPromptRecord 
 }
 
 fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]RunPromptRecord, 64)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
@@ -4812,12 +4956,11 @@ fn sync_imported_prompts_db(
   prompts: []RunPromptRecord,
 ) bool in region {
   if run_id.len == 0 { return false }
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
-
   // Load existing t3prm_% prompts to avoid redundant writes & SSE churn.
   existing := #alloc([]RunPromptRecord, 64)
   ex_cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep_ex := sq_prepare(
     eng.db,
     `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
@@ -4949,10 +5092,10 @@ fn sync_imported_prompts_db(
 // PR PER-FILE VIEWED TRACKING (pr_files_viewed)
 // ============================================================
 fn list_pr_viewed_files_db(eng: *Engine, repo_dir: str, pr_number: str) []str in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]str, 512)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     "SELECT file_path FROM pr_files_viewed WHERE repo_dir = ?1 AND pr_number = ?2 ORDER BY file_path ASC LIMIT 512",
@@ -5008,10 +5151,10 @@ fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path:
 // CONDUCTOR SHARED BLACKBOARD (board_notes) & PROJECT MEMORY
 // ============================================================
 fn list_board_notes_db(eng: *Engine, run_id: str) []BoardNoteRecord in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]BoardNoteRecord, 128)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     "SELECT id, run_id, author, topic, content, files, created_at FROM board_notes WHERE run_id = ?1 ORDER BY id ASC LIMIT 128",
@@ -5150,10 +5293,10 @@ fn count_active_subagents_db(eng: *Engine, parent_id: str) i64 {
 }
 
 fn list_workspace_summaries_db(eng: *Engine) []WorkspaceSummaryItem in region {
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   buf := #alloc([]WorkspaceSummaryItem, 64)
   cnt: usize = 0
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep := sq_prepare(
     eng.db,
     `SELECT workspace,
@@ -5218,10 +5361,10 @@ fn promote_run_to_project_db(
 
 fn list_active_worktree_runs_db(eng: *Engine, workspace: str) []RunRecord in region {
   empty: []RunRecord
-  sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   rows := #alloc([]RunRecord, 32)
   ws := strings.trim(workspace)
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
   prep_ok := true
   prep := sq_prepare(
     eng.db,

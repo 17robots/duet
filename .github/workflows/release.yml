@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  DYN_VERSION: 0.1.0-preview.79
+  DYN_VERSION: 0.1.0-preview.80
   DCF_VERSION: 0.18.1
 
 jobs:

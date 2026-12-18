@@ -7,8 +7,9 @@ use "std/time"
 fn test_render_template() {
   region {
 
-    steps: [1]StepRecord = [
+    steps: [2]StepRecord = [
       StepRecord{ step_id: "plan", output: "Step A then Step B" },
+      StepRecord{ step_id: "review", output: "LGTM" },
     ]
     rendered := render_template(
       "Goal: {{input}} | Plan: {{steps.plan.output}}",
@@ -16,6 +17,17 @@ fn test_render_template() {
       steps[..],
     )
     testing.expect(rendered == "Goal: ship duet | Plan: Step A then Step B", "rendered template mismatch")
+
+    // Edge cases: triple braces, multiple steps, repeated & unknown placeholders, no recursive expansion.
+    edge := render_template(
+      "{{{input}}} -> {{steps.plan.output}} / {{steps.review.output}} / {{steps.missing.output}} / {{unknown}} / {{input}}",
+      "hi {{steps.review.output}}",
+      steps[..],
+    )
+    testing.expect(
+      edge == "{hi {{steps.review.output}}} -> Step A then Step B / LGTM / {{steps.missing.output}} / {{unknown}} / hi {{steps.review.output}}",
+      "render_template edge cases mismatch",
+    )
   }
 }
 
@@ -478,15 +490,17 @@ fn test_instant_sse_sync_payloads() {
     found_created := false
     for ev in evs {
       if ev.kind == "run_created" && ev.run_id == rid {
-        parsed := json.unmarshal<RunRecord>(ev.text) catch {
-          testing.expect(false, "run_created event text must be valid RunRecord JSON")
-          return
+        region scratch {
+          parsed := json.unmarshal<RunRecord>(ev.text) catch {
+            testing.expect(false, "run_created event text must be valid RunRecord JSON")
+            return
+          }
+          testing.expect(parsed.id == rid, "run_created JSON id should match")
+          testing.expect(parsed.workspace == "duet", "run_created JSON workspace should match")
+          testing.expect(parsed.prompt == "Instant cross-device sync check", "run_created JSON prompt should match")
+          testing.expect(parsed.title.len > 0, "run_created JSON should include derived title")
+          found_created = true
         }
-        testing.expect(parsed.id == rid, "run_created JSON id should match")
-        testing.expect(parsed.workspace == "duet", "run_created JSON workspace should match")
-        testing.expect(parsed.prompt == "Instant cross-device sync check", "run_created JSON prompt should match")
-        testing.expect(parsed.title.len > 0, "run_created JSON should include derived title")
-        found_created = true
       }
     }
     testing.expect(found_created, "run_created event should be emitted with RunRecord JSON")
@@ -1147,6 +1161,7 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     }
     defer close_engine(eng)
 
+    test_ring := #alloc([]u8, TermRingSize)
     sync.lock(&eng.term_lock)
     slot := &eng.terminals[0]
     slot.active = true
@@ -1154,7 +1169,7 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     slot.id_len = copy_small(slot.id_buf[..], "term-test-1")
     slot.shell_len = copy_small(slot.shell_buf[..], "/bin/sh")
     slot.cwd_len = copy_small(slot.cwd_buf[..], ".")
-    slot.ring = #alloc([]u8, TermRingSize)
+    slot.ring = test_ring
     slot.total_written = 0
     append_terminal_bytes_locked(slot, "hello ")
     sync.unlock(&eng.term_lock)
@@ -1521,5 +1536,36 @@ fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
 
     jr := parse_jira_issues_json(`{"issues":[{"key":"DUET-9","fields":{"summary":"Jira task","status":{"name":"In Progress"},"assignee":{"displayName":"Cara"},"project":{"key":"DUET"},"labels":["ops"],"updated":"2026-12-18"}}]}`, "https://example.atlassian.net")
     testing.expect(jr.len == 1 && jr[0].key == "DUET-9" && jr[0].labels.len == 1 && jr[0].labels[0] == "ops", "parse_jira_issues_json should parse labels")
+  }
+}
+
+fn test_eng_persist_config_atomic() {
+  region {
+    fs.make_directory_all(".duet") catch {}
+    tmp_cfg := strings.format(".duet/test-persist-cfg-{}.dcf", time.monotonic_ns())
+    orig_src := read_text_capped("duet.dcf", 256 * KiB) catch ""
+    testing.expect(orig_src.len > 0, "duet.dcf should be readable")
+    fs.write_text(tmp_cfg, orig_src) catch {
+      testing.expect(false, "failed writing temp test config")
+      return
+    }
+    defer fs.remove(tmp_cfg) catch {}
+
+    eng := init_engine_with_db_path(tmp_cfg, "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed on temp config")
+      return
+    }
+    defer close_engine(eng)
+
+    next_cfg := eng_config_clone(eng)
+    next_cfg.default_provider = "mock"
+    updated_src := strings.format("{}\n// persisted-test\n", orig_src)
+    eng_persist_config(eng, updated_src, &next_cfg) catch {
+      testing.expect(false, "eng_persist_config should succeed")
+      return
+    }
+    disk_src := read_text_capped(tmp_cfg, 256 * KiB) catch ""
+    testing.expect(strings.contains(disk_src, "// persisted-test"), "eng_persist_config should atomically write disk file")
+    testing.expect(eng_default_provider(eng) == "mock", "eng_persist_config should update in-memory config")
   }
 }

@@ -416,7 +416,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     sync.lock(&eng.worker_lock)
     slot_idx: isize = -1
     for *slot, i in eng.push_workers[..] {
-      if !slot.active {
+      if !slot.active && !slot.starting {
         if slot.needs_join && slot.tmem.thread != nil {
           slot.needs_join = false
           sync.unlock(&eng.worker_lock)
@@ -424,7 +424,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
           sync.lock(&eng.worker_lock)
           slot.tmem.thread = nil
         }
-        if !slot.active {
+        if !slot.active && !slot.starting {
           slot_idx = #cast(isize, i)
           break
         }
@@ -436,25 +436,37 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     }
     slot := &eng.push_workers[#cast(usize, slot_idx)]
     slot.active = true
+    slot.starting = true
     slot.done = false
     slot.eng = eng
     slot.payload.json = ""
+    slot.tmem.thread = nil
+    sync.unlock(&eng.worker_lock)
+
     #clear(&slot.payload.mem)
     in slot.payload.mem {
       slot.payload.json = #clone(encoded)
     }
-    slot.tmem.thread = nil
     #clear(&slot.tmem.mem)
+    spawn_ok := true
     in slot.tmem.mem {
       slot.tmem.thread = posix.spawn<PushWorkerSlot>(push_worker_entry, slot, thread.SpawnOptions{}) catch {
-        slot.active = false
-        slot.needs_join = false
-        slot.payload.json = ""
-        sync.unlock(&eng.worker_lock)
-        return
+        spawn_ok = false
+        break nil
       }
     }
+    if !spawn_ok {
+      sync.lock(&eng.worker_lock)
+      slot.active = false
+      slot.starting = false
+      slot.needs_join = false
+      slot.payload.json = ""
+      sync.unlock(&eng.worker_lock)
+      return
+    }
+    sync.lock(&eng.worker_lock)
     slot.needs_join = true
+    slot.starting = false
     sync.unlock(&eng.worker_lock)
   }
 }

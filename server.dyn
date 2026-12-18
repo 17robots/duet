@@ -20,6 +20,7 @@ const MaxHttpConnWorkers: usize = 512
 
 struct ConnSlot {
   active: bool,
+  starting: bool,
   needs_join: bool,
   app: *ServerApp,
   conn: net.Connection,
@@ -152,17 +153,13 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
       })
       return
     }
-    sync.lock(&app.eng.lock)
-    fs.write_text(app.eng.config_path, req.source) catch err {
-      sync.unlock(&app.eng.lock)
+    eng_persist_config(app.eng, req.source, &new_cfg) catch err {
       try send_json_value<SaveConfigResponse>(response, 500, SaveConfigResponse{
         ok: false,
         error: strings.format("failed writing config file: {}", err),
       })
       return
     }
-    sync.unlock(&app.eng.lock)
-    eng_set_config(app.eng, &new_cfg)
 
     providers := detect_all_providers(app.eng)
     try send_json_value<SaveConfigResponse>(response, 200, SaveConfigResponse{
@@ -192,13 +189,9 @@ fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMuta
   decoded := json.unmarshal<DuetConfig>(resolved.json_text) catch {
     return ProviderMutationResponse{ ok: false, error: "failed decoding resolved DCF config" }
   }
-  sync.lock(&eng.lock)
-  fs.write_text(eng.config_path, source) catch err {
-    sync.unlock(&eng.lock)
+  eng_persist_config(eng, source, &decoded) catch err {
     return ProviderMutationResponse{ ok: false, error: strings.format("failed writing config: {}", err) }
   }
-  sync.unlock(&eng.lock)
-  eng_set_config(eng, &decoded)
 
   emit_event(eng, "", "", "config_reloaded", "providers updated")
   return ProviderMutationResponse{
@@ -4658,7 +4651,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       sync.lock(&app.conn_lock)
       slot_idx: isize = -1
       for *slot, i in app.conn_slots[..] {
-        if !slot.active {
+        if !slot.active && !slot.starting {
           if slot.needs_join && slot.tmem.thread != nil {
             slot.needs_join = false
             sync.unlock(&app.conn_lock)
@@ -4666,7 +4659,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
             sync.lock(&app.conn_lock)
             slot.tmem.thread = nil
           }
-          if !slot.active {
+          if !slot.active && !slot.starting {
             slot_idx = #cast(isize, i)
             break
           }
@@ -4679,20 +4672,32 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       }
       slot := &app.conn_slots[#cast(usize, slot_idx)]
       slot.active = true
+      slot.starting = true
       slot.app = app
       slot.conn = conn
       slot.tmem.thread = nil
+      sync.unlock(&app.conn_lock)
+
       #clear(&slot.tmem.mem)
+      spawn_ok := true
       in slot.tmem.mem {
         slot.tmem.thread = posix.spawn<ConnSlot>(conn_worker_entry, slot, thread.SpawnOptions{}) catch {
-          slot.active = false
-          slot.needs_join = false
-          sync.unlock(&app.conn_lock)
-          net.connection_close(&conn)
-          continue
+          spawn_ok = false
+          break nil
         }
       }
+      if !spawn_ok {
+        sync.lock(&app.conn_lock)
+        slot.active = false
+        slot.starting = false
+        slot.needs_join = false
+        sync.unlock(&app.conn_lock)
+        net.connection_close(&conn)
+        continue
+      }
+      sync.lock(&app.conn_lock)
       slot.needs_join = true
+      slot.starting = false
       sync.unlock(&app.conn_lock)
     }
   }

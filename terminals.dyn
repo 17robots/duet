@@ -17,6 +17,7 @@ const TermRingSize: usize = 65536
 
 struct TerminalSlot {
   active: bool,
+  starting: bool,
   exited: bool,
   needs_join: bool,
   exit_code: u32,
@@ -109,15 +110,28 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     sync.unlock(&eng.term_lock)
   }
 
+  has_wait := false
+  wait_term := pty.Terminal{}
   sync.lock(&eng.term_lock)
   slot_end := &eng.terminals[idx]
   if slot_end.active && slot_end.has_term {
-    exit := pty.wait(&slot_end.term, true) catch process.Exit{ code: 0, finished: true }
-    slot_end.exited = true
-    slot_end.exit_code = exit.code
-    sync.condition_broadcast(&eng.term_cond)
+    has_wait = true
+    wait_term = slot_end.term
   }
   sync.unlock(&eng.term_lock)
+
+  if has_wait {
+    exit := pty.wait(&wait_term, true) catch process.Exit{ code: 0, finished: true }
+    sync.lock(&eng.term_lock)
+    slot_fin := &eng.terminals[idx]
+    if slot_fin.active && slot_fin.has_term && slot_fin.term.process == wait_term.process {
+      slot_fin.term.running = wait_term.running
+      slot_fin.exited = true
+      slot_fin.exit_code = exit.code
+      sync.condition_broadcast(&eng.term_cond)
+    }
+    sync.unlock(&eng.term_lock)
+  }
 }
 
 fn sanitize_terminal_utf8(raw: str) str in region {
@@ -205,7 +219,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   sync.lock(&eng.term_lock)
   slot_idx: isize = -1
   for *slot, i in eng.terminals[..] {
-    if !slot.active {
+    if !slot.active && !slot.starting {
       if slot.needs_join && slot.thread != nil {
         slot.needs_join = false
         sync.unlock(&eng.term_lock)
@@ -213,7 +227,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
         sync.lock(&eng.term_lock)
         slot.thread = nil
       }
-      if !slot.active {
+      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
@@ -227,8 +241,16 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   seq := eng.term_seq
   idx := #cast(usize, slot_idx)
   // Reserve slot while spawning so concurrent requests don't collide on it.
+  empty_ring_init: []u8
   eng.terminals[idx].active = true
+  eng.terminals[idx].starting = true
   eng.terminals[idx].has_term = false
+  eng.terminals[idx].id_len = 0
+  eng.terminals[idx].shell_len = 0
+  eng.terminals[idx].cwd_len = 0
+  eng.terminals[idx].total_written = 0
+  eng.terminals[idx].ring = empty_ring_init
+  eng.terminals[idx].thread = nil
   sync.unlock(&eng.term_lock)
 
   label_shell_out: str = ""
@@ -281,6 +303,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       if ssh_exe.len == 0 {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
+        eng.terminals[idx].starting = false
         sync.unlock(&eng.term_lock)
         fail .NotFound
       }
@@ -290,6 +313,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       term_ptr = pty.spawn(spawn_bin, ssh_argv[..], opts) catch err {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
+        eng.terminals[idx].starting = false
         sync.unlock(&eng.term_lock)
         fail err
       }
@@ -298,6 +322,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       term_ptr = pty.spawn(spawn_bin, argv[..], opts) catch err {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
+        eng.terminals[idx].starting = false
         sync.unlock(&eng.term_lock)
         fail err
       }
@@ -312,8 +337,13 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
 
   id_text := strings.format("term-{}", seq)
 
-  sync.lock(&eng.term_lock)
   slot := &eng.terminals[idx]
+  #clear(&slot.mem)
+  in slot.mem {
+    slot.ring = #alloc([]u8, TermRingSize)
+  }
+
+  sync.lock(&eng.term_lock)
   slot.active = true
   slot.exited = false
   slot.exit_code = 0
@@ -324,21 +354,25 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   slot.has_term = true
   slot.total_written = 0
   slot.reader_args = TermReaderArgs{ eng: eng, slot_index: idx }
-  empty_ring: []u8
-  slot.ring = empty_ring
   slot.thread = nil
-  #clear(&slot.mem)
+  sync.unlock(&eng.term_lock)
+
   in slot.mem {
-    slot.ring = #alloc([]u8, TermRingSize)
     slot.thread = posix.spawn<TermReaderArgs>(terminal_reader_entry, &slot.reader_args, thread.SpawnOptions{}) catch err {
+      empty_ring: []u8
+      sync.lock(&eng.term_lock)
       slot.active = false
+      slot.starting = false
       slot.has_term = false
       slot.needs_join = false
+      slot.ring = empty_ring
       sync.unlock(&eng.term_lock)
       fail err
     }
   }
+  sync.lock(&eng.term_lock)
   slot.needs_join = true
+  slot.starting = false
   sync.unlock(&eng.term_lock)
 
   return TerminalInfo{
@@ -396,21 +430,38 @@ fn resize_terminal_session(eng: *Engine, id: str, cols: u16, rows: u16) !io.IoEr
   try pty.resize(&term, pty.Size{ columns: cols, rows: rows })
 }
 
+struct TermMetaSnap {
+  id_buf: [32]u8,
+  id_len: usize,
+  shell_buf: [128]u8,
+  shell_len: usize,
+  cwd_buf: [512]u8,
+  cwd_len: usize,
+  exited: bool,
+}
+
 fn list_terminal_sessions(eng: *Engine) []TerminalInfo in region {
+  snaps := #alloc([]TermMetaSnap, MaxTerminals)
   out := #alloc([]TerminalInfo, MaxTerminals)
   cnt: usize = 0
   sync.lock(&eng.term_lock)
   for *slot in eng.terminals[..] {
-    if !slot.active { continue }
-    out[cnt] = TerminalInfo{
-      id: #clone(strings.from_bytes(slot.id_buf[..slot.id_len])),
-      shell: #clone(strings.from_bytes(slot.shell_buf[..slot.shell_len])),
-      cwd: #clone(strings.from_bytes(slot.cwd_buf[..slot.cwd_len])),
-      exited: slot.exited,
-    }
+    if !slot.active || slot.id_len == 0 { continue }
+    snaps[cnt].id_len = copy_small(snaps[cnt].id_buf[..], strings.from_bytes(slot.id_buf[..slot.id_len]))
+    snaps[cnt].shell_len = copy_small(snaps[cnt].shell_buf[..], strings.from_bytes(slot.shell_buf[..slot.shell_len]))
+    snaps[cnt].cwd_len = copy_small(snaps[cnt].cwd_buf[..], strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
+    snaps[cnt].exited = slot.exited
     cnt += 1
   }
   sync.unlock(&eng.term_lock)
+  for i in 0..cnt {
+    out[i] = TerminalInfo{
+      id: #clone(strings.from_bytes(snaps[i].id_buf[..snaps[i].id_len])),
+      shell: #clone(strings.from_bytes(snaps[i].shell_buf[..snaps[i].shell_len])),
+      cwd: #clone(strings.from_bytes(snaps[i].cwd_buf[..snaps[i].cwd_len])),
+      exited: snaps[i].exited,
+    }
+  }
   return out[..cnt]
 }
 
@@ -560,6 +611,12 @@ fn strip_ansi_bytes(raw: str) str in region {
 fn read_terminal_tail(eng: *Engine, id: str, dir: str, max_bytes: usize) TerminalTailResponse in region {
   limit := max_bytes
   if limit == 0 || limit > 16384 { limit = 6000 }
+  raw_buf := #alloc([]u8, limit)
+  id_copy: [32]u8
+  cwd_copy: [512]u8
+  id_len: usize = 0
+  cwd_len: usize = 0
+
   sync.lock(&eng.term_lock)
   target_idx: isize = -1
   if id.len > 0 {
@@ -569,7 +626,7 @@ fn read_terminal_tail(eng: *Engine, id: str, dir: str, max_bytes: usize) Termina
     // Pick the active terminal matching `dir` with the most recent output, or any active terminal
     best_written: u64 = 0
     for *slot, i in eng.terminals[..] {
-      if !slot.active { continue }
+      if !slot.active || slot.id_len == 0 { continue }
       cwd_s := strings.from_bytes(slot.cwd_buf[..slot.cwd_len])
       matches_dir := dir.len == 0 || cwd_s == dir
       if matches_dir && (target_idx < 0 || slot.total_written >= best_written) {
@@ -581,7 +638,7 @@ fn read_terminal_tail(eng: *Engine, id: str, dir: str, max_bytes: usize) Termina
   if target_idx < 0 {
     // Fallback to any active terminal regardless of cwd
     for *slot, i in eng.terminals[..] {
-      if slot.active {
+      if slot.active && slot.id_len > 0 {
         target_idx = #cast(isize, i)
         break
       }
@@ -592,17 +649,18 @@ fn read_terminal_tail(eng: *Engine, id: str, dir: str, max_bytes: usize) Termina
     return TerminalTailResponse{}
   }
   slot := &eng.terminals[#cast(usize, target_idx)]
-  tid := #clone(strings.from_bytes(slot.id_buf[..slot.id_len]))
-  tcwd := #clone(strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
+  id_len = copy_small(id_copy[..], strings.from_bytes(slot.id_buf[..slot.id_len]))
+  cwd_len = copy_small(cwd_copy[..], strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
   total := slot.total_written
   start: u64 = 0
   if total > limit {
     start = total - limit
   }
-  raw_buf := #alloc([]u8, limit)
   got := read_terminal_range_locked(slot, start, raw_buf)
   sync.unlock(&eng.term_lock)
 
+  tid := #clone(strings.from_bytes(id_copy[..id_len]))
+  tcwd := #clone(strings.from_bytes(cwd_copy[..cwd_len]))
   clean := strip_ansi_bytes(strings.from_bytes(raw_buf[..got]))
   return TerminalTailResponse{
     id: tid,

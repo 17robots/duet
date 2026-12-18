@@ -590,8 +590,8 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
         break
       }
     }
+    found_idx: isize = -1
     for {
-      found_idx: isize = -1
       for i in 0..MaxRelayPending {
         p := &app.pending[i]
         if p.active && p.ready && !p.picked && !p.releasing && strings.from_bytes(p.machine_id[..p.machine_id_len]) == mid {
@@ -601,32 +601,31 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
           break
         }
       }
-      if found_idx >= 0 {
-        p := &app.pending[#cast(usize, found_idx)]
-        sync.unlock(&app.lock)
-        out := RelayPollResponse{
-          has_request: true,
-          req_id: #clone(strings.from_bytes(p.req_id[..p.req_id_len])),
-          method: #clone(p.method),
-          path: #clone(p.path),
-          content_type: #clone(p.content_type),
-          auth_header: #clone(p.auth_header),
-          body_b64: #clone(p.body_b64),
-        }
-        sync.lock(&app.lock)
-        p.polling = false
-        sync.condition_broadcast(&app.cond)
-        sync.unlock(&app.lock)
-        try send_json_value<RelayPollResponse>(response, 200, out)
-        return
-      }
-      if unix_ms() >= deadline {
-        sync.unlock(&app.lock)
-        try send_json_value<RelayPollResponse>(response, 200, RelayPollResponse{ has_request: false })
-        return
+      if found_idx >= 0 || unix_ms() >= deadline {
+        break
       }
       _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
     }
+    sync.unlock(&app.lock)
+    if found_idx >= 0 {
+      p := &app.pending[#cast(usize, found_idx)]
+      out := RelayPollResponse{
+        has_request: true,
+        req_id: #clone(strings.from_bytes(p.req_id[..p.req_id_len])),
+        method: #clone(p.method),
+        path: #clone(p.path),
+        content_type: #clone(p.content_type),
+        auth_header: #clone(p.auth_header),
+        body_b64: #clone(p.body_b64),
+      }
+      sync.lock(&app.lock)
+      p.polling = false
+      sync.condition_broadcast(&app.cond)
+      sync.unlock(&app.lock)
+      try send_json_value<RelayPollResponse>(response, 200, out)
+      return
+    }
+    try send_json_value<RelayPollResponse>(response, 200, RelayPollResponse{ has_request: false })
   }
 }
 
