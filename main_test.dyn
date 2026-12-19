@@ -2191,7 +2191,8 @@ fn test_backend_group_b_audit_fixes() {
       _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch { break CmdCaptured{} }
       dangling_target := strings.format("{}/nonexistent-plan-file.md", esc_link)
       canon_dangling := canonical_parent_path(dangling_target)
-      testing.expect(strings.starts_with(canon_dangling, "/etc"), "canonical_parent_path must resolve symlinked parent")
+      canon_etc := canonical_path("/etc")
+      testing.expect(canon_etc.len > 0 && strings.starts_with(canon_dangling, canon_etc), "canonical_parent_path must resolve symlinked parent")
       testing.expect(!is_path_within(sym_root, dangling_target), "is_path_within must reject dangling symlink escape outside root")
       _ = fs.remove(esc_link) catch {}
     }

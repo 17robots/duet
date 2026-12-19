@@ -176,6 +176,7 @@ fn has_forbidden_duet_segment(canon: str) bool {
 fn is_forbidden_system_dir(canon: str) bool in region {
   if canon.len == 0 || canon == "/" { return true }
   if canon == "/etc" || strings.starts_with(canon, "/etc/") ||
+    canon == "/private/etc" || strings.starts_with(canon, "/private/etc/") ||
     canon == "/proc" || strings.starts_with(canon, "/proc/") ||
     canon == "/sys" || strings.starts_with(canon, "/sys/") ||
     canon == "/dev" || strings.starts_with(canon, "/dev/") ||
