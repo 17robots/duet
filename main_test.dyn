@@ -2027,7 +2027,7 @@ struct TestBufSink {
   len: usize,
 }
 
-fn test_buf_sink_write(data: rawptr, src: []const u8) usize!io.IoErr {
+fn mem_sink_write(data: rawptr, src: []const u8) usize!io.IoErr {
   sink := #cast(*TestBufSink, data)
   for i in 0..src.len {
     if sink.len >= sink.buf.len { break }
@@ -2041,7 +2041,7 @@ fn run_cors_split_case(chunks: []const str, origin: str) str in region {
   sink := TestBufSink{}
   inner := io.Writer{
     data: #cast(rawptr, &sink),
-    write: test_buf_sink_write,
+    write: mem_sink_write,
   }
   st := CorsWriterState{
     inner: inner,
