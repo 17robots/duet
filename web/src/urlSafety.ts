@@ -6,8 +6,8 @@
 export function safeHttpUrl(raw: string | undefined | null): string | null {
   const s = (raw || "").trim();
   if (!s) return null;
-  // Reject protocol-relative URLs and control characters
-  if (s.startsWith("//") || /[\u0000-\u001f\u007f]/.test(s)) return null;
+  // Reject protocol-relative URLs (// and /\) and control characters
+  if (/^\/[\\/]/.test(s) || /[\u0000-\u001f\u007f]/.test(s)) return null;
   try {
     const parsed = new URL(s);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
@@ -30,7 +30,7 @@ export function safeImageUrl(raw: string | undefined | null): string | null {
   const s = (raw || "").trim();
   if (!s) return null;
   if (/[\u0000-\u001f\u007f]/.test(s)) return null;
-  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  if (s.startsWith("/") && !/^\/[\\/]/.test(s)) return s;
   if (/^blob:/i.test(s)) return s;
   if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);/i.test(s)) {
     return s;
@@ -46,10 +46,11 @@ export function safeExternalOpenUrl(raw: string | undefined | null): string | nu
   const s = (raw || "").trim();
   if (!s) return null;
   if (/[\u0000-\u001f\u007f]/.test(s)) return null;
-  if (s.startsWith("/") && !s.startsWith("//")) {
+  if (s.startsWith("/") && !/^\/[\\/]/.test(s)) {
     try {
       const resolved = new URL(s, window.location.origin);
       if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+      if (resolved.origin !== window.location.origin) return null;
       return resolved.toString();
     } catch {
       return null;

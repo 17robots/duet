@@ -88,7 +88,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory="${WORKDIR}"
+WorkingDirectory=${WORKDIR}
 Environment="PATH=${PATH}"
 ExecStart="${PREFIX}/bin/duet" serve --port ${PORT}
 Restart=on-failure

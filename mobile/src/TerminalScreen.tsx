@@ -30,20 +30,91 @@ interface TerminalScreenProps {
 
 const MAX_TERMINAL_LINES = 600;
 
+/** Linear-time O(N) terminal escape sequence stripper (no backtracking regexes). */
 function cleanTerminalEscapes(raw: string): string {
-  return raw
-    // DCS / APC / PM / SOS strings
-    .replace(/\x1b[P_^X][\s\S]*?(?:\x1b\\|\x07)/g, "")
-    // OSC sequences (non-greedy, handles BEL or ST terminator)
-    .replace(/\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)/g, "")
-    // Full ECMA-48 CSI sequences (including private ?, >, = params and intermediate bytes)
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    // Charset designation & 2-byte ESC sequences
-    .replace(/\x1b[()*+\-./][0-9A-Za-z]/g, "")
-    .replace(/\x1b[=>78DEHMNOPVWXYZ\\^_c]/g, "")
-    // Stray NUL / BEL
-    .replace(/[\x00\x07]/g, "")
-    .replace(/\r\n/g, "\n");
+  const n = raw.length;
+  if (n === 0) return "";
+  let out = "";
+  let i = 0;
+
+  while (i < n) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x00 || code === 0x07) {
+      i += 1;
+      continue;
+    }
+    if (code === 0x0d && i + 1 < n && raw.charCodeAt(i + 1) === 0x0a) {
+      out += "\n";
+      i += 2;
+      continue;
+    }
+    if (code !== 0x1b) {
+      out += raw[i];
+      i += 1;
+      continue;
+    }
+
+    // ESC sequence starting at i
+    if (i + 1 >= n) {
+      i += 1;
+      break;
+    }
+    const next = raw[i + 1];
+
+    // CSI: ESC [ ... final byte 0x40..0x7E (@-~)
+    if (next === "[") {
+      let j = i + 2;
+      while (j < n) {
+        const c = raw.charCodeAt(j);
+        if (c >= 0x40 && c <= 0x7e) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+
+    // OSC (ESC ]) or DCS/APC/PM/SOS (ESC P, _, ^, X): terminated by BEL (0x07) or ST (ESC \)
+    if (next === "]" || next === "P" || next === "_" || next === "^" || next === "X") {
+      let j = i + 2;
+      let terminated = false;
+      while (j < n) {
+        const c = raw.charCodeAt(j);
+        if (c === 0x07) {
+          j += 1;
+          terminated = true;
+          break;
+        }
+        if (c === 0x1b && j + 1 < n && raw.charCodeAt(j + 1) === 0x5c) {
+          j += 2;
+          terminated = true;
+          break;
+        }
+        j += 1;
+      }
+      i = terminated ? j : n;
+      continue;
+    }
+
+    // Charset designation: ESC ( ) * + - . / followed by 1 byte
+    if ("()*+-./".includes(next)) {
+      i = Math.min(n, i + 3);
+      continue;
+    }
+
+    // 2-byte ESC sequences
+    if ("=>78DEHMNOPVWXYZ\\^_c".includes(next)) {
+      i += 2;
+      continue;
+    }
+
+    // Unknown ESC — drop the ESC byte itself
+    i += 1;
+  }
+
+  return out;
 }
 
 function applyTerminalChunkLines(prevLines: string[], raw: string): string[] {
@@ -213,6 +284,7 @@ export function TerminalScreen({
         flushTimerRef.current = null;
       }
       pendingChunksRef.current = "";
+      if (!mountedRef.current) return;
       if (resetOutput) setOutputLines([]);
       if (AppState.currentState !== "active") {
         setStreamState("idle");
@@ -393,20 +465,11 @@ export function TerminalScreen({
 
   const renderTermLine = useCallback(
     ({ item }: { item: string }) => (
-      <Text style={[styles.termText, { color: theme.text }]} numberOfLines={1}>
+      <Text style={[styles.termText, { color: theme.text }]}>
         {item || " "}
       </Text>
     ),
     [theme.text],
-  );
-
-  const getTermItemLayout = useCallback(
-    (_: ArrayLike<string> | null | undefined, index: number) => ({
-      length: 18,
-      offset: 18 * index,
-      index,
-    }),
-    [],
   );
 
   const shellName = term?.shell ? term.shell.split("/").pop() || "shell" : "shell";
@@ -538,7 +601,6 @@ export function TerminalScreen({
             data={displayLines}
             keyExtractor={(_, idx) => String(idx)}
             renderItem={renderTermLine}
-            getItemLayout={getTermItemLayout}
             style={[styles.termView, { backgroundColor: theme.bgCode }]}
             contentContainerStyle={styles.termContent}
             keyboardShouldPersistTaps="handled"
@@ -546,7 +608,6 @@ export function TerminalScreen({
             initialNumToRender={40}
             maxToRenderPerBatch={32}
             windowSize={9}
-            removeClippedSubviews
           />
         ) : (
           <View style={[styles.termView, { backgroundColor: theme.bgCode }]}>

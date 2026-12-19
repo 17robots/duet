@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api, fetchAuthorizedBlobUrl, isRemoteApiTarget, resolveAssetUrl } from "./api";
+import { api, fetchAuthorizedBlobUrl, needsAuthorizedFetch, resolveAssetUrl } from "./api";
 import { IconCheck, IconChevronDown, IconRefresh, IconSparkles } from "./icons";
 import type {
   ColumnWidthPreset,
@@ -28,24 +28,30 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   const [shot, setShot] = createSignal<ComputerScreenshotResponse | null>(null);
   const [shotDisplayUrl, setShotDisplayUrl] = createSignal("");
   let shotRevoke: (() => void) | null = null;
-  const revokeShotUrl = () => {
+  const swapShotUrl = (nextUrl: string, nextRevoke: (() => void) | null) => {
+    const prevRevoke = shotRevoke;
+    shotRevoke = nextRevoke;
+    setShotDisplayUrl(nextUrl);
+    if (prevRevoke && prevRevoke !== nextRevoke) {
+      queueMicrotask(prevRevoke);
+    }
+  };
+  onCleanup(() => {
     if (shotRevoke) {
       shotRevoke();
       shotRevoke = null;
     }
-  };
-  onCleanup(revokeShotUrl);
+  });
 
   createEffect(
     () => shot()?.url ?? "",
     (rawUrl) => {
-      revokeShotUrl();
       if (!rawUrl) {
-        setShotDisplayUrl("");
+        swapShotUrl("", null);
         return;
       }
-      if (!isRemoteApiTarget() || /^(?:https?:|blob:|data:)/i.test(rawUrl)) {
-        setShotDisplayUrl(resolveAssetUrl(rawUrl));
+      if (!needsAuthorizedFetch(rawUrl)) {
+        swapShotUrl(resolveAssetUrl(rawUrl), null);
         return;
       }
       let cancelled = false;
@@ -56,16 +62,14 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
             res.revoke();
             return;
           }
-          shotRevoke = res.revoke;
-          setShotDisplayUrl(res.url);
+          swapShotUrl(res.url, res.revoke);
         })
         .catch(() => {
-          if (!cancelled) setShotDisplayUrl("");
+          if (!cancelled) swapShotUrl("", null);
         });
       return () => {
         cancelled = true;
         ctrl?.abort();
-        revokeShotUrl();
       };
     },
   );
@@ -456,7 +460,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
               title="Open full-resolution view"
               onClick={() => {
                 const s = shot();
-                if (s?.url) props.onPreviewImage?.(shotDisplayUrl() || resolveAssetUrl(s.url), `Desktop (${s.target})`);
+                if (s?.url) props.onPreviewImage?.(resolveAssetUrl(s.url), `Desktop (${s.target})`);
               }}
             >
               Zoom
@@ -478,37 +482,46 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
           }
         >
           <div class="cu-stage">
-            <img
-              ref={(el) => {
-                imgRef = el;
-              }}
-              src={shotDisplayUrl() || resolveAssetUrl(shot()!.url)}
-              alt={`Desktop (${shot()!.target})`}
-              referrerpolicy="no-referrer"
-              class="cu-stage-img"
-              onMouseMove={(e) => {
-                pendingHoverCoord = computeImageCoords(e);
-                if (hoverRafId) return;
-                hoverRafId = requestAnimationFrame(() => {
-                  hoverRafId = 0;
-                  const next = pendingHoverCoord;
-                  setHoverCoord((prev) => {
-                    if (!next) return null;
-                    if (prev && prev.x === next.x && prev.y === next.y) return prev;
-                    return next;
-                  });
-                });
-              }}
-              onMouseLeave={() => {
-                pendingHoverCoord = null;
-                if (hoverRafId) {
-                  cancelAnimationFrame(hoverRafId);
-                  hoverRafId = 0;
-                }
-                setHoverCoord(null);
-              }}
-              onClick={handleViewportClick}
-            />
+            <Show
+              when={
+                shotDisplayUrl() ||
+                (!needsAuthorizedFetch(shot()!.url) ? resolveAssetUrl(shot()!.url) : "")
+              }
+            >
+              {(imgSrc) => (
+                <img
+                  ref={(el) => {
+                    imgRef = el;
+                  }}
+                  src={imgSrc()}
+                  alt={`Desktop (${shot()!.target})`}
+                  referrerpolicy="no-referrer"
+                  class="cu-stage-img"
+                  onMouseMove={(e) => {
+                    pendingHoverCoord = computeImageCoords(e);
+                    if (hoverRafId) return;
+                    hoverRafId = requestAnimationFrame(() => {
+                      hoverRafId = 0;
+                      const next = pendingHoverCoord;
+                      setHoverCoord((prev) => {
+                        if (!next) return null;
+                        if (prev && prev.x === next.x && prev.y === next.y) return prev;
+                        return next;
+                      });
+                    });
+                  }}
+                  onMouseLeave={() => {
+                    pendingHoverCoord = null;
+                    if (hoverRafId) {
+                      cancelAnimationFrame(hoverRafId);
+                      hoverRafId = 0;
+                    }
+                    setHoverCoord(null);
+                  }}
+                  onClick={handleViewportClick}
+                />
+              )}
+            </Show>
             <Show when={showGrid()}>
               <div class="cu-grid-overlay" aria-hidden="true" />
             </Show>

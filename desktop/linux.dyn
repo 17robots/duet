@@ -631,6 +631,11 @@ fn uri_query_part(uri: str) str {
   return rest[..h_idx]
 }
 
+fn uri_fragment_part(uri: str) str {
+  h_idx := strings.find_byte(uri, '#') catch { return "" }
+  return uri[h_idx + 1..]
+}
+
 fn query_has_param(query: str, name: str) bool {
   if query.len <= name.len { return false }
   pos: usize = 0
@@ -647,7 +652,8 @@ fn query_has_param(query: str, name: str) bool {
 }
 
 fn is_guest_popup_uri(uri: str) bool {
-  return query_has_param(uri_query_part(uri), "guest")
+  return query_has_param(uri_query_part(uri), "guest") ||
+    query_has_param(uri_fragment_part(uri), "guest")
 }
 
 fn is_popout_popup_uri(uri: str) bool {
@@ -656,8 +662,7 @@ fn is_popout_popup_uri(uri: str) bool {
 
 fn is_local_duet_popup_uri(uri: str, base_host: str) bool {
   if !is_local_duet_uri(uri, base_host) { return false }
-  q := uri_query_part(uri)
-  return query_has_param(q, "popout") || query_has_param(q, "guest")
+  return query_has_param(uri_query_part(uri), "popout") || is_guest_popup_uri(uri)
 }
 
 fn on_child_ready_to_show(_view: rawptr, user_data: rawptr) {
@@ -968,7 +973,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
 
     web_view_set_bg(child_view, &st.bg_rgba)
     settings := web_view_settings(child_view)
-    // Allow clipboard access in local ?popout= windows, but deny in ?guest= windows.
+    // Allow clipboard access in local ?popout= windows, but deny in ?guest= / #guest= windows.
     settings_clipboard(settings, if is_popout_popup_uri(uri) { 1 } else { 0 })
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)

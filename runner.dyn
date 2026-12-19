@@ -527,7 +527,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               break
             }
             // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
-            settings := load_app_settings_raw(eng)
+            settings := load_app_settings_fast(eng)
             hook_cmd := strings.trim(settings.post_edit_hook)
             if hook_cmd.len > 0 && run.cwd.len > 0 && run.workflow_name != "import" && steps.len > last_hook_step_count {
               last_hook_step_count = steps.len
@@ -853,7 +853,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
   wt_path: str = ""
   wt_branch: str = ""
   vcs_kind: str = ""
-  app_set := load_app_settings(eng)
+  app_set := load_app_settings_fast(eng)
   if detect_jj_root(cwd).len > 0 && app_set.vcs_preferred != "git" {
     vcs_kind = "jj"
   }
@@ -893,6 +893,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
     updated_at: now,
   }
   try insert_run(eng, run, steps)
+  invalidate_workspace_dir_cache()
   run_created_payload := json.marshal<RunRecord>(run) catch strings.format("Created {} run", wf_name)
   emit_event(eng, run_id, "", "run_created", run_created_payload)
   if req.parent_run_id.len > 0 {
@@ -975,16 +976,43 @@ fn hash_bytes_fnv(data: str) u64 {
   return h
 }
 
-fn check_config_hot_reload(eng: *Engine, last_hash: *u64) in region {
+struct ConfigWatchState {
+  last_hash: u64,
+  last_mtime_s: i64,
+  last_mtime_ns: u64,
+  last_size: u64,
+  has_stat: bool,
+}
+
+fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
+  meta_ok := true
+  meta := fs.metadata(eng.config_path) catch {
+    meta_ok = false
+    break fs.Metadata{}
+  }
+  if !meta_ok { return }
+  mtime_ns := #cast(u64, meta.modified_nanoseconds)
+  if watch.has_stat &&
+    meta.modified_seconds == watch.last_mtime_s &&
+    mtime_ns == watch.last_mtime_ns &&
+    meta.size == watch.last_size
+  {
+    return
+  }
+  watch.last_mtime_s = meta.modified_seconds
+  watch.last_mtime_ns = mtime_ns
+  watch.last_size = meta.size
+  watch.has_stat = true
+
   raw := read_text_capped(eng.config_path, 256 * KiB) catch ""
   if raw.len == 0 { return }
   h := hash_bytes_fnv(raw)
-  if last_hash.* == 0 {
-    last_hash.* = h
+  if watch.last_hash == 0 {
+    watch.last_hash = h
     return
   }
-  if h == last_hash.* { return }
-  last_hash.* = h
+  if h == watch.last_hash { return }
+  watch.last_hash = h
 
   resolved := resolve_dcf_file(eng.config_path, eng.providers_schema)
   if !resolved.ok { return }
@@ -1092,8 +1120,8 @@ fn send_telegram_message(bot_token: str, chat_id: str, text: str) bool in region
     marshal_json_str(cid, `""`),
     marshal_json_str(clipped, `""`),
   )
-  argv: [12]str = [
-    curl, "-sS", "--max-time", "8", "--proto", "=https", "-X", "POST",
+  argv: [13]str = [
+    curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-X", "POST",
     "-K", cfg_path,
     "-d", body,
   ]
@@ -1121,8 +1149,8 @@ fn send_discord_webhook(webhook_url: str, text: str) bool in region {
   if cfg_path.len == 0 { return false }
   defer fs.remove(cfg_path) catch {}
   body := strings.format(`{{"content":{}}}`, marshal_json_str(clipped, `""`))
-  argv: [12]str = [
-    curl, "-sS", "--max-time", "8", "--proto", "=https", "-X", "POST",
+  argv: [13]str = [
+    curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-X", "POST",
     "-K", cfg_path,
     "-d", body,
   ]
@@ -1146,8 +1174,8 @@ fn send_discord_bot_message(bot_token: str, channel_id: str, text: str) bool in 
   if cfg_path.len == 0 { return false }
   defer fs.remove(cfg_path) catch {}
   body := strings.format(`{{"content":{}}}`, marshal_json_str(clipped, `""`))
-  argv: [14]str = [
-    curl, "-sS", "--max-time", "8", "--proto", "=https", "-X", "POST",
+  argv: [15]str = [
+    curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-X", "POST",
     "-K", cfg_path,
     "-d", body, "--", url,
   ]
@@ -1184,9 +1212,12 @@ fn dispatch_to_home_conductor(eng: *Engine, prompt: str, verify_loop_max: i64) s
 }
 
 fn poll_discord_bridge(eng: *Engine) in region {
-  tok := strings.trim(get_setting_raw(eng, "discord_bot_token", ""))
+  tok := strings.trim(secret_resolve("discord_bot_token", get_setting_raw(eng, "discord_bot_token", "")))
   cid := strings.trim(get_setting_raw(eng, "discord_channel_id", ""))
   if tok.len == 0 || cid.len == 0 || !is_digits_only(cid) { return }
+  allowed_uids := strings.trim(get_setting_raw(eng, "discord_allowed_user_ids", ""))
+  // Fail closed unless at least one authorized Discord user ID is explicitly configured
+  if allowed_uids.len == 0 { return }
 
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return }
@@ -1204,7 +1235,7 @@ fn poll_discord_bridge(eng: *Engine) in region {
   ))
   if cfg_path.len == 0 { return }
   defer fs.remove(cfg_path) catch {}
-  argv: [10]str = [curl, "-sS", "--max-time", "6", "--proto", "=https", "-K", cfg_path, "--", url]
+  argv: [11]str = [curl, "-sS", "-g", "--max-time", "6", "--proto", "=https", "-K", cfg_path, "--", url]
   cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
@@ -1223,7 +1254,6 @@ fn poll_discord_bridge(eng: *Engine) in region {
   }
 
   newest_seen: str = last_id
-  allowed_uids := strings.trim(get_setting_raw(eng, "discord_allowed_user_ids", ""))
   // Discord returns newest-first; iterate oldest-first (cnt-1 down to 0)
   idx := cnt
   for idx > 0 {
@@ -1234,19 +1264,17 @@ fn poll_discord_bridge(eng: *Engine) in region {
     author := json.object_get(msg, "author")
     bot_v := json.object_get(author, "bot")
     if bot_v != nil && bot_v.kind == .Bool && bot_v.boolean { continue }
-    if allowed_uids.len > 0 {
-      author_id := json_str(author, "id")
-      permitted := false
-      region scratch {
-        for part in strings.split(allowed_uids, ",") {
-          if strings.trim(part) == author_id && author_id.len > 0 {
-            permitted = true
-            break
-          }
+    author_id := json_str(author, "id")
+    permitted := false
+    region scratch {
+      for part in strings.split(allowed_uids, ",") {
+        if strings.trim(part) == author_id && author_id.len > 0 {
+          permitted = true
+          break
         }
       }
-      if !permitted { continue }
     }
+    if !permitted { continue }
     txt := strings.trim(json_str(msg, "content"))
     if txt.len == 0 { continue }
     _ = dispatch_to_home_conductor(eng, txt, 0)
@@ -1384,7 +1412,7 @@ fn find_latest_home_conductor_run(eng: *Engine) str in region {
 }
 
 fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
-  tok := strings.trim(get_setting_raw(eng, "telegram_bot_token", ""))
+  tok := strings.trim(secret_resolve("telegram_bot_token", get_setting_raw(eng, "telegram_bot_token", "")))
   if tok.len == 0 { return }
 
   if last_update_id.* == 0 {
@@ -1400,7 +1428,7 @@ fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
   cfg_path := write_private_curl_cfg(strings.format("url = \"{}\"\n", curl_escape_cfg_val(url)))
   if cfg_path.len == 0 { return }
   defer fs.remove(cfg_path) catch {}
-  argv: [8]str = [curl, "-sS", "--max-time", "6", "--proto", "=https", "-K", cfg_path]
+  argv: [9]str = [curl, "-sS", "-g", "--max-time", "6", "--proto", "=https", "-K", cfg_path]
   cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
@@ -1495,6 +1523,25 @@ fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
       if full.len > 0 { fs.remove(full) catch {} }
     }
   }
+  // Also sweep orphaned thumbnail files in .duet/uploads/.thumbs/*.webp whose source upload no longer exists
+  thumb_entries := fs.list(".duet/uploads/.thumbs") catch empty_entries
+  for tent in thumb_entries {
+    tname := tent.name
+    if !strings.ends_with(tname, ".webp") { continue }
+    if strings.starts_with(tname, "w") && tname.len > 8 {
+      us := strings.find_byte(tname, '_') catch 0
+      if us > 1 && us + 1 < tname.len - 5 {
+        orig := tname[(us + 1)..(tname.len - 5)]
+        obuf: [512]u8
+        orig_path := fmt.format_to(obuf[..], ".duet/uploads/{}", orig) catch ""
+        if orig_path.len > 0 && !fs.exists(orig_path) {
+          tbuf: [512]u8
+          tfull := fmt.format_to(tbuf[..], ".duet/uploads/.thumbs/{}", tname) catch ""
+          if tfull.len > 0 { fs.remove(tfull) catch {} }
+        }
+      }
+    }
+  }
 }
 
 fn reconcile_orphaned_running_runs(eng: *Engine, now_ms: i64) usize in region {
@@ -1526,7 +1573,7 @@ fn reconcile_orphaned_running_runs(eng: *Engine, now_ms: i64) usize in region {
 
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
-  last_cfg_hash: u64 = 0
+  cfg_watch := ConfigWatchState{}
   last_tg_update_id: i64 = 0
   tick: u64 = 0
   region {
@@ -1546,7 +1593,10 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
       now := unix_ms()
 
       // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
-      if tick % 112 == 0 || eng.providers_cache_at == 0 {
+      sync.lock(&eng.providers_lock)
+      prov_cache_at := eng.providers_cache_at
+      sync.unlock(&eng.providers_lock)
+      if tick % 112 == 0 || prov_cache_at == 0 {
         _ = refresh_providers_cache(eng)
       }
 
@@ -1574,7 +1624,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
         }
 
         // Watch duet.dcf for external saves (e.g. from Open Config in Zed) and hot-reload.
-        check_config_hot_reload(eng, &last_cfg_hash)
+        check_config_hot_reload(eng, &cfg_watch)
       }
 
       // 2b. Poll optional Telegram & Discord 2-way bridges (~3.6s) — instant NO-OP when unconfigured.

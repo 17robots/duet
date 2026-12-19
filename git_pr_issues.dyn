@@ -258,6 +258,7 @@ print(json.dumps({
     }
     body := strings.trim(cap.output)
     if body.len == 0 { body = `{"ok":false,"error":"clone failed"}` }
+    invalidate_workspace_dir_cache()
     try http.json(response, 200, body)
   }
 }
@@ -1013,10 +1014,6 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     }
     if sub.len > 0 && (!is_safe_rel_path(sub) || is_sensitive_rel_path(sub)) {
       try send_api_error(response, 403, "protected directory path")
-      return
-    }
-    if sub.len > 0 && (!is_safe_rel_path(sub) || is_sensitive_rel_path(sub)) {
-      try send_api_error(response, 400, "invalid or protected path")
       return
     }
     py := process.find_executable("python3") catch ""

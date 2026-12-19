@@ -60,16 +60,14 @@ struct CmdCaptured {
   limit_reached: bool,
 }
 
-fn run_lab_cmd_timeout(
+fn run_lab_cmd_with_env(
   exe: str,
   argv: []str,
   cwd: str,
+  env: []str,
   output_limit: usize,
   timeout_secs: i64,
 ) CmdCaptured!io.IoErr in region {
-  // std/process treats an empty `environment` slice as an empty child env,
-  // not "inherit parent env", so always populate it via inherit_environment().
-  env := inherit_environment()
   dev_null_open := false
   dev_null := fs.open("/dev/null") catch { break fs.File{} }
   if fs.is_open(&dev_null) { dev_null_open = true }
@@ -104,6 +102,19 @@ fn run_lab_cmd_timeout(
   }
 }
 
+fn run_lab_cmd_timeout(
+  exe: str,
+  argv: []str,
+  cwd: str,
+  output_limit: usize,
+  timeout_secs: i64,
+) CmdCaptured!io.IoErr in region {
+  // std/process treats an empty `environment` slice as an empty child env,
+  // not "inherit parent env", so always populate it via inherit_environment().
+  env := inherit_environment()
+  return try run_lab_cmd_with_env(exe, argv, cwd, env, output_limit, timeout_secs)
+}
+
 fn run_lab_cmd_limited(
   exe: str,
   argv: []str,
@@ -122,15 +133,53 @@ fn run_lab_cmd(
 }
 
 fn lab_safe_env(run_dir: str) []str in region {
-  // Strip host secrets/API keys/relay tokens from Code Lab execution environment.
+  // Strip host secrets/API keys/relay tokens from Code Lab execution environment,
+  // while preserving toolchain home paths so rustc/rustup/go work despite HOME=run_dir.
   path_v := process.environment_or("PATH", "/usr/local/bin:/usr/bin:/bin")
-  out := #alloc([]str, 5)
-  out[0] = strings.format("PATH={}", path_v)
-  out[1] = strings.format("HOME={}", run_dir)
-  out[2] = strings.format("TMPDIR={}", run_dir)
-  out[3] = "LANG=C.UTF-8"
-  out[4] = "NO_COLOR=1"
-  return out
+  orig_home := trim_trailing_slash(strings.trim(process.environment_or("HOME", "")))
+  rustup_home := strings.trim(process.environment_or("RUSTUP_HOME", ""))
+  if rustup_home.len == 0 && orig_home.len > 0 {
+    rustup_home = strings.format("{}/.rustup", orig_home)
+  }
+  cargo_home := strings.trim(process.environment_or("CARGO_HOME", ""))
+  if cargo_home.len == 0 && orig_home.len > 0 {
+    cargo_home = strings.format("{}/.cargo", orig_home)
+  }
+  gopath := strings.trim(process.environment_or("GOPATH", ""))
+  gocache := strings.trim(process.environment_or("GOCACHE", ""))
+  if gocache.len == 0 {
+    gocache = strings.format("{}/.gocache", trim_trailing_slash(run_dir))
+  }
+
+  out := #alloc([]str, 9)
+  n: usize = 0
+  out[n] = strings.format("PATH={}", path_v)
+  n += 1
+  out[n] = strings.format("HOME={}", run_dir)
+  n += 1
+  out[n] = strings.format("TMPDIR={}", run_dir)
+  n += 1
+  out[n] = "LANG=C.UTF-8"
+  n += 1
+  out[n] = "NO_COLOR=1"
+  n += 1
+  if rustup_home.len > 0 {
+    out[n] = strings.format("RUSTUP_HOME={}", rustup_home)
+    n += 1
+  }
+  if cargo_home.len > 0 {
+    out[n] = strings.format("CARGO_HOME={}", cargo_home)
+    n += 1
+  }
+  if gopath.len > 0 {
+    out[n] = strings.format("GOPATH={}", gopath)
+    n += 1
+  }
+  if gocache.len > 0 {
+    out[n] = strings.format("GOCACHE={}", gocache)
+    n += 1
+  }
+  return out[..n]
 }
 
 fn run_lab_sandboxed_cmd(

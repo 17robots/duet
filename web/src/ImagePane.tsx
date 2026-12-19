@@ -1,5 +1,12 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api, fetchAuthorizedBlobUrl, getApiTarget, isRemoteApiTarget, resolveAssetUrl } from "./api";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  getApiTarget,
+  isRemoteApiTarget,
+  needsAuthorizedFetch,
+  resolveAssetUrl,
+} from "./api";
 import type { ColumnWidthPreset } from "./types";
 import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
 
@@ -36,10 +43,12 @@ export function ImagePane(props: ImagePaneProps) {
   const [resolvedImgSrc, setResolvedImgSrc] = createSignal("");
 
   let activeRevoke: (() => void) | null = null;
+  let activeBlobShared = false;
   const revokeActive = () => {
     if (activeRevoke) {
       activeRevoke();
       activeRevoke = null;
+      activeBlobShared = false;
     }
   };
   onCleanup(revokeActive);
@@ -74,6 +83,7 @@ export function ImagePane(props: ImagePaneProps) {
             return;
           }
           activeRevoke = res.revoke;
+          activeBlobShared = false;
           setResolvedImgSrc(res.url);
         })
         .catch(() => {
@@ -106,6 +116,28 @@ export function ImagePane(props: ImagePaneProps) {
 
   const handleOpenExternal = async () => {
     const url = props.url;
+    if (needsAuthorizedFetch(url)) {
+      const cur = resolvedImgSrc();
+      if (cur && cur.startsWith("blob:")) {
+        const prevRevoke = activeRevoke;
+        if (prevRevoke && !activeBlobShared) {
+          activeBlobShared = true;
+          activeRevoke = () => {
+            window.setTimeout(prevRevoke, 60_000);
+          };
+        }
+        window.open(cur, "_blank", "noopener,noreferrer");
+        return;
+      }
+      try {
+        const res = await fetchAuthorizedBlobUrl(url);
+        window.open(res.url, "_blank", "noopener,noreferrer");
+        window.setTimeout(res.revoke, 60_000);
+      } catch (err) {
+        props.onNotify?.(err instanceof Error ? err.message : "Could not open image externally");
+      }
+      return;
+    }
     if (url.startsWith("/api/uploads/")) {
       try {
         const res = await api.uploadOpen(url);

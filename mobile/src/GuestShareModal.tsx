@@ -17,8 +17,18 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
+import { isRfc1918LanUrl } from "./hosts";
 import { useTheme } from "./theme";
 import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
+
+function buildGuestShareUrl(activeUrl: string, token: string, urlPath?: string): string {
+  const base = activeUrl.replace(/\/+$/, "");
+  const cleanPath = (urlPath || "").trim();
+  if (cleanPath && cleanPath.startsWith("/?guest=")) {
+    return `${base}${cleanPath}`;
+  }
+  return `${base}/?guest=${encodeURIComponent(token)}`;
+}
 
 interface GuestShareModalProps {
   visible: boolean;
@@ -70,6 +80,7 @@ export function GuestShareModal({
   }, [visible, load]);
 
   const isCleartextHttp = !/^https:\/\//i.test(host.activeUrl.trim());
+  const isLanIp = isRfc1918LanUrl(host.activeUrl);
 
   const doCreate = async () => {
     if (creating) return;
@@ -78,19 +89,21 @@ export function GuestShareModal({
     setCreatedUrl("");
     try {
       const res = await duetApi.guestShareCreate(host, runId, label.trim() || "Guest link", allowMessages);
-      if (res.ok && res.url_path) {
-        if (!res.url_path.startsWith("/?guest=")) {
+      if (res.ok && (res.url_path || res.token)) {
+        if (res.url_path && !res.url_path.startsWith("/?guest=")) {
           setErr("Server returned an unexpected guest share URL path.");
           return;
         }
-        const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}${res.url_path}`;
+        const fullUrl = buildGuestShareUrl(host.activeUrl, res.token || "", res.url_path);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setLabel("");
         setCreatedUrl(fullUrl);
         setFeedback(
           isCleartextHttp
             ? "Share link created (warning: cleartext HTTP — unencrypted). Use Copy or Share below."
-            : "Share link created. Tap Copy or Share below.",
+            : isLanIp
+              ? "Share link created (LAN IP — local network only). Use Copy or Share below."
+              : "Share link created. Tap Copy or Share below.",
         );
         void load();
       }
@@ -124,7 +137,7 @@ export function GuestShareModal({
   };
 
   const doCopy = async (token: string) => {
-    const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}/?guest=${encodeURIComponent(token)}`;
+    const fullUrl = buildGuestShareUrl(host.activeUrl, token);
     await doCopyUrl(fullUrl);
   };
 
@@ -197,7 +210,7 @@ export function GuestShareModal({
         </View>
 
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-          {isCleartextHttp ? (
+          {isCleartextHttp || isLanIp ? (
             <View
               style={[
                 styles.card,
@@ -205,7 +218,11 @@ export function GuestShareModal({
               ]}
             >
               <Text style={[styles.hintTxt, { color: theme.warn, fontWeight: "700" }]}>
-                Cleartext HTTP warning: this host uses {host.activeUrl}. Guest links created here will transmit the share token without TLS encryption.
+                {isCleartextHttp && isLanIp
+                  ? `Cleartext HTTP on LAN (${host.activeUrl}): unencrypted and only reachable on your local network.`
+                  : isCleartextHttp
+                    ? `Cleartext HTTP warning: this host uses ${host.activeUrl}. Guest links created here will transmit the share token without TLS encryption.`
+                    : `LAN IP notice (${host.activeUrl}): guests outside your local Wi-Fi will not be able to reach this link.`}
               </Text>
             </View>
           ) : null}

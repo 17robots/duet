@@ -248,7 +248,7 @@ fn get_jj_status_checked(eng: *Engine, cwd: str, rev: str) JjStatusResponse in r
       workspaces: empty_w,
     }
   }
-  return get_jj_status(dir, rev)
+  return get_jj_status_impl(dir, rev)
 }
 
 fn get_jj_status(cwd: str, rev: str) JjStatusResponse in region {
@@ -264,6 +264,10 @@ fn get_jj_status(cwd: str, rev: str) JjStatusResponse in region {
       workspaces: empty_w,
     }
   }
+  return get_jj_status_impl(dir, rev)
+}
+
+fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
   jj_v := detect_tool_version("jj")
   git_v := detect_tool_version("git")
   git_args: [2]str = ["rev-parse", "--is-inside-work-tree"]
@@ -382,7 +386,7 @@ fn run_jj_action_checked(eng: *Engine, req: *const JjActionRequest) JjActionResp
   if !is_allowed_workspace_dir(eng, dir) {
     return JjActionResponse{ ok: false, error: "directory outside registered workspaces" }
   }
-  return run_jj_action(req)
+  return run_jj_action_impl(req, dir)
 }
 
 fn run_jj_action(req: *const JjActionRequest) JjActionResponse in region {
@@ -391,6 +395,10 @@ fn run_jj_action(req: *const JjActionRequest) JjActionResponse in region {
   if !is_allowed_workspace_dir_cached(dir) {
     return JjActionResponse{ ok: false, error: "directory outside registered workspaces" }
   }
+  return run_jj_action_impl(req, dir)
+}
+
+fn run_jj_action_impl(req: *const JjActionRequest, dir: str) JjActionResponse in region {
   if req.action == "new" {
     if req.rev.len > 0 {
       if !is_safe_jj_arg(req.rev) {
@@ -507,15 +515,13 @@ fn is_safe_probe_endpoint_url(url: str) bool in region {
     strings.starts_with(host, "fe80:") ||
     host == "100.100.100.200" ||
     host == "fd00:ec2::254" ||
-    host == "::ffff:a9fe:a9fe" ||
-    host == "0:0:0:0:0:ffff:a9fe:a9fe" ||
+    strings.contains(host, ":ffff:") ||
+    strings.starts_with(host, "::ffff:") ||
     host == "metadata.google.internal" ||
     strings.ends_with(host, ".metadata.google.internal") ||
     host == "metadata.goog" ||
     strings.ends_with(host, ".metadata.goog") ||
-    is_digits_only(host) ||
-    strings.starts_with(host, "0x") ||
-    strings.starts_with(host, "0251.")
+    is_obfuscated_ip_host(host)
   {
     return false
   }
@@ -572,9 +578,8 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       }
       pool := http.ClientPool{ timeout_ns: 5 * time.Second }
       defer http.pool_close(&pool)
-      // Disable redirects when sending Authorization so bearer tokens are never leaked across redirects
-      max_redirects: u32 = if hdr_cnt > 0 { 0 } else { 2 }
-      resp := http.client_fetch(&pool, probe_url, "GET", hdrs[..hdr_cnt], "", max_redirects) catch err {
+      // Always disable redirects on live probes so URL validation cannot be bypassed via 30x redirects
+      resp := http.client_fetch(&pool, probe_url, "GET", hdrs[..hdr_cnt], "", 0) catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{
           ok: false,
@@ -628,7 +633,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       pool := http.ClientPool{ timeout_ns: 5 * time.Second }
       defer http.pool_close(&pool)
       empty_h: []http.Header
-      resp := http.client_fetch(&pool, conn.endpoint, "GET", empty_h, "", 2) catch err {
+      resp := http.client_fetch(&pool, conn.endpoint, "GET", empty_h, "", 0) catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("HTTP MCP unreachable: {}", err), latency_ms: dt }
       }
@@ -687,7 +692,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       pool := http.ClientPool{ timeout_ns: 4 * time.Second }
       defer http.pool_close(&pool)
       empty_h: []http.Header
-      resp := http.client_fetch(&pool, health_url, "GET", empty_h, "", 2) catch err {
+      resp := http.client_fetch(&pool, health_url, "GET", empty_h, "", 0) catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("peer unreachable: {}", err), latency_ms: dt }
       }

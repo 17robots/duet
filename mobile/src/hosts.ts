@@ -345,11 +345,10 @@ export function sanitizeUrls(arr: unknown[]): string[] {
     new Set(
       arr
         .filter((x): x is string => typeof x === "string")
-        .slice(0, 8)
         .map(normalizeBaseUrl)
         .filter(Boolean),
     ),
-  );
+  ).slice(0, 8);
 }
 
 export function parseQrOrDeepLink(raw: string): QrPairPayload | null {
@@ -429,7 +428,7 @@ async function probeUrl(
     }
     const respHostId =
       typeof data.host_id === "string" && data.host_id.trim() ? data.host_id.trim() : undefined;
-    if (expectedHostId && respHostId && respHostId !== expectedHostId) {
+    if (expectedHostId && respHostId !== expectedHostId) {
       return null;
     }
     return { latencyMs: Date.now() - start, hostId: respHostId };
@@ -495,7 +494,10 @@ export async function claimPairingOnUrls(
   deviceName: string,
 ): Promise<PairedHost> {
   const cleanCandidateUrls = sanitizeUrls(urls);
-  const reachable = await pickReachableUrl(cleanCandidateUrls, { allowCleartextFallback: true });
+  const hasHttpsCandidate = cleanCandidateUrls.some((u) => /^https:\/\//i.test(u));
+  const reachable = await pickReachableUrl(cleanCandidateUrls, {
+    allowCleartextFallback: !hasHttpsCandidate,
+  });
   if (!reachable) {
     throw new Error(
       "Could not reach your desktop. Make sure Tailscale is on (or you're on the same Wi-Fi) and duet is running.",

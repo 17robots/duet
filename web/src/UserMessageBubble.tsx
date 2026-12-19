@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { resolveAssetUrl } from "./api";
+import { AuthorizedImage } from "./AuthorizedImage";
 import { IconBookmark, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
 import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
@@ -157,13 +158,13 @@ export function UserMessageBubble(props: {
                             when={img.url}
                             fallback={<span class="msg-att-name">{img.name}</span>}
                           >
-                            <img
+                            <AuthorizedImage
                               class="msg-att-thumb"
-                              src={resolveAssetUrl(toThumbUploadUrl(img.url, 640))}
+                              src={toThumbUploadUrl(img.url, 640)}
                               alt={img.name}
                               loading="eager"
                               decoding="async"
-                              referrerpolicy="no-referrer"
+                              fallback={<span class="msg-att-name">{img.name}</span>}
                             />
                           </Show>
                         </button>

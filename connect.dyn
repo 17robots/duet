@@ -37,6 +37,8 @@ fn is_safe_http_url(url: str) bool {
 }
 
 const MaxPairRateLimitBuckets: usize = 64
+const MaxPairRateLimitPerIpPerMin: i64 = 10
+const MaxPairRateLimitGlobalPerMin: i64 = 40
 
 struct PairRateLimitBucket {
   active: bool,
@@ -48,6 +50,8 @@ struct PairRateLimitBucket {
 
 nocopy struct PairRateLimitState {
   lock: sync.Mutex,
+  global_window_start_ms: i64,
+  global_fail_count: i64,
   buckets: [MaxPairRateLimitBuckets]PairRateLimitBucket,
 }
 
@@ -69,6 +73,14 @@ fn pair_claim_rate_limited(peer_ip: str) bool {
   now := unix_ms()
   sync.lock(&g_pair_rl.lock)
   defer sync.unlock(&g_pair_rl.lock)
+  if g_pair_rl.global_window_start_ms > 0 {
+    if now - g_pair_rl.global_window_start_ms > 60_000 {
+      g_pair_rl.global_window_start_ms = 0
+      g_pair_rl.global_fail_count = 0
+    } else if g_pair_rl.global_fail_count >= MaxPairRateLimitGlobalPerMin {
+      return true
+    }
+  }
   for i in 0..MaxPairRateLimitBuckets {
     b := &g_pair_rl.buckets[i]
     if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
@@ -77,7 +89,7 @@ fn pair_claim_rate_limited(peer_ip: str) bool {
         b.fail_count = 0
         return false
       }
-      return b.fail_count >= 10
+      return b.fail_count >= MaxPairRateLimitPerIpPerMin
     }
   }
   return false
@@ -88,9 +100,16 @@ fn pair_claim_record_failure(peer_ip: str) {
   now := unix_ms()
   sync.lock(&g_pair_rl.lock)
   defer sync.unlock(&g_pair_rl.lock)
-  slot_idx: isize = -1
-  oldest_idx: usize = 0
-  oldest_ts: i64 = now
+  if g_pair_rl.global_window_start_ms == 0 || now - g_pair_rl.global_window_start_ms > 60_000 {
+    g_pair_rl.global_window_start_ms = now
+    g_pair_rl.global_fail_count = 1
+  } else {
+    g_pair_rl.global_fail_count += 1
+  }
+  free_idx: isize = -1
+  expired_idx: isize = -1
+  evict_non_limited_idx: isize = -1
+  evict_non_limited_ts: i64 = now + 1
   for i in 0..MaxPairRateLimitBuckets {
     b := &g_pair_rl.buckets[i]
     if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
@@ -102,18 +121,23 @@ fn pair_claim_record_failure(peer_ip: str) {
       }
       return
     }
-    if !b.active && slot_idx < 0 {
-      slot_idx = #cast(isize, i)
-    } else if b.active && now - b.window_start_ms > 60_000 && slot_idx < 0 {
-      slot_idx = #cast(isize, i)
-    }
-    if b.active && b.window_start_ms < oldest_ts {
-      oldest_ts = b.window_start_ms
-      oldest_idx = i
+    if !b.active {
+      if free_idx < 0 { free_idx = #cast(isize, i) }
+    } else if now - b.window_start_ms > 60_000 {
+      if expired_idx < 0 { expired_idx = #cast(isize, i) }
+    } else if b.fail_count < MaxPairRateLimitPerIpPerMin && b.window_start_ms < evict_non_limited_ts {
+      evict_non_limited_ts = b.window_start_ms
+      evict_non_limited_idx = #cast(isize, i)
     }
   }
-  target := if slot_idx >= 0 { #cast(usize, slot_idx) } else { oldest_idx }
-  b := &g_pair_rl.buckets[target]
+  target: isize = free_idx
+  if target < 0 { target = expired_idx }
+  if target < 0 { target = evict_non_limited_idx }
+  if target < 0 {
+    // All buckets are actively rate-limited (global ceiling already active); never evict an active ban.
+    return
+  }
+  b := &g_pair_rl.buckets[#cast(usize, target)]
   b.active = true
   b.ip_len = copy_fixed(b.ip[..], key)
   b.window_start_ms = now
@@ -165,35 +189,23 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
   return PeerInfo{ is_loopback: false, ip: "unknown" }
 }
 
-fn read_random_bytes(dest: []u8) {
-  f := fs.open("/dev/urandom") catch {
-    // Fallback entropy if /dev/urandom is somehow unavailable
-    seed: u64 = #cast(u64, time.monotonic_ns()) ^ #cast(u64, unix_ms())
-    for i in 0..dest.len {
-      seed = seed * 6364136223846793005 + 1442695040888963407
-      dest[i] = (seed >> 33) & 0xff
-    }
-    return
-  }
+fn read_random_bytes(dest: []u8) bool {
+  if dest.len == 0 { return true }
+  f := fs.open("/dev/urandom") catch { return false }
   defer fs.close(&f)
   got: usize = 0
   for got < dest.len {
-    n := fs.read(&f, dest[got..]) catch { break }
-    if n == 0 { break }
+    n := fs.read(&f, dest[got..]) catch { return false }
+    if n == 0 { return false }
     got += n
   }
-  if got < dest.len {
-    seed: u64 = #cast(u64, time.monotonic_ns()) ^ #cast(u64, unix_ms())
-    for i in got..dest.len {
-      seed = seed * 6364136223846793005 + 1442695040888963407
-      dest[i] = (seed >> 33) & 0xff
-    }
-  }
+  return got == dest.len
 }
 
 fn generate_random_hex(num_bytes: usize) str in region {
+  if num_bytes == 0 { return "" }
   raw := #alloc([]u8, num_bytes)
-  read_random_bytes(raw)
+  if !read_random_bytes(raw) { return "" }
   hex_chars := "0123456789abcdef"
   out := #alloc([]u8, num_bytes * 2)
   for i in 0..num_bytes {
@@ -208,7 +220,7 @@ fn generate_random_hex(num_bytes: usize) str in region {
 fn generate_pairing_code() str in region {
   alphabet := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
   raw: [8]u8
-  read_random_bytes(raw[..])
+  if !read_random_bytes(raw[..]) { return "" }
   out := #alloc([]u8, 9)
   for i in 0..4 {
     out[i] = alphabet[#cast(usize, raw[i]) % alphabet.len]
@@ -447,6 +459,7 @@ fn generate_new_pairing(eng: *Engine, port: u16) ActivePairingCode in region {
   }
   urls := build_connect_urls(&net_info, port, public_url)
   code := generate_pairing_code()
+  if code.len == 0 { return ActivePairingCode{} }
   exp := create_pairing_code_db(eng, code, 10 * 60 * 1000)
   return build_active_pairing(net_info.host_name, urls, code, exp)
 }
@@ -467,8 +480,12 @@ fn claim_pairing(
   platform := strings.trim(req.platform)
   if platform.len == 0 { platform = "mobile" }
 
-  dev_id := strings.format("dev-{}", generate_random_hex(8))
+  dev_hex := generate_random_hex(8)
   token := generate_random_hex(32)
+  if dev_hex.len == 0 || token.len == 0 {
+    return ClaimPairingResponse{ ok: false, error: "System cryptographic RNG unavailable" }
+  }
+  dev_id := strings.format("dev-{}", dev_hex)
   if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
     pair_claim_record_failure(peer_ip)
     return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
@@ -515,17 +532,27 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
     curl := process.find_executable("curl") catch ""
     if curl.len == 0 { return }
     payload := #clone(slot.payload.json)
-    argv: [11]str = [
+    _ = ensure_private_tmp_dir()
+    rand_tag := generate_random_hex(8)
+    if rand_tag.len == 0 { return }
+    body_tmp := strings.format(".duet/tmp/push-{}-{}.json", next_unique_seq(), rand_tag)
+    if !write_private_text(body_tmp, payload) { return }
+    defer { _ = fs.remove(body_tmp) catch {} }
+    argv: [15]str = [
       curl,
       "-sS",
+      "-g",
+      "--proto",
+      "=https",
       "--max-time",
       "6",
       "-X",
       "POST",
       "-H",
       "Content-Type: application/json",
-      "-d",
-      payload,
+      "--data-binary",
+      strings.format("@{}", body_tmp),
+      "--",
       "https://exp.host/--/api/v2/push/send",
     ]
     _ = run_lab_cmd(curl, argv[..], ".") catch { return }
@@ -716,8 +743,8 @@ fn pair_remote_duet_host(
   if url.len == 0 || code.len == 0 {
     return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
   }
-  if !is_safe_http_url(url) {
-    return PairRemoteHostResponse{ ok: false, error: "Remote URL must start with http:// or https://" }
+  if !is_safe_probe_endpoint_url(url) {
+    return PairRemoteHostResponse{ ok: false, error: "Remote URL must be a valid http:// or https:// host (non-metadata)" }
   }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" } }
@@ -728,10 +755,22 @@ fn pair_remote_duet_host(
     platform: "desktop",
   }) catch ""
 
+  _ = ensure_private_tmp_dir()
+  body_rand := generate_random_hex(8)
+  if body_rand.len == 0 {
+    return PairRemoteHostResponse{ ok: false, error: "System cryptographic RNG unavailable" }
+  }
+  body_tmp := strings.format(".duet/tmp/pair-{}-{}.json", next_unique_seq(), body_rand)
+  if !write_private_text(body_tmp, claim_body) {
+    return PairRemoteHostResponse{ ok: false, error: "Failed writing private pairing request" }
+  }
+  defer { _ = fs.remove(body_tmp) catch {} }
+
   endpoint := strings.format("{}/api/connect/claim", url)
-  argv: [14]str = [
+  argv: [15]str = [
     curl,
     "-sS",
+    "-g",
     "--proto",
     "=http,https",
     "--max-time",
@@ -740,8 +779,8 @@ fn pair_remote_duet_host(
     "POST",
     "-H",
     "Content-Type: application/json",
-    "-d",
-    claim_body,
+    "--data-binary",
+    strings.format("@{}", body_tmp),
     "--",
     endpoint,
   ]
@@ -801,8 +840,8 @@ fn launch_on_remote_host(
   if tok.len == 0 || url.len == 0 {
     return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
   }
-  if !is_safe_http_url(url) {
-    return RemoteLaunchResponse{ ok: false, error: "Invalid linked host URL" }
+  if !is_safe_probe_endpoint_url(url) {
+    return RemoteLaunchResponse{ ok: false, error: "Invalid or blocked linked host URL" }
   }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" } }
@@ -828,9 +867,20 @@ fn launch_on_remote_host(
     return RemoteLaunchResponse{ ok: false, error: "Failed preparing secure request config" }
   }
   defer fs.remove(cfg_path) catch {}
-  argv: [14]str = [
+  _ = ensure_private_tmp_dir()
+  body_rand := generate_random_hex(8)
+  if body_rand.len == 0 {
+    return RemoteLaunchResponse{ ok: false, error: "System cryptographic RNG unavailable" }
+  }
+  body_tmp := strings.format(".duet/tmp/launch-{}-{}.json", next_unique_seq(), body_rand)
+  if !write_private_text(body_tmp, body) {
+    return RemoteLaunchResponse{ ok: false, error: "Failed preparing private request body" }
+  }
+  defer fs.remove(body_tmp) catch {}
+  argv: [15]str = [
     curl,
     "-sS",
+    "-g",
     "--proto",
     "=http,https",
     "--max-time",
@@ -839,8 +889,8 @@ fn launch_on_remote_host(
     "POST",
     "-K",
     cfg_path,
-    "-d",
-    body,
+    "--data-binary",
+    strings.format("@{}", body_tmp),
     "--",
     endpoint,
   ]

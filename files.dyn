@@ -151,6 +151,28 @@ fn canonical_parent_path(path: str) str in region {
   return canonical_parent_path_depth(path, 0)
 }
 
+fn has_forbidden_duet_segment(canon: str) bool {
+  if !strings.contains(canon, "/.duet/") && !strings.ends_with(canon, "/.duet") {
+    return false
+  }
+  idx := strings.find(canon, "/.duet") catch { return true }
+  rest := canon[idx..]
+  // Only allow isolated worktree subdirectories under `/.duet/worktrees/<id>(/...)`,
+  // and NEVER allow a nested `/.duet` segment inside a worktree.
+  if strings.starts_with(rest, "/.duet/worktrees/") && rest.len > 17 {
+    after_wt := rest[17..]
+    if after_wt == ".duet" ||
+      strings.starts_with(after_wt, ".duet/") ||
+      strings.contains(after_wt, "/.duet/") ||
+      strings.ends_with(after_wt, "/.duet")
+    {
+      return true
+    }
+    return false
+  }
+  return true
+}
+
 fn is_forbidden_system_dir(canon: str) bool in region {
   if canon.len == 0 || canon == "/" { return true }
   if canon == "/etc" || strings.starts_with(canon, "/etc/") ||
@@ -162,11 +184,8 @@ fn is_forbidden_system_dir(canon: str) bool in region {
   {
     return true
   }
-  if strings.contains(canon, "/.duet/") || strings.ends_with(canon, "/.duet") {
-    // Allow isolated worktrees under /.duet/worktrees/ only, never .duet/secrets or .duet root
-    if !strings.contains(canon, "/.duet/worktrees/") {
-      return true
-    }
+  if has_forbidden_duet_segment(canon) {
+    return true
   }
   home := strings.trim(process.environment_or("HOME", ""))
   if home.len > 0 {
@@ -232,12 +251,14 @@ fn is_path_within(root: str, target: str) bool in region {
   return is_path_within_canonical(cr, ct)
 }
 
+const MaxWorkspaceDirCacheRoots: usize = 256
+
 struct WorkspaceDirCache {
   lock: sync.Mutex,
   updated_ms: i64,
   count: usize,
-  roots: [128][512]u8,
-  lens: [128]usize,
+  roots: [MaxWorkspaceDirCacheRoots][512]u8,
+  lens: [MaxWorkspaceDirCacheRoots]usize,
 }
 
 g_ws_cache: WorkspaceDirCache
@@ -245,6 +266,7 @@ g_ws_cache: WorkspaceDirCache
 fn invalidate_workspace_dir_cache() {
   sync.lock(&g_ws_cache.lock)
   g_ws_cache.updated_ms = 0
+  g_ws_cache.count = 0
   sync.unlock(&g_ws_cache.lock)
 }
 
@@ -311,14 +333,33 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
 
   if eng == nil { return false }
 
-  // Rebuild cache from DB (deduplicating raw paths BEFORE calling canonical_path)
-  raw_seen: [256]str
+  // Rebuild cache from DB (deduplicating raw paths BEFORE calling canonical_path).
+  // Prioritize explicitly registered workspace_dirs_json and workspace summaries BEFORE historical runs
+  // so registered workspaces are never evicted by older run history.
+  raw_seen: [512]str
   raw_cnt: usize = 0
-  roots_tmp: [128]str
+  roots_tmp: [MaxWorkspaceDirCacheRoots]str
   rcnt: usize = 0
+  st := get_sync_state_db(eng)
+  if st.workspace_dirs_json.len > 2 {
+    root := json.parse(st.workspace_dirs_json) catch nil
+    if root != nil && json.is_object(root) {
+      cur := root.first
+      for cur != nil && rcnt < MaxWorkspaceDirCacheRoots {
+        if cur.kind == .String && push_unique_raw_path(raw_seen[..], &raw_cnt, cur.text) {
+          wc := canonical_path(cur.text)
+          if wc.len > 0 && !is_forbidden_system_dir(wc) {
+            roots_tmp[rcnt] = wc
+            rcnt += 1
+          }
+        }
+        cur = cur.next
+      }
+    }
+  }
   ws_list := list_workspace_summaries_db(eng)
   for w in ws_list {
-    if rcnt < 128 && push_unique_raw_path(raw_seen[..], &raw_cnt, w.cwd) {
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, w.cwd) {
       wc := canonical_path(w.cwd)
       if wc.len > 0 && !is_forbidden_system_dir(wc) {
         roots_tmp[rcnt] = wc
@@ -328,35 +369,18 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
   }
   runs := list_runs(eng, 200)
   for r in runs {
-    if rcnt < 128 && push_unique_raw_path(raw_seen[..], &raw_cnt, r.worktree_path) {
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.worktree_path) {
       wc := canonical_path(r.worktree_path)
       if wc.len > 0 && !is_forbidden_system_dir(wc) {
         roots_tmp[rcnt] = wc
         rcnt += 1
       }
     }
-    if rcnt < 128 && push_unique_raw_path(raw_seen[..], &raw_cnt, r.cwd) {
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.cwd) {
       wc := canonical_path(r.cwd)
       if wc.len > 0 && !is_forbidden_system_dir(wc) {
         roots_tmp[rcnt] = wc
         rcnt += 1
-      }
-    }
-  }
-  st := get_sync_state_db(eng)
-  if st.workspace_dirs_json.len > 2 {
-    root := json.parse(st.workspace_dirs_json) catch nil
-    if root != nil && json.is_object(root) {
-      cur := root.first
-      for cur != nil && rcnt < 128 {
-        if cur.kind == .String && push_unique_raw_path(raw_seen[..], &raw_cnt, cur.text) {
-          wc := canonical_path(cur.text)
-          if wc.len > 0 && !is_forbidden_system_dir(wc) {
-            roots_tmp[rcnt] = wc
-            rcnt += 1
-          }
-        }
-        cur = cur.next
       }
     }
   }
@@ -369,7 +393,7 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
     if is_path_within_canonical(wc, canon_cand) {
       matched = true
     }
-    if g_ws_cache.count < 128 && wc.len <= 512 {
+    if g_ws_cache.count < MaxWorkspaceDirCacheRoots && wc.len <= 512 {
       dup := false
       for j in 0..g_ws_cache.count {
         if strings.from_bytes(g_ws_cache.roots[j][..g_ws_cache.lens[j]]) == wc {
@@ -851,6 +875,106 @@ fn is_safe_github_repo_slug(repo: str) bool {
   return slash_count == 1 && slash_idx > 0 && slash_idx + 1 < repo.len && !strings.contains(repo, "..")
 }
 
+fn is_obfuscated_ip_host(host: str) bool {
+  if host.len == 0 { return false }
+  if is_digits_only(host) { return true }
+  if strings.starts_with(host, "0x") || strings.starts_with(host, "0.") ||
+    strings.starts_with(host, "0177.") || strings.starts_with(host, "0251.")
+  {
+    return true
+  }
+  // Inspect dotted numeric hosts for octal/hex octets (e.g. 0177.0.0.1, 127.0.0.01, 0x7f.1) or short IPv4 (e.g. 127.1)
+  parts: usize = 0
+  all_num_or_hex := true
+  has_obfuscated_octet := false
+  pos: usize = 0
+  for pos < host.len {
+    dot := strings.find_byte(host[pos..], '.') catch (host.len - pos)
+    seg := host[pos..pos + dot]
+    if seg.len == 0 {
+      all_num_or_hex = false
+      break
+    }
+    parts += 1
+    if strings.starts_with(seg, "0x") {
+      if seg.len <= 2 {
+        all_num_or_hex = false
+        break
+      }
+      for j in 2..seg.len {
+        c := seg[j]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+          all_num_or_hex = false
+          break
+        }
+      }
+      if !all_num_or_hex { break }
+      has_obfuscated_octet = true
+    } else {
+      for j in 0..seg.len {
+        c := seg[j]
+        if c < '0' || c > '9' {
+          all_num_or_hex = false
+          break
+        }
+      }
+      if !all_num_or_hex { break }
+      if seg.len > 1 && seg[0] == '0' {
+        has_obfuscated_octet = true
+      }
+    }
+    if pos + dot >= host.len { break }
+    pos += dot + 1
+  }
+  if all_num_or_hex && parts > 0 {
+    if has_obfuscated_octet || parts < 4 {
+      return true
+    }
+  }
+  return false
+}
+
+fn is_ipv6_mapped_or_special_host(host: str) bool {
+  if !strings.contains(host, ":") { return false }
+  if host == "::" || host == "::1" { return true }
+  if strings.starts_with(host, "fe80:") || host == "fd00:ec2::254" { return true }
+  // Block all IPv4-mapped IPv6 addresses (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6 literals
+  if strings.contains(host, ":ffff:") || strings.starts_with(host, "::ffff:") || strings.contains(host, ".") {
+    return true
+  }
+  // Block expanded IPv6 loopback/unspecified (e.g. 0:0:0:0:0:0:0:1, 0000::1, ::0:1, ::0)
+  only_zero_colon := true
+  ends_one := false
+  last_colon: usize = 0
+  for i in 0..host.len {
+    c := host[i]
+    if c == ':' { last_colon = i }
+    else if c != '0' { only_zero_colon = false }
+  }
+  if only_zero_colon { return true }
+  if last_colon + 1 < host.len {
+    prefix_zero := true
+    for i in 0..last_colon {
+      c := host[i]
+      if c != '0' && c != ':' {
+        prefix_zero = false
+        break
+      }
+    }
+    if prefix_zero {
+      tail := host[(last_colon + 1)..]
+      // tail is "1", "01", "001", "0001"
+      tail_is_one := tail.len > 0 && tail[tail.len - 1] == '1'
+      for j in 0..(tail.len - 1) {
+        if tail[j] != '0' { tail_is_one = false }
+      }
+      if tail_is_one { ends_one = true }
+    }
+  }
+  if ends_one { return true }
+  return false
+}
+
 fn is_safe_external_tracker_url(raw_url: str) bool in region {
   u := strings.trim(raw_url)
   if !is_safe_http_url(u) { return false }
@@ -879,23 +1003,18 @@ fn is_safe_external_tracker_url(raw_url: str) bool in region {
     host = host[..(host.len - 1)]
   }
   if host.len == 0 { return false }
-  if host == "localhost" || host == "0.0.0.0" || host == "0" || host == "::1" || host == "::" ||
+  if host == "localhost" || strings.ends_with(host, ".localhost") ||
+    host == "0.0.0.0" || host == "0" || host == "::1" || host == "::" ||
     strings.starts_with(host, "127.") ||
     strings.starts_with(host, "169.254.") ||
     strings.contains(host, "169.254.") ||
-    strings.starts_with(host, "fe80:") ||
     host == "100.100.100.200" ||
-    host == "fd00:ec2::254" ||
-    host == "::ffff:a9fe:a9fe" ||
-    host == "::ffff:7f00:1" ||
-    host == "::ffff:127.0.0.1" ||
     host == "metadata.google.internal" ||
     strings.ends_with(host, ".metadata.google.internal") ||
     host == "metadata.goog" ||
     strings.ends_with(host, ".metadata.goog") ||
-    is_digits_only(host) ||
-    strings.starts_with(host, "0x") ||
-    strings.starts_with(host, "0251.")
+    is_obfuscated_ip_host(host) ||
+    is_ipv6_mapped_or_special_host(host)
   {
     return false
   }

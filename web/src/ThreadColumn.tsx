@@ -447,19 +447,7 @@ export interface SideChatSummaryItem {
   liveSubagents?: number;
 }
 
-const FIND_HIGHLIGHT_STYLE_ID = "duet-find-highlight-style";
 let activeFindOwner: symbol | null = null;
-
-function ensureFindHighlightStyles(): void {
-  if (typeof document === "undefined") return;
-  if (document.getElementById(FIND_HIGHLIGHT_STYLE_ID)) return;
-  const style = document.createElement("style");
-  style.id = FIND_HIGHLIGHT_STYLE_ID;
-  style.textContent =
-    "::highlight(duet-find){background-color:rgba(250,204,21,0.32);color:inherit;}" +
-    "::highlight(duet-find-active){background-color:rgba(250,204,21,0.72);color:#111;}";
-  document.head?.appendChild(style);
-}
 
 export interface ThreadPaneProps {
   detail: RunDetailResponse;
@@ -607,6 +595,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerEffort, setComposerEffort] = createSignal(props.detail.run.effort || "");
   const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
 
+  let loadedDraftRunId = props.detail.run.id;
   let draftSaveTimer: number | null = null;
   let pendingDraftKey = "";
   let pendingDraftVal = "";
@@ -629,8 +618,11 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   // Debounce unsent per-thread draft persistence (~350ms) & clear optimistic bubble once server step arrives
   createEffect(
-    () => [draftStorageKey(), composerText()] as const,
-    ([key, txt]) => {
+    () => [props.detail.run.id, composerText()] as const,
+    ([runId, txt]) => {
+      // Ignore stale composerText() during a run.id transition until the switch effect loads runId's draft.
+      if (runId !== loadedDraftRunId) return;
+      const key = draftKeyFor(runId);
       if (pendingDraftKey && pendingDraftKey !== key) {
         flushPendingDraft();
       }
@@ -727,6 +719,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     (id, prev) => {
       if (prev && id !== prev) {
         flushPendingDraft();
+        loadedDraftRunId = id;
         setComposerTags([]);
         setOptimisticMsg(null);
         setReplyingTo(null);
@@ -879,7 +872,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         current = walker.nextNode();
       }
       if (ranges.length > 0) {
-        ensureFindHighlightStyles();
         const highlights = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
         highlights.set("duet-find", new Highlight(...ranges));
         activeFindOwner = findOwnerToken;
@@ -938,7 +930,6 @@ export function ThreadPane(props: ThreadPaneProps) {
       "highlights" in CSS &&
       typeof Highlight !== "undefined"
     ) {
-      ensureFindHighlightStyles();
       const highlights = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
       highlights.set("duet-find-active", new Highlight(target));
       activeFindOwner = findOwnerToken;

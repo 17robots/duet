@@ -421,6 +421,9 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         throw new Error(res.error || "Render failed");
       }
       const imgRes = await fetchAuthorized(res.screenshot_url);
+      if (!imgRes.ok) {
+        throw new Error(`Screenshot fetch failed (HTTP ${imgRes.status})`);
+      }
       const blob = await imgRes.blob();
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);

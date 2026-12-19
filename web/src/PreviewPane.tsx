@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import {
   api,
   fetchAuthorizedBlobUrl,
-  isRemoteApiTarget,
+  needsAuthorizedFetch,
   resolveAssetUrl,
   stripAuthTokenFromUrl,
 } from "./api";
@@ -214,19 +214,33 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [agentBusy, setAgentBusy] = createSignal(false);
   const [agentShotUrl, setAgentShotUrl] = createSignal("");
   const [agentShotDisplayUrl, setAgentShotDisplayUrl] = createSignal("");
+  let agentShotRevoke: (() => void) | null = null;
+  const swapAgentShotUrl = (nextUrl: string, nextRevoke: (() => void) | null) => {
+    const prevRevoke = agentShotRevoke;
+    agentShotRevoke = nextRevoke;
+    setAgentShotDisplayUrl(nextUrl);
+    if (prevRevoke && prevRevoke !== nextRevoke) {
+      queueMicrotask(prevRevoke);
+    }
+  };
+  onCleanup(() => {
+    if (agentShotRevoke) {
+      agentShotRevoke();
+      agentShotRevoke = null;
+    }
+  });
   createEffect(
     () => agentShotUrl(),
     (raw) => {
       if (!raw) {
-        setAgentShotDisplayUrl("");
+        swapAgentShotUrl("", null);
         return;
       }
-      if (!isRemoteApiTarget() || /^(?:https?:|blob:|data:)/i.test(raw)) {
-        setAgentShotDisplayUrl(resolveAssetUrl(raw));
+      if (!needsAuthorizedFetch(raw)) {
+        swapAgentShotUrl(resolveAssetUrl(raw), null);
         return;
       }
       let cancelled = false;
-      let revoke: (() => void) | null = null;
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       void fetchAuthorizedBlobUrl(raw, { signal: ctrl?.signal })
         .then((res) => {
@@ -234,19 +248,14 @@ export function PreviewPane(props: PreviewPaneProps) {
             res.revoke();
             return;
           }
-          revoke = res.revoke;
-          setAgentShotDisplayUrl(res.url);
+          swapAgentShotUrl(res.url, res.revoke);
         })
         .catch(() => {
-          if (!cancelled) setAgentShotDisplayUrl("");
+          if (!cancelled) swapAgentShotUrl("", null);
         });
       return () => {
         cancelled = true;
         ctrl?.abort();
-        if (revoke) {
-          revoke();
-          revoke = null;
-        }
       };
     },
   );
@@ -1579,14 +1588,23 @@ export function PreviewPane(props: PreviewPaneProps) {
                 }
               >
                 <div class={`browser-img-wrap ${inspectMode() ? "inspect-active" : ""}`}>
-                  <img
-                    ref={agentImgRef}
-                    class="shared-browser-img"
-                    src={agentShotDisplayUrl() || resolveAssetUrl(agentShotUrl())}
-                    alt={agentTitle() || "Shared Browser"}
-                    referrerpolicy="no-referrer"
-                    onClick={(e) => void handleInspectClick(e)}
-                  />
+                  <Show
+                    when={
+                      agentShotDisplayUrl() ||
+                      (!needsAuthorizedFetch(agentShotUrl()) ? resolveAssetUrl(agentShotUrl()) : "")
+                    }
+                  >
+                    {(src) => (
+                      <img
+                        ref={agentImgRef}
+                        class="shared-browser-img"
+                        src={src()}
+                        alt={agentTitle() || "Shared Browser"}
+                        referrerpolicy="no-referrer"
+                        onClick={(e) => void handleInspectClick(e)}
+                      />
+                    )}
+                  </Show>
                   <Show when={inspectedEl()}>
                     {(el) => (
                       <div

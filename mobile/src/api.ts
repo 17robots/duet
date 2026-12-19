@@ -1188,6 +1188,7 @@ export function subscribeTerminalStream(
     };
 
     req.onprogress = () => {
+      if (xhr !== req) return;
       if (!closed && !exited) flush();
     };
     req.onreadystatechange = () => {
@@ -1487,6 +1488,7 @@ export function subscribeDuetStream(
     };
 
     req.onprogress = () => {
+      if (xhr !== req) return;
       if (!closed) flushFrames();
     };
     req.onreadystatechange = () => {

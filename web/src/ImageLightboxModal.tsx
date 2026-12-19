@@ -1,5 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api, fetchAuthorizedBlobUrl, getApiTarget, isRemoteApiTarget, resolveAssetUrl } from "./api";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  getApiTarget,
+  isRemoteApiTarget,
+  needsAuthorizedFetch,
+  resolveAssetUrl,
+} from "./api";
 import { IconDownload, IconEdit } from "./icons";
 import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
 
@@ -185,10 +192,12 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
 
   const [displayUrl, setDisplayUrl] = createSignal("");
   let activeBlobRevoke: (() => void) | null = null;
+  let activeBlobShared = false;
   const revokeActiveBlob = () => {
     if (activeBlobRevoke) {
       activeBlobRevoke();
       activeBlobRevoke = null;
+      activeBlobShared = false;
     }
   };
   onCleanup(revokeActiveBlob);
@@ -221,6 +230,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
             return;
           }
           activeBlobRevoke = res.revoke;
+          activeBlobShared = false;
           setDisplayUrl(res.url);
         })
         .catch(() => {
@@ -558,6 +568,29 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
             title="Open in system image viewer"
             onClick={() => {
               const url = currentUrl();
+              if (needsAuthorizedFetch(url)) {
+                const cur = displayUrl();
+                if (cur && cur.startsWith("blob:")) {
+                  const prevRevoke = activeBlobRevoke;
+                  if (prevRevoke && !activeBlobShared) {
+                    activeBlobShared = true;
+                    activeBlobRevoke = () => {
+                      window.setTimeout(prevRevoke, 60_000);
+                    };
+                  }
+                  window.open(cur, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                void fetchAuthorizedBlobUrl(url)
+                  .then((res) => {
+                    window.open(res.url, "_blank", "noopener,noreferrer");
+                    window.setTimeout(res.revoke, 60_000);
+                  })
+                  .catch((err) =>
+                    props.onError(err instanceof Error ? err.message : "Could not open image externally"),
+                  );
+                return;
+              }
               if (url.startsWith("/api/uploads/")) {
                 void api
                   .uploadOpen(url)

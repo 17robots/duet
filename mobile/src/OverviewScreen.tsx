@@ -101,6 +101,7 @@ export const OverviewScreen = memo(
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingStartRef = useRef<{ x: number; y: number } | null>(null);
   const lastPageYRef = useRef(0);
+  const lastMeasureAtRef = useRef(0);
   const autoScrollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const onMoveRef = useRef(onMoveRunToWorkspace);
   onMoveRef.current = onMoveRunToWorkspace;
@@ -250,6 +251,7 @@ export const OverviewScreen = memo(
 
       // Gentle edge auto-scroll so you can drop onto off-screen workspaces
       stopAutoScroll();
+      lastMeasureAtRef.current = Date.now();
       autoScrollTimerRef.current = setInterval(() => {
         if (!draggingRef.current) return;
         const sr = scrollRectRef.current;
@@ -266,9 +268,21 @@ export const OverviewScreen = memo(
         const maxOff = Math.max(0, scrollContentHRef.current - sr.height);
         const nextOff = Math.max(0, Math.min(maxOff, scrollOffsetRef.current + delta));
         if (nextOff !== scrollOffsetRef.current) {
+          const actualDelta = nextOff - scrollOffsetRef.current;
           scrollOffsetRef.current = nextOff;
           vScrollRef.current?.scrollToOffset({ offset: nextOff, animated: false });
-          measureDropTargets();
+          // Shift cached row rects immediately and throttle native measureInWindow calls to ~120ms
+          for (const ws of workspacesRef.current) {
+            const rect = wsRectsRef.current[ws];
+            if (rect) {
+              rect.y -= actualDelta;
+            }
+          }
+          const now = Date.now();
+          if (now - lastMeasureAtRef.current >= 120) {
+            lastMeasureAtRef.current = now;
+            measureDropTargets();
+          }
           const hit = hitTestWorkspace(y);
           if (hit !== hoverWsRef.current) {
             hoverWsRef.current = hit;
@@ -766,7 +780,15 @@ export const OverviewScreen = memo(
       prev.runs === next.runs &&
       prev.workspaces === next.workspaces &&
       prev.activeRunId === next.activeRunId &&
-      prev.refreshing === next.refreshing
+      prev.refreshing === next.refreshing &&
+      prev.onRefresh === next.onRefresh &&
+      prev.onSelectRun === next.onSelectRun &&
+      prev.onNewInWorkspace === next.onNewInWorkspace &&
+      prev.onOpenToolForWorkspace === next.onOpenToolForWorkspace &&
+      prev.onMoveRunToWorkspace === next.onMoveRunToWorkspace &&
+      prev.onClose === next.onClose &&
+      prev.onPinchOutProgress === next.onPinchOutProgress &&
+      prev.onPinchOutEnd === next.onPinchOutEnd
     );
   },
 );

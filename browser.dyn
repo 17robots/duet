@@ -27,7 +27,7 @@ fn find_browser_script() str in region {
   return "scripts/duet-browser.mjs"
 }
 
-fn run_browser_script(extra_args: []str) str in region {
+fn run_browser_script(extra_args: []str, duet_port: u16) str in region {
   rt := find_js_runtime()
   if rt.len == 0 { return `{"ok":false,"error":"Neither bun nor node found on PATH"}` }
   script := find_browser_script()
@@ -44,7 +44,19 @@ fn run_browser_script(extra_args: []str) str in region {
       argc += 1
     }
   }
-  res := run_lab_cmd(rt, argv_buf[..argc], ".") catch {
+  eff_port: u16 = if duet_port > 0 { duet_port } else { 4321 }
+  base_env := inherit_environment()
+  env := #alloc([]str, base_env.len + 1)
+  ec: usize = 0
+  for e in base_env {
+    if !strings.starts_with(e, "DUET_PORT=") {
+      env[ec] = e
+      ec += 1
+    }
+  }
+  env[ec] = strings.format("DUET_PORT={}", eff_port)
+  ec += 1
+  res := run_lab_cmd_with_env(rt, argv_buf[..argc], ".", env[..ec], 512 * KiB, 12) catch {
     return `{"ok":false,"error":"Failed executing browser bridge script"}`
   }
   out := strings.trim(res.output)
@@ -107,7 +119,9 @@ fn run_html_preview(eng: *Engine, req: *const HtmlPreviewRequest) HtmlPreviewRes
     "--appearance",
     app_mode,
   ]
-  raw := run_browser_script(args[..])
+  duet_port: u16 = 4321
+  if eng != nil { duet_port = eng_port(eng) }
+  raw := run_browser_script(args[..], duet_port)
   root := json.parse(raw) catch {
     return HtmlPreviewResponse{ ok: false, error: raw }
   }
@@ -190,25 +204,25 @@ fn is_safe_browser_nav_url(raw_url: str, duet_port: u16) bool in region {
       port_str = auth[(cidx + 1)..]
     }
   }
+  for host.len > 0 && host[host.len - 1] == '.' {
+    host = host[..(host.len - 1)]
+  }
   if host.len == 0 { return false }
-  // Block cloud metadata & link-local addresses
+  // Block cloud metadata, link-local, *.localhost, obfuscated IPs (octal/decimal/hex/short),
+  // and IPv4-mapped/special IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:7f00:1, ::ffff:0:0/96).
   if strings.starts_with(host, "169.254.") ||
-    strings.starts_with(host, "fe80:") ||
     strings.contains(host, "169.254.") ||
     host == "100.100.100.200" ||
-    host == "fd00:ec2::254" ||
-    host == "::ffff:a9fe:a9fe" ||
-    host == "0:0:0:0:0:ffff:a9fe:a9fe" ||
     host == "metadata.google.internal" ||
     strings.ends_with(host, ".metadata.google.internal") ||
     host == "metadata.goog" ||
     strings.ends_with(host, ".metadata.goog") ||
+    strings.ends_with(host, ".localhost") ||
     host == "0.0.0.0" ||
     host == "0" ||
     host == "::" ||
-    is_digits_only(host) ||
-    strings.starts_with(host, "0x") ||
-    strings.starts_with(host, "0251.")
+    is_obfuscated_ip_host(host) ||
+    (host != "::1" && is_ipv6_mapped_or_special_host(host))
   {
     return false
   }
@@ -340,7 +354,7 @@ fn run_browser_command(eng: *Engine, req: *const BrowserCommandRequest) BrowserC
     _ => {}
   }
 
-  raw := run_browser_script(argv[..argc])
+  raw := run_browser_script(argv[..argc], duet_port)
   root := json.parse(raw) catch {
     return BrowserCommandResponse{ ok: false, error: raw }
   }

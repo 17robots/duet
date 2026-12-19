@@ -1410,6 +1410,7 @@ struct RelayPollResponse {
   path: str,
   content_type: str,
   auth_header: str,
+  guest_token: str,
   body_b64: str,
 }
 

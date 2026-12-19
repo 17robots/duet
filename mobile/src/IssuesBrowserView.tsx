@@ -305,7 +305,7 @@ export function IssuesBrowserView({
   }
 
   return (
-    <View style={{ gap: 9 }}>
+    <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.inlineRow}>
         <TextInput
           style={[
@@ -366,12 +366,12 @@ export function IssuesBrowserView({
           })}
         </View>
       )}
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  body: { paddingBottom: 28, gap: 9 },
+  body: { padding: 14, paddingBottom: 28, gap: 9 },
   topRow: { flexDirection: "row", alignItems: "center", gap: 7 },
   title: { fontSize: 15, fontWeight: "700" },
   mono: { fontSize: 12, fontWeight: "700", fontFamily: "monospace" },

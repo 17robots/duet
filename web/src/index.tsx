@@ -6,16 +6,30 @@ import "./styles.css";
 const GuestThreadPage = lazy(() => import("./GuestView"), { export: "GuestThreadPage" });
 const App = lazy(() => import("./App"), { export: "App" });
 
+const GUEST_TOKEN_SESSION_KEY = "duet.guest.token";
+
 const initialGuestToken = (() => {
   try {
     const hashRaw = (window.location.hash || "").replace(/^#/, "");
     const hashTok = (new URLSearchParams(hashRaw).get("guest") || "").trim();
     const searchTok = (new URLSearchParams(window.location.search).get("guest") || "").trim();
     const tok = hashTok || searchTok;
-    if (tok && typeof window.history?.replaceState === "function") {
-      window.history.replaceState(null, "", "/");
+    if (tok) {
+      try {
+        sessionStorage.setItem(GUEST_TOKEN_SESSION_KEY, tok);
+      } catch {
+        /* ignore sessionStorage errors */
+      }
+      if (typeof window.history?.replaceState === "function") {
+        window.history.replaceState(null, "", window.location.pathname || "/");
+      }
+      return tok;
     }
-    return tok;
+    try {
+      return (sessionStorage.getItem(GUEST_TOKEN_SESSION_KEY) || "").trim();
+    } catch {
+      return "";
+    }
   } catch {
     return "";
   }

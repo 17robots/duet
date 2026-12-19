@@ -157,7 +157,7 @@ export function stripAuthTokenFromUrl(rawUrl: string): string {
   const s = (rawUrl || "").trim();
   if (!s) return "";
   if (!/[?&#]token=/i.test(s)) return s;
-  const isRelative = s.startsWith("/") && !s.startsWith("//");
+  const isRelative = s.startsWith("/") && !/^\/[\\/]/.test(s);
   try {
     const base = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1";
     const parsed = new URL(s, base);
@@ -191,48 +191,19 @@ export function stripAuthTokenFromUrl(rawUrl: string): string {
 }
 
 export function resolveAssetUrl(rawUrl: string): string {
-  if (!activeApiTarget || !rawUrl || /^(?:https?:|data:|blob:|\/\/)/i.test(rawUrl)) return rawUrl;
+  if (!activeApiTarget || !rawUrl || /^(?:https?:|data:|blob:|\/[\\/])/i.test(rawUrl)) return rawUrl;
   const p = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`;
   return `${activeApiTarget.url}${p}`;
 }
 
-export async function fetchAuthenticatedBlobUrl(
-  rawUrl: string,
-  contentTypeOrSignal?: string | AbortSignal,
-  signalArg?: AbortSignal,
-): Promise<string> {
-  if (!rawUrl) return "";
-  if (/^(?:blob:|data:)/i.test(rawUrl)) return rawUrl;
-  if (rawUrl.startsWith("//")) {
-    throw new Error("Blocked protocol-relative URL");
+export function needsAuthorizedFetch(rawUrl: string): boolean {
+  const s = (rawUrl || "").trim();
+  if (!s || !activeApiTarget || !activeApiTarget.token) return false;
+  if (/^(?:blob:|data:)/i.test(s) || /^\/[\\/]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s)) {
+    return s.startsWith(`${activeApiTarget.url}/`);
   }
-  const contentTypeOverride =
-    typeof contentTypeOrSignal === "string" ? contentTypeOrSignal : undefined;
-  const signal =
-    contentTypeOrSignal instanceof AbortSignal ? contentTypeOrSignal : signalArg;
-  const hasToken = Boolean(activeApiTarget && activeApiTarget.token);
-  const isExternalHttp = /^https?:\/\//i.test(rawUrl);
-  const isActiveTargetUrl = Boolean(
-    activeApiTarget && isExternalHttp && rawUrl.startsWith(`${activeApiTarget.url}/`),
-  );
-  if (!contentTypeOverride && (!hasToken || (isExternalHttp && !isActiveTargetUrl))) {
-    return resolveAssetUrl(rawUrl);
-  }
-  const url = resolveAssetUrl(rawUrl);
-  const headers = !isExternalHttp || isActiveTargetUrl ? getActiveApiHeaders() : undefined;
-  const res = await fetch(url, {
-    headers,
-    signal,
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  const rawBlob = await res.blob();
-  const blob =
-    contentTypeOverride && rawBlob.type !== contentTypeOverride
-      ? new Blob([rawBlob], { type: contentTypeOverride })
-      : rawBlob;
-  return URL.createObjectURL(blob);
+  return s.startsWith("/");
 }
 
 export async function fetchAuthenticatedText(
@@ -246,17 +217,22 @@ export async function fetchAuthenticatedText(
   return await res.text();
 }
 
+export interface EventStreamErrorInfo {
+  managedReconnect: boolean;
+  closed: boolean;
+}
+
 export interface EventStreamHandlers {
   events?: string[];
   onOpen?: () => void;
   onMessage?: (event: string, data: string, id?: string) => void;
-  onError?: (err?: unknown) => void;
+  onError?: (err?: unknown, info?: EventStreamErrorInfo) => void;
 }
 
 export function openEventStream(
   path: string,
   handlers: EventStreamHandlers,
-): { close: () => void } {
+): { close: () => void; managedReconnect: boolean; isClosed: () => boolean } {
   const fullUrl = resolveStreamUrl(path);
   const token = activeApiTarget?.token || "";
 
@@ -278,7 +254,11 @@ export function openEventStream(
       listeners.push([evName, fn]);
     }
     es.onopen = () => handlers.onOpen?.();
-    es.onerror = (err) => handlers.onError?.(err);
+    es.onerror = (err) =>
+      handlers.onError?.(err, {
+        managedReconnect: false,
+        closed: es.readyState === EventSource.CLOSED,
+      });
     return {
       close: () => {
         for (const [evName, fn] of listeners) {
@@ -288,6 +268,8 @@ export function openEventStream(
         es.onerror = null;
         es.close();
       },
+      managedReconnect: false,
+      isClosed: () => es.readyState === EventSource.CLOSED,
     };
   }
 
@@ -378,12 +360,18 @@ export function openEventStream(
         }
       }
       if (!closed) {
-        handlers.onError?.(new Error("SSE stream closed"));
+        handlers.onError?.(new Error("SSE stream closed"), {
+          managedReconnect: true,
+          closed: false,
+        });
         scheduleReconnect();
       }
     } catch (err) {
       if (closed) return;
-      handlers.onError?.(err);
+      handlers.onError?.(err, {
+        managedReconnect: true,
+        closed: false,
+      });
       scheduleReconnect();
     }
   };
@@ -402,15 +390,20 @@ export function openEventStream(
         ctrl = null;
       }
     },
+    managedReconnect: true,
+    isClosed: () => closed,
   };
 }
 
 export async function fetchAuthorized(rawPath: string, init?: RequestInit): Promise<Response> {
+  if (/^\/[\\/]/.test((rawPath || "").trim())) {
+    throw new Error("Blocked protocol-relative URL");
+  }
   const url = resolveAssetUrl(rawPath);
   const headers = new Headers(init?.headers ?? {});
   const isTargetUrl =
     Boolean(activeApiTarget && activeApiTarget.token) &&
-    (!/^(?:https?:|data:|blob:|\/\/)/i.test(rawPath) ||
+    (!/^(?:https?:|data:|blob:|\/[\\/])/i.test(rawPath) ||
       url.startsWith(`${activeApiTarget!.url}/`));
   if (isTargetUrl && activeApiTarget?.token) {
     headers.set("Authorization", `Bearer ${activeApiTarget.token}`);

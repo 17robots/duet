@@ -1,7 +1,14 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import { api, getApiTarget, onApiTargetChange, resolveAssetUrl } from "./api";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  getApiTarget,
+  needsAuthorizedFetch,
+  onApiTargetChange,
+  resolveAssetUrl,
+} from "./api";
 import { safeExternalOpenUrl, safeHttpUrl, safeImageUrl } from "./urlSafety";
 import {
   IconCheck,
@@ -274,7 +281,7 @@ function parseLocalFileHref(rawHref: string): { path: string; line: string } | n
   const href = rawHref.trim();
   if (!href) return null;
   if (/^(?:https?|mailto|tel|data|javascript|blob):/i.test(href)) return null;
-  if (href.startsWith("#") || href.startsWith("//") || href.startsWith("/api/")) return null;
+  if (href.startsWith("#") || /^\/[\\/]/.test(href) || href.startsWith("/api/")) return null;
 
   let decoded = href;
   try {
@@ -647,6 +654,7 @@ function hasSkippedAncestor(node: Node, tags: Set<string>): boolean {
 
 function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
   const resolvedUrl = resolveAssetUrl(url);
+  const useAuthFetch = needsAuthorizedFetch(resolvedUrl);
   if (VIDEO_EXT_RE.test(url)) {
     const wrap = document.createElement("div");
     wrap.className = "md-media-wrap";
@@ -655,7 +663,11 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
     video.controls = true;
     video.preload = "none";
     video.setAttribute("playsinline", "");
-    video.src = resolvedUrl;
+    if (useAuthFetch) {
+      video.setAttribute("data-auth-src", resolvedUrl);
+    } else {
+      video.src = resolvedUrl;
+    }
     video.setAttribute(
       "style",
       "max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;",
@@ -675,7 +687,11 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
     const audio = document.createElement("audio");
     audio.controls = true;
     audio.preload = "none";
-    audio.src = resolvedUrl;
+    if (useAuthFetch) {
+      audio.setAttribute("data-auth-src", resolvedUrl);
+    } else {
+      audio.src = resolvedUrl;
+    }
     audio.setAttribute("style", "max-width:100%;height:34px;");
     wrap.appendChild(audio);
     if (label && label !== url) {
@@ -775,10 +791,11 @@ function renderProseHtml(
   const needsDomPass =
     mathTokens.size > 0 ||
     linkTokens.size > 0 ||
-    /<(?:a|input|table|img|code)\b/i.test(raw) ||
+    /<(?:a|input|table|img|video|audio|code)\b/i.test(raw) ||
     raw.includes("DUETMATHTOKEN") ||
     raw.includes("DUETLINKTOKEN") ||
     raw.includes("/api/uploads/") ||
+    raw.includes("/api/files/raw") ||
     /\bclass\s*=/i.test(raw);
   if (!needsDomPass) {
     const cleanHtml = DOMPurify.sanitize(raw, sanitizeCfg) as string;
@@ -835,8 +852,24 @@ function renderProseHtml(
         const btn = document.createElement("button");
         btn.type = "button";
         const innerFrag = DOMPurify.sanitize(entry.innerHtml, {
+          ALLOWED_TAGS: [
+            "code",
+            "em",
+            "strong",
+            "b",
+            "i",
+            "s",
+            "del",
+            "span",
+            "sub",
+            "sup",
+            "mark",
+            "kbd",
+            "small",
+          ],
+          ALLOWED_ATTR: [],
           ALLOW_DATA_ATTR: false,
-          FORBID_ATTR: ["style"],
+          FORBID_ATTR: ["style", "class"],
           RETURN_DOM_FRAGMENT: true,
         });
         if (entry.kind === "thread") {
@@ -871,7 +904,7 @@ function renderProseHtml(
   }
   for (const anchor of Array.from(frag.querySelectorAll("a[href]"))) {
     const href = (anchor.getAttribute("href") || "").trim();
-    if (href.startsWith("//")) {
+    if (/^\/[\\/]/.test(href)) {
       anchor.removeAttribute("href");
       continue;
     }
@@ -1009,20 +1042,54 @@ function renderProseHtml(
   }
 
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
-  // Always strip data-full-src on any <img> that isn't a verified /api/uploads/ path.
+  // Always strip data-full-src on any <img> that isn't a verified /api/uploads/ or /api/files/raw path.
+  // When a remote bearer token is active, defer loading via data-auth-src so ProseSegment hydrates blob URLs without 401s.
+  const activeTargetUrl = getApiTarget()?.url || "";
+  const isApiMediaPath = (s: string) =>
+    s.startsWith("/api/uploads/") ||
+    s.startsWith("/api/files/raw") ||
+    (activeTargetUrl !== "" &&
+      (s.startsWith(`${activeTargetUrl}/api/uploads/`) || s.startsWith(`${activeTargetUrl}/api/files/raw`)));
+
   for (const img of Array.from(frag.querySelectorAll("img"))) {
     img.removeAttribute("data-full-src");
+    img.removeAttribute("data-auth-src");
     const src = (img.getAttribute("src") || "").trim();
     if (UPLOAD_THUMB_IMG_RE.test(src)) {
-      img.setAttribute("data-full-src", resolveAssetUrl(src));
-      img.setAttribute("src", resolveAssetUrl(`${src}?w=800`));
+      const fullResolved = resolveAssetUrl(src);
+      const thumbResolved = resolveAssetUrl(`${src}?w=800`);
+      img.setAttribute("data-full-src", fullResolved);
+      if (needsAuthorizedFetch(thumbResolved)) {
+        img.removeAttribute("src");
+        img.setAttribute("data-auth-src", thumbResolved);
+      } else {
+        img.setAttribute("src", thumbResolved);
+      }
       img.setAttribute("loading", "lazy");
       img.setAttribute("decoding", "async");
-    } else if (src.startsWith("/api/uploads/") || src.startsWith("/api/files/raw")) {
-      img.setAttribute("data-full-src", resolveAssetUrl(src));
-      img.setAttribute("src", resolveAssetUrl(src));
+    } else if (isApiMediaPath(src)) {
+      const resolved = resolveAssetUrl(src);
+      img.setAttribute("data-full-src", resolved);
+      if (needsAuthorizedFetch(resolved)) {
+        img.removeAttribute("src");
+        img.setAttribute("data-auth-src", resolved);
+      } else {
+        img.setAttribute("src", resolved);
+      }
       img.setAttribute("loading", "lazy");
       img.setAttribute("decoding", "async");
+    }
+  }
+
+  for (const media of Array.from(frag.querySelectorAll("video[src], audio[src]"))) {
+    const src = (media.getAttribute("src") || "").trim();
+    if (!isApiMediaPath(src)) continue;
+    const resolved = resolveAssetUrl(src);
+    if (needsAuthorizedFetch(resolved)) {
+      media.removeAttribute("src");
+      media.setAttribute("data-auth-src", resolved);
+    } else {
+      media.setAttribute("src", resolved);
     }
   }
 
@@ -1670,11 +1737,73 @@ function ProseSegment(props: {
   skipCache?: boolean;
   onClick: (e: MouseEvent) => void;
 }) {
+  let containerRef: HTMLDivElement | undefined;
   const html = createMemo(() => {
     if (hasMathSyntax(props.text)) void katexReady();
     return renderProseHtml(props.text, props.hasFileOpener, props.hasThreadOpener, Boolean(props.skipCache));
   });
-  return <div class="md-html" onClick={props.onClick} innerHTML={html()} />;
+
+  createEffect(
+    () => html(),
+    () => {
+      const root = containerRef;
+      if (!root) return;
+      const mediaEls = Array.from(
+        root.querySelectorAll<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>(
+          "img[data-auth-src], video[data-auth-src], audio[data-auth-src]",
+        ),
+      );
+      if (mediaEls.length === 0) return;
+
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const revokers: Array<() => void> = [];
+      const revokeAll = () => {
+        while (revokers.length > 0) {
+          const fn = revokers.pop();
+          try {
+            fn?.();
+          } catch {}
+        }
+      };
+
+      const byUrl = new Map<string, Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>>();
+      for (const el of mediaEls) {
+        const authSrc = (el.getAttribute("data-auth-src") || "").trim();
+        if (!authSrc || !needsAuthorizedFetch(authSrc)) continue;
+        const list = byUrl.get(authSrc);
+        if (list) list.push(el);
+        else byUrl.set(authSrc, [el]);
+      }
+
+      for (const [authSrc, els] of byUrl) {
+        void fetchAuthorizedBlobUrl(authSrc, { signal: ctrl?.signal })
+          .then((res) => {
+            if (cancelled) {
+              res.revoke();
+              return;
+            }
+            revokers.push(res.revoke);
+            for (const el of els) {
+              if (el.isConnected) {
+                el.src = res.url;
+              }
+            }
+          })
+          .catch(() => {
+            // Ignore aborted or failed media loads
+          });
+      }
+
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        revokeAll();
+      };
+    },
+  );
+
+  return <div ref={containerRef} class="md-html" onClick={props.onClick} innerHTML={html()} />;
 }
 
 export function RichText(props: {
@@ -1803,14 +1932,17 @@ export function RichText(props: {
       e.preventDefault();
       e.stopPropagation();
       const fullAttr = img.getAttribute("data-full-src") || "";
-      const targetPrefix = getApiTarget()?.url ? `${getApiTarget()!.url}/api/uploads/` : "";
+      const targetUrl = getApiTarget()?.url || "";
       const trustedFull =
         UPLOAD_THUMB_IMG_RE.test(fullAttr) ||
         fullAttr.startsWith("/api/uploads/") ||
-        (targetPrefix && fullAttr.startsWith(targetPrefix))
+        fullAttr.startsWith("/api/files/raw") ||
+        (targetUrl !== "" &&
+          (fullAttr.startsWith(`${targetUrl}/api/uploads/`) ||
+            fullAttr.startsWith(`${targetUrl}/api/files/raw`)))
           ? fullAttr
           : "";
-      const rawCandidate = trustedFull || img.getAttribute("src") || "";
+      const rawCandidate = trustedFull || img.getAttribute("data-auth-src") || img.getAttribute("src") || "";
       const safeUrl = safeImageUrl(rawCandidate);
       if (safeUrl) {
         props.onPreviewImage(safeUrl, img.alt || "Image");
@@ -1820,7 +1952,7 @@ export function RichText(props: {
     const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
     if (anchor) {
       const href = (anchor.getAttribute("href") || "").trim();
-      if (href.startsWith("//")) {
+      if (/^\/[\\/]/.test(href)) {
         e.preventDefault();
         e.stopPropagation();
         return;

@@ -524,6 +524,7 @@ function UnifiedDiffView(props: {
   const DIFF_WINDOW_THRESHOLD = 300;
   const DIFF_WINDOW_OVERSCAN = 60;
   let scrollRaf = 0;
+  let scrollEl: HTMLDivElement | undefined;
 
   onCleanup(() => {
     if (scrollRaf) {
@@ -546,7 +547,12 @@ function UnifiedDiffView(props: {
   createEffect(
     () => [props.diff, props.mode] as const,
     () => {
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
       setScrollTop(0);
+      if (scrollEl) scrollEl.scrollTop = 0;
       setConfirmDiscardHunkIdx(null);
     },
   );
@@ -702,6 +708,9 @@ function UnifiedDiffView(props: {
         when={props.mode === "split"}
         fallback={
           <div
+            ref={(el) => {
+              scrollEl = el;
+            }}
             class="diff-scroll"
             style={`${props.wrapLines ? "overflow-x:hidden;" : ""}${parsedLines().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : ""}`}
             onScroll={(e) => handleDiffScroll(e.currentTarget)}
@@ -933,6 +942,9 @@ function UnifiedDiffView(props: {
         }
       >
         <div
+          ref={(el) => {
+            scrollEl = el;
+          }}
           class="diff-scroll diff-split-scroll"
           style={splitRows().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : undefined}
           onScroll={(e) => handleDiffScroll(e.currentTarget)}

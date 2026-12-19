@@ -68,6 +68,7 @@ fn audit_gate_leave() {
 struct ConnContext {
   app: *ServerApp,
   peer: PeerInfo,
+  fd: isize,
   cors_state: CorsWriterState,
 }
 
@@ -249,6 +250,52 @@ fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMuta
   }
 }
 
+fn is_allowed_provider_kind(kind: str) bool {
+  return kind == "claude-cli" ||
+    kind == "codex-cli" ||
+    kind == "gemini-cli" ||
+    kind == "antigravity-cli" ||
+    kind == "opencode-cli" ||
+    kind == "pi-cli" ||
+    kind == "openai-http" ||
+    kind == "mock"
+}
+
+fn is_safe_provider_id(id: str) bool {
+  if id.len == 0 || id.len > 64 { return false }
+  for i in 0..id.len {
+    ch := id[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' || ch == '_' || ch == '.' || ch == ':'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
+  d := strings.trim(raw_dir)
+  if d.len == 0 { return false }
+  canon := canonical_parent_path(d)
+  if canon.len == 0 || canon == "/" { return false }
+  blocked: [12]str = [
+    "/etc", "/proc", "/sys", "/root", "/usr", "/var",
+    "/dev", "/boot", "/bin", "/sbin", "/lib", "/lib64",
+  ]
+  for b in blocked {
+    if canon == b || strings.starts_with(canon, strings.format("{}/", b)) {
+      return false
+    }
+  }
+  home := trim_trailing_slash(strings.trim(process.environment_or("HOME", "")))
+  if home.len > 0 && is_path_within(home, canon) {
+    return true
+  }
+  return is_allowed_workspace_dir(eng, canon)
+}
+
 fn api_provider_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<UpsertProviderRequest>(request.body) catch {
@@ -256,10 +303,10 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
       return
     }
     id := strings.trim(req.id)
-    if id.len == 0 {
+    if !is_safe_provider_id(id) {
       try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
         ok: false,
-        error: "provider id is required",
+        error: "valid provider id (1-64 safe chars) is required",
       })
       return
     }
@@ -267,6 +314,29 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     if label.len == 0 { label = id }
     kind := strings.trim(req.kind)
     if kind.len == 0 { kind = "openai-http" }
+    if !is_allowed_provider_kind(kind) {
+      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+        ok: false,
+        error: "unsupported provider kind (allowed: claude-cli, codex-cli, gemini-cli, antigravity-cli, opencode-cli, pi-cli, openai-http, mock)",
+      })
+      return
+    }
+    api_key_env := strings.trim(req.api_key_env)
+    if api_key_env.len > 0 && !is_allowed_provider_api_key_env(api_key_env) {
+      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+        ok: false,
+        error: "api_key_env must be an allowed LLM API key environment variable name",
+      })
+      return
+    }
+    endpoint := strings.trim(req.endpoint)
+    if endpoint.len > 0 && !is_safe_probe_endpoint_url(endpoint) {
+      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+        ok: false,
+        error: "endpoint must be a valid http:// or https:// URL (non-metadata host)",
+      })
+      return
+    }
 
     cur := eng_config_clone(app.eng)
     found_idx: isize = -1
@@ -288,9 +358,9 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
       label: label,
       kind: kind,
       command: strings.trim(req.command),
-      endpoint: strings.trim(req.endpoint),
+      endpoint: endpoint,
       model: strings.trim(req.model),
-      api_key_env: strings.trim(req.api_key_env),
+      api_key_env: api_key_env,
       extra_args: req.extra_args,
     }
     if found_idx >= 0 {
@@ -537,7 +607,14 @@ fn api_commands_read(response: *http.Response, request: *const http.Request, app
 fn api_projects_discover(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     q_buf: [512]u8
-    q := http.query_or(request, "q", q_buf[..], "") catch ""
+    q := strings.trim(http.query_or(request, "q", q_buf[..], "") catch "")
+    if q.len > 0 && (q[0] == '/' || q[0] == '~') {
+      expanded := expand_home_path(q)
+      if !is_safe_project_root_dir(app.eng, expanded) {
+        try send_api_error(response, 403, "path outside user home or registered workspaces")
+        return
+      }
+    }
     res := discover_projects(q)
     try send_json_value<ProjectDiscoverResponse>(response, 200, res)
   }
@@ -548,6 +625,14 @@ fn api_projects_create(response: *http.Response, request: *const http.Request, a
     req := json.unmarshal_bytes<CreateProjectRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid project create payload")
       return
+    }
+    pdir := strings.trim(req.parent_dir)
+    if pdir.len > 0 {
+      expanded := expand_home_path(pdir)
+      if !is_safe_project_root_dir(app.eng, expanded) {
+        try send_api_error(response, 403, "parent_dir outside user home or registered workspaces")
+        return
+      }
     }
     res := create_project_dir(req)
     status: u16 = 200
@@ -688,6 +773,10 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
     }
     cwd := strings.trim(req.dir)
     if cwd.len == 0 { cwd = "." }
+    if !is_allowed_workspace_dir(app.eng, cwd) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     diff := strings.trim(req.diff)
     if diff.len == 0 {
       ov := get_git_overview(cwd)
@@ -754,6 +843,10 @@ fn api_git_file_diff(response: *http.Response, request: *const http.Request, app
     path_buf: [512]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     rel := http.query_or(request, "path", path_buf[..], "") catch ""
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     diff := get_git_file_diff(dir, rel)
     try send_json_value<FileDiffResponse>(response, 200, FileDiffResponse{ path: rel, diff: diff })
   }
@@ -763,6 +856,10 @@ fn api_git_diffstat(response: *http.Response, request: *const http.Request, app:
   region {
     dir_buf: [512]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     res := get_git_diffstat(dir)
     try send_json_value<GitDiffStatResponse>(response, 200, res)
   }
@@ -1729,7 +1826,7 @@ fn build_run_detail_windowed(
   if ev_lim <= 0 || ev_lim > 2000 { ev_lim = 2000 }
   steps := get_run_steps_tail(eng, run.id, tail_steps)
   total_steps := #cast(i64, steps.len)
-  if tail_steps > 0 {
+  if tail_steps > 0 && steps.len >= #cast(usize, tail_steps) {
     total_steps = count_run_steps(eng, run.id)
   }
   return RunDetailResponse{
@@ -2117,7 +2214,11 @@ fn api_jj_status(response: *http.Response, request: *const http.Request, app: *S
     rev_buf: [128]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     rev := http.query_or(request, "rev", rev_buf[..], "@") catch "@"
-    res := get_jj_status(dir, rev)
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := get_jj_status_checked(app.eng, dir, rev)
     try send_json_value<JjStatusResponse>(response, 200, res)
   }
 }
@@ -2128,7 +2229,13 @@ fn api_jj_action(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    res := run_jj_action(&req)
+    jdir := strings.trim(req.cwd)
+    if jdir.len == 0 { jdir = "." }
+    if !is_allowed_workspace_dir(app.eng, jdir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := run_jj_action_checked(app.eng, &req)
     status: u16 = 200
     if !res.ok { status = 400 }
     try send_json_value<JjActionResponse>(response, status, res)
@@ -2610,16 +2717,40 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid sync state JSON")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
-    is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
-    if is_remote && req.workspace_dirs_json.len > 2 {
-      root := json.parse(req.workspace_dirs_json) catch nil
-      if root != nil && json.is_object(root) {
-        cur := root.first
+    ws_json := strings.trim(req.workspace_dirs_json)
+    if ws_json.len > 0 {
+      ws_root := json.parse(ws_json) catch nil
+      if ws_root == nil || !json.is_object(ws_root) {
+        try send_api_error(response, 400, "workspace_dirs_json must be a valid JSON object")
+        return
+      }
+      ctx := #cast(*ConnContext, request.context)
+      is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
+      if is_remote {
+        cur_state := get_sync_state_db(app.eng)
+        cur_root := if strings.trim(cur_state.workspace_dirs_json).len > 2 {
+          json.parse(cur_state.workspace_dirs_json) catch nil
+        } else {
+          nil
+        }
+        cur := ws_root.first
         for cur != nil {
-          if cur.kind == .String && cur.text.len > 0 && !is_allowed_workspace_dir(app.eng, cur.text) {
-            try send_api_error(response, 403, "Remote clients cannot register new host workspace directories")
+          if cur.kind != .String {
+            try send_api_error(response, 400, "workspace_dirs_json values must be directory strings")
             return
+          }
+          if cur.text.len > 0 {
+            unchanged := false
+            if cur_root != nil && json.is_object(cur_root) {
+              prev := json.object_get(cur_root, cur.key)
+              if prev != nil && prev.kind == .String && prev.text == cur.text {
+                unchanged = true
+              }
+            }
+            if !unchanged && !is_allowed_workspace_dir(app.eng, cur.text) {
+              try send_api_error(response, 403, "Remote clients cannot register new host workspace directories")
+              return
+            }
           }
           cur = cur.next
         }
@@ -2903,7 +3034,7 @@ fn api_permissions_revoke(response: *http.Response, request: *const http.Request
   }
 }
 
-fn api_git_file_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_file_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitFileActionRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid git file action payload")
@@ -2911,6 +3042,10 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, _
     }
     dir := strings.trim(req.dir)
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     fpath := strings.trim(req.path)
     action := strings.trim(req.action)
     if fpath.len == 0 || strings.starts_with(fpath, "/") || strings.contains(fpath, "..") {
@@ -2946,11 +3081,15 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, _
   }
 }
 
-fn api_git_branches(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_branches(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir_buf: [512]u8
     dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     git_exe := process.find_executable("git") catch ""
     empty_b: []GitBranchInfo
     empty_s: []GitStashItem
@@ -3024,7 +3163,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, _app
   }
 }
 
-fn api_git_branch_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_branch_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitBranchActionRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid branch action payload")
@@ -3032,6 +3171,10 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
     }
     dir := strings.trim(req.dir)
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     branch := strings.trim(req.branch)
     action := strings.trim(req.action)
     if branch.len == 0 || strings.starts_with(branch, "-") || strings.contains(branch, "..") || strings.contains(branch, " ") {
@@ -3061,7 +3204,7 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
   }
 }
 
-fn api_git_stash_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_stash_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitStashActionRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid stash action payload")
@@ -3069,6 +3212,10 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
     }
     dir := strings.trim(req.dir)
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     action := strings.trim(req.action)
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
@@ -3104,7 +3251,7 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
   }
 }
 
-fn api_git_hunk_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_hunk_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitHunkActionRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid hunk action payload")
@@ -3112,6 +3259,10 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, _
     }
     dir := strings.trim(req.dir)
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     action := strings.trim(req.action)
     patch := req.patch
     if patch.len == 0 {
@@ -3129,19 +3280,29 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, _
     _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
       _ = fs.make_directory_all(".duet/tmp") catch {}
     }
-    tmp_path := strings.format(".duet/tmp/hunk-{}.patch", generate_random_hex(12))
-    if !write_private_text(tmp_path, patch) {
+    rand_hex := generate_random_hex(12)
+    if rand_hex.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "system cryptographic RNG unavailable" })
+      return
+    }
+    tmp_path := strings.format(".duet/tmp/hunk-{}.patch", rand_hex)
+    abs_tmp_path := tmp_path
+    proc_cwd := process.current_directory() catch ""
+    if proc_cwd.len > 0 && !strings.starts_with(tmp_path, "/") {
+      abs_tmp_path = strings.format("{}/{}", trim_trailing_slash(proc_cwd), tmp_path)
+    }
+    if !write_private_text(abs_tmp_path, patch) {
       try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "failed writing patch file" })
       return
     }
-    defer { _ = fs.remove(tmp_path) catch {} }
+    defer { _ = fs.remove(abs_tmp_path) catch {} }
 
     res := CmdCaptured{}
     if action == "stage" {
-      argv: [5]str = [git_exe, "apply", "--cached", "--unidiff-zero", tmp_path]
+      argv: [5]str = [git_exe, "apply", "--cached", "--unidiff-zero", abs_tmp_path]
       res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply --cached failed" } }
     } else if action == "discard" {
-      argv: [5]str = [git_exe, "apply", "-R", "--unidiff-zero", tmp_path]
+      argv: [5]str = [git_exe, "apply", "-R", "--unidiff-zero", abs_tmp_path]
       res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply -R failed" } }
     } else {
       try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown hunk action (use stage or discard)" })
@@ -3165,6 +3326,10 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
     }
     dir := strings.trim(req.dir)
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
       try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "git not found" })
@@ -3242,11 +3407,15 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
   }
 }
 
-fn api_projects_config(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_projects_config(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir_buf: [512]u8
     dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
     if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     cfg := load_repo_duet_config(dir)
     try send_json_value<RepoDuetConfig>(response, 200, cfg)
   }
@@ -3805,6 +3974,10 @@ fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, a
   region {
     dir_buf: [512]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     res := get_vcs_ship_status(dir)
     try send_json_value<VcsShipStatusResponse>(response, 200, res)
   }
@@ -3816,7 +3989,13 @@ fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    res := run_vcs_commit(req.cwd, req.message)
+    vdir := strings.trim(req.cwd)
+    if vdir.len == 0 { vdir = "." }
+    if !is_allowed_workspace_dir(app.eng, vdir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := run_vcs_commit(vdir, req.message)
     status: u16 = 200
     if !res.ok { status = 400 }
     try send_json_value<VcsCommitResponse>(response, status, res)
@@ -3827,6 +4006,12 @@ fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app
   region {
     req := json.unmarshal_bytes<VcsPrCreateRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    vdir := strings.trim(req.cwd)
+    if vdir.len == 0 { vdir = "." }
+    if !is_allowed_workspace_dir(app.eng, vdir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
     res := run_vcs_pr_create(&req)
@@ -4059,6 +4244,13 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     once_text := http.query_or(request, "once", once_buf[..], "") catch ""
     once_mode := once_text == "1" || once_text == "true"
 
+    if !once_mode && request.context != nil {
+      ctx := #cast(*ConnContext, request.context)
+      if ctx.fd >= 0 {
+        socket.receive_timeout(ctx.fd, 0) catch {}
+      }
+    }
+
     headers: [2]http.Header = [
       http.Header{ name: "Cache-Control", value: "no-cache" },
       http.Header{ name: "X-Accel-Buffering", value: "no" },
@@ -4176,6 +4368,13 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     once_buf: [16]u8
     once_text := http.query_or(request, "once", once_buf[..], "") catch ""
     once_mode := once_text == "1" || once_text == "true"
+
+    if !once_mode && request.context != nil {
+      ctx := #cast(*ConnContext, request.context)
+      if ctx.fd >= 0 {
+        socket.receive_timeout(ctx.fd, 0) catch {}
+      }
+    }
 
     headers: [2]http.Header = [
       http.Header{ name: "Cache-Control", value: "no-cache" },
@@ -4328,6 +4527,38 @@ fn static_content_type(path: str) str {
   return "application/octet-stream"
 }
 
+fn q_param_is_zero(params: str) bool {
+  pos: usize = 0
+  for pos < params.len {
+    semi := strings.find_byte(params[pos..], ';') catch (params.len - pos)
+    seg := strings.trim(params[pos..pos + semi])
+    eq_found := true
+    eq := strings.find_byte(seg, '=') catch {
+      eq_found = false
+      break 0
+    }
+    if eq_found && strings.trim(seg[..eq]) == "q" {
+      val := strings.trim(seg[eq + 1..])
+      has_zero := false
+      has_nonzero := false
+      for i in 0..val.len {
+        ch := val[i]
+        if ch == '0' {
+          has_zero = true
+        } else if ch >= '1' && ch <= '9' {
+          has_nonzero = true
+        } else if ch != '.' {
+          break
+        }
+      }
+      if has_zero && !has_nonzero { return true }
+    }
+    if pos + semi >= params.len { break }
+    pos += semi + 1
+  }
+  return false
+}
+
 fn accept_encoding_allows(header_lower: str, encoding: str) bool {
   if header_lower.len == 0 || encoding.len == 0 { return false }
   pos: usize = 0
@@ -4338,21 +4569,8 @@ fn accept_encoding_allows(header_lower: str, encoding: str) bool {
       semi := strings.find_byte(item, ';') catch item.len
       tok := strings.trim(item[..semi])
       if tok == encoding {
-        if semi < item.len {
-          params := strings.trim(item[semi + 1..])
-          if strings.contains(params, "q=0") &&
-            !strings.contains(params, "q=0.1") &&
-            !strings.contains(params, "q=0.2") &&
-            !strings.contains(params, "q=0.3") &&
-            !strings.contains(params, "q=0.4") &&
-            !strings.contains(params, "q=0.5") &&
-            !strings.contains(params, "q=0.6") &&
-            !strings.contains(params, "q=0.7") &&
-            !strings.contains(params, "q=0.8") &&
-            !strings.contains(params, "q=0.9")
-          {
-            return false
-          }
+        if semi < item.len && q_param_is_zero(item[semi + 1..]) {
+          return false
         }
         return true
       }
@@ -4479,9 +4697,20 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     if body.len == 0 && chosen_enc.len > 0 {
       // Fall back to uncompressed file if compressed sibling vanished mid-swap
       chosen_enc = ""
+      etag = ""
       body = fs.read_all(full_path, 8 * MiB) catch {
         try http.text(response, 404, "not found\n")
         return
+      }
+      if !is_hashed {
+        fb_meta_ok := true
+        fb_meta := fs.metadata(full_path) catch {
+          fb_meta_ok = false
+          break fs.Metadata{}
+        }
+        if fb_meta_ok {
+          etag = strings.format(`W/"{}-{}-{}-raw"`, fb_meta.size, fb_meta.modified_seconds, fb_meta.modified_nanoseconds)
+        }
       }
     } else if body.len == 0 && !fs.exists(full_path) {
       try http.text(response, 404, "not found\n")
@@ -4531,7 +4760,7 @@ fn parse_note_request(body: str) NoteRequest in region {
 }
 
 fn is_sse_token_query_allowed(path: str) bool {
-  return path == "/api/events" ||
+  return path == "/api/stream" ||
     (strings.starts_with(path, "/api/terminals/") && strings.ends_with(path, "/stream"))
 }
 
@@ -4633,7 +4862,7 @@ fn is_allowed_cors_origin(origin: str, host_hdr: str, app: *ServerApp, is_remote
   {
     return true
   }
-  if process.environment_or("DUET_DEV_CORS", "") == "1" &&
+  if (process.environment_or("DUET_DEV_CORS", "") == "1" || process.environment_or("DUET_DEV", "") == "1") &&
     (o == "http://localhost:5173" || o == "http://127.0.0.1:5173")
   {
     return true
@@ -4698,12 +4927,19 @@ fn flush_cors_state(st: *CorsWriterState, orig_output: io.Writer) {
   st.origin = ""
 }
 
-fn is_public_api_route(path: str) bool {
-  if path == "/api/health" || path == "/api/connect/claim" || path == "/api/webhooks/trigger" {
+fn is_public_cors_remote_route(path: str) bool {
+  if path == "/api/health" || path == "/api/connect/claim" {
     return true
   }
   return strings.starts_with(path, "/api/guest/") &&
     (strings.ends_with(path, "/state") || strings.ends_with(path, "/message"))
+}
+
+fn is_public_api_route(path: str) bool {
+  if path == "/api/webhooks/trigger" {
+    return true
+  }
+  return is_public_cors_remote_route(path)
 }
 
 fn is_localhost_only_api(path: str) bool {
@@ -4752,7 +4988,11 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
           preflight_ok = true
         } else if is_remote {
           req_hdrs := strings.ascii_lower(http.request_header(request, "Access-Control-Request-Headers") catch "")
-          if strings.contains(req_hdrs, "authorization") || strings.contains(req_hdrs, "x-duet-token") {
+          if strings.contains(req_hdrs, "authorization") ||
+            strings.contains(req_hdrs, "x-duet-token") ||
+            strings.contains(req_hdrs, "x-guest-token") ||
+            is_public_cors_remote_route(request.path)
+          {
             preflight_ok = true
           }
         }
@@ -4774,8 +5014,8 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   }
 
   // Block drive-by cross-origin browser requests to /api/* from untrusted web origins.
-  // For remote non-allowlisted origins, NEVER reflect CORS before verifying the Bearer/X-Duet-Token,
-  // and NEVER reflect arbitrary origins on public/unauthenticated routes.
+  // For remote non-allowlisted origins: allow public remote routes (/api/health, /api/connect/claim, /api/guest/*),
+  // and for private routes NEVER reflect CORS before verifying Bearer/X-Duet-Token.
   cors_allowed := false
   pending_remote_cors := false
   if origin.len > 0 {
@@ -4783,13 +5023,17 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
       if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
         cors_allowed = true
       } else if is_valid_origin_header(origin) && is_remote {
-        auth_h := strings.trim(http.request_header(request, "Authorization") catch "")
-        xtok_h := strings.trim(http.request_header(request, "X-Duet-Token") catch "")
-        has_explicit_tok :=
-          ((strings.starts_with(auth_h, "Bearer ") || strings.starts_with(auth_h, "bearer ")) && strings.trim(auth_h[7..]).len > 0) ||
-          xtok_h.len > 0
-        if has_explicit_tok {
-          pending_remote_cors = true
+        if is_public_cors_remote_route(request.path) {
+          cors_allowed = true
+        } else {
+          auth_h := strings.trim(http.request_header(request, "Authorization") catch "")
+          xtok_h := strings.trim(http.request_header(request, "X-Duet-Token") catch "")
+          has_explicit_tok :=
+            ((strings.starts_with(auth_h, "Bearer ") || strings.starts_with(auth_h, "bearer ")) && strings.trim(auth_h[7..]).len > 0) ||
+            xtok_h.len > 0
+          if has_explicit_tok {
+            pending_remote_cors = true
+          }
         }
       }
     }
@@ -4871,11 +5115,18 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
   max_req_bytes: usize = 24 * MiB
   used: usize = 0
   ended := false
+  req_num: u64 = 0
 
   for {
+    // Use 15s header read deadline on initial request (Slowloris defense) and 60s idle timeout between keep-alive requests
+    if ctx.fd >= 0 {
+      idle_to := if req_num == 0 { 15 * time.Second } else { 60 * time.Second }
+      socket.receive_timeout(ctx.fd, idle_to) catch {}
+    }
     // 1. Read until complete HTTP request head is present in base_storage.
     head_res := http.FrameResult{}
     head_ready := false
+    head_started := used > 0
     for !head_ready {
       fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
         err_resp := http.Response{ output: output, closing: true }
@@ -4903,8 +5154,13 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
         ended = true
       } else {
         used += n
+        if !head_started && req_num > 0 && ctx.fd >= 0 {
+          head_started = true
+          socket.receive_timeout(ctx.fd, 15 * time.Second) catch {}
+        }
       }
     }
+    req_num += 1
 
     if head_res.expect_continue {
       _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
@@ -4952,12 +5208,6 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
 
     // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
     // allocate an on-demand arena that is released immediately after this single request.
-    if !head_res.chunked && (head_res.body_length > max_req_bytes || needed > max_req_bytes) {
-      err_resp := http.Response{ output: output, closing: true }
-      send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
-      return
-    }
-
     big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
     if big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
@@ -5053,14 +5303,15 @@ fn conn_worker_entry(slot: *ConnSlot) {
     slot.active = false
     sync.unlock(&app.conn_lock)
   }
-  // Enforce per-socket read/write timeouts (30s) to defend against Slowloris & stalled clients
-  socket.receive_timeout(conn.descriptor, 30 * time.Second) catch {}
+  // Enforce per-socket read/write timeouts (15s initial header read, 30s send) to defend against Slowloris & stalled clients
+  socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
   socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
   region {
     peer := inspect_peer_socket(conn.descriptor)
     ctx := ConnContext{
       app: app,
       peer: peer,
+      fd: conn.descriptor,
     }
     storage := #alloc([]u8, 64 * KiB)
     serve_dynamic_http(

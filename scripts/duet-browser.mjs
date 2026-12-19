@@ -112,10 +112,54 @@ async function getPages() {
   }
 }
 
+function isObfuscatedIpHost(rawHost) {
+  const h = String(rawHost || "").toLowerCase().replace(/\.+$/, "");
+  if (!h) return false;
+  if (/^\d+$/.test(h)) return true;
+  if (h.startsWith("0x") || h.startsWith("0.") || h.startsWith("0177.") || h.startsWith("0251.")) return true;
+  const parts = h.split(".");
+  const allNumOrHex = parts.length > 0 && parts.every((p) => /^(0x[0-9a-f]+|\d+)$/.test(p));
+  if (allNumOrHex) {
+    if (parts.length < 4) return true;
+    if (parts.some((p) => p.startsWith("0x") || (p.length > 1 && p.startsWith("0")))) return true;
+  }
+  return false;
+}
+
+function isIpv6MappedOrSpecial(host) {
+  if (!host.includes(":")) return false;
+  if (host === "::") return true;
+  if (host.startsWith("fe80:") || host === "fd00:ec2::254") return true;
+  // Block all IPv4-mapped IPv6 (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6
+  if (host.includes(":ffff:") || host.startsWith("::ffff:") || host.includes(".")) return true;
+  // Block expanded IPv6 unspecified/loopback other than canonical "::1"
+  if (host !== "::1" && /^[0:]+1?$/.test(host)) return true;
+  return false;
+}
+
 function isSafeNavigationUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  const rawMatch = trimmed.match(/^https?:\/\/([^/?#]+)/i);
+  if (!rawMatch) return false;
+  const rawAuth = rawMatch[1].toLowerCase();
+  if (!rawAuth || rawAuth.includes("@")) return false;
+  let rawHost = rawAuth;
+  if (rawAuth.startsWith("[")) {
+    const rb = rawAuth.indexOf("]");
+    if (rb < 0) return false;
+    rawHost = rawAuth.slice(1, rb);
+  } else {
+    const ci = rawAuth.indexOf(":");
+    if (ci >= 0) rawHost = rawAuth.slice(0, ci);
+  }
+  rawHost = rawHost.replace(/\.+$/, "");
+  if (!rawHost || isObfuscatedIpHost(rawHost) || isIpv6MappedOrSpecial(rawHost)) {
+    return false;
+  }
+
   let parsed;
   try {
-    parsed = new URL(String(rawUrl || "").trim());
+    parsed = new URL(trimmed);
   } catch {
     return false;
   }
@@ -125,18 +169,18 @@ function isSafeNavigationUrl(rawUrl) {
   if (
     !host ||
     host === "0.0.0.0" ||
+    host === "0" ||
     host === "::" ||
+    host.endsWith(".localhost") ||
     host.startsWith("169.254.") ||
-    host.startsWith("fe80:") ||
     host.includes("169.254.") ||
     host === "100.100.100.200" ||
-    host === "fd00:ec2::254" ||
-    host === "::ffff:a9fe:a9fe" ||
-    host === "0:0:0:0:0:ffff:a9fe:a9fe" ||
     host === "metadata.google.internal" ||
     host.endsWith(".metadata.google.internal") ||
     host === "metadata.goog" ||
-    host.endsWith(".metadata.goog")
+    host.endsWith(".metadata.goog") ||
+    isObfuscatedIpHost(host) ||
+    isIpv6MappedOrSpecial(host)
   ) {
     return false;
   }

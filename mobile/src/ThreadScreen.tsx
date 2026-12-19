@@ -171,9 +171,19 @@ function uploadUrlFromSavedPath(p: string): string {
   return m ? `/api/uploads/${encodeURIComponent(m[1])}` : "";
 }
 
+const PARSE_USER_CACHE_MAX = 250;
+const parseUserTextCache = new Map<string, { text: string; images: ParsedAttachment[] }>();
+
 function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
+  const key = raw || "";
+  const hit = parseUserTextCache.get(key);
+  if (hit) {
+    parseUserTextCache.delete(key);
+    parseUserTextCache.set(key, hit);
+    return hit;
+  }
   const images: ParsedAttachment[] = [];
-  let cleaned = (raw || "")
+  let cleaned = key
     .replace(/!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
       images.push({ name: name.trim(), url: url.trim() });
       return "";
@@ -201,8 +211,29 @@ function parseUserTextAndImages(raw: string): { text: string; images: ParsedAtta
     const end = cleaned.indexOf("</duet_context>");
     cleaned = end >= 0 ? cleaned.slice(end + "</duet_context>".length).trim() : "";
   }
-  return { text: cleaned, images };
+  const result = { text: cleaned, images };
+  if (key.length <= 24_000) {
+    parseUserTextCache.set(key, result);
+    if (parseUserTextCache.size > PARSE_USER_CACHE_MAX) {
+      const oldest = parseUserTextCache.keys().next().value;
+      if (oldest !== undefined) parseUserTextCache.delete(oldest);
+    }
+  }
+  return result;
 }
+
+const detailPrsMemo = new WeakMap<RunDetailResponse, PrReference[]>();
+function getCachedDetailPrs(detail: RunDetailResponse | undefined): PrReference[] {
+  if (!detail) return [];
+  const cached = detailPrsMemo.get(detail);
+  if (cached) return cached;
+  const extracted = extractPrsFromDetail(detail);
+  detailPrsMemo.set(detail, extracted);
+  return extracted;
+}
+
+const HTML_PREVIEW_PATH_RE = /^\/api\/(?:html|uploads)\/[A-Za-z0-9._-]+$/;
+const MAX_HTML_PREVIEW_BYTES = 512 * 1024;
 
 interface DraftCodeBlock {
   lang: string;
@@ -1913,12 +1944,12 @@ export const ThreadScreen = memo(function ThreadScreen({
         const baseParsed = new URL(host.activeUrl);
         const basePath = baseParsed.pathname.replace(/\/+$/, "");
         const resolved = new URL(`${basePath}${normPath}`, baseParsed.origin);
-        const allowedHtmlPrefix = `${basePath}/api/html/`;
-        const allowedUploadsPrefix = `${basePath}/api/uploads/`;
+        const relPathname = basePath && resolved.pathname.startsWith(basePath)
+          ? resolved.pathname.slice(basePath.length)
+          : resolved.pathname;
         if (
           resolved.origin !== baseParsed.origin ||
-          (!resolved.pathname.startsWith(allowedHtmlPrefix) &&
-            !resolved.pathname.startsWith(allowedUploadsPrefix)) ||
+          !HTML_PREVIEW_PATH_RE.test(relPathname) ||
           resolved.pathname.includes("..")
         ) {
           throw new Error("Disallowed preview path");
@@ -1946,8 +1977,22 @@ export const ThreadScreen = memo(function ThreadScreen({
             redirect: "error",
             signal: ctrl.signal,
           },
-          12_000,
+          10_000,
         );
+        const contentLen = Number(res.headers.get("content-length") || "0");
+        if (contentLen > MAX_HTML_PREVIEW_BYTES) {
+          ctrl.abort();
+          setHtmlPreview((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  html: `Preview exceeds 512 KB limit (${Math.round(contentLen / 1024)} KB). Open in Browser ↗ to view.`,
+                  loading: false,
+                }
+              : null,
+          );
+          return;
+        }
         const txt = await res.text();
         if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
         if (!res.ok) {
@@ -1956,7 +2001,11 @@ export const ThreadScreen = memo(function ThreadScreen({
           );
           return;
         }
-        setHtmlPreview((cur) => (cur ? { ...cur, html: txt, loading: false } : null));
+        const capped =
+          txt.length > MAX_HTML_PREVIEW_BYTES
+            ? `${txt.slice(0, MAX_HTML_PREVIEW_BYTES)}\n\n<!-- Truncated at 512 KB -->`
+            : txt;
+        setHtmlPreview((cur) => (cur ? { ...cur, html: capped, loading: false } : null));
       } catch (err) {
         if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
         const msg = err instanceof Error ? err.message : "Failed to load preview";
@@ -2143,10 +2192,11 @@ export const ThreadScreen = memo(function ThreadScreen({
     if (!run) return [];
     const directSides = runsByParent.sides.get(run.id) ?? [];
     if (directSides.length === 0) return [];
+    const mapSource = infoOpen ? detailsMap : detailsMapRef.current;
     const out: MobileThreadInfoSideChatItem[] = [];
     for (const r of directSides) {
-      const d = detailsMapRef.current[r.id];
-      const prs = extractPrsFromDetail(d);
+      const d = mapSource[r.id];
+      const prs = getCachedDetailPrs(d);
       const subIds = new Set<string>();
       let liveSubs = 0;
       for (const sr of runsByParent.subs.get(r.id) ?? []) {
@@ -2170,10 +2220,11 @@ export const ThreadScreen = memo(function ThreadScreen({
       });
     }
     return out;
-  }, [run, runsByParent]);
+  }, [run, runsByParent, infoOpen ? detailsMap : null]);
 
   const subagentsForRun = useMemo<MobileThreadInfoSubagentItem[]>(() => {
     if (!run) return [];
+    const mapSource = infoOpen ? detailsMap : detailsMapRef.current;
     const out: MobileThreadInfoSubagentItem[] = [];
     const seen = new Set<string>();
     for (const ch of detail?.children ?? []) {
@@ -2183,12 +2234,12 @@ export const ThreadScreen = memo(function ThreadScreen({
     for (const r of runsByParent.subs.get(run.id) ?? []) {
       if (!seen.has(r.id)) {
         seen.add(r.id);
-        const d = detailsMapRef.current[r.id];
+        const d = mapSource[r.id];
         out.push({ run: d?.run ?? r, steps: d?.steps, events: d?.events });
       }
     }
     return out;
-  }, [run, detail?.children, runsByParent]);
+  }, [run, detail?.children, runsByParent, infoOpen ? detailsMap : null]);
 
   const hasLiveSubagents = useMemo(
     () =>
@@ -2212,13 +2263,15 @@ export const ThreadScreen = memo(function ThreadScreen({
       out.push({ pr, sourceLabel });
     };
     for (const p of prsByStep.all) push(p);
-    for (const sc of sideChatsForRun) {
-      for (const p of extractPrsFromDetail(detailsMap[sc.run.id])) {
-        push(p, sc.title);
+    if (infoOpen) {
+      for (const sc of sideChatsForRun) {
+        for (const p of getCachedDetailPrs(detailsMap[sc.run.id])) {
+          push(p, sc.title);
+        }
       }
     }
     return out;
-  }, [prsByStep.all, sideChatsForRun, detailsMap]);
+  }, [prsByStep.all, sideChatsForRun, infoOpen, infoOpen ? detailsMap : null]);
 
   const parentRunForCurrent = useMemo(
     () => (run?.parent_run_id ? allRuns.find((r) => r.id === run.parent_run_id) ?? null : null),
@@ -2332,17 +2385,22 @@ export const ThreadScreen = memo(function ThreadScreen({
   };
 
   const sendQueuedNow = async (idx: number) => {
-    if (!run || sending) return;
+    if (!run || sending || queueDispatchInFlightRef.current) return;
     const msg = queuedMsgs[idx];
     if (!msg) return;
+    queueDispatchInFlightRef.current = true;
     queuePausedRunRef.current = "";
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
-      await duetApi.cancelRun(host, run.id);
-    } catch {}
-    const ok = await dispatchSteer(msg);
-    if (ok) {
-      setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx));
+      try {
+        await duetApi.cancelRun(host, run.id);
+      } catch {}
+      const ok = await dispatchSteer(msg);
+      if (ok) {
+        setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx));
+      }
+    } finally {
+      queueDispatchInFlightRef.current = false;
     }
   };
 
@@ -2411,95 +2469,97 @@ export const ThreadScreen = memo(function ThreadScreen({
   };
 
   const handleToggleVoice = async () => {
+    if (startingRecRef.current) return;
+    startingRecRef.current = true;
     setActionErr("");
-    if (recording) {
-      if (recTimerRef.current) {
-        clearInterval(recTimerRef.current);
-        recTimerRef.current = null;
-      }
-      setTranscribing(true);
-      let recordedUri: string | null = null;
-      try {
-        await audioRecorder.stop();
-        recordedUri = audioRecorder.uri || lastRecUriRef.current;
-        if (!recordedUri) return;
-        const b64 = await new File(recordedUri).base64();
-        const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
-        if (res.ok && res.text.trim()) {
-          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          setReply((prev) => {
-            const next = prev ? `${prev} ${res.text.trim()}` : res.text.trim();
-            prevReplyRef.current = next;
-            composerSelRef.current = next.length;
-            setComposerSelPos(next.length);
-            return next;
-          });
-        } else if (!res.ok) {
-          setActionErr(res.error || "Voice transcription failed");
+    try {
+      if (recordingRef.current) {
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
         }
+        setTranscribing(true);
+        let recordedUri: string | null = null;
+        try {
+          await audioRecorder.stop();
+          recordedUri = audioRecorder.uri || lastRecUriRef.current;
+          if (!recordedUri) return;
+          const b64 = await new File(recordedUri).base64();
+          const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
+          if (res.ok && res.text.trim()) {
+            void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            setReply((prev) => {
+              const next = prev ? `${prev} ${res.text.trim()}` : res.text.trim();
+              prevReplyRef.current = next;
+              composerSelRef.current = next.length;
+              setComposerSelPos(next.length);
+              return next;
+            });
+          } else if (!res.ok) {
+            setActionErr(res.error || "Voice transcription failed");
+          }
+        } catch (err) {
+          setActionErr(err instanceof Error ? err.message : "Voice transcription failed");
+        } finally {
+          const uriToDelete = recordedUri || audioRecorder.uri || lastRecUriRef.current;
+          lastRecUriRef.current = null;
+          if (uriToDelete) {
+            try {
+              new File(uriToDelete).delete();
+            } catch {}
+          }
+          setRecording(false);
+          setRecordingSec(0);
+          setTranscribing(false);
+          await setAudioModeAsync({
+            allowsRecording: false,
+            playsInSilentMode: true,
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      try {
+        const perm = await requestRecordingPermissionsAsync();
+        if (!perm.granted) {
+          setActionErr("Microphone permission required for voice input.");
+          return;
+        }
+        await setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+        });
+        await audioRecorder.prepareToRecordAsync();
+        audioRecorder.record();
+        lastRecUriRef.current = audioRecorder.uri ?? null;
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        setRecording(true);
+        setRecordingSec(0);
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        recTimerRef.current = setInterval(() => setRecordingSec((s) => s + 1), 1000);
       } catch (err) {
-        setActionErr(err instanceof Error ? err.message : "Voice transcription failed");
-      } finally {
-        const uriToDelete = recordedUri || audioRecorder.uri || lastRecUriRef.current;
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        const failedUri = audioRecorder.uri || lastRecUriRef.current;
         lastRecUriRef.current = null;
-        if (uriToDelete) {
+        if (failedUri) {
           try {
-            new File(uriToDelete).delete();
+            new File(failedUri).delete();
           } catch {}
         }
         setRecording(false);
         setRecordingSec(0);
-        setTranscribing(false);
         await setAudioModeAsync({
           allowsRecording: false,
           playsInSilentMode: true,
         }).catch(() => {});
+        setActionErr(err instanceof Error ? err.message : "Could not start recording");
       }
-      return;
-    }
-
-    if (startingRecRef.current) return;
-    startingRecRef.current = true;
-    try {
-      const perm = await requestRecordingPermissionsAsync();
-      if (!perm.granted) {
-        setActionErr("Microphone permission required for voice input.");
-        return;
-      }
-      await setAudioModeAsync({
-        allowsRecording: true,
-        playsInSilentMode: true,
-      });
-      await audioRecorder.prepareToRecordAsync();
-      audioRecorder.record();
-      lastRecUriRef.current = audioRecorder.uri ?? null;
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      setRecording(true);
-      setRecordingSec(0);
-      if (recTimerRef.current) {
-        clearInterval(recTimerRef.current);
-        recTimerRef.current = null;
-      }
-      recTimerRef.current = setInterval(() => setRecordingSec((s) => s + 1), 1000);
-    } catch (err) {
-      if (recTimerRef.current) {
-        clearInterval(recTimerRef.current);
-        recTimerRef.current = null;
-      }
-      const failedUri = audioRecorder.uri || lastRecUriRef.current;
-      lastRecUriRef.current = null;
-      if (failedUri) {
-        try {
-          new File(failedUri).delete();
-        } catch {}
-      }
-      setRecording(false);
-      setRecordingSec(0);
-      await setAudioModeAsync({
-        allowsRecording: false,
-        playsInSilentMode: true,
-      }).catch(() => {});
-      setActionErr(err instanceof Error ? err.message : "Could not start recording");
     } finally {
       startingRecRef.current = false;
     }
@@ -2657,36 +2717,41 @@ export const ThreadScreen = memo(function ThreadScreen({
     [wsColumns, run?.id],
   );
 
+  const nextWaitingColRef = useRef(nextWaitingCol);
+  nextWaitingColRef.current = nextWaitingCol;
+
   const handleApprove = useCallback(
     async (stepId: string, approve: boolean, jumpNext = false) => {
-      if (!run) return;
+      const targetRunId = runIdRef.current;
+      if (!targetRunId) return;
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       try {
-        if (approve) await duetApi.approveStep(host, run.id, stepId);
-        else await duetApi.rejectStep(host, run.id, stepId);
+        if (approve) await duetApi.approveStep(host, targetRunId, stepId);
+        else await duetApi.rejectStep(host, targetRunId, stepId);
         onRefresh();
-        if (jumpNext && nextWaitingCol) {
-          onSelectColumn(nextWaitingCol);
+        if (jumpNext && nextWaitingColRef.current) {
+          onSelectColumn(nextWaitingColRef.current);
         }
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Action failed");
       }
     },
-    [run, host, onRefresh, nextWaitingCol, onSelectColumn],
+    [host, onRefresh, onSelectColumn],
   );
 
   const handleRetry = useCallback(
     async (stepId: string) => {
-      if (!run) return;
+      const targetRunId = runIdRef.current;
+      if (!targetRunId) return;
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       try {
-        await duetApi.retryStep(host, run.id, stepId);
+        await duetApi.retryStep(host, targetRunId, stepId);
         onRefresh();
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Retry failed");
       }
     },
-    [run, host, onRefresh],
+    [host, onRefresh],
   );
 
   const EMPTY_ACTS = useMemo<EventRecord[]>(() => [], []);
@@ -2780,17 +2845,20 @@ export const ThreadScreen = memo(function ThreadScreen({
   }, [detail?.prompts]);
 
   const hiddenTurnCount = Math.max(0, (detail?.steps.length ?? 0) - visibleTurnCount);
+  const runIdForRender = run?.id ?? "";
+  const runPromptForRender = run?.prompt ?? "";
+  const hasNextWaitingCol = Boolean(nextWaitingCol);
 
   const renderTurnItem = useCallback(
     ({ item: step, index: localIdx }: { item: StepRecord; index: number }) => {
-      if (!run) return null;
+      if (!runIdForRender) return null;
       const absIdx = hiddenTurnCount + localIdx;
       return (
         <Pressable disabled={!keyboardVisible} onPress={() => Keyboard.dismiss()}>
           <TurnRow
-            runId={run.id}
+            runId={runIdForRender}
             step={step}
-            fallbackPrompt={absIdx === 0 ? run.prompt || "" : ""}
+            fallbackPrompt={absIdx === 0 ? runPromptForRender : ""}
             acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
             approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
             htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
@@ -2800,7 +2868,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             copiedAssistant={copiedKey === `a:${step.step_id}`}
             speakingAssistant={tts.speaking && tts.activeId === step.step_id}
             ttsSupported={tts.supported}
-            hasNextWaiting={Boolean(nextWaitingCol)}
+            hasNextWaiting={hasNextWaitingCol}
             host={host}
             onToggleExpand={handleToggleExpandStep}
             onCopy={copySnippet}
@@ -2817,7 +2885,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       );
     },
     [
-      run,
+      runIdForRender,
+      runPromptForRender,
       hiddenTurnCount,
       keyboardVisible,
       activityByStep,
@@ -2833,7 +2902,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       tts.speaking,
       tts.activeId,
       tts.supported,
-      nextWaitingCol,
+      hasNextWaitingCol,
       host,
       handleToggleExpandStep,
       copySnippet,
@@ -2847,6 +2916,385 @@ export const ThreadScreen = memo(function ThreadScreen({
       openThreadInfoSheet,
     ],
   );
+
+  const handlePullRefresh = useCallback(() => {
+    void Haptics.selectionAsync();
+    setPullRefreshing(true);
+    void (async () => {
+      try {
+        if (run && sourceLabel) {
+          await duetApi.syncRun(host, run.id).catch(() => {});
+        }
+        await onRefresh();
+      } finally {
+        setPullRefreshing(false);
+      }
+    })();
+  }, [run, sourceLabel, host, onRefresh]);
+
+  const handleListScroll = useCallback(
+    (e: {
+      nativeEvent: {
+        contentOffset: { y: number };
+        contentSize: { height: number };
+        layoutMeasurement: { height: number };
+      };
+    }) => {
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+      isNearBottomRef.current = distFromBottom < 96;
+      const canScroll = contentSize.height > layoutMeasurement.height + 100;
+      const shouldShow = canScroll && distFromBottom > 150;
+      setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+    },
+    [],
+  );
+
+  const handleListContentSizeChange = useCallback(() => {
+    if (isRunning && isNearBottomRef.current) {
+      scrollRef.current?.scrollToEnd({ animated: false });
+    }
+  }, [isRunning]);
+
+  const listHeaderEl = useMemo(() => {
+    if (!detail || !run) return undefined;
+    if (detail.steps.length > visibleTurnCount) {
+      return (
+        <Pressable
+          style={[
+            styles.loadEarlierBtn,
+            { borderColor: theme.border, backgroundColor: theme.bgCard },
+          ]}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setVisibleTurnCount((c) => c + 12);
+          }}
+        >
+          <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
+            Load earlier turns ({detail.steps.length - visibleTurnCount} hidden)
+          </Text>
+        </Pressable>
+      );
+    }
+    if (detail.has_earlier_steps && onLoadFullHistory) {
+      return (
+        <Pressable
+          style={[
+            styles.loadEarlierBtn,
+            { borderColor: theme.border, backgroundColor: theme.bgCard },
+          ]}
+          disabled={loadingFullHistory}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setLoadingFullHistory(true);
+            void onLoadFullHistory(run.id)
+              .then(() => {
+                setVisibleTurnCount((c) => Math.max(c, (detail.total_steps ?? detail.steps.length) + 20));
+              })
+              .finally(() => setLoadingFullHistory(false));
+          }}
+        >
+          <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
+            {loadingFullHistory
+              ? "Loading full history…"
+              : `Load earlier turns (${Math.max(1, (detail.total_steps ?? detail.steps.length) - detail.steps.length)} older on host)`}
+          </Text>
+        </Pressable>
+      );
+    }
+    return undefined;
+  }, [
+    detail,
+    run,
+    visibleTurnCount,
+    onLoadFullHistory,
+    loadingFullHistory,
+    theme.border,
+    theme.bgCard,
+    theme.textSoft,
+  ]);
+
+  const listFooterEl = useMemo(() => {
+    if (!detail || !run) return <></>;
+    const tasks = activeTasks;
+    const doneCnt = tasks.filter(
+      (t) => t.status === "done" || t.status === "completed" || t.status === "skipped",
+    ).length;
+    const allChildren = detail.children ?? [];
+    const latestStep = detail.steps.length > 1 ? detail.steps[detail.steps.length - 1] : null;
+    const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
+    const currentChildren = allChildren.filter((c) => {
+      const st = c.run.status;
+      const live =
+        st === "running" ||
+        st === "pending" ||
+        st === "waiting_approval" ||
+        st === "waiting_input";
+      return live || cutoff === 0 || !c.run.created_at || c.run.created_at + 2000 >= cutoff;
+    });
+    const earlierChildren = allChildren.filter((c) => !currentChildren.includes(c));
+    const visibleChildren = showEarlierSubagents
+      ? [...currentChildren, ...earlierChildren]
+      : currentChildren;
+    const pendingNonToolPrompts = (detail.prompts ?? []).filter(
+      (prm) => prm.status === "pending" && !isMobileToolApprovalPrompt(prm),
+    );
+
+    return (
+      <>
+        {/* Live Tasks Progress Card */}
+        {tasks.length > 0 && doneCnt < tasks.length && (
+          <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+            <Text style={[styles.promptTitle, { color: theme.text }]}>
+              Tasks · {doneCnt}/{tasks.length}
+            </Text>
+            {tasks.map((t, i) => {
+              const isDone = t.status === "done" || t.status === "completed";
+              const isRunningTask = t.status === "in_progress" || t.status === "running";
+              return (
+                <Text
+                  key={`task-${i}`}
+                  style={{
+                    fontSize: 12.5,
+                    color: isRunningTask ? theme.text : isDone ? theme.textMuted : theme.textSoft,
+                    fontWeight: isRunningTask ? "600" : "400",
+                  }}
+                >
+                  {isDone ? "✓ " : isRunningTask ? "● " : "○ "}
+                  {t.text}
+                </Text>
+              );
+            })}
+          </View>
+        )}
+
+        {/* Live Inspectable Subagents */}
+        {allChildren.length > 0 && (
+          <View style={{ gap: 8, marginVertical: 4 }}>
+            {visibleChildren.map((child) => {
+              const cid = child.run.id;
+              const cRun = child.run;
+              const cRunning = cRun.status === "running";
+              const isOpen = expandedChildren[cid] ?? false;
+              const cActs = (child.events ?? []).filter(
+                (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
+              );
+              const lastOut =
+                child.steps
+                  .map((s) => s.output || "")
+                  .filter(Boolean)
+                  .join("\n")
+                  .trim() || "";
+              const dotCol = cRunning
+                ? theme.warn
+                : cRun.status === "failed"
+                  ? theme.err
+                  : theme.ok;
+              return (
+                <View
+                  key={cid}
+                  style={[
+                    styles.subCard,
+                    {
+                      borderColor: cRunning ? theme.accent : theme.border,
+                      backgroundColor: theme.bgCard,
+                    },
+                  ]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Pressable
+                      style={[styles.subHead, { flex: 1 }]}
+                      onPress={() => onSelectColumn(cRun)}
+                    >
+                      <View style={[styles.subDot, { backgroundColor: dotCol }]} />
+                      <Text style={[styles.subTitle, { color: theme.accent }]} numberOfLines={1}>
+                        {cRun.role || cRun.title || "Subagent"}
+                      </Text>
+                      <Text style={[styles.subMeta, { color: theme.textMuted }]}>
+                        {child.steps[0]?.provider || ""} · {cRun.status} ↗
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={{ paddingHorizontal: 10, paddingVertical: 8 }}
+                      onPress={() =>
+                        setExpandedChildren((prev) => ({ ...prev, [cid]: !isOpen }))
+                      }
+                    >
+                      <Text style={{ color: theme.textMuted, fontSize: 12 }}>
+                        {isOpen ? "▾" : "▸"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {isOpen && (
+                    <View style={styles.subBody}>
+                      {cActs.length > 0 && (
+                        <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
+                          {cActs.slice(-4).map((ev) => (
+                            <Text
+                              key={ev.id}
+                              style={[
+                                styles.activityLine,
+                                { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
+                              ]}
+                              numberOfLines={2}
+                            >
+                              {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
+                              {ev.text.trim()}
+                            </Text>
+                          ))}
+                        </View>
+                      )}
+                      {lastOut ? (
+                        <Text
+                          style={[styles.subOutput, { color: theme.textSoft }]}
+                          numberOfLines={10}
+                        >
+                          {lastOut}
+                        </Text>
+                      ) : null}
+                      <View style={styles.subSteerRow}>
+                        <TextInput
+                          style={[
+                            styles.subSteerInput,
+                            {
+                              borderColor: theme.border,
+                              backgroundColor: theme.bgInput,
+                              color: theme.text,
+                            },
+                          ]}
+                          placeholder="Steer subagent…"
+                          placeholderTextColor={theme.textDim}
+                          value={childSteers[cid] || ""}
+                          onChangeText={(txt) =>
+                            setChildSteers((prev) => ({ ...prev, [cid]: txt }))
+                          }
+                        />
+                        <Pressable
+                          style={[
+                            styles.subSteerBtn,
+                            {
+                              backgroundColor: theme.accent,
+                              opacity: (childSteers[cid] || "").trim() ? 1 : 0.4,
+                            },
+                          ]}
+                          disabled={!(childSteers[cid] || "").trim() || childSteerBusy === cid}
+                          onPress={() => void steerChildAgent(cid)}
+                        >
+                          <Text style={[styles.subSteerBtnTxt, { color: theme.accentText }]}>
+                            {childSteerBusy === cid ? "…" : "Steer"}
+                          </Text>
+                        </Pressable>
+                        {cRunning && (
+                          <Pressable
+                            style={[styles.subStopBtn, { borderColor: theme.err }]}
+                            onPress={() =>
+                              void duetApi
+                                .cancelRun(host, cid)
+                                .then(() => onRefresh())
+                                .catch((err) =>
+                                  setActionErr(err instanceof Error ? err.message : "Failed stopping subagent"),
+                                )
+                            }
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.err }}>
+                              Stop
+                            </Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+            {earlierChildren.length > 0 && (
+              <Pressable
+                style={{
+                  alignSelf: "flex-start",
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                }}
+                onPress={() => setShowEarlierSubagents((v) => !v)}
+              >
+                <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                  {showEarlierSubagents
+                    ? `Hide ${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▾`
+                    : `${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▸`}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+
+        {/* Interactive Multi-Type Prompt Cards (pending non-tool prompts; tool approvals use sticky banner above composer) */}
+        {pendingNonToolPrompts.map((prm) => (
+          <MobilePromptCard
+            key={prm.id}
+            prompt={prm}
+            hostUrl={host.activeUrl}
+            onSubmit={async (ans) => {
+              try {
+                await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
+                if (prm.id.startsWith("t3prm_") && !prm.is_secret) {
+                  // Never echo secret-typed prompt questions into plaintext steers
+                  const secretIds = new Set<string>();
+                  try {
+                    const spec = JSON.parse(prm.spec_json || "{}") as {
+                      questions?: Array<{ id?: string; type?: string }>;
+                    };
+                    (spec.questions ?? []).forEach((q, qi) => {
+                      if ((q.type || "").toLowerCase() === "secret") {
+                        secretIds.add(q.id || `q${qi + 1}`);
+                      }
+                    });
+                  } catch {}
+                  const lines = Object.entries(ans)
+                    .filter(([k, v]) => !secretIds.has(k) && v !== undefined && v !== "")
+                    .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
+                  if (lines.length > 0) {
+                    await duetApi.steerRun(host, run.id, { note: lines.join("\n") });
+                  }
+                }
+                onRefresh();
+              } catch (err) {
+                setActionErr(err instanceof Error ? err.message : "Failed submitting answer");
+              }
+            }}
+            onDismiss={async () => {
+              try {
+                await duetApi.dismissPrompt(host, run.id, prm.id);
+                onRefresh();
+              } catch (err) {
+                setActionErr(err instanceof Error ? err.message : "Failed dismissing prompt");
+              }
+            }}
+          />
+        ))}
+        {keyboardVisible && (
+          <Pressable
+            style={{ flexGrow: 1, minHeight: 24 }}
+            onPress={() => Keyboard.dismiss()}
+          />
+        )}
+      </>
+    );
+  }, [
+    detail,
+    run,
+    activeTasks,
+    showEarlierSubagents,
+    expandedChildren,
+    childSteers,
+    childSteerBusy,
+    host,
+    keyboardVisible,
+    onRefresh,
+    onSelectColumn,
+    theme,
+  ]);
 
   return (
     <View
@@ -3321,356 +3769,19 @@ export const ThreadScreen = memo(function ThreadScreen({
           </Pressable>
         </ScrollView>
       ) : (
-      <FlatList
-        ref={scrollRef}
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        scrollEnabled={!scrollLocked}
-        scrollEventThrottle={48}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        onScrollBeginDrag={() => {
-          if (keyboardVisibleRef.current) Keyboard.dismiss();
-        }}
-        windowSize={7}
-        initialNumToRender={8}
-        maxToRenderPerBatch={6}
-        removeClippedSubviews={Platform.OS === "android"}
+      <MemoizedTurnList
+        listRef={scrollRef}
+        scrollLocked={scrollLocked}
+        keyboardVisibleRef={keyboardVisibleRef}
         data={visibleSteps}
-        keyExtractor={keyExtractorStep}
-        refreshControl={
-          <RefreshControl
-            refreshing={pullRefreshing}
-            tintColor={theme.accent}
-            colors={[theme.accent]}
-            onRefresh={() => {
-              void Haptics.selectionAsync();
-              setPullRefreshing(true);
-              void (async () => {
-                try {
-                  if (run && sourceLabel) {
-                    await duetApi.syncRun(host, run.id).catch(() => {});
-                  }
-                  await onRefresh();
-                } finally {
-                  setPullRefreshing(false);
-                }
-              })();
-            }}
-          />
-        }
-        onScroll={(e) => {
-          const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-          const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-          isNearBottomRef.current = distFromBottom < 96;
-          const canScroll = contentSize.height > layoutMeasurement.height + 100;
-          const shouldShow = canScroll && distFromBottom > 150;
-          setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
-        }}
-        onContentSizeChange={() => {
-          if (isRunning && isNearBottomRef.current) {
-            scrollRef.current?.scrollToEnd({ animated: false });
-          }
-        }}
-        ListHeaderComponent={
-          detail.steps.length > visibleTurnCount ? (
-            <Pressable
-              style={[
-                styles.loadEarlierBtn,
-                { borderColor: theme.border, backgroundColor: theme.bgCard },
-              ]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                setVisibleTurnCount((c) => c + 12);
-              }}
-            >
-              <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
-                Load earlier turns ({detail.steps.length - visibleTurnCount} hidden)
-              </Text>
-            </Pressable>
-          ) : detail.has_earlier_steps && onLoadFullHistory ? (
-            <Pressable
-              style={[
-                styles.loadEarlierBtn,
-                { borderColor: theme.border, backgroundColor: theme.bgCard },
-              ]}
-              disabled={loadingFullHistory}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                setLoadingFullHistory(true);
-                void onLoadFullHistory(run.id)
-                  .then(() => {
-                    setVisibleTurnCount((c) => Math.max(c, (detail.total_steps ?? detail.steps.length) + 20));
-                  })
-                  .finally(() => setLoadingFullHistory(false));
-              }}
-            >
-              <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
-                {loadingFullHistory
-                  ? "Loading full history…"
-                  : `Load earlier turns (${Math.max(1, (detail.total_steps ?? detail.steps.length) - detail.steps.length)} older on host)`}
-              </Text>
-            </Pressable>
-          ) : undefined
-        }
         renderItem={renderTurnItem}
-        ListFooterComponentStyle={{ flexGrow: 1 }}
-        ListFooterComponent={
-          <>
-
-        {/* Live Tasks Progress Card */}
-        {(() => {
-          const tasks = activeTasks;
-          const doneCnt = tasks.filter((t) => t.status === "done" || t.status === "completed" || t.status === "skipped").length;
-          if (tasks.length === 0 || doneCnt === tasks.length) return null;
-          return (
-            <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-              <Text style={[styles.promptTitle, { color: theme.text }]}>
-                Tasks · {doneCnt}/{tasks.length}
-              </Text>
-              {tasks.map((t, i) => {
-                const isDone = t.status === "done" || t.status === "completed";
-                const isRunning = t.status === "in_progress" || t.status === "running";
-                return (
-                  <Text
-                    key={`task-${i}`}
-                    style={{
-                      fontSize: 12.5,
-                      color: isRunning ? theme.text : isDone ? theme.textMuted : theme.textSoft,
-                      fontWeight: isRunning ? "600" : "400",
-                    }}
-                  >
-                    {isDone ? "✓ " : isRunning ? "● " : "○ "}
-                    {t.text}
-                  </Text>
-                );
-              })}
-            </View>
-          );
-        })()}
-
-        {/* Live Inspectable Subagents (finished subagents from earlier prompts hidden behind toggle) */}
-        {(detail.children ?? []).length > 0 && (() => {
-          const allChildren = detail.children ?? [];
-          const latestStep = detail.steps.length > 1 ? detail.steps[detail.steps.length - 1] : null;
-          const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
-          const currentChildren = allChildren.filter((c) => {
-            const st = c.run.status;
-            const live =
-              st === "running" ||
-              st === "pending" ||
-              st === "waiting_approval" ||
-              st === "waiting_input";
-            return live || cutoff === 0 || !c.run.created_at || c.run.created_at + 2000 >= cutoff;
-          });
-          const earlierChildren = allChildren.filter((c) => !currentChildren.includes(c));
-          const visibleChildren = showEarlierSubagents
-            ? [...currentChildren, ...earlierChildren]
-            : currentChildren;
-          return (
-          <View style={{ gap: 8, marginVertical: 4 }}>
-            {visibleChildren.map((child) => {
-              const cid = child.run.id;
-              const cRun = child.run;
-              const cRunning = cRun.status === "running";
-              const isOpen = expandedChildren[cid] ?? false;
-              const cActs = (child.events ?? []).filter(
-                (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
-              );
-              const lastOut =
-                child.steps
-                  .map((s) => s.output || "")
-                  .filter(Boolean)
-                  .join("\n")
-                  .trim() || "";
-              const dotCol =
-                cRunning
-                  ? theme.warn
-                  : cRun.status === "failed"
-                    ? theme.err
-                    : theme.ok;
-              return (
-                <View
-                  key={cid}
-                  style={[
-                    styles.subCard,
-                    {
-                      borderColor: cRunning ? theme.accent : theme.border,
-                      backgroundColor: theme.bgCard,
-                    },
-                  ]}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <Pressable
-                      style={[styles.subHead, { flex: 1 }]}
-                      onPress={() => onSelectColumn(cRun)}
-                    >
-                      <View style={[styles.subDot, { backgroundColor: dotCol }]} />
-                      <Text style={[styles.subTitle, { color: theme.accent }]} numberOfLines={1}>
-                        {cRun.role || cRun.title || "Subagent"}
-                      </Text>
-                      <Text style={[styles.subMeta, { color: theme.textMuted }]}>
-                        {child.steps[0]?.provider || ""} · {cRun.status} ↗
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      style={{ paddingHorizontal: 10, paddingVertical: 8 }}
-                      onPress={() =>
-                        setExpandedChildren((prev) => ({ ...prev, [cid]: !isOpen }))
-                      }
-                    >
-                      <Text style={{ color: theme.textMuted, fontSize: 12 }}>
-                        {isOpen ? "▾" : "▸"}
-                      </Text>
-                    </Pressable>
-                  </View>
-                  {isOpen && (
-                    <View style={styles.subBody}>
-                      {cActs.length > 0 && (
-                        <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
-                          {cActs.slice(-4).map((ev) => (
-                            <Text
-                              key={ev.id}
-                              style={[
-                                styles.activityLine,
-                                { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
-                              ]}
-                              numberOfLines={2}
-                            >
-                              {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
-                              {ev.text.trim()}
-                            </Text>
-                          ))}
-                        </View>
-                      )}
-                      {lastOut ? (
-                        <Text
-                          style={[styles.subOutput, { color: theme.textSoft }]}
-                          numberOfLines={10}
-                        >
-                          {lastOut}
-                        </Text>
-                      ) : null}
-                      <View style={styles.subSteerRow}>
-                        <TextInput
-                          style={[
-                            styles.subSteerInput,
-                            {
-                              borderColor: theme.border,
-                              backgroundColor: theme.bgInput,
-                              color: theme.text,
-                            },
-                          ]}
-                          placeholder="Steer subagent…"
-                          placeholderTextColor={theme.textDim}
-                          value={childSteers[cid] || ""}
-                          onChangeText={(txt) =>
-                            setChildSteers((prev) => ({ ...prev, [cid]: txt }))
-                          }
-                        />
-                        <Pressable
-                          style={[
-                            styles.subSteerBtn,
-                            {
-                              backgroundColor: theme.accent,
-                              opacity: (childSteers[cid] || "").trim() ? 1 : 0.4,
-                            },
-                          ]}
-                          disabled={!(childSteers[cid] || "").trim() || childSteerBusy === cid}
-                          onPress={() => void steerChildAgent(cid)}
-                        >
-                          <Text style={[styles.subSteerBtnTxt, { color: theme.accentText }]}>
-                            {childSteerBusy === cid ? "…" : "Steer"}
-                          </Text>
-                        </Pressable>
-                        {cRunning && (
-                          <Pressable
-                            style={[styles.subStopBtn, { borderColor: theme.err }]}
-                            onPress={() =>
-                              void duetApi
-                                .cancelRun(host, cid)
-                                .then(() => onRefresh())
-                                .catch((err) =>
-                                  setActionErr(err instanceof Error ? err.message : "Failed stopping subagent"),
-                                )
-                            }
-                          >
-                            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.err }}>
-                              Stop
-                            </Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </View>
-                  )}
-                </View>
-              );
-            })}
-            {earlierChildren.length > 0 && (
-              <Pressable
-                style={{
-                  alignSelf: "flex-start",
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: theme.border,
-                }}
-                onPress={() => setShowEarlierSubagents((v) => !v)}
-              >
-                <Text style={{ fontSize: 11, color: theme.textMuted }}>
-                  {showEarlierSubagents
-                    ? `Hide ${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▾`
-                    : `${earlierChildren.length} earlier ${earlierChildren.length === 1 ? "subagent" : "subagents"} ▸`}
-                </Text>
-              </Pressable>
-            )}
-          </View>
-          );
-        })()}
-
-        {/* Interactive Multi-Type Prompt Cards (pending non-tool prompts; tool approvals use sticky banner above composer) */}
-        {(detail.prompts ?? [])
-          .filter((prm) => prm.status === "pending" && !isMobileToolApprovalPrompt(prm))
-          .map((prm) => (
-          <MobilePromptCard
-            key={prm.id}
-            prompt={prm}
-            hostUrl={host.activeUrl}
-            onSubmit={async (ans) => {
-              try {
-                await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
-                if (prm.id.startsWith("t3prm_") && !prm.is_secret) {
-                  const lines = Object.entries(ans)
-                    .filter(([, v]) => v !== undefined && v !== "")
-                    .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
-                  if (lines.length > 0) {
-                    await duetApi.steerRun(host, run.id, { note: lines.join("\n") });
-                  }
-                }
-                onRefresh();
-              } catch (err) {
-                setActionErr(err instanceof Error ? err.message : "Failed submitting answer");
-              }
-            }}
-            onDismiss={async () => {
-              try {
-                await duetApi.dismissPrompt(host, run.id, prm.id);
-                onRefresh();
-              } catch (err) {
-                setActionErr(err instanceof Error ? err.message : "Failed dismissing prompt");
-              }
-            }}
-          />
-        ))}
-            {keyboardVisible && (
-              <Pressable
-                style={{ flexGrow: 1, minHeight: 24 }}
-                onPress={() => Keyboard.dismiss()}
-              />
-            )}
-          </>
-        }
+        refreshing={pullRefreshing}
+        onPullRefresh={handlePullRefresh}
+        tintColor={theme.accent}
+        onScroll={handleListScroll}
+        onContentSizeChange={handleListContentSizeChange}
+        listHeader={listHeaderEl}
+        listFooter={listFooterEl}
       />
       )}
 

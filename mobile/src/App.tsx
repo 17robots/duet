@@ -1095,6 +1095,8 @@ function DuetMobileInner() {
   useEffect(() => {
     void (async () => {
       const saved = await loadPairedHosts();
+      hostsRef.current = saved.hosts;
+      activeHostIdRef.current = saved.activeId;
       setHosts(saved.hosts);
       setActiveHostId(saved.activeId);
       setBooting(false);
@@ -1581,6 +1583,7 @@ function DuetMobileInner() {
                 ? { ...h, activeUrl: fallback.url, hostId: h.hostId || fallback.hostId }
                 : h,
             );
+            hostsRef.current = nextHosts;
             setHosts(nextHosts);
             persistHosts(nextHosts, host.id);
           } else {
@@ -2025,6 +2028,7 @@ function DuetMobileInner() {
                 ? { ...h, activeUrl: best.url, hostId: h.hostId || best.hostId }
                 : h,
             );
+            hostsRef.current = nextHosts;
             setHosts(nextHosts);
             persistHosts(nextHosts, activeHost.id);
           }
@@ -2299,37 +2303,35 @@ function DuetMobileInner() {
   };
 
   const handleHostAdded = (host: PairedHost) => {
-    setHosts((prev) => {
-      const filtered = prev.filter((h) => h.id !== host.id);
-      const next = [host, ...filtered];
-      persistHosts(next, host.id);
-      return next;
-    });
+    const next = [host, ...hostsRef.current.filter((h) => h.id !== host.id)];
+    hostsRef.current = next;
+    activeHostIdRef.current = host.id;
+    setHosts(next);
     setActiveHostId(host.id);
     resetHostSessionState();
+    persistHosts(next, host.id);
   };
 
   const handleRemoveHost = (hostId: string) => {
     const removingActive = activeHostIdRef.current === hostId;
-    setHosts((prev) => {
-      const next = prev.filter((h) => h.id !== hostId);
-      const nextActive = removingActive ? next[0]?.id ?? null : activeHostIdRef.current;
-      setActiveHostId(nextActive);
-      if (removingActive || next.length === 0) {
-        resetHostSessionState();
-      }
-      void deleteHostData(hostId).catch(() => {});
-      persistHosts(next, nextActive);
-      return next;
-    });
+    const next = hostsRef.current.filter((h) => h.id !== hostId);
+    const nextActive = removingActive ? next[0]?.id ?? null : activeHostIdRef.current;
+    hostsRef.current = next;
+    activeHostIdRef.current = nextActive;
+    setHosts(next);
+    setActiveHostId(nextActive);
+    if (removingActive || next.length === 0) {
+      resetHostSessionState();
+    }
+    void deleteHostData(hostId).catch(() => {});
+    persistHosts(next, nextActive);
   };
 
   const handleHostUrlUpdated = (hostId: string, url: string) => {
-    setHosts((prev) => {
-      const next = prev.map((h) => (h.id === hostId ? { ...h, activeUrl: url } : h));
-      persistHosts(next, activeHostIdRef.current);
-      return next;
-    });
+    const next = hostsRef.current.map((h) => (h.id === hostId ? { ...h, activeUrl: url } : h));
+    hostsRef.current = next;
+    setHosts(next);
+    persistHosts(next, activeHostIdRef.current);
   };
 
   const handleOptimisticSteer = useCallback(
@@ -2431,24 +2433,27 @@ function DuetMobileInner() {
   }, []);
   showBriefHudRef.current = showBriefHud;
 
-  const openThread = async (run: RunRecord) => {
-    void Haptics.selectionAsync();
-    closeDrawer();
-    setActiveTool(null);
-    setOpenRunId(run.id);
-    setUnreadRunIds((prev) => {
-      if (!prev[run.id]) return prev;
-      const next = { ...prev };
-      delete next[run.id];
-      return next;
-    });
-    // Always fetch fresh detail so switching back to a cached thread never shows stale turns/status
-    if (!detailsMap[run.id]) {
-      await loadRunDetail(run.id);
-    } else {
-      void loadRunDetail(run.id);
-    }
-  };
+  const openThread = useCallback(
+    async (run: RunRecord) => {
+      void Haptics.selectionAsync();
+      closeDrawer();
+      setActiveTool(null);
+      setOpenRunId(run.id);
+      setUnreadRunIds((prev) => {
+        if (!prev[run.id]) return prev;
+        const next = { ...prev };
+        delete next[run.id];
+        return next;
+      });
+      // Always fetch fresh detail so switching back to a cached thread never shows stale turns/status
+      if (!detailsMapRef.current[run.id]) {
+        await loadRunDetail(run.id);
+      } else {
+        void loadRunDetail(run.id);
+      }
+    },
+    [closeDrawer, loadRunDetail],
+  );
 
   const handleToggleUnread = useCallback((runId: string) => {
     void Haptics.selectionAsync();
@@ -3095,6 +3100,64 @@ function DuetMobileInner() {
     [runsByWs, activeStripWs],
   );
 
+  // Drawer animated interpolations (must be above early returns)
+  const drawerTranslateX = useMemo(
+    () =>
+      drawerAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [-drawerWidth - 12, 0],
+      }),
+    [drawerAnim, drawerWidth],
+  );
+  const backdropOpacity = useMemo(
+    () =>
+      drawerAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0, 0.56],
+      }),
+    [drawerAnim],
+  );
+
+  // Stable OverviewScreen callbacks (must be above early returns; read refs to avoid stale closures)
+  const handleOverviewRefresh = useCallback(() => {
+    const host = activeHostRef.current;
+    if (!host) return;
+    setRefreshing(true);
+    if (!connectedRef.current) setStreamEpoch((v) => v + 1);
+    void syncHost(host, { full: true, force: true, openRun: true }).finally(() =>
+      setRefreshing(false),
+    );
+  }, [syncHost]);
+
+  const handleOverviewSelectRun = useCallback(
+    (run: RunRecord) => {
+      void openThread(run);
+      closeOverviewAnimated(0);
+    },
+    [openThread, closeOverviewAnimated],
+  );
+
+  const handleOverviewNewInWorkspace = useCallback(
+    (ws: string) => {
+      startBlankChat(ws);
+      closeOverviewAnimated(0);
+    },
+    [startBlankChat, closeOverviewAnimated],
+  );
+
+  const handleOverviewOpenTool = useCallback(
+    (ws: string, tool: "files" | "diff" | "terminal") => {
+      setSelectedWsFilter(ws);
+      setToolClearingJump(tool);
+      closeOverviewAnimated(0);
+    },
+    [setToolClearingJump, closeOverviewAnimated],
+  );
+
+  const handleOverviewClose = useCallback(() => {
+    closeOverviewAnimated(0);
+  }, [closeOverviewAnimated]);
+
   if (booting) {
     return (
       <SafeAreaView
@@ -3223,23 +3286,6 @@ function DuetMobileInner() {
     { id: "terminal", title: "Live Shell", short: "Shell", sub: "Interactive PTY terminal", badge: "PTY" },
     { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View & drive desktop windows", badge: "LIVE" },
   ];
-
-  const drawerTranslateX = useMemo(
-    () =>
-      drawerAnim.interpolate({
-        inputRange: [0, 1],
-        outputRange: [-drawerWidth - 12, 0],
-      }),
-    [drawerAnim, drawerWidth],
-  );
-  const backdropOpacity = useMemo(
-    () =>
-      drawerAnim.interpolate({
-        inputRange: [0, 1],
-        outputRange: [0, 0.56],
-      }),
-    [drawerAnim],
-  );
 
   return (
     <SafeAreaView
@@ -3510,28 +3556,12 @@ function DuetMobileInner() {
               runs={runs}
               activeRunId={openRunId}
               refreshing={refreshing}
-              onRefresh={() => {
-                setRefreshing(true);
-                if (!connectedRef.current) setStreamEpoch((v) => v + 1);
-                void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
-                  setRefreshing(false),
-                );
-              }}
-              onSelectRun={(run) => {
-                void openThread(run);
-                closeOverviewAnimated(0);
-              }}
-              onNewInWorkspace={(ws) => {
-                startBlankChat(ws);
-                closeOverviewAnimated(0);
-              }}
-              onOpenToolForWorkspace={(ws, tool) => {
-                setSelectedWsFilter(ws);
-                setToolClearingJump(tool);
-                closeOverviewAnimated(0);
-              }}
+              onRefresh={handleOverviewRefresh}
+              onSelectRun={handleOverviewSelectRun}
+              onNewInWorkspace={handleOverviewNewInWorkspace}
+              onOpenToolForWorkspace={handleOverviewOpenTool}
               onMoveRunToWorkspace={moveRunToWorkspace}
-              onClose={() => closeOverviewAnimated(0)}
+              onClose={handleOverviewClose}
               onPinchOutProgress={handleOverviewPinchOutProgress}
               onPinchOutEnd={handleOverviewPinchOutEnd}
             />

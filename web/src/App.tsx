@@ -122,7 +122,6 @@ const PullRequestsModal = lazy(() => import("./PullRequestsModal"), { export: "P
 const IssuesModal = lazy(() => import("./IssuesModal"), { export: "IssuesModal" });
 const ThemeEditorModal = lazy(() => import("./ThemeEditorModal"), { export: "ThemeEditorModal" });
 const GuestShareModal = lazy(() => import("./GuestView"), { export: "GuestShareModal" });
-const GuestThreadPage = lazy(() => import("./GuestView"), { export: "GuestThreadPage" });
 const WelcomeWizard = lazy(() => import("./WelcomeWizard"), { export: "WelcomeWizard" });
 const RecentThreadsOverlay = lazy(() => import("./RecentThreadsOverlay"), { export: "RecentThreadsOverlay" });
 const DevicePane = lazy(() => import("./DevicePane"), { export: "DevicePane" });
@@ -156,22 +155,6 @@ import {
 } from "./types";
 
 export function App() {
-  const guestUrlToken = (() => {
-    try {
-      return new URLSearchParams(window.location.search).get("guest") || "";
-    } catch {
-      return "";
-    }
-  })();
-
-  if (guestUrlToken) {
-    return (
-      <Loading fallback={<div class="parity-modal-backdrop"><span class="mini-spinner" /></div>}>
-        <GuestThreadPage token={guestUrlToken} />
-      </Loading>
-    );
-  }
-
   return <AppMain />;
 }
 
@@ -286,6 +269,7 @@ function AppMain() {
       if (!(k in next)) {
         detailsCache.delete(k);
         const sig = runDetailSignals.get(k);
+        runDetailSignals.delete(k);
         if (sig) sig[1](undefined);
       }
     }
@@ -5122,6 +5106,13 @@ function AppMain() {
       .catch(() => {});
   };
 
+  // Persist boot_id, sync version, and prior-connection state per active machine across SSE reconnects
+  // so server restarts and state drift after disconnects (>3.5s) are always reconciled.
+  let seenBootId = 0;
+  let seenBootMachineId = "";
+  let seenSyncVersion = -1;
+  let hasConnectedOnce = false;
+
   const switchActiveMachine = async (hostId: string | null) => {
     setMachineMenuOpen(false);
     setWsMenuOpen(false);
@@ -5131,6 +5122,10 @@ function AppMain() {
     setSwitchingMachine(true);
     setConnected(false);
     try {
+      seenBootId = 0;
+      seenBootMachineId = "";
+      seenSyncVersion = -1;
+      hasConnectedOnce = false;
       // Pause outgoing sync writes while swapping host workspace state so placeholder defaults
       // never overwrite the destination host's saved sync_state before we fetch it.
       syncBootstrapped = false;
@@ -5223,10 +5218,6 @@ function AppMain() {
     }
   };
 
-  // Persist boot_id per active machine across SSE reconnects so server restarts during disconnect are detected
-  let seenBootId = 0;
-  let seenBootMachineId = "";
-
   // Live SSE stream bound to active machine (Local or Remote) — reconnects whenever streamEpoch bumps
   createEffect(
     () => streamEpoch(),
@@ -5235,9 +5226,9 @@ function AppMain() {
       if (curMach !== seenBootMachineId) {
         seenBootMachineId = curMach;
         seenBootId = 0;
+        seenSyncVersion = -1;
+        hasConnectedOnce = false;
       }
-      let seenSyncVersion = -1;
-      let readyCount = 0;
       let closedReconnectTimer: ReturnType<typeof setTimeout> | null = null;
       const subagentTimers = new Set<ReturnType<typeof setTimeout>>();
       let onDuetEvent: (rawData: string) => void = () => {};
@@ -5281,7 +5272,8 @@ function AppMain() {
           if (eventName === "ready") {
             lastSseActivityAt = Date.now();
             setConnected(true);
-            readyCount += 1;
+            const wasConnectedBefore = hasConnectedOnce;
+            hasConnectedOnce = true;
             refreshBudgetStatus();
             let readyBootId = 0;
             let readySyncVer: number | undefined;
@@ -5317,7 +5309,7 @@ function AppMain() {
                 })
                 .catch(() => {});
             }
-            if (readyCount > 1 || readyResync) {
+            if (wasConnectedBefore || readyResync) {
               reconcileOnReconnect(readySyncVer);
             } else if (readySyncVer !== undefined) {
               seenSyncVersion = readySyncVer;
@@ -5328,12 +5320,15 @@ function AppMain() {
             onDuetEvent(raw);
           }
         },
-        onError: () => {
+        onError: (_err, info) => {
           setConnected(false);
-          if (closedReconnectTimer === null) {
+          // Remote fetch-based SSE manages its own exponential backoff & Last-Event-ID;
+          // only restart streamEpoch when a native EventSource enters CLOSED state.
+          if (info?.managedReconnect) return;
+          if (info?.closed && closedReconnectTimer === null) {
             closedReconnectTimer = setTimeout(() => {
               closedReconnectTimer = null;
-              if (!connected()) {
+              if (!connected() && es.isClosed()) {
                 api.clearRunsEtagCache();
                 setStreamEpoch((v) => v + 1);
               }

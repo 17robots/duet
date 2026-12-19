@@ -1246,7 +1246,6 @@ const styles = StyleSheet.create({
   diffBox: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 8,
-    maxHeight: 380,
   },
   diffLine: { fontFamily: "monospace", fontSize: 11, lineHeight: 16, paddingHorizontal: 8 },
 });

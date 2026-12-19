@@ -856,15 +856,24 @@ fn is_readonly_tool_name(name: str) bool {
 
 fn is_edit_tool_name(name: str) bool {
   return name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit" ||
-    name == "write_file" || name == "edit_file"
+    name == "write_file" || name == "edit_file" ||
+    name == "write_to_file" || name == "replace_file_content" || name == "multi_replace_file_content"
 }
 
 fn is_protected_edit_target(path: str) bool {
   if path.len == 0 { return false }
-  if path == ".duet" || path == ".git" { return true }
-  if strings.starts_with(path, ".duet/") || strings.starts_with(path, ".git/") { return true }
-  if strings.contains(path, "/.duet/") || strings.ends_with(path, "/.duet") { return true }
-  if strings.contains(path, "/.git/") || strings.ends_with(path, "/.git") { return true }
+  start: usize = 0
+  for i in 0..(path.len + 1) {
+    if i == path.len || path[i] == '/' || path[i] == '\\' {
+      seg := path[start..i]
+      if eq_ascii_ci(seg, ".duet") || eq_ascii_ci(seg, ".git") ||
+        eq_ascii_ci(seg, "duet.dcf") || eq_ascii_ci(seg, ".duet.dcf")
+      {
+        return true
+      }
+      start = i + 1
+    }
+  }
   return false
 }
 
@@ -898,12 +907,6 @@ fn hook_allow_dir() str {
     }
   }
   return ".duet/tmp"
-}
-
-fn trimmed_slashes_str(p: str) str {
-  n := p.len
-  for n > 1 && p[n - 1] == '/' { n -= 1 }
-  return p[..n]
 }
 
 fn hook_allow_file(run_id: str) str in region {
@@ -1053,10 +1056,6 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     print_hook_decision(is_antigravity, "allow", "")
     return 0
   }
-  if !is_safe_relay_id(run_id, 128) {
-    print_hook_decision(is_antigravity, "deny", "Invalid DUET_RUN_ID")
-    return 0
-  }
 
   allow_dec := "allow"
   if is_antigravity { allow_dec = "auto_approve" }
@@ -1089,6 +1088,8 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   file_txt := json_str(tool_input, "file_path")
   if file_txt.len == 0 { file_txt = json_str(tool_input, "path") }
   if file_txt.len == 0 { file_txt = json_str(tool_input, "Path") }
+  if file_txt.len == 0 { file_txt = json_str(tool_input, "TargetFile") }
+  if file_txt.len == 0 { file_txt = json_str(tool_input, "AbsolutePath") }
   dangerous := cmd_txt.len > 0 && is_dangerous_shell_cmd(cmd_txt)
 
   audit_detail := cmd_txt

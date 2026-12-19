@@ -28,6 +28,35 @@ nocopy struct UniqueTmpSeq {
 
 g_tmp_seq: UniqueTmpSeq
 
+fn init_relay_globals() {
+  g_tmp_seq.lock = sync.mutex()
+  g_relay_rt.lock = sync.mutex()
+  g_relay_exec_pool.lock = sync.mutex()
+}
+
+fn has_crlf_or_nul(s: str) bool {
+  for i in 0..s.len {
+    c := s[i]
+    if c == '\r' || c == '\n' || c == 0 { return true }
+  }
+  return false
+}
+
+fn is_safe_relay_url(url: str) bool in region {
+  u := strings.trim(url)
+  if !is_safe_probe_endpoint_url(u) { return false }
+  low := strings.ascii_lower(u)
+  if strings.starts_with(low, "https://") { return true }
+  if is_loopback_origin(low) { return true }
+  // Also allow http://localhost:port/path or http://127.0.0.1:port/path
+  if strings.starts_with(low, "http://") {
+    rest := low[7..]
+    slash := strings.find_byte(rest, '/') catch rest.len
+    if is_loopback_origin(strings.format("http://{}", rest[..slash])) { return true }
+  }
+  return process.environment_or("DUET_ALLOW_INSECURE_RELAY", "") == "1"
+}
+
 fn next_unique_seq() u64 {
   sync.lock(&g_tmp_seq.lock)
   g_tmp_seq.seq += 1
@@ -279,7 +308,13 @@ fn relay_exec_local_request(
   local_port: u16,
   poll: *const RelayPollResponse,
 ) RelayRespondRequest in region {
-  if !is_safe_relay_id(poll.req_id, 64) || !is_safe_relay_method(poll.method) || !is_safe_relay_path(poll.path) {
+  if !is_safe_relay_id(poll.req_id, 64) ||
+    !is_safe_relay_method(poll.method) ||
+    !is_safe_relay_path(poll.path) ||
+    has_crlf_or_nul(poll.content_type) ||
+    has_crlf_or_nul(poll.auth_header) ||
+    has_crlf_or_nul(poll.guest_token)
+  {
     return RelayRespondRequest{
       req_id: poll.req_id,
       status: 400,
@@ -311,8 +346,8 @@ fn relay_exec_local_request(
   // Pre-create output file with 0600 permissions so response body is never world-readable
   _ = write_private_text(body_tmp, "")
 
-  // Put headers (including Authorization) into a 0600 curl config file so secrets never leak in argv
-  hdrs_buf: [3]str
+  // Put headers (including Authorization / X-Guest-Token) into a 0600 curl config file so secrets never leak in argv
+  hdrs_buf: [4]str
   hc: usize = 0
   hdrs_buf[hc] = "X-Duet-Proxied: 1"
   hc += 1
@@ -322,6 +357,10 @@ fn relay_exec_local_request(
   }
   if poll.auth_header.len > 0 {
     hdrs_buf[hc] = strings.format("Authorization: {}", poll.auth_header)
+    hc += 1
+  }
+  if poll.guest_token.len > 0 {
+    hdrs_buf[hc] = strings.format("X-Guest-Token: {}", poll.guest_token)
     hc += 1
   }
   if !write_curl_headers_config(cfg_tmp, hdrs_buf[..hc]) {
@@ -440,6 +479,186 @@ fn relay_exec_local_request(
   }
 }
 
+const MaxRelayExecWorkers: usize = 8
+
+struct RelayExecWorkerSlot {
+  active: bool,
+  starting: bool,
+  needs_join: bool,
+  local_port: u16,
+  curl: str,
+  relay_url: str,
+  machine_id: str,
+  secret: str,
+  mtok: str,
+  poll: RelayPollResponse,
+  job_mem: region,
+  tmem: ThreadMem,
+}
+
+nocopy struct RelayExecPool {
+  lock: sync.Mutex,
+  slots: [MaxRelayExecWorkers]RelayExecWorkerSlot,
+}
+
+g_relay_exec_pool: RelayExecPool
+
+fn relay_execute_and_respond(
+  curl: str,
+  local_port: u16,
+  relay_url: str,
+  machine_id: str,
+  secret: str,
+  cur_mtok: str,
+  parsed: *const RelayPollResponse,
+) {
+  region {
+    resp := relay_exec_local_request(curl, local_port, parsed)
+    resp.machine_id = machine_id
+    resp.secret = ""
+    resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
+    rsp_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
+    resp_tmp := strings.format(".duet/tmp/rly-rsp-{}.json", rsp_tag)
+    resp_cfg := strings.format(".duet/tmp/rly-rsp-{}.cfg", rsp_tag)
+    defer {
+      _ = fs.remove(resp_tmp) catch {}
+      _ = fs.remove(resp_cfg) catch {}
+    }
+    rsp_hdrs: [3]str
+    rshc: usize = 0
+    rsp_hdrs[rshc] = "Content-Type: application/json"
+    rshc += 1
+    if secret.len > 0 {
+      rsp_hdrs[rshc] = strings.format("X-Relay-Secret: {}", secret)
+      rshc += 1
+    }
+    rsp_hdrs[rshc] = strings.format("X-Machine-Token: {}", cur_mtok)
+    rshc += 1
+    if write_private_text(resp_tmp, resp_json) && write_curl_headers_config(resp_cfg, rsp_hdrs[..rshc]) {
+      resp_url := strings.format("{}/api/relay/respond", relay_url)
+      resp_argv: [16]str = [
+        curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "15",
+        "-K", resp_cfg, "-X", "POST",
+        "--data-binary", strings.format("@{}", resp_tmp),
+        "--", resp_url,
+      ]
+      _ = run_lab_cmd_timeout(curl, resp_argv[..], ".", 64 * KiB, 18) catch { break CmdCaptured{} }
+    }
+  }
+}
+
+fn relay_exec_worker_entry(slot: *RelayExecWorkerSlot) {
+  defer {
+    slot.curl = ""
+    slot.relay_url = ""
+    slot.machine_id = ""
+    slot.secret = ""
+    slot.mtok = ""
+    slot.poll = RelayPollResponse{}
+    #clear(&slot.job_mem)
+    sync.lock(&g_relay_exec_pool.lock)
+    slot.active = false
+    sync.unlock(&g_relay_exec_pool.lock)
+  }
+  relay_execute_and_respond(
+    slot.curl,
+    slot.local_port,
+    slot.relay_url,
+    slot.machine_id,
+    slot.secret,
+    slot.mtok,
+    &slot.poll,
+  )
+}
+
+fn dispatch_relay_exec_job(
+  curl: str,
+  local_port: u16,
+  relay_url: str,
+  machine_id: str,
+  secret: str,
+  cur_mtok: str,
+  parsed: *const RelayPollResponse,
+) {
+  sync.lock(&g_relay_exec_pool.lock)
+  slot_idx: isize = -1
+  for *slot, i in g_relay_exec_pool.slots[..] {
+    if !slot.active && !slot.starting {
+      if slot.needs_join && slot.tmem.thread != nil {
+        slot.starting = true
+        slot.needs_join = false
+        sync.unlock(&g_relay_exec_pool.lock)
+        posix.join(slot.tmem.thread) catch {}
+        sync.lock(&g_relay_exec_pool.lock)
+        slot.tmem.thread = nil
+        slot_idx = #cast(isize, i)
+        break
+      }
+      slot_idx = #cast(isize, i)
+      break
+    }
+  }
+  if slot_idx < 0 {
+    sync.unlock(&g_relay_exec_pool.lock)
+    // All worker slots busy: run inline rather than dropping the request
+    relay_execute_and_respond(curl, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
+    return
+  }
+  slot := &g_relay_exec_pool.slots[#cast(usize, slot_idx)]
+  slot.active = true
+  slot.starting = true
+  slot.local_port = local_port
+  slot.tmem.thread = nil
+  sync.unlock(&g_relay_exec_pool.lock)
+
+  #clear(&slot.job_mem)
+  in slot.job_mem {
+    slot.curl = #clone(curl)
+    slot.relay_url = #clone(relay_url)
+    slot.machine_id = #clone(machine_id)
+    slot.secret = #clone(secret)
+    slot.mtok = #clone(cur_mtok)
+    slot.poll = RelayPollResponse{
+      has_request: parsed.has_request,
+      req_id: #clone(parsed.req_id),
+      method: #clone(parsed.method),
+      path: #clone(parsed.path),
+      content_type: #clone(parsed.content_type),
+      auth_header: #clone(parsed.auth_header),
+      guest_token: #clone(parsed.guest_token),
+      body_b64: #clone(parsed.body_b64),
+    }
+  }
+  #clear(&slot.tmem.mem)
+  spawn_ok := true
+  in slot.tmem.mem {
+    slot.tmem.thread = posix.spawn<RelayExecWorkerSlot>(relay_exec_worker_entry, slot, thread.SpawnOptions{}) catch {
+      spawn_ok = false
+      break nil
+    }
+  }
+  if !spawn_ok {
+    slot.curl = ""
+    slot.relay_url = ""
+    slot.machine_id = ""
+    slot.secret = ""
+    slot.mtok = ""
+    slot.poll = RelayPollResponse{}
+    #clear(&slot.job_mem)
+    sync.lock(&g_relay_exec_pool.lock)
+    slot.active = false
+    slot.starting = false
+    slot.needs_join = false
+    sync.unlock(&g_relay_exec_pool.lock)
+    relay_execute_and_respond(curl, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
+    return
+  }
+  sync.lock(&g_relay_exec_pool.lock)
+  slot.needs_join = true
+  slot.starting = false
+  sync.unlock(&g_relay_exec_pool.lock)
+}
+
 fn relay_tunnel_entry(args: *RelayTunnelArgs) {
   eng := args.eng
   local_port := args.local_port
@@ -472,8 +691,8 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
         if curl.len == 0 {
           relay_rt_set_state(false, "curl not found on PATH")
           sleep_secs = 10
-        } else if !is_safe_http_url(st.url) {
-          relay_rt_set_state(false, "Relay URL must start with http:// or https://")
+        } else if !is_safe_relay_url(st.url) {
+          relay_rt_set_state(false, "Relay URL must use https:// for non-loopback hosts (or set DUET_ALLOW_INSECURE_RELAY=1)")
           sleep_secs = 10
         } else {
           _ = ensure_private_tmp_dir()
@@ -631,37 +850,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                       break RelayPollResponse{}
                     }
                     if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
-                      resp := relay_exec_local_request(curl, local_port, &parsed)
-                      resp.machine_id = st.machine_id
-                      resp.secret = ""
-                      resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
-                      rsp_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
-                      resp_tmp := strings.format(".duet/tmp/rly-rsp-{}.json", rsp_tag)
-                      resp_cfg := strings.format(".duet/tmp/rly-rsp-{}.cfg", rsp_tag)
-                      defer {
-                        _ = fs.remove(resp_tmp) catch {}
-                        _ = fs.remove(resp_cfg) catch {}
-                      }
-                      rsp_hdrs: [3]str
-                      rshc: usize = 0
-                      rsp_hdrs[rshc] = "Content-Type: application/json"
-                      rshc += 1
-                      if secret.len > 0 {
-                        rsp_hdrs[rshc] = strings.format("X-Relay-Secret: {}", secret)
-                        rshc += 1
-                      }
-                      rsp_hdrs[rshc] = strings.format("X-Machine-Token: {}", cur_mtok)
-                      rshc += 1
-                      if write_private_text(resp_tmp, resp_json) && write_curl_headers_config(resp_cfg, rsp_hdrs[..rshc]) {
-                        resp_url := strings.format("{}/api/relay/respond", st.url)
-                        resp_argv: [16]str = [
-                          curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "15",
-                          "-K", resp_cfg, "-X", "POST",
-                          "--data-binary", strings.format("@{}", resp_tmp),
-                          "--", resp_url,
-                        ]
-                        _ = run_lab_cmd_timeout(curl, resp_argv[..], ".", 64 * KiB, 18) catch { break CmdCaptured{} }
-                      }
+                      dispatch_relay_exec_job(curl, local_port, st.url, st.machine_id, secret, cur_mtok, &parsed)
                     }
                   }
                 }
@@ -717,6 +906,7 @@ struct RelayPendingReq {
   path: str,
   content_type: str,
   auth_header: str,
+  guest_token: str,
   body_b64: str,
   resp_status: u16,
   resp_ct: str,
@@ -727,6 +917,7 @@ struct RelayPendingReq {
 
 struct RelayConnSlot {
   active: bool,
+  starting: bool,
   needs_join: bool,
   app: *RelayServerApp,
   conn: net.Connection,
@@ -781,7 +972,7 @@ fn relay_build_headers(request: *const http.Request, dst: []http.Header) usize {
     n += 1
     dst[n] = http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" }
     n += 1
-    dst[n] = http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, X-Relay-Secret, X-Machine-Token" }
+    dst[n] = http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, X-Relay-Secret, X-Machine-Token, If-None-Match, Last-Event-ID" }
     n += 1
     dst[n] = http.Header{ name: "Access-Control-Max-Age", value: "86400" }
     n += 1
@@ -823,6 +1014,32 @@ fn relay_api_health(response: *http.Response, request: *const http.Request, app:
   )
 }
 
+const RelayMachineLeaseMs: i64 = 60_000
+
+fn relay_register_authorize(
+  existing_match: bool,
+  existing_tok: str,
+  last_seen: i64,
+  now: i64,
+  presented_mtok: str,
+) bool {
+  if !existing_match || existing_tok.len == 0 {
+    return true
+  }
+  is_fresh := (now - last_seen) < RelayMachineLeaseMs
+  if is_fresh {
+    // Active machine slot: caller MUST prove ownership with matching X-Machine-Token
+    if presented_mtok.len == 0 { return false }
+    return constant_time_eq(presented_mtok, existing_tok)
+  }
+  // Stale slot (>= 60s inactive): allow fresh re-registration without X-Machine-Token,
+  // but still reject a mismatched non-empty token.
+  if presented_mtok.len > 0 && !constant_time_eq(presented_mtok, existing_tok) {
+    return false
+  }
+  return true
+}
+
 fn relay_api_register(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   region {
     if relay_has_query_secret(request) {
@@ -849,6 +1066,10 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
     presented_mtok := strings.trim(http.request_header(request, "X-Machine-Token") catch "")
     now := unix_ms()
     fresh_tok := generate_random_hex(24)
+    if fresh_tok.len == 0 {
+      try send_api_error(response, 500, "system cryptographic RNG unavailable")
+      return
+    }
 
     sync.lock(&app.lock)
     slot_idx: isize = -1
@@ -877,14 +1098,15 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
     si := #cast(usize, slot_idx)
     if existing_match && app.machines[si].token_len > 0 {
       existing_tok := strings.from_bytes(app.machines[si].token[..app.machines[si].token_len])
+      if !relay_register_authorize(true, existing_tok, app.machines[si].last_seen, now, presented_mtok) {
+        sync.unlock(&app.lock)
+        try send_api_error(response, 401, "machine token required or mismatched for active machine")
+        return
+      }
       if presented_mtok.len > 0 {
-        if !constant_time_eq(presented_mtok, existing_tok) {
-          sync.unlock(&app.lock)
-          try send_api_error(response, 401, "machine token mismatch")
-          return
-        }
         issued_len = copy_fixed(issued_buf[..], existing_tok)
       } else {
+        // Stale slot re-registration after lease expiry: issue a fresh token
         app.machines[si].token_len = copy_fixed(app.machines[si].token[..], fresh_tok)
         issued_len = copy_fixed(issued_buf[..], fresh_tok)
       }
@@ -1032,6 +1254,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
         path: #clone(p.path),
         content_type: #clone(p.content_type),
         auth_header: #clone(p.auth_header),
+        guest_token: #clone(p.guest_token),
         body_b64: #clone(p.body_b64),
       }
       sync.lock(&app.lock)
@@ -1166,6 +1389,11 @@ fn relay_proxy_machine_request(
       x_tok := strings.trim(http.request_header(request, "X-Duet-Token") catch "")
       if x_tok.len > 0 { auth = strings.format("Bearer {}", x_tok) }
     }
+    guest_tok := strings.trim(http.request_header(request, "X-Guest-Token") catch "")
+    if has_crlf_or_nul(ct) || has_crlf_or_nul(auth) || has_crlf_or_nul(guest_tok) {
+      try send_api_error(response, 400, "invalid header characters")
+      return
+    }
     b64 := encode_base64(http.request_body_str(request))
 
     now_chk := unix_ms()
@@ -1222,6 +1450,7 @@ fn relay_proxy_machine_request(
     slot.path = ""
     slot.content_type = ""
     slot.auth_header = ""
+    slot.guest_token = ""
     slot.body_b64 = ""
     slot.resp_status = 504
     slot.resp_ct = "application/json"
@@ -1233,6 +1462,7 @@ fn relay_proxy_machine_request(
       slot.path = #clone(full_sub)
       slot.content_type = #clone(ct)
       slot.auth_header = #clone(auth)
+      slot.guest_token = #clone(guest_tok)
       slot.body_b64 = #clone(b64)
     }
 
@@ -1265,6 +1495,7 @@ fn relay_proxy_machine_request(
     slot.path = ""
     slot.content_type = ""
     slot.auth_header = ""
+    slot.guest_token = ""
     slot.body_b64 = ""
     slot.resp_ct = ""
     slot.resp_body_b64 = ""
@@ -1292,7 +1523,7 @@ fn relay_proxy_machine_request(
       return
     }
     raw_out := decode_base64(rb64)
-    if rct.len == 0 { rct = "application/json" }
+    if rct.len == 0 || has_crlf_or_nul(rct) { rct = "application/json" }
     // Always enforce sandbox CSP (no allow-scripts) for proxied uploads, raw files, or HTML/SVG/XML content
     // so untrusted artifacts can never execute JS on the Relay Web UI origin.
     // (X-Content-Type-Options: nosniff and Referrer-Policy: no-referrer are already set by relay_build_headers.)
@@ -1446,12 +1677,6 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
       continue
     }
 
-    if !head_res.chunked && (head_res.body_length > max_req_bytes || needed > max_req_bytes) {
-      err_resp := http.Response{ output: output, closing: true }
-      send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
-      return
-    }
-
     big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
     if big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
@@ -1557,6 +1782,7 @@ fn relay_conn_worker(slot: *RelayConnSlot) {
 }
 
 fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr in region {
+  init_relay_globals()
   asset_storage := #alloc([]http.Asset, MaxStaticAssets)
   assets := http.Assets{}
   has_assets := false
@@ -1606,18 +1832,19 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     sync.lock(&app.conn_lock)
     slot_idx: isize = -1
     for *slot, i in app.conn_slots[..] {
-      if !slot.active {
+      if !slot.active && !slot.starting {
         if slot.needs_join && slot.tmem.thread != nil {
+          slot.starting = true
           slot.needs_join = false
           sync.unlock(&app.conn_lock)
           posix.join(slot.tmem.thread) catch {}
           sync.lock(&app.conn_lock)
           slot.tmem.thread = nil
-        }
-        if !slot.active {
           slot_idx = #cast(isize, i)
           break
         }
+        slot_idx = #cast(isize, i)
+        break
       }
     }
     if slot_idx < 0 {
@@ -1627,6 +1854,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     }
     slot := &app.conn_slots[#cast(usize, slot_idx)]
     slot.active = true
+    slot.starting = true
     slot.app = app
     slot.conn = conn
     slot.tmem.thread = nil
@@ -1636,6 +1864,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
       slot.tmem.thread = posix.spawn<RelayConnSlot>(relay_conn_worker, slot, thread.SpawnOptions{}) catch {
         sync.lock(&app.conn_lock)
         slot.active = false
+        slot.starting = false
         slot.needs_join = false
         sync.unlock(&app.conn_lock)
         net.connection_close(&conn)
@@ -1644,6 +1873,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     }
     sync.lock(&app.conn_lock)
     slot.needs_join = true
+    slot.starting = false
     sync.unlock(&app.conn_lock)
   }
 }

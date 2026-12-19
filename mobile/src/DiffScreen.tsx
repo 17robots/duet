@@ -487,6 +487,28 @@ export function DiffScreen({
         ) : null}
       </View>
 
+      {subTab === "prs" && selectedPrNum ? (
+        <View style={{ flex: 1 }}>
+          <PrReviewView
+            host={host}
+            dir={activeDir}
+            prNumber={selectedPrNum}
+            prTitleHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.title}
+            prUrlHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.url}
+            onSelectPrNumber={(num) => setSelectedPrNum(num)}
+            onBack={() => setSelectedPrNum(null)}
+          />
+        </View>
+      ) : subTab === "issues" ? (
+        <View style={{ flex: 1 }}>
+          <IssuesBrowserView
+            host={host}
+            dir={activeDir}
+            workspace={selectedWs}
+            onStartThread={onFixInThread}
+          />
+        </View>
+      ) : (
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={
@@ -686,7 +708,7 @@ export function DiffScreen({
                         onPress={() =>
                           void runGitSync("push", {
                             bypassGuard: true,
-                            approveHooks: true,
+                            approveHooks: Boolean(syncStatus?.has_pre_push_hook),
                           })
                         }
                       >
@@ -804,17 +826,6 @@ export function DiffScreen({
             )}
           </>
         ) : subTab === "prs" ? (
-          selectedPrNum ? (
-            <PrReviewView
-              host={host}
-              dir={activeDir}
-              prNumber={selectedPrNum}
-              prTitleHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.title}
-              prUrlHint={prs?.prs.find((p) => String(p.number) === selectedPrNum)?.url}
-              onSelectPrNumber={(num) => setSelectedPrNum(num)}
-              onBack={() => setSelectedPrNum(null)}
-            />
-          ) : (
             <View style={{ gap: 8 }}>
               {(prs?.prs ?? []).map((pr) => (
                 <Pressable
@@ -842,14 +853,6 @@ export function DiffScreen({
                 </Text>
               )}
             </View>
-          )
-        ) : subTab === "issues" ? (
-          <IssuesBrowserView
-            host={host}
-            dir={activeDir}
-            workspace={selectedWs}
-            onStartThread={onFixInThread}
-          />
         ) : (
           <View style={{ gap: 10 }}>
             {(radar?.overlaps.length ?? 0) > 0 && (
@@ -936,6 +939,7 @@ export function DiffScreen({
           </View>
         )}
       </ScrollView>
+      )}
 
       {/* Local & Remote Branch Search / Switcher Modal */}
       <Modal
