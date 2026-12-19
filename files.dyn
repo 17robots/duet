@@ -3,27 +3,100 @@
 use "core/io"
 use "heap/encoding/json"
 use "heap/strings"
-use files_c "heap/c"
 use "std/fs"
 use "std/process"
 use "std/time"
 
-extern fn files_c_realpath "realpath"(path: cstr, resolved: rawptr) cstr
+fn join_path_parts(parts: []const str) str in region {
+  if parts.len == 0 { return "/" }
+  b := strings.make_builder(256)
+  for p in parts {
+    strings.push_byte(&b, '/')
+    strings.push(&b, p)
+  }
+  return strings.text(&b)
+}
 
 fn canonical_path(path: str) str in region {
   if path.len == 0 { return "" }
-  c_in := files_c.cstr_from_str(path) catch { return "" }
-  buf: [4096]u8
-  res := files_c_realpath(c_in, #cast(rawptr, &buf[0]))
-  if res == nil { return "" }
-  out := files_c.str_from_cstr(res, 4096) catch { return "" }
+  for i in 0..path.len {
+    if path[i] == 0 { return "" }
+  }
+  pending := path
+  if pending[0] != '/' {
+    cwd := process.current_directory() catch { return "" }
+    if cwd.len == 0 { return "" }
+    pending = strings.format("{}/{}", cwd, pending)
+  }
+
+  parts: [256]str
+  parts_len: usize = 0
+  symlink_hops: usize = 0
+
+  for pending.len > 0 {
+    // Skip leading slashes
+    start: usize = 0
+    for start < pending.len && pending[start] == '/' { start += 1 }
+    if start >= pending.len { break }
+    end := start
+    for end < pending.len && pending[end] != '/' { end += 1 }
+    seg := pending[start..end]
+    rest := if end < pending.len { pending[(end + 1)..] } else { "" }
+
+    if seg == "." {
+      pending = rest
+      continue
+    }
+    if seg == ".." {
+      if parts_len > 0 { parts_len -= 1 }
+      pending = rest
+      continue
+    }
+
+    if parts_len >= 256 { return "" }
+    parts[parts_len] = seg
+    cand := join_path_parts(parts[..(parts_len + 1)])
+    info := fs.link_metadata(cand) catch { return "" }
+    if fs.is_symbolic_link(info) {
+      symlink_hops += 1
+      if symlink_hops > 40 { return "" }
+      target := fs.read_link(cand) catch { return "" }
+      if target.len == 0 { return "" }
+      if target[0] == '/' {
+        parts_len = 0
+      }
+      pending = if rest.len > 0 {
+        strings.format("{}/{}", target, rest)
+      } else {
+        target
+      }
+      continue
+    }
+
+    parts_len += 1
+    if rest.len > 0 {
+      // Check if remaining path has non-slash content; non-directory cannot be traversed
+      has_more := false
+      for j in 0..rest.len {
+        if rest[j] != '/' {
+          has_more = true
+          break
+        }
+      }
+      if has_more && !fs.is_directory(info) { return "" }
+    }
+    pending = rest
+  }
+
+  out := join_path_parts(parts[..parts_len])
   return #clone(out)
 }
 
 fn canonical_parent_path(path: str) str in region {
   direct := canonical_path(path)
   if direct.len > 0 { return direct }
-  // Walk up to deepest existing ancestor so new files inside a workspace still validate against symlinks
+  // Walk up to deepest existing ancestor so new files inside a workspace still validate against symlinks,
+  // while rejecting any ".." segments in the nonexistent tail.
   cur := trim_trailing_slash(path)
   for cur.len > 1 {
     idx: isize = -1
@@ -31,6 +104,8 @@ fn canonical_parent_path(path: str) str in region {
       if cur[i] == '/' { idx = #cast(isize, i) }
     }
     if idx < 0 { break }
+    tail := cur[(#cast(usize, idx) + 1)..]
+    if tail == ".." { return "" }
     parent := if idx == 0 { "/" } else { cur[..#cast(usize, idx)] }
     resolved := canonical_path(parent)
     if resolved.len > 0 { return resolved }
