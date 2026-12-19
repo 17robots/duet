@@ -66,17 +66,9 @@ fn run_lab_cmd_limited(
   cwd: str,
   output_limit: usize,
 ) CmdCaptured!io.IoErr in region {
-  env: []str
-  has_claudecode := false
-  {
-    ebuf: [256]u8
-    region scratch(ebuf[..]) {
-      has_claudecode = process.environment_or("CLAUDECODE", "").len > 0
-    }
-  }
-  if has_claudecode {
-    env = inherit_environment()
-  }
+  // std/process treats an empty `environment` slice as an empty child env,
+  // not "inherit parent env", so always populate it via inherit_environment().
+  env := inherit_environment()
   dev_null_open := false
   dev_null := fs.open("/dev/null") catch { break fs.File{} }
   if fs.is_open(&dev_null) { dev_null_open = true }
