@@ -528,6 +528,76 @@ async function copyTableAsPng(table: HTMLTableElement): Promise<void> {
 const MAX_PROSE_CACHE = 800;
 const proseHtmlCache = new Map<string, string>();
 
+const BARE_UPLOAD_MEDIA_RE =
+  /(^|\s)(\/api\/uploads\/[A-Za-z0-9._-]+\.(?:mp4|webm|mov|mp3|wav|ogg|m4a)(?:\?[A-Za-z0-9_=&.%+-]*)?)/gi;
+const UPLOAD_THUMB_IMG_RE = /^(\/api\/uploads\/[^"?]+\.(?:png|jpe?g|webp))$/i;
+const SKIP_MATH_TRANSFORM_TAGS = new Set(["CODE", "PRE", "SCRIPT", "STYLE", "TEXTAREA"]);
+const SKIP_TEXT_TRANSFORM_TAGS = new Set([
+  "CODE",
+  "PRE",
+  "A",
+  "VIDEO",
+  "AUDIO",
+  "BUTTON",
+  "SCRIPT",
+  "STYLE",
+  "TEXTAREA",
+]);
+
+function hasSkippedAncestor(node: Node, tags: Set<string>): boolean {
+  let cur: Node | null = node.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && tags.has((cur as Element).tagName)) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
+  if (VIDEO_EXT_RE.test(url)) {
+    const wrap = document.createElement("div");
+    wrap.className = "md-media-wrap";
+    wrap.setAttribute("style", "margin:8px 0;");
+    const video = document.createElement("video");
+    video.controls = true;
+    video.preload = "none";
+    video.setAttribute("playsinline", "");
+    video.src = url;
+    video.setAttribute(
+      "style",
+      "max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;",
+    );
+    wrap.appendChild(video);
+    return wrap;
+  }
+  if (AUDIO_EXT_RE.test(url)) {
+    const wrap = document.createElement("div");
+    wrap.className = "md-media-wrap";
+    wrap.setAttribute(
+      "style",
+      label && label !== url
+        ? "margin:6px 0;display:flex;flex-direction:column;gap:4px;"
+        : "margin:6px 0;",
+    );
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.preload = "none";
+    audio.src = url;
+    audio.setAttribute("style", "max-width:100%;height:34px;");
+    wrap.appendChild(audio);
+    if (label && label !== url) {
+      const caption = document.createElement("span");
+      caption.setAttribute("style", "font-size:11px;color:var(--text-muted);");
+      caption.textContent = label;
+      wrap.appendChild(caption);
+    }
+    return wrap;
+  }
+  return null;
+}
+
 function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = false): string {
   const mathOn = isMathEnabled();
   const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1" : "0") + (mathOn ? "1:" : "0:") + md;
@@ -572,7 +642,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
     );
   }
 
-  let html = DOMPurify.sanitize(raw, {
+  const frag = DOMPurify.sanitize(raw, {
     ADD_ATTR: [
       "target",
       "rel",
@@ -583,85 +653,163 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
       "data-file-line",
       "data-thread-ref",
     ],
+    RETURN_DOM_FRAGMENT: true,
   });
+  if (!frag) return "";
 
-  // Restore trusted KaTeX-rendered math HTML (katex runs with trust: false)
+  // Restore trusted KaTeX-rendered math HTML (katex runs with trust: false) in prose text nodes only.
   if (mathTokens.size > 0) {
-    html = html.replace(/DUETMATHTOKEN(\d+)END/g, (m) => mathTokens.get(m) ?? m);
+    const mathNodes: Text[] = [];
+    const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = walker.nextNode())) {
+      const txt = n.nodeValue || "";
+      if (txt.includes("DUETMATHTOKEN") && !hasSkippedAncestor(n, SKIP_MATH_TRANSFORM_TAGS)) {
+        mathNodes.push(n as Text);
+      }
+    }
+    for (const textNode of mathNodes) {
+      const txt = textNode.nodeValue || "";
+      const repl = document.createDocumentFragment();
+      let lastIdx = 0;
+      const re = /DUETMATHTOKEN(\d+)END/g;
+      let m: RegExpExecArray | null;
+      let changed = false;
+      while ((m = re.exec(txt)) !== null) {
+        const rendered = mathTokens.get(m[0]);
+        if (!rendered) continue;
+        if (m.index > lastIdx) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx, m.index)));
+        }
+        const tpl = document.createElement("template");
+        tpl.innerHTML = rendered;
+        repl.appendChild(tpl.content);
+        lastIdx = m.index + m[0].length;
+        changed = true;
+      }
+      if (changed) {
+        if (lastIdx < txt.length) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx)));
+        }
+        textNode.parentNode?.replaceChild(repl, textNode);
+      }
+    }
   }
 
   // Upgrade media links (<a href="...mp4|webm|mov|mp3|wav|ogg|m4a">) into inline <video>/<audio> players
-  html = html.replace(
-    /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
-    (full, href: string, inner: string) => {
-      if (!isAllowedMediaHref(href)) return full;
-      const safeHref = escapeHtmlAttr(href);
-      if (VIDEO_EXT_RE.test(href)) {
-        return `<div class="md-media-wrap" style="margin:8px 0;"><video controls preload="metadata" playsinline src="${safeHref}" style="max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;"></video></div>`;
-      }
-      if (AUDIO_EXT_RE.test(href)) {
-        const label = inner.replace(/<[^>]+>/g, "").trim();
-        return `<div class="md-media-wrap" style="margin:6px 0;display:flex;flex-direction:column;gap:4px;"><audio controls preload="metadata" src="${safeHref}" style="max-width:100%;height:34px;"></audio>${label && label !== href ? `<span style="font-size:11px;color:var(--text-muted);">${escapeHtmlAttr(label)}</span>` : ""}</div>`;
-      }
-      return full;
-    },
-  );
+  for (const a of Array.from(frag.querySelectorAll("a[href]"))) {
+    const href = (a.getAttribute("href") || "").trim();
+    if (!href || href.includes("*") || !isAllowedMediaHref(href)) continue;
+    const label = (a.textContent || "").trim();
+    const embed = createMediaEmbedEl(href, label);
+    if (embed) {
+      a.replaceWith(embed);
+    }
+  }
 
-  // Also detect bare local upload media URLs in paragraphs (e.g. /api/uploads/clip.mp4 or /api/uploads/voice.m4a)
-  html = html.replace(
-    /(^|[\s>])(\/api\/uploads\/[^\s<"']+\.(?:mp4|webm|mov|mp3|wav|ogg|m4a)(?:\?[^\s<"']*)?)/gi,
-    (full, pre: string, url: string) => {
-      const safeUrl = escapeHtmlAttr(url);
-      if (VIDEO_EXT_RE.test(url)) {
-        return `${pre}<div class="md-media-wrap" style="margin:8px 0;"><video controls preload="metadata" playsinline src="${safeUrl}" style="max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;"></video></div>`;
+  // Also detect bare local upload media URLs in prose text nodes only (never inside <code>/<pre>/<a>/etc.)
+  const mediaTextNodes: Text[] = [];
+  {
+    const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = walker.nextNode())) {
+      const txt = n.nodeValue || "";
+      if (txt.includes("/api/uploads/") && !hasSkippedAncestor(n, SKIP_TEXT_TRANSFORM_TAGS)) {
+        mediaTextNodes.push(n as Text);
       }
-      if (AUDIO_EXT_RE.test(url)) {
-        return `${pre}<div class="md-media-wrap" style="margin:6px 0;"><audio controls preload="metadata" src="${safeUrl}" style="max-width:100%;height:34px;"></audio></div>`;
+    }
+  }
+  for (const textNode of mediaTextNodes) {
+    const txt = textNode.nodeValue || "";
+    BARE_UPLOAD_MEDIA_RE.lastIndex = 0;
+    const repl = document.createDocumentFragment();
+    let lastIdx = 0;
+    let m: RegExpExecArray | null;
+    let changed = false;
+    while ((m = BARE_UPLOAD_MEDIA_RE.exec(txt)) !== null) {
+      const pre = m[1];
+      const url = m[2];
+      const embed = createMediaEmbedEl(url);
+      if (!embed) continue;
+      const beforeEnd = m.index + pre.length;
+      if (beforeEnd > lastIdx) {
+        repl.appendChild(document.createTextNode(txt.slice(lastIdx, beforeEnd)));
       }
-      return full;
-    },
-  );
+      repl.appendChild(embed);
+      lastIdx = m.index + m[0].length;
+      changed = true;
+    }
+    if (changed) {
+      if (lastIdx < txt.length) {
+        repl.appendChild(document.createTextNode(txt.slice(lastIdx)));
+      }
+      textNode.parentNode?.replaceChild(repl, textNode);
+    }
+  }
 
   // Make task-list checkboxes interactive (remove disabled attribute and annotate index)
   let taskIdx = 0;
-  html = html.replace(
-    /<input\b([^>]*?)type="checkbox"([^>]*?)>/gi,
-    (_m, pre: string, post: string) => {
-      const combined = `${pre} ${post}`.replace(/\bdisabled(?:="[^"]*")?/gi, "").trim();
-      const idx = taskIdx++;
-      return `<input type="checkbox" class="md-task-cb" data-task-idx="${idx}" style="cursor:pointer;accent-color:var(--accent);vertical-align:middle;margin-right:6px;" ${combined}>`;
-    },
-  );
-
-  // Attach 5-format table copy toolbar to every rendered <table>
-  if (html.includes("<table")) {
-    html = html.replace(
-      /<table\b([^>]*)>([\s\S]*?)<\/table>/gi,
-      (_m, attrs: string, inner: string) =>
-        `<div class="md-table-wrap" style="margin:10px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface);">` +
-        buildTableToolbarHtml() +
-        `<div class="md-table-scroll" style="overflow-x:auto;"><table${attrs}>${inner}</table></div>` +
-        `</div>`,
+  for (const cb of Array.from(frag.querySelectorAll('input[type="checkbox"]'))) {
+    cb.removeAttribute("disabled");
+    cb.classList.add("md-task-cb");
+    cb.setAttribute("data-task-idx", String(taskIdx++));
+    cb.setAttribute(
+      "style",
+      "cursor:pointer;accent-color:var(--accent);vertical-align:middle;margin-right:6px;",
     );
   }
 
+  // Attach 5-format table copy toolbar to every top-level rendered <table>
+  for (const table of Array.from(frag.querySelectorAll("table"))) {
+    if (table.parentElement?.closest("table, .md-table-wrap")) continue;
+    const wrap = document.createElement("div");
+    wrap.className = "md-table-wrap";
+    wrap.setAttribute(
+      "style",
+      "margin:10px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface);",
+    );
+    const tpl = document.createElement("template");
+    tpl.innerHTML = buildTableToolbarHtml();
+    wrap.appendChild(tpl.content);
+    const scroll = document.createElement("div");
+    scroll.className = "md-table-scroll";
+    scroll.setAttribute("style", "overflow-x:auto;");
+    table.replaceWith(wrap);
+    scroll.appendChild(table);
+    wrap.appendChild(scroll);
+  }
+
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
-  html = html.replace(
-    /<img\s+([^>]*?)src="(\/api\/uploads\/[^"?]+\.(?:png|jpe?g|webp))"/gi,
-    (_m, pre: string, src: string) =>
-      `<img ${pre}src="${src}?w=800" data-full-src="${src}" loading="lazy" decoding="async"`,
-  );
+  for (const img of Array.from(frag.querySelectorAll("img[src]"))) {
+    const src = img.getAttribute("src") || "";
+    if (!UPLOAD_THUMB_IMG_RE.test(src)) continue;
+    img.setAttribute("data-full-src", src);
+    img.setAttribute("src", `${src}?w=800`);
+    img.setAttribute("loading", "lazy");
+    img.setAttribute("decoding", "async");
+  }
 
   if (linkifyFiles) {
-    html = html.replace(/<code>([^<]+)<\/code>/g, (full, inner: string) => {
-      const trimmed = inner.trim();
+    for (const code of Array.from(frag.querySelectorAll("code"))) {
+      if (code.childElementCount > 0) continue;
+      if (code.parentElement?.closest("pre, a, button")) continue;
+      const trimmed = (code.textContent || "").trim();
       const m = trimmed.match(FILE_REF_RE);
-      if (!m) return full;
-      const safePath = escapeHtmlAttr(m[1]);
-      const lineAttr = m[2] ? ` data-file-line="${m[2]}"` : "";
-      return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${m[2] ? `:${m[2]}` : ""} in Files pane">${trimmed}</button>`;
-    });
+      if (!m) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "md-file-ref";
+      btn.setAttribute("data-file-path", m[1]);
+      if (m[2]) btn.setAttribute("data-file-line", m[2]);
+      btn.title = `Open ${m[1]}${m[2] ? `:${m[2]}` : ""} in Files pane`;
+      btn.textContent = trimmed;
+      code.replaceWith(btn);
+    }
   }
+
+  const container = document.createElement("div");
+  container.appendChild(frag);
+  const html = container.innerHTML;
 
   if (md.length <= 24576) {
     if (proseHtmlCache.size >= MAX_PROSE_CACHE) {

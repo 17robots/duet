@@ -36,7 +36,11 @@ struct DesktopWindowState {
   zoom_pct: i32,
   fullscreen: bool,
   base_host: str,
+  start_url: str,
+  media_enabled: bool,
   last_quit_press_ms: i64,
+  last_crash_ms: i64,
+  crash_count: i32,
   bg_rgba: GdkRGBA,
 }
 
@@ -74,6 +78,7 @@ extern fn web_view_set_bg "webkit_web_view_set_background_color"(view: rawptr, r
 extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: cstr)
+extern fn web_view_uri "webkit_web_view_get_uri"(view: rawptr) cstr
 extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: cstr, base_uri: cstr)
 extern fn web_view_reload "webkit_web_view_reload"(view: rawptr)
 extern fn web_view_reload_bypass "webkit_web_view_reload_bypass_cache"(view: rawptr)
@@ -89,6 +94,7 @@ extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
 extern fn settings_smooth_scrolling "webkit_settings_set_enable_smooth_scrolling"(settings: rawptr, enabled: c.int)
+extern fn settings_enable_media "webkit_settings_set_enable_media"(settings: rawptr, enabled: c.int)
 extern fn settings_hw_accel "webkit_settings_set_hardware_acceleration_policy"(settings: rawptr, policy: c.int)
 extern fn mem_pressure_new "webkit_memory_pressure_settings_new"() rawptr
 extern fn mem_pressure_free "webkit_memory_pressure_settings_free"(settings: rawptr)
@@ -483,6 +489,122 @@ fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, u
   return 0
 }
 
+fn gst_plugin_dir_has_autodetect(dir_list: str) bool {
+  if dir_list.len == 0 { return false }
+  start: usize = 0
+  for i in 0..(dir_list.len + 1) {
+    if i == dir_list.len || dir_list[i] == ':' {
+      entry := strings.trim(dir_list[start..i])
+      if entry.len > 0 {
+        region scratch {
+          if strings.ends_with(entry, "libgstautodetect.so") && fs.exists(entry) {
+            return true
+          }
+          cand := strings.format("{}/libgstautodetect.so", trimmed_slashes(entry))
+          if fs.exists(cand) { return true }
+        }
+      }
+      start = i + 1
+    }
+  }
+  return false
+}
+
+// WebKitGTK's MediaPlayerPrivateGStreamer::createAudioSink() calls
+// makeGStreamerElement("autoaudiosink") and aborts the WebKitWebProcess if
+// gst-plugins-good (libgstautodetect.so) is not installed. Probe for it once at
+// startup so missing optional GStreamer plugins never black-screen the app.
+fn has_gst_autoaudiosink() bool {
+  region {
+    override_env := strings.trim(process.environment_or("DUET_ENABLE_MEDIA", ""))
+    if override_env == "1" || override_env == "true" { return true }
+    if override_env == "0" || override_env == "false" { return false }
+
+    if gst_plugin_dir_has_autodetect(process.environment_or("GST_PLUGIN_PATH", "")) { return true }
+    if gst_plugin_dir_has_autodetect(process.environment_or("GST_PLUGIN_PATH_1_0", "")) { return true }
+    if gst_plugin_dir_has_autodetect(process.environment_or("GST_PLUGIN_SYSTEM_PATH_1_0", "")) { return true }
+    if gst_plugin_dir_has_autodetect(process.environment_or("GST_PLUGIN_SYSTEM_PATH", "")) { return true }
+
+    if fs.exists("/usr/lib/gstreamer-1.0/libgstautodetect.so") { return true }
+    if fs.exists("/usr/lib64/gstreamer-1.0/libgstautodetect.so") { return true }
+    if fs.exists("/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstautodetect.so") { return true }
+    if fs.exists("/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstautodetect.so") { return true }
+    if fs.exists("/usr/local/lib/gstreamer-1.0/libgstautodetect.so") { return true }
+  }
+  return false
+}
+
+fn escape_html_text(src: str) str in region {
+  b := strings.make_builder(src.len + 16)
+  for ch in src {
+    if ch == '&' {
+      strings.push(&b, "&amp;")
+    } else if ch == '<' {
+      strings.push(&b, "&lt;")
+    } else if ch == '>' {
+      strings.push(&b, "&gt;")
+    } else if ch == '"' {
+      strings.push(&b, "&quot;")
+    } else {
+      strings.push_byte(&b, ch)
+    }
+  }
+  return strings.text(&b)
+}
+
+fn renderer_crash_page(reason: str, url: str) str in region {
+  safe_reason := escape_html_text(reason)
+  safe_url := escape_html_text(url)
+  reload_btn := ""
+  if safe_url.len > 0 {
+    reload_btn = strings.format(
+      "<a class=\"btn\" href=\"{}\">Reload duet</a>",
+      safe_url,
+    )
+  }
+  return strings.format(
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:540px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#f87171}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}</style></head><body><main><h1>duet renderer stopped</h1><p>The WebKit web process terminated ({}). Your local server and threads are unaffected. Press Ctrl+R or click below to reload.</p>{}</main></body></html>",
+    safe_reason,
+    reload_btn,
+  )
+}
+
+fn on_web_process_terminated(view: rawptr, reason: c.int, user_data: rawptr) {
+  if view == nil || user_data == nil { return }
+  // 2 = WEBKIT_WEB_PROCESS_TERMINATED_BY_API
+  if reason == 2 { return }
+  st := #cast(*DesktopWindowState, user_data)
+  reason_label := "crashed"
+  if reason == 1 {
+    reason_label = "exceeded memory limit"
+  }
+  console.eprintln("duet-desktop: WebKitWebProcess terminated ({})", reason_label)
+
+  now_ms := monotonic_ms()
+  if st.last_crash_ms == 0 || now_ms < st.last_crash_ms || now_ms - st.last_crash_ms > 15000 {
+    st.crash_count = 0
+  }
+  st.crash_count += 1
+  st.last_crash_ms = now_ms
+
+  region {
+    target_url := st.start_url
+    raw_uri := web_view_uri(view)
+    if raw_uri != nil {
+      cur_uri := c.str_from_cstr(raw_uri, 8192) catch ""
+      if cur_uri.len > 0 && !strings.starts_with(cur_uri, "about:") && !strings.starts_with(cur_uri, "data:") {
+        target_url = cur_uri
+      }
+    }
+    if st.crash_count <= 2 && target_url.len > 0 {
+      console.eprintln("duet-desktop: reloading {} after renderer crash ({}/2)", target_url, st.crash_count)
+      web_view_load(view, c.cstr_from_str(target_url) catch nil)
+    } else {
+      web_view_load_html(view, c.cstr_from_str(renderer_crash_page(reason_label, target_url)) catch nil, nil)
+    }
+  }
+}
+
 fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) rawptr {
   if parent_view == nil || nav_action == nil || user_data == nil { return nil }
   req := nav_action_request(nav_action)
@@ -515,6 +637,9 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     settings_clipboard(settings, 1)
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)
+    if !st.media_enabled {
+      settings_enable_media(settings, 0)
+    }
     if process.environment_or("DUET_DEVTOOLS", "").len > 0 {
       settings_developer_extras(settings, 1)
     }
@@ -527,6 +652,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     _ = signal_connect_data(child_view, c.cstr_from_str("close") catch nil, #cast(rawptr, on_child_close), child_win, nil, 0)
     _ = signal_connect_data(child_view, c.cstr_from_str("decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), user_data, nil, 0)
     _ = signal_connect_data(child_view, c.cstr_from_str("create") catch nil, #cast(rawptr, on_web_create), user_data, nil, 0)
+    _ = signal_connect_data(child_view, c.cstr_from_str("web-process-terminated") catch nil, #cast(rawptr, on_web_process_terminated), user_data, nil, 0)
   }
   // WebKitWebView::create transfers a full reference to its caller while child_win holds its container ref.
   _ = object_ref(child_view)
@@ -589,8 +715,8 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
   mps := mem_pressure_new()
   if mps != nil {
     mem_pressure_set_limit(mps, 1024)
-    mem_pressure_set_conservative(mps, 0.80)
     mem_pressure_set_strict(mps, 0.92)
+    mem_pressure_set_conservative(mps, 0.80)
     mem_pressure_set_kill(mps, 0.0)
     mem_pressure_set_poll(mps, 30.0)
     data_manager_set_mem_pressure(mps)
@@ -613,6 +739,11 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
   // consistently instead of falling back to CPU Cairo software rasterization (ON_DEMAND is
   // deprecated in WebKitGTK 2.54 and causes compositing mode thrash on scroll/hover).
   settings_hw_accel(settings, 1)
+  media_enabled := has_gst_autoaudiosink()
+  if !media_enabled {
+    console.eprintln("duet-desktop: GStreamer autoaudiosink (gst-plugins-good) not found; disabling HTML5 media playback to prevent WebKitWebProcess crashes")
+    settings_enable_media(settings, 0)
+  }
   if process.environment_or("DUET_DEVTOOLS", "").len > 0 {
     settings_developer_extras(settings, 1)
   }
@@ -623,7 +754,11 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
     zoom_pct: load_zoom_pct(),
     fullscreen: false,
     base_host: url_origin(url),
+    start_url: url,
+    media_enabled: media_enabled,
     last_quit_press_ms: 0,
+    last_crash_ms: 0,
+    crash_count: 0,
     bg_rgba: bg_rgba,
   }
   if state.zoom_pct != 100 {
@@ -632,6 +767,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
   _ = signal_connect_data(window, c.cstr_from_str("key-press-event") catch nil, #cast(rawptr, on_window_key_press), &state, nil, 0)
   _ = signal_connect_data(view, c.cstr_from_str("decide-policy") catch nil, #cast(rawptr, on_web_decide_policy), &state, nil, 0)
   _ = signal_connect_data(view, c.cstr_from_str("create") catch nil, #cast(rawptr, on_web_create), &state, nil, 0)
+  _ = signal_connect_data(view, c.cstr_from_str("web-process-terminated") catch nil, #cast(rawptr, on_web_process_terminated), &state, nil, 0)
 
   container_add(window, view)
   if problem.len > 0 {
