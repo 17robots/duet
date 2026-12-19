@@ -514,7 +514,23 @@ export function App() {
   let syncSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let syncBootstrapped = false;
 
-  const applyRemoteSyncState = (rawJson: string, isInitialBoot = false) => {
+  const sameWorkspaceState = (
+    wsA: string[],
+    dirsA: Record<string, string>,
+    wsB: string[],
+    dirsB: Record<string, string>,
+  ): boolean => {
+    if (wsA.length !== wsB.length || wsA.some((w, i) => w !== wsB[i])) return false;
+    const keysA = Object.keys(dirsA);
+    const keysB = Object.keys(dirsB);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k) => dirsA[k] === dirsB[k]);
+  };
+
+  const applyRemoteSyncState = (
+    rawJson: string,
+    isInitialBoot = false,
+  ): { ws: string[]; dirs: Record<string, string>; activeWs: string } | null => {
     try {
       const payload = JSON.parse(rawJson) as {
         workspaces_json?: string;
@@ -525,23 +541,31 @@ export function App() {
         ? (JSON.parse(payload.workspace_dirs_json) as Record<string, string>)
         : {};
       if (Array.isArray(remoteWs) && remoteWs.length > 0) {
+        if (syncSaveTimer) {
+          clearTimeout(syncSaveTimer);
+          syncSaveTimer = null;
+        }
         const localRemoved = isInitialBoot ? new Set(removedWorkspaces()) : new Set<string>();
         const filteredRemote = remoteWs.filter((w) => w === HOME_WS || !localRemoved.has(w));
         const nextWs = ensureHomeAtTop(filteredRemote);
         const nextWsSet = new Set(nextWs);
-        const nextDirs: Record<string, string> = { [HOME_WS]: "" };
-        for (const w of nextWs) {
-          if (w === HOME_WS) continue;
-          const d = remoteDirs[w] ?? workspaceDirs()[w];
-          if (d !== undefined) nextDirs[w] = d;
-        }
+        let nextDirs: Record<string, string> = { [HOME_WS]: "" };
+        setWorkspaceDirs((prevDirs) => {
+          const built: Record<string, string> = { [HOME_WS]: "" };
+          for (const w of nextWs) {
+            if (w === HOME_WS) continue;
+            const d = remoteDirs[w] ?? prevDirs[w];
+            if (d !== undefined) built[w] = d;
+          }
+          nextDirs = built;
+          return built;
+        });
         // If remote explicitly added back a workspace after boot, unmark it from removedWorkspaces
         if (!isInitialBoot) {
           setRemovedWorkspaces((prev) => prev.filter((w) => !nextWsSet.has(w)));
         }
         lastSyncedSig = JSON.stringify({ ws: nextWs, dirs: nextDirs });
         setWorkspaces(nextWs);
-        setWorkspaceDirs(nextDirs);
         setColumnsByWs((prev) => {
           let changed = false;
           const next: Record<string, StripColumn[]> = {};
@@ -558,18 +582,67 @@ export function App() {
           }
           return changed ? next : prev;
         });
-        if (!nextWsSet.has(activeWorkspace())) {
-          setActiveWorkspace(nextWs.find((w) => w !== HOME_WS) ?? HOME_WS);
+        let nextAct = activeWorkspace();
+        if (!nextWsSet.has(nextAct)) {
+          nextAct = nextWs.find((w) => w !== HOME_WS) ?? HOME_WS;
+          setActiveWorkspace(nextAct);
         }
         setWarmWorkspaces((prev) => {
           const filtered = prev.filter((w) => nextWsSet.has(w));
-          const curAct = activeWorkspace();
-          return filtered.includes(curAct) ? filtered : [...filtered.slice(-1), curAct];
+          return filtered.includes(nextAct) ? filtered : [...filtered.slice(-1), nextAct];
         });
+        return { ws: nextWs, dirs: nextDirs, activeWs: nextAct };
       }
     } catch {
       // ignore malformed sync frames
     }
+    return null;
+  };
+
+  const bootstrapSyncFromServer = (isInitialBoot = true) => {
+    void api
+      .syncStateGet()
+      .then((remote) => {
+        const hasRemoteWs =
+          remote.version > 0 && Boolean(remote.workspaces_json) && remote.workspaces_json !== "[]";
+        let applied: { ws: string[]; dirs: Record<string, string>; activeWs: string } | null = null;
+        if (hasRemoteWs) {
+          applied = applyRemoteSyncState(JSON.stringify(remote), isInitialBoot);
+          // If the server returned non-empty workspaces that failed to parse/apply,
+          // do not enable sync writes or overwrite server state with local defaults.
+          if (!applied) return;
+        }
+        syncBootstrapped = true;
+        // Solid 2.0 defers signal writes until flush, so read the applied values directly
+        // instead of re-reading workspaces()/workspaceDirs() synchronously after setters.
+        const ws = applied ? applied.ws : workspaces();
+        const dirs = applied ? applied.dirs : workspaceDirs();
+        const act = applied ? applied.activeWs : activeWorkspace();
+        lastSyncedSig = JSON.stringify({ ws, dirs });
+        let remoteWs: string[] = [];
+        let remoteDirs: Record<string, string> = {};
+        try {
+          remoteWs = remote.workspaces_json ? (JSON.parse(remote.workspaces_json) as string[]) : [];
+          remoteDirs = remote.workspace_dirs_json
+            ? (JSON.parse(remote.workspace_dirs_json) as Record<string, string>)
+            : {};
+        } catch {}
+        if (remote.version === 0 || !sameWorkspaceState(ws, dirs, remoteWs, remoteDirs)) {
+          void api
+            .syncStateSave({
+              version: remote.version,
+              workspaces_json: JSON.stringify(ws),
+              workspace_dirs_json: JSON.stringify(dirs),
+              active_workspace: act,
+              read_cursors_json: "{}",
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {
+        // Keep syncBootstrapped = false so a failed initial GET never lets local defaults
+        // clobber server sync_state; SSE reconnect / wake catch-up will bootstrap once reachable.
+      });
   };
 
   createEffect(
@@ -599,36 +672,7 @@ export function App() {
   createEffect(
     () => true,
     () => {
-      void api
-        .syncStateGet()
-        .then((remote) => {
-          if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
-            applyRemoteSyncState(JSON.stringify(remote), true);
-          }
-          syncBootstrapped = true;
-          const ws = workspaces();
-          const dirs = workspaceDirs();
-          const sig = JSON.stringify({ ws, dirs });
-          const remoteSig = JSON.stringify({
-            ws: remote.workspaces_json ? JSON.parse(remote.workspaces_json) : [],
-            dirs: remote.workspace_dirs_json ? JSON.parse(remote.workspace_dirs_json) : {},
-          });
-          lastSyncedSig = sig;
-          if (remote.version === 0 || sig !== remoteSig) {
-            void api
-              .syncStateSave({
-                version: remote.version,
-                workspaces_json: JSON.stringify(ws),
-                workspace_dirs_json: JSON.stringify(dirs),
-                active_workspace: activeWorkspace(),
-                read_cursors_json: "{}",
-              })
-              .catch(() => {});
-          }
-        })
-        .catch(() => {
-          syncBootstrapped = true;
-        });
+      bootstrapSyncFromServer(true);
     },
   );
 
@@ -3415,17 +3459,20 @@ export function App() {
       return changed ? next : prev;
     });
 
-    const curWs = workspaces();
     const removedSet = new Set(removedWorkspaces());
-    const wsSet = new Set(curWs);
-    for (const r of activeRuns) {
-      const rWs = r.workspace || "main";
-      if (!removedSet.has(rWs)) wsSet.add(rWs);
-    }
-    const wsList = ensureHomeAtTop(Array.from(wsSet));
-    if (wsList.length !== curWs.length || wsList.some((w, i) => w !== curWs[i])) {
-      setWorkspaces(wsList);
-    }
+    let wsList: string[] = [];
+    setWorkspaces((curWs) => {
+      const wsSet = new Set(curWs);
+      for (const r of activeRuns) {
+        const rWs = r.workspace || "main";
+        if (!removedSet.has(rWs)) wsSet.add(rWs);
+      }
+      wsList = ensureHomeAtTop(Array.from(wsSet));
+      if (wsList.length !== curWs.length || wsList.some((w, i) => w !== curWs[i])) {
+        return wsList;
+      }
+      return curWs;
+    });
 
     let computedCols: Record<string, StripColumn[]> = {};
     setColumnsByWs((prev) => {
@@ -4881,6 +4928,13 @@ export function App() {
     setSwitchingMachine(true);
     setConnected(false);
     try {
+      // Pause outgoing sync writes while swapping host workspace state so placeholder defaults
+      // never overwrite the destination host's saved sync_state before we fetch it.
+      syncBootstrapped = false;
+      if (syncSaveTimer) {
+        clearTimeout(syncSaveTimer);
+        syncSaveTimer = null;
+      }
       if (!hostId) {
         setApiTarget(null);
         setActiveRemote(null);
@@ -4896,6 +4950,7 @@ export function App() {
         setWorkspaceDirs({ ...(restored?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" });
         setStreamEpoch((n) => n + 1);
         await loadBootstrap();
+        bootstrapSyncFromServer(true);
         showToast("Switched back to Local machine");
       } else {
         const sess = await api.connectRemoteSession(hostId);
@@ -4915,20 +4970,14 @@ export function App() {
         setWorkspaceDirs({ [HOME_WS]: "", main: "." });
         setStreamEpoch((n) => n + 1);
         await loadBootstrap();
-        void api
-          .syncStateGet()
-          .then((remote) => {
-            if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
-              applyRemoteSyncState(JSON.stringify(remote));
-            }
-          })
-          .catch(() => {});
+        bootstrapSyncFromServer(false);
         showToast(`Connected to ${sess.name}`);
       }
     } catch (err) {
       setApiTarget(null);
       setActiveRemote(null);
       setStreamEpoch((n) => n + 1);
+      bootstrapSyncFromServer(true);
       showError(err instanceof Error ? err.message : "Failed to switch machine");
     } finally {
       setSwitchingMachine(false);
@@ -4946,12 +4995,15 @@ export function App() {
       const reconcileOnReconnect = (remoteSyncVer?: number) => {
         api.clearRunsEtagCache();
         void refreshRunsAndUsage(true);
-        if (remoteSyncVer === undefined || remoteSyncVer !== seenSyncVersion) {
+        if (!syncBootstrapped || remoteSyncVer === undefined || remoteSyncVer !== seenSyncVersion) {
           void api
             .syncStateGet()
             .then((remote) => {
               if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
-                applyRemoteSyncState(JSON.stringify(remote), false);
+                const applied = applyRemoteSyncState(JSON.stringify(remote), !syncBootstrapped);
+                if (applied) syncBootstrapped = true;
+              } else if (remote.version === 0) {
+                syncBootstrapped = true;
               }
               seenSyncVersion = remote.version;
             })
@@ -5932,7 +5984,10 @@ export function App() {
           .syncStateGet()
           .then((remote) => {
             if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
-              applyRemoteSyncState(JSON.stringify(remote), false);
+              const applied = applyRemoteSyncState(JSON.stringify(remote), !syncBootstrapped);
+              if (applied) syncBootstrapped = true;
+            } else if (remote.version === 0) {
+              syncBootstrapped = true;
             }
           })
           .catch(() => {});
