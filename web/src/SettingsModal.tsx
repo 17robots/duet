@@ -889,9 +889,10 @@ export function SettingsModal(props: SettingsModalProps) {
     };
     try {
       const editId = editingSchId();
+      const cacheEntry: ScheduleExtendedFields = { ...extended, webhook_secret: "" };
       if (editId) {
         await api.scheduleUpdate(editId, fullPayload);
-        const nextCache = { ...schExtendedCache(), [editId]: extended };
+        const nextCache = { ...schExtendedCache(), [editId]: cacheEntry };
         setSchExtendedCache(nextCache);
         saveScheduleMetaCache(nextCache);
         notifyUser(`Updated schedule "${fullPayload.name}".`);
@@ -910,7 +911,7 @@ export function SettingsModal(props: SettingsModalProps) {
           try {
             await api.scheduleUpdate(created.id, fullPayload);
           } catch {}
-          const nextCache = { ...schExtendedCache(), [created.id]: extended };
+          const nextCache = { ...schExtendedCache(), [created.id]: cacheEntry };
           setSchExtendedCache(nextCache);
           saveScheduleMetaCache(nextCache);
         }
@@ -6757,7 +6758,12 @@ export function SettingsModal(props: SettingsModalProps) {
                                 class="mini-btn"
                                 onClick={() =>
                                   void api.scheduleDelete(sch().id).then(() => {
-                                    if (editingSchId() === sch().id) resetScheduleForm();
+                                    const delId = sch().id;
+                                    const nextCache = { ...schExtendedCache() };
+                                    delete nextCache[delId];
+                                    setSchExtendedCache(nextCache);
+                                    saveScheduleMetaCache(nextCache);
+                                    if (editingSchId() === delId) resetScheduleForm();
                                     void loadSchedules();
                                   })
                                 }

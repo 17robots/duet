@@ -140,7 +140,8 @@ fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest)
   }
   // If renamed from an existing file inside dir_path, remove the old file safely
   orig := strings.trim(req.original_file)
-  if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_path) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
+  dir_prefix := strings.format("{}/", trim_trailing_slash(dir_path))
+  if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_prefix) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
     fs.remove(orig) catch {}
   }
   loaded := load_workflow_file(out_path, schema_path)
@@ -247,11 +248,7 @@ fn get_workflows_cached_json(eng: *Engine) str in region {
 }
 
 fn find_workflow_by_name_cached(eng: *Engine, name: str) WorkflowDef!io.IoErr in region {
-  if fs.exists(name) {
-    direct := load_workflow_file(name, eng.workflow_schema)
-    if direct.valid { return direct.workflow }
-    fail .InvalidInput
-  }
+  if name.len == 0 || strings.contains(name, "..") { fail .InvalidInput }
   all := list_workflows_cached(eng)
   for item in all {
     if item.valid && item.workflow.name == name { return item.workflow }
@@ -260,11 +257,7 @@ fn find_workflow_by_name_cached(eng: *Engine, name: str) WorkflowDef!io.IoErr in
 }
 
 fn find_workflow_by_name(dir_path: str, schema_path: str, name: str) WorkflowDef!io.IoErr in region {
-  if fs.exists(name) {
-    direct := load_workflow_file(name, schema_path)
-    if direct.valid { return direct.workflow }
-    fail .InvalidInput
-  }
+  if name.len == 0 || strings.contains(name, "..") { fail .InvalidInput }
   all := list_workflows(dir_path, schema_path)
   for item in all {
     if item.valid && item.workflow.name == name { return item.workflow }

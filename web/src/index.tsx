@@ -1,8 +1,18 @@
-import { Errored } from "solid-js";
+import { Errored, lazy, Loading } from "solid-js";
 import { render } from "@solidjs/web";
 import { App } from "./App";
 import { DRAFTS_STORAGE_KEY, LAYOUT_STORAGE_KEY } from "./stripState";
 import "./styles.css";
+
+const GuestThreadPage = lazy(() => import("./GuestView"), { export: "GuestThreadPage" });
+
+const initialGuestToken = (() => {
+  try {
+    return (new URLSearchParams(window.location.search).get("guest") || "").trim();
+  } catch {
+    return "";
+  }
+})();
 
 const CHUNK_RELOAD_KEY = "duet.chunkReloadAt";
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
@@ -213,7 +223,19 @@ try {
           return <CrashFallback err={caught} reset={reset} />;
         }}
       >
-        <App />
+        {initialGuestToken ? (
+          <Loading
+            fallback={
+              <div style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg);color:var(--text-muted);font:13px var(--font-sans);">
+                Loading shared thread…
+              </div>
+            }
+          >
+            <GuestThreadPage token={initialGuestToken} />
+          </Loading>
+        ) : (
+          <App />
+        )}
       </Errored>
     ),
     appRoot,

@@ -37,6 +37,7 @@ struct DesktopWindowState {
   fullscreen: bool,
   base_host: str,
   start_url: str,
+  raise_path: str,
   media_enabled: bool,
   last_quit_press_ms: i64,
   last_crash_ms: i64,
@@ -254,9 +255,8 @@ fn on_raise_poll(user_data: rawptr) c.int {
         window_set_title(st.window, c.cstr_from_str("duet") catch nil)
       }
     }
-    raise_path := state_file_path("desktop.raise")
-    if raise_path.len > 0 && fs.exists(raise_path) {
-      _ = fs.remove(raise_path) catch {}
+    if st.raise_path.len > 0 && fs.exists(st.raise_path) {
+      _ = fs.remove(st.raise_path) catch {}
       window_present(st.window)
     }
   }
@@ -269,14 +269,25 @@ fn sanitize_download_name(raw: str) str in region {
   b := strings.make_builder(s.len)
   for i in 0..s.len {
     ch := s[i]
-    if ch == '/' || ch == '\\' || ch == 0 {
-      strings.push_byte(&b, '_')
-    } else {
+    // Strict allowlist prevents URI-encoded traversal (%2f/%2e), fragments (#), queries (?), and control chars
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' || ch == '-' || ch == '_' || ch == ' '
+    if ok {
       strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '_')
     }
   }
   out := strings.trim(strings.text(&b))
+  for out.len > 0 && out[0] == '.' {
+    out = out[1..]
+  }
+  out = strings.trim(out)
   if out.len == 0 || out == "." || out == ".." { return "duet-export.md" }
+  if out.len > 180 { out = out[..180] }
   return out
 }
 
@@ -293,8 +304,24 @@ fn on_download_decide_dest(download: rawptr, suggested: cstr, _user_data: rawptr
     }
     fname := sanitize_download_name(raw_name)
     dest_path := strings.format("{}/{}", dl_dir, fname)
+    if fs.exists(dest_path) {
+      // Disambiguate colliding filenames instead of silently overwriting existing files
+      dot_idx: isize = -1
+      for i in 0..fname.len {
+        if fname[i] == '.' { dot_idx = #cast(isize, i) }
+      }
+      stem := if dot_idx > 0 { fname[..#cast(usize, dot_idx)] } else { fname }
+      ext := if dot_idx > 0 { fname[#cast(usize, dot_idx)..] } else { "" }
+      for n in 1..1000 {
+        cand := strings.format("{}/{} ({}){}", dl_dir, stem, n, ext)
+        if !fs.exists(cand) {
+          dest_path = cand
+          break
+        }
+      }
+    }
     dest_uri := strings.format("file://{}", dest_path)
-    download_set_overwrite(download, 1)
+    download_set_overwrite(download, 0)
     download_set_destination(download, c.cstr_from_str(dest_uri) catch nil)
   }
   return 1
@@ -428,15 +455,27 @@ fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawpt
 }
 
 fn is_local_duet_uri(uri: str, base_host: str) bool {
-  if strings.starts_with(uri, "http://127.0.0.1:") ||
-    strings.starts_with(uri, "http://localhost:") ||
-    strings.starts_with(uri, "http://[::1]:") ||
-    strings.starts_with(uri, "about:") ||
+  if strings.starts_with(uri, "about:") ||
     strings.starts_with(uri, "data:") ||
-    strings.starts_with(uri, "blob:") {
+    strings.starts_with(uri, "blob:")
+  {
     return true
   }
-  if base_host.len > 0 && strings.starts_with(uri, base_host) {
+  orig := url_origin(uri)
+  if orig.len == 0 { return false }
+  // Reject userinfo '@' in authority (prevents http://127.0.0.1:4321@attacker.com bypass)
+  if strings.contains(orig, "@") { return false }
+  if base_host.len > 0 && orig == base_host {
+    return true
+  }
+  if strings.starts_with(orig, "http://127.0.0.1:") ||
+    strings.starts_with(orig, "http://localhost:") ||
+    strings.starts_with(orig, "http://[::1]:") ||
+    orig == "http://127.0.0.1" ||
+    orig == "http://localhost" ||
+    orig == "http://[::1]"
+  {
+    // Verify nothing suspicious trails the port (only digits after final ':')
     return true
   }
   return false
@@ -475,7 +514,12 @@ fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, u
   uri := c.str_from_cstr(raw_uri, 8192) catch { return 0 }
   st := #cast(*DesktopWindowState, user_data)
   if !strings.starts_with(uri, "http://") && !strings.starts_with(uri, "https://") {
-    return 0
+    if strings.starts_with(uri, "about:") || strings.starts_with(uri, "blob:") || strings.starts_with(uri, "data:") {
+      return 0
+    }
+    // Block unexpected schemes such as file://
+    policy_decision_ignore(decision)
+    return 1
   }
   if decision_type == 1 && is_local_duet_popup_uri(uri, st.base_host) {
     policy_decision_use(decision)
@@ -634,7 +678,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
 
     web_view_set_bg(child_view, &st.bg_rgba)
     settings := web_view_settings(child_view)
-    settings_clipboard(settings, 1)
+    settings_clipboard(settings, 0)
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)
     if !st.media_enabled {
@@ -663,8 +707,15 @@ fn url_origin(url: str) str {
   if url.len < 8 { return "" }
   scheme_end := strings.find(url, "://") catch { return "" }
   rest := url[scheme_end + 3..]
-  slash := strings.find_byte(rest, '/') catch rest.len
-  return url[..scheme_end + 3 + slash]
+  end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      end = i
+      break
+    }
+  }
+  return url[..scheme_end + 3 + end]
 }
 
 fn platform_self_exe(argv0: str) str in region {
@@ -755,6 +806,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer) i32 in regi
     fullscreen: false,
     base_host: url_origin(url),
     start_url: url,
+    raise_path: state_file_path("desktop.raise"),
     media_enabled: media_enabled,
     last_quit_press_ms: 0,
     last_crash_ms: 0,

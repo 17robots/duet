@@ -176,7 +176,7 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
                       </Text>
                     </Text>
                     <Text style={[styles.subTxt, { color: theme.textMuted }]} numberOfLines={1}>
-                      {p.category} · {Math.round(p.rss_mb)} MB · {p.cpu_pct.toFixed(1)}% CPU
+                      {p.category} · {Math.round(p.rss_mb ?? 0)} MB · {(p.cpu_pct ?? 0).toFixed(1)}% CPU
                     </Text>
                   </View>
                   {p.killable && (

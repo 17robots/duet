@@ -1,3 +1,4 @@
+import { Linking } from "react-native";
 import type {
   BootstrapResponse,
   ComputerScreenshotResponse,
@@ -106,6 +107,25 @@ async function hostFetch<T>(
   return data as T;
 }
 
+/** Safely opens external URLs (allows only https://, or http:// matching an explicitly allowed origin). */
+export async function openSafeExternalUrl(rawUrl: string, allowHttpOrigin?: string): Promise<boolean> {
+  const u = (rawUrl || "").trim();
+  if (!u) return false;
+  try {
+    const parsed = new URL(u);
+    const isHttps = parsed.protocol === "https:";
+    const isAllowedHttp =
+      parsed.protocol === "http:" &&
+      Boolean(allowHttpOrigin) &&
+      parsed.origin === new URL(allowHttpOrigin!).origin;
+    if (!isHttps && !isAllowedHttp) return false;
+    await Linking.openURL(parsed.toString());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Builds a full authenticated URL for loading /api/uploads/... images on native iOS/Android. */
 export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: number): string {
   const u = (rawUrl || "").trim();
@@ -129,6 +149,12 @@ export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: numb
 
 const mobileRunsEtagCache = new Map<string, { etag: string; runs: RunRecord[] }>();
 
+export interface RunsConditionalResult {
+  runs: RunRecord[] | null;
+  notModified: boolean;
+  etag: string;
+}
+
 export const duetApi = {
   clearRunsCache: (host?: PairedHost) => {
     if (!host) {
@@ -137,8 +163,12 @@ export const duetApi = {
     }
     mobileRunsEtagCache.delete(`${host.id}:${host.activeUrl}`);
   },
+  primeRunsCache: (host: PairedHost, etag: string, runs: RunRecord[]) => {
+    if (!etag) return;
+    mobileRunsEtagCache.set(`${host.id}:${host.activeUrl}`, { etag, runs });
+  },
   bootstrap: (host: PairedHost) => hostFetch<BootstrapResponse>(host, "/api/bootstrap"),
-  runs: async (host: PairedHost, force = false): Promise<RunRecord[]> => {
+  runsConditional: async (host: PairedHost, force = false): Promise<RunsConditionalResult> => {
     const cacheKey = `${host.id}:${host.activeUrl}`;
     const cached = !force ? mobileRunsEtagCache.get(cacheKey) : undefined;
     const headers: Record<string, string> = {
@@ -150,7 +180,7 @@ export const duetApi = {
     }
     const res = await fetchWithTimeout(`${host.activeUrl}/api/runs`, { headers }, 12_000);
     if (res.status === 304 && cached) {
-      return cached.runs;
+      return { runs: null, notModified: true, etag: cached.etag };
     }
     const raw = await res.text();
     let data: unknown = null;
@@ -173,11 +203,20 @@ export const duetApi = {
     if (!Array.isArray(data)) {
       throw new Error(`Invalid response from server (HTTP ${res.status})`);
     }
+    const runs = data as RunRecord[];
     const etag = res.headers.get("etag") || res.headers.get("ETag") || "";
     if (etag) {
-      mobileRunsEtagCache.set(cacheKey, { etag, runs: data as RunRecord[] });
+      mobileRunsEtagCache.set(cacheKey, { etag, runs });
     }
-    return data as RunRecord[];
+    return { runs, notModified: false, etag };
+  },
+  runs: async (host: PairedHost, force = false): Promise<RunRecord[]> => {
+    const res = await duetApi.runsConditional(host, force);
+    if (res.notModified) {
+      const cached = mobileRunsEtagCache.get(`${host.id}:${host.activeUrl}`);
+      return cached?.runs ?? [];
+    }
+    return res.runs ?? [];
   },
   runDetail: (host: PairedHost, id: string, opts?: { full?: boolean }) => {
     const qs = opts?.full ? "" : "?tail_steps=20&tail_events=300";
@@ -921,11 +960,13 @@ export function subscribeTerminalStream(
     xhr = req;
     let offset = 0;
     let buffer = "";
+    let rotating = false;
 
-    const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(
-      termId,
-    )}/stream?token=${encodeURIComponent(host.token)}${cursor > 0 ? `&after=${cursor}` : ""}${
-      isRelayTarget ? "&once=1" : ""
+    const qsParts: string[] = [];
+    if (cursor > 0) qsParts.push(`after=${cursor}`);
+    if (isRelayTarget) qsParts.push("once=1");
+    const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(termId)}/stream${
+      qsParts.length > 0 ? `?${qsParts.join("&")}` : ""
     }`;
     req.open("GET", url, true);
     req.setRequestHeader("Authorization", `Bearer ${host.token}`);
@@ -948,14 +989,17 @@ export function subscribeTerminalStream(
       buffer += text.slice(offset).replace(/\r\n/g, "\n");
       offset = text.length;
 
-      if (offset > 262_144 && !closed && !exited && req.readyState === 3) {
+      if (offset > 262_144 && !rotating && !closed && !exited && req.readyState === 3) {
+        rotating = true;
         const curReq = req;
         setTimeout(() => {
           if (closed || exited || xhr !== curReq) return;
+          xhr = null;
           try {
             curReq.abort();
           } catch {}
           retryDelay = 200;
+          if (retryTimer) clearTimeout(retryTimer);
           retryTimer = setTimeout(connect, 80);
         }, 0);
       }
@@ -1016,6 +1060,7 @@ export function subscribeTerminalStream(
         if (closed || exited) return;
         if (isRelayTarget && req.status === 200) {
           retryDelay = 300;
+          if (retryTimer) clearTimeout(retryTimer);
           retryTimer = setTimeout(connect, 120);
           return;
         }
@@ -1031,6 +1076,7 @@ export function subscribeTerminalStream(
         schedulePoll(0);
         const wait = retryDelay;
         retryDelay = Math.min(6000, Math.round(retryDelay * 1.7));
+        if (retryTimer) clearTimeout(retryTimer);
         retryTimer = setTimeout(connect, wait);
       }
     };
@@ -1100,16 +1146,22 @@ export function subscribeDuetStream(
     onEvent: (ev: EventRecord) => void;
     onReady?: (info: DuetStreamReadyInfo, isReconnect: boolean) => void;
     onDisconnect?: () => void;
+    initialLastEventId?: number;
   },
 ): () => void {
   let closed = false;
-  let lastId = 0;
+  let lastId =
+    typeof handlers.initialLastEventId === "number" && handlers.initialLastEventId > 0
+      ? handlers.initialLastEventId
+      : 0;
+  let seenBootId = 0;
   let retryDelay = 450;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let readyCount = 0;
   let wasDisconnected = false;
+  let wasRotating = false;
   const isRelayTarget = host.activeUrl.includes("/m/");
   const WATCHDOG_MS = isRelayTarget ? 18_000 : 25_000;
 
@@ -1151,6 +1203,7 @@ export function subscribeDuetStream(
       watchdogTimer = setTimeout(() => {
         if (closed || xhr !== req) return;
         wasDisconnected = true;
+        wasRotating = false;
         xhr = null;
         try {
           req.abort();
@@ -1162,9 +1215,10 @@ export function subscribeDuetStream(
       }, WATCHDOG_MS);
     };
 
-    const url = `${host.activeUrl}/api/stream?token=${encodeURIComponent(host.token)}${
-      lastId > 0 ? `&after=${lastId}` : ""
-    }${isRelayTarget ? "&once=1" : ""}`;
+    const qsParts: string[] = [];
+    if (lastId > 0) qsParts.push(`after=${lastId}`);
+    if (isRelayTarget) qsParts.push("once=1");
+    const url = `${host.activeUrl}/api/stream${qsParts.length > 0 ? `?${qsParts.join("&")}` : ""}`;
 
     req.open("GET", url, true);
     req.setRequestHeader("Authorization", `Bearer ${host.token}`);
@@ -1208,24 +1262,43 @@ export function subscribeDuetStream(
           readyCount += 1;
           let info: DuetStreamReadyInfo = {};
           let gapDetected = false;
+          let bootChanged = false;
           if (dataLines.length > 0) {
             try {
               info = JSON.parse(dataLines.join("\n")) as DuetStreamReadyInfo;
+              if (typeof info.boot_id === "number" && info.boot_id > 0) {
+                if (seenBootId > 0 && info.boot_id !== seenBootId) {
+                  bootChanged = true;
+                  gapDetected = true;
+                }
+                seenBootId = info.boot_id;
+              }
               if (info.resync) {
                 gapDetected = true;
               }
               if (typeof info.last_event_id === "number") {
-                if (lastId === 0 && info.last_event_id > 0) {
+                if (bootChanged || (lastId > 0 && info.last_event_id < lastId)) {
+                  // Server restarted or cursor is ahead of server head — reset cursor cleanly
+                  lastId = Math.max(0, info.last_event_id);
+                  gapDetected = true;
+                } else if (lastId === 0 && info.last_event_id > 0) {
                   lastId = info.last_event_id;
-                } else if (lastId > 0 && info.last_event_id > lastId + 80) {
-                  // Server moved far ahead of our cursor (e.g. sleep/relay gap) — force full reconcile
+                } else if (lastId > 0 && info.last_event_id > lastId + 500) {
+                  // Far behind (e.g. long sleep/relay gap) — jump cursor to head and trigger one clean snapshot sync
+                  lastId = info.last_event_id;
                   gapDetected = true;
                 }
               }
             } catch {}
           }
-          const isReconnect = wasDisconnected || gapDetected || (!isRelayTarget && readyCount > 1);
+          // Normal 256 KB XHR rotation preserves `after=lastId` with zero missed events — don't treat it as a disconnect.
+          const isReconnect =
+            wasDisconnected ||
+            gapDetected ||
+            bootChanged ||
+            (!isRelayTarget && !wasRotating && readyCount > 1);
           wasDisconnected = false;
+          wasRotating = false;
           handlers.onReady?.(info, isReconnect);
         } else if (evName === "ping") {
           retryDelay = 450;
@@ -1247,6 +1320,7 @@ export function subscribeDuetStream(
       // multi-megabyte accumulated strings over the bridge on every streaming chunk.
       if (offset > 262_144 && !closed && !rotating && req.readyState === 3) {
         rotating = true;
+        wasRotating = true;
         const curReq = req;
         setTimeout(() => {
           if (closed || xhr !== curReq) return;
@@ -1280,6 +1354,7 @@ export function subscribeDuetStream(
           return;
         }
         wasDisconnected = true;
+        wasRotating = false;
         handlers.onStatus(false);
         handlers.onDisconnect?.();
         const wait = retryDelay;
@@ -1291,6 +1366,7 @@ export function subscribeDuetStream(
       if (closed || xhr !== req || rotating) return;
       clearWatchdog();
       wasDisconnected = true;
+      wasRotating = false;
       handlers.onStatus(false);
     };
 
@@ -1300,6 +1376,7 @@ export function subscribeDuetStream(
       clearWatchdog();
       xhr = null;
       wasDisconnected = true;
+      wasRotating = false;
       handlers.onStatus(false);
       scheduleReconnect(2000);
     }

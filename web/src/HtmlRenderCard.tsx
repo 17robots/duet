@@ -100,7 +100,7 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
   const varLines = Object.entries(vars)
     .map(([k, val]) => `${k}: ${val};`)
     .join("\n    ");
-  const injectedHead = `<meta http-equiv="Content-Security-Policy" content="default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; img-src https: data: blob:; font-src https: data:; style-src https: 'unsafe-inline'; script-src https: 'unsafe-inline' 'unsafe-eval'; connect-src https:;" />
+  const injectedHead = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none';" />
 <style id="__duet_theme_base">
   :root {
     ${varLines}
@@ -272,6 +272,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
     () => true,
     () => {
       const onMsg = (ev: MessageEvent) => {
+        if (ev.source !== iframeRef?.contentWindow && ev.source !== modalIframeRef?.contentWindow) return;
         const d = ev.data as { type?: string; id?: string; height?: number } | null;
         if (!d || d.type !== "duet:html-height" || d.id !== frameId) return;
         const nextH = Number(d.height);

@@ -147,14 +147,18 @@ fn mcp_http_put(url: str, body: str, timeout_s: i64) str in region {
   return http.response_body_str(&resp)
 }
 
-fn mcp_http_get(url: str, timeout_s: i64) str in region {
-  pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
-  defer http.pool_close(&pool)
+fn mcp_http_get_with_pool(pool: *http.ClientPool, url: str) str in region {
   no_hdrs: []http.Header
-  resp := http.client_fetch(&pool, url, "GET", no_hdrs, "", 0) catch {
+  resp := http.client_fetch(pool, url, "GET", no_hdrs, "", 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
   return http.response_body_str(&resp)
+}
+
+fn mcp_http_get(url: str, timeout_s: i64) str in region {
+  pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
+  defer http.pool_close(&pool)
+  return mcp_http_get_with_pool(&pool, url)
 }
 
 fn mcp_wait_prompt_answer(
@@ -180,10 +184,12 @@ fn mcp_wait_prompt_answer(
   if created.id.len == 0 { return `{"ok":false,"error":"Duet server did not create prompt"}` }
 
   poll_url := strings.format("{}/api/runs/{}/prompts/{}", base_url, run_id, created.id)
+  poll_pool := http.ClientPool{ timeout_ns: 5 * time.Second }
+  defer http.pool_close(&poll_pool)
   deadline := unix_ms() + 600 * 1000
   for unix_ms() < deadline {
     region {
-      p_body := mcp_http_get(poll_url, 5)
+      p_body := mcp_http_get_with_pool(&poll_pool, poll_url)
       cur := json.unmarshal<RunPromptRecord>(p_body) catch {
         time.sleep(250 * time.Millisecond)
         continue
@@ -199,13 +205,17 @@ fn mcp_wait_prompt_answer(
 }
 
 fn write_secret_temp_file(secret_val: str) str in region {
-  path := strings.format("/tmp/duet-secret-{}.txt", unix_ms())
-  fs.write_text(path, strings.format("{}\n", secret_val)) catch { return "" }
-  // Restrict permissions to owner-only (0600)
+  _ = fs.make_directory_all(".duet/secrets") catch {}
   chmod_exe := process.find_executable("chmod") catch ""
   if chmod_exe.len > 0 {
+    d_argv: [3]str = [chmod_exe, "700", ".duet/secrets"]
+    _ = run_lab_cmd(chmod_exe, d_argv[..], ".") catch { break CmdCaptured{} }
+  }
+  path := strings.format(".duet/secrets/tmp-secret-{}.txt", generate_random_hex(12))
+  fs.write_text(path, strings.format("{}\n", secret_val)) catch { return "" }
+  if chmod_exe.len > 0 {
     argv: [3]str = [chmod_exe, "600", path]
-    _ = run_lab_cmd(chmod_exe, argv[..], "/tmp") catch { break CmdCaptured{} }
+    _ = run_lab_cmd(chmod_exe, argv[..], ".") catch { break CmdCaptured{} }
   }
   return path
 }
@@ -216,6 +226,9 @@ fn mcp_handle_tool_call(
   name: str,
   args: *const json.Value,
 ) str in region out {
+  if run_id.len > 0 && !is_safe_relay_id(run_id, 128) {
+    return `{"ok":false,"error":"Invalid DUET_RUN_ID"}`
+  }
   if name == "ask_question" {
     if run_id.len == 0 {
       return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
@@ -321,10 +334,12 @@ fn mcp_handle_tool_call(
       run_obj := json.object_get(parsed, "run")
       child_id := json_str(run_obj, "id")
       if child_id.len > 0 {
+        wait_pool := http.ClientPool{ timeout_ns: 10 * time.Second }
+        defer http.pool_close(&wait_pool)
         deadline := unix_ms() + 300 * 1000
         for unix_ms() < deadline {
           region {
-            st_body := mcp_http_get(strings.format("{}/api/runs/{}", base_url, child_id), 10)
+            st_body := mcp_http_get_with_pool(&wait_pool, strings.format("{}/api/runs/{}", base_url, child_id))
             sr := json.parse(st_body) catch nil
             ro := json.object_get(sr, "run")
             st := json_str(ro, "status")

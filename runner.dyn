@@ -355,16 +355,17 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
   for *slot, i in eng.step_workers[..] {
     if !slot.active && !slot.starting {
       if slot.needs_join && slot.tmem.thread != nil {
+        slot.starting = true
         slot.needs_join = false
         sync.unlock(&eng.worker_lock)
         posix.join(slot.tmem.thread) catch {}
         sync.lock(&eng.worker_lock)
         slot.tmem.thread = nil
-      }
-      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
+      slot_idx = #cast(isize, i)
+      break
     }
   }
   if slot_idx < 0 {
@@ -680,16 +681,17 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
   for *slot, i in eng.coordinators[..] {
     if !slot.active && !slot.starting {
       if slot.needs_join && slot.tmem.thread != nil {
+        slot.starting = true
         slot.needs_join = false
         sync.unlock(&eng.lock)
         posix.join(slot.tmem.thread) catch {}
         sync.lock(&eng.lock)
         slot.tmem.thread = nil
-      }
-      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
+      slot_idx = #cast(isize, i)
+      break
     }
   }
   if slot_idx < 0 {
@@ -1016,15 +1018,23 @@ fn reap_idle_shared_browser(now_ms: i64) in region {
 
   raw_pid := read_text_capped(pid_path, 64) catch ""
   pid_txt := strings.trim(raw_pid)
-  if pid_txt.len > 0 {
-    kill_exe: str = process.find_executable("kill") catch ""
-    if kill_exe.len > 0 {
-      // Send SIGTERM to the detached headless Chrome process group.
-      neg_pid := strings.format("-{}", pid_txt)
-      argv: [3]str = [kill_exe, "-TERM", neg_pid]
-      _ = run_lab_cmd(kill_exe, argv[..], ".") catch { break CmdCaptured{} }
-      argv2: [3]str = [kill_exe, "-TERM", pid_txt]
-      _ = run_lab_cmd(kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
+  pid_num := parse.value<i64>(pid_txt) catch 0
+  if pid_num > 1 {
+    // Verify PID still belongs to Chrome/Chromium before signaling (prevents PID-reuse or tampered pid_file)
+    cmd_path := strings.format("/proc/{}/cmdline", pid_num)
+    cmdline := strings.ascii_lower(read_text_capped(cmd_path, 512) catch "")
+    is_chrome := strings.contains(cmdline, "chrom") || strings.contains(cmdline, "brave") || strings.contains(cmdline, "edge")
+    if is_chrome {
+      kill_exe: str = process.find_executable("kill") catch ""
+      if kill_exe.len > 0 {
+        // Send SIGTERM to the detached headless Chrome process group.
+        pid_clean := strings.format("{}", pid_num)
+        neg_pid := strings.format("-{}", pid_num)
+        argv: [4]str = [kill_exe, "-TERM", "--", neg_pid]
+        _ = run_lab_cmd(kill_exe, argv[..], ".") catch { break CmdCaptured{} }
+        argv2: [4]str = [kill_exe, "-TERM", "--", pid_clean]
+        _ = run_lab_cmd(kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
+      }
     }
   }
   fs.remove(pid_path) catch {}
@@ -1355,10 +1365,8 @@ fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
     chat_id_v := json.object_get(chat_v, "id")
     if chat_id_v == nil || chat_id_v.text.len == 0 { continue }
     cid := chat_id_v.text
-    if allowed_chat.len == 0 {
-      allowed_chat = cid
-      set_setting_raw(eng, "telegram_chat_id", cid)
-    } else if allowed_chat != cid { continue }
+    // Never auto-claim ownership from the first arbitrary Telegram sender; require configured chat_id
+    if allowed_chat.len == 0 || allowed_chat != cid { continue }
 
     // Route incoming Telegram message directly into the persistent Home Conductor
     home_id := find_latest_home_conductor_run(eng)

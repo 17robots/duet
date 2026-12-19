@@ -514,6 +514,13 @@ function TerminalSlot(props: {
             props.onExited();
             es.close();
           });
+          let consecutiveErrors = 0;
+          es.onerror = () => {
+            consecutiveErrors += 1;
+            if (disposed || props.split.exited || consecutiveErrors >= 6) {
+              es.close();
+            }
+          };
 
           if (props.paneFocused && props.active && !props.overviewMode) {
             focusTimerId = window.setTimeout(() => {
@@ -751,7 +758,9 @@ export function TerminalPane(props: TerminalPaneProps) {
     finalizeCloseSplit(splitId);
   };
 
+  let paneClosedCleanly = false;
   const finalizeClosePane = () => {
+    paneClosedCleanly = true;
     setConfirmClose(null);
     for (const s of splits()) {
       if (!s.isPrimary) {
@@ -760,6 +769,15 @@ export function TerminalPane(props: TerminalPaneProps) {
     }
     props.onClosePane();
   };
+
+  onCleanup(() => {
+    if (paneClosedCleanly) return;
+    for (const s of splits()) {
+      if (!s.isPrimary && !s.exited) {
+        void api.closeTerminal(s.info.id).catch(() => {});
+      }
+    }
+  });
 
   const requestClosePane = () => {
     if (anyRunning() && shouldConfirmTerminalClose()) {

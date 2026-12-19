@@ -8,6 +8,8 @@ Type=simple
 User=duet
 Group=duet
 WorkingDirectory=/opt/duet
+# IMPORTANT: Set DUET_RELAY_SECRET in /etc/duet-relay.env (chmod 600) — relay fails closed if empty!
+EnvironmentFile=-/etc/duet-relay.env
 ExecStart=/opt/duet/duet relay --port 8787
 Restart=on-failure
 RestartSec=2

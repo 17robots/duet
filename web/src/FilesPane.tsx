@@ -91,7 +91,20 @@ function writeDraft(dir: string, path: string, content: string): void {
   } catch {}
 }
 
+let draftWriteTimer: number | null = null;
+function scheduleWriteDraft(dir: string, path: string, content: string): void {
+  if (draftWriteTimer !== null) window.clearTimeout(draftWriteTimer);
+  draftWriteTimer = window.setTimeout(() => {
+    draftWriteTimer = null;
+    writeDraft(dir, path, content);
+  }, 350);
+}
+
 function clearDraft(dir: string, path: string): void {
+  if (draftWriteTimer !== null) {
+    window.clearTimeout(draftWriteTimer);
+    draftWriteTimer = null;
+  }
   try {
     localStorage.removeItem(draftStorageKey(dir, path));
   } catch {}
@@ -244,6 +257,26 @@ export function FilesPane(props: FilesPaneProps) {
     }));
   });
 
+  const splitBalancedHtmlLines = (html: string): string[] => {
+    const rawLines = html.split("\n");
+    const openTags: string[] = [];
+    const tagRe = /<\/?span\b[^>]*>/gi;
+    return rawLines.map((line) => {
+      const prefix = openTags.join("");
+      tagRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tagRe.exec(line)) !== null) {
+        if (m[0].startsWith("</")) {
+          if (openTags.length > 0) openTags.pop();
+        } else {
+          openTags.push(m[0]);
+        }
+      }
+      const suffix = openTags.length > 0 ? "</span>".repeat(openTags.length) : "";
+      return prefix + line + suffix;
+    });
+  };
+
   const highlightedLines = createMemo(() => {
     const fd = fileData();
     if (!fd || fd.binary || !fd.content) return [];
@@ -252,21 +285,30 @@ export function FilesPane(props: FilesPaneProps) {
     if (!html) {
       return fd.content.split("\n").map((line) => ({ raw: line, html: "" }));
     }
-    return html.split("\n").map((line) => ({ raw: "", html: line }));
+    return splitBalancedHtmlLines(html).map((line) => ({ raw: "", html: line }));
   });
 
   const editLineCount = createMemo(() => Math.max(1, editDraft().split("\n").length));
 
-  const editHighlightedHtml = createMemo(() => {
-    if (!editing()) return "";
-    const text = editDraft();
-    const ext = extOf(selectedPath());
-    if (hlReady() && filesHlMod) {
-      const h = filesHlMod.highlightCode(text, ext);
-      if (h) return h + (text.endsWith("\n") ? " " : "");
-    }
-    return "";
-  });
+  const [editHighlightedHtml, setEditHighlightedHtml] = createSignal("");
+  createEffect(
+    () =>
+      editing() && hlReady()
+        ? { text: editDraft(), ext: extOf(selectedPath()) }
+        : null,
+    (cur) => {
+      if (!cur || !filesHlMod || cur.text.length > 50_000) {
+        setEditHighlightedHtml("");
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        if (!editing() || !filesHlMod) return;
+        const h = filesHlMod.highlightCode(cur.text, cur.ext);
+        setEditHighlightedHtml(h ? h + (cur.text.endsWith("\n") ? " " : "") : "");
+      }, 120);
+      return () => window.clearTimeout(timer);
+    },
+  );
 
   const visibleTree = createMemo<VisibleTreeNode[]>(() => {
     const map = dirEntries();
@@ -1480,7 +1522,7 @@ export function FilesPane(props: FilesPaneProps) {
                                       clearDraft(props.dir, selectedPath());
                                       setRestoredDraft(false);
                                     } else {
-                                      writeDraft(props.dir, selectedPath(), next);
+                                      scheduleWriteDraft(props.dir, selectedPath(), next);
                                       setRestoredDraft(true);
                                     }
                                     syncEditorScroll();
@@ -1497,7 +1539,7 @@ export function FilesPane(props: FilesPaneProps) {
                                       const next =
                                         editDraft().slice(0, s) + "  " + editDraft().slice(end);
                                       setEditDraft(next);
-                                      writeDraft(props.dir, selectedPath(), next);
+                                      scheduleWriteDraft(props.dir, selectedPath(), next);
                                       requestAnimationFrame(() => {
                                         el.selectionStart = el.selectionEnd = s + 2;
                                       });

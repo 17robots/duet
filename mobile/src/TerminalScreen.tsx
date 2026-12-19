@@ -126,9 +126,29 @@ export function TerminalScreen({
     };
   }, []);
 
+  const pendingChunksRef = useRef("");
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPendingChunks = useCallback(() => {
+    if (flushTimerRef.current) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const batch = pendingChunksRef.current;
+    if (!batch) return;
+    pendingChunksRef.current = "";
+    setOutput((prev) => applyTerminalChunk(prev, batch));
+    setTimeout(() => scrollRef.current?.scrollToEnd({ animated: false }), 24);
+  }, []);
+
   const attachTerminal = useCallback(
     (info: TerminalInfo, wsName: string) => {
       subRef.current?.close();
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      pendingChunksRef.current = "";
       setTerm(info);
       setTermWs(wsName);
       setExited(Boolean(info.exited));
@@ -137,10 +157,15 @@ export function TerminalScreen({
       setStreamState("connecting");
       subRef.current = subscribeTerminalStream(host, info.id, {
         onChunk: (chunk) => {
-          setOutput((prev) => applyTerminalChunk(prev, chunk));
-          setTimeout(() => scrollRef.current?.scrollToEnd({ animated: false }), 24);
+          pendingChunksRef.current += chunk;
+          if (pendingChunksRef.current.length >= 16_384) {
+            flushPendingChunks();
+          } else if (!flushTimerRef.current) {
+            flushTimerRef.current = setTimeout(flushPendingChunks, 50);
+          }
         },
         onExit: (code) => {
+          flushPendingChunks();
           setExited(true);
           setStreamState("idle");
           setOutput((prev) => `${prev}${prev.endsWith("\n") || !prev ? "" : "\n"}[exited ${code}]\n`);
@@ -156,7 +181,7 @@ export function TerminalScreen({
         },
       });
     },
-    [host],
+    [host, flushPendingChunks],
   );
 
   // Reattach to an existing live shell on this host when returning to the Shell tool
@@ -184,6 +209,11 @@ export function TerminalScreen({
     return () => {
       cancelled = true;
       subRef.current?.close();
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      pendingChunksRef.current = "";
     };
   }, [host]);
 

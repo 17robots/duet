@@ -11,6 +11,62 @@ use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
+fn constant_time_eq(a: str, b: str) bool {
+  if a.len == 0 || b.len == 0 { return false }
+  max_len := if a.len > b.len { a.len } else { b.len }
+  diff: u8 = if a.len == b.len { 0 } else { 1 }
+  for i in 0..max_len {
+    ab: u8 = if i < a.len { a[i] } else { 0 }
+    bb: u8 = if i < b.len { b[i] } else { 0 }
+    diff |= ab ^ bb
+  }
+  return diff == 0
+}
+
+fn is_safe_http_url(url: str) bool {
+  if url.len < 8 || url.len > 2048 { return false }
+  if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
+    return false
+  }
+  for i in 0..url.len {
+    ch := url[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
+}
+
+struct PairRateLimitState {
+  lock: sync.Mutex,
+  window_start_ms: i64,
+  fail_count: i64,
+}
+
+g_pair_rl: PairRateLimitState
+
+fn pair_claim_rate_limited() bool {
+  now := unix_ms()
+  sync.lock(&g_pair_rl.lock)
+  defer sync.unlock(&g_pair_rl.lock)
+  if g_pair_rl.window_start_ms == 0 || now - g_pair_rl.window_start_ms > 60_000 {
+    g_pair_rl.window_start_ms = now
+    g_pair_rl.fail_count = 0
+    return false
+  }
+  return g_pair_rl.fail_count >= 10
+}
+
+fn pair_claim_record_failure() {
+  now := unix_ms()
+  sync.lock(&g_pair_rl.lock)
+  defer sync.unlock(&g_pair_rl.lock)
+  if g_pair_rl.window_start_ms == 0 || now - g_pair_rl.window_start_ms > 60_000 {
+    g_pair_rl.window_start_ms = now
+    g_pair_rl.fail_count = 1
+  } else {
+    g_pair_rl.fail_count += 1
+  }
+}
+
 struct PeerInfo {
   is_loopback: bool,
   ip: str,
@@ -37,8 +93,12 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
       if ip.bytes[i] != 0 { is_v6_lo = false }
     }
     if is_v6_lo && ip.bytes[15] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
-    // IPv4-mapped IPv6 ::ffff:127.x.x.x
-    if ip.bytes[10] == 0xff && ip.bytes[11] == 0xff && ip.bytes[12] == 127 {
+    // IPv4-mapped IPv6 ::ffff:127.x.x.x (bytes 0..10 must all be 0)
+    is_v4_mapped := true
+    for i in 0..10 {
+      if ip.bytes[i] != 0 { is_v4_mapped = false }
+    }
+    if is_v4_mapped && ip.bytes[10] == 0xff && ip.bytes[11] == 0xff && ip.bytes[12] == 127 {
       ip_str := strings.format("{}.{}.{}.{}", ip.bytes[12], ip.bytes[13], ip.bytes[14], ip.bytes[15])
       return PeerInfo{ is_loopback: true, ip: ip_str }
     }
@@ -68,6 +128,13 @@ fn read_random_bytes(dest: []u8) {
     n := fs.read(&f, dest[got..]) catch { break }
     if n == 0 { break }
     got += n
+  }
+  if got < dest.len {
+    seed: u64 = #cast(u64, time.monotonic_ns()) ^ #cast(u64, unix_ms())
+    for i in got..dest.len {
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      dest[i] = (seed >> 33) & 0xff
+    }
   }
 }
 
@@ -311,6 +378,9 @@ fn claim_pairing(
   req: *const ClaimPairingRequest,
   peer_ip: str,
 ) ClaimPairingResponse in region {
+  if pair_claim_rate_limited() {
+    return ClaimPairingResponse{ ok: false, error: "Too many failed pairing attempts — try again in a minute" }
+  }
   code := strings.trim(req.code)
   if code.len == 0 { return ClaimPairingResponse{ ok: false, error: "Pairing code is required" } }
   dev_name := strings.trim(req.device_name)
@@ -321,6 +391,7 @@ fn claim_pairing(
   dev_id := strings.format("dev-{}", generate_random_hex(8))
   token := generate_random_hex(32)
   if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
+    pair_claim_record_failure()
     return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
   }
 
@@ -564,6 +635,9 @@ fn pair_remote_duet_host(
   if url.len == 0 || code.len == 0 {
     return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
   }
+  if !is_safe_http_url(url) {
+    return PairRemoteHostResponse{ ok: false, error: "Remote URL must start with http:// or https://" }
+  }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" } }
   my_name := read_hostname()
@@ -574,9 +648,11 @@ fn pair_remote_duet_host(
   }) catch ""
 
   endpoint := strings.format("{}/api/connect/claim", url)
-  argv: [11]str = [
+  argv: [14]str = [
     curl,
     "-sS",
+    "--proto",
+    "=http,https",
     "--max-time",
     "8",
     "-X",
@@ -585,6 +661,7 @@ fn pair_remote_duet_host(
     "Content-Type: application/json",
     "-d",
     claim_body,
+    "--",
     endpoint,
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch {
@@ -643,6 +720,9 @@ fn launch_on_remote_host(
   if tok.len == 0 || url.len == 0 {
     return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
   }
+  if !is_safe_http_url(url) {
+    return RemoteLaunchResponse{ ok: false, error: "Invalid linked host URL" }
+  }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" } }
   ws := strings.trim(req.workspace)
@@ -660,9 +740,11 @@ fn launch_on_remote_host(
 
   endpoint := strings.format("{}/api/runs", url)
   auth_hdr := strings.format("Authorization: Bearer {}", tok)
-  argv: [13]str = [
+  argv: [16]str = [
     curl,
     "-sS",
+    "--proto",
+    "=http,https",
     "--max-time",
     "10",
     "-X",
@@ -673,6 +755,7 @@ fn launch_on_remote_host(
     auth_hdr,
     "-d",
     body,
+    "--",
     endpoint,
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch {

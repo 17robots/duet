@@ -1709,3 +1709,204 @@ fn test_run_lab_cmd_inherits_parent_environment() {
     testing.expect(cap.output == parent_home, "run_lab_cmd must pass parent environment (HOME) to child processes")
   }
 }
+
+fn test_runs_list_etag_tracks_snooze_and_vault_archive() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+
+    now := unix_ms()
+    steps: []StepRecord
+    insert_run(eng, RunRecord{
+      id: "run-sync-etag-1",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Sync ETag test",
+      prompt: "hello",
+      status: "completed",
+      cwd: ".",
+      created_at: now,
+      updated_at: now,
+    }, steps) catch {
+      testing.expect(false, "insert_run should succeed")
+      return
+    }
+
+    etag_base := runs_list_etag(eng, 1000)
+
+    // Mutate snoozed_until without changing updated_at to verify ETag tracks snooze directly
+    sqlite.checkout(&eng.db_gate)
+    p1 := sq_prepare(eng.db, "UPDATE runs SET snoozed_until = ?1 WHERE id = ?2") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare snooze update")
+      return
+    }
+    s1 := p1.statement
+    sqlite.run(&s1, now + 3600000, "run-sync-etag-1") catch {}
+    sqlite.finalize(&s1)
+    sqlite.checkin(&eng.db_gate)
+
+    etag_snoozed := runs_list_etag(eng, 1000)
+    testing.expect(etag_snoozed != etag_base, "runs_list_etag must change when snoozed_until changes")
+
+    // Mutate vault_archived_at without changing updated_at to verify ETag tracks vault archive directly
+    sqlite.checkout(&eng.db_gate)
+    p2 := sq_prepare(eng.db, "UPDATE runs SET vault_archived_at = ?1 WHERE id = ?2") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare vault update")
+      return
+    }
+    s2 := p2.statement
+    sqlite.run(&s2, now, "run-sync-etag-1") catch {}
+    sqlite.finalize(&s2)
+    sqlite.checkin(&eng.db_gate)
+
+    etag_vaulted := runs_list_etag(eng, 1000)
+    testing.expect(etag_vaulted != etag_snoozed, "runs_list_etag must change when vault_archived_at changes")
+  }
+}
+
+fn is_valid_utf8_bytes(s: str) bool {
+  i: usize = 0
+  for i < s.len {
+    b := s[i]
+    if (b & 0x80) == 0 {
+      i += 1
+    } else if (b & 0xE0) == 0xC0 {
+      if i + 1 >= s.len || (s[i + 1] & 0xC0) != 0x80 { return false }
+      i += 2
+    } else if (b & 0xF0) == 0xE0 {
+      if i + 2 >= s.len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 { return false }
+      i += 3
+    } else if (b & 0xF8) == 0xF0 {
+      if i + 3 >= s.len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80 { return false }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+fn test_security_validators_and_policy_hardening() {
+  region {
+    // 1. Constant-time comparison
+    testing.expect(constant_time_eq("secret-token-123", "secret-token-123"), "constant_time_eq matches identical strings")
+    testing.expect(!constant_time_eq("secret-token-123", "secret-token-124"), "constant_time_eq rejects differing strings")
+    testing.expect(!constant_time_eq("short", "longer-str"), "constant_time_eq rejects length mismatch")
+
+    // 2. HTTP URL & CORS origin validators
+    testing.expect(is_safe_http_url("https://duet.example.com:8443/api"), "is_safe_http_url accepts https")
+    testing.expect(is_safe_http_url("http://127.0.0.1:4190"), "is_safe_http_url accepts http")
+    testing.expect(!is_safe_http_url("file:///etc/passwd"), "is_safe_http_url rejects file://")
+    testing.expect(!is_safe_http_url("gopher://127.0.0.1:6379"), "is_safe_http_url rejects gopher://")
+    testing.expect(!is_safe_http_url("https://example.com\r\nX-Injected: 1"), "is_safe_http_url rejects CRLF")
+    testing.expect(is_valid_origin_header("http://127.0.0.1:4321"), "is_valid_origin_header accepts loopback origin")
+    testing.expect(!is_valid_origin_header("https://evil.com\r\nX-Evil: 1"), "is_valid_origin_header rejects CRLF")
+    testing.expect(!is_valid_origin_header("null"), "is_valid_origin_header rejects null origin")
+    testing.expect(is_loopback_origin("http://127.0.0.1:4321"), "is_loopback_origin accepts 127.0.0.1:port")
+    testing.expect(is_loopback_origin("http://localhost:5173"), "is_loopback_origin accepts localhost:port")
+    testing.expect(!is_loopback_origin("http://localhost.evil.com"), "is_loopback_origin rejects lookalike domain")
+
+    // 3. SSH target & relay validators
+    testing.expect(is_safe_ssh_target("alice@prod-box.internal"), "is_safe_ssh_target accepts user@host")
+    testing.expect(!is_safe_ssh_target("-oProxyCommand=id"), "is_safe_ssh_target rejects leading dash option")
+    testing.expect(!is_safe_ssh_target("host;id"), "is_safe_ssh_target rejects shell metachars")
+
+    testing.expect(is_safe_relay_id("req_abc-123", 64), "is_safe_relay_id accepts safe ID")
+    testing.expect(!is_safe_relay_id("../escape", 64), "is_safe_relay_id rejects traversal")
+    testing.expect(is_safe_relay_method("POST"), "is_safe_relay_method accepts POST")
+    testing.expect(!is_safe_relay_method("TRACE"), "is_safe_relay_method rejects TRACE")
+    testing.expect(is_safe_relay_path("/api/runs?limit=50"), "is_safe_relay_path accepts /api path")
+    testing.expect(!is_safe_relay_path("//evil.com/x"), "is_safe_relay_path rejects protocol-relative")
+    testing.expect(!is_safe_relay_path("/api/runs\r\nHost: evil"), "is_safe_relay_path rejects CRLF")
+    testing.expect(is_digits_only("12345"), "is_digits_only accepts digits")
+    testing.expect(!is_digits_only("123abc"), "is_digits_only rejects non-digits")
+
+    // 4. Path boundary checks (prevents sibling prefix & traversal bypasses)
+    testing.expect(is_path_within(".", "duet.dcf"), "is_path_within allows file inside workspace")
+    testing.expect(!is_path_within(".", "../etc/passwd"), "is_path_within rejects parent traversal")
+    testing.expect(!is_path_within_canonical("/tmp/ws", "/tmp/ws2/secret.txt"), "is_path_within_canonical rejects sibling prefix")
+
+    // 5. Repo permission policy can tighten but never loosen without DUET_TRUST_REPO_CONFIG=1
+    testing.expect(perm_policy_rank("read_only") < perm_policy_rank("ask"), "read_only stricter than ask")
+    testing.expect(perm_policy_rank("ask") < perm_policy_rank("auto_edit"), "ask stricter than auto_edit")
+    testing.expect(perm_policy_rank("auto_edit") < perm_policy_rank("full_auto"), "auto_edit stricter than full_auto")
+    tightened := apply_repo_perm_override(ResolvedProviderPerm{ policy: "full_auto" }, ".", "")
+    testing.expect(tightened.policy == "full_auto", "no override preserves base policy")
+  }
+}
+
+fn test_utf8_truncation_and_delete_run_cleanup() {
+  region {
+    // Multi-byte UTF-8 strings (3-byte CJK & 4-byte emoji) truncated across boundaries must remain valid UTF-8
+    long_utf8 := "🚀🔥✨日本語テスト文字列とても長いタイトルで切り詰め境界をテストします🚀🔥✨日本語テスト文字列とても長いタイトルで切り詰め境界をテストします"
+    title := derive_auto_title(long_utf8, "quick")
+    testing.expect(title.len > 0 && is_valid_utf8_bytes(title), "derive_auto_title must produce valid UTF-8")
+    snip := make_snippet(long_utf8, "境界")
+    testing.expect(snip.len > 0 && is_valid_utf8_bytes(snip), "make_snippet must produce valid UTF-8")
+    norm := normalize_text_snippet(long_utf8, 50)
+    testing.expect(norm.len > 0 && is_valid_utf8_bytes(norm), "normalize_text_snippet must produce valid UTF-8")
+
+    // delete_run_db should transactionally clean all child tables including board_notes & guest_shares
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+
+    now := unix_ms()
+    steps: []StepRecord
+    insert_run(eng, RunRecord{
+      id: "run-del-audit-1",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Delete cascade test",
+      prompt: "hi",
+      status: "completed",
+      cwd: ".",
+      created_at: now,
+      updated_at: now,
+    }, steps) catch {
+      testing.expect(false, "insert_run should succeed")
+      return
+    }
+    sqlite.checkout(&eng.db_gate)
+    p_bn := sq_prepare(eng.db, "INSERT INTO board_notes(run_id, author, topic, content, files, created_at) VALUES(?1, 'agent', 'note', 'hello board', '', ?2)") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare board_notes insert")
+      return
+    }
+    s_bn := p_bn.statement
+    sqlite.run(&s_bn, "run-del-audit-1", now) catch {}
+    sqlite.finalize(&s_bn)
+    p_gs := sq_prepare(eng.db, "INSERT INTO guest_shares(token, run_id, label, allow_messages, revoked, created_at) VALUES(?1, ?2, 'lbl', 1, 0, ?3)") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare guest_shares insert")
+      return
+    }
+    s_gs := p_gs.statement
+    sqlite.run(&s_gs, "gst_test_token_1234", "run-del-audit-1", now) catch {}
+    sqlite.finalize(&s_gs)
+    sqlite.checkin(&eng.db_gate)
+
+    testing.expect(delete_run_db(eng, "run-del-audit-1"), "delete_run_db should succeed")
+
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    p_chk := sq_prepare(eng.db, "SELECT (SELECT COUNT(*) FROM board_notes WHERE run_id = ?1) + (SELECT COUNT(*) FROM guest_shares WHERE run_id = ?1)") catch {
+      testing.expect(false, "prepare child table check")
+      return
+    }
+    s_chk := p_chk.statement
+    defer sqlite.finalize(&s_chk)
+    remaining: i64 = -1
+    if sqlite.first(&s_chk, "run-del-audit-1") catch false {
+      remaining = sqlite.integer(&s_chk, 0)
+    }
+    testing.expect(remaining == 0, "delete_run_db must remove board_notes and guest_shares rows")
+  }
+}

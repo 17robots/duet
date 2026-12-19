@@ -12,7 +12,7 @@ import {
 } from "react-native";
 import { useTheme } from "./theme";
 import { pressStyle, PulseDot } from "./ui";
-import { importSourceLabel, type RunRecord } from "./types";
+import { importSourceLabel, isRunActiveOnStage, type RunRecord } from "./types";
 
 interface OverviewScreenProps {
   isVisible: boolean;
@@ -66,7 +66,7 @@ export const OverviewScreen = memo(
   }: OverviewScreenProps) {
   const { theme } = useTheme();
   const activeRuns = useMemo(
-    () => runs.filter((r) => !r.archived && r.thread_kind !== "subagent"),
+    () => runs.filter((r) => isRunActiveOnStage(r)),
     [runs],
   );
   const runsByWs = useMemo(() => {

@@ -483,11 +483,14 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
 
   if conn.kind == "remote" {
     if conn.target.len > 0 {
+      if !is_safe_ssh_target(conn.target) {
+        return ConnectionTestResponse{ ok: false, status: "error", detail: "invalid SSH target", latency_ms: 0 }
+      }
       ssh_bin := process.find_executable("ssh") catch ""
       if ssh_bin.len == 0 {
         return ConnectionTestResponse{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
       }
-      argv: [7]str = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", conn.target, "true"]
+      argv: [8]str = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", conn.target, "true"]
       cap := run_lab_cmd(ssh_bin, argv[..], ".") catch err {
         dt := unix_ms() - t0
         return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("ssh error: {}", err), latency_ms: dt }
@@ -1030,15 +1033,30 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
   }
 
   if conn.target.len > 0 {
+    if !is_safe_ssh_target(conn.target) {
+      return HandoffRunResponse{ ok: false, error: "Invalid SSH target" }
+    }
     rem_cwd := conn.scope
     if rem_cwd.len == 0 || rem_cwd == "global" { rem_cwd = "~" }
+    // POSIX single-quote remote cwd to prevent remote shell injection
+    qb := strings.make_builder(rem_cwd.len + 8)
+    strings.push_byte(&qb, '\'')
+    for i in 0..rem_cwd.len {
+      if rem_cwd[i] == '\'' {
+        strings.push(&qb, "'\\''")
+      } else {
+        strings.push_byte(&qb, rem_cwd[i])
+      }
+    }
+    strings.push_byte(&qb, '\'')
+    quoted_cwd := if rem_cwd == "~" { "~" } else { strings.text(&qb) }
     emit_event(eng, run.id, "", "info", strings.format("Opened SSH handoff to {} ({})", conn.name, conn.target))
     return HandoffRunResponse{
       ok: true,
       mode: "ssh",
       ssh_target: conn.target,
       ssh_cwd: rem_cwd,
-      ssh_cmd: strings.format("cd {} && pwd", rem_cwd),
+      ssh_cmd: strings.format("cd {} && pwd", quoted_cwd),
       detail: strings.format("Opening interactive SSH handoff on {} ({})", conn.name, conn.target),
     }
   }

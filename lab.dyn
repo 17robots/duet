@@ -60,11 +60,12 @@ struct CmdCaptured {
   limit_reached: bool,
 }
 
-fn run_lab_cmd_limited(
+fn run_lab_cmd_timeout(
   exe: str,
   argv: []str,
   cwd: str,
   output_limit: usize,
+  timeout_secs: i64,
 ) CmdCaptured!io.IoErr in region {
   // std/process treats an empty `environment` slice as an empty child env,
   // not "inherit parent env", so always populate it via inherit_environment().
@@ -77,6 +78,8 @@ fn run_lab_cmd_limited(
   }
   in_redir := process.Redirect{}
   if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
+  eff_timeout := timeout_secs
+  if eff_timeout <= 0 { eff_timeout = 12 }
   raw := try process.capture_text(
     exe,
     argv,
@@ -87,7 +90,7 @@ fn run_lab_cmd_limited(
       group: true,
     },
     process.CaptureOptions{
-      timeout: 12 * time.Second,
+      timeout: eff_timeout * time.Second,
       output_limit: output_limit,
       error_limit: output_limit,
     },
@@ -99,6 +102,15 @@ fn run_lab_cmd_limited(
     timed_out: raw.timed_out,
     limit_reached: raw.limit_reached,
   }
+}
+
+fn run_lab_cmd_limited(
+  exe: str,
+  argv: []str,
+  cwd: str,
+  output_limit: usize,
+) CmdCaptured!io.IoErr in region {
+  return try run_lab_cmd_timeout(exe, argv, cwd, output_limit, 12)
 }
 
 fn run_lab_cmd(

@@ -717,9 +717,25 @@ export function PreviewPane(props: PreviewPaneProps) {
     setReloadNonce((n) => n + 1);
   };
 
+  const isSafePreviewUrl = (u: string): boolean => {
+    if (!/^https?:\/\//i.test(u)) return false;
+    try {
+      const parsed = new URL(u);
+      if (parsed.origin === window.location.origin) {
+        // Never allow untrusted local file/upload endpoints to share Duet's origin inside PreviewPane
+        if (parsed.pathname.startsWith("/api/files/raw") || parsed.pathname.startsWith("/api/uploads/")) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const frameSrc = () => {
     const base = activeUrl();
-    if (!base) return "";
+    if (!base || !isSafePreviewUrl(base)) return "";
     const n = reloadNonce();
     return n >= 0 ? base : base;
   };
@@ -740,8 +756,8 @@ export function PreviewPane(props: PreviewPaneProps) {
 
   const popOutWindow = () => {
     const url = activeUrl() || normalizeUrl(inputUrl());
-    if (!url) return;
-    window.open(url, "_blank", "width=1024,height=760");
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    window.open(url, "_blank", "width=1024,height=760,noopener,noreferrer");
   };
 
   createEffect(
@@ -749,8 +765,11 @@ export function PreviewPane(props: PreviewPaneProps) {
     (sb) => {
       if (!sb) return;
       if (sb.url) {
-        setInputUrl(sb.url);
-        setActiveUrl(sb.url);
+        const safe = normalizeUrl(sb.url);
+        if (safe && isSafePreviewUrl(safe)) {
+          setInputUrl(safe);
+          setActiveUrl(safe);
+        }
       }
       if (sb.title) setAgentTitle(sb.title);
       if (sb.screenshot_url) {
@@ -769,7 +788,9 @@ export function PreviewPane(props: PreviewPaneProps) {
       }
       if (!active) return;
       void scanPorts();
-      portScanTimer = window.setInterval(() => void scanPorts(), 15000);
+      portScanTimer = window.setInterval(() => {
+        if (!document.hidden) void scanPorts();
+      }, 15000);
     },
   );
 

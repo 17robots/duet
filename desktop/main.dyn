@@ -254,7 +254,12 @@ fn start_local_server(
       group: true,
     },
   )
-  try wait_until_listening(child, port)
+  wait_until_listening(child, port) catch err {
+    process.terminate_tree(child) catch {}
+    _ = process.wait(child, false) catch process.Exit{}
+    process.close(child)
+    fail err
+  }
   return LocalServer{
     running: true,
     child: child,

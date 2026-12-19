@@ -35,6 +35,7 @@ import { ThreadScreen } from "./ThreadScreen";
 import { pressStyle, PulseDot, SheetModal } from "./ui";
 import {
   importSourceLabel,
+  isRunActiveOnStage,
   type EventRecord,
   type IssueSummary,
   type PairedHost,
@@ -44,6 +45,7 @@ import {
   type RunRecord,
   type RunSearchHit,
   type StepRecord,
+  type SyncStatePayload,
   type WorkflowFileInfo,
 } from "./types";
 
@@ -1029,28 +1031,96 @@ function DuetMobileInner() {
   }, []);
 
   const detailReqSeqRef = useRef<Record<string, number>>({});
+  const detailRefreshTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const lastRunEventAtRef = useRef<Record<string, number>>({});
+  const lastLocalMutationAtRef = useRef<Record<string, number>>({});
+  const deletedRunIdsRef = useRef<Map<string, number>>(new Map());
   const lastRunsRefreshAtRef = useRef<number>(0);
-  const reconcileInFlightRef = useRef(false);
+  const lastIssuesRefreshAtRef = useRef<number>(0);
+  const syncGenRef = useRef(0);
+  const issuesGenRef = useRef(0);
+  const syncInFlightRef = useRef(false);
+  const syncPendingOptsRef = useRef<{ full: boolean; force: boolean; openRun: boolean } | null>(null);
+  const syncPendingWaitersRef = useRef<Array<() => void>>([]);
+  const coalescedSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appStateRef = useRef<string>(AppState.currentState || "active");
   const activeHostRef = useRef<PairedHost | null>(null);
   activeHostRef.current = activeHost;
+  const seenBootIdRef = useRef(0);
+  const seenSyncVersionRef = useRef(-1);
+  const lastEventIdRef = useRef(0);
+
+  const hostKeyOf = (host: PairedHost | null | undefined) =>
+    host ? `${host.id}:${host.activeUrl}` : "";
+
+  const applySyncStatePayload = useCallback((sync: Partial<SyncStatePayload> | null | undefined) => {
+    if (!sync) return;
+    if (typeof sync.version === "number" && sync.version >= 0) {
+      seenSyncVersionRef.current = Math.max(seenSyncVersionRef.current, sync.version);
+    }
+    if (sync.workspaces_json) {
+      try {
+        const wsList = JSON.parse(sync.workspaces_json) as string[];
+        if (Array.isArray(wsList) && wsList.length > 0) {
+          setWorkspaces((prev) =>
+            prev.length === wsList.length && prev.every((w, i) => w === wsList[i]) ? prev : wsList,
+          );
+        }
+      } catch {}
+    }
+    if (sync.workspace_dirs_json) {
+      try {
+        const dirs = JSON.parse(sync.workspace_dirs_json) as Record<string, string>;
+        if (dirs && typeof dirs === "object") {
+          setWorkspaceDirs((prev) => {
+            const pk = Object.keys(prev);
+            const nk = Object.keys(dirs);
+            if (pk.length === nk.length && nk.every((k) => prev[k] === dirs[k])) return prev;
+            return dirs;
+          });
+        }
+      } catch {}
+    }
+  }, []);
+
+  const scheduleDetailRefreshRef = useRef<(runId: string, delayMs?: number) => void>(() => {});
 
   const loadRunDetail = useCallback(
-    async (runId: string) => {
-      if (!activeHost) return;
+    async (runId: string, opts?: { full?: boolean }) => {
+      const host = activeHostRef.current;
+      if (!host) return;
+      if (deletedRunIdsRef.current.has(runId)) return;
+      const reqHostKey = hostKeyOf(host);
       const nextSeq = (detailReqSeqRef.current[runId] ?? 0) + 1;
       detailReqSeqRef.current[runId] = nextSeq;
       const reqStartedAt = Date.now();
       try {
-        const d = await duetApi.runDetail(activeHost, runId);
-        // Ignore stale out-of-order response if a newer detail request was launched
+        const d = await duetApi.runDetail(host, runId, opts);
+        // Ignore stale out-of-order response or response from a previous host / deleted thread
+        if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
         if (detailReqSeqRef.current[runId] !== nextSeq) return;
+        if (deletedRunIdsRef.current.has(runId)) return;
         const sseAdvancedDuringFetch = (lastRunEventAtRef.current[runId] ?? 0) > reqStartedAt;
+        const localMutatedDuringFetch = (lastLocalMutationAtRef.current[runId] ?? 0) > reqStartedAt;
+        let needsFollowupConfirm = false;
+
         setDetailsMap((prev) => {
           const cur = prev[runId];
           let nextDetail = d;
           if (cur) {
+            // If an SSE lifecycle transition (e.g. run_completed / run_settled / snooze) arrived
+            // while this detail fetch was in flight and the server response is older, don't regress UI.
+            if (
+              (sseAdvancedDuringFetch || localMutatedDuringFetch) &&
+              (cur.run.updated_at || 0) > (d.run.updated_at || 0) &&
+              (cur.run.status !== d.run.status ||
+                Boolean(cur.run.archived) !== Boolean(d.run.archived) ||
+                (cur.run.snoozed_until || 0) !== (d.run.snoozed_until || 0) ||
+                (cur.run.vault_archived_at || 0) !== (d.run.vault_archived_at || 0))
+            ) {
+              needsFollowupConfirm = true;
+              return prev;
+            }
             let mergedSteps = d.steps;
             // Preserve live SSE chunks received while this HTTP fetch was in flight
             if (sseAdvancedDuringFetch && d.run.status === "running") {
@@ -1101,17 +1171,29 @@ function DuetMobileInner() {
           }
           return next;
         });
-        // Keep runs list in sync with freshly fetched detail so Drawer/Overview/Strip reflect exact status
+
+        if (needsFollowupConfirm) {
+          scheduleDetailRefreshRef.current(runId, 350);
+          return;
+        }
+
+        // Keep runs list in sync with freshly fetched detail without reverting newer local/SSE state
         setRuns((prev) => {
+          if (deletedRunIdsRef.current.has(runId)) return prev;
           const idx = prev.findIndex((r) => r.id === runId);
           if (idx < 0) return [d.run, ...prev];
           const cur = prev[idx];
+          if ((cur.updated_at || 0) > (d.run.updated_at || 0)) {
+            return prev;
+          }
           if (
             cur.status === d.run.status &&
             cur.updated_at === d.run.updated_at &&
             cur.title === d.run.title &&
             cur.archived === d.run.archived &&
-            cur.workspace === d.run.workspace
+            cur.workspace === d.run.workspace &&
+            (cur.snoozed_until || 0) === (d.run.snoozed_until || 0) &&
+            (cur.vault_archived_at || 0) === (d.run.vault_archived_at || 0)
           ) {
             return prev;
           }
@@ -1121,16 +1203,30 @@ function DuetMobileInner() {
         });
       } catch {}
     },
-    [activeHost],
+    [],
   );
 
+  const scheduleDetailRefresh = useCallback(
+    (runId: string, delayMs = 220) => {
+      if (!runId || deletedRunIdsRef.current.has(runId)) return;
+      const existing = detailRefreshTimersRef.current[runId];
+      if (existing) clearTimeout(existing);
+      detailRefreshTimersRef.current[runId] = setTimeout(() => {
+        delete detailRefreshTimersRef.current[runId];
+        void loadRunDetail(runId);
+      }, delayMs);
+    },
+    [loadRunDetail],
+  );
+  scheduleDetailRefreshRef.current = scheduleDetailRefresh;
+
   const syncDetailsFromRunsList = useCallback(
-    (freshRuns: RunRecord[]) => {
+    (freshRuns: RunRecord[], skipOpenDetailReload = false) => {
       const byId = new Map<string, RunRecord>();
       for (const r of freshRuns) byId.set(r.id, r);
       let openNeedsDetailReload = false;
       const curOpenId = openRunIdRef.current;
-      if (curOpenId) {
+      if (curOpenId && !skipOpenDetailReload) {
         const freshOpen = byId.get(curOpenId);
         const cachedOpen = detailsMapRef.current[curOpenId];
         const openHasStaleStep =
@@ -1171,6 +1267,8 @@ function DuetMobileInner() {
             cur.run.title !== fresh.title ||
             cur.run.archived !== fresh.archived ||
             cur.run.workspace !== fresh.workspace ||
+            (cur.run.snoozed_until || 0) !== (fresh.snoozed_until || 0) ||
+            (cur.run.vault_archived_at || 0) !== (fresh.vault_archived_at || 0) ||
             (fresh.updated_at || 0) > (cur.run.updated_at || 0) ||
             (fresh.finished_at || 0) !== (cur.run.finished_at || 0);
           if (rid !== curOpenId && (cur.run.status !== fresh.status || hasStaleStep || (fresh.updated_at || 0) > (cur.run.updated_at || 0))) {
@@ -1193,91 +1291,268 @@ function DuetMobileInner() {
     [loadRunDetail],
   );
 
-  const reconcileRuns = useCallback(
-    async (host: PairedHost, force = false) => {
-      if (reconcileInFlightRef.current && !force) return;
-      reconcileInFlightRef.current = true;
-      try {
-        const freshRuns = await duetApi.runs(host, force);
-        lastRunsRefreshAtRef.current = Date.now();
-        setRuns(freshRuns);
-        setConnected(true);
-        syncDetailsFromRunsList(freshRuns);
-      } catch {
-        // Leave connection state to SSE/fetchHostData failover
-      } finally {
-        reconcileInFlightRef.current = false;
+  // Decoupled background issues fetch so slow gh/Linear/GitLab/Jira subprocesses never block or race thread sync
+  const loadIssues = useCallback(async (host: PairedHost) => {
+    const reqHostKey = hostKeyOf(host);
+    const gen = ++issuesGenRef.current;
+    try {
+      const iss = await duetApi.issuesList(host);
+      if (gen !== issuesGenRef.current || hostKeyOf(activeHostRef.current) !== reqHostKey) return;
+      lastIssuesRefreshAtRef.current = Date.now();
+      if (iss?.items) setIssues(iss.items);
+    } catch {}
+  }, []);
+
+  const syncHostRef = useRef<
+    (host: PairedHost, opts?: { full?: boolean; force?: boolean; openRun?: boolean }) => Promise<void>
+  >(async () => {});
+
+  // Apply an authoritative server runs snapshot without letting an in-flight snapshot
+  // resurrect just-deleted threads or revert newer SSE/optimistic mutations.
+  const applyRunsSnapshot = useCallback(
+    (
+      host: PairedHost,
+      freshRuns: RunRecord[],
+      reqStartedAt: number,
+      skipOpenDetailReload = false,
+    ): RunRecord[] => {
+      const now = Date.now();
+      // Prune tombstones older than 60s
+      for (const [delId, delAt] of deletedRunIdsRef.current.entries()) {
+        if (now - delAt > 60_000) deletedRunIdsRef.current.delete(delId);
       }
+      const prevRuns = runsRef.current;
+      const prevById = new Map<string, RunRecord>();
+      for (const r of prevRuns) prevById.set(r.id, r);
+      const seenIds = new Set<string>();
+      let needsTrailingConfirm = false;
+
+      const merged: RunRecord[] = [];
+      for (const r of freshRuns) {
+        const delAt = deletedRunIdsRef.current.get(r.id);
+        if (delAt && delAt >= reqStartedAt - 1_000) {
+          needsTrailingConfirm = true;
+          continue;
+        }
+        seenIds.add(r.id);
+        const localMutAt = lastLocalMutationAtRef.current[r.id] ?? 0;
+        const cur = prevById.get(r.id);
+        if (cur && localMutAt > reqStartedAt && (cur.updated_at || 0) > (r.updated_at || 0)) {
+          merged.push(cur);
+          needsTrailingConfirm = true;
+        } else {
+          merged.push(r);
+        }
+      }
+
+      // Preserve brand-new runs created via SSE/createRun while this snapshot was in flight
+      const newlyCreated: RunRecord[] = [];
+      for (const cur of prevRuns) {
+        if (seenIds.has(cur.id)) continue;
+        const delAt = deletedRunIdsRef.current.get(cur.id);
+        if (delAt) continue;
+        const localMutAt = lastLocalMutationAtRef.current[cur.id] ?? 0;
+        if (localMutAt > reqStartedAt && (cur.created_at || 0) >= reqStartedAt - 5_000) {
+          newlyCreated.push(cur);
+          needsTrailingConfirm = true;
+        }
+      }
+
+      const finalRuns = newlyCreated.length > 0 ? [...newlyCreated, ...merged] : merged;
+      setRuns(finalRuns);
+      syncDetailsFromRunsList(finalRuns, skipOpenDetailReload);
+
+      if (needsTrailingConfirm) {
+        if (coalescedSyncTimerRef.current) clearTimeout(coalescedSyncTimerRef.current);
+        coalescedSyncTimerRef.current = setTimeout(() => {
+          coalescedSyncTimerRef.current = null;
+          if (hostKeyOf(activeHostRef.current) === hostKeyOf(host)) {
+            void syncHostRef.current(host, { full: false, force: true, openRun: false });
+          }
+        }, 450);
+      }
+      return finalRuns;
     },
     [syncDetailsFromRunsList],
   );
 
-  const fetchHostData = useCallback(
-    async (host: PairedHost) => {
-      duetApi.clearRunsCache(host);
-      try {
-        const [boot, sync, iss, wfList] = await Promise.all([
-          duetApi.bootstrap(host),
-          duetApi.syncState(host).catch(() => null),
-          duetApi.issuesList(host).catch(() => null),
-          duetApi.workflows(host).catch(() => null),
-        ]);
-        const freshRuns = boot.runs ?? [];
-        lastRunsRefreshAtRef.current = Date.now();
-        setProviders(boot.providers ?? []);
-        setWorkflows(wfList ?? boot.workflows ?? []);
-        setDefaultProvider(boot.default_provider || "claude");
-        setRuns(freshRuns);
-        if (iss?.items) setIssues(iss.items);
-        setConnected(true);
-        syncDetailsFromRunsList(freshRuns);
+  /**
+   * Single unified, single-flight, generation-guarded sync entry point for mobile.
+   * - `full: true` fetches /api/bootstrap ONCE (providers, workflows, runs, sync_state, runs_etag, boot_id, last_event_id).
+   * - `full: false` fetches /api/runs with conditional If-None-Match (0-byte 304 leaves state untouched).
+   * - Concurrent calls coalesce into at most ONE trailing pass so overlapping requests never race or clobber state.
+   */
+  const syncHost = useCallback(
+    async (
+      host: PairedHost,
+      opts?: { full?: boolean; force?: boolean; openRun?: boolean },
+    ): Promise<void> => {
+      const full = opts?.full ?? false;
+      const force = opts?.force ?? full;
+      const openRun = opts?.openRun ?? false;
+      const reqHostKey = hostKeyOf(host);
 
-        if (sync?.workspaces_json) {
-          try {
-            const wsList = JSON.parse(sync.workspaces_json) as string[];
-            const dirs = sync.workspace_dirs_json
-              ? (JSON.parse(sync.workspace_dirs_json) as Record<string, string>)
-              : {};
-            if (Array.isArray(wsList) && wsList.length > 0) {
-              setWorkspaces(wsList);
-              setWorkspaceDirs(dirs);
-            }
-          } catch {}
+      if (syncInFlightRef.current) {
+        const cur = syncPendingOptsRef.current;
+        syncPendingOptsRef.current = {
+          full: Boolean(cur?.full || full),
+          force: Boolean(cur?.force || force),
+          openRun: Boolean(cur?.openRun || openRun),
+        };
+        return new Promise<void>((resolve) => {
+          syncPendingWaitersRef.current.push(resolve);
+        });
+      }
+
+      syncInFlightRef.current = true;
+      const gen = ++syncGenRef.current;
+      const reqStartedAt = Date.now();
+
+      try {
+        if (full) {
+          if (force) duetApi.clearRunsCache(host);
+          const boot = await duetApi.bootstrap(host);
+          if (gen !== syncGenRef.current || hostKeyOf(activeHostRef.current) !== reqHostKey) return;
+
+          const freshRuns = boot.runs ?? [];
+          lastRunsRefreshAtRef.current = Date.now();
+          if (boot.runs_etag) {
+            duetApi.primeRunsCache(host, boot.runs_etag, freshRuns);
+          }
+          if (typeof boot.boot_id === "number" && boot.boot_id > 0) {
+            seenBootIdRef.current = boot.boot_id;
+          }
+          if (typeof boot.last_event_id === "number" && boot.last_event_id > lastEventIdRef.current) {
+            lastEventIdRef.current = boot.last_event_id;
+          }
+          setProviders(boot.providers ?? []);
+          if (boot.workflows) setWorkflows(boot.workflows);
+          setDefaultProvider(boot.default_provider || "claude");
+          setConnected(true);
+          const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
+          applyRunsSnapshot(host, freshRuns, reqStartedAt, wantOpenDetail);
+
+          if (boot.sync_state) {
+            applySyncStatePayload(boot.sync_state);
+          } else {
+            // Backwards-compatibility with older duet servers that don't embed sync_state in /api/bootstrap
+            void duetApi
+              .syncState(host)
+              .then((sync) => {
+                if (hostKeyOf(activeHostRef.current) === reqHostKey) {
+                  applySyncStatePayload(sync);
+                }
+              })
+              .catch(() => {});
+          }
+
+          if (wantOpenDetail && openRunIdRef.current) {
+            await loadRunDetail(openRunIdRef.current);
+          }
+        } else {
+          const res = await duetApi.runsConditional(host, force);
+          if (gen !== syncGenRef.current || hostKeyOf(activeHostRef.current) !== reqHostKey) return;
+
+          lastRunsRefreshAtRef.current = Date.now();
+          setConnected(true);
+          const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
+          if (!res.notModified && res.runs) {
+            applyRunsSnapshot(host, res.runs, reqStartedAt, wantOpenDetail);
+          }
+          if (wantOpenDetail && openRunIdRef.current) {
+            await loadRunDetail(openRunIdRef.current);
+          }
         }
       } catch {
-        const fallback = await pickReachableUrl(host.urls);
-        if (fallback && fallback.url !== host.activeUrl) {
-          setHosts((prev) => {
-            const next = prev.map((h) => (h.id === host.id ? { ...h, activeUrl: fallback.url } : h));
-            void savePairedHosts(next, host.id);
-            return next;
+        if (full && hostKeyOf(activeHostRef.current) === reqHostKey) {
+          const fallback = await pickReachableUrl(host.urls);
+          if (fallback && fallback.url !== host.activeUrl) {
+            setHosts((prev) => {
+              const next = prev.map((h) => (h.id === host.id ? { ...h, activeUrl: fallback.url } : h));
+              void savePairedHosts(next, host.id);
+              return next;
+            });
+          } else {
+            setConnected(false);
+          }
+        }
+      } finally {
+        syncInFlightRef.current = false;
+        const nextOpts = syncPendingOptsRef.current;
+        const waiters = syncPendingWaitersRef.current;
+        syncPendingOptsRef.current = null;
+        syncPendingWaitersRef.current = [];
+        if (nextOpts && hostKeyOf(activeHostRef.current) === reqHostKey) {
+          void syncHostRef.current(host, nextOpts).finally(() => {
+            for (const resolve of waiters) resolve();
           });
         } else {
-          setConnected(false);
+          for (const resolve of waiters) resolve();
         }
       }
     },
-    [syncDetailsFromRunsList],
+    [applyRunsSnapshot, applySyncStatePayload, loadRunDetail],
+  );
+  syncHostRef.current = syncHost;
+
+  const scheduleCoalescedSync = useCallback(
+    (
+      host: PairedHost,
+      opts: { full?: boolean; force?: boolean; openRun?: boolean } = { force: true },
+      delayMs = 280,
+    ) => {
+      if (coalescedSyncTimerRef.current) clearTimeout(coalescedSyncTimerRef.current);
+      coalescedSyncTimerRef.current = setTimeout(() => {
+        coalescedSyncTimerRef.current = null;
+        if (hostKeyOf(activeHostRef.current) === hostKeyOf(host)) {
+          void syncHostRef.current(host, opts);
+        }
+      }, delayMs);
+    },
+    [],
   );
 
   const [streamEpoch, setStreamEpoch] = useState(0);
   const connectedRef = useRef(false);
   const backgroundedAtRef = useRef(0);
-  const seenBootIdRef = useRef(0);
 
   useEffect(() => {
     connectedRef.current = connected;
   }, [connected]);
 
-  // Immediately refresh runs when opening Expanded View (Overview) or Drawer so statuses are always fresh
+  // Initial unified sync + push registration + decoupled background issues load when host changes
+  useEffect(() => {
+    if (!activeHost) {
+      setConnected(false);
+      return;
+    }
+    seenBootIdRef.current = 0;
+    seenSyncVersionRef.current = -1;
+    lastEventIdRef.current = 0;
+    deletedRunIdsRef.current.clear();
+    lastLocalMutationAtRef.current = {};
+    lastRunEventAtRef.current = {};
+    lastRunsRefreshAtRef.current = 0;
+    lastIssuesRefreshAtRef.current = 0;
+    duetApi.clearRunsCache(activeHost);
+    void syncHost(activeHost, { full: true, force: true, openRun: true });
+    void registerPushForHost(activeHost);
+    void loadIssues(activeHost);
+  }, [activeHost, syncHost, loadIssues]);
+
+  // Refresh when opening Overview or Drawer if stale (> 1.5s), and refresh issues lazily (> 60s)
   useEffect(() => {
     if (!activeHost || (!overviewOpen && !drawerOpen)) return;
-    if (Date.now() - lastRunsRefreshAtRef.current > 1_200) {
-      void reconcileRuns(activeHost);
+    const now = Date.now();
+    if (now - lastRunsRefreshAtRef.current > 1_500) {
+      void syncHost(activeHost, { full: false, force: false, openRun: false });
     }
-  }, [activeHost, overviewOpen, drawerOpen, reconcileRuns]);
+    if (drawerOpen && now - lastIssuesRefreshAtRef.current > 60_000) {
+      void loadIssues(activeHost);
+    }
+  }, [activeHost, overviewOpen, drawerOpen, syncHost, loadIssues]);
 
-  // Re-sync immediately when returning from phone sleep / background and revive stale XHR SSE sockets
+  // One unified catch-up sync when returning from phone sleep / background + revive stale XHR sockets
   useEffect(() => {
     if (!activeHost) return;
     const sub = AppState.addEventListener("change", (nextState) => {
@@ -1287,25 +1562,23 @@ function DuetMobileInner() {
       } else if (nextState === "active") {
         const awayMs = backgroundedAtRef.current > 0 ? Date.now() - backgroundedAtRef.current : 0;
         backgroundedAtRef.current = 0;
-        void fetchHostData(activeHost);
-        if (openRunIdRef.current) {
-          void loadRunDetail(openRunIdRef.current);
-        }
+        void syncHost(activeHost, { full: true, force: true, openRun: true });
         if (!connectedRef.current || awayMs > 3000) {
           setStreamEpoch((v) => v + 1);
         }
       }
     });
     return () => sub.remove();
-  }, [activeHost, fetchHostData, loadRunDetail]);
+  }, [activeHost, syncHost]);
 
-  // Lightweight foreground reconciliation so chats never get stuck if an SSE event or relay burst is missed
+  // Lightweight foreground safety-net reconciliation (0-byte 304 when unchanged)
   useEffect(() => {
     if (!activeHost) return;
     const timer = setInterval(() => {
       if (appStateRef.current !== "active") return;
       const now = Date.now();
       const curOpenId = openRunIdRef.current;
+      let openNeedsRefresh = false;
       if (curOpenId) {
         const cached = detailsMapRef.current[curOpenId];
         const listRun = runsRef.current.find((r) => r.id === curOpenId);
@@ -1331,7 +1604,7 @@ function DuetMobileInner() {
           (isLive && silentMs > 3_500) ||
           (!connectedRef.current && silentMs > 4_000)
         ) {
-          void loadRunDetail(curOpenId);
+          openNeedsRefresh = true;
         }
       }
       const anyRunActive = runsRef.current.some(
@@ -1348,23 +1621,23 @@ function DuetMobileInner() {
           ? 4_500
           : 10_000;
       if (now - lastRunsRefreshAtRef.current >= runsIntervalMs) {
-        void reconcileRuns(activeHost);
+        void syncHost(activeHost, { full: false, force: false, openRun: openNeedsRefresh });
+      } else if (openNeedsRefresh && curOpenId) {
+        void loadRunDetail(curOpenId);
       }
     }, 3_000);
     return () => clearInterval(timer);
-  }, [activeHost, loadRunDetail, reconcileRuns]);
+  }, [activeHost, loadRunDetail, syncHost]);
 
+  // Live SSE stream subscription (pure event transport; all snapshot syncs go through syncHost)
   useEffect(() => {
     if (!activeHost) {
       setConnected(false);
       return;
     }
-    void fetchHostData(activeHost);
-    void registerPushForHost(activeHost);
 
     let pendingDeltas: EventRecord[] = [];
     let deltaTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastSyncFetchAt = 0;
 
     const applyBatchToDetail = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
       cur: T,
@@ -1482,7 +1755,16 @@ function DuetMobileInner() {
         } else if (ev.kind === "run_settled") {
           nextRun = { ...nextRun, archived: true, settled_at: ts, updated_at: ts };
         } else if (ev.kind === "run_restored") {
-          nextRun = { ...nextRun, archived: false, updated_at: ts };
+          nextRun = { ...nextRun, archived: false, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
+        } else if (ev.kind === "run_snoozed") {
+          const until = Number(ev.text) || ts + 3_600_000;
+          nextRun = { ...nextRun, snoozed_until: until, updated_at: ts };
+        } else if (ev.kind === "run_woke") {
+          nextRun = { ...nextRun, snoozed_until: 0, updated_at: ts };
+        } else if (ev.kind === "run_vault_archived") {
+          nextRun = { ...nextRun, archived: true, vault_archived_at: ts, updated_at: ts };
+        } else if (ev.kind === "run_vault_unarchived") {
+          nextRun = { ...nextRun, archived: false, vault_archived_at: 0, updated_at: ts };
         } else if (ev.kind === "workspace_moved" && ev.text) {
           nextRun = { ...nextRun, workspace: ev.text, updated_at: ts };
         } else if (ev.kind === "run_updated" && ev.text) {
@@ -1574,17 +1856,14 @@ function DuetMobileInner() {
       if (missingStepRuns.size > 0) {
         for (const rid of missingStepRuns) {
           if (rid === openRunIdRef.current) {
-            const now = Date.now();
-            if (now - lastSyncFetchAt > 400) {
-              lastSyncFetchAt = now;
-              void loadRunDetail(rid);
-            }
+            scheduleDetailRefresh(rid, 220);
           }
         }
       }
     };
 
     const unsubscribe = subscribeDuetStream(activeHost, {
+      initialLastEventId: lastEventIdRef.current,
       onStatus: (ok) => setConnected(ok),
       onReady: (info, isReconnect) => {
         const bootChanged =
@@ -1595,12 +1874,19 @@ function DuetMobileInner() {
         if (typeof info.boot_id === "number" && info.boot_id > 0) {
           seenBootIdRef.current = info.boot_id;
         }
-        if (isReconnect || bootChanged) {
-          duetApi.clearRunsCache(activeHost);
-          void fetchHostData(activeHost);
-          if (openRunIdRef.current) {
-            void loadRunDetail(openRunIdRef.current);
-          }
+        const syncVersionChanged =
+          typeof info.sync_version === "number" &&
+          seenSyncVersionRef.current >= 0 &&
+          info.sync_version !== seenSyncVersionRef.current;
+        if (typeof info.last_event_id === "number" && info.last_event_id > lastEventIdRef.current) {
+          lastEventIdRef.current = info.last_event_id;
+        }
+        if (isReconnect || bootChanged || syncVersionChanged) {
+          void syncHost(activeHost, {
+            full: bootChanged || syncVersionChanged || isReconnect,
+            force: true,
+            openRun: true,
+          });
         }
       },
       onDisconnect: () => {
@@ -1621,22 +1907,24 @@ function DuetMobileInner() {
         });
       },
       onEvent: (ev) => {
+        const now = Date.now();
+        if (ev.id > lastEventIdRef.current) {
+          lastEventIdRef.current = ev.id;
+        }
         if (ev.run_id) {
-          lastRunEventAtRef.current[ev.run_id] = Date.now();
+          lastRunEventAtRef.current[ev.run_id] = now;
         }
         if (ev.kind === "sync_state") {
           try {
-            const p = JSON.parse(ev.text) as {
-              workspaces_json?: string;
-              workspace_dirs_json?: string;
-            };
-            if (p.workspaces_json) setWorkspaces(JSON.parse(p.workspaces_json));
-            if (p.workspace_dirs_json) setWorkspaceDirs(JSON.parse(p.workspace_dirs_json));
+            const p = JSON.parse(ev.text) as Partial<SyncStatePayload>;
+            applySyncStatePayload(p);
           } catch {}
           return;
         }
         if (ev.kind === "run_deleted" && ev.run_id) {
           const delId = ev.run_id;
+          deletedRunIdsRef.current.set(delId, now);
+          lastLocalMutationAtRef.current[delId] = now;
           setRuns((prev) => prev.filter((r) => r.id !== delId));
           setDetailsMap((prev) => {
             if (!prev[delId]) return prev;
@@ -1650,19 +1938,15 @@ function DuetMobileInner() {
           return;
         }
         if (ev.kind === "run_synced" || ev.kind === "runs_imported") {
-          const known = Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
-          if (!known || ev.kind === "runs_imported") {
-            void duetApi
-              .runs(activeHost)
-              .then((all) => setRuns(all))
-              .catch(() => {});
-          }
+          // Always coalesce a single lightweight snapshot sync so external-sync changes
+          // (status, title, settled/archived) stay fresh even for already-known runs.
+          scheduleCoalescedSync(
+            activeHost,
+            { full: false, force: true, openRun: Boolean(ev.run_id && openRunIdRef.current === ev.run_id) },
+            320,
+          );
           if (ev.run_id && openRunIdRef.current === ev.run_id) {
-            const now = Date.now();
-            if (now - lastSyncFetchAt > 900) {
-              lastSyncFetchAt = now;
-              void loadRunDetail(ev.run_id);
-            }
+            scheduleDetailRefresh(ev.run_id, 260);
           }
           return;
         }
@@ -1697,12 +1981,17 @@ function DuetMobileInner() {
         // Flush any buffered chunks before applying lifecycle state transitions
         flushPendingDeltas();
 
-        const ts = ev.ts || Date.now();
+        const ts = ev.ts || now;
+        if (ev.run_id) {
+          lastLocalMutationAtRef.current[ev.run_id] = now;
+        }
         let createdRunInstant: RunRecord | null = null;
         if (ev.kind === "run_created" && ev.text && ev.text.trim().startsWith("{")) {
           try {
             const parsed = JSON.parse(ev.text) as RunRecord;
             if (parsed && parsed.id) {
+              deletedRunIdsRef.current.delete(parsed.id);
+              lastLocalMutationAtRef.current[parsed.id] = now;
               createdRunInstant = parsed;
               setRuns((prev) => (prev.some((r) => r.id === parsed.id) ? prev : [parsed, ...prev]));
               setDetailsMap((prev) => {
@@ -1766,7 +2055,16 @@ function DuetMobileInner() {
               } else if (ev.kind === "run_settled") {
                 upd = { ...cur, archived: true, settled_at: ts, updated_at: ts };
               } else if (ev.kind === "run_restored") {
-                upd = { ...cur, archived: false, updated_at: ts };
+                upd = { ...cur, archived: false, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
+              } else if (ev.kind === "run_snoozed") {
+                const until = Number(ev.text) || ts + 3_600_000;
+                upd = { ...cur, snoozed_until: until, updated_at: ts };
+              } else if (ev.kind === "run_woke") {
+                upd = { ...cur, snoozed_until: 0, updated_at: ts };
+              } else if (ev.kind === "run_vault_archived") {
+                upd = { ...cur, archived: true, vault_archived_at: ts, updated_at: ts };
+              } else if (ev.kind === "run_vault_unarchived") {
+                upd = { ...cur, archived: false, vault_archived_at: 0, updated_at: ts };
               } else if (ev.kind === "workspace_moved" && ev.text) {
                 upd = { ...cur, workspace: ev.text, updated_at: ts };
               } else if (ev.kind === "run_updated" && ev.text) {
@@ -1802,24 +2100,15 @@ function DuetMobileInner() {
           Boolean(createdRunInstant) ||
           Boolean(ev.run_id && runsRef.current.some((r) => r.id === ev.run_id));
         if (!knownRun || ev.kind === "workspace_moved" || ev.kind === "run_promoted") {
-          void duetApi
-            .runs(activeHost)
-            .then((all) => setRuns(all))
-            .catch(() => {});
+          scheduleCoalescedSync(activeHost, { full: false, force: true, openRun: false }, 220);
         }
         if (ev.run_id && openRunIdRef.current === ev.run_id) {
-          void loadRunDetail(ev.run_id);
+          scheduleDetailRefresh(ev.run_id, 140);
         } else if (
           createdRunInstant?.parent_run_id &&
           openRunIdRef.current === createdRunInstant.parent_run_id
         ) {
-          void loadRunDetail(createdRunInstant.parent_run_id);
-        } else if (
-          (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed" || ev.kind === "subagent") &&
-          ev.run_id &&
-          openRunIdRef.current === ev.run_id
-        ) {
-          void loadRunDetail(ev.run_id);
+          scheduleDetailRefresh(createdRunInstant.parent_run_id, 160);
         }
         if (
           ev.kind === "run_completed" ||
@@ -1833,15 +2122,26 @@ function DuetMobileInner() {
 
     return () => {
       if (deltaTimer) clearTimeout(deltaTimer);
+      if (coalescedSyncTimerRef.current) {
+        clearTimeout(coalescedSyncTimerRef.current);
+        coalescedSyncTimerRef.current = null;
+      }
+      for (const t of Object.values(detailRefreshTimersRef.current)) {
+        clearTimeout(t);
+      }
+      detailRefreshTimersRef.current = {};
       unsubscribe();
     };
-  }, [activeHost, fetchHostData, loadRunDetail, streamEpoch]);
+  }, [activeHost, applySyncStatePayload, scheduleCoalescedSync, scheduleDetailRefresh, syncHost, streamEpoch]);
 
   const handleSelectHost = (host: PairedHost) => {
     setActiveHostId(host.id);
     setOpenRunId(null);
     setActiveTool(null);
+    setRuns([]);
+    setIssues([]);
     setDetailsMap({});
+    duetApi.clearRunsCache();
     void savePairedHosts(hosts, host.id);
   };
 
@@ -1856,13 +2156,11 @@ function DuetMobileInner() {
   };
 
   const handleRemoveHost = (hostId: string) => {
-    setHosts((prev) => {
-      const next = prev.filter((h) => h.id !== hostId);
-      const nextActive = activeHostId === hostId ? next[0]?.id ?? null : activeHostId;
-      setActiveHostId(nextActive);
-      void savePairedHosts(next, nextActive);
-      return next;
-    });
+    const next = hosts.filter((h) => h.id !== hostId);
+    const nextActive = activeHostId === hostId ? next[0]?.id ?? null : activeHostId;
+    setHosts(next);
+    setActiveHostId(nextActive);
+    void savePairedHosts(next, nextActive);
   };
 
   const handleHostUrlUpdated = (hostId: string, url: string) => {
@@ -1876,6 +2174,7 @@ function DuetMobileInner() {
   const handleOptimisticSteer = useCallback(
     (runId: string, prompt: string, provider?: string): string => {
       const ts = Date.now();
+      lastLocalMutationAtRef.current[runId] = ts;
       const tempId = `opt-${ts}-${Math.random().toString(36).slice(2, 6)}`;
       setDetailsMap((prev) => {
         const cur = prev[runId];
@@ -1966,37 +2265,49 @@ function DuetMobileInner() {
     });
   }, []);
 
+  const vaultSeqRef = useRef(0);
+  const ftsSeqRef = useRef(0);
+
   const loadVaultArchived = useCallback(async () => {
     if (!activeHost) return;
+    const seq = ++vaultSeqRef.current;
     setVaultLoading(true);
     try {
       const res = await duetApi.vaultArchivedList(activeHost, searchQuery.trim());
+      if (seq !== vaultSeqRef.current) return;
       setVaultRuns(res.runs ?? []);
     } catch {
+      if (seq !== vaultSeqRef.current) return;
       setVaultRuns([]);
     } finally {
-      setVaultLoading(false);
+      if (seq === vaultSeqRef.current) setVaultLoading(false);
     }
   }, [activeHost, searchQuery]);
 
   useEffect(() => {
-    if (drawerOpen && threadBucket === "vault") {
+    if (!drawerOpen || threadBucket !== "vault") return;
+    const delay = searchQuery.trim().length > 0 ? 240 : 0;
+    const timer = setTimeout(() => {
       void loadVaultArchived();
-    }
-  }, [drawerOpen, threadBucket, loadVaultArchived]);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [drawerOpen, threadBucket, searchQuery, loadVaultArchived]);
 
   // Debounced FTS5 full-text search across thread messages & tool outputs
   useEffect(() => {
     if (!activeHost || !drawerOpen) return;
     const q = searchQuery.trim();
     if (q.length < 2) {
+      ftsSeqRef.current += 1;
       setFtsHits({});
       return;
     }
+    const seq = ++ftsSeqRef.current;
     const timer = setTimeout(() => {
       void duetApi
         .searchRuns(activeHost, q)
         .then((hits) => {
+          if (seq !== ftsSeqRef.current) return;
           const map: Record<string, RunSearchHit> = {};
           for (const h of hits ?? []) {
             if (h?.run?.id) map[h.run.id] = h;
@@ -2013,8 +2324,12 @@ function DuetMobileInner() {
       if (!activeHost) return;
       try {
         await duetApi.snoozeRun(activeHost, runId, { duration_mins: durationMins });
-        const until = Date.now() + durationMins * 60_000;
-        setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, snoozed_until: until } : r)));
+        const now = Date.now();
+        const until = now + durationMins * 60_000;
+        lastLocalMutationAtRef.current[runId] = now;
+        setRuns((prev) =>
+          prev.map((r) => (r.id === runId ? { ...r, snoozed_until: until, updated_at: now } : r)),
+        );
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         showBriefHud(
           durationMins >= 60 ? `Snoozed for ${Math.round(durationMins / 60)}h` : `Snoozed ${durationMins}m`,
@@ -2031,7 +2346,11 @@ function DuetMobileInner() {
       if (!activeHost) return;
       try {
         await duetApi.wakeRun(activeHost, runId);
-        setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, snoozed_until: 0 } : r)));
+        const now = Date.now();
+        lastLocalMutationAtRef.current[runId] = now;
+        setRuns((prev) =>
+          prev.map((r) => (r.id === runId ? { ...r, snoozed_until: 0, updated_at: now } : r)),
+        );
         void Haptics.selectionAsync();
         showBriefHud("Thread woken up");
       } catch (e) {
@@ -2046,9 +2365,11 @@ function DuetMobileInner() {
       if (!activeHost) return;
       try {
         await duetApi.vaultArchiveRun(activeHost, runId);
+        const now = Date.now();
+        lastLocalMutationAtRef.current[runId] = now;
         setRuns((prev) =>
           prev.map((r) =>
-            r.id === runId ? { ...r, archived: true, vault_archived_at: Date.now() } : r,
+            r.id === runId ? { ...r, archived: true, vault_archived_at: now, updated_at: now } : r,
           ),
         );
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -2065,15 +2386,17 @@ function DuetMobileInner() {
       if (!activeHost) return;
       try {
         await duetApi.vaultUnarchiveRun(activeHost, runId);
+        const now = Date.now();
+        lastLocalMutationAtRef.current[runId] = now;
         setVaultRuns((prev) => prev.filter((r) => r.id !== runId));
-        void fetchHostData(activeHost);
+        void syncHost(activeHost, { full: false, force: true, openRun: false });
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         showBriefHud("Restored from Vault");
       } catch (e) {
         showBriefHud(e instanceof Error ? e.message : "Restore failed", 2000);
       }
     },
-    [activeHost, fetchHostData, showBriefHud],
+    [activeHost, syncHost, showBriefHud],
   );
 
   const handleRegenerateTitle = useCallback(
@@ -2117,16 +2440,39 @@ function DuetMobileInner() {
           action,
           duration_mins: action === "snooze" ? 60 : undefined,
         });
+        const now = Date.now();
+        if (action === "delete") {
+          for (const id of ids) {
+            deletedRunIdsRef.current.set(id, now);
+            lastLocalMutationAtRef.current[id] = now;
+          }
+          const delSet = new Set(ids);
+          setRuns((prev) => prev.filter((r) => !delSet.has(r.id)));
+          setDetailsMap((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const id of ids) {
+              if (id in next) {
+                delete next[id];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          if (openRunIdRef.current && delSet.has(openRunIdRef.current)) {
+            setOpenRunId(null);
+          }
+        }
         setBulkSelected({});
         setBulkMode(false);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         showBriefHud(`${action.replace("_", " ")} (${ids.length})`);
-        void fetchHostData(activeHost);
+        void syncHost(activeHost, { full: false, force: true, openRun: false });
       } catch (e) {
         showBriefHud(e instanceof Error ? e.message : "Bulk action failed", 2200);
       }
     },
-    [activeHost, bulkSelected, confirmBulkDelete, fetchHostData, showBriefHud],
+    [activeHost, bulkSelected, confirmBulkDelete, syncHost, showBriefHud],
   );
 
   const moveRunToWorkspace = useCallback(
@@ -2137,6 +2483,7 @@ function DuetMobileInner() {
       const nextCwd = targetWs === "home" ? "." : workspaceDirs[targetWs] || "";
       const cwdChanged = Boolean(nextCwd && nextCwd !== run.cwd);
       const now = Date.now();
+      lastLocalMutationAtRef.current[run.id] = now;
 
       // Optimistic local update across thread list and cached detail
       setRuns((prev) =>
@@ -2179,13 +2526,10 @@ function DuetMobileInner() {
         }
       } catch (err) {
         showBriefHud(err instanceof Error ? err.message : "Failed moving session", 2400);
-        void fetchHostData(activeHost);
-        if (openRunIdRef.current === run.id) {
-          void loadRunDetail(run.id);
-        }
+        void syncHost(activeHost, { full: false, force: true, openRun: openRunIdRef.current === run.id });
       }
     },
-    [activeHost, workspaceDirs, showBriefHud, loadRunDetail, fetchHostData],
+    [activeHost, workspaceDirs, showBriefHud, loadRunDetail, syncHost],
   );
   moveRunToWorkspaceRef.current = moveRunToWorkspace;
 
@@ -2257,8 +2601,24 @@ function DuetMobileInner() {
       mode: payload.mode,
       verify_loop_max: payload.verifyLoopMax,
     });
+    const now = Date.now();
+    deletedRunIdsRef.current.delete(created.run.id);
+    lastLocalMutationAtRef.current[created.run.id] = now;
     setDraftParentRun(null);
-    setDetailsMap((prev) => ({ ...prev, [created.run.id]: created }));
+    setDetailsMap((prev) => {
+      const next: Record<string, RunDetailResponse> = { ...prev, [created.run.id]: created };
+      const keys = Object.keys(next);
+      if (keys.length > 24) {
+        keys
+          .filter((k) => k !== created.run.id)
+          .sort((a, b) => (next[a]?.run.updated_at ?? 0) - (next[b]?.run.updated_at ?? 0))
+          .slice(0, keys.length - 24)
+          .forEach((k) => {
+            delete next[k];
+          });
+      }
+      return next;
+    });
     setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
     setOpenRunId(created.run.id);
     setActiveTool(null);
@@ -2340,14 +2700,18 @@ function DuetMobileInner() {
         apply_changes: Boolean(wRun?.worktree_path),
       });
       if (res.ok) {
+        const now = Date.now();
         const loserSet = new Set(losers);
-        setRuns((prev) => prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true } : r)));
+        for (const id of losers) lastLocalMutationAtRef.current[id] = now;
+        setRuns((prev) =>
+          prev.map((r) => (loserSet.has(r.id) ? { ...r, archived: true, updated_at: now } : r)),
+        );
         setRaceGroups((prev) => {
           const next = { ...prev };
           delete next[gid];
           return next;
         });
-        void fetchHostData(activeHost);
+        void syncHost(activeHost, { full: false, force: true, openRun: true });
       }
     } finally {
       setRaceAdoptingId("");
@@ -2389,14 +2753,14 @@ function DuetMobileInner() {
       runs
         .filter((r) => {
           if (!inBucket(r)) return false;
-          if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
+          if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
           return true;
         })
         .map((r) => r.id),
     );
     return runs.filter((r) => {
       if (!inBucket(r)) return false;
-      if (selectedWsFilter && (r.workspace || "main") !== selectedWsFilter) return false;
+      if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
       // Nest non-archived side chats under their parent when not searching
       if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
         return false;
@@ -2444,6 +2808,14 @@ function DuetMobileInner() {
     return { count: 0, tone: "warn" as const };
   }, [runs, openRunId, activeTool, unreadRunIds]);
 
+  const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
+  const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
+  activeStripWsRef.current = activeStripWs;
+  const wsColumns = useMemo(
+    () => runs.filter((r) => isRunActiveOnStage(r) && (r.workspace || "home") === activeStripWs),
+    [runs, activeStripWs],
+  );
+
   if (booting) {
     return (
       <SafeAreaView
@@ -2470,13 +2842,6 @@ function DuetMobileInner() {
       </SafeAreaView>
     );
   }
-
-  const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
-  const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
-  activeStripWsRef.current = activeStripWs;
-  const wsColumns = runs.filter(
-    (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === activeStripWs,
-  );
 
   const glideColumn = (delta: -1 | 1, interactive = false) => {
     if (wsColumns.length < 2) {
@@ -2518,7 +2883,7 @@ function DuetMobileInner() {
     setDraftWorkspace(nextWs);
     setSelectedWsFilter(null);
     const nextRuns = runs.filter(
-      (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === nextWs,
+      (r) => isRunActiveOnStage(r) && (r.workspace || "home") === nextWs,
     );
     if (nextRuns[0]) {
       void openThread(nextRuns[0]);
@@ -2616,7 +2981,9 @@ function DuetMobileInner() {
             void Haptics.selectionAsync();
             setReconnecting(true);
             setStreamEpoch((v) => v + 1);
-            void fetchHostData(activeHost).finally(() => setReconnecting(false));
+            void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
+              setReconnecting(false),
+            );
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
@@ -2823,15 +3190,12 @@ function DuetMobileInner() {
             if (!connectedRef.current) {
               setStreamEpoch((v) => v + 1);
             }
-            const tasks: Promise<unknown>[] = [reconcileRuns(activeHost, true)];
-            if (openRunId) {
-              tasks.push(loadRunDetail(openRunId));
-            }
-            await Promise.all(tasks);
+            await syncHost(activeHost, { full: true, force: true, openRun: true });
           }}
           onHydrateRun={(id) => {
             if (!detailsMap[id]) void loadRunDetail(id);
           }}
+          onLoadFullHistory={(id) => loadRunDetail(id, { full: true })}
           onMoveRunToWorkspace={moveRunToWorkspace}
           onOpenFile={openFileFromThread}
         />
@@ -2864,9 +3228,9 @@ function DuetMobileInner() {
               onRefresh={() => {
                 setRefreshing(true);
                 if (!connectedRef.current) setStreamEpoch((v) => v + 1);
-                const tasks: Promise<unknown>[] = [fetchHostData(activeHost)];
-                if (openRunIdRef.current) tasks.push(loadRunDetail(openRunIdRef.current));
-                void Promise.all(tasks).finally(() => setRefreshing(false));
+                void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
+                  setRefreshing(false),
+                );
               }}
               onSelectRun={(run) => {
                 void openThread(run);
@@ -2967,7 +3331,7 @@ function DuetMobileInner() {
                   const isCur = ws === activeStripWs;
                   const isHover = (wsDeckHover ?? activeStripWs) === ws;
                   const wsRuns = runs.filter(
-                    (r) => !r.archived && r.thread_kind !== "subagent" && (r.workspace || "home") === ws,
+                    (r) => isRunActiveOnStage(r) && (r.workspace || "home") === ws,
                   );
                   const runningInWs = wsRuns.some((r) => r.status === "running");
                   const approvalInWs = wsRuns.some((r) => r.status === "waiting_approval");
@@ -3361,7 +3725,10 @@ function DuetMobileInner() {
                     refreshing={refreshing}
                     onRefresh={() => {
                       setRefreshing(true);
-                      void fetchHostData(activeHost).finally(() => setRefreshing(false));
+                      void loadIssues(activeHost);
+                      void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
+                        setRefreshing(false),
+                      );
                     }}
                     tintColor={theme.accent}
                   />
@@ -3981,12 +4348,12 @@ function DuetMobileInner() {
               setWsHud(`Broadcast sent to ${count} thread${count === 1 ? "" : "s"}`);
               if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
               wsHudTimerRef.current = setTimeout(() => setWsHud(""), 2200);
-              void fetchHostData(activeHost);
+              void syncHost(activeHost, { full: false, force: true, openRun: true });
             }}
             onRunTriggered={(runId) => {
               setOpenRunId(runId);
               setActiveTool(null);
-              void fetchHostData(activeHost);
+              void syncHost(activeHost, { full: false, force: true, openRun: false });
               void loadRunDetail(runId);
             }}
           />

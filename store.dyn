@@ -448,7 +448,7 @@ fn init_engine_with_db_path(
   schema_buf: [2048]u8
   try sq_execute(
     db,
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
     schema_buf[..],
   )
   try sq_execute(
@@ -749,12 +749,28 @@ fn init_engine_with_db_path(
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_board_notes_run_id ON board_notes(run_id, id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_events_kind_id ON events(kind, id);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_kind_id ON events(run_id, kind, id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_prompts_run_id ON run_prompts(run_id, created_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_order ON runs(pinned DESC, created_at DESC);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent_created ON runs(parent_run_id, created_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_external_ref ON runs(external_ref);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace, archived);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_status_resume ON runs(status, resume_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_archived_vault ON runs(archived, vault_archived_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_thread_group ON runs(thread_group_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_order ON run_steps(run_id, started_at, seq);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_seq ON run_steps(run_id, seq);", schema_buf[..]) catch {}
+  // O(1) runs ETag generation table + triggers (updated atomically on every INSERT/UPDATE/DELETE to runs).
+  sq_execute(db, "CREATE TABLE IF NOT EXISTS runs_etag_meta (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL DEFAULT 1);", schema_buf[..]) catch {}
+  sq_execute(db, "INSERT OR IGNORE INTO runs_etag_meta (id, gen) VALUES (1, 1);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_ins AFTER INSERT ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_upd AFTER UPDATE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_del AFTER DELETE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   // Startup crash recovery: mark any orphaned running runs/steps from a previous server exit as interrupted.
   sq_execute(
     db,
@@ -861,7 +877,7 @@ fn shrink_db_memory(eng: *Engine) {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   buf: [128]u8
-  sq_execute(eng.db, "PRAGMA wal_checkpoint(TRUNCATE);", buf[..]) catch {}
+  sq_execute(eng.db, "PRAGMA wal_checkpoint(PASSIVE);", buf[..]) catch {}
   sq_execute(eng.db, "PRAGMA shrink_memory;", buf[..]) catch {}
 }
 
@@ -978,7 +994,7 @@ fn try_register_coordinator(eng: *Engine, run_id: str) bool {
       return true
     }
   }
-  return true
+  return false
 }
 
 fn unregister_coordinator(eng: *Engine, run_id: str) {
@@ -1111,6 +1127,13 @@ fn intern_event_kind(kind: str) str {
     "run_failed" => return "run_failed"
     "run_cancelled" => return "run_cancelled"
     "run_synced" => return "run_synced"
+    "run_settled" => return "run_settled"
+    "run_restored" => return "run_restored"
+    "run_deleted" => return "run_deleted"
+    "run_snoozed" => return "run_snoozed"
+    "run_woke" => return "run_woke"
+    "run_vault_archived" => return "run_vault_archived"
+    "run_vault_unarchived" => return "run_vault_unarchived"
     "sync_state" => return "sync_state"
     "step_started" => return "step_started"
     "step_completed" => return "step_completed"
@@ -1262,14 +1285,13 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   defer sqlite.finalize(&stmt)
 
   sync.lock(&eng.lock)
-  defer sync.unlock(&eng.lock)
   id := eng.last_event_id + 1
-  sqlite.run(&stmt, id, run_id, step_id, kind, text, ts) catch {
-    return
-  }
   eng.last_event_id = id
   push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
   sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+
+  sqlite.run(&stmt, id, run_id, step_id, kind, text, ts) catch {}
 }
 
 fn derive_auto_title(prompt: str, workflow_name: str) str in region {
@@ -1323,6 +1345,10 @@ fn derive_auto_title(prompt: str, workflow_name: str) str in region {
     cut -= 1
   }
   if cut <= 28 { cut = 56 }
+  // Never slice mid-UTF-8 codepoint (walk back past continuation bytes 0b10xxxxxx)
+  for cut > 0 && (line[cut] & 0xC0) == 0x80 {
+    cut -= 1
+  }
   return strings.format("{}…", strings.trim(line[..cut]))
 }
 
@@ -1622,6 +1648,18 @@ fn set_run_session_id(eng: *Engine, run_id: str, session_id: str) {
   sqlite.run(&stmt, session_id, run_id) catch {}
 }
 
+fn is_run_vault_archived(eng: *Engine, run_id: str) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT COALESCE(vault_archived_at, 0) FROM runs WHERE id = ?1") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, run_id) catch false {
+    return sqlite.integer(&stmt, 0) > 0
+  }
+  return false
+}
+
 fn set_run_archived(eng: *Engine, run_id: str, archived: bool) bool {
   val: i64 = 0
   settled_val: i64 = 0
@@ -1916,25 +1954,32 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
   kill_run_children(eng, run_id)
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  p1 := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1") catch { return false }
-  s1 := p1.statement
-  sqlite.run(&s1, run_id) catch {}
-  sqlite.finalize(&s1)
+  tx_buf: [256]u8
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
-  p2 := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1") catch { return false }
-  s2 := p2.statement
-  sqlite.run(&s2, run_id) catch {}
-  sqlite.finalize(&s2)
+  del_sqls: [10]str = [
+    "DELETE FROM events WHERE run_id = ?1",
+    "DELETE FROM run_steps WHERE run_id = ?1",
+    "DELETE FROM run_prompts WHERE run_id = ?1",
+    "DELETE FROM board_notes WHERE run_id = ?1",
+    "DELETE FROM thread_pr_links WHERE run_id = ?1",
+    "DELETE FROM thread_issue_links WHERE run_id = ?1",
+    "DELETE FROM guest_messages WHERE run_id = ?1",
+    "DELETE FROM guest_shares WHERE run_id = ?1",
+    "DELETE FROM workflow_questions WHERE run_id = ?1",
+    "DELETE FROM runs WHERE id = ?1",
+  ]
+  for sql in del_sqls {
+    prep := sq_prepare(eng.db, sql) catch { continue }
+    stmt := prep.statement
+    sqlite.run(&stmt, run_id) catch {}
+    sqlite.finalize(&stmt)
+  }
 
-  pp := sq_prepare(eng.db, "DELETE FROM run_prompts WHERE run_id = ?1") catch { return false }
-  sp := pp.statement
-  sqlite.run(&sp, run_id) catch {}
-  sqlite.finalize(&sp)
-
-  p3 := sq_prepare(eng.db, "DELETE FROM runs WHERE id = ?1") catch { return false }
-  s3 := p3.statement
-  sqlite.run(&s3, run_id) catch {}
-  sqlite.finalize(&s3)
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    return false
+  }
   notify_events(eng)
   return true
 }
@@ -2107,41 +2152,12 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
 fn runs_list_etag(eng: *Engine, limit: i64) str in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(
-    eng.db,
-    `SELECT COUNT(*),
-            COALESCE(MAX(updated_at), 0),
-            COALESCE(SUM(updated_at), 0),
-            COALESCE(SUM(finished_at), 0),
-            COALESCE(MAX(created_at), 0),
-            COALESCE(SUM(archived), 0),
-            COALESCE(SUM(pinned), 0),
-            COALESCE(SUM(input_tokens + output_tokens + context_tokens), 0),
-            COALESCE(SUM(LENGTH(title) + LENGTH(workspace) + LENGTH(status)), 0),
-            COALESCE(SUM(CASE WHEN status IN ('running', 'queued') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status IN ('waiting_approval', 'waiting_input') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status IN ('failed', 'cancelled', 'rate_limited') THEN 1 ELSE 0 END), 0)
-     FROM runs`,
-  ) catch { return "" }
+  prep := sq_prepare(eng.db, "SELECT gen FROM runs_etag_meta WHERE id = 1") catch { return "" }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if !(sqlite.first(&stmt) catch false) { return "" }
-  return strings.format(
-    "W/\"{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}\"",
-    limit,
-    sqlite.integer(&stmt, 0),
-    sqlite.integer(&stmt, 1),
-    sqlite.integer(&stmt, 2),
-    sqlite.integer(&stmt, 3),
-    sqlite.integer(&stmt, 4),
-    sqlite.integer(&stmt, 5),
-    sqlite.integer(&stmt, 6),
-    sqlite.integer(&stmt, 7),
-    sqlite.integer(&stmt, 8),
-    sqlite.integer(&stmt, 9),
-    sqlite.integer(&stmt, 10),
-    sqlite.integer(&stmt, 11),
-  )
+  gen := sqlite.integer(&stmt, 0)
+  return strings.format("W/\"{}-{}\"", limit, gen)
 }
 
 fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
@@ -2965,7 +2981,7 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   pct_str := fmt.format_to(pct_buf[..], "{}", pct) catch "80"
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  _ = sqlite.execute(eng.db, "BEGIN") catch {}
+  _ = sqlite.execute(eng.db, "BEGIN IMMEDIATE") catch { return }
   prep := sq_prepare(
     eng.db,
     `INSERT INTO app_settings(key, value, updated_at) VALUES(?1, ?2, ?3)
@@ -3016,7 +3032,9 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "auto_compact_enabled", bool_str(s.auto_compact_enabled), now) catch {}
   sqlite.run(&stmt, "auto_compact_pct", pct_str, now) catch {}
   sqlite.run(&stmt, "auto_compact_idle", bool_str(s.auto_compact_idle), now) catch {}
-  _ = sqlite.execute(eng.db, "COMMIT") catch {}
+  _ = sqlite.execute(eng.db, "COMMIT") catch {
+    _ = sqlite.execute(eng.db, "ROLLBACK") catch {}
+  }
 }
 
 // ============================================================
@@ -3140,8 +3158,14 @@ fn make_snippet(text: str, q_lower: str) str in region {
   pos := strings.find(strings.from_bytes(low), q_lower) catch 0
   start: usize = 0
   if pos > 32 { start = pos - 32 }
+  for start > 0 && start < clean.len && (clean[start] & 0xC0) == 0x80 {
+    start -= 1
+  }
   end := start + 140
   if end > clean.len { end = clean.len }
+  for end > start && end < clean.len && (clean[end] & 0xC0) == 0x80 {
+    end -= 1
+  }
   sub := #alloc([]u8, end - start)
   for i in 0..(end - start) {
     ch := clean[start + i]
@@ -4234,7 +4258,7 @@ fn replace_imported_steps_db(
     defer sqlite.checkin(&eng.db_gate)
 
     tx_buf: [64]u8
-    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
+    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch err { fail err }
 
     // 1. Incremental step diff: keep unchanged historical step-% rows untouched in SQLite.
     old_steps_total: usize = 0
@@ -4571,7 +4595,7 @@ fn replace_imported_steps_db(
            prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
            session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
            status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,
-           updated_at = ?5,
+           updated_at = MAX(updated_at, ?5),
            finished_at = ?6
        WHERE id = ?7`,
     ) catch err {
@@ -4587,7 +4611,10 @@ fn replace_imported_steps_db(
       fail .InvalidInput
     }
 
-    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
+    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
   }
 }
 
@@ -4718,7 +4745,7 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
   defer sqlite.checkin(&eng.db_gate)
   prep := sq_prepare(
     eng.db,
-    "SELECT id FROM paired_devices WHERE token = ?1 AND revoked = 0 LIMIT 1",
+    "SELECT id, last_seen_at, COALESCE(last_ip, '') FROM paired_devices WHERE token = ?1 AND revoked = 0 LIMIT 1",
   ) catch { return false }
   stmt := prep.statement
   sqlite.query(&stmt, token) catch {
@@ -4726,18 +4753,28 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
     return false
   }
   valid := sqlite.next(&stmt) catch false
+  last_seen: i64 = 0
+  ip_changed := false
+  if valid {
+    last_seen = sqlite.integer(&stmt, 1)
+    region scratch {
+      ip_changed = sq_text(&stmt, 2) != peer_ip
+    }
+  }
   sqlite.done(&stmt)
   sqlite.finalize(&stmt)
   if !valid { return false }
 
-  // Touch last_seen_at + last_ip
-  p_touch := sq_prepare(
-    eng.db,
-    "UPDATE paired_devices SET last_seen_at = ?1, last_ip = ?2 WHERE token = ?3",
-  ) catch { return true }
-  s_touch := p_touch.statement
-  sqlite.run(&s_touch, now, peer_ip, token) catch {}
-  sqlite.finalize(&s_touch)
+  // Throttle last_seen_at writes to at most once per 60s (or IP change) to avoid WAL churn on read polls
+  if now - last_seen > 60000 || ip_changed {
+    p_touch := sq_prepare(
+      eng.db,
+      "UPDATE paired_devices SET last_seen_at = ?1, last_ip = ?2 WHERE token = ?3",
+    ) catch { return true }
+    s_touch := p_touch.statement
+    sqlite.run(&s_touch, now, peer_ip, token) catch {}
+    sqlite.finalize(&s_touch)
+  }
   return true
 }
 
@@ -5253,7 +5290,7 @@ fn sync_imported_prompts_db(
   if same { return false }
 
   tx_buf: [64]u8
-  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
   for ex in existing {
     keep := false
@@ -5314,7 +5351,10 @@ fn sync_imported_prompts_db(
     sqlite.finalize(&stmt_up)
   }
 
-  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {}
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    return false
+  }
   return true
 }
 

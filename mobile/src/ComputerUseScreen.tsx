@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -30,7 +30,18 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const { theme } = useTheme();
   const [status, setStatus] = useState<ComputerStatusResponse | null>(null);
   const [shot, setShot] = useState<ComputerScreenshotResponse | null>(null);
+  const [shotFetchedAt, setShotFetchedAt] = useState(0);
   const [targetWinId, setTargetWinId] = useState(0);
+  const targetWinIdRef = useRef(0);
+  targetWinIdRef.current = targetWinId;
+  const captureInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [watching, setWatching] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
@@ -39,26 +50,35 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const [errMsg, setErrMsg] = useState("");
 
   const capture = useCallback(
-    async (winId = targetWinId, silent = false) => {
+    async (winId?: number, silent = false) => {
+      const effectiveWinId = winId ?? targetWinIdRef.current;
+      if (silent && captureInFlightRef.current) return;
+      captureInFlightRef.current = true;
       if (!silent) setCapturing(true);
       setErrMsg("");
       try {
-        const res = await duetApi.computerScreenshot(host, winId);
+        const res = await duetApi.computerScreenshot(host, effectiveWinId);
+        if (!mountedRef.current) return;
         if (!res.ok) setErrMsg(res.error || "Screenshot failed");
-        else setShot(res);
+        else {
+          setShot(res);
+          setShotFetchedAt(res.ts || res.captured_at || Date.now());
+        }
       } catch (err) {
+        if (!mountedRef.current) return;
         if (!silent) setErrMsg(err instanceof Error ? err.message : "Capture failed");
       } finally {
-        if (!silent) setCapturing(false);
+        captureInFlightRef.current = false;
+        if (!silent && mountedRef.current) setCapturing(false);
       }
     },
-    [host, targetWinId],
+    [host],
   );
 
   const loadStatus = useCallback(async () => {
     try {
       const s = await duetApi.computerStatus(host);
-      setStatus(s);
+      if (mountedRef.current) setStatus(s);
     } catch {
       // ignore
     }
@@ -72,10 +92,10 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   useEffect(() => {
     if (!watching) return;
     const t = setInterval(() => {
-      void capture(targetWinId, true);
+      void capture(targetWinIdRef.current, true);
     }, 2600);
     return () => clearInterval(t);
-  }, [watching, targetWinId, capture]);
+  }, [watching, capture]);
 
   const targetLabel = () => {
     if (targetWinId === 0) {
@@ -84,7 +104,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
       const h = st?.outputs?.[0]?.height || st?.screen_height || 0;
       return w > 0 && h > 0 ? `Screen (${w}×${h})` : "Full Screen";
     }
-    const w = status?.windows.find((x) => x.id === targetWinId);
+    const w = (status?.windows ?? []).find((x) => x.id === targetWinId);
     return w ? w.title || w.app_id : `Window #${targetWinId}`;
   };
 
@@ -99,7 +119,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     onDrivePrompt(full);
   };
 
-  const shotTs = shot?.ts || shot?.captured_at || Date.now();
+  const shotTs = shot?.ts || shot?.captured_at || shotFetchedAt;
   const shotUri = shot?.url ? authAssetUrl(host, `${shot.url}?t=${shotTs}`) : "";
 
   return (
