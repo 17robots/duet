@@ -38,9 +38,16 @@ nocopy struct ServerApp {
   conn_slots: [MaxHttpConnWorkers]ConnSlot,
 }
 
+struct CorsWriterState {
+  inner: io.Writer,
+  origin: str,
+  injected: bool,
+}
+
 struct ConnContext {
   app: *ServerApp,
   peer: PeerInfo,
+  cors_state: CorsWriterState,
 }
 
 fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
@@ -49,16 +56,12 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
       try http.json(response, 500, `{"error":"json encoding failed"}`)
       return
     }
-    cors_headers: [1]http.Header = [
-      http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
-    ]
     try http.respond(
       response,
       encoded,
       http.ResponseOptions{
         status: status,
         content_type: "application/json; charset=utf-8",
-        headers: cors_headers[..],
       },
     )
   }
@@ -76,12 +79,20 @@ fn api_health(response: *http.Response, request: *const http.Request, app: *Serv
 
 fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    sync.lock(&app.eng.lock)
+    head_event_id := app.eng.last_event_id
+    srv_boot_id := app.eng.boot_id
+    sync.unlock(&app.eng.lock)
     payload := BootstrapResponse{
       default_provider: eng_default_provider(app.eng),
       port: eng_port(app.eng),
       providers: detect_all_providers(app.eng),
       workflows: list_workflows_cached(app.eng),
       runs: list_runs(app.eng, 1000),
+      sync_state: get_sync_state_db(app.eng),
+      runs_etag: runs_list_etag(app.eng, 1000),
+      last_event_id: head_event_id,
+      boot_id: srv_boot_id,
     }
     try send_json_value<BootstrapResponse>(response, 200, payload)
   }
@@ -365,6 +376,10 @@ fn api_files_tree(response: *http.Response, request: *const http.Request, app: *
   region {
     dir_buf: [512]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     items := list_project_files(dir)
     try send_json_value<[]FileTreeEntry>(response, 200, items)
   }
@@ -376,6 +391,10 @@ fn api_files_read(response: *http.Response, request: *const http.Request, app: *
     path_buf: [512]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     rel := http.query_or(request, "path", path_buf[..], "") catch ""
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     res := read_project_file(dir, rel) catch {
       try send_api_error(response, 404, "file not found or invalid path")
       return
@@ -388,6 +407,10 @@ fn api_files_write(response: *http.Response, request: *const http.Request, app: 
   region {
     req := json.unmarshal_bytes<FileWriteRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid file write payload")
+      return
+    }
+    if !is_allowed_workspace_dir(app.eng, req.dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
     res := write_project_file(req.dir, req.path, req.content)
@@ -403,6 +426,10 @@ fn api_files_search(response: *http.Response, request: *const http.Request, app:
     q_buf: [256]u8
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     q := http.query_or(request, "q", q_buf[..], "") catch ""
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     res := search_project_files(dir, q)
     try send_json_value<FileSearchResponse>(response, 200, res)
   }
@@ -1356,15 +1383,21 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
 
 fn api_webhook_trigger(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    ctx := #cast(*ConnContext, request.context)
+    is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     settings := load_app_settings(app.eng)
     expected_secret := strings.trim(settings.webhook_trigger_secret)
+    if is_remote && expected_secret.len == 0 {
+      try send_api_error(response, 403, "webhook trigger secret must be configured for remote requests")
+      return
+    }
     if expected_secret.len > 0 {
       sec_buf: [256]u8
-      got := strings.trim(http.query_or(request, "secret", sec_buf[..], "") catch "")
+      got := strings.trim(http.request_header(request, "X-Duet-Secret") catch "")
       if got.len == 0 {
-        got = strings.trim(http.request_header(request, "X-Duet-Secret") catch "")
+        got = strings.trim(http.query_or(request, "secret", sec_buf[..], "") catch "")
       }
-      if got != expected_secret {
+      if !constant_time_eq(got, expected_secret) {
         try send_api_error(response, 401, "invalid webhook secret")
         return
       }
@@ -1448,7 +1481,7 @@ fn api_html_preview(response: *http.Response, request: *const http.Request, app:
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    res := run_html_preview(&req)
+    res := run_html_preview(app.eng, &req)
     st: u16 = 200
     if !res.ok { st = 400 }
     try send_json_value<HtmlPreviewResponse>(response, st, res)
@@ -1543,8 +1576,7 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
     if etag.len > 0 {
       inm := http.request_header(request, "If-None-Match") catch ""
       if strings.trim(inm) == etag {
-        hdrs_304: [4]http.Header = [
-          http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+        hdrs_304: [3]http.Header = [
           http.Header{ name: "Access-Control-Expose-Headers", value: "ETag" },
           http.Header{ name: "Cache-Control", value: "no-cache" },
           http.Header{ name: "ETag", value: etag },
@@ -1567,8 +1599,7 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     if etag.len > 0 {
-      hdrs_200: [4]http.Header = [
-        http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
+      hdrs_200: [3]http.Header = [
         http.Header{ name: "Access-Control-Expose-Headers", value: "ETag" },
         http.Header{ name: "Cache-Control", value: "no-cache" },
         http.Header{ name: "ETag", value: etag },
@@ -2123,7 +2154,11 @@ fn api_computer_safety(response: *http.Response, request: *const http.Request, a
 
 fn api_connect_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    ctx := #cast(*ConnContext, request.context)
     res := build_connect_status(app.eng, app.port, app.bind_all)
+    if !ctx.peer.is_loopback || is_proxied_request(request) {
+      res.pairing = ActivePairingCode{}
+    }
     try send_json_value<ConnectStatusResponse>(response, 200, res)
   }
 }
@@ -2294,6 +2329,16 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
     }
     html_src := req.html
     if html_src.len == 0 && req.path.len > 0 {
+      lower_p := strings.ascii_lower(req.path)
+      if (!strings.ends_with(lower_p, ".html") && !strings.ends_with(lower_p, ".htm")) ||
+        !is_allowed_workspace_dir(app.eng, req.path)
+      {
+        try send_json_value<HtmlRenderResponse>(response, 403, HtmlRenderResponse{
+          ok: false,
+          error: "HTML render path must be an .html/.htm file inside a registered workspace",
+        })
+        return
+      }
       html_src = read_text_capped(req.path, 2 * MiB) catch {
         try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
           ok: false,
@@ -2311,7 +2356,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
     }
 
     fs.make_directory_all(".duet/uploads") catch {}
-    rid := strings.format("html_{}", unix_ms())
+    rid := strings.format("html_{}_{}", unix_ms(), generate_random_hex(4))
     fname := strings.format("{}_{}.html", sanitize_upload_name(run_id), rid)
     dest := strings.format(".duet/uploads/{}", fname)
     fs.write_text(dest, html_src) catch {
@@ -3186,7 +3231,23 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
     if strings.ends_with(name, ".png") { ct = "image/png" } else if strings.ends_with(name, ".jpg") || strings.ends_with(name, ".jpeg") { ct = "image/jpeg" } else if strings.ends_with(name, ".webp") { ct = "image/webp" } else if strings.ends_with(name, ".gif") { ct = "image/gif" } else if strings.ends_with(name, ".svg") { ct = "image/svg+xml" } else if strings.ends_with(name, ".html") || strings.ends_with(name, ".htm") { ct = "text/html; charset=utf-8" } else if strings.ends_with(name, ".pdf") { ct = "application/pdf" } else if strings.ends_with(name, ".json") { ct = "application/json" } else if strings.ends_with(name, ".txt") || strings.ends_with(name, ".md") || strings.ends_with(name, ".log") || strings.ends_with(name, ".csv") {
       ct = "text/plain; charset=utf-8"
     }
-    hdrs: [1]http.Header = [http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" }]
+    is_active_content :=
+      strings.ends_with(name, ".html") ||
+      strings.ends_with(name, ".htm") ||
+      strings.ends_with(name, ".svg")
+    if is_active_content {
+      hdrs_sb: [3]http.Header = [
+        http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" },
+        http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+        http.Header{ name: "Content-Security-Policy", value: "sandbox allow-scripts" },
+      ]
+      try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct, headers: hdrs_sb[..] })
+      return
+    }
+    hdrs: [2]http.Header = [
+      http.Header{ name: "Cache-Control", value: "public, max-age=31536000, immutable" },
+      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+    ]
     try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct, headers: hdrs[..] })
   }
 }
@@ -3383,7 +3444,9 @@ fn api_run_archive(response: *http.Response, request: *const http.Request, app: 
     if has_run {
       cleanup_isolated_workspace(app.eng, &existing, false)
     }
-    _ = set_run_archived(app.eng, run_id, true)
+    if set_run_archived(app.eng, run_id, true) {
+      emit_event(app.eng, run_id, "", "run_settled", "")
+    }
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
   }
 }
@@ -4033,11 +4096,17 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
               cursor = ev.id
             }
           }
-          if once_mode { return }
+          if once_mode {
+            http.body_finish(&body) catch {}
+            return
+          }
           continue
         }
 
-        if once_mode && waited_once { return }
+        if once_mode && waited_once {
+          http.body_finish(&body) catch {}
+          return
+        }
 
         sync.lock(&app.eng.lock)
         if app.eng.last_event_id <= cursor {
@@ -4049,6 +4118,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
             waited_once = true
             if wait_res == .TimedOut {
               io.write(writer, "event: ping\ndata: {}\n\n") catch {}
+              http.body_finish(&body) catch {}
               return
             }
           } else if wait_res == .TimedOut {
@@ -4181,29 +4251,223 @@ fn extract_request_device_token(request: *const http.Request, qbuf: []u8) str {
   return ""
 }
 
+fn is_proxied_request(request: *const http.Request) bool {
+  if (http.request_header(request, "X-Duet-Proxied") catch "").len > 0 { return true }
+  if (http.request_header(request, "X-Forwarded-For") catch "").len > 0 { return true }
+  if (http.request_header(request, "Forwarded") catch "").len > 0 { return true }
+  if (http.request_header(request, "Tailscale-User-Login") catch "").len > 0 { return true }
+  if (http.request_header(request, "CF-Connecting-IP") catch "").len > 0 { return true }
+  if (http.request_header(request, "Via") catch "").len > 0 { return true }
+  return false
+}
+
+fn is_allowed_local_host(host_hdr: str) bool in region {
+  h := strings.ascii_lower(strings.trim(host_hdr))
+  if h.len == 0 { return true }
+  if h == "localhost" || strings.starts_with(h, "localhost:") { return true }
+  if h == "127.0.0.1" || strings.starts_with(h, "127.0.0.1:") { return true }
+  if h == "[::1]" || strings.starts_with(h, "[::1]:") { return true }
+  return false
+}
+
+fn origin_matches_host(origin: str, host_hdr: str) bool in region {
+  h := strings.ascii_lower(strings.trim(host_hdr))
+  o := strings.ascii_lower(strings.trim(origin))
+  if h.len == 0 || o.len == 0 { return false }
+  rest := ""
+  if strings.starts_with(o, "http://") {
+    rest = o[7..]
+  } else if strings.starts_with(o, "https://") {
+    rest = o[8..]
+  } else {
+    return false
+  }
+  return rest == h
+}
+
+fn is_valid_origin_header(origin: str) bool {
+  if origin.len < 8 || origin.len > 512 { return false }
+  if !strings.starts_with(origin, "http://") && !strings.starts_with(origin, "https://") {
+    return false
+  }
+  for i in 0..origin.len {
+    ch := origin[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
+}
+
+fn is_loopback_origin(o: str) bool {
+  rest := ""
+  if strings.starts_with(o, "http://") {
+    rest = o[7..]
+  } else if strings.starts_with(o, "https://") {
+    rest = o[8..]
+  } else {
+    return false
+  }
+  if rest == "localhost" || rest == "127.0.0.1" || rest == "[::1]" { return true }
+  if strings.starts_with(rest, "localhost:") && is_digits_only(rest[10..]) { return true }
+  if strings.starts_with(rest, "127.0.0.1:") && is_digits_only(rest[10..]) { return true }
+  if strings.starts_with(rest, "[::1]:") && is_digits_only(rest[6..]) { return true }
+  return false
+}
+
+fn is_allowed_cors_origin(origin: str, host_hdr: str, app: *ServerApp, is_remote: bool) bool in region {
+  if !is_valid_origin_header(origin) { return false }
+  o := strings.ascii_lower(trim_trailing_slash(strings.trim(origin)))
+  if o.len == 0 { return false }
+  if origin_matches_host(o, host_hdr) { return true }
+  if is_remote && is_loopback_origin(o) { return true }
+  p := app.port
+  if o == strings.format("http://127.0.0.1:{}", p) ||
+    o == strings.format("http://localhost:{}", p) ||
+    o == strings.format("http://[::1]:{}", p) ||
+    o == "http://localhost:5173" ||
+    o == "http://127.0.0.1:5173"
+  {
+    return true
+  }
+  pub := strings.ascii_lower(trim_trailing_slash(strings.trim(get_kv_setting_db(app.eng, "connect_public_url"))))
+  if pub.len > 0 && o == pub { return true }
+  return false
+}
+
+fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
+  st := #cast(*CorsWriterState, data)
+  if st.injected || st.origin.len == 0 {
+    return try st.inner.write(st.inner.data, buf)
+  }
+  if buf.len >= 4 {
+    for i in 0..(buf.len - 3) {
+      if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+        try io.write(st.inner, buf[..(i + 2)])
+        try io.write(st.inner, "Access-Control-Allow-Origin: ")
+        try io.write(st.inner, st.origin)
+        try io.write(st.inner, "\r\nVary: Origin\r\n")
+        try io.write(st.inner, buf[(i + 2)..])
+        st.injected = true
+        return buf.len
+      }
+    }
+  }
+  return try st.inner.write(st.inner.data, buf)
+}
+
+fn is_localhost_only_api(path: str) bool {
+  if path == "/api/connect/pair" { return true }
+  if path == "/api/connect/tailscale-serve" { return true }
+  if path == "/api/connect/relay" { return true }
+  if path == "/api/connect/public-url" { return true }
+  if strings.starts_with(path, "/api/connect/devices/") { return true }
+  if strings.starts_with(path, "/api/connect/remotes") { return true }
+  return false
+}
+
 fn handle_http_request(response: *http.Response, request: *const http.Request) !io.IoErr {
   ctx := #cast(*ConnContext, request.context)
   app := ctx.app
+  proxied := is_proxied_request(request)
+  is_remote := !ctx.peer.is_loopback || proxied
+  origin := strings.trim(http.request_header(request, "Origin") catch "")
+  host_hdr := strings.trim(http.request_header(request, "Host") catch "")
 
-  // CORS preflight for native/Expo/mobile web clients
-  if request.method == "OPTIONS" {
-    cors_headers: [4]http.Header = [
-      http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
-      http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
-      http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, If-None-Match" },
-      http.Header{ name: "Access-Control-Max-Age", value: "86400" },
-    ]
-    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: cors_headers[..] })
-    return
+  // Reject DNS-rebinding Host headers on direct loopback connections
+  if !is_remote {
+    host_ok := false
+    region {
+      host_ok = is_allowed_local_host(host_hdr)
+    }
+    if !host_ok {
+      try send_api_error(response, 403, "Invalid Host header for loopback connection")
+      return
+    }
   }
 
-  // Enforce paired-device auth on every non-loopback /api/* request
-  if !ctx.peer.is_loopback && strings.starts_with(request.path, "/api/") {
-    is_public := request.path == "/api/health" || request.path == "/api/connect/claim"
+  // Strict CORS preflight: allow only trusted local/configured/same-host origins (no wildcard '*')
+  if request.method == "OPTIONS" {
+    region {
+      preflight_ok := false
+      if is_valid_origin_header(origin) {
+        if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
+          preflight_ok = true
+        } else if is_remote {
+          req_hdrs := strings.ascii_lower(http.request_header(request, "Access-Control-Request-Headers") catch "")
+          if strings.contains(req_hdrs, "authorization") || strings.contains(req_hdrs, "x-duet-token") {
+            preflight_ok = true
+          }
+        }
+      }
+      if preflight_ok {
+        cors_headers: [5]http.Header = [
+          http.Header{ name: "Access-Control-Allow-Origin", value: origin },
+          http.Header{ name: "Vary", value: "Origin" },
+          http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
+          http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, If-None-Match, Last-Event-ID" },
+          http.Header{ name: "Access-Control-Max-Age", value: "86400" },
+        ]
+        try http.respond(response, "", http.ResponseOptions{ status: 204, headers: cors_headers[..] })
+        return
+      }
+      try http.respond(response, "", http.ResponseOptions{ status: 403 })
+      return
+    }
+  }
+
+  // Block drive-by cross-origin browser requests to /api/* from untrusted web origins
+  // and reflect Access-Control-Allow-Origin on allowed cross-origin responses.
+  cors_allowed := false
+  if origin.len > 0 {
+    region {
+      if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
+        cors_allowed = true
+      } else if is_valid_origin_header(origin) && is_remote {
+        // Remote authenticated Bearer clients (e.g. Duet Online relay UI) may call cross-origin
+        // ONLY when presenting a valid non-cookie Bearer/X-Duet-Token header.
+        has_explicit_tok :=
+          (http.request_header(request, "Authorization") catch "").len > 0 ||
+          (http.request_header(request, "X-Duet-Token") catch "").len > 0
+        if has_explicit_tok {
+          cors_allowed = true
+        }
+      }
+    }
+    if !cors_allowed && strings.starts_with(request.path, "/api/") {
+      try send_api_error(response, 403, "Cross-origin API request denied")
+      return
+    }
+  }
+
+  orig_output := response.output
+  ctx.cors_state = CorsWriterState{
+    inner: orig_output,
+    origin: if cors_allowed { origin } else { "" },
+    injected: false,
+  }
+  if cors_allowed {
+    response.output = io.Writer{
+      data: #cast(rawptr, &ctx.cors_state),
+      write: cors_writer_write,
+    }
+  }
+  defer {
+    response.output = orig_output
+    ctx.cors_state.origin = ""
+  }
+
+  // Enforce paired-device auth on every remote or proxied (Relay / Tailscale Serve / Funnel) /api/* request
+  if is_remote && strings.starts_with(request.path, "/api/") {
+    is_guest_route :=
+      strings.starts_with(request.path, "/api/guest/") &&
+      (strings.ends_with(request.path, "/state") || strings.ends_with(request.path, "/message"))
+    is_public :=
+      request.path == "/api/health" ||
+      request.path == "/api/connect/claim" ||
+      request.path == "/api/webhooks/trigger" ||
+      is_guest_route
     if !is_public {
-      // Only local desktop may mint new pairing codes or toggle host Tailscale serve
-      if request.path == "/api/connect/pair" || request.path == "/api/connect/tailscale-serve" {
-        try send_api_error(response, 403, "This action can only be run from localhost")
+      if is_localhost_only_api(request.path) {
+        try send_api_error(response, 403, "This action can only be run directly from localhost")
         return
       }
       qbuf: [256]u8
@@ -4315,10 +4579,9 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
       return
     }
 
-    big_cap := max_req_bytes
-    if !head_res.chunked && needed < big_cap {
-      big_cap = needed
-    }
+    big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
+    if big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
+    if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
     region {
       big_buf := #alloc([]u8, big_cap)
@@ -4336,7 +4599,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
       framed_big := http.FrameResult{}
       big_ready := false
       for !big_ready {
-        fr := http.frame_request_decoding(big_buf[..big_used], big_cap) catch {
+        fr := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
           err_resp := http.Response{ output: output, closing: true }
           send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
           return
@@ -4346,10 +4609,23 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
           big_ready = true
           break
         }
-        if ended || big_used >= big_cap {
+        if ended {
           err_resp := http.Response{ output: output, closing: true }
-          send_api_error(&err_resp, 413, "request body incomplete or exceeds limit") catch {}
+          send_api_error(&err_resp, 413, "incomplete request body") catch {}
           return
+        }
+        if big_used >= big_cap {
+          if big_cap >= max_req_bytes {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+            return
+          }
+          next_cap := big_cap * 2
+          if next_cap > max_req_bytes { next_cap = max_req_bytes }
+          next_buf := #alloc([]u8, next_cap)
+          for i in 0..big_used { next_buf[i] = big_buf[i] }
+          big_buf = next_buf
+          big_cap = next_cap
         }
         n := io.read(input, big_buf[big_used..]) catch {
           return

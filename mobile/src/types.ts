@@ -151,6 +151,19 @@ export interface BootstrapResponse {
   providers: ProviderStatus[];
   workflows?: WorkflowFileInfo[];
   runs: RunRecord[];
+  sync_state?: SyncStatePayload;
+  runs_etag?: string;
+  last_event_id?: number;
+  boot_id?: number;
+}
+
+/** True when a run belongs in the active workspace strip / overview (not settled, subagent, snoozed, or vaulted). */
+export function isRunActiveOnStage(r: RunRecord, now = Date.now()): boolean {
+  if (r.archived) return false;
+  if (r.thread_kind === "subagent") return false;
+  if (r.vault_archived_at && r.vault_archived_at > 0) return false;
+  if (r.snoozed_until && r.snoozed_until > now) return false;
+  return true;
 }
 
 export interface SyncStatePayload {

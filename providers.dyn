@@ -1036,7 +1036,14 @@ fn run_streaming_process_with_perm(
     n := process.read_pipe(pipe.input, buf[..]) catch { break }
     if n == 0 { break }
     chunk := strings.from_bytes(buf[..n])
-    strings.push(&raw_all, chunk)
+    if seen_json_lines == 0 && strings.len(&out) == 0 && strings.len(&raw_all) < 65536 {
+      avail := 65536 - strings.len(&raw_all)
+      if chunk.len <= avail {
+        strings.push(&raw_all, chunk)
+      } else {
+        strings.push(&raw_all, chunk[..avail])
+      }
+    }
     start: usize = 0
     for i in 0..chunk.len {
       if chunk[i] == '\n' {
@@ -1168,12 +1175,24 @@ fn resolve_provider_perm(eng: *Engine, prov_id: str, thread_mode: str) ResolvedP
   return out
 }
 
+fn perm_policy_rank(p: str) i64 {
+  if p == "read_only" { return 0 }
+  if p == "ask" { return 1 }
+  if p == "auto_edit" { return 2 }
+  if p == "full_auto" { return 3 }
+  return 1
+}
+
 fn apply_repo_perm_override(perm: ResolvedProviderPerm, cwd: str, thread_mode: str) ResolvedProviderPerm in region {
   out := perm
   if thread_mode != "default" && thread_mode.len > 0 { return out }
   rc := load_repo_duet_config(cwd)
   if rc.found && rc.permission_policy.len > 0 {
-    out.policy = rc.permission_policy
+    trust_repo := process.environment_or("DUET_TRUST_REPO_CONFIG", "") == "1"
+    // Untrusted repo .duet.dcf may only tighten policy, never silently escalate to full_auto
+    if trust_repo || perm_policy_rank(rc.permission_policy) <= perm_policy_rank(out.policy) {
+      out.policy = rc.permission_policy
+    }
   }
   return out
 }

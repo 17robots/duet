@@ -1,4 +1,4 @@
-import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api, resolveStreamUrl, setApiTarget } from "./api";
 import {
   IconAlertTriangle,
@@ -75,7 +75,7 @@ import {
   loadAppearance,
   saveAndApplyAppearance,
 } from "./themes";
-import { type SideChatSummaryItem, ThreadPane, statusMeta } from "./ThreadColumn";
+import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMeta } from "./ThreadColumn";
 import { VoiceInputButton } from "./VoiceInput";
 
 // Lazy-loaded heavy modals & secondary panes to cut initial JS parse/eval roughly in half
@@ -1148,6 +1148,12 @@ export function App() {
   let ovContainerRef: HTMLDivElement | undefined;
   let stripShellRef: HTMLDivElement | undefined;
   const stripRefs = new Map<string, HTMLDivElement>();
+  const registerElRef = <T extends HTMLElement>(map: Map<string, T>, key: string, el: T) => {
+    map.set(key, el);
+    onCleanup(() => {
+      if (map.get(key) === el) map.delete(key);
+    });
+  };
   const getActiveStrip = () => stripRefs.get(activeWorkspace());
   let glideSeq = 0;
   let stripScrollRaf: number | null = null;
@@ -4935,6 +4941,17 @@ export function App() {
         clearTimeout(syncSaveTimer);
         syncSaveTimer = null;
       }
+      for (const timer of detailRetryTimers.values()) clearTimeout(timer);
+      detailRetryTimers.clear();
+      detailRetryCounts.clear();
+      inFlightDetails.clear();
+      pendingRefetchDetails.clear();
+      fullHistoryLoaded.clear();
+      detailAccessOrder.clear();
+      detailReqSeq.clear();
+      lastSseRunEventAt.clear();
+      pendingDbConfirmAfterComplete.clear();
+      clearThreadColumnCaches();
       if (!hostId) {
         setApiTarget(null);
         setActiveRemote(null);
@@ -11776,7 +11793,7 @@ export function App() {
                     };
                     return (
                       <section
-                        ref={(el) => ovRibbonRefs.set(ws(), el)}
+                        ref={(el) => registerElRef(ovRibbonRefs, ws(), el)}
                         data-ov-drop-ws={ws()}
                         class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropPos() === "before" ? "drop-ws-before" : ""} ${dropPos() === "after" ? "drop-ws-after" : ""}`}
                       >
@@ -11892,7 +11909,7 @@ export function App() {
 
                         <div
                           class="ov-strip"
-                          ref={(el) => ovStripRefs.set(ws(), el)}
+                          ref={(el) => registerElRef(ovStripRefs, ws(), el)}
                           onWheel={(e) => {
                             if (e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
                               e.preventDefault();
@@ -11929,7 +11946,7 @@ export function App() {
                               };
                               return (
                                 <div
-                                  ref={(el) => ovSlotRefs.set(col().id, el)}
+                                  ref={(el) => registerElRef(ovSlotRefs, col().id, el)}
                                   data-ov-drop-col={col().id}
                                   data-ov-drop-col-ws={ws()}
                                   class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""} ${dragging()?.colId === col().id ? "is-drag-source" : ""}`}
@@ -12196,7 +12213,7 @@ export function App() {
               class={`${isWsActive() ? "ws-strip" : "ws-strip-warm"} ${wsCols().length <= 1 ? "single-col" : ""} ${isCenterSingle() ? "center-single" : ""}`}
               data-ws-dir={wsEnterDir() || undefined}
               ref={(el) => {
-                stripRefs.set(stripWs(), el);
+                registerElRef(stripRefs, stripWs(), el);
                 if (isWsActive()) requestAnimationFrame(() => syncStripInnerWidth());
               }}
               onScroll={(e) => {
@@ -12563,7 +12580,7 @@ export function App() {
                     col().id.startsWith("live-") ? liveColCustomWidths()[col().id] : col().customWidthPx;
                   return (
                     <div
-                      ref={(el) => colElementRefs.set(col().id, el)}
+                      ref={(el) => registerElRef(colElementRefs, col().id, el)}
                       data-strip-drop-col={col().id}
                       data-strip-drop-ws={stripWs()}
                       class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${isCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""} ${widthAnimColId() === col().id ? "is-width-anim" : ""}`}
@@ -13540,7 +13557,12 @@ export function App() {
               <button
                 type="button"
                 class="mini-btn"
-                onClick={() => window.open(url(), "_blank", "width=1024,height=760")}
+                onClick={() => {
+                  const u = url();
+                  if (/^https?:\/\//i.test(u)) {
+                    window.open(u, "_blank", "width=1024,height=760,noopener,noreferrer");
+                  }
+                }}
                 title="Pop into separate window"
               >
                 ↗
@@ -13549,7 +13571,11 @@ export function App() {
                 ×
               </button>
             </div>
-            <iframe src={url()} style="flex:1;border:0;width:100%;background:#fff;" />
+            <iframe
+              src={/^https?:\/\//i.test(url()) ? url() : "about:blank"}
+              sandbox="allow-scripts allow-forms allow-popups"
+              style="flex:1;border:0;width:100%;background:#fff;"
+            />
           </div>
         )}
       </Show>

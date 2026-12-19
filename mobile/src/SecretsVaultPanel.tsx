@@ -107,6 +107,9 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
           secureTextEntry={!valInput.startsWith("op://")}
           autoCapitalize="none"
           autoCorrect={false}
+          spellCheck={false}
+          autoComplete="off"
+          textContentType="none"
         />
         <Pressable
           style={[

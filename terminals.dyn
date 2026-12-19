@@ -215,22 +215,37 @@ fn resolve_terminal_cwd(raw_cwd: str) str in region {
   return cwd
 }
 
+fn is_safe_ssh_target(t: str) bool {
+  if t.len == 0 || t.len > 256 || t[0] == '-' { return false }
+  for i in 0..t.len {
+    ch := t[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' || ch == '_' || ch == '-' || ch == '@' || ch == ':'
+    if !ok { return false }
+  }
+  return true
+}
+
 fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo!io.IoErr in region out {
   sync.lock(&eng.term_lock)
   slot_idx: isize = -1
   for *slot, i in eng.terminals[..] {
     if !slot.active && !slot.starting {
       if slot.needs_join && slot.thread != nil {
+        slot.starting = true
         slot.needs_join = false
         sync.unlock(&eng.term_lock)
         posix.join(slot.thread) catch {}
         sync.lock(&eng.term_lock)
         slot.thread = nil
-      }
-      if !slot.active && !slot.starting {
         slot_idx = #cast(isize, i)
         break
       }
+      slot_idx = #cast(isize, i)
+      break
     }
   }
   if slot_idx < 0 {
@@ -299,6 +314,13 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
     }
     term_ptr: *pty.Terminal = nil
     if req.ssh_target.len > 0 {
+      if !is_safe_ssh_target(req.ssh_target) {
+        sync.lock(&eng.term_lock)
+        eng.terminals[idx].active = false
+        eng.terminals[idx].starting = false
+        sync.unlock(&eng.term_lock)
+        fail .InvalidInput
+      }
       ssh_exe := process.find_executable("ssh") catch ""
       if ssh_exe.len == 0 {
         sync.lock(&eng.term_lock)
@@ -309,7 +331,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       }
       spawn_bin = ssh_exe
       label_shell = strings.format("ssh {}", req.ssh_target)
-      ssh_argv: [3]str = [ssh_exe, "-t", req.ssh_target]
+      ssh_argv: [4]str = [ssh_exe, "-t", "--", req.ssh_target]
       term_ptr = pty.spawn(spawn_bin, ssh_argv[..], opts) catch err {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
@@ -399,9 +421,11 @@ fn write_terminal_input(eng: *Engine, id: str, data: str) !io.IoErr {
   sync.unlock(&eng.term_lock)
 
   offset: usize = 0
+  deadline_ms := unix_ms() + 3_000
   for offset < data.len {
     written := pty.write(&term, data[offset..]) catch err {
       if err == .WouldBlock {
+        if unix_ms() >= deadline_ms { fail .WouldBlock }
         time.sleep(5 * time.Millisecond)
         continue
       }

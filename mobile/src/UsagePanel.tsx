@@ -212,7 +212,7 @@ export function UsagePanel({ host }: { host: PairedHost }) {
             <>
               <Text style={[styles.secLabel, { color: theme.textMuted }]}>BY MODEL</Text>
               <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-                {data.by_model.slice(0, 12).map((m, idx) => (
+                {(data.by_model ?? []).slice(0, 12).map((m, idx) => (
                   <View
                     key={`${m.provider}-${m.model}-${idx}`}
                     style={[

@@ -1,5 +1,5 @@
 import * as SecureStore from "expo-secure-store";
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
 export type MobileThemeId =
   | "codex"
@@ -241,16 +241,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       .catch(() => {});
   }, []);
 
-  const setThemeId = (id: MobileThemeId) => {
+  const setThemeId = useCallback((id: MobileThemeId) => {
     setThemeIdState(id);
     void SecureStore.setItemAsync(THEME_KEY, id).catch(() => {});
-  };
+  }, []);
 
-  return React.createElement(
-    ThemeCtx.Provider,
-    { value: { theme: MOBILE_THEMES[themeId], themeId, setThemeId } },
-    children,
+  const ctxValue = useMemo(
+    () => ({ theme: MOBILE_THEMES[themeId], themeId, setThemeId }),
+    [themeId, setThemeId],
   );
+
+  return React.createElement(ThemeCtx.Provider, { value: ctxValue }, children);
 }
 
 export function useTheme(): ThemeCtxValue {

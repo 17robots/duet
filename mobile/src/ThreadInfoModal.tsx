@@ -11,7 +11,7 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { duetApi } from "./api";
+import { duetApi, openSafeExternalUrl } from "./api";
 import { PrReviewView } from "./PrReviewView";
 import {
   type PrReference,
@@ -405,7 +405,7 @@ export function ThreadInfoModal({
                 <Pressable
                   hitSlop={8}
                   style={[styles.pillBtn, { borderColor: theme.border }]}
-                  onPress={() => void Linking.openURL(selectedPrInfo?.url || selectedPr.url)}
+                  onPress={() => void openSafeExternalUrl(selectedPrInfo?.url || selectedPr.url)}
                 >
                   <Text style={[styles.pillBtnTxt, { color: theme.accent }]}>Open ↗</Text>
                 </Pressable>
@@ -543,7 +543,7 @@ export function ThreadInfoModal({
                             key={`${chk.name}-${i}`}
                             style={[styles.checkRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
                             onPress={() => {
-                              if (chk.link) void Linking.openURL(chk.link);
+                              if (chk.link) void openSafeExternalUrl(chk.link);
                             }}
                           >
                             <Text style={[styles.checkGlyph, { color: cColor }]}>{glyph}</Text>

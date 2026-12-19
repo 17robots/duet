@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { duetApi } from "./api";
+import { duetApi, openSafeExternalUrl } from "./api";
 import { useTheme } from "./theme";
 import type { IssueDetailResponse, IssueSummary, PairedHost } from "./types";
 
@@ -145,7 +145,7 @@ export function IssuesBrowserView({
           {selected.url ? (
             <Pressable
               style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-              onPress={() => void Linking.openURL(selected.url)}
+              onPress={() => void openSafeExternalUrl(selected.url)}
             >
               <Text style={[styles.smallTxt, { color: theme.accent }]}>Open ↗</Text>
             </Pressable>

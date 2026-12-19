@@ -323,6 +323,10 @@ struct BootstrapResponse {
   providers: []ProviderStatus,
   workflows: []WorkflowFileInfo,
   runs: []RunRecord,
+  sync_state: SyncStatePayload,
+  runs_etag: str,
+  last_event_id: i64,
+  boot_id: i64,
 }
 
 struct ApiError {

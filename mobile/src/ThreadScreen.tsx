@@ -31,7 +31,7 @@ import {
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { authAssetUrl, duetApi } from "./api";
+import { authAssetUrl, duetApi, openSafeExternalUrl } from "./api";
 import { isHorizontalSwipeLocked, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
 import {
@@ -152,6 +152,7 @@ interface ThreadScreenProps {
   onRollbackOptimisticSteer?: (runId: string, tempId: string) => void;
   onRefresh: () => void | Promise<void>;
   onHydrateRun?: (runId: string) => void;
+  onLoadFullHistory?: (runId: string) => Promise<void>;
   onMoveRunToWorkspace?: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
 }
@@ -1090,7 +1091,12 @@ function MobilePromptCard({
                   styles.promptInput,
                   { borderColor: theme.borderStrong, backgroundColor: theme.bgInput, color: theme.text },
                 ]}
-                secureTextEntry={qtype === "secret"}
+                secureTextEntry={qtype === "secret" || prompt.is_secret}
+                autoCorrect={!(qtype === "secret" || prompt.is_secret)}
+                autoCapitalize={qtype === "secret" || prompt.is_secret ? "none" : "sentences"}
+                spellCheck={!(qtype === "secret" || prompt.is_secret)}
+                autoComplete={qtype === "secret" || prompt.is_secret ? "off" : undefined}
+                textContentType={qtype === "secret" || prompt.is_secret ? "none" : undefined}
                 keyboardType={qtype === "number" ? "numeric" : "default"}
                 placeholder={q.placeholder || "Type answer…"}
                 placeholderTextColor={theme.textDim}
@@ -1185,6 +1191,7 @@ export function ThreadScreen({
   onRollbackOptimisticSteer,
   onRefresh,
   onHydrateRun,
+  onLoadFullHistory,
   onMoveRunToWorkspace,
   onOpenFile,
 }: ThreadScreenProps) {
@@ -1224,7 +1231,28 @@ export function ThreadScreen({
     loading: boolean;
     showSource: boolean;
   } | null>(null);
-  const [queuedMsgs, setQueuedMsgs] = useState<string[]>([]);
+  const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, string[]>>({});
+  const activeRunId = detail?.run.id ?? "";
+  const queuedMsgs = activeRunId ? queuedMsgsByRun[activeRunId] ?? [] : [];
+  const setQueuedMsgs = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      const rid = activeRunId;
+      if (!rid) return;
+      setQueuedMsgsByRun((prev) => {
+        const cur = prev[rid] ?? [];
+        const next = typeof updater === "function" ? updater(cur) : updater;
+        if (next.length === 0) {
+          if (!(rid in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[rid];
+          return copy;
+        }
+        return { ...prev, [rid]: next };
+      });
+    },
+    [activeRunId],
+  );
+  const [loadingFullHistory, setLoadingFullHistory] = useState(false);
   const [actionErr, setActionErr] = useState("");
   const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
   const [showEarlierSubagents, setShowEarlierSubagents] = useState(false);
@@ -1324,8 +1352,57 @@ export function ThreadScreen({
   const [androidKbPad, setAndroidKbPad] = useState(0);
   const [swipePeek, setSwipePeek] = useState<{ dir: -1 | 1; label: string; ready: boolean } | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingRef = useRef(false);
+  recordingRef.current = recording;
   const prevPendingPromptsRef = useRef(0);
   const prevRunningRef = useRef(false);
+  const prevRunIdRef = useRef("");
+
+  const updateReply = useCallback((next: string) => {
+    prevReplyRef.current = next;
+    composerSelRef.current = next.length;
+    setReply(next);
+  }, []);
+
+  // Stop active voice recording & clear interval on unmount so microphone isn't leaked
+  useEffect(() => {
+    return () => {
+      if (recTimerRef.current) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      if (recordingRef.current) {
+        void audioRecorder.stop().catch(() => {});
+      }
+    };
+  }, [audioRecorder]);
+
+  const visibleSteps = useMemo(() => {
+    const steps = detail?.steps ?? [];
+    return steps.length > visibleTurnCount ? steps.slice(steps.length - visibleTurnCount) : steps;
+  }, [detail?.steps, visibleTurnCount]);
+
+  const activeTasks = useMemo(() => {
+    const evs = detail?.events ?? [];
+    for (let i = evs.length - 1; i >= 0; i--) {
+      if (evs[i].kind === "tasks" && evs[i].text) {
+        try {
+          const arr = JSON.parse(evs[i].text) as Array<{ text?: string; title?: string; status?: string }>;
+          if (Array.isArray(arr) && arr.length > 0) {
+            return arr
+              .map((t) => ({
+                text: String(t.text ?? t.title ?? "").trim(),
+                status: String(t.status ?? "pending").toLowerCase(),
+              }))
+              .filter((t) => t.text.length > 0);
+          }
+        } catch {}
+      }
+    }
+    return [] as Array<{ text: string; status: string }>;
+  }, [detail?.events]);
+
+  const keyExtractorStep = useCallback((step: StepRecord) => step.step_id, []);
 
   // Bulletproof keyboard handling across iOS (KeyboardAvoidingView + insets.top) and
   // Android (Expo Go / edge-to-edge exact screenY overlap detection — zero double padding).
@@ -1711,8 +1788,14 @@ export function ThreadScreen({
     prevPendingPromptsRef.current = pendingCount;
   }, [detail?.prompts]);
 
-  // Auto-dispatch next queued follow-up message when the active turn finishes
+  // Auto-dispatch next queued follow-up message when the active turn finishes (strictly per-thread)
   useEffect(() => {
+    const curRunId = run?.id ?? "";
+    if (curRunId !== prevRunIdRef.current) {
+      prevRunIdRef.current = curRunId;
+      prevRunningRef.current = isRunning;
+      return;
+    }
     const wasRunning = prevRunningRef.current;
     prevRunningRef.current = isRunning;
     if (wasRunning && !isRunning && queuedMsgs.length > 0 && !sending && run) {
@@ -1720,7 +1803,7 @@ export function ThreadScreen({
       setQueuedMsgs(rest);
       void dispatchSteer(nextMsg);
     }
-  }, [isRunning, queuedMsgs, sending, run]);
+  }, [isRunning, queuedMsgs, sending, run, setQueuedMsgs]);
 
   const dispatchSteer = async (full: string) => {
     if (!run) return;
@@ -1747,10 +1830,20 @@ export function ThreadScreen({
 
   const openHtmlPreview = useCallback(
     async (titleText: string, rawUrl: string) => {
-      const fullUrl = authAssetUrl(host, rawUrl);
-      setHtmlPreview({ title: titleText, url: fullUrl, html: "", loading: true, showSource: false });
+      const cleanPath = (rawUrl || "").trim();
+      // Only fetch/preview same-origin host artifacts (/api/...), never arbitrary third-party URLs
+      const isHostPath = cleanPath.startsWith("/api/") || cleanPath.startsWith("api/");
+      if (!isHostPath) {
+        setHtmlPreview({ title: titleText, url: "", html: "", loading: false, showSource: false });
+        return;
+      }
+      const normPath = cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
+      const plainUrl = `${host.activeUrl}${normPath}`;
+      setHtmlPreview({ title: titleText, url: plainUrl, html: "", loading: true, showSource: false });
       try {
-        const res = await fetch(fullUrl);
+        const res = await fetch(plainUrl, {
+          headers: { Authorization: `Bearer ${host.token}` },
+        });
         const txt = await res.text();
         setHtmlPreview((cur) => (cur ? { ...cur, html: txt, loading: false } : null));
       } catch {
@@ -2804,7 +2897,7 @@ export function ThreadScreen({
               <Pressable
                 key={starter}
                 style={[styles.starterPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                onPress={() => setReply(starter)}
+                onPress={() => updateReply(starter)}
               >
                 <Text style={[styles.starterTxt, { color: theme.textSoft }]}>{starter}</Text>
               </Pressable>
@@ -2860,12 +2953,8 @@ export function ThreadScreen({
         initialNumToRender={8}
         maxToRenderPerBatch={6}
         removeClippedSubviews={Platform.OS === "android"}
-        data={
-          detail.steps.length > visibleTurnCount
-            ? detail.steps.slice(detail.steps.length - visibleTurnCount)
-            : detail.steps
-        }
-        keyExtractor={(step) => step.step_id}
+        data={visibleSteps}
+        keyExtractor={keyExtractorStep}
         refreshControl={
           <RefreshControl
             refreshing={pullRefreshing}
@@ -2916,6 +3005,29 @@ export function ThreadScreen({
                 Load earlier turns ({detail.steps.length - visibleTurnCount} hidden)
               </Text>
             </Pressable>
+          ) : detail.has_earlier_steps && onLoadFullHistory ? (
+            <Pressable
+              style={[
+                styles.loadEarlierBtn,
+                { borderColor: theme.border, backgroundColor: theme.bgCard },
+              ]}
+              disabled={loadingFullHistory}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setLoadingFullHistory(true);
+                void onLoadFullHistory(run.id)
+                  .then(() => {
+                    setVisibleTurnCount((c) => Math.max(c, (detail.total_steps ?? detail.steps.length) + 20));
+                  })
+                  .finally(() => setLoadingFullHistory(false));
+              }}
+            >
+              <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
+                {loadingFullHistory
+                  ? "Loading full history…"
+                  : `Load earlier turns (${Math.max(1, (detail.total_steps ?? detail.steps.length) - detail.steps.length)} older on host)`}
+              </Text>
+            </Pressable>
           ) : undefined
         }
         renderItem={({ item: step, index: localIdx }) => {
@@ -2941,13 +3053,13 @@ export function ThreadScreen({
                 onToggleExpand={handleToggleExpandStep}
                 onCopy={copySnippet}
                 onSpeak={handleSpeakTurn}
-                onImplementPlan={(content) => void handleImplementPlan(content)}
+                onImplementPlan={handleImplementPlan}
                 onApprove={handleApprove}
                 onRetry={handleRetry}
                 onOpenFile={onOpenFile}
                 onPreviewImage={handlePreviewImage}
                 onOpenHtmlPreview={openHtmlPreview}
-                onOpenPr={(pr) => openThreadInfoSheet(pr)}
+                onOpenPr={openThreadInfoSheet}
               />
             </Pressable>
           );
@@ -2958,24 +3070,7 @@ export function ThreadScreen({
 
         {/* Live Tasks Progress Card */}
         {(() => {
-          const evs = detail.events ?? [];
-          let tasks: Array<{ text: string; status: string }> = [];
-          for (let i = evs.length - 1; i >= 0; i--) {
-            if (evs[i].kind === "tasks" && evs[i].text) {
-              try {
-                const arr = JSON.parse(evs[i].text) as Array<{ text?: string; title?: string; status?: string }>;
-                if (Array.isArray(arr) && arr.length > 0) {
-                  tasks = arr
-                    .map((t) => ({
-                      text: String(t.text ?? t.title ?? "").trim(),
-                      status: String(t.status ?? "pending").toLowerCase(),
-                    }))
-                    .filter((t) => t.text.length > 0);
-                  break;
-                }
-              } catch {}
-            }
-          }
+          const tasks = activeTasks;
           const doneCnt = tasks.filter((t) => t.status === "done" || t.status === "completed" || t.status === "skipped").length;
           if (tasks.length === 0 || doneCnt === tasks.length) return null;
           return (
@@ -3188,7 +3283,7 @@ export function ThreadScreen({
             prompt={prm}
             onSubmit={async (ans) => {
               await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
-              if (prm.id.startsWith("t3prm_")) {
+              if (prm.id.startsWith("t3prm_") && !prm.is_secret) {
                 const lines = Object.entries(ans)
                   .filter(([, v]) => v !== undefined && v !== "")
                   .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
@@ -3326,7 +3421,8 @@ export function ThreadScreen({
           }
         } catch {}
         const allowThreadOpt = opts.find((o) => o.toLowerCase().includes("for thread"));
-        const isDangerous = toolPrm.title.includes("Dangerous") || toolPrm.title.includes("⚠");
+        const toolTitle = toolPrm.title ?? "";
+        const isDangerous = toolTitle.includes("Dangerous") || toolTitle.includes("⚠");
         const answerTool = async (choice: string) => {
           void Haptics.notificationAsync(
             choice === "Deny"
@@ -3490,7 +3586,7 @@ export function ThreadScreen({
                 style={{ flex: 1 }}
                 onPress={() => {
                   void Haptics.selectionAsync();
-                  setReply(suggestedPrompt);
+                  updateReply(suggestedPrompt);
                   setSuggestedPrompt("");
                   setTimeout(() => composerInputRef.current?.focus(), 60);
                 }}
@@ -3551,7 +3647,7 @@ export function ThreadScreen({
                   style={[styles.attChip, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
                   onPress={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
                 >
-                  <Image source={{ uri: authAssetUrl(host, att.url) }} style={styles.attThumb} />
+                  <Image source={{ uri: authAssetUrl(host, att.url, 96) }} style={styles.attThumb} />
                   <Text style={[styles.attName, { color: theme.textSoft }]} numberOfLines={1}>
                     {att.name} ×
                   </Text>
@@ -4057,7 +4153,7 @@ export function ThreadScreen({
             <Pressable
               style={[styles.retryBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
               onPress={() => {
-                if (htmlPreview?.url) void Linking.openURL(htmlPreview.url);
+                if (htmlPreview?.url) void openSafeExternalUrl(htmlPreview.url, host.activeUrl);
               }}
             >
               <Text style={{ fontSize: 12, fontWeight: "600", color: theme.accentText }}>Browser ↗</Text>
@@ -4347,7 +4443,7 @@ export function ThreadScreen({
           onNewSideChat={onStartSideChat ? () => onStartSideChat(run) : undefined}
           onOpenDiff={onOpenDiff}
           onFixCi={(prompt) => {
-            setReply(prompt);
+            updateReply(prompt);
             setTimeout(() => composerInputRef.current?.focus(), 180);
           }}
         />

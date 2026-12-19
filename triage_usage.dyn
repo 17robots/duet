@@ -163,6 +163,11 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
     sqlite.run(&stmt, v_at, arch_i, now, id) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
+    if unarchive {
+      emit_event(app.eng, id, "", "run_vault_unarchived", id)
+    } else {
+      emit_event(app.eng, id, "", "run_vault_archived", id)
+    }
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
   }
 }
@@ -178,8 +183,9 @@ fn api_vault_archived_list(response: *http.Response, request: *const http.Reques
     }
     script := `
 import sys, sqlite3, json
+from urllib.parse import quote
 db_path, q = sys.argv[1], sys.argv[2].lower()
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
 rows = con.execute(
     "SELECT id, workspace, title, prompt, status, created_at, updated_at, vault_archived_at, settled_at, worktree_branch FROM runs WHERE vault_archived_at > 0 OR archived = 1 ORDER BY COALESCE(NULLIF(vault_archived_at,0), settled_at, updated_at) DESC LIMIT 300"
 ).fetchall()
@@ -218,10 +224,13 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
     for rid in req.run_ids {
       if rid.len == 0 { continue }
       if req.action == "delete" {
-        _ = delete_run_db(app.eng, rid)
+        if delete_run_db(app.eng, rid) {
+          emit_event(app.eng, rid, "", "run_deleted", rid)
+        }
         count += 1
         continue
       }
+      snooze_until_applied: i64 = 0
       sqlite.checkout(&app.eng.db_gate)
       if req.action == "settle" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 1, settled_at = ?1, updated_at = ?1 WHERE id = ?2") catch {
@@ -261,6 +270,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
           mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
           until = now + mins * 60000
         }
+        snooze_until_applied = until
         prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, updated_at = ?2 WHERE id = ?3") catch {
           sqlite.checkin(&app.eng.db_gate)
           continue
@@ -300,8 +310,37 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         stmt := prep.statement
         sqlite.run(&stmt, now, rid) catch {}
         sqlite.finalize(&stmt)
+      } else if req.action == "vault_unarchive" {
+        prep := sq_prepare(app.eng.db, "UPDATE runs SET vault_archived_at = 0, archived = 0, updated_at = ?1 WHERE id = ?2") catch {
+          sqlite.checkin(&app.eng.db_gate)
+          continue
+        }
+        stmt := prep.statement
+        sqlite.run(&stmt, now, rid) catch {}
+        sqlite.finalize(&stmt)
       }
       sqlite.checkin(&app.eng.db_gate)
+      region ev_iter {
+        if req.action == "settle" {
+          emit_event(app.eng, rid, "", "run_settled", "")
+        } else if req.action == "reopen" {
+          emit_event(app.eng, rid, "", "run_restored", "")
+        } else if req.action == "pin" {
+          emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":true}`)
+        } else if req.action == "unpin" {
+          emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":false}`)
+        } else if req.action == "snooze" {
+          emit_event(app.eng, rid, "", "run_snoozed", strings.format("{}", snooze_until_applied))
+        } else if req.action == "wake" {
+          emit_event(app.eng, rid, "", "run_woke", rid)
+        } else if req.action == "vault_archive" {
+          emit_event(app.eng, rid, "", "run_vault_archived", rid)
+        } else if req.action == "vault_unarchive" {
+          emit_event(app.eng, rid, "", "run_vault_unarchived", rid)
+        } else if req.action == "group" || req.action == "ungroup" {
+          emit_event(app.eng, rid, "", "run_synced", "bulk_group")
+        }
+      }
       count += 1
     }
     try http.json(response, 200, strings.format(`{{"ok":true,"count":{}}}`, count))
@@ -311,53 +350,40 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
 fn api_run_regenerate_title(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
+    run := get_run(app.eng, id) catch {
+      try send_json_value<ApiOk>(response, 404, ApiOk{ ok: false, run_id: id })
       return
     }
-    script := `
-import sys, sqlite3, json, re
-db_path, rid = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(db_path)
-row = con.execute("SELECT prompt, title FROM runs WHERE id = ?", (rid,)).fetchone()
-if not row:
-    con.close()
-    print(json.dumps({"ok": False, "error": "run not found"}))
-    sys.exit(0)
-steps = con.execute("SELECT prompt, output FROM run_steps WHERE run_id = ? ORDER BY seq ASC LIMIT 6", (rid,)).fetchall()
-text = (row[0] or "").strip()
-for sp, so in steps:
-    if sp and len(sp.strip()) > 6:
-        text = sp.strip()
+    steps := get_run_steps(app.eng, id)
+    source_txt := strings.trim(run.prompt)
+    for st in steps {
+      sp := strings.trim(st.prompt)
+      if sp.len > 6 {
+        source_txt = sp
         break
-# Clean markdown, code fences, URLs, context tags -> crisp 3-7 word summary title
-clean = re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60", " ", text)
-clean = re.sub(r"https?://\S+", " ", clean)
-clean = re.sub(r"^[@/#]\S+\s*", "", clean)
-clean = re.sub(r"\s+", " ", clean).strip(" .:-_#*>")
-# Prefer first sentence/clause
-first = re.split(r"[.!?\n]", clean)[0].strip()
-words = first.split()
-if len(words) > 8:
-    title = " ".join(words[:8])
-else:
-    title = first or row[1] or "Thread"
-if title:
-    title = title[0].upper() + title[1:]
-con.execute("UPDATE runs SET title = ? WHERE id = ?", (title[:96], rid))
-con.commit()
-con.close()
-print(json.dumps({"ok": True, "title": title[:96]}))
-`
-    argv: [5]str = [py, "-c", script, db_path, id]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "title regeneration failed")
+      }
+    }
+    new_title := derive_auto_title(source_txt, run.workflow_name)
+    if new_title.len == 0 { new_title = if run.title.len > 0 { run.title } else { "Thread" } }
+    now := unix_ms()
+    sqlite.checkout(&app.eng.db_gate)
+    prep := sq_prepare(app.eng.db, "UPDATE runs SET title = ?1, updated_at = ?2 WHERE id = ?3") catch {
+      sqlite.checkin(&app.eng.db_gate)
+      try send_api_error(response, 500, "title update failed")
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
+    stmt := prep.statement
+    sqlite.run(&stmt, new_title, now, id) catch {}
+    sqlite.finalize(&stmt)
+    sqlite.checkin(&app.eng.db_gate)
+    emit_event(
+      app.eng,
+      id,
+      "",
+      "run_updated",
+      strings.format(`{{"set_title":true,"title":{}}}`, marshal_json_str(new_title, `""`)),
+    )
+    body := strings.format(`{{"ok":true,"title":{}}}`, marshal_json_str(new_title, `""`))
     try http.json(response, 200, body)
   }
 }
@@ -373,8 +399,9 @@ fn api_run_suggest_prompt(response: *http.Response, request: *const http.Request
     }
     script := `
 import sys, sqlite3, json
+from urllib.parse import quote
 db_path, rid = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
 row = con.execute("SELECT status, interaction_mode, worktree_branch FROM runs WHERE id = ?", (rid,)).fetchone()
 step = con.execute("SELECT output, error, status, diff_snapshot FROM run_steps WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (rid,)).fetchone()
 con.close()
@@ -424,11 +451,20 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
     }
     cwd := if run.worktree_path.len > 0 { run.worktree_path } else if run.cwd.len > 0 { run.cwd } else { "." }
     rel := strings.trim(req.path)
-    if rel.len == 0 || strings.contains(rel, "..") {
+    if !is_safe_rel_path(rel) ||
+      rel == ".git" ||
+      strings.starts_with(rel, ".git/") ||
+      strings.contains(rel, "/.git/") ||
+      strings.ends_with(rel, "/.git")
+    {
       try send_api_error(response, 400, "invalid relative path")
       return
     }
     full := strings.format("{}/{}", cwd, rel)
+    if !is_path_within(cwd, full) {
+      try send_api_error(response, 400, "path resolves outside workspace")
+      return
+    }
     fs.write_text(full, req.content) catch {
       try send_api_error(response, 500, "failed to save plan file")
       return
@@ -567,16 +603,21 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
       return
     }
     stmt := prep.statement
-    if kind.len > 0 { sqlite.query(&stmt, kind) catch {} }
-    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
-      rows[cnt] = SavedViewItem{
-        id: sq_text(&stmt, 0),
-        kind: sq_text(&stmt, 1),
-        name: sq_text(&stmt, 2),
-        filters_json: sq_text(&stmt, 3),
-        updated_at: sqlite.integer(&stmt, 4),
+    query_ok := true
+    if kind.len > 0 {
+      sqlite.query(&stmt, kind) catch { query_ok = false }
+    }
+    if query_ok {
+      for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+        rows[cnt] = SavedViewItem{
+          id: sq_text(&stmt, 0),
+          kind: sq_text(&stmt, 1),
+          name: sq_text(&stmt, 2),
+          filters_json: sq_text(&stmt, 3),
+          updated_at: sqlite.integer(&stmt, 4),
+        }
+        cnt += 1
       }
-      cnt += 1
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
@@ -736,13 +777,15 @@ fn api_usage_dashboard(response: *http.Response, request: *const http.Request, a
     }
     script := `
 import sys, os, time, json, sqlite3, glob
+from urllib.parse import quote
 db_path, period = sys.argv[1], sys.argv[2]
 now_ms = int(time.time() * 1000)
 hours = 24 if period == "24h" else (24 * 30 if period == "30d" else 24 * 7)
 since_ms = now_ms - hours * 3600 * 1000
+query_since_ms = min(since_ms, now_ms - 7 * 86400 * 1000)
 bucket_ms = 3600 * 1000 if period == "24h" else 86400 * 1000
 
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
 custom_prices = {}
 try:
     for r in con.execute("SELECT model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m FROM model_pricing"):
@@ -780,7 +823,7 @@ runs = con.execute("""
            COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
            r.resume_at, r.rate_limit_msg
     FROM runs r WHERE r.created_at >= ?
-""", (since_ms,)).fetchall()
+""", (query_since_ms,)).fetchall()
 con.close()
 
 buckets = {}
@@ -795,6 +838,8 @@ for r in runs:
     rid, ws, created, inp, outp, cmicros, cr, cw, reas, prov, model, res_at, rl_msg = r
     if res_at and res_at > now_ms:
         rate_limited_providers[prov] = {"resets_at": res_at, "message": rl_msg}
+    if created < since_ms:
+        continue
     rates, known = rate_for(model, prov)
     if not known and (inp + outp) > 0 and model and model not in unpriced:
         unpriced.append(model)
@@ -1178,18 +1223,21 @@ fn api_schedules_deliveries(response: *http.Response, request: *const http.Reque
       return
     }
     stmt := prep.statement
-    sqlite.query(&stmt, id) catch {}
-    for (sqlite.next(&stmt) catch false) && cnt < rows.len {
-      rows[cnt] = ScheduleDeliveryItem{
-        id: sqlite.integer(&stmt, 0),
-        status: sq_text(&stmt, 1),
-        signature_ok: sqlite.integer(&stmt, 2) != 0,
-        payload_preview: sq_text(&stmt, 3),
-        rendered_prompt: sq_text(&stmt, 4),
-        run_id: sq_text(&stmt, 5),
-        created_at: sqlite.integer(&stmt, 6),
+    query_ok := true
+    sqlite.query(&stmt, id) catch { query_ok = false }
+    if query_ok {
+      for (sqlite.next(&stmt) catch false) && cnt < rows.len {
+        rows[cnt] = ScheduleDeliveryItem{
+          id: sqlite.integer(&stmt, 0),
+          status: sq_text(&stmt, 1),
+          signature_ok: sqlite.integer(&stmt, 2) != 0,
+          payload_preview: sq_text(&stmt, 3),
+          rendered_prompt: sq_text(&stmt, 4),
+          run_id: sq_text(&stmt, 5),
+          created_at: sqlite.integer(&stmt, 6),
+        }
+        cnt += 1
       }
-      cnt += 1
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)

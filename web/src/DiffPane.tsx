@@ -108,7 +108,7 @@ function escapeHtml(raw: string): string {
 function highlightTextHtml(text: string, lang: string, hlReady: boolean): string {
   if (!text) return "";
   if (hlReady && cachedHl && lang && text.length <= 2000) {
-    const out = cachedHl.highlightCode(text, lang);
+    const out = cachedHl.highlightLine(text, lang);
     if (out) return out;
   }
   return escapeHtml(text);
@@ -1169,17 +1169,25 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
+  let gitLoadSeq = 0;
+  let jjLoadSeq = 0;
+  let radarLoadSeq = 0;
+
   const loadGit = async () => {
+    const seq = ++gitLoadSeq;
+    const dir = props.dir;
     setLoading(true);
     try {
-      const ov = await api.gitOverview(props.dir);
+      const ov = await api.gitOverview(dir);
+      if (seq !== gitLoadSeq || props.dir !== dir) return;
       setGit(ov);
       setSelectedFile("");
       setFileDiff("");
     } catch {
+      if (seq !== gitLoadSeq || props.dir !== dir) return;
       setGit(null);
     } finally {
-      setLoading(false);
+      if (seq === gitLoadSeq) setLoading(false);
     }
     void loadSyncStatus();
     if (diffScope() !== "uncommitted" || ignoreWs()) {
@@ -1588,17 +1596,21 @@ export function DiffPane(props: DiffPaneProps) {
   };
 
   const loadJj = async (rev = selectedRev(), autoSwitch = false) => {
+    const seq = ++jjLoadSeq;
+    const dir = props.dir;
     setLoading(true);
     try {
-      const st = await api.jjStatus(props.dir, rev);
+      const st = await api.jjStatus(dir, rev);
+      if (seq !== jjLoadSeq || props.dir !== dir) return;
       setJj(st);
       if (autoSwitch && st.is_jj) {
         setTab("jj");
       }
     } catch {
+      if (seq !== jjLoadSeq || props.dir !== dir) return;
       setJj(null);
     } finally {
-      setLoading(false);
+      if (seq === jjLoadSeq) setLoading(false);
     }
   };
 
@@ -1708,13 +1720,18 @@ export function DiffPane(props: DiffPaneProps) {
   };
 
   const loadRadar = async () => {
+    const seq = ++radarLoadSeq;
+    const dir = props.dir;
     setRadarLoading(true);
     try {
-      setRadar(await api.vcsConflicts(props.dir, props.workspace ?? ""));
+      const res = await api.vcsConflicts(dir, props.workspace ?? "");
+      if (seq !== radarLoadSeq || props.dir !== dir) return;
+      setRadar(res);
     } catch {
+      if (seq !== radarLoadSeq || props.dir !== dir) return;
       setRadar(null);
     } finally {
-      setRadarLoading(false);
+      if (seq === radarLoadSeq) setRadarLoading(false);
     }
   };
 

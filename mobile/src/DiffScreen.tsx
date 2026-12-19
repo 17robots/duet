@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Modal,
@@ -101,20 +101,45 @@ export function DiffScreen({
 
   const activeDir = workspaceDirs[selectedWs] || ".";
 
+  const prsLoadedKeyRef = useRef("");
+  const radarLoadedKeyRef = useRef("");
+
+  const loadPrs = useCallback(async () => {
+    const key = `${host.id}:${activeDir}`;
+    prsLoadedKeyRef.current = key;
+    try {
+      const prData = await duetApi.prsList(host, activeDir).catch(() => null);
+      if (prsLoadedKeyRef.current === key) setPrs(prData);
+    } catch {
+      if (prsLoadedKeyRef.current === key) setPrs(null);
+    }
+  }, [host, activeDir]);
+
+  const loadRadar = useCallback(async () => {
+    const key = `${host.id}:${activeDir}:${selectedWs}`;
+    radarLoadedKeyRef.current = key;
+    try {
+      const radarData = await duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null);
+      if (radarLoadedKeyRef.current === key) setRadar(radarData);
+    } catch {
+      if (radarLoadedKeyRef.current === key) setRadar(null);
+    }
+  }, [host, activeDir, selectedWs]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setErrMsg("");
+    prsLoadedKeyRef.current = "";
+    radarLoadedKeyRef.current = "";
+    setPrs(null);
+    setRadar(null);
     try {
-      const [git, syncData, prData, radarData] = await Promise.all([
+      const [git, syncData] = await Promise.all([
         duetApi.gitOverview(host, activeDir),
         duetApi.gitSyncStatus(host, activeDir).catch(() => null),
-        duetApi.prsList(host, activeDir).catch(() => null),
-        duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null),
       ]);
       setOverview(git);
       setSyncStatus(syncData);
-      setPrs(prData);
-      setRadar(radarData);
       setSelectedFile(null);
       setFileDiff("");
       setPushGuardOpen(false);
@@ -123,7 +148,7 @@ export function DiffScreen({
     } finally {
       setLoading(false);
     }
-  }, [host, activeDir, selectedWs]);
+  }, [host, activeDir]);
 
   const runGitSync = async (
     action: "fetch" | "pull" | "push" | "rebase",
@@ -245,6 +270,14 @@ export function DiffScreen({
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    if (subTab === "prs" && prsLoadedKeyRef.current !== `${host.id}:${activeDir}`) {
+      void loadPrs();
+    } else if (subTab === "radar" && radarLoadedKeyRef.current !== `${host.id}:${activeDir}:${selectedWs}`) {
+      void loadRadar();
+    }
+  }, [subTab, host.id, activeDir, selectedWs, loadPrs, loadRadar]);
+
   const openFileDiff = async (path: string) => {
     void Haptics.selectionAsync();
     if (selectedFile === path) {
@@ -285,6 +318,10 @@ export function DiffScreen({
   };
 
   const diffToRender = selectedFile ? fileDiff : overview?.diff || "";
+  const diffLines = useMemo(
+    () => (diffToRender ? diffToRender.split("\n").slice(0, 400) : []),
+    [diffToRender],
+  );
 
   return (
     <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
@@ -667,7 +704,7 @@ export function DiffScreen({
               <View style={[styles.diffBox, { backgroundColor: theme.bgCode, borderColor: theme.border }]}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                   <View style={{ padding: 10 }}>
-                    {diffToRender.split("\n").slice(0, 400).map((line, i) => {
+                    {diffLines.map((line, i) => {
                       const isAdd = line.startsWith("+") && !line.startsWith("+++");
                       const isDel = line.startsWith("-") && !line.startsWith("---");
                       const isHunk = line.startsWith("@@");

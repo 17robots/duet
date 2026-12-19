@@ -728,7 +728,9 @@ fn is_edit_tool_name(name: str) bool {
 }
 
 fn hook_allow_file(run_id: str) str in region {
-  return strings.format("/tmp/duet-allow-{}.txt", run_id)
+  _ = fs.make_directory_all(".duet/tmp") catch {}
+  safe_id := sanitize_upload_name(run_id)
+  return strings.format(".duet/tmp/allow-{}.txt", safe_id)
 }
 
 fn hook_is_tool_allowed_in_thread(run_id: str, tool_name: str) bool in region {
@@ -897,7 +899,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
         }
       }
     }
-    if repo_cfg.allow_patterns.len > 0 && audit_detail.len > 0 && !(dangerous && guard) {
+    if repo_cfg.allow_patterns.len > 0 && audit_detail.len > 0 && !(dangerous && guard) && process.environment_or("DUET_TRUST_REPO_CONFIG", "") == "1" {
       pats := strings.split(repo_cfg.allow_patterns, ",")
       for pat in pats {
         p := strings.trim(pat)

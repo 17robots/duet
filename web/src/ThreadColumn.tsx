@@ -75,6 +75,23 @@ const boardListCache = new Map<string, { ts: number; notes: BoardNoteRecord[] }>
 const boardListInFlight = new Map<string, Promise<BoardNoteRecord[]>>();
 const suggestPromptCache = new Map<string, string>();
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function clearThreadColumnCaches() {
+  diffStatCache.clear();
+  boardListCache.clear();
+  boardListInFlight.clear();
+  suggestPromptCache.clear();
+}
+
 interface ComposerStashItem {
   id: string;
   text: string;
@@ -867,6 +884,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   // Cache extracted PR links per StepRecord identity (structural sharing preserves
   // unchanged steps across 400ms live sync ticks, avoiding repeated regex scans over 100+ turns).
   const stepPrCache = new WeakMap<StepRecord, PrReference[]>();
+  const eventPrCache = new WeakMap<EventRecord, PrReference[]>();
 
   // Detect GitHub Pull Requests opened or linked in chat turns / events and pin each
   // unique PR ONCE to the exact turn where it was first generated (never jumping down on later turns).
@@ -920,7 +938,12 @@ export function ThreadPane(props: ThreadPaneProps) {
         stepIds.has(ev.step_id)
       ) {
         const arr = evPrsByStep.get(ev.step_id) ?? [];
-        for (const r of extractPrReferences(ev.text)) arr.push(r);
+        let evRefs = eventPrCache.get(ev);
+        if (evRefs === undefined) {
+          evRefs = extractPrReferences(ev.text);
+          eventPrCache.set(ev, evRefs);
+        }
+        for (const r of evRefs) arr.push(r);
         evPrsByStep.set(ev.step_id, arr);
       }
     }
@@ -1099,14 +1122,21 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (list.length === 0) return { byStep, unpinned: [...all] };
 
     const stepIds = new Set(list.map((s) => s.step_id));
-    const stepTextLower = new Map<string, string>();
+    const stepTextParts = new Map<string, string[]>();
     for (const ev of events()) {
       if (!ev.step_id || !stepIds.has(ev.step_id) || !ev.text) continue;
       if (ev.kind === "tool" || ev.kind === "command" || ev.kind === "subagent" || ev.kind === "info") {
-        const prev = stepTextLower.get(ev.step_id) || "";
-        const low = ev.text.toLowerCase();
-        stepTextLower.set(ev.step_id, prev ? `${prev}\n${low}` : low);
+        let parts = stepTextParts.get(ev.step_id);
+        if (!parts) {
+          parts = [];
+          stepTextParts.set(ev.step_id, parts);
+        }
+        parts.push(ev.text.toLowerCase());
       }
+    }
+    const stepTextLower = new Map<string, string>();
+    for (const [sid, parts] of stepTextParts) {
+      stepTextLower.set(sid, parts.join("\n"));
     }
 
     for (const sub of all) {
@@ -1201,7 +1231,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           .gitDiffStat(dir)
           .then((res) => {
             const val = res.is_repo && res.files > 0 ? res : null;
-            diffStatCache.set(dir, { ts: Date.now(), data: val });
+            setBoundedMap(diffStatCache, dir, { ts: Date.now(), data: val }, 64);
             if (!cancelled) setDiffStat(val);
           })
           .catch(() => {});
@@ -1234,27 +1264,55 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [boardDraft, setBoardDraft] = createSignal("");
   const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
   const [memoryDraft, setMemoryDraft] = createSignal("");
+  const [memoryDirty, setMemoryDirty] = createSignal(false);
   const [memorySaving, setMemorySaving] = createSignal(false);
   const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
 
-  const loadBoardAndMemory = async () => {
-    const rid = run().id;
-    const ws = run().workspace || "home";
+  const loadBoardOnly = async (rid: string) => {
     try {
-      const [notes, mem] = await Promise.all([
-        api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]),
-        api.memoryGet(ws).catch(() => null),
-      ]);
+      const notes = await api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]);
+      if (run().id !== rid) return;
+      setBoundedMap(boardListCache, rid, { ts: Date.now(), notes }, 64);
       setBoardNotes(notes);
-      if (mem) setMemoryDraft(mem.content || "");
     } catch {}
   };
 
+  const loadMemoryOnly = async (ws: string) => {
+    try {
+      const mem = await api.memoryGet(ws).catch(() => null);
+      if ((run().workspace || "home") !== ws) return;
+      if (mem && !memoryDirty()) setMemoryDraft(mem.content || "");
+    } catch {}
+  };
+
+  const loadBoardAndMemory = async () => {
+    await Promise.all([loadBoardOnly(run().id), loadMemoryOnly(run().workspace || "home")]);
+  };
+
+  // Load board + memory when opening drawer or switching thread/workspace (never clobber unsaved memoryDraft on SSE ticks)
   createEffect(
-    () => [boardOpen(), run().id, props.detail.events.length] as const,
-    ([isOpen]) => {
-      if (!isOpen) return;
-      void loadBoardAndMemory();
+    () => (boardOpen() ? `${run().id}|${run().workspace || "home"}` : ""),
+    (key) => {
+      if (!key) return;
+      setMemoryDirty(false);
+      const sep = key.indexOf("|");
+      const rid = key.slice(0, sep);
+      const ws = key.slice(sep + 1);
+      void loadBoardOnly(rid);
+      void loadMemoryOnly(ws);
+    },
+  );
+
+  // Debounced board refresh on new events while drawer is open (does not overwrite memoryDraft)
+  createEffect(
+    () => (boardOpen() ? `${run().id}:${props.detail.events.length}` : ""),
+    (key) => {
+      if (!key) return;
+      const rid = key.slice(0, key.indexOf(":"));
+      const timer = window.setTimeout(() => {
+        if (boardOpen() && run().id === rid) void loadBoardOnly(rid);
+      }, 800);
+      return () => window.clearTimeout(timer);
     },
   );
 
@@ -1281,7 +1339,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         req = api
           .runBoardList(rid)
           .then((notes) => {
-            boardListCache.set(rid, { ts: Date.now(), notes });
+            setBoundedMap(boardListCache, rid, { ts: Date.now(), notes }, 64);
             return notes;
           })
           .finally(() => {
@@ -1326,6 +1384,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         cwd: run().cwd || "",
         content: memoryDraft(),
       });
+      setMemoryDirty(false);
       setMemorySavedMsg("Saved");
       window.setTimeout(() => setMemorySavedMsg(""), 1600);
     } catch {
@@ -2485,7 +2544,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           .suggestPrompt(runId)
           .then((res) => {
             const suggestion = (res?.suggestion || "").trim();
-            suggestPromptCache.set(key, suggestion);
+            setBoundedMap(suggestPromptCache, key, suggestion, 128);
             if (!cancelled) setGhostSuggestion(suggestion);
           })
           .catch(() => {});
@@ -3890,7 +3949,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                 rows={4}
                 placeholder="Durable repo conventions, build/test commands, architecture notes, and recurring pitfalls (auto-injected into every agent in this workspace)…"
                 value={memoryDraft()}
-                onInput={(e) => setMemoryDraft(e.currentTarget.value)}
+                onInput={(e) => {
+                  setMemoryDirty(true);
+                  setMemoryDraft(e.currentTarget.value);
+                }}
               />
               <div class="memory-foot">
                 <span class="memory-hint">

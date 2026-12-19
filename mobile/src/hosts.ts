@@ -40,16 +40,36 @@ export function normalizeBaseUrl(raw: string): string {
 export function parseQrOrDeepLink(raw: string): QrPairPayload | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  const sanitizeUrls = (arr: unknown[]): string[] =>
+    Array.from(
+      new Set(
+        arr
+          .filter((x): x is string => typeof x === "string")
+          .slice(0, 8)
+          .map(normalizeBaseUrl)
+          .filter((u) => {
+            try {
+              const p = new URL(u);
+              return (p.protocol === "https:" || p.protocol === "http:") && !p.username && !p.password;
+            } catch {
+              return false;
+            }
+          }),
+      ),
+    );
   if (trimmed.startsWith("{")) {
     try {
       const obj = JSON.parse(trimmed) as QrPairPayload;
-      if (obj && typeof obj.code === "string" && Array.isArray(obj.urls)) {
+      if (obj && (obj.app === undefined || obj.app === "duet") && typeof obj.code === "string" && Array.isArray(obj.urls)) {
+        const code = obj.code.trim();
+        const urls = sanitizeUrls(obj.urls);
+        if (!code || urls.length === 0) return null;
         return {
           v: obj.v ?? 1,
-          app: obj.app ?? "duet",
-          name: obj.name ?? "duet host",
-          code: obj.code.trim(),
-          urls: obj.urls.map(normalizeBaseUrl).filter(Boolean),
+          app: "duet",
+          name: (typeof obj.name === "string" ? obj.name.trim() : "") || "duet host",
+          code,
+          urls,
         };
       }
     } catch {
@@ -63,10 +83,7 @@ export function parseQrOrDeepLink(raw: string): QrPairPayload | null {
       const params = new URLSearchParams(trimmed.slice(qIdx + 1));
       const code = (params.get("code") || "").trim();
       const rawUrls = (params.get("urls") || params.get("url") || "").trim();
-      const urls = rawUrls
-        .split(",")
-        .map(normalizeBaseUrl)
-        .filter(Boolean);
+      const urls = sanitizeUrls(rawUrls.split(","));
       const name = (params.get("name") || "duet host").trim();
       if (!code || urls.length === 0) return null;
       return { v: 1, app: "duet", name, code, urls };
@@ -113,7 +130,13 @@ export async function pickReachableUrl(
   );
   const ok = checks.filter((x): x is { url: string; latencyMs: number } => x !== null);
   if (ok.length === 0) return null;
-  ok.sort((a, b) => a.latencyMs - b.latencyMs);
+  // Prefer TLS (https://) over cleartext http:// to prevent LAN/MITM downgrade
+  ok.sort((a, b) => {
+    const aTls = a.url.startsWith("https://") ? 0 : 1;
+    const bTls = b.url.startsWith("https://") ? 0 : 1;
+    if (aTls !== bTls) return aTls - bTls;
+    return a.latencyMs - b.latencyMs;
+  });
   return ok[0];
 }
 
@@ -145,9 +168,10 @@ export async function claimPairingOnUrls(
 
   const allUrls = Array.from(
     new Set([reachable.url, ...(data.urls ?? []), ...urls].map(normalizeBaseUrl).filter(Boolean)),
-  );
+  ).slice(0, 8);
+  const clientId = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   return {
-    id: `${data.host_name || "host"}-${data.device_id}`,
+    id: clientId,
     name: data.host_name || "duet host",
     deviceId: data.device_id,
     token: data.token,

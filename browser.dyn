@@ -56,9 +56,18 @@ fn run_browser_script(extra_args: []str) str in region {
   return out
 }
 
-fn run_html_preview(req: *const HtmlPreviewRequest) HtmlPreviewResponse in region {
+fn run_html_preview(eng: *Engine, req: *const HtmlPreviewRequest) HtmlPreviewResponse in region {
   html_src := req.html
   if html_src.len == 0 && req.path.len > 0 {
+    lower_p := strings.ascii_lower(req.path)
+    if (!strings.ends_with(lower_p, ".html") && !strings.ends_with(lower_p, ".htm")) ||
+      !is_allowed_workspace_dir(eng, req.path)
+    {
+      return HtmlPreviewResponse{
+        ok: false,
+        error: "HTML preview path must be an .html/.htm file inside a registered workspace",
+      }
+    }
     html_src = read_text_capped(req.path, 2 * MiB) catch {
       return HtmlPreviewResponse{
         ok: false,
@@ -72,8 +81,9 @@ fn run_html_preview(req: *const HtmlPreviewRequest) HtmlPreviewResponse in regio
 
   fs.make_directory_all(".duet/uploads") catch {}
   ts := unix_ms()
-  tmp_html := strings.format(".duet/uploads/_preview_src_{}.html", ts)
-  png_name := strings.format("html_preview_{}.png", ts)
+  rand := generate_random_hex(4)
+  tmp_html := strings.format(".duet/uploads/_preview_src_{}_{}.html", ts, rand)
+  png_name := strings.format("html_preview_{}_{}.png", ts, rand)
   png_path := strings.format(".duet/uploads/{}", png_name)
   fs.write_text(tmp_html, html_src) catch {
     return HtmlPreviewResponse{ ok: false, error: "Failed writing temp HTML preview file" }

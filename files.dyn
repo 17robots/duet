@@ -3,9 +3,122 @@
 use "core/io"
 use "heap/encoding/json"
 use "heap/strings"
+use files_c "heap/c"
 use "std/fs"
 use "std/process"
 use "std/time"
+
+extern fn files_c_realpath "realpath"(path: cstr, resolved: rawptr) cstr
+
+fn canonical_path(path: str) str in region {
+  if path.len == 0 { return "" }
+  c_in := files_c.cstr_from_str(path) catch { return "" }
+  buf: [4096]u8
+  res := files_c_realpath(c_in, #cast(rawptr, &buf[0]))
+  if res == nil { return "" }
+  out := files_c.str_from_cstr(res, 4096) catch { return "" }
+  return #clone(out)
+}
+
+fn canonical_parent_path(path: str) str in region {
+  direct := canonical_path(path)
+  if direct.len > 0 { return direct }
+  // Walk up to deepest existing ancestor so new files inside a workspace still validate against symlinks
+  cur := trim_trailing_slash(path)
+  for cur.len > 1 {
+    idx: isize = -1
+    for i in 0..cur.len {
+      if cur[i] == '/' { idx = #cast(isize, i) }
+    }
+    if idx < 0 { break }
+    parent := if idx == 0 { "/" } else { cur[..#cast(usize, idx)] }
+    resolved := canonical_path(parent)
+    if resolved.len > 0 { return resolved }
+    cur = parent
+  }
+  return ""
+}
+
+fn is_path_within_canonical(canon_root: str, canon_target: str) bool {
+  if canon_root.len == 0 || canon_target.len == 0 { return false }
+  if canon_root == "/" { return false }
+  if canon_target == canon_root { return true }
+  if canon_target.len <= canon_root.len { return false }
+  return strings.starts_with(canon_target, canon_root) && canon_target[canon_root.len] == '/'
+}
+
+fn is_path_within(root: str, target: str) bool in region {
+  cr := canonical_path(root)
+  if cr.len == 0 { return false }
+  ct := canonical_parent_path(target)
+  return is_path_within_canonical(cr, ct)
+}
+
+fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
+  cand := strings.trim(dir)
+  if cand.len == 0 { cand = "." }
+  canon_cand := canonical_path(cand)
+  if canon_cand.len == 0 || canon_cand == "/" { return false }
+
+  // 1. Server CWD (and subdirectories)
+  cwd_canon := canonical_path(".")
+  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) {
+    return true
+  }
+
+  // 2. Registered workspace_dirs in sync_state
+  st := get_sync_state_db(eng)
+  if st.workspace_dirs_json.len > 2 {
+    root := json.parse(st.workspace_dirs_json) catch nil
+    if root != nil && json.is_object(root) {
+      cur := root.first
+      for cur != nil {
+        if cur.kind == .String && cur.text.len > 0 {
+          region scratch {
+            wc := canonical_path(cur.text)
+            if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
+              return true
+            }
+          }
+        }
+        cur = cur.next
+      }
+    }
+  }
+
+  // 3. Any known run cwd / worktree_path
+  ws_list := list_workspace_summaries_db(eng)
+  for w in ws_list {
+    if w.cwd.len > 0 && w.cwd != "." {
+      region scratch {
+        wc := canonical_path(w.cwd)
+        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
+          return true
+        }
+      }
+    }
+  }
+  runs := list_runs(eng, 400)
+  for r in runs {
+    if r.worktree_path.len > 0 {
+      region scratch {
+        wc := canonical_path(r.worktree_path)
+        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
+          return true
+        }
+      }
+    }
+    if r.cwd.len > 0 && r.cwd != "." {
+      region scratch {
+        wc := canonical_path(r.cwd)
+        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
 
 fn is_ignored_name(name: str) bool {
   return name == ".git" ||
@@ -80,6 +193,7 @@ fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in regi
   base := root
   if base.len == 0 { base = "." }
   full := strings.format("{}/{}", base, rel_path)
+  if !is_path_within(base, full) { fail .InvalidInput }
   raw := try read_text_capped(full, 512 * KiB)
   // Detect binary files cleanly (NUL byte in first 512 bytes).
   check_len := raw.len
@@ -113,6 +227,9 @@ fn write_project_file(
   base := root
   if base.len == 0 { base = "." }
   full := strings.format("{}/{}", base, rel_path)
+  if !is_path_within(base, full) {
+    return FileWriteResponse{ ok: false, path: rel_path, error: "Path resolves outside workspace root" }
+  }
   fs.write_text(full, content) catch err {
     return FileWriteResponse{
       ok: false,
@@ -155,13 +272,14 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
   } else {
     grep_exe := process.find_executable("grep") catch ""
     if grep_exe.len > 0 {
-      argv: [8]str = [
+      argv: [9]str = [
         grep_exe,
         "-rnI",
         "-F",
         "-i",
         "--exclude-dir=.git",
         "--exclude-dir=node_modules",
+        "-e",
         q,
         ".",
       ]
@@ -391,8 +509,9 @@ fn list_github_prs(cwd: str) PrListResponse in region {
     author_obj := json.object_get(item, "author")
     num_val := json.object_get(item, "number")
     draft_val := json.object_get(item, "isDraft")
+    num_txt := if num_val != nil { num_val.text } else { "" }
     items[i] = PrSummary{
-      number: num_val.text,
+      number: num_txt,
       title: json_str(item, "title"),
       state: json_str(item, "state"),
       author: json_str(author_obj, "login"),
@@ -431,8 +550,10 @@ fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   author_obj := json.object_get(root, "author")
   diff_argv: [4]str = [gh_b, "pr", "diff", number]
   dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch { break CmdCaptured{} }
+  num_node := json.object_get(root, "number")
+  num_out := if num_node != nil { num_node.text } else { number }
   return PrDetailResponse{
-    number: json.object_get(root, "number").text,
+    number: num_out,
     title: json_str(root, "title"),
     body: json_str(root, "body"),
     state: json_str(root, "state"),
@@ -1451,7 +1572,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   bash_bin: str = bash_found
   if bash_bin.len == 0 { bash_bin = "/bin/sh" }
   argv: [3]str = [bash_bin, "-c", cmd]
-  cap := run_lab_cmd(bash_bin, argv[..], cwd) catch err {
+  cap := run_lab_cmd_timeout(bash_bin, argv[..], cwd, 512 * KiB, 90) catch err {
     return ProjectVerifyResponse{
       ok: false,
       command: cmd,
@@ -1473,7 +1594,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
     combined = combined[combined.len - 12288..]
   }
   return ProjectVerifyResponse{
-    ok: cap.exit.code == 0,
+    ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
     command: cmd,
     exit_code: cap.exit.code,
     duration_ms: dur,
@@ -1545,14 +1666,49 @@ fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
   }
 }
 
+fn resolve_pr_head_branch(gh: str, pr_num: str, cwd: str) str in region {
+  if pr_num.len == 0 || !is_digits_only(pr_num) { return "" }
+  v_argv: [6]str = [gh, "pr", "view", pr_num, "--json", "headRefName"]
+  v_cap := run_lab_cmd(gh, v_argv[..], cwd) catch { return "" }
+  if v_cap.exit.code != 0 { return "" }
+  v_obj := json.parse(strings.trim(v_cap.output)) catch nil
+  href := json.object_get(v_obj, "headRefName")
+  if href != nil && href.text.len > 0 && href.text[0] != '-' {
+    return href.text
+  }
+  return ""
+}
+
 fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrRerunResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
-  _ = pr_number
-  j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-  j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch {
+  branch := resolve_pr_head_branch(gh, strings.trim(pr_number), cwd)
+  argv_buf: [9]str
+  argv_len: usize = 0
+  if branch.len > 0 {
+    argv_buf[0] = gh
+    argv_buf[1] = "run"
+    argv_buf[2] = "list"
+    argv_buf[3] = "--branch"
+    argv_buf[4] = branch
+    argv_buf[5] = "--status"
+    argv_buf[6] = "failure"
+    argv_buf[7] = "--json"
+    argv_buf[8] = "databaseId"
+    argv_len = 9
+  } else {
+    argv_buf[0] = gh
+    argv_buf[1] = "run"
+    argv_buf[2] = "list"
+    argv_buf[3] = "--status"
+    argv_buf[4] = "failure"
+    argv_buf[5] = "--json"
+    argv_buf[6] = "databaseId"
+    argv_len = 7
+  }
+  j_cap := run_lab_cmd(gh, argv_buf[..argv_len], cwd) catch {
     return PrRerunResponse{ ok: false, error: "Could not list failed workflow runs" }
   }
   arr := json.parse(strings.trim(j_cap.output)) catch nil
@@ -2302,7 +2458,7 @@ fn list_linear_issues(api_key: str, team_key: str) []IssueSummary in region {
   gql: str = ""
   if tk.len > 0 {
     gql = strings.format(
-      `{{"query":"query {{ issues(first: 12, filter: {{ state: {{ type: {{ nin: [\"completed\", \"canceled\"] }} }}, team: {{ key: {{ eq: {} }} }} }}) {{ nodes {{ identifier number title url updatedAt state {{ name }} team {{ key }} assignee {{ name }} labels {{ nodes {{ name }} }} }} }} }}"}}`,
+      `{{"query":"query($tk: String!) {{ issues(first: 12, filter: {{ state: {{ type: {{ nin: [\"completed\", \"canceled\"] }} }}, team: {{ key: {{ eq: $tk }} }} }}) {{ nodes {{ identifier number title url updatedAt state {{ name }} team {{ key }} assignee {{ name }} labels {{ nodes {{ name }} }} }} }} }}","variables":{{"tk":{}}}}}`,
       marshal_json_str(tk, `""`),
     )
   } else {

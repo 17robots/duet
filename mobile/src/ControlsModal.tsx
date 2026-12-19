@@ -422,11 +422,11 @@ export function ControlsModal({
 
           {/* Section 4: Approval Audit Log & Active Thread Allowlists */}
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            APPROVAL AUDIT &amp; ALLOWLISTS ({auditData.allowlists.length} ACTIVE)
+            APPROVAL AUDIT &amp; ALLOWLISTS ({(auditData.allowlists ?? []).length} ACTIVE)
           </Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-            {auditData.allowlists.length > 0 ? (
-              auditData.allowlists.map((al, idx) => (
+            {(auditData.allowlists ?? []).length > 0 ? (
+              (auditData.allowlists ?? []).map((al, idx) => (
                 <View
                   key={al.run_id}
                   style={[
@@ -439,7 +439,7 @@ export function ControlsModal({
                       {al.run_id}
                     </Text>
                     <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                      Allowed: {al.tools.join(", ")}
+                      Allowed: {(al.tools ?? []).join(", ")}
                     </Text>
                   </View>
                   <Pressable
@@ -461,7 +461,7 @@ export function ControlsModal({
                 No active per-thread tool allowlists.
               </Text>
             )}
-            {auditData.entries.slice(0, 8).map((ent, idx) => (
+            {(auditData.entries ?? []).slice(0, 8).map((ent, idx) => (
               <View
                 key={`${ent.ts}-${idx}`}
                 style={[

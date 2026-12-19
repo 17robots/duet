@@ -309,6 +309,20 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
   }
 }
 
+fn is_safe_computer_key(k: str) bool {
+  if k.len == 0 || k.len > 64 || k[0] == '-' { return false }
+  for i in 0..k.len {
+    ch := k[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '_' || ch == '+' || ch == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
 fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) ComputerActionResponse in region {
   if get_kv_setting_db(eng, "computer.halted") == "1" {
     return ComputerActionResponse{
@@ -455,7 +469,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Typed {} chars via ydotool", req.text.len) } else { err_msg = "ydotool type failed" }
     } else if xdo.len > 0 {
-      argv: [4]str = [xdo, "type", "--clearmodifiers", req.text]
+      argv: [5]str = [xdo, "type", "--clearmodifiers", "--", req.text]
       cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Typed {} chars via xdotool", req.text.len) } else { err_msg = "xdotool type failed" }
@@ -464,27 +478,31 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   } else if act == "key" {
     target = req.key
-    wt := discover_binary("wtype")
-    xdo := discover_binary("xdotool")
-    if wt.len > 0 {
-      argv: [3]str = [wt, "-k", req.key]
-      cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
-      ok = cap.exit.code == 0
-      if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "wtype key failed" }
-    } else if xdo.len > 0 {
-      argv: [3]str = [xdo, "key", req.key]
-      cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
-      ok = cap.exit.code == 0
-      if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "xdotool key failed" }
+    if !is_safe_computer_key(req.key) {
+      err_msg = "Invalid key name"
     } else {
-      err_msg = "Keyboard driver not installed — run `sudo pacman -S wtype ydotool`"
+      wt := discover_binary("wtype")
+      xdo := discover_binary("xdotool")
+      if wt.len > 0 {
+        argv: [3]str = [wt, "-k", req.key]
+        cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
+        ok = cap.exit.code == 0
+        if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "wtype key failed" }
+      } else if xdo.len > 0 {
+        argv: [4]str = [xdo, "key", "--", req.key]
+        cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+        ok = cap.exit.code == 0
+        if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "xdotool key failed" }
+      } else {
+        err_msg = "Keyboard driver not installed — run `sudo pacman -S wtype ydotool`"
+      }
     }
   } else if act == "scroll" {
     target = strings.format("dy={}", req.delta_y)
     ydo := discover_binary("ydotool")
     if ydo.len > 0 {
       dy := strings.format("{}", req.delta_y)
-      argv: [5]str = [ydo, "mousemove", "--wheel", "--", dy]
+      argv: [6]str = [ydo, "mousemove", "--wheel", "--", "0", dy]
       cap := run_lab_cmd(ydo, argv[..], ".") catch { break CmdCaptured{} }
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Scrolled {}", dy) } else { err_msg = "ydotool scroll failed" }

@@ -176,6 +176,9 @@ fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region
     att_name := json_str(item, "name")
     is_img := att_type == "image" || strings.starts_with(att_mime, "image/") || is_image_ext(att_name)
     if !is_img { continue }
+    if att_id.len == 0 || strings.contains(att_id, "/") || strings.contains(att_id, "\\") || strings.contains(att_id, "..") {
+      continue
+    }
 
     region scratch {
       pref_ext := image_ext_from_mime(att_mime)
@@ -378,6 +381,7 @@ fn normalize_text_snippet(raw: str, max_len: usize) str in region {
   cut := max_len
   for cut > max_len / 2 && line[cut] != ' ' { cut -= 1 }
   if cut <= max_len / 2 { cut = max_len }
+  for cut > 0 && (line[cut] & 0xC0) == 0x80 { cut -= 1 }
   return strings.format("{}…", strings.trim(line[..cut]))
 }
 
@@ -1977,9 +1981,13 @@ fn scan_claude_code(
 }
 
 fn find_claude_session_file(session_id: str, hint_path: str) str in region {
+  if session_id.len == 0 || strings.contains(session_id, "/") || strings.contains(session_id, "\\") || strings.contains(session_id, "..") {
+    return ""
+  }
   home := home_dir()
   claude_root := strings.format("{}/.claude/projects", home)
-  if hint_path.len > 0 && strings.starts_with(hint_path, claude_root) && !strings.contains(hint_path, "..") && fs.exists(hint_path) {
+  claude_prefix := strings.format("{}/", claude_root)
+  if hint_path.len > 0 && strings.starts_with(hint_path, claude_prefix) && !strings.contains(hint_path, "..") && fs.exists(hint_path) && is_path_within(claude_root, hint_path) {
     return hint_path
   }
   if !fs.exists(claude_root) { return "" }
@@ -2934,6 +2942,7 @@ fn create_imported_run_from_turns(
         st_status = "running"
         fn_ts = 0
       }
+      is_untrusted_file := source_label == "File"
       steps[i] = StepRecord{
         run_id: run_id,
         step_id: step_id,
@@ -2942,9 +2951,9 @@ fn create_imported_run_from_turns(
         provider: sp,
         model: sm,
         needs: empty_needs,
-        prompt: rewrite_local_markdown_images(t.user_text),
+        prompt: if is_untrusted_file { t.user_text } else { rewrite_local_markdown_images(t.user_text) },
         status: st_status,
-        output: rewrite_local_markdown_images(t.assistant_text),
+        output: if is_untrusted_file { t.assistant_text } else { rewrite_local_markdown_images(t.assistant_text) },
         started_at: st_ts,
         finished_at: fn_ts,
         seq: #cast(i64, i + 1),
@@ -4651,6 +4660,7 @@ fn sync_imported_run_internal(
   subagents_changed := false
   prompts_changed := false
   has_pending_prompt := false
+  t3_src_sig: u64 = 0
 
   if source == "t3code" {
     source_label = "T3 Code"
@@ -4687,12 +4697,16 @@ fn sync_imported_run_internal(
     if sub_running { src_running = true }
     if sub_latest_ms > src_latest_ms { src_latest_ms = sub_latest_ms }
     if sub_sig != 0 { src_sig = fnv_mix_u64(src_sig, sub_sig) }
+    t3_src_sig = src_sig
     expected_subs := sub_cnt
     if expected_subs > 64 { expected_subs = 64 }
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     t3_prm_cnt := t3_thread_prompt_count_with_db(use_db, external_id)
     missing_prompts := t3_prm_cnt > 0 && count_imported_prompts_db(eng, run_id) == 0
     archive_differs := should_sync_external_archive_state(src_settled, existing_archived, src_latest_ms, existing_updated)
+    if archive_differs && !src_settled && is_run_vault_archived(eng, run_id) {
+      archive_differs = false
+    }
     if !force && !archive_differs && !missing_subagents && !missing_prompts && src_sig != 0 && t3_sig_matches(run_id, src_sig) {
       return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
     }
@@ -4710,13 +4724,10 @@ fn sync_imported_run_internal(
       t3_prms := load_t3_prompts_with_db(use_db, external_id, run_id, turns, &has_pending_prompt)
       prompts_changed = sync_imported_prompts_db(eng, run_id, t3_prms)
     }
-    if sub_cnt > 0 {
+    if load_ok && sub_cnt > 0 {
       eff_cwd := cwd
       if eff_cwd.len == 0 || eff_cwd == "." { eff_cwd = parent_cwd }
       subagents_changed = sync_t3_subagents_for_parent(eng, use_db, external_id, run_id, parent_workspace, eff_cwd, force)
-    }
-    if (load_ok || subagents_changed || prompts_changed) && src_sig != 0 {
-      t3_sig_store(run_id, src_sig)
     }
   } else if source == "claude" {
     source_label = "Claude Code"
@@ -4811,7 +4822,8 @@ fn sync_imported_run_internal(
   // source changed more recently than Duet's local settle/restore timestamp.
   archive_changed := false
   if (source == "t3code" || source == "opencode") &&
-    should_sync_external_archive_state(settled, existing_archived, ext_activity_ts, existing_updated)
+    should_sync_external_archive_state(settled, existing_archived, ext_activity_ts, existing_updated) &&
+    (settled || !is_run_vault_archived(eng, run_id))
   {
     if set_run_archived(eng, run_id, settled) {
       archive_changed = true
@@ -4871,6 +4883,9 @@ fn sync_imported_run_internal(
   first_prompt := steps[0].prompt
   replace_imported_steps_db(eng, run_id, title, first_prompt, session_id, run_status, latest_step_ts, steps, activities) catch {
     return SyncRunResponse{ ok: false, run_id: run_id, source: source_label, detail: "Failed saving synced messages" }
+  }
+  if source == "t3code" && t3_src_sig != 0 {
+    t3_sig_store(run_id, t3_src_sig)
   }
   // Emit instant lifecycle SSE transition so Working / Home Live / rail badges update in 0ms.
   if existing_status != run_status {
@@ -4995,14 +5010,16 @@ fn sync_t3_recent_threads_pass(eng: *Engine, t3_db: sqlite.Database) usize {
           ts_u := parse_iso_ms(u_at)
           if ts_u > ext_ts { ext_ts = ts_u }
         }
-        if should_sync_external_archive_state(is_settled, ex_archived, ext_ts, ex_upd) {
+        if should_sync_external_archive_state(is_settled, ex_archived, ext_ts, ex_upd) &&
+          (is_settled || !is_run_vault_archived(eng, ex_id))
+        {
           if set_run_archived(eng, ex_id, is_settled) {
             changed_cnt += 1
             if is_settled {
               emit_event(eng, ex_id, "", "run_settled", "Settled in T3 Code")
             } else {
               emit_event(eng, ex_id, "", "run_restored", "Restored in T3 Code")
-              _ = sync_imported_run_internal(eng, ex_id, ext_ref, ex_ws, ex_cwd, ex_status, false, ex_upd, t3_db, true, true)
+              _ = sync_imported_run_internal(eng, ex_id, ext_ref, ex_ws, ex_cwd, ex_status, false, unix_ms(), t3_db, true, true)
             }
           }
         }

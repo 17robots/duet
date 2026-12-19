@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { duetApi } from "./api";
+import { duetApi, openSafeExternalUrl } from "./api";
 import { useTheme } from "./theme";
 import type { PairedHost, PrFullResponse } from "./types";
 
@@ -255,7 +255,7 @@ export function PrReviewView({
         {url ? (
           <Pressable
             style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-            onPress={() => void Linking.openURL(url)}
+            onPress={() => void openSafeExternalUrl(url)}
           >
             <Text style={[styles.smallTxt, { color: theme.accent }]}>GitHub ↗</Text>
           </Pressable>
