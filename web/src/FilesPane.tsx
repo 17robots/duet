@@ -1,5 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api } from "./api";
+import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
+import { api, downloadAuthorizedAsset } from "./api";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import {
   RichFilePreview,
@@ -19,10 +19,15 @@ let filesHlMod: (typeof import("./highlighter")) | null = null;
 let filesHlPromise: Promise<typeof import("./highlighter")> | null = null;
 function ensureFilesHighlighter() {
   if (!filesHlPromise) {
-    filesHlPromise = import("./highlighter").then((m) => {
-      filesHlMod = m;
-      return m;
-    });
+    filesHlPromise = import("./highlighter")
+      .then((m) => {
+        filesHlMod = m;
+        return m;
+      })
+      .catch((err) => {
+        filesHlPromise = null;
+        throw err;
+      });
   }
   return filesHlPromise;
 }
@@ -73,11 +78,38 @@ function resolveEditorPath(rootDir: string, relPath: string): string {
   return `${rootDir.replace(/\/+$/, "")}/${relPath.replace(/^\/+/, "")}`;
 }
 
+function isSensitiveFilePath(path: string): boolean {
+  const clean = (path || "").replace(/\\/g, "/").toLowerCase();
+  const base = clean.split("/").pop() || "";
+  if (!base) return false;
+  if (base === ".env" || base.startsWith(".env.")) return true;
+  if (
+    base.endsWith(".pem") ||
+    base.endsWith(".key") ||
+    base.endsWith(".p12") ||
+    base.endsWith(".pfx") ||
+    base.endsWith(".jks")
+  ) {
+    return true;
+  }
+  if (
+    base.startsWith("id_rsa") ||
+    base.startsWith("id_ed25519") ||
+    base.startsWith("id_ecdsa") ||
+    base.startsWith("id_dsa")
+  ) {
+    return true;
+  }
+  if (clean.includes("secret") || clean.includes("credentials")) return true;
+  return false;
+}
+
 function draftStorageKey(dir: string, path: string): string {
   return `duet.files.draft:${dir || "."}:${path}`;
 }
 
 function readDraft(dir: string, path: string): string | null {
+  if (isSensitiveFilePath(path)) return null;
   try {
     return localStorage.getItem(draftStorageKey(dir, path));
   } catch {
@@ -86,27 +118,9 @@ function readDraft(dir: string, path: string): string | null {
 }
 
 function writeDraft(dir: string, path: string, content: string): void {
+  if (isSensitiveFilePath(path)) return;
   try {
     localStorage.setItem(draftStorageKey(dir, path), content);
-  } catch {}
-}
-
-let draftWriteTimer: number | null = null;
-function scheduleWriteDraft(dir: string, path: string, content: string): void {
-  if (draftWriteTimer !== null) window.clearTimeout(draftWriteTimer);
-  draftWriteTimer = window.setTimeout(() => {
-    draftWriteTimer = null;
-    writeDraft(dir, path, content);
-  }, 350);
-}
-
-function clearDraft(dir: string, path: string): void {
-  if (draftWriteTimer !== null) {
-    window.clearTimeout(draftWriteTimer);
-    draftWriteTimer = null;
-  }
-  try {
-    localStorage.removeItem(draftStorageKey(dir, path));
   } catch {}
 }
 
@@ -227,6 +241,70 @@ export function FilesPane(props: FilesPaneProps) {
 
   let codeScrollRef: HTMLDivElement | undefined;
   let searchTimer: number | undefined;
+  let openSeq = 0;
+  let searchSeq = 0;
+  let codeScrollRaf: number | null = null;
+  const draftWriteTimers = new Map<string, number>();
+
+  const scheduleWriteDraft = (dir: string, path: string, content: string): void => {
+    if (isSensitiveFilePath(path)) return;
+    const key = draftStorageKey(dir, path);
+    const prev = draftWriteTimers.get(key);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      draftWriteTimers.delete(key);
+      writeDraft(dir, path, content);
+    }, 350);
+    draftWriteTimers.set(key, timer);
+  };
+
+  const clearDraft = (dir: string, path: string): void => {
+    const key = draftStorageKey(dir, path);
+    const prev = draftWriteTimers.get(key);
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
+      draftWriteTimers.delete(key);
+    }
+    if (isSensitiveFilePath(path)) return;
+    try {
+      localStorage.removeItem(key);
+    } catch {}
+  };
+
+  onCleanup(() => {
+    openSeq += 1;
+    searchSeq += 1;
+    if (searchTimer !== undefined) {
+      window.clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+    if (codeScrollRaf !== null) {
+      cancelAnimationFrame(codeScrollRaf);
+      codeScrollRaf = null;
+    }
+    for (const t of draftWriteTimers.values()) window.clearTimeout(t);
+    draftWriteTimers.clear();
+  });
+
+  const [codeScrollTop, setCodeScrollTop] = createSignal(0);
+  const [codeViewportH, setCodeViewportH] = createSignal(800);
+  const CODE_ROW_PX = 20;
+  const CODE_WINDOW_THRESHOLD = 200;
+  const CODE_WINDOW_OVERSCAN = 50;
+
+  // O(1) per-line highlight selector via Solid 2.0 projection store
+  const highlightLineMap = createProjection<Record<number, boolean>>(
+    (draft) => {
+      const cur = highlightLine();
+      for (const k of Object.keys(draft)) {
+        const n = Number(k);
+        if (n !== cur) delete draft[n];
+      }
+      if (cur > 0) draft[cur] = true;
+    },
+    {},
+  );
+  const isHighlightedLine = (ln: number) => Boolean(highlightLineMap[ln]);
   let searchInputRef: HTMLInputElement | undefined;
   let inlineOpInputRef: HTMLInputElement | undefined;
   let editorAreaRef: HTMLTextAreaElement | undefined;
@@ -281,14 +359,46 @@ export function FilesPane(props: FilesPaneProps) {
     const fd = fileData();
     if (!fd || fd.binary || !fd.content) return [];
     const ext = extOf(fd.path);
-    const html = hlReady() && filesHlMod ? filesHlMod.highlightCode(fd.content, ext) : "";
+    const rawLines = fd.content.split("\n");
+    const canHighlight =
+      hlReady() &&
+      filesHlMod &&
+      fd.content.length <= 50_000 &&
+      rawLines.length <= 2_000;
+    if (canHighlight) void filesHlMod!.highlighterGrammarVersion();
+    const html = canHighlight ? filesHlMod!.highlightCode(fd.content, ext) : "";
     if (!html) {
-      return fd.content.split("\n").map((line) => ({ raw: line, html: "" }));
+      return rawLines.map((line, i) => ({ ln: i + 1, raw: line, html: "" }));
     }
-    return splitBalancedHtmlLines(html).map((line) => ({ raw: "", html: line }));
+    return splitBalancedHtmlLines(html).map((line, i) => ({ ln: i + 1, raw: "", html: line }));
   });
 
-  const editLineCount = createMemo(() => Math.max(1, editDraft().split("\n").length));
+  const windowedLines = createMemo(() => {
+    const all = highlightedLines();
+    if (wordWrap() || all.length <= CODE_WINDOW_THRESHOLD) {
+      return { items: all, topPad: 0, bottomPad: 0 };
+    }
+    const top = Math.max(0, codeScrollTop());
+    const vh = Math.max(300, codeViewportH());
+    const startIdx = Math.max(0, Math.floor(top / CODE_ROW_PX) - CODE_WINDOW_OVERSCAN);
+    const endIdx = Math.min(all.length, Math.ceil((top + vh) / CODE_ROW_PX) + CODE_WINDOW_OVERSCAN);
+    return {
+      items: all.slice(startIdx, endIdx),
+      topPad: startIdx * CODE_ROW_PX,
+      bottomPad: Math.max(0, (all.length - endIdx) * CODE_ROW_PX),
+    };
+  });
+
+  const editLineCount = createMemo(() => {
+    const s = editDraft();
+    let count = 1;
+    let idx = s.indexOf("\n");
+    while (idx !== -1) {
+      count += 1;
+      idx = s.indexOf("\n", idx + 1);
+    }
+    return count;
+  });
 
   const [editHighlightedHtml, setEditHighlightedHtml] = createSignal("");
   createEffect(
@@ -404,6 +514,8 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   const openFile = async (path: string, line = 0, knownSize?: number) => {
+    const seq = ++openSeq;
+    const reqDir = props.dir;
     setSelectedPath(path);
     setSelectedEntrySize(knownSize);
     setHighlightLine(line);
@@ -414,6 +526,10 @@ export function FilesPane(props: FilesPaneProps) {
     setQuoteComment("");
     setAnchorLine(0);
     setRunResult(null);
+    if (line <= 0) {
+      setCodeScrollTop(0);
+      if (codeScrollRef) codeScrollRef.scrollTop = 0;
+    }
 
     const isPureBinaryRich = isRichPreviewable(path) && !isDualModePreviewable(path);
     if (isDualModePreviewable(path)) {
@@ -428,10 +544,11 @@ export function FilesPane(props: FilesPaneProps) {
 
     setLoading(true);
     try {
-      const data = await api.filesRead(path, props.dir);
+      const data = await api.filesRead(path, reqDir);
+      if (seq !== openSeq || props.dir !== reqDir) return;
       setFileData(data);
       setSelectedEntrySize(data.size);
-      const savedDraft = readDraft(props.dir, path);
+      const savedDraft = readDraft(reqDir, path);
       if (savedDraft !== null && !data.binary && savedDraft !== data.content) {
         setEditDraft(savedDraft);
         setRestoredDraft(true);
@@ -440,21 +557,37 @@ export function FilesPane(props: FilesPaneProps) {
         setRestoredDraft(false);
       }
       if (line > 0) {
+        const approxTop = Math.max(
+          0,
+          (line - 1) * CODE_ROW_PX - Math.floor((codeScrollRef?.clientHeight || codeViewportH()) / 2),
+        );
+        setCodeScrollTop(approxTop);
         requestAnimationFrame(() => {
-          const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
-          row?.scrollIntoView({ behavior: "auto", block: "center" });
+          if (seq !== openSeq) return;
+          if (codeScrollRef) codeScrollRef.scrollTop = approxTop;
+          requestAnimationFrame(() => {
+            if (seq !== openSeq) return;
+            const row = codeScrollRef?.querySelector(`[data-ln="${line}"]`);
+            row?.scrollIntoView({ behavior: "auto", block: "center" });
+          });
         });
       }
     } catch {
+      if (seq !== openSeq || props.dir !== reqDir) return;
       setFileData(null);
     } finally {
-      setLoading(false);
+      if (seq === openSeq) setLoading(false);
     }
   };
 
   const runSearch = (q: string) => {
     setSearchQuery(q);
-    if (searchTimer) window.clearTimeout(searchTimer);
+    if (searchTimer !== undefined) {
+      window.clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+    const seq = ++searchSeq;
+    const reqDir = props.dir;
     const trimmed = q.trim();
     if (!trimmed) {
       setSearchHits([]);
@@ -464,18 +597,22 @@ export function FilesPane(props: FilesPaneProps) {
     }
     setSearching(true);
     searchTimer = window.setTimeout(() => {
+      searchTimer = undefined;
+      if (seq !== searchSeq || props.dir !== reqDir) return;
       void api
-        .filesSearch(props.dir, trimmed)
+        .filesSearch(reqDir, trimmed)
         .then((res) => {
-          if (searchQuery().trim() === trimmed) {
-            setSearchHits(res.hits ?? []);
-            setSearchTruncated(Boolean(res.truncated));
-          }
+          if (seq !== searchSeq || props.dir !== reqDir) return;
+          setSearchHits(res.hits ?? []);
+          setSearchTruncated(Boolean(res.truncated));
         })
         .catch(() => {
+          if (seq !== searchSeq || props.dir !== reqDir) return;
           setSearchHits([]);
         })
-        .finally(() => setSearching(false));
+        .finally(() => {
+          if (seq === searchSeq) setSearching(false);
+        });
     }, 180);
   };
 
@@ -708,12 +845,7 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   const triggerDownload = (relPath: string, name: string) => {
-    const a = document.createElement("a");
-    a.href = api.fileRawUrl(props.dir, relPath);
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    void downloadAuthorizedAsset(api.fileRawUrl(props.dir, relPath), name);
   };
 
   const openEntryMenu = (entry: LazyFileEntry, x: number, y: number) => {
@@ -813,7 +945,11 @@ export function FilesPane(props: FilesPaneProps) {
   createEffect(
     () => hlReady(),
     (ready) => {
-      if (!ready) void ensureFilesHighlighter().then(() => setHlReady(true));
+      if (!ready) {
+        void ensureFilesHighlighter()
+          .then(() => setHlReady(true))
+          .catch(() => {});
+      }
     },
   );
 
@@ -1551,8 +1687,22 @@ export function FilesPane(props: FilesPaneProps) {
                           }
                         >
                           <div
-                            ref={codeScrollRef}
+                            ref={(el) => {
+                              codeScrollRef = el;
+                              if (el.clientHeight > 0) setCodeViewportH(el.clientHeight);
+                            }}
                             class="code-lines-scroll"
+                            onScroll={(e) => {
+                              const el = e.currentTarget;
+                              if (codeScrollRaf !== null) return;
+                              codeScrollRaf = requestAnimationFrame(() => {
+                                codeScrollRaf = null;
+                                setCodeScrollTop(el.scrollTop);
+                                if (el.clientHeight > 0 && Math.abs(el.clientHeight - codeViewportH()) > 40) {
+                                  setCodeViewportH(el.clientHeight);
+                                }
+                              });
+                            }}
                             onMouseUp={captureCodeSelection}
                             onKeyUp={captureCodeSelection}
                           >
@@ -1561,22 +1711,30 @@ export function FilesPane(props: FilesPaneProps) {
                               style={wordWrap() ? "table-layout:fixed;width:100%;" : undefined}
                             >
                               <tbody>
-                                <For each={highlightedLines()}>
-                                  {(line, idx) => {
-                                    const ln = () => idx() + 1;
+                                <Show when={windowedLines().topPad > 0}>
+                                  <tr aria-hidden="true">
+                                    <td
+                                      colspan={2}
+                                      style={`height:${windowedLines().topPad}px;padding:0;border:0;`}
+                                    />
+                                  </tr>
+                                </Show>
+                                <For each={windowedLines().items}>
+                                  {(line) => {
+                                    const ln = () => line.ln;
                                     const inQuotedRange = () => {
                                       const sel = selectedSnippet();
                                       return Boolean(sel && ln() >= sel.startLine && ln() <= sel.endLine);
                                     };
                                     return (
-                                      <tr
-                                        data-ln={ln()}
-                                        class={
-                                          highlightLine() === ln() || inQuotedRange()
-                                            ? "hl-target"
-                                            : ""
-                                        }
-                                      >
+                                        <tr
+                                          data-ln={ln()}
+                                          class={
+                                            isHighlightedLine(ln()) || inQuotedRange()
+                                              ? "hl-target"
+                                              : ""
+                                          }
+                                        >
                                         <td
                                           class="code-ln"
                                           title="Click to quote line (Shift+click for range)"
@@ -1604,6 +1762,14 @@ export function FilesPane(props: FilesPaneProps) {
                                     );
                                   }}
                                 </For>
+                                <Show when={windowedLines().bottomPad > 0}>
+                                  <tr aria-hidden="true">
+                                    <td
+                                      colspan={2}
+                                      style={`height:${windowedLines().bottomPad}px;padding:0;border:0;`}
+                                    />
+                                  </tr>
+                                </Show>
                               </tbody>
                             </table>
                           </div>

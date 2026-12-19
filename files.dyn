@@ -5,6 +5,7 @@ use "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/sync"
 use "std/time"
 
 fn join_path_parts(parts: []const str) str in region {
@@ -29,12 +30,14 @@ fn canonical_path(path: str) str in region {
     pending = strings.format("{}/{}", cwd, pending)
   }
 
-  parts: [256]str
+  // O(D) incremental buffer avoids O(D^2) join_path_parts reallocations per segment.
+  cur_buf: [4096]u8
+  cur_len: usize = 0
+  prev_lens: [256]usize
   parts_len: usize = 0
   symlink_hops: usize = 0
 
   for pending.len > 0 {
-    // Skip leading slashes
     start: usize = 0
     for start < pending.len && pending[start] == '/' { start += 1 }
     if start >= pending.len { break }
@@ -48,14 +51,23 @@ fn canonical_path(path: str) str in region {
       continue
     }
     if seg == ".." {
-      if parts_len > 0 { parts_len -= 1 }
+      if parts_len > 0 {
+        parts_len -= 1
+        cur_len = prev_lens[parts_len]
+      }
       pending = rest
       continue
     }
 
-    if parts_len >= 256 { return "" }
-    parts[parts_len] = seg
-    cand := join_path_parts(parts[..(parts_len + 1)])
+    if parts_len >= 256 || cur_len + 1 + seg.len > cur_buf.len { return "" }
+    prev_len := cur_len
+    cur_buf[cur_len] = '/'
+    cur_len += 1
+    for i in 0..seg.len {
+      cur_buf[cur_len + i] = seg[i]
+    }
+    cur_len += seg.len
+    cand := strings.from_bytes(cur_buf[..cur_len])
     info := fs.link_metadata(cand) catch { return "" }
     if fs.is_symbolic_link(info) {
       symlink_hops += 1
@@ -64,6 +76,9 @@ fn canonical_path(path: str) str in region {
       if target.len == 0 { return "" }
       if target[0] == '/' {
         parts_len = 0
+        cur_len = 0
+      } else {
+        cur_len = prev_len
       }
       pending = if rest.len > 0 {
         strings.format("{}/{}", target, rest)
@@ -73,9 +88,9 @@ fn canonical_path(path: str) str in region {
       continue
     }
 
+    prev_lens[parts_len] = prev_len
     parts_len += 1
     if rest.len > 0 {
-      // Check if remaining path has non-slash content; non-directory cannot be traversed
       has_more := false
       for j in 0..rest.len {
         if rest[j] != '/' {
@@ -88,17 +103,35 @@ fn canonical_path(path: str) str in region {
     pending = rest
   }
 
-  out := join_path_parts(parts[..parts_len])
-  return #clone(out)
+  if cur_len == 0 { return "/" }
+  return #clone(strings.from_bytes(cur_buf[..cur_len]))
 }
 
-fn canonical_parent_path(path: str) str in region {
+fn canonical_parent_path_depth(path: str, depth: usize) str in region {
+  if depth > 16 || path.len == 0 { return "" }
   direct := canonical_path(path)
   if direct.len > 0 { return direct }
   // Walk up to deepest existing ancestor so new files inside a workspace still validate against symlinks,
-  // while rejecting any ".." segments in the nonexistent tail.
+  // resolving any dangling symlink targets (up to 16 hops) and rejecting any ".." tail segments.
   cur := trim_trailing_slash(path)
+  if cur.len > 0 && cur[0] != '/' {
+    cwd := process.current_directory() catch { return "" }
+    if cwd.len == 0 { return "" }
+    cur = strings.format("{}/{}", trim_trailing_slash(cwd), cur)
+  }
   for cur.len > 1 {
+    linfo := fs.link_metadata(cur) catch fs.Metadata{}
+    if fs.is_symbolic_link(linfo) {
+      target := fs.read_link(cur) catch { return "" }
+      if target.len == 0 { return "" }
+      resolved_target := target
+      if target[0] != '/' {
+        pdir := parent_dir_of(cur)
+        if pdir.len == 0 { return "" }
+        resolved_target = strings.format("{}/{}", trim_trailing_slash(pdir), target)
+      }
+      return canonical_parent_path_depth(resolved_target, depth + 1)
+    }
     idx: isize = -1
     for i in 0..cur.len {
       if cur[i] == '/' { idx = #cast(isize, i) }
@@ -112,6 +145,96 @@ fn canonical_parent_path(path: str) str in region {
     cur = parent
   }
   return ""
+}
+
+fn canonical_parent_path(path: str) str in region {
+  return canonical_parent_path_depth(path, 0)
+}
+
+fn has_forbidden_duet_segment(canon: str) bool {
+  if !strings.contains(canon, "/.duet/") && !strings.ends_with(canon, "/.duet") {
+    return false
+  }
+  idx := strings.find(canon, "/.duet") catch { return true }
+  rest := canon[idx..]
+  // Only allow isolated worktree subdirectories under `/.duet/worktrees/<id>(/...)`,
+  // and NEVER allow a nested `/.duet` segment inside a worktree.
+  if strings.starts_with(rest, "/.duet/worktrees/") && rest.len > 17 {
+    after_wt := rest[17..]
+    if after_wt == ".duet" ||
+      strings.starts_with(after_wt, ".duet/") ||
+      strings.contains(after_wt, "/.duet/") ||
+      strings.ends_with(after_wt, "/.duet")
+    {
+      return true
+    }
+    return false
+  }
+  return true
+}
+
+fn is_forbidden_system_dir(canon: str) bool in region {
+  if canon.len == 0 || canon == "/" { return true }
+  if canon == "/etc" || strings.starts_with(canon, "/etc/") ||
+    canon == "/private/etc" || strings.starts_with(canon, "/private/etc/") ||
+    canon == "/proc" || strings.starts_with(canon, "/proc/") ||
+    canon == "/sys" || strings.starts_with(canon, "/sys/") ||
+    canon == "/dev" || strings.starts_with(canon, "/dev/") ||
+    canon == "/boot" || strings.starts_with(canon, "/boot/") ||
+    canon == "/root" || strings.starts_with(canon, "/root/")
+  {
+    return true
+  }
+  if has_forbidden_duet_segment(canon) {
+    return true
+  }
+  home := strings.trim(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    h := trim_trailing_slash(home)
+    if canon == strings.format("{}/.ssh", h) || strings.starts_with(canon, strings.format("{}/.ssh/", h)) ||
+      canon == strings.format("{}/.gnupg", h) || strings.starts_with(canon, strings.format("{}/.gnupg/", h)) ||
+      canon == strings.format("{}/.aws", h) || strings.starts_with(canon, strings.format("{}/.aws/", h)) ||
+      canon == strings.format("{}/.kube", h) || strings.starts_with(canon, strings.format("{}/.kube/", h))
+    {
+      return true
+    }
+  }
+  return false
+}
+
+fn eq_ascii_ci(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    ca := a[i]
+    cb := b[i]
+    if ca >= 'A' && ca <= 'Z' { ca += 32 }
+    if cb >= 'A' && cb <= 'Z' { cb += 32 }
+    if ca != cb { return false }
+  }
+  return true
+}
+
+fn is_sensitive_rel_path(rel_path: str) bool {
+  // Block access to .duet/ (write-only secrets vault, DB, config), .git/ internals, and duet.dcf
+  start: usize = 0
+  for i in 0..(rel_path.len + 1) {
+    if i == rel_path.len || rel_path[i] == '/' || rel_path[i] == '\\' {
+      seg := rel_path[start..i]
+      if eq_ascii_ci(seg, ".duet") || eq_ascii_ci(seg, ".git") || eq_ascii_ci(seg, "duet.dcf") {
+        return true
+      }
+      start = i + 1
+    }
+  }
+  return false
+}
+
+fn is_sensitive_canon_path(canon: str) bool in region {
+  if canon.len == 0 || is_forbidden_system_dir(canon) { return true }
+  low := strings.ascii_lower(canon)
+  if strings.contains(low, "/.git/") || strings.ends_with(low, "/.git") { return true }
+  if strings.ends_with(low, "/duet.dcf") { return true }
+  return false
 }
 
 fn is_path_within_canonical(canon_root: str, canon_target: str) bool {
@@ -129,70 +252,167 @@ fn is_path_within(root: str, target: str) bool in region {
   return is_path_within_canonical(cr, ct)
 }
 
+const MaxWorkspaceDirCacheRoots: usize = 256
+
+struct WorkspaceDirCache {
+  lock: sync.Mutex,
+  updated_ms: i64,
+  count: usize,
+  roots: [MaxWorkspaceDirCacheRoots][512]u8,
+  lens: [MaxWorkspaceDirCacheRoots]usize,
+}
+
+g_ws_cache: WorkspaceDirCache
+
+fn invalidate_workspace_dir_cache() {
+  sync.lock(&g_ws_cache.lock)
+  g_ws_cache.updated_ms = 0
+  g_ws_cache.count = 0
+  sync.unlock(&g_ws_cache.lock)
+}
+
+fn is_allowed_workspace_dir_cached(dir: str) bool in region {
+  cand := strings.trim(dir)
+  if cand.len == 0 { cand = "." }
+  canon_cand := canonical_path(cand)
+  if canon_cand.len == 0 || is_forbidden_system_dir(canon_cand) { return false }
+  cwd_canon := canonical_path(".")
+  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) {
+    return true
+  }
+  sync.lock(&g_ws_cache.lock)
+  for i in 0..g_ws_cache.count {
+    wc := strings.from_bytes(g_ws_cache.roots[i][..g_ws_cache.lens[i]])
+    if is_path_within_canonical(wc, canon_cand) {
+      sync.unlock(&g_ws_cache.lock)
+      return true
+    }
+  }
+  sync.unlock(&g_ws_cache.lock)
+  return false
+}
+
+fn push_unique_raw_path(seen: []str, seen_cnt: *usize, raw: str) bool {
+  t := strings.trim(raw)
+  if t.len == 0 || t == "." { return false }
+  for i in 0..seen_cnt.* {
+    if seen[i] == t { return false }
+  }
+  if seen_cnt.* >= seen.len { return false }
+  seen[seen_cnt.*] = t
+  seen_cnt.* += 1
+  return true
+}
+
 fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
   cand := strings.trim(dir)
   if cand.len == 0 { cand = "." }
   canon_cand := canonical_path(cand)
-  if canon_cand.len == 0 || canon_cand == "/" { return false }
+  if canon_cand.len == 0 || is_forbidden_system_dir(canon_cand) { return false }
 
-  // 1. Server CWD (and subdirectories)
+  // 1. Server CWD (and subdirectories, excluding .duet except worktrees handled above)
   cwd_canon := canonical_path(".")
   if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) {
     return true
   }
 
-  // 2. Registered workspace_dirs in sync_state
+  // Fast-path: check cached canonical workspace roots (refreshed every 3s)
+  now := unix_ms()
+  sync.lock(&g_ws_cache.lock)
+  if g_ws_cache.updated_ms > 0 && now - g_ws_cache.updated_ms < 3000 {
+    for i in 0..g_ws_cache.count {
+      wc := strings.from_bytes(g_ws_cache.roots[i][..g_ws_cache.lens[i]])
+      if is_path_within_canonical(wc, canon_cand) {
+        sync.unlock(&g_ws_cache.lock)
+        return true
+      }
+    }
+    sync.unlock(&g_ws_cache.lock)
+    return false
+  }
+  sync.unlock(&g_ws_cache.lock)
+
+  if eng == nil { return false }
+
+  // Rebuild cache from DB (deduplicating raw paths BEFORE calling canonical_path).
+  // Prioritize explicitly registered workspace_dirs_json and workspace summaries BEFORE historical runs
+  // so registered workspaces are never evicted by older run history.
+  raw_seen: [512]str
+  raw_cnt: usize = 0
+  roots_tmp: [MaxWorkspaceDirCacheRoots]str
+  rcnt: usize = 0
   st := get_sync_state_db(eng)
   if st.workspace_dirs_json.len > 2 {
     root := json.parse(st.workspace_dirs_json) catch nil
     if root != nil && json.is_object(root) {
       cur := root.first
-      for cur != nil {
-        if cur.kind == .String && cur.text.len > 0 {
-          region scratch {
-            wc := canonical_path(cur.text)
-            if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
-              return true
-            }
+      for cur != nil && rcnt < MaxWorkspaceDirCacheRoots {
+        if cur.kind == .String && push_unique_raw_path(raw_seen[..], &raw_cnt, cur.text) {
+          wc := canonical_path(cur.text)
+          if wc.len > 0 && !is_forbidden_system_dir(wc) {
+            roots_tmp[rcnt] = wc
+            rcnt += 1
           }
         }
         cur = cur.next
       }
     }
   }
-
-  // 3. Any known run cwd / worktree_path
   ws_list := list_workspace_summaries_db(eng)
   for w in ws_list {
-    if w.cwd.len > 0 && w.cwd != "." {
-      region scratch {
-        wc := canonical_path(w.cwd)
-        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
-          return true
-        }
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, w.cwd) {
+      wc := canonical_path(w.cwd)
+      if wc.len > 0 && !is_forbidden_system_dir(wc) {
+        roots_tmp[rcnt] = wc
+        rcnt += 1
       }
     }
   }
-  runs := list_runs(eng, 400)
+  runs := list_runs(eng, 200)
   for r in runs {
-    if r.worktree_path.len > 0 {
-      region scratch {
-        wc := canonical_path(r.worktree_path)
-        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
-          return true
-        }
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.worktree_path) {
+      wc := canonical_path(r.worktree_path)
+      if wc.len > 0 && !is_forbidden_system_dir(wc) {
+        roots_tmp[rcnt] = wc
+        rcnt += 1
       }
     }
-    if r.cwd.len > 0 && r.cwd != "." {
-      region scratch {
-        wc := canonical_path(r.cwd)
-        if wc.len > 0 && is_path_within_canonical(wc, canon_cand) {
-          return true
-        }
+    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.cwd) {
+      wc := canonical_path(r.cwd)
+      if wc.len > 0 && !is_forbidden_system_dir(wc) {
+        roots_tmp[rcnt] = wc
+        rcnt += 1
       }
     }
   }
-  return false
+
+  matched := false
+  sync.lock(&g_ws_cache.lock)
+  g_ws_cache.count = 0
+  for i in 0..rcnt {
+    wc := roots_tmp[i]
+    if is_path_within_canonical(wc, canon_cand) {
+      matched = true
+    }
+    if g_ws_cache.count < MaxWorkspaceDirCacheRoots && wc.len <= 512 {
+      dup := false
+      for j in 0..g_ws_cache.count {
+        if strings.from_bytes(g_ws_cache.roots[j][..g_ws_cache.lens[j]]) == wc {
+          dup = true
+          break
+        }
+      }
+      if !dup {
+        idx := g_ws_cache.count
+        for k in 0..wc.len { g_ws_cache.roots[idx][k] = wc[k] }
+        g_ws_cache.lens[idx] = wc.len
+        g_ws_cache.count += 1
+      }
+    }
+  }
+  g_ws_cache.updated_ms = now
+  sync.unlock(&g_ws_cache.lock)
+  return matched
 }
 
 fn is_ignored_name(name: str) bool {
@@ -264,11 +484,13 @@ fn list_project_files(root: str) []FileTreeEntry in region {
 }
 
 fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in region {
-  if !is_safe_rel_path(rel_path) { fail .InvalidInput }
+  if !is_safe_rel_path(rel_path) || is_sensitive_rel_path(rel_path) { fail .InvalidInput }
   base := root
   if base.len == 0 { base = "." }
   full := strings.format("{}/{}", base, rel_path)
   if !is_path_within(base, full) { fail .InvalidInput }
+  canon_full := canonical_path(full)
+  if is_sensitive_canon_path(canon_full) { fail .InvalidInput }
   raw := try read_text_capped(full, 512 * KiB)
   // Detect binary files cleanly (NUL byte in first 512 bytes).
   check_len := raw.len
@@ -296,14 +518,23 @@ fn write_project_file(
   rel_path: str,
   content: str,
 ) FileWriteResponse in region {
-  if !is_safe_rel_path(rel_path) {
-    return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid relative file path" }
+  if !is_safe_rel_path(rel_path) || is_sensitive_rel_path(rel_path) {
+    return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid or protected relative file path" }
   }
   base := root
   if base.len == 0 { base = "." }
   full := strings.format("{}/{}", base, rel_path)
   if !is_path_within(base, full) {
     return FileWriteResponse{ ok: false, path: rel_path, error: "Path resolves outside workspace root" }
+  }
+  canon_parent := canonical_parent_path(full)
+  if is_sensitive_canon_path(canon_parent) {
+    return FileWriteResponse{ ok: false, path: rel_path, error: "Refusing to write to protected path" }
+  }
+  // Reject writing directly through an existing symlink
+  linfo := fs.link_metadata(full) catch fs.Metadata{}
+  if fs.is_symbolic_link(linfo) {
+    return FileWriteResponse{ ok: false, path: rel_path, error: "Refusing to write through symbolic link" }
   }
   fs.write_text(full, content) catch err {
     return FileWriteResponse{
@@ -600,13 +831,257 @@ fn list_github_prs(cwd: str) PrListResponse in region {
   return PrListResponse{ available: true, prs: items }
 }
 
+fn is_safe_pr_target(raw: str) bool {
+  t := strings.trim(raw)
+  if t.len == 0 || t.len > 256 || t[0] == '-' || strings.contains(t, "..") { return false }
+  if is_digits_only(t) { return t.len <= 10 }
+  if !strings.starts_with(t, "https://github.com/") || !strings.contains(t, "/pull/") {
+    return false
+  }
+  for i in 0..t.len {
+    ch := t[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
+}
+
+fn is_safe_git_ref_arg(raw: str) bool {
+  r := strings.trim(raw)
+  if r.len == 0 || r.len > 256 || r[0] == '-' { return false }
+  for i in 0..r.len {
+    ch := r[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
+}
+
+fn is_safe_github_repo_slug(repo: str) bool {
+  if repo.len < 3 || repo.len > 140 { return false }
+  slash_count: usize = 0
+  slash_idx: usize = 0
+  for i in 0..repo.len {
+    ch := repo[i]
+    if ch == '/' {
+      slash_count += 1
+      slash_idx = i
+      continue
+    }
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '.' || ch == '_' || ch == '-'
+    if !ok { return false }
+  }
+  return slash_count == 1 && slash_idx > 0 && slash_idx + 1 < repo.len && !strings.contains(repo, "..")
+}
+
+fn is_obfuscated_ip_host(host: str) bool {
+  if host.len == 0 { return false }
+  if is_digits_only(host) { return true }
+  if strings.starts_with(host, "0x") || strings.starts_with(host, "0.") ||
+    strings.starts_with(host, "0177.") || strings.starts_with(host, "0251.")
+  {
+    return true
+  }
+  // Inspect dotted numeric hosts for octal/hex octets (e.g. 0177.0.0.1, 127.0.0.01, 0x7f.1) or short IPv4 (e.g. 127.1)
+  parts: usize = 0
+  all_num_or_hex := true
+  has_obfuscated_octet := false
+  pos: usize = 0
+  for pos < host.len {
+    dot := strings.find_byte(host[pos..], '.') catch (host.len - pos)
+    seg := host[pos..pos + dot]
+    if seg.len == 0 {
+      all_num_or_hex = false
+      break
+    }
+    parts += 1
+    if strings.starts_with(seg, "0x") {
+      if seg.len <= 2 {
+        all_num_or_hex = false
+        break
+      }
+      for j in 2..seg.len {
+        c := seg[j]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+          all_num_or_hex = false
+          break
+        }
+      }
+      if !all_num_or_hex { break }
+      has_obfuscated_octet = true
+    } else {
+      for j in 0..seg.len {
+        c := seg[j]
+        if c < '0' || c > '9' {
+          all_num_or_hex = false
+          break
+        }
+      }
+      if !all_num_or_hex { break }
+      if seg.len > 1 && seg[0] == '0' {
+        has_obfuscated_octet = true
+      }
+    }
+    if pos + dot >= host.len { break }
+    pos += dot + 1
+  }
+  if all_num_or_hex && parts > 0 {
+    if has_obfuscated_octet || parts < 4 {
+      return true
+    }
+  }
+  return false
+}
+
+fn is_ipv6_mapped_or_special_host(host: str) bool {
+  if !strings.contains(host, ":") { return false }
+  if host == "::" || host == "::1" { return true }
+  if strings.starts_with(host, "fe80:") || host == "fd00:ec2::254" { return true }
+  // Block all IPv4-mapped IPv6 addresses (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6 literals
+  if strings.contains(host, ":ffff:") || strings.starts_with(host, "::ffff:") || strings.contains(host, ".") {
+    return true
+  }
+  // Block expanded IPv6 loopback/unspecified (e.g. 0:0:0:0:0:0:0:1, 0000::1, ::0:1, ::0)
+  only_zero_colon := true
+  ends_one := false
+  last_colon: usize = 0
+  for i in 0..host.len {
+    c := host[i]
+    if c == ':' { last_colon = i }
+    else if c != '0' { only_zero_colon = false }
+  }
+  if only_zero_colon { return true }
+  if last_colon + 1 < host.len {
+    prefix_zero := true
+    for i in 0..last_colon {
+      c := host[i]
+      if c != '0' && c != ':' {
+        prefix_zero = false
+        break
+      }
+    }
+    if prefix_zero {
+      tail := host[(last_colon + 1)..]
+      // tail is "1", "01", "001", "0001"
+      tail_is_one := tail.len > 0 && tail[tail.len - 1] == '1'
+      for j in 0..(tail.len - 1) {
+        if tail[j] != '0' { tail_is_one = false }
+      }
+      if tail_is_one { ends_one = true }
+    }
+  }
+  if ends_one { return true }
+  return false
+}
+
+fn is_safe_external_tracker_url(raw_url: str) bool in region {
+  u := strings.trim(raw_url)
+  if !is_safe_http_url(u) { return false }
+  low := strings.ascii_lower(u)
+  scheme_end := strings.find(low, "://") catch { return false }
+  rest := low[(scheme_end + 3)..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 || strings.contains(auth, "@") { return false }
+  host := auth
+  if auth[0] == '[' {
+    rb := strings.find_byte(auth, ']') catch { return false }
+    host = auth[1..rb]
+  } else {
+    cidx := strings.find_byte(auth, ':') catch auth.len
+    host = auth[..cidx]
+  }
+  for host.len > 0 && host[host.len - 1] == '.' {
+    host = host[..(host.len - 1)]
+  }
+  if host.len == 0 { return false }
+  if host == "localhost" || strings.ends_with(host, ".localhost") ||
+    host == "0.0.0.0" || host == "0" || host == "::1" || host == "::" ||
+    strings.starts_with(host, "127.") ||
+    strings.starts_with(host, "169.254.") ||
+    strings.contains(host, "169.254.") ||
+    host == "100.100.100.200" ||
+    host == "metadata.google.internal" ||
+    strings.ends_with(host, ".metadata.google.internal") ||
+    host == "metadata.goog" ||
+    strings.ends_with(host, ".metadata.goog") ||
+    is_obfuscated_ip_host(host) ||
+    is_ipv6_mapped_or_special_host(host)
+  {
+    return false
+  }
+  return true
+}
+
+fn curl_escape_cfg_val(v: str) str in region {
+  b := strings.make_builder(v.len + 16)
+  for i in 0..v.len {
+    ch := v[i]
+    if ch == '\r' || ch == '\n' || ch == 0 { continue }
+    if ch == '\\' || ch == '"' {
+      strings.push_byte(&b, '\\')
+    }
+    strings.push_byte(&b, ch)
+  }
+  return strings.text(&b)
+}
+
+fn write_private_curl_cfg(cfg_text: str) str in region {
+  _ = fs.make_directory_all(".duet") catch {}
+  _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
+    _ = fs.make_directory_all(".duet/tmp") catch {}
+  }
+  path := strings.format(".duet/tmp/curl-{}.cfg", generate_random_hex(12))
+  if !write_private_text(path, cfg_text) { return "" }
+  return path
+}
+
+fn spawn_detached_no_zombie(exe: str, argv: []str) !io.IoErr {
+  region {
+    sh_bin := process.find_executable("sh") catch "/bin/sh"
+    if sh_bin.len == 0 { sh_bin = "/bin/sh" }
+    env := inherit_environment()
+    // Double-fork via `sh -c 'exec "$@" </dev/null >/dev/null 2>&1 &' -- <exe> <args...>`
+    // so the immediate child exits immediately, gets reaped cleanly, and leaves zero zombies.
+    sh_argv := #alloc([]str, argv.len + 4)
+    sh_argv[0] = sh_bin
+    sh_argv[1] = "-c"
+    sh_argv[2] = `exec "$@" </dev/null >/dev/null 2>&1 &`
+    sh_argv[3] = "--"
+    sh_argv[4] = exe
+    for i in 1..argv.len {
+      sh_argv[4 + i] = argv[i]
+    }
+    child := try process.spawn(
+      sh_bin,
+      sh_argv[..(argv.len + 4)],
+      process.Options{
+        environment: env,
+        group: true,
+      },
+    )
+    _ = process.wait(child, false) catch process.Exit{}
+    process.close(child)
+  }
+}
+
 fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
+  if !is_safe_pr_target(number) {
+    return PrDetailResponse{ error: "Invalid PR number or URL" }
+  }
   gh_b := process.find_executable("gh") catch ""
   if gh_b.len == 0 { return PrDetailResponse{ error: "`gh` CLI not found on PATH" } }
-  view_argv: [5]str = [gh_b, "pr", "view", number, "--json"]
-  _ = view_argv
   view_argv6: [6]str = [
     gh_b,
     "pr",
@@ -690,15 +1165,28 @@ fn skill_already_present(items: []SkillInfo, count: usize, name: str) bool {
 fn scan_skills_dir(
   base_dir: str,
   source_label: str,
+  restrict_to_base: bool,
   out: []SkillInfo,
   count: *usize,
 ) in region {
   entries := fs.list(base_dir) catch { return }
+  canon_base := if restrict_to_base { canonical_path(base_dir) } else { "" }
+  if restrict_to_base && canon_base.len == 0 { return }
   for entry in entries {
     if count.* >= out.len { return }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
     skill_md := strings.format("{}/{}/SKILL.md", base_dir, entry.name)
     if !fs.exists(skill_md) { continue }
+    path_ok := false
+    region scratch {
+      canon_md := canonical_path(skill_md)
+      if canon_md.len > 0 && !is_forbidden_system_dir(canon_md) &&
+        (!restrict_to_base || is_path_within_canonical(canon_base, canon_md))
+      {
+        path_ok = true
+      }
+    }
+    if !path_ok { continue }
     raw := read_text_capped(skill_md, 128 * KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, entry.name)
     if skill_already_present(out, count.*, parsed.name) { continue }
@@ -718,17 +1206,17 @@ fn list_skills(cwd: str) []SkillInfo in region {
   buf := #alloc([]SkillInfo, 200)
   count: usize = 0
 
-  // Project-local skills first (highest precedence).
-  scan_skills_dir(strings.format("{}/.agents/skills", dir), "project", buf, &count)
-  scan_skills_dir(strings.format("{}/.claude/skills", dir), "project", buf, &count)
-  scan_skills_dir(strings.format("{}/skills", dir), "project", buf, &count)
+  // Project-local skills first (highest precedence, confined inside project skill dir).
+  scan_skills_dir(strings.format("{}/.agents/skills", dir), "project", true, buf, &count)
+  scan_skills_dir(strings.format("{}/.claude/skills", dir), "project", true, buf, &count)
+  scan_skills_dir(strings.format("{}/skills", dir), "project", true, buf, &count)
 
   // User-global skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills).
   home := process.environment_or("HOME", "")
   if home.len > 0 {
-    scan_skills_dir(strings.format("{}/.agents/skills", home), "user", buf, &count)
-    scan_skills_dir(strings.format("{}/.claude/skills", home), "claude", buf, &count)
-    scan_skills_dir(strings.format("{}/.codex/skills", home), "codex", buf, &count)
+    scan_skills_dir(strings.format("{}/.agents/skills", home), "user", false, buf, &count)
+    scan_skills_dir(strings.format("{}/.claude/skills", home), "claude", false, buf, &count)
+    scan_skills_dir(strings.format("{}/.codex/skills", home), "codex", false, buf, &count)
   }
   return buf[..count]
 }
@@ -783,10 +1271,13 @@ fn first_meaningful_line(raw: str) str {
 fn scan_commands_dir(
   base_dir: str,
   source_label: str,
+  restrict_to_base: bool,
   out: []CommandInfo,
   count: *usize,
 ) in region {
   entries := fs.list(base_dir) catch { return }
+  canon_base := if restrict_to_base { canonical_path(base_dir) } else { "" }
+  if restrict_to_base && canon_base.len == 0 { return }
   for entry in entries {
     if count.* >= out.len { return }
     if entry.name.len == 0 || entry.name[0] == '.' { continue }
@@ -794,6 +1285,16 @@ fn scan_commands_dir(
     stem := entry.name[..entry.name.len - 3]
     if stem.len == 0 { continue }
     full := strings.format("{}/{}", base_dir, entry.name)
+    path_ok := false
+    region scratch {
+      canon_full := canonical_path(full)
+      if canon_full.len > 0 && !is_forbidden_system_dir(canon_full) &&
+        (!restrict_to_base || is_path_within_canonical(canon_base, canon_full))
+      {
+        path_ok = true
+      }
+    }
+    if !path_ok { continue }
     raw := read_text_capped(full, 128 * KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, stem)
     desc := parsed.description
@@ -815,14 +1316,14 @@ fn list_custom_commands(cwd: str) []CommandInfo in region {
   buf := #alloc([]CommandInfo, 200)
   count: usize = 0
 
-  scan_commands_dir(strings.format("{}/.agents/commands", dir), "project", buf, &count)
-  scan_commands_dir(strings.format("{}/.claude/commands", dir), "project", buf, &count)
-  scan_commands_dir(strings.format("{}/commands", dir), "project", buf, &count)
+  scan_commands_dir(strings.format("{}/.agents/commands", dir), "project", true, buf, &count)
+  scan_commands_dir(strings.format("{}/.claude/commands", dir), "project", true, buf, &count)
+  scan_commands_dir(strings.format("{}/commands", dir), "project", true, buf, &count)
 
   home := process.environment_or("HOME", "")
   if home.len > 0 {
-    scan_commands_dir(strings.format("{}/.agents/commands", home), "user", buf, &count)
-    scan_commands_dir(strings.format("{}/.claude/commands", home), "claude", buf, &count)
+    scan_commands_dir(strings.format("{}/.agents/commands", home), "user", false, buf, &count)
+    scan_commands_dir(strings.format("{}/.claude/commands", home), "claude", false, buf, &count)
   }
   return buf[..count]
 }
@@ -887,6 +1388,9 @@ fn copy_worktree_env_files(repo_root: str, wt_path: str) {
 }
 
 fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo in region {
+  if !is_safe_relay_id(run_id, 128) {
+    return WorktreeInfo{ ok: false, error: "Invalid run_id for worktree" }
+  }
   dir := repo_dir
   if dir.len == 0 { dir = "." }
   git_b := process.find_executable("git") catch ""
@@ -923,13 +1427,16 @@ fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
   bref := strings.trim(base_ref)
   cap := CmdCaptured{}
   if bref.len > 0 {
-    argv7: [7]str = [git_b, "worktree", "add", "-b", branch, wt_path, bref]
-    cap = run_lab_cmd(git_b, argv7[..], repo_root) catch err {
+    if !is_safe_git_ref_arg(bref) {
+      return WorktreeInfo{ ok: false, error: "Invalid base git ref" }
+    }
+    argv8: [8]str = [git_b, "worktree", "add", "-b", branch, "--", wt_path, bref]
+    cap = run_lab_cmd(git_b, argv8[..], repo_root) catch err {
       return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
     }
   } else {
-    argv6: [6]str = [git_b, "worktree", "add", "-b", branch, wt_path]
-    cap = run_lab_cmd(git_b, argv6[..], repo_root) catch err {
+    argv7: [7]str = [git_b, "worktree", "add", "-b", branch, "--", wt_path]
+    cap = run_lab_cmd(git_b, argv7[..], repo_root) catch err {
       return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
     }
   }
@@ -1042,31 +1549,36 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   if api_key.len > 0 {
     curl_bin := process.find_executable("curl") catch ""
     if curl_bin.len > 0 {
-      auth_hdr := strings.format("Authorization: Bearer {}", api_key)
-      file_arg := strings.format("file=@{}", tmp_path)
-      argv: [11]str = [
-        curl_bin,
-        "-sS",
-        "-X",
-        "POST",
-        "https://api.openai.com/v1/audio/transcriptions",
-        "-H",
-        auth_hdr,
-        "-F",
-        file_arg,
-        "-F",
-        "model=whisper-1",
-      ]
-      cap := run_lab_cmd(curl_bin, argv[..], ".") catch { break CmdCaptured{} }
-      if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-        parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch {
-          break OpenAiWhisperJson{}
-        }
-        if strings.trim(parsed.text).len > 0 {
-          return VoiceTranscribeResponse{
-            ok: true,
-            text: strings.trim(parsed.text),
-            engine: "openai-whisper",
+      cfg_text := strings.format(
+        "header = \"Authorization: Bearer {}\"\n",
+        curl_escape_cfg_val(api_key),
+      )
+      cfg_path := write_private_curl_cfg(cfg_text)
+      if cfg_path.len > 0 {
+        defer fs.remove(cfg_path) catch {}
+        file_arg := strings.format("file=@{}", tmp_path)
+        argv15: [15]str = [
+          curl_bin,
+          "-sS",
+          "-g",
+          "--proto", "=https",
+          "-K", cfg_path,
+          "-X", "POST",
+          "-F", file_arg,
+          "-F", "model=whisper-1",
+          "--", "https://api.openai.com/v1/audio/transcriptions",
+        ]
+        cap := run_lab_cmd(curl_bin, argv15[..], ".") catch { break CmdCaptured{} }
+        if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
+          parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch {
+            break OpenAiWhisperJson{}
+          }
+          if strings.trim(parsed.text).len > 0 {
+            return VoiceTranscribeResponse{
+              ok: true,
+              text: strings.trim(parsed.text),
+              engine: "openai-whisper",
+            }
           }
         }
       }
@@ -1182,37 +1694,12 @@ fn open_file_in_editor(rel_or_abs: str) OpenConfigResponse in region out {
   }
 
   argv: [2]str = [chosen_exe, target]
-  dev_null := fs.open("/dev/null") catch {
-    break fs.File{}
-  }
-  redir := process.Redirect{}
-  if fs.is_open(&dev_null) {
-    redir = process.redirect(dev_null.descriptor)
-  }
-  defer {
-    if fs.is_open(&dev_null) { fs.close(&dev_null) }
-  }
-  region {
-    env := inherit_environment()
-    _ = process.spawn(
-      chosen_exe,
-      argv[..],
-      process.Options{
-        input: redir,
-        output: redir,
-        error: redir,
-        environment: env,
-        group: true,
-      },
-    ) catch err {
-      in out {
-        return OpenConfigResponse{
-          ok: false,
-          editor: chosen_name,
-          path: target,
-          error: strings.format("failed launching {}: {}", chosen_name, err),
-        }
-      }
+  spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
+    return OpenConfigResponse{
+      ok: false,
+      editor: chosen_name,
+      path: target,
+      error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
   return OpenConfigResponse{
@@ -1249,37 +1736,12 @@ fn open_file_external(rel_or_abs: str) OpenConfigResponse in region out {
     }
   }
   argv: [2]str = [chosen_exe, target]
-  dev_null := fs.open("/dev/null") catch {
-    break fs.File{}
-  }
-  redir := process.Redirect{}
-  if fs.is_open(&dev_null) {
-    redir = process.redirect(dev_null.descriptor)
-  }
-  defer {
-    if fs.is_open(&dev_null) { fs.close(&dev_null) }
-  }
-  region {
-    env := inherit_environment()
-    _ = process.spawn(
-      chosen_exe,
-      argv[..],
-      process.Options{
-        input: redir,
-        output: redir,
-        error: redir,
-        environment: env,
-        group: true,
-      },
-    ) catch err {
-      in out {
-        return OpenConfigResponse{
-          ok: false,
-          editor: chosen_name,
-          path: target,
-          error: strings.format("failed launching {}: {}", chosen_name, err),
-        }
-      }
+  spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
+    return OpenConfigResponse{
+      ok: false,
+      editor: chosen_name,
+      path: target,
+      error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
   return OpenConfigResponse{
@@ -1641,6 +2103,14 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
       output: "No verify/test command detected for this folder.",
     }
   }
+  if is_dangerous_shell_cmd(cmd) {
+    return ProjectVerifyResponse{
+      ok: false,
+      command: cmd,
+      exit_code: 1,
+      output: "Blocked potentially destructive verify command by dangerous command guard.",
+    }
+  }
 
   start_ms := unix_ms()
   bash_found := process.find_executable("bash") catch ""
@@ -1680,6 +2150,9 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
 fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
+  if !is_safe_pr_target(pr_number) {
+    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Invalid PR number or URL" }
+  }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
     return PrChecksResponse{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
@@ -1723,7 +2196,7 @@ fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
     if json.is_array(id_arr) && json.count(id_arr) > 0 {
       first := json.at(id_arr, 0)
       db_id := json.object_get(first, "databaseId")
-      if db_id != nil && db_id.text.len > 0 {
+      if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) {
         lf_argv: [5]str = [gh, "run", "view", db_id.text, "--log-failed"]
         lf_cap := run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
         txt := strings.trim(lf_cap.output)
@@ -1792,7 +2265,7 @@ fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in regio
   }
   first := json.at(arr, 0)
   db_id := json.object_get(first, "databaseId")
-  if db_id == nil || db_id.text.len == 0 {
+  if db_id == nil || db_id.text.len == 0 || !is_digits_only(db_id.text) {
     return PrRerunResponse{ ok: false, error: "Could not resolve failed workflow run ID" }
   }
   rr_argv: [5]str = [gh, "run", "rerun", db_id.text, "--failed"]
@@ -1837,37 +2310,12 @@ fn open_url_external(raw_url: str) OpenUrlResponse in region out {
     }
   }
   argv: [2]str = [chosen_exe, target]
-  dev_null := fs.open("/dev/null") catch {
-    break fs.File{}
-  }
-  redir := process.Redirect{}
-  if fs.is_open(&dev_null) {
-    redir = process.redirect(dev_null.descriptor)
-  }
-  defer {
-    if fs.is_open(&dev_null) { fs.close(&dev_null) }
-  }
-  region {
-    env := inherit_environment()
-    _ = process.spawn(
-      chosen_exe,
-      argv[..],
-      process.Options{
-        input: redir,
-        output: redir,
-        error: redir,
-        environment: env,
-        group: true,
-      },
-    ) catch err {
-      in out {
-        return OpenUrlResponse{
-          ok: false,
-          opener: chosen_name,
-          url: target,
-          error: strings.format("failed launching {}: {}", chosen_name, err),
-        }
-      }
+  spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
+    return OpenUrlResponse{
+      ok: false,
+      opener: chosen_name,
+      url: target,
+      error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
   return OpenUrlResponse{
@@ -1939,8 +2387,8 @@ fn inspect_github_pr(
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(raw_target)
-  if target.len == 0 {
-    return PrInspectResponse{ ok: false, checks: empty_checks, error: "PR number or URL is required" }
+  if !is_safe_pr_target(target) {
+    return PrInspectResponse{ ok: false, checks: empty_checks, error: "Valid PR number or GitHub PR URL is required" }
   }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
@@ -2033,13 +2481,13 @@ fn inspect_github_pr(
   if include_logs && fail_cnt > 0 {
     run_id := first_failed_run_id
     if run_id.len == 0 {
-      if repo.len > 0 {
+      if repo.len > 0 && is_safe_github_repo_slug(repo) {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
         id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
         id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
-          if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+          if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
         }
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
@@ -2047,13 +2495,13 @@ fn inspect_github_pr(
         id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
-          if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+          if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
         }
       }
     }
-    if run_id.len > 0 {
+    if run_id.len > 0 && is_digits_only(run_id) {
       lf_cap := CmdCaptured{}
-      if repo.len > 0 {
+      if repo.len > 0 && is_safe_github_repo_slug(repo) {
         lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
         lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
       } else {
@@ -2122,7 +2570,7 @@ fn merge_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
+  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   flag := "--squash"
@@ -2165,7 +2613,7 @@ fn ready_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
+  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   argv: [4]str = [gh, "pr", "ready", target]
@@ -2185,7 +2633,7 @@ fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionRespons
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if target.len == 0 { return PrActionResponse{ ok: false, error: "PR URL or number is required" } }
+  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
   info := inspect_github_pr(cwd, target, false, false)
@@ -2200,13 +2648,13 @@ fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionRespons
     }
   }
   if run_id.len == 0 {
-    if info.repo.len > 0 {
+    if info.repo.len > 0 && is_safe_github_repo_slug(info.repo) {
       j_argv: [9]str = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
       j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch { break CmdCaptured{} }
       arr := json.parse(strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
-        if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+        if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
       }
     } else {
       j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
@@ -2214,15 +2662,15 @@ fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionRespons
       arr := json.parse(strings.trim(j_cap.output)) catch nil
       if json.is_array(arr) && json.count(arr) > 0 {
         db_id := json.object_get(json.at(arr, 0), "databaseId")
-        if db_id != nil && db_id.text.len > 0 { run_id = db_id.text }
+        if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
       }
     }
   }
-  if run_id.len == 0 {
+  if run_id.len == 0 || !is_digits_only(run_id) {
     return PrActionResponse{ ok: false, error: "No failed GitHub Actions run found to rerun" }
   }
   rr_cap := CmdCaptured{}
-  if info.repo.len > 0 {
+  if info.repo.len > 0 && is_safe_github_repo_slug(info.repo) {
     rr_argv: [7]str = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
     rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
       return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
@@ -2425,32 +2873,29 @@ fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region 
     if i == raw_repos.len || raw_repos[i] == ',' || raw_repos[i] == '\n' {
       repo := strings.trim(raw_repos[start..i])
       start = i + 1
-      if repo.len == 0 || !strings.contains(repo, "/") || total >= 20 { continue }
+      if !is_safe_github_repo_slug(repo) || total >= 20 { continue }
       region scratch {
         url := strings.format("https://api.github.com/repos/{}/issues?state=open&per_page=8", repo)
         tok := strings.trim(token)
         cap := CmdCaptured{}
         if tok.len > 0 {
-          auth_h := strings.format("Authorization: Bearer {}", tok)
-          argv: [10]str = [
-            curl, "-sS", "--max-time", "8",
-            "-H", "Accept: application/vnd.github+json",
-            "-H", auth_h,
-            "-H", "User-Agent: duet",
-          ]
-          argv11: [11]str = [
-            argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
-            argv[6], argv[7], argv[8], argv[9], url,
-          ]
-          cap = run_lab_cmd(curl, argv11[..], ".") catch { break CmdCaptured{} }
+          cfg_path := write_private_curl_cfg(strings.format(
+            "header = \"Accept: application/vnd.github+json\"\nheader = \"Authorization: Bearer {}\"\nheader = \"User-Agent: duet\"\n",
+            curl_escape_cfg_val(tok),
+          ))
+          if cfg_path.len > 0 {
+            defer fs.remove(cfg_path) catch {}
+            argv_c: [11]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-K", cfg_path, "--", url]
+            cap = run_lab_cmd(curl, argv_c[..], ".") catch { break CmdCaptured{} }
+          }
         } else {
-          argv9: [9]str = [
-            curl, "-sS", "--max-time", "8",
+          argv13: [13]str = [
+            curl, "-sS", "-g", "--max-time", "8", "--proto", "=https",
             "-H", "Accept: application/vnd.github+json",
             "-H", "User-Agent: duet",
-            url,
+            "--", url,
           ]
-          cap = run_lab_cmd(curl, argv9[..], ".") catch { break CmdCaptured{} }
+          cap = run_lab_cmd(curl, argv13[..], ".") catch { break CmdCaptured{} }
         }
         if cap.exit.code != 0 || cap.output.len == 0 { continue }
         items := parse_github_rest_issues_json(cap.output, repo)
@@ -2539,13 +2984,17 @@ fn list_linear_issues(api_key: str, team_key: str) []IssueSummary in region {
   } else {
     gql = `{"query":"query { issues(first: 12, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier number title url updatedAt state { name } team { key } assignee { name } labels { nodes { name } } } } }"}`
   }
-  auth_h := strings.format("Authorization: {}", key)
-  argv: [13]str = [
-    curl, "-sS", "--max-time", "8", "-X", "POST",
-    "-H", "Content-Type: application/json",
-    "-H", auth_h,
+  cfg_path := write_private_curl_cfg(strings.format(
+    "header = \"Content-Type: application/json\"\nheader = \"Authorization: {}\"\n",
+    curl_escape_cfg_val(key),
+  ))
+  if cfg_path.len == 0 { return empty_items }
+  defer fs.remove(cfg_path) catch {}
+  argv: [15]str = [
+    curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-X", "POST",
+    "-K", cfg_path,
     "-d", gql,
-    "https://api.linear.app/graphql",
+    "--", "https://api.linear.app/graphql",
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
@@ -2602,11 +3051,17 @@ fn list_gitlab_issues(raw_url: str, token: str) []IssueSummary in region {
   if tok.len == 0 { return empty_items }
   base := trim_trailing_slash(strings.trim(raw_url))
   if base.len == 0 { base = "https://gitlab.com" }
+  if !is_safe_external_tracker_url(base) { return empty_items }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format("{}/api/v4/issues?state=opened&per_page=12", base)
-  hdr := strings.format("PRIVATE-TOKEN: {}", tok)
-  argv: [7]str = [curl, "-sS", "--max-time", "8", "-H", hdr, url]
+  cfg_path := write_private_curl_cfg(strings.format(
+    "header = \"PRIVATE-TOKEN: {}\"\n",
+    curl_escape_cfg_val(tok),
+  ))
+  if cfg_path.len == 0 { return empty_items }
+  defer fs.remove(cfg_path) catch {}
+  argv: [11]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-K", cfg_path, "--", url]
   cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
   return parse_gitlab_issues_json(cap.output)
@@ -2667,17 +3122,22 @@ fn list_jira_issues(raw_url: str, email: str, token: str) []IssueSummary in regi
   base := trim_trailing_slash(strings.trim(raw_url))
   em := strings.trim(email)
   tok := strings.trim(token)
-  if base.len == 0 || em.len == 0 || tok.len == 0 { return empty_items }
+  if base.len == 0 || em.len == 0 || tok.len == 0 || !is_safe_external_tracker_url(base) { return empty_items }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format("{}/rest/api/3/search/jql", base)
   cred := strings.format("{}:{}", em, tok)
+  cfg_path := write_private_curl_cfg(strings.format(
+    "user = \"{}\"\nheader = \"Content-Type: application/json\"\n",
+    curl_escape_cfg_val(cred),
+  ))
+  if cfg_path.len == 0 { return empty_items }
+  defer fs.remove(cfg_path) catch {}
   body := `{"jql":"statusCategory != Done ORDER BY updated DESC","maxResults":12,"fields":["summary","status","assignee","labels","project","updated"]}`
-  argv: [13]str = [
-    curl, "-sS", "--max-time", "8", "-X", "POST",
-    "-u", cred,
-    "-H", "Content-Type: application/json",
-    "-d", body, url,
+  argv: [15]str = [
+    curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-X", "POST",
+    "-K", cfg_path,
+    "-d", body, "--", url,
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
@@ -2817,8 +3277,11 @@ fn apply_worktree_to_base(
     }
   }
 
+  if !is_safe_git_ref_arg(target_ref) {
+    return WorktreeMergeResult{ ok: false, error: "Invalid worktree commit/branch ref" }
+  }
   // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
-  m_argv: [4]str = [git, "merge", "--no-edit", target_ref]
+  m_argv: [5]str = [git, "merge", "--no-edit", "--", target_ref]
   m_cap := run_lab_cmd(git, m_argv[..], base) catch err {
     return WorktreeMergeResult{ ok: false, error: strings.format("git merge failed: {}", err) }
   }
@@ -2867,6 +3330,7 @@ fn apply_worktree_to_base(
 fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
+  canon_cwd := canonical_path(cwd)
   specs: [3][3]str = [
     ["agents", "AGENTS.md", "AGENTS.md"],
     ["claude", "CLAUDE.md", "CLAUDE.md"],
@@ -2878,10 +3342,14 @@ fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
     body: str = ""
     region scratch {
       full := strings.format("{}/{}", cwd, sp[2])
-      ex = fs.exists(full)
-      if ex {
-        in out_reg {
-          body = read_text_capped(full, 256 * KiB) catch ""
+      linfo := fs.link_metadata(full) catch fs.Metadata{}
+      if !fs.is_symbolic_link(linfo) && fs.exists(full) && canon_cwd.len > 0 {
+        canon_full := canonical_path(full)
+        if canon_full.len > 0 && is_path_within_canonical(canon_cwd, canon_full) {
+          ex = true
+          in out_reg {
+            body = read_text_capped(full, 256 * KiB) catch ""
+          }
         }
       }
     }
@@ -2899,12 +3367,22 @@ fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
 fn save_knowledge_doc(raw_dir: str, rel_path: str, content: str) bool in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
+  canon_cwd := canonical_path(cwd)
+  if canon_cwd.len == 0 { return false }
   p := strings.trim(rel_path)
   if p != "AGENTS.md" && p != "CLAUDE.md" && p != ".duet/instructions.md" { return false }
   if p == ".duet/instructions.md" {
-    fs.make_directory_all(strings.format("{}/.duet", cwd)) catch {}
+    duet_dir := strings.format("{}/.duet", cwd)
+    dinfo := fs.link_metadata(duet_dir) catch fs.Metadata{}
+    if fs.is_symbolic_link(dinfo) { return false }
+    fs.make_directory_all(duet_dir) catch {}
+    canon_duet := canonical_path(duet_dir)
+    if canon_duet.len == 0 || !is_path_within_canonical(canon_cwd, canon_duet) { return false }
   }
   full := strings.format("{}/{}", cwd, p)
+  if !is_path_within(cwd, full) { return false }
+  linfo := fs.link_metadata(full) catch fs.Metadata{}
+  if fs.is_symbolic_link(linfo) { return false }
   fs.write_text(full, content) catch { return false }
   return true
 }

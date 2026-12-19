@@ -244,7 +244,11 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
             <button
               type="button"
               class="mini-btn"
-              disabled={(!props.quickLaunchPrompt.trim() && props.quickLaunchTags.length === 0) || props.quickLaunchSending}
+              disabled={
+                (!props.quickLaunchPrompt.trim() && props.quickLaunchTags.length === 0) ||
+                props.quickLaunchSending ||
+                (props.quickCompareMode && props.quickCompareKeys.length < 2)
+              }
               title="Spin up and keep bar open for another"
               onClick={() => props.onSubmit(true)}
             >

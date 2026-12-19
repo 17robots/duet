@@ -2,6 +2,7 @@ import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconGitPr } from "./icons";
 import type { PrInspectResponse } from "./types";
+import { safeHttpUrl } from "./urlSafety";
 
 export interface PrReference {
   url: string;
@@ -83,17 +84,17 @@ export function extractPrReferences(text: string): PrReference[] {
 }
 
 export function openInExternalBrowser(url: string) {
-  const target = (url || "").trim();
-  if (!target) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) return;
   void api
-    .openExternalUrl(target)
+    .openExternalUrl(safe)
     .then((res) => {
       if (!res?.ok) {
-        window.open(target, "_blank", "noopener,noreferrer");
+        window.open(safe, "_blank", "noopener,noreferrer");
       }
     })
     .catch(() => {
-      window.open(target, "_blank", "noopener,noreferrer");
+      window.open(safe, "_blank", "noopener,noreferrer");
     });
 }
 
@@ -108,6 +109,19 @@ const prInFlight = new Map<string, Promise<PrInspectResponse | null>>();
 const [prCacheTick, setPrCacheTick] = createSignal(0);
 
 const PR_CACHE_TTL_MS = 45_000;
+const PR_CACHE_MAX_ENTRIES = 128;
+
+function setPrCacheEntry(key: string, entry: PrCacheEntry) {
+  if (prCache.has(key)) {
+    prCache.delete(key);
+  }
+  prCache.set(key, entry);
+  while (prCache.size > PR_CACHE_MAX_ENTRIES) {
+    const oldestKey = prCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    prCache.delete(oldestKey);
+  }
+}
 
 export function prCacheKey(ref: Pick<PrReference, "url" | "repo" | "number">): string {
   if (ref.repo && ref.number) return `${ref.repo.toLowerCase()}#${ref.number}`;
@@ -119,8 +133,12 @@ export function getCachedPr(key: string): PrInspectResponse | null {
   return prCache.get(key)?.data ?? null;
 }
 
+export function peekCachedPr(key: string): PrInspectResponse | null {
+  return prCache.get(key)?.data ?? null;
+}
+
 export function primePrCache(key: string, data: PrInspectResponse) {
-  prCache.set(key, { data, fetchedAt: Date.now() });
+  setPrCacheEntry(key, { data, fetchedAt: Date.now() });
   setPrCacheTick((v) => v + 1);
 }
 
@@ -140,6 +158,9 @@ export async function fetchPrInspectCached(
     (!wantDiff || existing.data.diff.length > 0) &&
     (!wantLogs || existing.data.checks_fail === 0 || existing.data.failed_logs.length > 0)
   ) {
+    // Refresh LRU recency on hit
+    prCache.delete(key);
+    prCache.set(key, existing);
     return existing.data;
   }
 
@@ -163,7 +184,7 @@ export async function fetchPrInspectCached(
           diff: res.diff || prev?.diff || "",
           failed_logs: res.failed_logs || (res.checks_fail > 0 ? prev?.failed_logs || "" : ""),
         };
-        prCache.set(key, { data: merged, fetchedAt: Date.now() });
+        setPrCacheEntry(key, { data: merged, fetchedAt: Date.now() });
         setPrCacheTick((v) => v + 1);
         return merged;
       }

@@ -109,50 +109,405 @@ export function clearRunsListCache(): void {
   runsEtagCache = null;
 }
 
+type ApiTargetChangeListener = (target: ApiTarget | null) => void;
+const apiTargetChangeListeners = new Set<ApiTargetChangeListener>();
+
+export function onApiTargetChange(listener: ApiTargetChangeListener): () => void {
+  apiTargetChangeListeners.add(listener);
+  return () => {
+    apiTargetChangeListeners.delete(listener);
+  };
+}
+
 export function setApiTarget(target: ApiTarget | null): void {
   runsEtagCache = null;
   activeApiTarget = target
     ? { ...target, url: target.url.replace(/\/+$/, "") }
     : null;
+  for (const listener of apiTargetChangeListeners) {
+    try {
+      listener(activeApiTarget);
+    } catch {
+      // Ignore subscriber errors on target switch
+    }
+  }
 }
 
 export function getApiTarget(): ApiTarget | null {
   return activeApiTarget;
 }
 
+export function getActiveApiHeaders(): Record<string, string> {
+  return activeApiTarget && activeApiTarget.token
+    ? { Authorization: `Bearer ${activeApiTarget.token}` }
+    : {};
+}
+
 export function resolveStreamUrl(path = "/api/stream"): string {
   if (!activeApiTarget) return path;
-  const sep = path.includes("?") ? "&" : "?";
-  const tok = activeApiTarget.token ? `${sep}token=${encodeURIComponent(activeApiTarget.token)}` : "";
-  return `${activeApiTarget.url}${path}${tok}`;
+  const p = path.startsWith("/") ? path : `/${path}`;
+  return `${activeApiTarget.url}${p}`;
+}
+
+export function isRemoteApiTarget(): boolean {
+  return Boolean(activeApiTarget && activeApiTarget.token);
+}
+
+export function stripAuthTokenFromUrl(rawUrl: string): string {
+  const s = (rawUrl || "").trim();
+  if (!s) return "";
+  if (!/[?&#]token=/i.test(s)) return s;
+  const isRelative = s.startsWith("/") && !/^\/[\\/]/.test(s);
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1";
+    const parsed = new URL(s, base);
+    let changed = false;
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (key.toLowerCase() === "token") {
+        parsed.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    if (parsed.hash && /(?:^|[#&])token=/i.test(parsed.hash)) {
+      const hp = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+      for (const key of Array.from(hp.keys())) {
+        if (key.toLowerCase() === "token") {
+          hp.delete(key);
+          changed = true;
+        }
+      }
+      const nextHash = hp.toString();
+      parsed.hash = nextHash ? `#${nextHash}` : "";
+    }
+    if (!changed) return s;
+    return isRelative
+      ? `${parsed.pathname}${parsed.search}${parsed.hash}`
+      : parsed.toString();
+  } catch {
+    return s
+      .replace(/([?&])token=[^&#]*&?/gi, "$1")
+      .replace(/[?&](?=#|$)/, "");
+  }
 }
 
 export function resolveAssetUrl(rawUrl: string): string {
-  if (!activeApiTarget || !rawUrl || /^https?:\/\//i.test(rawUrl)) return rawUrl;
+  if (!activeApiTarget || !rawUrl || /^(?:https?:|data:|blob:|\/[\\/])/i.test(rawUrl)) return rawUrl;
   const p = rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`;
-  const sep = p.includes("?") ? "&" : "?";
-  const tok = activeApiTarget.token ? `${sep}token=${encodeURIComponent(activeApiTarget.token)}` : "";
-  return `${activeApiTarget.url}${p}${tok}`;
+  return `${activeApiTarget.url}${p}`;
+}
+
+export function needsAuthorizedFetch(rawUrl: string): boolean {
+  const s = (rawUrl || "").trim();
+  if (!s || !activeApiTarget || !activeApiTarget.token) return false;
+  if (/^(?:blob:|data:)/i.test(s) || /^\/[\\/]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s)) {
+    return s.startsWith(`${activeApiTarget.url}/`);
+  }
+  return s.startsWith("/");
+}
+
+export async function fetchAuthenticatedText(
+  rawPath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await fetchAuthorized(rawPath, { signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return await res.text();
+}
+
+export interface EventStreamErrorInfo {
+  managedReconnect: boolean;
+  closed: boolean;
+}
+
+export interface EventStreamHandlers {
+  events?: string[];
+  onOpen?: () => void;
+  onMessage?: (event: string, data: string, id?: string) => void;
+  onError?: (err?: unknown, info?: EventStreamErrorInfo) => void;
+}
+
+export function openEventStream(
+  path: string,
+  handlers: EventStreamHandlers,
+): { close: () => void; managedReconnect: boolean; isClosed: () => boolean } {
+  const fullUrl = resolveStreamUrl(path);
+  const token = activeApiTarget?.token || "";
+
+  // Local / unauthenticated: use native EventSource (no token in URL)
+  if (!token) {
+    const es = new EventSource(fullUrl);
+    const eventNames = handlers.events ?? ["message", "ping", "ready", "duet", "data", "exit"];
+    const listeners: Array<[string, EventListener]> = [];
+    for (const evName of eventNames) {
+      const fn: EventListener = (msg) => {
+        const me = msg as MessageEvent;
+        handlers.onMessage?.(
+          evName,
+          typeof me.data === "string" ? me.data : String(me.data ?? ""),
+          me.lastEventId || undefined,
+        );
+      };
+      es.addEventListener(evName, fn);
+      listeners.push([evName, fn]);
+    }
+    es.onopen = () => handlers.onOpen?.();
+    es.onerror = (err) =>
+      handlers.onError?.(err, {
+        managedReconnect: false,
+        closed: es.readyState === EventSource.CLOSED,
+      });
+    return {
+      close: () => {
+        for (const [evName, fn] of listeners) {
+          es.removeEventListener(evName, fn);
+        }
+        es.onopen = null;
+        es.onerror = null;
+        es.close();
+      },
+      managedReconnect: false,
+      isClosed: () => es.readyState === EventSource.CLOSED,
+    };
+  }
+
+  // Remote authenticated: fetch() + ReadableStream SSE parser with Authorization: Bearer header
+  let closed = false;
+  let ctrl: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryMs = 500;
+  let lastEventId = "";
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    if (reconnectTimer !== null) return;
+    const delay = retryMs;
+    retryMs = Math.min(retryMs * 2, 10_000);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!closed) void connect();
+    }, delay);
+  };
+
+  const connect = async () => {
+    if (closed) return;
+    ctrl = new AbortController();
+    try {
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${token}`,
+      };
+      if (lastEventId) {
+        headers["Last-Event-ID"] = lastEventId;
+      }
+      const res = await fetch(fullUrl, {
+        headers,
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      retryMs = 500;
+      handlers.onOpen?.();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let curEvent = "";
+      let curData: string[] = [];
+      let curId = "";
+
+      const dispatch = () => {
+        if (curData.length === 0) {
+          curEvent = "";
+          curId = "";
+          return;
+        }
+        const evName = curEvent || "message";
+        const payload = curData.join("\n");
+        const evId = curId || undefined;
+        if (curId) lastEventId = curId;
+        curEvent = "";
+        curData = [];
+        curId = "";
+        handlers.onMessage?.(evName, payload, evId);
+      };
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nlIdx = buf.indexOf("\n");
+        while (nlIdx !== -1) {
+          let line = buf.slice(0, nlIdx);
+          buf = buf.slice(nlIdx + 1);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+          if (line === "") {
+            dispatch();
+          } else if (!line.startsWith(":")) {
+            const colon = line.indexOf(":");
+            const field = colon === -1 ? line : line.slice(0, colon);
+            let val = colon === -1 ? "" : line.slice(colon + 1);
+            if (val.startsWith(" ")) val = val.slice(1);
+            if (field === "event") curEvent = val;
+            else if (field === "data") curData.push(val);
+            else if (field === "id" && !val.includes("\0")) curId = val;
+          }
+          nlIdx = buf.indexOf("\n");
+        }
+      }
+      if (!closed) {
+        handlers.onError?.(new Error("SSE stream closed"), {
+          managedReconnect: true,
+          closed: false,
+        });
+        scheduleReconnect();
+      }
+    } catch (err) {
+      if (closed) return;
+      handlers.onError?.(err, {
+        managedReconnect: true,
+        closed: false,
+      });
+      scheduleReconnect();
+    }
+  };
+
+  void connect();
+
+  return {
+    close: () => {
+      closed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (ctrl) {
+        ctrl.abort();
+        ctrl = null;
+      }
+    },
+    managedReconnect: true,
+    isClosed: () => closed,
+  };
+}
+
+export async function fetchAuthorized(rawPath: string, init?: RequestInit): Promise<Response> {
+  if (/^\/[\\/]/.test((rawPath || "").trim())) {
+    throw new Error("Blocked protocol-relative URL");
+  }
+  const url = resolveAssetUrl(rawPath);
+  const headers = new Headers(init?.headers ?? {});
+  const isTargetUrl =
+    Boolean(activeApiTarget && activeApiTarget.token) &&
+    (!/^(?:https?:|data:|blob:|\/[\\/])/i.test(rawPath) ||
+      url.startsWith(`${activeApiTarget!.url}/`));
+  if (isTargetUrl && activeApiTarget?.token) {
+    headers.set("Authorization", `Bearer ${activeApiTarget.token}`);
+  }
+  return fetch(url, { ...init, headers });
+}
+
+export async function fetchAuthorizedBlobUrl(
+  rawPath: string,
+  opts?: { signal?: AbortSignal; forceMimeType?: string },
+): Promise<{ url: string; revoke: () => void; contentType: string }> {
+  const res = await fetchAuthorized(rawPath, { signal: opts?.signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const rawBlob = await res.blob();
+  const contentType = opts?.forceMimeType || rawBlob.type || res.headers.get("content-type") || "";
+  const blob =
+    opts?.forceMimeType && rawBlob.type !== opts.forceMimeType
+      ? new Blob([rawBlob], { type: opts.forceMimeType })
+      : rawBlob;
+  const url = URL.createObjectURL(blob);
+  let revoked = false;
+  const revoke = () => {
+    if (revoked) return;
+    revoked = true;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  };
+  return { url, revoke, contentType };
+}
+
+export async function downloadAuthorizedAsset(rawPath: string, filename: string): Promise<void> {
+  const { url, revoke } = await fetchAuthorizedBlobUrl(rawPath);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "download";
+    a.rel = "noopener noreferrer";
+    a.referrerPolicy = "no-referrer";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    setTimeout(revoke, 10_000);
+  }
+}
+
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      throw new Error(`Invalid JSON response (HTTP ${res.status})`);
+    }
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
 }
 
 async function fetchWithTimeout(
   url: string,
   init: RequestInit | undefined,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Response> {
-  if (timeoutMs <= 0 || init?.signal || typeof AbortController === "undefined") {
-    return fetch(url, init);
+  const callerSignal = signal ?? init?.signal ?? undefined;
+  if (timeoutMs <= 0 || typeof AbortController === "undefined") {
+    return fetch(url, callerSignal ? { ...init, signal: callerSignal } : init);
   }
   const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      ctrl.abort();
+    } else {
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(url, { ...init, signal: ctrl.signal });
   } finally {
     clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
-async function localJsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0): Promise<T> {
+async function localJsonFetch<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 0,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetchWithTimeout(
     url,
     {
@@ -163,21 +518,20 @@ async function localJsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0)
       },
     },
     timeoutMs,
+    signal,
   );
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data as T;
+  return parseJsonResponse<T>(res);
 }
 
-async function jsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0): Promise<T> {
+async function jsonFetch<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 0,
+  signal?: AbortSignal,
+): Promise<T> {
   const fullUrl =
     activeApiTarget && url.startsWith("/") ? `${activeApiTarget.url}${url}` : url;
-  const authHeader: Record<string, string> =
-    activeApiTarget && activeApiTarget.token
-      ? { Authorization: `Bearer ${activeApiTarget.token}` }
-      : {};
+  const authHeader = getActiveApiHeaders();
   const res = await fetchWithTimeout(
     fullUrl,
     {
@@ -189,12 +543,9 @@ async function jsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 0): Pro
       },
     },
     timeoutMs,
+    signal,
   );
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data as T;
+  return parseJsonResponse<T>(res);
 }
 
 type DuetPreloadWindow = Window & {
@@ -278,20 +629,25 @@ export const api = {
     if (activeApiTarget && activeApiTarget.token) {
       headers.Authorization = `Bearer ${activeApiTarget.token}`;
     }
-    if (!force && runsEtagCache && runsEtagCache.targetKey === targetKey && runsEtagCache.etag) {
-      headers["If-None-Match"] = runsEtagCache.etag;
+    const cachedEntry =
+      !force && runsEtagCache && runsEtagCache.targetKey === targetKey ? runsEtagCache : null;
+    const cachedData = cachedEntry ? cachedEntry.data : null;
+    if (cachedEntry && cachedEntry.etag) {
+      headers["If-None-Match"] = cachedEntry.etag;
     }
-    const res = await fetchWithTimeout(fullUrl, { headers }, 15_000);
-    if (!force && res.status === 304 && runsEtagCache && runsEtagCache.targetKey === targetKey) {
-      return runsEtagCache.data;
+    let res = await fetchWithTimeout(fullUrl, { headers }, 15_000);
+    if (res.status === 304) {
+      if (!force && cachedData !== null) {
+        return cachedData;
+      }
+      const retryHeaders = { ...headers };
+      delete retryHeaders["If-None-Match"];
+      res = await fetchWithTimeout(fullUrl, { headers: retryHeaders }, 15_000);
     }
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || `HTTP ${res.status}`);
-    }
+    const list = await parseJsonResponse<RunRecord[]>(res);
     const etag = res.headers.get("ETag") || "";
-    const list = data as RunRecord[];
-    if (etag) {
+    const currentTargetKey = activeApiTarget ? activeApiTarget.url : "";
+    if (etag && currentTargetKey === targetKey) {
       runsEtagCache = { targetKey, etag, data: list };
     }
     return list;
@@ -996,6 +1352,7 @@ export const api = {
     text?: string;
     key?: string;
     capture_after?: boolean;
+    confirmed?: boolean;
   }) =>
     jsonFetch<ComputerActionResponse>("/api/computer/action", {
       method: "POST",
@@ -1008,6 +1365,7 @@ export const api = {
         text: payload.text ?? "",
         key: payload.key ?? "",
         capture_after: payload.capture_after ?? false,
+        confirmed: payload.confirmed ?? false,
       }),
     }),
   computerSafety: (safetyMode: string, halted: boolean) =>
@@ -1281,11 +1639,13 @@ export const api = {
     jsonFetch<{ ok: boolean }>(`/api/guest/shares/${encodeURIComponent(token)}`, { method: "DELETE" }),
   guestState: (token: string) =>
     jsonFetch<{ ok: boolean; revoked?: boolean; error?: string; allow_messages?: boolean; detail?: RunDetailResponse }>(
-      `/api/guest/${encodeURIComponent(token)}/state`,
+      "/api/guest/state",
+      { headers: { "X-Guest-Token": token } },
     ),
   guestMessagePost: (token: string, guest_name: string, text: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/guest/${encodeURIComponent(token)}/message`, {
+    jsonFetch<{ ok: boolean }>("/api/guest/message", {
       method: "POST",
+      headers: { "X-Guest-Token": token },
       body: JSON.stringify({ guest_name, text }),
     }),
   guestMessageDecide: (mid: number, approve: boolean) =>
@@ -1359,7 +1719,15 @@ export const api = {
     }),
   prMutate: (
     number: string,
-    payload: { dir?: string; action: string; value?: string; comment?: string; method?: string; strip_agent_credits?: boolean },
+    payload: {
+      dir?: string;
+      action: string;
+      value?: string;
+      comment?: string;
+      method?: string;
+      strip_agent_credits?: boolean;
+      delete_branch?: boolean;
+    },
   ) =>
     jsonFetch<{ ok: boolean; output?: string; error?: string }>(`/api/prs/${encodeURIComponent(number)}/mutate`, {
       method: "POST",
@@ -1370,6 +1738,7 @@ export const api = {
         comment: payload.comment || "",
         method: payload.method || "squash",
         strip_agent_credits: payload.strip_agent_credits ?? false,
+        delete_branch: payload.delete_branch ?? false,
       }),
     }),
   prLinkThread: (run_id: string, pr_number: string, pr_url = "", repo_dir = ".", title = "") =>

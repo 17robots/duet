@@ -60,16 +60,14 @@ struct CmdCaptured {
   limit_reached: bool,
 }
 
-fn run_lab_cmd_timeout(
+fn run_lab_cmd_with_env(
   exe: str,
   argv: []str,
   cwd: str,
+  env: []str,
   output_limit: usize,
   timeout_secs: i64,
 ) CmdCaptured!io.IoErr in region {
-  // std/process treats an empty `environment` slice as an empty child env,
-  // not "inherit parent env", so always populate it via inherit_environment().
-  env := inherit_environment()
   dev_null_open := false
   dev_null := fs.open("/dev/null") catch { break fs.File{} }
   if fs.is_open(&dev_null) { dev_null_open = true }
@@ -104,6 +102,19 @@ fn run_lab_cmd_timeout(
   }
 }
 
+fn run_lab_cmd_timeout(
+  exe: str,
+  argv: []str,
+  cwd: str,
+  output_limit: usize,
+  timeout_secs: i64,
+) CmdCaptured!io.IoErr in region {
+  // std/process treats an empty `environment` slice as an empty child env,
+  // not "inherit parent env", so always populate it via inherit_environment().
+  env := inherit_environment()
+  return try run_lab_cmd_with_env(exe, argv, cwd, env, output_limit, timeout_secs)
+}
+
 fn run_lab_cmd_limited(
   exe: str,
   argv: []str,
@@ -121,6 +132,113 @@ fn run_lab_cmd(
   return try run_lab_cmd_limited(exe, argv, cwd, 512 * KiB)
 }
 
+fn lab_safe_env(run_dir: str) []str in region {
+  // Strip host secrets/API keys/relay tokens from Code Lab execution environment,
+  // while preserving toolchain home paths so rustc/rustup/go work despite HOME=run_dir.
+  path_v := process.environment_or("PATH", "/usr/local/bin:/usr/bin:/bin")
+  orig_home := trim_trailing_slash(strings.trim(process.environment_or("HOME", "")))
+  rustup_home := strings.trim(process.environment_or("RUSTUP_HOME", ""))
+  if rustup_home.len == 0 && orig_home.len > 0 {
+    rustup_home = strings.format("{}/.rustup", orig_home)
+  }
+  cargo_home := strings.trim(process.environment_or("CARGO_HOME", ""))
+  if cargo_home.len == 0 && orig_home.len > 0 {
+    cargo_home = strings.format("{}/.cargo", orig_home)
+  }
+  gopath := strings.trim(process.environment_or("GOPATH", ""))
+  gocache := strings.trim(process.environment_or("GOCACHE", ""))
+  if gocache.len == 0 {
+    gocache = strings.format("{}/.gocache", trim_trailing_slash(run_dir))
+  }
+
+  out := #alloc([]str, 9)
+  n: usize = 0
+  out[n] = strings.format("PATH={}", path_v)
+  n += 1
+  out[n] = strings.format("HOME={}", run_dir)
+  n += 1
+  out[n] = strings.format("TMPDIR={}", run_dir)
+  n += 1
+  out[n] = "LANG=C.UTF-8"
+  n += 1
+  out[n] = "NO_COLOR=1"
+  n += 1
+  if rustup_home.len > 0 {
+    out[n] = strings.format("RUSTUP_HOME={}", rustup_home)
+    n += 1
+  }
+  if cargo_home.len > 0 {
+    out[n] = strings.format("CARGO_HOME={}", cargo_home)
+    n += 1
+  }
+  if gopath.len > 0 {
+    out[n] = strings.format("GOPATH={}", gopath)
+    n += 1
+  }
+  if gocache.len > 0 {
+    out[n] = strings.format("GOCACHE={}", gocache)
+    n += 1
+  }
+  return out[..n]
+}
+
+fn run_lab_sandboxed_cmd(
+  exe: str,
+  argv: []str,
+  run_dir: str,
+) CmdCaptured!io.IoErr in region {
+  env := lab_safe_env(run_dir)
+  dev_null_open := false
+  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  if fs.is_open(&dev_null) { dev_null_open = true }
+  defer {
+    if dev_null_open { fs.close(&dev_null) }
+  }
+  in_redir := process.Redirect{}
+  if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
+  raw := try process.capture_text(
+    exe,
+    argv,
+    process.Options{
+      input: in_redir,
+      environment: env,
+      directory: run_dir,
+      group: true,
+    },
+    process.CaptureOptions{
+      timeout: 12 * time.Second,
+      output_limit: 512 * KiB,
+      error_limit: 512 * KiB,
+    },
+  )
+  return CmdCaptured{
+    output: raw.output,
+    errors: raw.errors,
+    exit: raw.exit,
+    timed_out: raw.timed_out,
+    limit_reached: raw.limit_reached,
+  }
+}
+
+fn remove_dir_recursive(dir: str, depth: usize) {
+  if dir.len == 0 || depth > 16 { return }
+  region {
+    ents := fs.list(dir) catch empty_dir_entries()
+    for e in ents {
+      if e.name.len == 0 || e.name == "." || e.name == ".." { continue }
+      region scratch {
+        child := strings.format("{}/{}", dir, e.name)
+        if e.kind == .Directory {
+          remove_dir_recursive(child, depth + 1)
+        } else {
+          fs.remove(child) catch {}
+        }
+      }
+    }
+  }
+  fs.remove_directory(dir) catch {}
+}
+
 fn cleanup_lab_files(dir: str, file1: str, file2: str) {
   if file1.len > 0 {
     fs.remove(file1) catch {}
@@ -129,8 +247,13 @@ fn cleanup_lab_files(dir: str, file1: str, file2: str) {
     fs.remove(file2) catch {}
   }
   if dir.len > 0 {
-    fs.remove_directory(dir) catch {}
+    remove_dir_recursive(dir, 0)
   }
+}
+
+fn empty_dir_entries() []fs.DirectoryEntry {
+  out: []fs.DirectoryEntry
+  return out
 }
 
 fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in region {
@@ -203,24 +326,28 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     return LabRunResponse{ ok: false, stderr: strings.format("`{}` not found on PATH", spec.tool) }
   }
 
-  run_dir := strings.format(".duet/lab/run-{}", time.monotonic_ns())
+  run_dir := strings.format(".duet/lab/run-{}-{}", time.monotonic_ns(), generate_random_hex(6))
   fs.make_directory_all(run_dir) catch err {
     return LabRunResponse{ ok: false, stderr: strings.format("mkdir failed: {}", err) }
   }
   src_name := strings.format("main.{}", spec.ext)
   src_path := strings.format("{}/{}", run_dir, src_name)
   bin_path := strings.format("{}/out.bin", run_dir)
+  abs_run_dir := canonical_path(run_dir)
+  if abs_run_dir.len == 0 { abs_run_dir = run_dir }
+  abs_src_path := strings.format("{}/{}", abs_run_dir, src_name)
+  abs_bin_path := strings.format("{}/out.bin", abs_run_dir)
   fs.write_text(src_path, req.source) catch err {
     cleanup_lab_files(run_dir, src_path, bin_path)
     return LabRunResponse{ ok: false, stderr: strings.format("write failed: {}", err) }
   }
   defer cleanup_lab_files(run_dir, src_path, bin_path)
 
-  // Compiled two-step languages: C and Rust
+  // Compiled two-step languages: C and Rust (executed inside abs_run_dir with stripped secrets env)
   if lang == "c" {
     if is_check {
-      argv: [5]str = [exe, "-Wall", "-Wextra", "-fsyntax-only", src_path]
-      cap := run_lab_cmd(exe, argv[..], ".") catch err {
+      argv: [5]str = [exe, "-Wall", "-Wextra", "-fsyntax-only", abs_src_path]
+      cap := run_lab_sandboxed_cmd(exe, argv[..], abs_run_dir) catch err {
         return LabRunResponse{ ok: false, stderr: strings.format("clang failed: {}", err) }
       }
       return LabRunResponse{
@@ -232,8 +359,8 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         stderr: cap.errors,
       }
     }
-    c_argv: [6]str = [exe, "-Wall", "-O1", src_path, "-o", bin_path]
-    c_cap := run_lab_cmd(exe, c_argv[..], ".") catch err {
+    c_argv: [6]str = [exe, "-Wall", "-O1", abs_src_path, "-o", abs_bin_path]
+    c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
       return LabRunResponse{ ok: false, stderr: strings.format("clang failed: {}", err) }
     }
     if c_cap.exit.code != 0 || c_cap.timed_out {
@@ -246,8 +373,8 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         stderr: c_cap.errors,
       }
     }
-    r_argv: [1]str = [bin_path]
-    r_cap := run_lab_cmd(bin_path, r_argv[..], ".") catch err {
+    r_argv: [1]str = [abs_bin_path]
+    r_cap := run_lab_sandboxed_cmd(abs_bin_path, r_argv[..], abs_run_dir) catch err {
       return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
     return LabRunResponse{
@@ -262,8 +389,8 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
 
   if lang == "rust" {
     if is_check {
-      argv: [5]str = [exe, "--emit=metadata", "-o", bin_path, src_path]
-      cap := run_lab_cmd(exe, argv[..], ".") catch err {
+      argv: [5]str = [exe, "--emit=metadata", "-o", abs_bin_path, abs_src_path]
+      cap := run_lab_sandboxed_cmd(exe, argv[..], abs_run_dir) catch err {
         return LabRunResponse{ ok: false, stderr: strings.format("rustc failed: {}", err) }
       }
       return LabRunResponse{
@@ -275,8 +402,8 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         stderr: cap.errors,
       }
     }
-    c_argv: [4]str = [exe, src_path, "-o", bin_path]
-    c_cap := run_lab_cmd(exe, c_argv[..], ".") catch err {
+    c_argv: [4]str = [exe, abs_src_path, "-o", abs_bin_path]
+    c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
       return LabRunResponse{ ok: false, stderr: strings.format("rustc failed: {}", err) }
     }
     if c_cap.exit.code != 0 || c_cap.timed_out {
@@ -289,8 +416,8 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         stderr: c_cap.errors,
       }
     }
-    r_argv: [1]str = [bin_path]
-    r_cap := run_lab_cmd(bin_path, r_argv[..], ".") catch err {
+    r_argv: [1]str = [abs_bin_path]
+    r_cap := run_lab_sandboxed_cmd(abs_bin_path, r_argv[..], abs_run_dir) catch err {
       return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
     return LabRunResponse{
@@ -312,51 +439,51 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     "dyn" => {
       if is_check {
         push_arg(args_buf[..], &argc, "check")
-        push_arg(args_buf[..], &argc, run_dir)
+        push_arg(args_buf[..], &argc, abs_run_dir)
       } else {
         push_arg(args_buf[..], &argc, "run")
-        push_arg(args_buf[..], &argc, run_dir)
+        push_arg(args_buf[..], &argc, abs_run_dir)
       }
     }
     "ts" => {
       push_arg(args_buf[..], &argc, "run")
-      push_arg(args_buf[..], &argc, src_path)
+      push_arg(args_buf[..], &argc, abs_src_path)
     }
     "python" => {
       if is_check {
         push_arg(args_buf[..], &argc, "-m")
         push_arg(args_buf[..], &argc, "py_compile")
-        push_arg(args_buf[..], &argc, src_path)
+        push_arg(args_buf[..], &argc, abs_src_path)
       } else {
-        push_arg(args_buf[..], &argc, src_path)
+        push_arg(args_buf[..], &argc, abs_src_path)
       }
     }
     "go" => {
       push_arg(args_buf[..], &argc, "run")
-      push_arg(args_buf[..], &argc, src_path)
+      push_arg(args_buf[..], &argc, abs_src_path)
     }
     "zig" => {
       if is_check {
         push_arg(args_buf[..], &argc, "ast-check")
-        push_arg(args_buf[..], &argc, src_path)
+        push_arg(args_buf[..], &argc, abs_src_path)
       } else {
         push_arg(args_buf[..], &argc, "run")
-        push_arg(args_buf[..], &argc, src_path)
+        push_arg(args_buf[..], &argc, abs_src_path)
       }
     }
     "lua" => {
-      push_arg(args_buf[..], &argc, src_path)
+      push_arg(args_buf[..], &argc, abs_src_path)
     }
     "bash" => {
       if is_check {
         push_arg(args_buf[..], &argc, "-n")
       }
-      push_arg(args_buf[..], &argc, src_path)
+      push_arg(args_buf[..], &argc, abs_src_path)
     }
     _ => {}
   }
 
-  cap := run_lab_cmd(exe, args_buf[..argc], ".") catch err {
+  cap := run_lab_sandboxed_cmd(exe, args_buf[..argc], abs_run_dir) catch err {
     return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
   }
   return LabRunResponse{

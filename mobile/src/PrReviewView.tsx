@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Linking,
@@ -57,19 +57,24 @@ export function PrReviewView({
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
   const [confirmMerge, setConfirmMerge] = useState(false);
 
+  const loadReqIdRef = useRef(0);
+
   const load = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setErr("");
     try {
       const res = await duetApi.prFull(host, prNumber, dir);
+      if (reqId !== loadReqIdRef.current) return;
       if (!res.ok) {
         setErr(res.error || "Could not load full PR review details");
       }
       setData(res);
     } catch (e) {
+      if (reqId !== loadReqIdRef.current) return;
       setErr(e instanceof Error ? e.message : "Failed loading PR");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [host, prNumber, dir]);
 

@@ -210,6 +210,9 @@ export function ConnectModal(props: ConnectModalProps) {
   const handleDeleteRemote = async (id: string, name: string) => {
     try {
       await api.connectRemotesDelete(id);
+      if (props.activeRemoteId === id) {
+        props.onSwitchRemote?.(null);
+      }
       props.onToast?.(`Unlinked ${name}`);
       props.onRemotesChanged?.();
       void refresh(false);
@@ -293,6 +296,21 @@ export function ConnectModal(props: ConnectModalProps) {
       setOkMsg("");
       setErrorMsg("");
       void refresh(true);
+    },
+  );
+
+  createEffect(
+    () => props.open,
+    (isOpen) => {
+      if (!isOpen) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
     },
   );
 

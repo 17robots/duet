@@ -617,6 +617,7 @@ struct ScheduleRecord {
   last_run_at: i64,
   next_run_at: i64,
   created_at: i64,
+  schedule_type: str,
 }
 
 struct CreateScheduleRequest {
@@ -1185,6 +1186,7 @@ struct ComputerActionRequest {
   text: str,
   key: str,
   capture_after: bool,
+  confirmed: bool,
 }
 
 struct ComputerActionResponse {
@@ -1269,6 +1271,7 @@ struct ClaimPairingResponse {
   device_id: str,
   token: str,
   host_name: str,
+  host_id: str,
   primary_url: str,
   urls: []str,
   error: str,
@@ -1395,6 +1398,11 @@ struct RelayRegisterRequest {
   secret: str,
 }
 
+struct RelayRegisterResponse {
+  ok: bool,
+  machine_token: str,
+}
+
 struct RelayPollResponse {
   has_request: bool,
   req_id: str,
@@ -1402,11 +1410,13 @@ struct RelayPollResponse {
   path: str,
   content_type: str,
   auth_header: str,
+  guest_token: str,
   body_b64: str,
 }
 
 struct RelayRespondRequest {
   req_id: str,
+  machine_id: str,
   secret: str,
   status: u16,
   content_type: str,

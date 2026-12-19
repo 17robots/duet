@@ -3,10 +3,12 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Modal,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -15,8 +17,18 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
+import { isRfc1918LanUrl } from "./hosts";
 import { useTheme } from "./theme";
 import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
+
+function buildGuestShareUrl(activeUrl: string, token: string, urlPath?: string): string {
+  const base = activeUrl.replace(/\/+$/, "");
+  const cleanPath = (urlPath || "").trim();
+  if (cleanPath && cleanPath.startsWith("/?guest=")) {
+    return `${base}${cleanPath}`;
+  }
+  return `${base}/?guest=${encodeURIComponent(token)}`;
+}
 
 interface GuestShareModalProps {
   visible: boolean;
@@ -40,6 +52,7 @@ export function GuestShareModal({
   const [label, setLabel] = useState("");
   const [allowMessages, setAllowMessages] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [createdUrl, setCreatedUrl] = useState("");
   const [feedback, setFeedback] = useState("");
   const [err, setErr] = useState("");
 
@@ -61,22 +74,37 @@ export function GuestShareModal({
   useEffect(() => {
     if (visible) {
       setFeedback("");
+      setCreatedUrl("");
       void load();
     }
   }, [visible, load]);
 
-  const handleCreate = async () => {
+  const isCleartextHttp = !/^https:\/\//i.test(host.activeUrl.trim());
+  const isLanIp = isRfc1918LanUrl(host.activeUrl);
+
+  const doCreate = async () => {
     if (creating) return;
     setCreating(true);
     setErr("");
+    setCreatedUrl("");
     try {
       const res = await duetApi.guestShareCreate(host, runId, label.trim() || "Guest link", allowMessages);
-      if (res.ok && res.url_path) {
-        const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}${res.url_path}`;
-        await Clipboard.setStringAsync(fullUrl);
+      if (res.ok && (res.url_path || res.token)) {
+        if (res.url_path && !res.url_path.startsWith("/?guest=")) {
+          setErr("Server returned an unexpected guest share URL path.");
+          return;
+        }
+        const fullUrl = buildGuestShareUrl(host.activeUrl, res.token || "", res.url_path);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setLabel("");
-        setFeedback("Share link created & copied to clipboard.");
+        setCreatedUrl(fullUrl);
+        setFeedback(
+          isCleartextHttp
+            ? "Share link created (warning: cleartext HTTP — unencrypted). Use Copy or Share below."
+            : isLanIp
+              ? "Share link created (LAN IP — local network only). Use Copy or Share below."
+              : "Share link created. Tap Copy or Share below.",
+        );
         void load();
       }
     } catch (e) {
@@ -86,11 +114,54 @@ export function GuestShareModal({
     }
   };
 
-  const handleCopy = async (token: string) => {
-    const fullUrl = `${host.activeUrl.replace(/\/+$/, "")}/?guest=${encodeURIComponent(token)}`;
+  const handleCreate = () => {
+    if (creating) return;
+    if (isCleartextHttp) {
+      Alert.alert(
+        "Unencrypted HTTP Guest Link",
+        `This host is currently using cleartext HTTP (${host.activeUrl}). Sharing a guest link over HTTP exposes the guest token and thread contents to anyone on the network.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Create Anyway", style: "destructive", onPress: () => void doCreate() },
+        ],
+      );
+      return;
+    }
+    void doCreate();
+  };
+
+  const doCopyUrl = async (fullUrl: string) => {
     await Clipboard.setStringAsync(fullUrl);
     void Haptics.selectionAsync();
-    setFeedback("Copied share URL.");
+    setFeedback(isCleartextHttp ? "Copied cleartext HTTP share URL (unencrypted)." : "Copied share URL.");
+  };
+
+  const doCopy = async (token: string) => {
+    const fullUrl = buildGuestShareUrl(host.activeUrl, token);
+    await doCopyUrl(fullUrl);
+  };
+
+  const doShareUrl = async (fullUrl: string) => {
+    try {
+      await Share.share({ message: fullUrl, url: fullUrl });
+    } catch {
+      // user cancelled or share unavailable
+    }
+  };
+
+  const handleCopy = (token: string) => {
+    if (isCleartextHttp) {
+      Alert.alert(
+        "Cleartext HTTP Link",
+        "This link uses unencrypted HTTP. Switch to an HTTPS endpoint before sharing over untrusted networks.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Copy Anyway", style: "destructive", onPress: () => void doCopy(token) },
+        ],
+      );
+      return;
+    }
+    void doCopy(token);
   };
 
   const handleRevoke = async (token: string) => {
@@ -139,6 +210,22 @@ export function GuestShareModal({
         </View>
 
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+          {isCleartextHttp || isLanIp ? (
+            <View
+              style={[
+                styles.card,
+                { backgroundColor: theme.warnBg, borderColor: theme.warn, padding: 10 },
+              ]}
+            >
+              <Text style={[styles.hintTxt, { color: theme.warn, fontWeight: "700" }]}>
+                {isCleartextHttp && isLanIp
+                  ? `Cleartext HTTP on LAN (${host.activeUrl}): unencrypted and only reachable on your local network.`
+                  : isCleartextHttp
+                    ? `Cleartext HTTP warning: this host uses ${host.activeUrl}. Guest links created here will transmit the share token without TLS encryption.`
+                    : `LAN IP notice (${host.activeUrl}): guests outside your local Wi-Fi will not be able to reach this link.`}
+              </Text>
+            </View>
+          ) : null}
           {feedback ? <Text style={[styles.okTxt, { color: theme.ok }]}>{feedback}</Text> : null}
           {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
 
@@ -168,12 +255,31 @@ export function GuestShareModal({
             <Pressable
               style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
               disabled={creating}
-              onPress={() => void handleCreate()}
+              onPress={() => handleCreate()}
             >
               <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
-                {creating ? "Creating…" : "Create & Copy Link"}
+                {creating ? "Creating…" : "Create Share Link"}
               </Text>
             </Pressable>
+            {createdUrl ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 4 }}>
+                <Text style={[styles.hintTxt, { color: theme.textSoft, flex: 1 }]} numberOfLines={1}>
+                  {createdUrl}
+                </Text>
+                <Pressable
+                  style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                  onPress={() => void doCopyUrl(createdUrl)}
+                >
+                  <Text style={[styles.smallTxt, { color: theme.text }]}>Copy</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.smallBtn, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}
+                  onPress={() => void doShareUrl(createdUrl)}
+                >
+                  <Text style={[styles.smallTxt, { color: theme.accent }]}>Share</Text>
+                </Pressable>
+              </View>
+            ) : null}
           </View>
 
           {pendingMsgs.length > 0 && (
@@ -226,7 +332,7 @@ export function GuestShareModal({
               ) : (
                 shares.map((s, idx) => (
                   <View
-                    key={s.token}
+                    key={`${idx}-${s.created_at ?? 0}-${(s.token || "").slice(0, 8)}`}
                     style={[
                       styles.shareRow,
                       idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
@@ -242,7 +348,7 @@ export function GuestShareModal({
                     </View>
                     <Pressable
                       style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                      onPress={() => void handleCopy(s.token)}
+                      onPress={() => handleCopy(s.token)}
                     >
                       <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Copy</Text>
                     </Pressable>

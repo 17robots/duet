@@ -65,7 +65,7 @@ export function RecentThreadsOverlay(props: RecentThreadsOverlayProps) {
     <Show when={props.open}>
       <div
         class="ql-backdrop recent-threads-backdrop"
-        style="z-index:1200;backdrop-filter:blur(8px);background:rgba(6,7,10,0.58);"
+        style="z-index:1200;background:rgba(6,7,10,0.68);"
         onMouseDown={(e) => {
           if (e.target === e.currentTarget) props.onClose();
         }}

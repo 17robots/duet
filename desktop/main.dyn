@@ -62,6 +62,7 @@ fn main() i32 {
       if (a == "--url") {
         if i + 1 >= args.len { return usage() }
         url = args[i + 1]
+        if !is_http_or_https_url(url) { return usage() }
         i += 2
         continue
       }
@@ -82,12 +83,20 @@ fn main() i32 {
       i += 1
     }
 
+    explicit_target := url.len > 0 || dir_override.len > 0 || port != DefaultPort
+
+    // Raise an already-running desktop window BEFORE probing or spawning a local server,
+    // unless an explicit --url, --dir, or non-default --port was passed.
+    if !explicit_target && platform_try_raise_existing() {
+      return 0
+    }
+
     server: LocalServer
     problem: str = ""
     if url.len == 0 {
       // If a duet server (e.g. systemd duet.service or manual `duet serve`) is already listening,
-      // attach straight to it with zero startup latency!
-      if accepts_connections(port) {
+      // verify its /api/health identity before attaching so an unrelated local service is never opened.
+      if is_duet_server_listening(port) {
         url = strings.format("http://127.0.0.1:{}", port)
       } else {
         self_arg: str = ""
@@ -103,13 +112,45 @@ fn main() i32 {
       }
     }
 
-    code := platform_run_window(url, problem, &server)
+    code := platform_run_window(url, problem, &server, !explicit_target)
     if server.running {
       stop_local_server(&server)
     }
     if problem.len > 0 { return 1 }
     return code
   }
+}
+
+fn ascii_lower_byte(ch: u8) u8 {
+  if ch >= 'A' && ch <= 'Z' { return ch + 32 }
+  return ch
+}
+
+fn starts_with_ascii_ci(s: str, prefix: str) bool {
+  if s.len < prefix.len { return false }
+  for i in 0..prefix.len {
+    if ascii_lower_byte(s[i]) != ascii_lower_byte(prefix[i]) { return false }
+  }
+  return true
+}
+
+fn is_http_or_https_url(url: str) bool {
+  prefix_len: usize = 0
+  if starts_with_ascii_ci(url, "http://") {
+    prefix_len = 7
+  } else if starts_with_ascii_ci(url, "https://") {
+    prefix_len = 8
+  } else {
+    return false
+  }
+  if url.len <= prefix_len { return false }
+  first := url[prefix_len]
+  if first == '/' || first == '?' || first == '#' || first == '\\' { return false }
+  for i in 0..url.len {
+    ch := url[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
 }
 
 fn trimmed_slashes(path: str) str {
@@ -187,15 +228,18 @@ fn resolve_duet_binary(exe_dir: str, duet_home: str) str in region {
 
 fn inherit_all_env() []str in region {
   empty_b: []u8
-  raw := fs.read_all("/proc/self/environ", 256 * 1024) catch { break empty_b }
+  raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch err {
+    console.eprintln("duet-desktop: warning: could not read /proc/self/environ ({}); spawning server with empty environment", err)
+    break empty_b
+  }
   if raw.len == 0 {
     empty_env: []str
     return empty_env
   }
   count: usize = 0
   start: usize = 0
-  for i in 0..raw.len {
-    if raw[i] == 0 {
+  for i in 0..(raw.len + 1) {
+    if i == raw.len || raw[i] == 0 {
       entry := strings.from_bytes(raw[start..i])
       if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
         count += 1
@@ -206,8 +250,8 @@ fn inherit_all_env() []str in region {
   out := #alloc([]str, count)
   idx: usize = 0
   start = 0
-  for i in 0..raw.len {
-    if raw[i] == 0 {
+  for i in 0..(raw.len + 1) {
+    if i == raw.len || raw[i] == 0 {
       entry := strings.from_bytes(raw[start..i])
       if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
         out[idx] = entry
@@ -268,6 +312,8 @@ fn start_local_server(
 }
 
 fn stop_local_server(server: *LocalServer) {
+  if !server.running { return }
+  server.running = false
   process.terminate_tree(server.child) catch {}
   _ = process.wait(server.child, false) catch process.Exit{}
   process.close(server.child)
@@ -277,6 +323,8 @@ fn server_has_exited(server: *LocalServer) bool {
   if !server.running { return false }
   status := process.wait(server.child, true) catch process.Exit{ finished: true }
   if status.finished {
+    server.running = false
+    process.close(server.child)
     console.eprintln("duet-desktop: local duet server stopped (exit {}, signal {})", status.code, status.signal)
     return true
   }
@@ -293,7 +341,7 @@ fn wait_until_listening(child: *process.Child, port: u16) !io.IoErr {
       }
       fail .Unsupported
     }
-    if accepts_connections(port) { return }
+    if is_duet_server_listening(port) { return }
     time.sleep(50 * time.Millisecond)
   }
   region scratch(buf[..]) {
@@ -302,12 +350,48 @@ fn wait_until_listening(child: *process.Child, port: u16) !io.IoErr {
   fail .WouldBlock
 }
 
-fn accepts_connections(port: u16) bool {
+fn is_duet_server_listening(port: u16) bool {
   fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
   defer socket.close(fd)
+  _ = socket.send_timeout(fd, 400 * time.Millisecond) catch {}
+  _ = socket.receive_timeout(fd, 400 * time.Millisecond) catch {}
   address := socket.ipv4(127, 0, 0, 1, port)
   socket.connect_ipv4(fd, &address) catch { return false }
-  return true
+  req_buf: [160]u8
+  region scratch(req_buf[..]) {
+    req := strings.format(
+      "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+      port,
+    )
+    raw_req := strings.as_bytes(req)
+    sent: usize = 0
+    for sent < raw_req.len {
+      w := socket.send(fd, raw_req[sent..], 0) catch { return false }
+      if w == 0 { return false }
+      sent += w
+    }
+  }
+  resp_buf: [1024]u8
+  total: usize = 0
+  for total < resp_buf.len {
+    n := socket.receive(fd, resp_buf[total..], 0) catch { break }
+    if n == 0 { break }
+    total += n
+    resp := strings.from_bytes(resp_buf[..total])
+    if strings.contains(resp, "\r\n") &&
+      !strings.starts_with(resp, "HTTP/1.1 200") &&
+      !strings.starts_with(resp, "HTTP/1.0 200") {
+      return false
+    }
+    sep := strings.find(resp, "\r\n\r\n") catch total
+    if sep + 4 <= total {
+      body := resp[sep + 4..]
+      if strings.contains(body, `"service":"duet"`) || strings.contains(body, `"service": "duet"`) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 fn problem_page(problem: str) str in region {
@@ -319,6 +403,10 @@ fn problem_page(problem: str) str in region {
       strings.push(&text, "&lt;")
     } else if ch == '>' {
       strings.push(&text, "&gt;")
+    } else if ch == '"' {
+      strings.push(&text, "&quot;")
+    } else if ch == '\'' {
+      strings.push(&text, "&#39;")
     } else {
       strings.push_byte(&text, ch)
     }

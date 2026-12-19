@@ -10,6 +10,7 @@ import {
   prCacheKey,
 } from "./PrCard";
 import type { PrSummary, SavedViewRecord } from "./types";
+import { safeHttpUrl } from "./urlSafety";
 
 export interface PullRequestsModalProps {
   open: boolean;
@@ -73,14 +74,28 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   // Hover & Speed actions
   const [hoveredKey, setHoveredKey] = createSignal("");
   const [busyRowKey, setBusyRowKey] = createSignal("");
+  const [pendingAction, setPendingAction] = createSignal<{
+    rowKey: string;
+    action: "merge_clean" | "close";
+  } | null>(null);
   const [statusMsg, setStatusMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
 
   // Drag-across-rows bulk selection & bulk close
   const [selectedKeys, setSelectedKeys] = createSignal<Set<string>>(new Set());
   const [dragMode, setDragMode] = createSignal<"" | "select" | "deselect">("");
   const [bulkBusy, setBulkBusy] = createSignal(false);
+  const [confirmBulkClose, setConfirmBulkClose] = createSignal(false);
 
   let searchInputRef: HTMLInputElement | undefined;
+  let loadSeq = 0;
+
+  const extractPrLabels = (pr: PrSummary): string[] => {
+    const raw = (pr as PrSummary & { labels?: Array<string | { name?: string }> }).labels;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((l) => (typeof l === "string" ? l : l?.name || ""))
+      .filter(Boolean);
+  };
 
   const loadSavedViews = async () => {
     try {
@@ -91,7 +106,22 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     }
   };
 
+  const hydratePrBatch = async (items: InboxPrRow[], seq: number, concurrency = 4) => {
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < items.length) {
+        if (seq !== loadSeq || !props.open) return;
+        const idx = cursor++;
+        const item = items[idx];
+        await fetchPrInspectCached(item.ref, item.dir, { force: false });
+      }
+    };
+    const count = Math.min(concurrency, items.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
+  };
+
   const loadAllPrs = async () => {
+    const seq = ++loadSeq;
     setLoading(true);
     setErrors([]);
     const wsList = props.workspaces.length > 0 ? props.workspaces : [props.activeWorkspace || "main"];
@@ -123,7 +153,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               dir,
               pr,
               ref,
-              labels: [],
+              labels: extractPrLabels(pr),
             });
           }
         } catch (err) {
@@ -132,15 +162,14 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
       }),
     );
 
+    if (seq !== loadSeq) return;
     nextRows.sort((a, b) => (b.pr.updated_at || "").localeCompare(a.pr.updated_at || ""));
     setRows(nextRows);
     setErrors(nextErrs);
     setLoading(false);
 
-    // Background hydrate checks for top PRs so check chips & checks filter are live
-    for (const item of nextRows.slice(0, 18)) {
-      void fetchPrInspectCached(item.ref, item.dir, { force: false });
-    }
+    // Background hydrate checks for top PRs with bounded concurrency (4)
+    void hydratePrBatch(nextRows.slice(0, 18), seq, 4);
   };
 
   const rowChecksTone = (item: InboxPrRow): "failing" | "running" | "passing" | "none" => {
@@ -211,6 +240,8 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     (isOpen) => {
       if (!isOpen) return;
       setStatusMsg(null);
+      setPendingAction(null);
+      setConfirmBulkClose(false);
       setSelectedKeys(new Set<string>());
       setViewsDropdownOpen(false);
       void loadAllPrs();
@@ -227,14 +258,15 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           props.onClose();
         }
       };
       const onUp = () => setDragMode("");
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       window.addEventListener("pointerup", onUp);
       return () => {
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
         window.removeEventListener("pointerup", onUp);
       };
     },
@@ -292,6 +324,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
 
   const runSpeedAction = async (item: InboxPrRow, action: "merge_clean" | "ready" | "close") => {
     if (busyRowKey()) return;
+    setPendingAction(null);
     setBusyRowKey(item.rowKey);
     setStatusMsg(null);
     try {
@@ -325,6 +358,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   const handleBulkCloseSelected = async () => {
     const keys = selectedKeys();
     if (keys.size === 0 || bulkBusy()) return;
+    setConfirmBulkClose(false);
     const targets = rows().filter((r) => keys.has(r.rowKey));
     setBulkBusy(true);
     setStatusMsg(null);
@@ -575,19 +609,47 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               <button
                 type="button"
                 class="mini-btn"
-                onClick={() => setSelectedKeys(new Set<string>())}
+                onClick={() => {
+                  setConfirmBulkClose(false);
+                  setSelectedKeys(new Set<string>());
+                }}
               >
                 Clear
               </button>
-              <button
-                type="button"
-                class="primary-btn"
-                style="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
-                disabled={bulkBusy()}
-                onClick={() => void handleBulkCloseSelected()}
+              <Show
+                when={confirmBulkClose()}
+                fallback={
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    style="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
+                    disabled={bulkBusy()}
+                    onClick={() => setConfirmBulkClose(true)}
+                  >
+                    {bulkBusy() ? "Closing…" : `Bulk Close (${selectedKeys().size})`}
+                  </button>
+                }
               >
-                {bulkBusy() ? "Closing…" : `Bulk Close (${selectedKeys().size})`}
-              </button>
+                <span style="display:inline-flex;align-items:center;gap:4px;">
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    style="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
+                    disabled={bulkBusy()}
+                    onClick={() => void handleBulkCloseSelected()}
+                  >
+                    {bulkBusy() ? "Closing…" : `Confirm Close ${selectedKeys().size} PRs?`}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={bulkBusy()}
+                    onClick={() => setConfirmBulkClose(false)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              </Show>
             </div>
           </Show>
 
@@ -696,40 +758,72 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
 
                         {/* Hover Speed Actions */}
                         <div
-                          style={`display:flex;align-items:center;gap:4px;flex-shrink:0;opacity:${hovered() || busy() ? 1 : 0.35};transition:opacity 100ms ease;`}
+                          style={`display:flex;align-items:center;gap:4px;flex-shrink:0;opacity:${hovered() || busy() || pendingAction()?.rowKey === item().rowKey ? 1 : 0.35};transition:opacity 100ms ease;`}
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <Show when={item().pr.is_draft}>
+                          <Show
+                            when={pendingAction()?.rowKey === item().rowKey}
+                            fallback={
+                              <>
+                                <Show when={item().pr.is_draft}>
+                                  <button
+                                    type="button"
+                                    class="mini-btn active-pill"
+                                    disabled={busy()}
+                                    title="Mark pull request ready for review"
+                                    onClick={() => void runSpeedAction(item(), "ready")}
+                                  >
+                                    Ready
+                                  </button>
+                                </Show>
+                                <Show when={!item().pr.is_draft}>
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    disabled={busy()}
+                                    title="Squash merge PR (stripping AI credits)"
+                                    onClick={() =>
+                                      setPendingAction({ rowKey: item().rowKey, action: "merge_clean" })
+                                    }
+                                  >
+                                    Merge
+                                  </button>
+                                </Show>
+                                <button
+                                  type="button"
+                                  class="mini-btn danger-text"
+                                  disabled={busy()}
+                                  title="Close PR"
+                                  onClick={() =>
+                                    setPendingAction({ rowKey: item().rowKey, action: "close" })
+                                  }
+                                >
+                                  Close
+                                </button>
+                              </>
+                            }
+                          >
                             <button
                               type="button"
-                              class="mini-btn active-pill"
+                              class="mini-btn"
+                              style={`background:${pendingAction()?.action === "close" ? "var(--err)" : "var(--ok)"};color:#fff;border-color:transparent;font-weight:600;`}
                               disabled={busy()}
-                              title="Mark pull request ready for review"
-                              onClick={() => void runSpeedAction(item(), "ready")}
+                              onClick={() => {
+                                const act = pendingAction()?.action;
+                                if (act) void runSpeedAction(item(), act);
+                              }}
                             >
-                              Ready
+                              {pendingAction()?.action === "close" ? "Confirm Close?" : "Confirm Merge?"}
                             </button>
-                          </Show>
-                          <Show when={!item().pr.is_draft}>
                             <button
                               type="button"
                               class="mini-btn"
                               disabled={busy()}
-                              title="Squash merge PR (stripping AI credits)"
-                              onClick={() => void runSpeedAction(item(), "merge_clean")}
+                              onClick={() => setPendingAction(null)}
                             >
-                              Merge
+                              Cancel
                             </button>
                           </Show>
-                          <button
-                            type="button"
-                            class="mini-btn danger-text"
-                            disabled={busy()}
-                            title="Close PR"
-                            onClick={() => void runSpeedAction(item(), "close")}
-                          >
-                            Close
-                          </button>
                           <Show when={props.onCheckoutPr}>
                             <button
                               type="button"
@@ -757,15 +851,17 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                               Ask AI
                             </button>
                           </Show>
-                          <Show when={item().pr.url}>
-                            <button
-                              type="button"
-                              class="icon-btn"
-                              title="Open in browser"
-                              onClick={() => openInExternalBrowser(item().pr.url)}
-                            >
-                              ↗
-                            </button>
+                          <Show when={safeHttpUrl(item().pr.url)}>
+                            {(safeUrl) => (
+                              <button
+                                type="button"
+                                class="icon-btn"
+                                title="Open in browser"
+                                onClick={() => openInExternalBrowser(safeUrl())}
+                              >
+                                ↗
+                              </button>
+                            )}
                           </Show>
                         </div>
                       </div>

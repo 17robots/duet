@@ -43,7 +43,7 @@ import type {
   WorkflowFileInfo,
 } from "./types";
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   url: string,
   init: RequestInit | undefined,
   timeoutMs: number,
@@ -52,16 +52,32 @@ async function fetchWithTimeout(
     return fetch(url, init);
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let timedOut = false;
+  const callerSignal = init?.signal;
+  const onCallerAbort = () => ctrl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      ctrl.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort);
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: ctrl.signal });
   } catch (err) {
-    if (ctrl.signal.aborted) {
+    if (timedOut) {
       throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 }
 
@@ -126,25 +142,75 @@ export async function openSafeExternalUrl(rawUrl: string, allowHttpOrigin?: stri
   }
 }
 
-/** Builds a full authenticated URL for loading /api/uploads/... images on native iOS/Android. */
-export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: number): string {
+export interface AuthImageSource {
+  uri: string;
+  headers: {
+    Authorization: string;
+  };
+}
+
+/**
+ * Builds an authenticated React Native `<Image source={...} />` object using an
+ * Authorization header (never putting Bearer tokens into URL query parameters).
+ * Strictly restricts auth headers to validated `/api/uploads/` and `/api/computer/`
+ * paths on `host.activeUrl`; returns `null` for external or non-allowlisted URLs.
+ */
+export function authImageSource(
+  host: PairedHost | undefined,
+  rawUrl: string,
+  thumbWidth?: number,
+): AuthImageSource | null {
+  if (!host?.activeUrl || !host.token) return null;
   const u = (rawUrl || "").trim();
-  if (!u) return "";
-  if (/^https?:\/\//i.test(u)) return u;
-  const path = u.startsWith("/") ? u : `/${u}`;
-  const params: string[] = [];
+  if (!u || u.includes("\\")) return null;
+
+  const base = host.activeUrl.replace(/\/+$/, "");
+  let pathWithQuery = "";
+
+  if (/^https?:\/\//i.test(u)) {
+    try {
+      const parsed = new URL(u);
+      const baseParsed = new URL(base);
+      if (parsed.origin !== baseParsed.origin) return null;
+      const basePath = baseParsed.pathname.replace(/\/+$/, "");
+      if (basePath && !parsed.pathname.startsWith(`${basePath}/`)) return null;
+      const relPathname = basePath ? parsed.pathname.slice(basePath.length) : parsed.pathname;
+      pathWithQuery = `${relPathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
+  } else {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith("//")) return null;
+    pathWithQuery = u.startsWith("/") ? u : `/${u}`;
+  }
+
+  const qIdx = pathWithQuery.indexOf("?");
+  const pathname = qIdx >= 0 ? pathWithQuery.slice(0, qIdx) : pathWithQuery;
+  const search = qIdx >= 0 ? pathWithQuery.slice(qIdx) : "";
+
+  const isAllowedAsset =
+    pathname.startsWith("/api/uploads/") || pathname.startsWith("/api/computer/");
+  if (!isAllowedAsset) return null;
+  const segments = pathname.split("/");
+  if (segments.some((s) => s === ".." || s === "." || /%2e%2e|%2f|%5c/i.test(s))) {
+    return null;
+  }
+
+  let finalPath = `${pathname}${search}`;
   if (
     thumbWidth &&
     thumbWidth > 0 &&
-    path.startsWith("/api/uploads/") &&
-    /\.(png|jpe?g|webp)(\?|$)/i.test(path) &&
-    !path.includes("w=")
+    (pathname.startsWith("/api/computer/") || /\.(png|jpe?g|webp)$/i.test(pathname)) &&
+    !/[?&]w=/i.test(search)
   ) {
-    params.push(`w=${Math.round(thumbWidth)}`);
+    const sep = finalPath.includes("?") ? "&" : "?";
+    finalPath = `${finalPath}${sep}w=${Math.round(thumbWidth)}`;
   }
-  params.push(`token=${encodeURIComponent(host.token)}`);
-  const sep = path.includes("?") ? "&" : "?";
-  return `${host.activeUrl}${path}${sep}${params.join("&")}`;
+
+  return {
+    uri: `${base}${finalPath}`,
+    headers: { Authorization: `Bearer ${host.token}` },
+  };
 }
 
 const mobileRunsEtagCache = new Map<string, { etag: string; runs: RunRecord[] }>();
@@ -459,7 +525,15 @@ export const duetApi = {
     }),
   computerAction: (
     host: PairedHost,
-    payload: { action: string; x?: number; y?: number; text?: string; window_id?: number; command?: string },
+    payload: {
+      action: string;
+      x?: number;
+      y?: number;
+      text?: string;
+      window_id?: number;
+      command?: string;
+      confirmed?: boolean;
+    },
   ) =>
     hostFetch<{ ok: boolean; output: string; error: string }>(host, "/api/computer/action", {
       method: "POST",
@@ -555,7 +629,7 @@ export const duetApi = {
   getSettings: (host: PairedHost) => hostFetch<MobileAppSettings>(host, "/api/settings"),
   saveSettings: (host: PairedHost, settings: MobileAppSettings) =>
     hostFetch<MobileAppSettings>(host, "/api/settings", {
-      method: "POST",
+      method: "PUT",
       body: JSON.stringify(settings),
     }),
   listSchedules: (host: PairedHost) => hostFetch<ScheduleRecord[]>(host, "/api/schedules"),
@@ -669,7 +743,7 @@ export const duetApi = {
         branch: "",
         new_branch: payload.new_branch || "",
         remote: payload.remote || "origin",
-        approve_hooks: payload.approve_hooks ?? true,
+        approve_hooks: payload.approve_hooks ?? false,
         strip_agent_credits: false,
         onto: payload.onto || "origin/main",
       }),
@@ -866,11 +940,14 @@ export function subscribeTerminalStream(
     onExit: (code: number) => void;
     onStatus?: (state: "connecting" | "connected" | "polling" | "reconnecting") => void;
     onError?: (msg: string) => void;
+    onAuthError?: (status: number) => void;
   },
 ): TerminalStreamHandle {
   let closed = false;
   let exited = false;
   let cursor = 0;
+  let rxSeq = 0;
+  let unindexedTail = "";
   let sseLive = false;
   let readUnsupported = false;
   let pollRunning = false;
@@ -879,27 +956,77 @@ export function subscribeTerminalStream(
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let sseWatchdog: ReturnType<typeof setTimeout> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
+  let nudgeTimer: ReturnType<typeof setTimeout> | null = null;
   const isRelayTarget = host.activeUrl.includes("/m/");
+
+  const clearAllTimers = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (sseWatchdog) {
+      clearTimeout(sseWatchdog);
+      sseWatchdog = null;
+    }
+    if (rotateTimer) {
+      clearTimeout(rotateTimer);
+      rotateTimer = null;
+    }
+    if (nudgeTimer) {
+      clearTimeout(nudgeTimer);
+      nudgeTimer = null;
+    }
+  };
 
   const finishExit = (code: number) => {
     if (exited || closed) return;
     exited = true;
     closed = true;
-    if (retryTimer) clearTimeout(retryTimer);
-    if (pollTimer) clearTimeout(pollTimer);
-    if (sseWatchdog) clearTimeout(sseWatchdog);
+    clearAllTimers();
     try {
       xhr?.abort();
     } catch {}
     handlers.onExit(code);
   };
 
-  const applyDelta = (data: string, nextCursor: number) => {
+  const stripOverlapWithUnindexed = (incoming: string): string => {
+    if (!unindexedTail || !incoming) return incoming;
+    if (unindexedTail.endsWith(incoming)) return "";
+    const idx = incoming.lastIndexOf(unindexedTail);
+    if (idx >= 0) {
+      return incoming.slice(idx + unindexedTail.length);
+    }
+    const maxLen = Math.min(unindexedTail.length, incoming.length);
+    for (let len = maxLen; len > 0; len -= 1) {
+      if (unindexedTail.endsWith(incoming.slice(0, len))) {
+        return incoming.slice(len);
+      }
+    }
+    return incoming;
+  };
+
+  const applyDelta = (data: string, nextCursor: number, fromPoll = false) => {
     if (nextCursor > 0) {
       if (nextCursor <= cursor) return;
       cursor = nextCursor;
+      const toEmit = fromPoll ? stripOverlapWithUnindexed(data) : data;
+      unindexedTail = "";
+      if (toEmit) {
+        rxSeq += 1;
+        handlers.onChunk(toEmit);
+      }
+      return;
     }
-    if (data) handlers.onChunk(data);
+    if (data) {
+      rxSeq += 1;
+      unindexedTail = (unindexedTail + data).slice(-4096);
+      handlers.onChunk(data);
+    }
   };
 
   const readOnce = async (waitMs: number): Promise<boolean> => {
@@ -908,9 +1035,10 @@ export function subscribeTerminalStream(
       const res = await duetApi.terminalRead(host, termId, cursor, waitMs);
       if (closed || exited) return false;
       if (res.cursor > cursor && res.data) {
-        applyDelta(res.data, res.cursor);
+        applyDelta(res.data, res.cursor, true);
       } else if (res.cursor > cursor) {
         cursor = res.cursor;
+        unindexedTail = "";
       }
       if (res.exited) {
         finishExit(Number(res.exit_code ?? 0));
@@ -920,6 +1048,14 @@ export function subscribeTerminalStream(
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
+      if (/HTTP 401|HTTP 403|unauthorized|forbidden/i.test(msg)) {
+        closed = true;
+        readUnsupported = true;
+        clearAllTimers();
+        handlers.onError?.("Authentication rejected (401/403). Please re-pair this host.");
+        handlers.onAuthError?.(msg.includes("403") ? 403 : 401);
+        return false;
+      }
       if (/API route not found/i.test(msg)) {
         readUnsupported = true;
         return false;
@@ -986,13 +1122,16 @@ export function subscribeTerminalStream(
     const flush = () => {
       const text = req.responseText || "";
       if (text.length <= offset) return;
-      buffer += text.slice(offset).replace(/\r\n/g, "\n");
+      const chunk = text.slice(offset);
       offset = text.length;
+      buffer = (buffer + chunk).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
 
       if (offset > 262_144 && !rotating && !closed && !exited && req.readyState === 3) {
         rotating = true;
         const curReq = req;
-        setTimeout(() => {
+        if (rotateTimer) clearTimeout(rotateTimer);
+        rotateTimer = setTimeout(() => {
+          rotateTimer = null;
           if (closed || exited || xhr !== curReq) return;
           xhr = null;
           try {
@@ -1036,7 +1175,7 @@ export function subscribeTerminalStream(
           if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
             sseLive = true;
             retryDelay = 450;
-            const parsedId = evId ? Number(evId) : 0;
+            const parsedId = evId ? Number(evId) : Number(parsed.cursor ?? 0);
             applyDelta(parsed.data, Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0);
           } else if (evName === "exit") {
             finishExit(Number(parsed.code ?? 0));
@@ -1049,19 +1188,26 @@ export function subscribeTerminalStream(
     };
 
     req.onprogress = () => {
+      if (xhr !== req) return;
       if (!closed && !exited) flush();
     };
     req.onreadystatechange = () => {
       if (closed || exited || xhr !== req) return;
-      if (req.readyState === 3) {
+      if (req.readyState === 4) {
         flush();
-      } else if (req.readyState === 4) {
-        flush();
-        if (closed || exited) return;
+        if (closed || exited || rotating) return;
         if (isRelayTarget && req.status === 200) {
           retryDelay = 300;
           if (retryTimer) clearTimeout(retryTimer);
           retryTimer = setTimeout(connect, 120);
+          return;
+        }
+        if (req.status === 401 || req.status === 403) {
+          closed = true;
+          sseLive = false;
+          clearAllTimers();
+          handlers.onError?.(`Authentication failed (HTTP ${req.status}). Please re-pair this host.`);
+          handlers.onAuthError?.(req.status);
           return;
         }
         if (req.status === 404) {
@@ -1081,7 +1227,7 @@ export function subscribeTerminalStream(
       }
     };
     req.onerror = () => {
-      if (closed || exited || xhr !== req) return;
+      if (closed || exited || xhr !== req || rotating) return;
       sseLive = false;
       handlers.onStatus?.(readUnsupported ? "reconnecting" : "polling");
       schedulePoll(0);
@@ -1104,9 +1250,7 @@ export function subscribeTerminalStream(
   return {
     close: () => {
       closed = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      if (pollTimer) clearTimeout(pollTimer);
-      if (sseWatchdog) clearTimeout(sseWatchdog);
+      clearAllTimers();
       try {
         xhr?.abort();
       } catch {}
@@ -1114,9 +1258,12 @@ export function subscribeTerminalStream(
     nudge: () => {
       if (closed || exited || readUnsupported) return;
       const beforeCursor = cursor;
-      setTimeout(() => {
+      const beforeRxSeq = rxSeq;
+      if (nudgeTimer) clearTimeout(nudgeTimer);
+      nudgeTimer = setTimeout(() => {
+        nudgeTimer = null;
         if (closed || exited || readUnsupported || pollRunning) return;
-        if (cursor === beforeCursor) {
+        if (cursor === beforeCursor && rxSeq === beforeRxSeq) {
           pollRunning = true;
           void readOnce(450).finally(() => {
             pollRunning = false;
@@ -1146,6 +1293,7 @@ export function subscribeDuetStream(
     onEvent: (ev: EventRecord) => void;
     onReady?: (info: DuetStreamReadyInfo, isReconnect: boolean) => void;
     onDisconnect?: () => void;
+    onAuthError?: (status: number) => void;
     initialLastEventId?: number;
   },
 ): () => void {
@@ -1159,6 +1307,7 @@ export function subscribeDuetStream(
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
   let readyCount = 0;
   let wasDisconnected = false;
   let wasRotating = false;
@@ -1233,8 +1382,9 @@ export function subscribeDuetStream(
       const text = req.responseText || "";
       if (text.length <= offset) return;
       armWatchdog();
-      buffer += text.slice(offset).replace(/\r\n/g, "\n");
+      const chunk = text.slice(offset);
       offset = text.length;
+      buffer = (buffer + chunk).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
 
       let sep = buffer.indexOf("\n\n");
       while (sep >= 0) {
@@ -1322,7 +1472,9 @@ export function subscribeDuetStream(
         rotating = true;
         wasRotating = true;
         const curReq = req;
-        setTimeout(() => {
+        if (rotateTimer) clearTimeout(rotateTimer);
+        rotateTimer = setTimeout(() => {
+          rotateTimer = null;
           if (closed || xhr !== curReq) return;
           clearWatchdog();
           xhr = null;
@@ -1336,13 +1488,12 @@ export function subscribeDuetStream(
     };
 
     req.onprogress = () => {
+      if (xhr !== req) return;
       if (!closed) flushFrames();
     };
     req.onreadystatechange = () => {
       if (closed || xhr !== req) return;
-      if (req.readyState === 3) {
-        flushFrames();
-      } else if (req.readyState === 4) {
+      if (req.readyState === 4) {
         clearWatchdog();
         flushFrames();
         if (rotating) return;
@@ -1351,6 +1502,15 @@ export function subscribeDuetStream(
         if (isRelayTarget && req.status === 200) {
           retryDelay = 450;
           scheduleReconnect(90);
+          return;
+        }
+        // Stop infinite retry loop on rejected credentials (401/403)
+        if (req.status === 401 || req.status === 403) {
+          closed = true;
+          wasDisconnected = true;
+          wasRotating = false;
+          handlers.onStatus(false);
+          handlers.onAuthError?.(req.status);
           return;
         }
         wasDisconnected = true;
@@ -1387,7 +1547,14 @@ export function subscribeDuetStream(
   return () => {
     closed = true;
     clearWatchdog();
-    if (retryTimer) clearTimeout(retryTimer);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (rotateTimer) {
+      clearTimeout(rotateTimer);
+      rotateTimer = null;
+    }
     if (xhr) {
       try {
         xhr.abort();

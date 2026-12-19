@@ -316,6 +316,23 @@ fn dcf_quote(s: str) str in region {
   return strings.text(&b)
 }
 
+fn sanitize_provider_kind(raw: str) str {
+  t := strings.trim(raw)
+  if t.len == 0 || t.len > 64 { return "mock" }
+  c0 := t[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return "mock" }
+  for i in 0..t.len {
+    ch := t[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' || ch == '_'
+    if !ok { return "mock" }
+  }
+  return t
+}
+
 fn serialize_duet_config(cfg: *const DuetConfig) str in region {
   b := strings.make_builder(2048)
   strings.push(&b, "// duet provider registry & server settings.\n")
@@ -328,7 +345,7 @@ fn serialize_duet_config(cfg: *const DuetConfig) str in region {
     strings.push(&b, "  {\n")
     strings.push_format(&b, "    id = {}\n", dcf_quote(p.id))
     strings.push_format(&b, "    label = {}\n", dcf_quote(p.label))
-    strings.push_format(&b, "    kind = {}\n", p.kind)
+    strings.push_format(&b, "    kind = {}\n", sanitize_provider_kind(p.kind))
     if p.command.len > 0 {
       strings.push_format(&b, "    command = {}\n", dcf_quote(p.command))
     }

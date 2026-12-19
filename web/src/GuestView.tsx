@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
-import { api } from "./api";
+import { api, getApiTarget } from "./api";
 import { IconCheck, IconGlobe, ProviderIcon } from "./icons";
 import { formatTimePref, t } from "./i18n";
 import type {
@@ -17,11 +17,13 @@ export interface GuestShareModalProps {
 }
 
 function buildGuestUrl(token: string, urlPath?: string): string {
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const origin =
+    getApiTarget()?.url || (typeof window !== "undefined" ? window.location.origin : "");
   if (urlPath && urlPath.startsWith("/")) {
-    return `${origin}${urlPath}`;
+    const normalized = urlPath.replace(/^\/\?guest=/, "/#guest=");
+    return `${origin}${normalized}`;
   }
-  return `${origin}/?guest=${encodeURIComponent(token)}`;
+  return `${origin}/#guest=${encodeURIComponent(token)}`;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -128,8 +130,16 @@ export function GuestShareModal(props: GuestShareModalProps) {
     () => [props.open, props.runId] as const,
     ([isOpen, rid]) => {
       if (!isOpen || !rid) return;
+      let inFlight = false;
+      const poll = () => {
+        if (inFlight || (typeof document !== "undefined" && document.hidden)) return;
+        inFlight = true;
+        void refresh(true).finally(() => {
+          inFlight = false;
+        });
+      };
       void refresh(false);
-      const timer = window.setInterval(() => void refresh(true), 4000);
+      const timer = window.setInterval(poll, 4000);
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -398,6 +408,8 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
   const [sending, setSending] = createSignal(false);
   const [sentFeedback, setSentFeedback] = createSignal("");
 
+  let lastSnapshotJson = "";
+
   const pollState = async (initial = false) => {
     if (!props.token) {
       setRevoked(true);
@@ -408,18 +420,24 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
     try {
       const res = await api.guestState(props.token);
       if (res.revoked || !res.ok || !res.detail) {
+        lastSnapshotJson = "";
         setRevoked(true);
         setDetail(null);
         setErrorMsg(res.error || "");
       } else {
         setRevoked(false);
-        setDetail(res.detail);
+        const snap = JSON.stringify(res.detail);
+        if (snap !== lastSnapshotJson) {
+          lastSnapshotJson = snap;
+          setDetail(res.detail);
+        }
         setAllowMessages(Boolean(res.allow_messages));
         setErrorMsg("");
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Unable to load shared thread";
       if (/404|revoked|ended|invalid/i.test(msg)) {
+        lastSnapshotJson = "";
         setRevoked(true);
       } else {
         setErrorMsg(msg);
@@ -459,10 +477,17 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
   createEffect(
     () => props.token,
     () => {
+      lastSnapshotJson = "";
+      let inFlight = false;
+      const tick = () => {
+        if (revoked() || inFlight || (typeof document !== "undefined" && document.hidden)) return;
+        inFlight = true;
+        void pollState(false).finally(() => {
+          inFlight = false;
+        });
+      };
       void pollState(true);
-      const timer = window.setInterval(() => {
-        if (!revoked()) void pollState(false);
-      }, 3000);
+      const timer = window.setInterval(tick, 3000);
       return () => window.clearInterval(timer);
     },
   );
@@ -539,23 +564,23 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
                 </Show>
 
                 {/* Steps */}
-                <For each={d().steps ?? []}>
+                <For each={d().steps ?? []} keyed={(s) => s.step_id}>
                   {(step) => {
                     const stepEvents = () =>
-                      (d().events ?? []).filter((ev) => ev.step_id === step.step_id);
+                      (d().events ?? []).filter((ev) => ev.step_id === step().step_id);
                     return (
                       <article style="padding:14px 16px;border-radius:10px;border:1px solid var(--border);background:var(--surface);display:flex;flex-direction:column;gap:10px;">
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                           <div style="display:flex;align-items:center;gap:8px;">
-                            <Show when={step.provider}>
-                              <ProviderIcon provider={step.provider} size={14} />
+                            <Show when={step().provider}>
+                              <ProviderIcon provider={step().provider} size={14} />
                             </Show>
                             <strong style="font-size:13px;color:var(--text);">
-                              {step.title || step.step_id}
+                              {step().title || step().step_id}
                             </strong>
-                            <Show when={step.model}>
+                            <Show when={step().model}>
                               <span style="font-family:var(--mono);font-size:11px;color:var(--text-muted);">
-                                {step.model}
+                                {step().model}
                               </span>
                             </Show>
                           </div>
@@ -563,25 +588,25 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
                             class="status-pill"
                             style="background:var(--surface-2);border-color:var(--border);color:var(--text-soft);"
                           >
-                            {step.status}
+                            {step().status}
                           </span>
                         </div>
 
-                        <Show when={step.prompt && step.prompt !== d().run.prompt}>
+                        <Show when={step().prompt && step().prompt !== d().run.prompt}>
                           <div style="padding:9px 11px;border-radius:8px;background:var(--surface-elevated);font-size:12.5px;color:var(--text-soft);white-space:pre-wrap;">
-                            {step.prompt}
+                            {step().prompt}
                           </div>
                         </Show>
 
-                        <Show when={step.output}>
+                        <Show when={step().output}>
                           <div style="font-size:13px;color:var(--text);white-space:pre-wrap;line-height:1.6;">
-                            {step.output}
+                            {step().output}
                           </div>
                         </Show>
 
-                        <Show when={step.error}>
+                        <Show when={step().error}>
                           <div style="padding:8px 10px;border-radius:7px;background:rgba(251,113,133,0.1);color:var(--err);font-size:12px;font-family:var(--mono);">
-                            {step.error}
+                            {step().error}
                           </div>
                         </Show>
 
@@ -591,10 +616,10 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
                               Activity log ({stepEvents().length} event{stepEvents().length === 1 ? "" : "s"})
                             </summary>
                             <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;max-height:180px;overflow-y:auto;font-family:var(--mono);font-size:11px;padding:8px;border-radius:7px;background:var(--canvas);">
-                              <For each={stepEvents().slice(-40)}>
+                              <For each={stepEvents().slice(-40)} keyed={(ev) => ev.id}>
                                 {(ev) => (
                                   <div style="color:var(--text-soft);white-space:pre-wrap;">
-                                    <span style="color:var(--text-dim);">[{ev.kind}]</span> {ev.text}
+                                    <span style="color:var(--text-dim);">[{ev().kind}]</span> {ev().text}
                                   </div>
                                 )}
                               </For>

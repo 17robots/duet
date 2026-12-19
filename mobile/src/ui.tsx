@@ -2,13 +2,13 @@ import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useRef } from "react";
 import {
   Animated,
-  Dimensions,
   Easing,
   Keyboard,
   Modal,
   PanResponder,
   Pressable,
   StyleSheet,
+  useWindowDimensions,
   View,
   type StyleProp,
   type ViewStyle,
@@ -142,8 +142,9 @@ export const ThinkingBar = memo(function ThinkingBar({
     return () => loop.stop();
   }, [slide]);
 
-  const barW = Math.min(180, Dimensions.get("window").width * 0.44);
-  const travel = Math.max(80, Dimensions.get("window").width - barW - 32);
+  const { width: winWidth } = useWindowDimensions();
+  const barW = Math.min(180, winWidth * 0.44);
+  const travel = Math.max(80, winWidth - barW - 32);
 
   return (
     <View style={[styles.thinkTrack, { backgroundColor: trackColor }]}>

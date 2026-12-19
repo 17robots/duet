@@ -1,5 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api } from "./api";
+import {
+  api,
+  downloadAuthorizedAsset,
+  fetchAuthenticatedText,
+  fetchAuthorized,
+  fetchAuthorizedBlobUrl,
+  isRemoteApiTarget,
+  stripAuthTokenFromUrl,
+} from "./api";
 import { RichText } from "./markdown";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "avif", "bmp"]);
@@ -169,6 +177,114 @@ interface EpubInspectData {
 const TOOLBAR_STYLE =
   "display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:12px;";
 
+const HTML_PREVIEW_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';";
+
+function buildSandboxedHtmlPreview(rawHtml: string): string {
+  const src = rawHtml || "";
+  if (typeof DOMParser !== "undefined") {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(src, "text/html");
+      doc
+        .querySelectorAll('meta[http-equiv="content-security-policy" i], base')
+        .forEach((el) => el.remove());
+      let head = doc.head;
+      if (!head) {
+        head = doc.createElement("head");
+        if (doc.documentElement) {
+          doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+        }
+      }
+      const meta = doc.createElement("meta");
+      meta.setAttribute("http-equiv", "Content-Security-Policy");
+      meta.setAttribute("content", HTML_PREVIEW_CSP);
+      head.insertBefore(meta, head.firstChild);
+      if (doc.documentElement) {
+        return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}"></head><body>${src}</body></html>`;
+}
+
+function useAuthorizedAssetUrl(
+  rawUrl: () => string,
+  opts?: { alwaysBlob?: boolean | (() => boolean); forceMimeType?: string },
+): { url: () => string; loading: () => boolean; error: () => string } {
+  const [url, setUrl] = createSignal("");
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal("");
+  let reqSeq = 0;
+  let activeRevoke: (() => void) | null = null;
+
+  const revokeActive = () => {
+    if (activeRevoke) {
+      activeRevoke();
+      activeRevoke = null;
+    }
+  };
+
+  onCleanup(() => {
+    reqSeq += 1;
+    revokeActive();
+  });
+
+  createEffect(
+    () => ({
+      nextRaw: rawUrl(),
+      forceBlob: typeof opts?.alwaysBlob === "function" ? opts.alwaysBlob() : Boolean(opts?.alwaysBlob),
+    }),
+    ({ nextRaw, forceBlob }) => {
+      const seq = ++reqSeq;
+      revokeActive();
+      setError("");
+      if (!nextRaw) {
+        setUrl("");
+        setLoading(false);
+        return;
+      }
+      const needsBlob = Boolean(forceBlob || isRemoteApiTarget());
+      if (!needsBlob) {
+        setUrl(stripAuthTokenFromUrl(nextRaw));
+        setLoading(false);
+        return;
+      }
+      setUrl("");
+      setLoading(true);
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void fetchAuthorizedBlobUrl(nextRaw, {
+        signal: ctrl?.signal,
+        forceMimeType: opts?.forceMimeType,
+      })
+        .then((res) => {
+          if (seq !== reqSeq) {
+            res.revoke();
+            return;
+          }
+          activeRevoke = res.revoke;
+          setUrl(res.url);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (seq !== reqSeq) return;
+          setError(err instanceof Error ? err.message : "Failed to load asset");
+          setLoading(false);
+        });
+
+      return () => {
+        if (seq === reqSeq) reqSeq += 1;
+        ctrl?.abort();
+        revokeActive();
+      };
+    },
+  );
+
+  return { url, loading, error };
+}
+
 function ImagePreview(props: { dir: string; path: string; size?: number }) {
   const [zoomMode, setZoomMode] = createSignal<"fit" | "custom">("fit");
   const [zoomPct, setZoomPct] = createSignal(100);
@@ -176,6 +292,8 @@ function ImagePreview(props: { dir: string; path: string; size?: number }) {
   const [loadErr, setLoadErr] = createSignal(false);
 
   const rawUrl = createMemo(() => api.fileRawUrl(props.dir, props.path));
+  const isSvg = createMemo(() => extOf(props.path) === "svg");
+  const asset = useAuthorizedAssetUrl(rawUrl, { alwaysBlob: () => isSvg() });
 
   createEffect(
     () => `${props.dir}::${props.path}`,
@@ -230,47 +348,59 @@ function ImagePreview(props: { dir: string; path: string; size?: number }) {
           <span class="tp-tag">{formatBytes(props.size!)}</span>
         </Show>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={rawUrl()}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(rawUrl(), baseName(props.path))}
         >
           Download
-        </a>
-        <a
-          class="mini-btn"
-          href={rawUrl()}
-          target="_blank"
-          rel="noreferrer"
-          style="text-decoration:none;"
-        >
-          Open ↗
-        </a>
+        </button>
+        <Show when={!isSvg() && asset.url()}>
+          <a
+            class="mini-btn"
+            href={asset.url()}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerpolicy="no-referrer"
+            style="text-decoration:none;"
+          >
+            Open ↗
+          </a>
+        </Show>
       </div>
       <div
         style="flex:1;min-height:0;overflow:auto;display:flex;align-items:center;justify-content:center;padding:16px;background:repeating-conic-gradient(rgba(128,128,128,0.12) 0% 25%, transparent 0% 50%) 50% / 16px 16px;"
       >
         <Show
-          when={!loadErr()}
-          fallback={<div class="files-empty">Unable to load image preview.</div>}
+          when={!asset.loading()}
+          fallback={
+            <div class="files-empty">
+              <span class="mini-spinner" /> Loading image…
+            </div>
+          }
         >
-          <img
-            src={rawUrl()}
-            alt={baseName(props.path)}
-            onLoad={(e) => {
-              const img = e.currentTarget;
-              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                setDims({ w: img.naturalWidth, h: img.naturalHeight });
+          <Show
+            when={!loadErr() && !asset.error() && asset.url()}
+            fallback={<div class="files-empty">Unable to load image preview.</div>}
+          >
+            <img
+              src={asset.url()}
+              alt={baseName(props.path)}
+              referrerpolicy="no-referrer"
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setDims({ w: img.naturalWidth, h: img.naturalHeight });
+                }
+              }}
+              onError={() => setLoadErr(true)}
+              style={
+                zoomMode() === "fit"
+                  ? "max-width:100%;max-height:100%;object-fit:contain;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,0.28);"
+                  : `width:${dims() ? Math.round((dims()!.w * zoomPct()) / 100) : zoomPct() * 4}px;max-width:none;height:auto;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,0.28);`
               }
-            }}
-            onError={() => setLoadErr(true)}
-            style={
-              zoomMode() === "fit"
-                ? "max-width:100%;max-height:100%;object-fit:contain;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,0.28);"
-                : `width:${dims() ? Math.round((dims()!.w * zoomPct()) / 100) : zoomPct() * 4}px;max-width:none;height:auto;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,0.28);`
-            }
-          />
+            />
+          </Show>
         </Show>
       </div>
     </div>
@@ -279,6 +409,7 @@ function ImagePreview(props: { dir: string; path: string; size?: number }) {
 
 function MediaPreview(props: { dir: string; path: string; kind: "video" | "audio"; size?: number }) {
   const rawUrl = createMemo(() => api.fileRawUrl(props.dir, props.path));
+  const asset = useAuthorizedAssetUrl(rawUrl);
 
   return (
     <div style="display:flex;flex-direction:column;height:100%;min-height:0;">
@@ -291,42 +422,58 @@ function MediaPreview(props: { dir: string; path: string; kind: "video" | "audio
           <span class="tp-tag">{formatBytes(props.size!)}</span>
         </Show>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={rawUrl()}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(rawUrl(), baseName(props.path))}
         >
           Download
-        </a>
-        <a
-          class="mini-btn"
-          href={rawUrl()}
-          target="_blank"
-          rel="noreferrer"
-          style="text-decoration:none;"
-        >
-          Open ↗
-        </a>
+        </button>
+        <Show when={asset.url()}>
+          <a
+            class="mini-btn"
+            href={asset.url()}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerpolicy="no-referrer"
+            style="text-decoration:none;"
+          >
+            Open ↗
+          </a>
+        </Show>
       </div>
       <div style="flex:1;min-height:0;overflow:auto;display:flex;align-items:center;justify-content:center;padding:20px;">
         <Show
-          when={props.kind === "video"}
+          when={!asset.loading()}
           fallback={
-            <div style="display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px 28px;border:1px solid var(--border);border-radius:10px;background:var(--surface-elevated);max-width:520px;width:100%;">
-              <div style="font-size:28px;opacity:0.85;">♫</div>
-              <div style="font-size:13px;font-weight:500;text-align:center;word-break:break-all;">
-                {baseName(props.path)}
-              </div>
-              <audio controls src={rawUrl()} style="width:100%;" />
+            <div class="files-empty">
+              <span class="mini-spinner" /> Loading media…
             </div>
           }
         >
-          <video
-            controls
-            src={rawUrl()}
-            style="max-width:100%;max-height:100%;border-radius:8px;background:#000;box-shadow:0 6px 24px rgba(0,0,0,0.35);"
-          />
+          <Show
+            when={!asset.error() && asset.url()}
+            fallback={<div class="files-empty">{asset.error() || "Unable to load media preview."}</div>}
+          >
+            <Show
+              when={props.kind === "video"}
+              fallback={
+                <div style="display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px 28px;border:1px solid var(--border);border-radius:10px;background:var(--surface-elevated);max-width:520px;width:100%;">
+                  <div style="font-size:28px;opacity:0.85;">♫</div>
+                  <div style="font-size:13px;font-weight:500;text-align:center;word-break:break-all;">
+                    {baseName(props.path)}
+                  </div>
+                  <audio controls src={asset.url()} style="width:100%;" />
+                </div>
+              }
+            >
+              <video
+                controls
+                src={asset.url()}
+                style="max-width:100%;max-height:100%;border-radius:8px;background:#000;box-shadow:0 6px 24px rgba(0,0,0,0.35);"
+              />
+            </Show>
+          </Show>
         </Show>
       </div>
     </div>
@@ -336,7 +483,8 @@ function MediaPreview(props: { dir: string; path: string; kind: "video" | "audio
 function PdfPreview(props: { dir: string; path: string }) {
   const [zoom, setZoom] = createSignal(100);
   const rawUrl = createMemo(() => api.fileRawUrl(props.dir, props.path));
-  const iframeSrc = createMemo(() => `${rawUrl()}#zoom=${zoom()}`);
+  const asset = useAuthorizedAssetUrl(rawUrl, { alwaysBlob: true, forceMimeType: "application/pdf" });
+  const iframeSrc = createMemo(() => (asset.url() ? `${asset.url()}#zoom=${zoom()}` : ""));
 
   return (
     <div style="display:flex;flex-direction:column;height:100%;min-height:0;">
@@ -361,30 +509,47 @@ function PdfPreview(props: { dir: string; path: string }) {
           Reset
         </button>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={rawUrl()}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(rawUrl(), baseName(props.path))}
         >
           Download
-        </a>
-        <a
-          class="mini-btn primary"
-          href={rawUrl()}
-          target="_blank"
-          rel="noreferrer"
-          style="text-decoration:none;"
-        >
-          Open in new tab ↗
-        </a>
+        </button>
+        <Show when={asset.url()}>
+          <a
+            class="mini-btn primary"
+            href={asset.url()}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerpolicy="no-referrer"
+            style="text-decoration:none;"
+          >
+            Open in new tab ↗
+          </a>
+        </Show>
       </div>
       <div style="flex:1;min-height:0;overflow:hidden;background:var(--surface);">
-        <iframe
-          src={iframeSrc()}
-          title={baseName(props.path)}
-          style="width:100%;height:100%;border:0;background:#fff;"
-        />
+        <Show
+          when={!asset.loading()}
+          fallback={
+            <div class="files-empty">
+              <span class="mini-spinner" /> Loading PDF…
+            </div>
+          }
+        >
+          <Show
+            when={!asset.error() && iframeSrc()}
+            fallback={<div class="files-empty">{asset.error() || "Unable to load PDF preview."}</div>}
+          >
+            <iframe
+              src={iframeSrc()}
+              title={baseName(props.path)}
+              referrerpolicy="no-referrer"
+              style="width:100%;height:100%;border:0;background:#fff;"
+            />
+          </Show>
+        </Show>
       </div>
     </div>
   );
@@ -400,49 +565,69 @@ function FontPreview(props: { dir: string; path: string }) {
   const [sampleText, setSampleText] = createSignal(DEFAULT_PANGRAM);
 
   const rawUrl = createMemo(() => api.fileRawUrl(props.dir, props.path));
+  let fontSeq = 0;
+  onCleanup(() => {
+    fontSeq += 1;
+  });
 
   createEffect(
     () => rawUrl(),
     (url) => {
+      const seq = ++fontSeq;
       let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const uniqueName = `DuetPreviewFont_${Math.random().toString(36).slice(2, 10)}`;
       setStatus("loading");
       setErrorMsg("");
 
       let addedFace: FontFace | null = null;
       let styleEl: HTMLStyleElement | null = null;
+      let blobRevoke: (() => void) | null = null;
 
       if (typeof FontFace !== "undefined" && document.fonts) {
-        try {
-          const face = new FontFace(uniqueName, `url("${url}")`);
-          void face
-            .load()
-            .then((loaded) => {
-              if (cancelled) return;
-              document.fonts.add(loaded);
-              addedFace = loaded;
-              setFamilyName(uniqueName);
-              setStatus("ready");
-            })
-            .catch((err) => {
-              if (cancelled) return;
-              setErrorMsg(err instanceof Error ? err.message : "Failed to load font");
-              setStatus("error");
-            });
-        } catch (err) {
-          setErrorMsg(err instanceof Error ? err.message : "Failed to register font");
-          setStatus("error");
-        }
+        void fetchAuthorized(url, { signal: ctrl?.signal })
+          .then(async (res) => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const buf = await res.arrayBuffer();
+            if (cancelled || seq !== fontSeq) return;
+            const face = new FontFace(uniqueName, buf);
+            const loaded = await face.load();
+            if (cancelled || seq !== fontSeq) return;
+            document.fonts.add(loaded);
+            addedFace = loaded;
+            setFamilyName(uniqueName);
+            setStatus("ready");
+          })
+          .catch((err) => {
+            if (cancelled || seq !== fontSeq) return;
+            setErrorMsg(err instanceof Error ? err.message : "Failed to load font");
+            setStatus("error");
+          });
       } else {
-        styleEl = document.createElement("style");
-        styleEl.textContent = `@font-face { font-family: "${uniqueName}"; src: url("${url}"); }`;
-        document.head.appendChild(styleEl);
-        setFamilyName(uniqueName);
-        setStatus("ready");
+        void fetchAuthorizedBlobUrl(url, { signal: ctrl?.signal })
+          .then(({ url: blobUrl, revoke }) => {
+            if (cancelled || seq !== fontSeq) {
+              revoke();
+              return;
+            }
+            blobRevoke = revoke;
+            styleEl = document.createElement("style");
+            styleEl.textContent = `@font-face { font-family: "${uniqueName}"; src: url("${blobUrl}"); }`;
+            document.head.appendChild(styleEl);
+            setFamilyName(uniqueName);
+            setStatus("ready");
+          })
+          .catch((err) => {
+            if (cancelled || seq !== fontSeq) return;
+            setErrorMsg(err instanceof Error ? err.message : "Failed to register font");
+            setStatus("error");
+          });
       }
 
       return () => {
         cancelled = true;
+        if (seq === fontSeq) fontSeq += 1;
+        ctrl?.abort();
         if (addedFace && document.fonts) {
           try {
             document.fonts.delete(addedFace);
@@ -450,6 +635,10 @@ function FontPreview(props: { dir: string; path: string }) {
         }
         if (styleEl && styleEl.parentNode) {
           styleEl.parentNode.removeChild(styleEl);
+        }
+        if (blobRevoke) {
+          blobRevoke();
+          blobRevoke = null;
         }
       };
     },
@@ -477,14 +666,13 @@ function FontPreview(props: { dir: string; path: string }) {
         >
           Reset
         </button>
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={rawUrl()}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(rawUrl(), baseName(props.path))}
         >
           Download
-        </a>
+        </button>
       </div>
       <div style="flex:1;min-height:0;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:18px;">
         <Show when={status() === "loading"}>
@@ -537,17 +725,24 @@ function SqlitePreview(props: { dir: string; path: string }) {
   const [data, setData] = createSignal<SqliteInspectData | null>(null);
   const [err, setErr] = createSignal("");
 
-  const fetchPage = async (tbl: string, off: number) => {
+  let reqSeq = 0;
+  onCleanup(() => {
+    reqSeq += 1;
+  });
+
+  const fetchPage = async (tbl: string, off: number, dir = props.dir, path = props.path) => {
+    const seq = ++reqSeq;
     setLoading(true);
     setErr("");
     try {
       const res = (await api.filesInspect({
-        dir: props.dir,
-        path: props.path,
+        dir,
+        path,
         kind: "sqlite",
         table: tbl,
         offset: off,
       })) as SqliteInspectData;
+      if (seq !== reqSeq) return;
       if (!res.ok) {
         setErr(res.error || "Failed to inspect SQLite database");
         setData(null);
@@ -556,18 +751,23 @@ function SqlitePreview(props: { dir: string; path: string }) {
         if (res.table && res.table !== table()) setTable(res.table);
       }
     } catch (e) {
+      if (seq !== reqSeq) return;
       setErr(e instanceof Error ? e.message : "Failed to inspect SQLite database");
     } finally {
-      setLoading(false);
+      if (seq === reqSeq) setLoading(false);
     }
   };
 
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
       setTable("");
       setOffset(0);
-      void fetchPage("", 0);
+      setData(null);
+      void fetchPage("", 0, dir, path);
+      return () => {
+        reqSeq += 1;
+      };
     },
   );
 
@@ -693,16 +893,27 @@ function ArchivePreview(props: { dir: string; path: string }) {
   const [activeEntry, setActiveEntry] = createSignal<{ name: string; text: string } | null>(null);
   const [entryLoading, setEntryLoading] = createSignal(false);
 
-  const loadArchive = async () => {
+  let archiveSeq = 0;
+  let entrySeq = 0;
+  onCleanup(() => {
+    archiveSeq += 1;
+    entrySeq += 1;
+  });
+
+  const loadArchive = async (dir = props.dir, path = props.path) => {
+    const seq = ++archiveSeq;
+    entrySeq += 1;
     setLoading(true);
+    setEntryLoading(false);
     setErr("");
     setActiveEntry(null);
     try {
       const res = (await api.filesInspect({
-        dir: props.dir,
-        path: props.path,
+        dir,
+        path,
         kind: "archive",
       })) as ArchiveInspectData;
+      if (seq !== archiveSeq) return;
       if (!res.ok) {
         setErr(res.error || "Failed to read archive");
         setEntries([]);
@@ -710,21 +921,28 @@ function ArchivePreview(props: { dir: string; path: string }) {
         setEntries(res.entries ?? []);
       }
     } catch (e) {
+      if (seq !== archiveSeq) return;
       setErr(e instanceof Error ? e.message : "Failed to read archive");
     } finally {
-      setLoading(false);
+      if (seq === archiveSeq) setLoading(false);
     }
   };
 
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
       setFilter("");
-      void loadArchive();
+      void loadArchive(dir, path);
+      return () => {
+        archiveSeq += 1;
+        entrySeq += 1;
+      };
     },
   );
 
   const inspectEntry = async (entryName: string) => {
+    const seq = ++entrySeq;
+    const expectedArchiveSeq = archiveSeq;
     setEntryLoading(true);
     setErr("");
     try {
@@ -734,15 +952,17 @@ function ArchivePreview(props: { dir: string; path: string }) {
         kind: "archive",
         entry: entryName,
       })) as { ok: boolean; text?: string; error?: string };
+      if (seq !== entrySeq || expectedArchiveSeq !== archiveSeq) return;
       if (!res.ok) {
         setErr(res.error || "Failed to inspect archive entry");
       } else {
         setActiveEntry({ name: entryName, text: res.text ?? "" });
       }
     } catch (e) {
+      if (seq !== entrySeq || expectedArchiveSeq !== archiveSeq) return;
       setErr(e instanceof Error ? e.message : "Failed to inspect entry");
     } finally {
-      setEntryLoading(false);
+      if (seq === entrySeq && expectedArchiveSeq === archiveSeq) setEntryLoading(false);
     }
   };
 
@@ -780,14 +1000,13 @@ function ArchivePreview(props: { dir: string; path: string }) {
           )}
         </Show>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={api.fileRawUrl(props.dir, props.path)}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(api.fileRawUrl(props.dir, props.path), baseName(props.path))}
         >
           Download
-        </a>
+        </button>
       </div>
 
       <div style="flex:1;min-height:0;overflow:auto;">
@@ -847,15 +1066,22 @@ function SpreadsheetPreview(props: { dir: string; path: string }) {
   const [activeSheet, setActiveSheet] = createSignal("");
   const [rows, setRows] = createSignal<string[][]>([]);
 
-  const loadSheet = async (sheetName = "") => {
+  let reqSeq = 0;
+  onCleanup(() => {
+    reqSeq += 1;
+  });
+
+  const loadSheet = async (sheetName = "", dir = props.dir, path = props.path) => {
+    const seq = ++reqSeq;
     setLoading(true);
     setErr("");
     try {
       const res = (await api.filesInspect({
-        dir: props.dir,
-        path: props.path,
+        dir,
+        path,
         table: sheetName,
       })) as SpreadsheetInspectData;
+      if (seq !== reqSeq) return;
       if (!res.ok) {
         setErr(res.error || "Failed to load spreadsheet");
         setRows([]);
@@ -865,16 +1091,20 @@ function SpreadsheetPreview(props: { dir: string; path: string }) {
         setRows(res.rows ?? []);
       }
     } catch (e) {
+      if (seq !== reqSeq) return;
       setErr(e instanceof Error ? e.message : "Failed to load spreadsheet");
     } finally {
-      setLoading(false);
+      if (seq === reqSeq) setLoading(false);
     }
   };
 
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
-      void loadSheet("");
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
+      void loadSheet("", dir, path);
+      return () => {
+        reqSeq += 1;
+      };
     },
   );
 
@@ -918,14 +1148,13 @@ function SpreadsheetPreview(props: { dir: string; path: string }) {
           {rows().length} rows × {colCount()} cols
         </span>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={api.fileRawUrl(props.dir, props.path)}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(api.fileRawUrl(props.dir, props.path), baseName(props.path))}
         >
           Download
-        </a>
+        </button>
       </div>
 
       <div style="flex:1;min-height:0;overflow:auto;">
@@ -993,15 +1222,23 @@ function OfficePreview(props: { dir: string; path: string; kind: "office" | "sli
   const [slides, setSlides] = createSignal<{ slide: number; text: string }[]>([]);
   const [slideIdx, setSlideIdx] = createSignal(0);
 
+  let officeSeq = 0;
+  onCleanup(() => {
+    officeSeq += 1;
+  });
+
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
+      const seq = ++officeSeq;
+      let cancelled = false;
       setLoading(true);
       setErr("");
       setSlideIdx(0);
       void api
-        .filesInspect({ dir: props.dir, path: props.path })
+        .filesInspect({ dir, path })
         .then((res: DocumentInspectData & SlidesInspectData) => {
+          if (cancelled || seq !== officeSeq) return;
           if (!res.ok) {
             setErr(res.error || "Failed to inspect document");
             setParagraphs([]);
@@ -1011,8 +1248,17 @@ function OfficePreview(props: { dir: string; path: string; kind: "office" | "sli
             setSlides(res.slides ?? []);
           }
         })
-        .catch((e) => setErr(e instanceof Error ? e.message : "Failed to inspect document"))
-        .finally(() => setLoading(false));
+        .catch((e) => {
+          if (cancelled || seq !== officeSeq) return;
+          setErr(e instanceof Error ? e.message : "Failed to inspect document");
+        })
+        .finally(() => {
+          if (!cancelled && seq === officeSeq) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+        if (seq === officeSeq) officeSeq += 1;
+      };
     },
   );
 
@@ -1047,14 +1293,13 @@ function OfficePreview(props: { dir: string; path: string; kind: "office" | "sli
           </button>
         </Show>
         <span class="spacer" />
-        <a
+        <button
+          type="button"
           class="mini-btn"
-          href={api.fileRawUrl(props.dir, props.path)}
-          download={baseName(props.path)}
-          style="text-decoration:none;"
+          onClick={() => void downloadAuthorizedAsset(api.fileRawUrl(props.dir, props.path), baseName(props.path))}
         >
           Download
-        </a>
+        </button>
       </div>
       <div style="flex:1;min-height:0;overflow:auto;padding:20px 24px;">
         <Show when={loading()}>
@@ -1115,14 +1360,22 @@ function NotebookPreview(props: { dir: string; path: string }) {
   const [err, setErr] = createSignal("");
   const [cells, setCells] = createSignal<NotebookCell[]>([]);
 
+  let notebookSeq = 0;
+  onCleanup(() => {
+    notebookSeq += 1;
+  });
+
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
+      const seq = ++notebookSeq;
+      let cancelled = false;
       setLoading(true);
       setErr("");
       void api
-        .filesInspect({ dir: props.dir, path: props.path })
+        .filesInspect({ dir, path })
         .then((res: NotebookInspectData) => {
+          if (cancelled || seq !== notebookSeq) return;
           if (!res.ok) {
             setErr(res.error || "Failed to parse notebook");
             setCells([]);
@@ -1130,8 +1383,17 @@ function NotebookPreview(props: { dir: string; path: string }) {
             setCells(res.cells ?? []);
           }
         })
-        .catch((e) => setErr(e instanceof Error ? e.message : "Failed to parse notebook"))
-        .finally(() => setLoading(false));
+        .catch((e) => {
+          if (cancelled || seq !== notebookSeq) return;
+          setErr(e instanceof Error ? e.message : "Failed to parse notebook");
+        })
+        .finally(() => {
+          if (!cancelled && seq === notebookSeq) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+        if (seq === notebookSeq) notebookSeq += 1;
+      };
     },
   );
 
@@ -1213,18 +1475,25 @@ function EpubPreview(props: { dir: string; path: string }) {
     setSpeaking(false);
   };
 
-  onCleanup(() => stopSpeech());
+  let epubSeq = 0;
+  onCleanup(() => {
+    epubSeq += 1;
+    stopSpeech();
+  });
 
   createEffect(
-    () => `${props.dir}::${props.path}`,
-    () => {
+    () => ({ dir: props.dir, path: props.path }),
+    ({ dir, path }) => {
+      const seq = ++epubSeq;
+      let cancelled = false;
       stopSpeech();
       setLoading(true);
       setErr("");
       setChapterIdx(0);
       void api
-        .filesInspect({ dir: props.dir, path: props.path })
+        .filesInspect({ dir, path })
         .then((res: EpubInspectData) => {
+          if (cancelled || seq !== epubSeq) return;
           if (!res.ok) {
             setErr(res.error || "Failed to read EPUB");
             setChapters([]);
@@ -1232,8 +1501,17 @@ function EpubPreview(props: { dir: string; path: string }) {
             setChapters(res.chapters ?? []);
           }
         })
-        .catch((e) => setErr(e instanceof Error ? e.message : "Failed to read EPUB"))
-        .finally(() => setLoading(false));
+        .catch((e) => {
+          if (cancelled || seq !== epubSeq) return;
+          setErr(e instanceof Error ? e.message : "Failed to read EPUB");
+        })
+        .finally(() => {
+          if (!cancelled && seq === epubSeq) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+        if (seq === epubSeq) epubSeq += 1;
+      };
     },
   );
 
@@ -1360,25 +1638,71 @@ function MarkdownMermaidHtmlPreview(props: {
 }) {
   const [fetchedText, setFetchedText] = createSignal("");
   const [loading, setLoading] = createSignal(false);
+  const [htmlErr, setHtmlErr] = createSignal("");
 
   const rawUrl = createMemo(() => api.fileRawUrl(props.dir, props.path));
+  let textSeq = 0;
+  onCleanup(() => {
+    textSeq += 1;
+  });
 
   createEffect(
     () => ({ dir: props.dir, path: props.path, hasContent: props.content !== undefined, kind: props.kind }),
     ({ dir, path, hasContent, kind }) => {
-      if (hasContent || kind === "html") return;
+      const seq = ++textSeq;
+      setHtmlErr("");
+      if (hasContent) {
+        setLoading(false);
+        return;
+      }
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       setLoading(true);
-      void api
-        .filesRead(path, dir)
-        .then((res) => setFetchedText(res.content || ""))
-        .catch(() => setFetchedText(""))
-        .finally(() => setLoading(false));
+      if (kind === "html") {
+        void fetchAuthenticatedText(api.fileRawUrl(dir, path), ctrl?.signal)
+          .then((text) => {
+            if (cancelled || seq !== textSeq) return;
+            setFetchedText(text);
+          })
+          .catch((err) => {
+            if (cancelled || seq !== textSeq) return;
+            setFetchedText("");
+            setHtmlErr(err instanceof Error ? err.message : "Failed to load HTML preview");
+          })
+          .finally(() => {
+            if (!cancelled && seq === textSeq) setLoading(false);
+          });
+      } else {
+        void api
+          .filesRead(path, dir)
+          .then((res) => {
+            if (cancelled || seq !== textSeq) return;
+            setFetchedText(res.content || "");
+          })
+          .catch(() => {
+            if (cancelled || seq !== textSeq) return;
+            setFetchedText("");
+          })
+          .finally(() => {
+            if (!cancelled && seq === textSeq) setLoading(false);
+          });
+      }
+      return () => {
+        cancelled = true;
+        if (seq === textSeq) textSeq += 1;
+        ctrl?.abort();
+      };
     },
   );
 
   const sourceText = createMemo(() =>
     props.content !== undefined ? props.content : fetchedText(),
   );
+
+  const sandboxedHtmlDoc = createMemo(() => {
+    if (props.kind !== "html") return "";
+    return buildSandboxedHtmlPreview(sourceText());
+  });
 
   const renderedMarkdown = createMemo(() => {
     const src = sourceText();
@@ -1387,15 +1711,6 @@ function MarkdownMermaidHtmlPreview(props: {
     }
     return src;
   });
-
-  const openInBrowserPreview = () => {
-    const url = rawUrl();
-    if (props.onOpenInPreview) {
-      props.onOpenInPreview(url);
-    } else {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
-  };
 
   return (
     <div style="display:flex;flex-direction:column;height:100%;min-height:0;">
@@ -1408,8 +1723,12 @@ function MarkdownMermaidHtmlPreview(props: {
         </span>
         <span class="spacer" />
         <Show when={props.kind === "html"}>
-          <button type="button" class="mini-btn primary" onClick={openInBrowserPreview}>
-            Open in preview browser ↗
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => void downloadAuthorizedAsset(rawUrl(), baseName(props.path))}
+          >
+            Download
           </button>
         </Show>
       </div>
@@ -1433,13 +1752,27 @@ function MarkdownMermaidHtmlPreview(props: {
         }
       >
         <div style="flex:1;min-height:0;overflow:hidden;background:#fff;">
-          <iframe
-            title={baseName(props.path)}
-            sandbox="allow-scripts allow-forms"
-            src={props.content !== undefined ? undefined : rawUrl()}
-            srcdoc={props.content !== undefined ? props.content : undefined}
-            style="width:100%;height:100%;border:0;"
-          />
+          <Show
+            when={!loading()}
+            fallback={
+              <div class="files-empty">
+                <span class="mini-spinner" /> Loading sandboxed HTML…
+              </div>
+            }
+          >
+            <Show
+              when={!htmlErr()}
+              fallback={<div class="turn-error" style="margin:12px;">{htmlErr()}</div>}
+            >
+              <iframe
+                title={baseName(props.path)}
+                sandbox="allow-scripts"
+                referrerpolicy="no-referrer"
+                srcdoc={sandboxedHtmlDoc()}
+                style="width:100%;height:100%;border:0;"
+              />
+            </Show>
+          </Show>
         </div>
       </Show>
     </div>
@@ -1504,14 +1837,13 @@ export function RichFilePreview(props: RichFilePreviewProps) {
         <div class="files-empty">
           <div style="display:flex;flex-direction:column;align-items:center;gap:10px;">
             <div>Preview not available for {baseName(props.path)}</div>
-            <a
+            <button
+              type="button"
               class="mini-btn primary"
-              href={api.fileRawUrl(props.dir, props.path)}
-              download={baseName(props.path)}
-              style="text-decoration:none;"
+              onClick={() => void downloadAuthorizedAsset(api.fileRawUrl(props.dir, props.path), baseName(props.path))}
             >
               Download raw file
-            </a>
+            </button>
           </div>
         </div>
       </Show>

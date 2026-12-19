@@ -1,5 +1,6 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { resolveAssetUrl } from "./api";
+import { AuthorizedImage } from "./AuthorizedImage";
 import { IconBookmark, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
 import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
@@ -92,10 +93,40 @@ export function UserMessageBubble(props: {
           const x = a.attachments[i];
           const y = b.attachments[i];
           if (x.kind !== y.kind) return false;
-          if (x.kind === "image" && y.kind === "image" && (x.url !== y.url || x.name !== y.name)) {
+          if (
+            x.kind === "image" &&
+            y.kind === "image" &&
+            (x.url !== y.url || x.name !== y.name || x.path !== y.path)
+          ) {
             return false;
           }
-          if (x.kind === "file" && y.kind === "file" && x.path !== y.path) return false;
+          if (x.kind === "file" && y.kind === "file" && (x.path !== y.path || x.label !== y.label)) {
+            return false;
+          }
+          if (x.kind === "skill" && y.kind === "skill" && (x.name !== y.name || x.label !== y.label)) {
+            return false;
+          }
+          if (
+            x.kind === "command" &&
+            y.kind === "command" &&
+            (x.name !== y.name || x.label !== y.label)
+          ) {
+            return false;
+          }
+          if (
+            x.kind === "attachment" &&
+            y.kind === "attachment" &&
+            (x.name !== y.name || x.size !== y.size || x.path !== y.path || x.url !== y.url)
+          ) {
+            return false;
+          }
+          if (
+            x.kind === "paste" &&
+            y.kind === "paste" &&
+            (x.lines !== y.lines || x.label !== y.label || x.content !== y.content)
+          ) {
+            return false;
+          }
         }
         return true;
       },
@@ -127,12 +158,13 @@ export function UserMessageBubble(props: {
                             when={img.url}
                             fallback={<span class="msg-att-name">{img.name}</span>}
                           >
-                            <img
+                            <AuthorizedImage
                               class="msg-att-thumb"
-                              src={resolveAssetUrl(toThumbUploadUrl(img.url, 640))}
+                              src={toThumbUploadUrl(img.url, 640)}
                               alt={img.name}
                               loading="eager"
                               decoding="async"
+                              fallback={<span class="msg-att-name">{img.name}</span>}
                             />
                           </Show>
                         </button>

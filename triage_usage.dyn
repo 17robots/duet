@@ -450,19 +450,23 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       return
     }
     cwd := if run.worktree_path.len > 0 { run.worktree_path } else if run.cwd.len > 0 { run.cwd } else { "." }
+    if !is_allowed_workspace_dir(app.eng, cwd) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     rel := strings.trim(req.path)
-    if !is_safe_rel_path(rel) ||
-      rel == ".git" ||
-      strings.starts_with(rel, ".git/") ||
-      strings.contains(rel, "/.git/") ||
-      strings.ends_with(rel, "/.git")
-    {
-      try send_api_error(response, 400, "invalid relative path")
+    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
+      try send_api_error(response, 400, "invalid or protected relative path")
       return
     }
     full := strings.format("{}/{}", cwd, rel)
     if !is_path_within(cwd, full) {
       try send_api_error(response, 400, "path resolves outside workspace")
+      return
+    }
+    link_info := fs.link_metadata(full) catch fs.Metadata{}
+    if fs.is_symbolic_link(link_info) {
+      try send_api_error(response, 400, "refusing to overwrite symbolic link")
       return
     }
     fs.write_text(full, req.content) catch {
@@ -1007,6 +1011,43 @@ struct ProviderInstancesListResponse {
   instances: []ProviderInstanceItem,
 }
 
+fn mask_provider_env_json(raw_json: str) str in region {
+  t := strings.trim(raw_json)
+  if t.len <= 2 || t == "{}" { return "{}" }
+  root := json.parse(t) catch nil
+  if root == nil || !json.is_object(root) { return "{}" }
+  b := strings.make_builder(t.len + 16)
+  strings.push_byte(&b, '{')
+  cur := root.first
+  first := true
+  for cur != nil {
+    if !first { strings.push_byte(&b, ',') }
+    first = false
+    strings.push(&b, marshal_json_str(cur.key, `""`))
+    strings.push_byte(&b, ':')
+    is_secret_key := false
+    region scratch {
+      kl := strings.ascii_lower(cur.key)
+      is_secret_key =
+        strings.contains(kl, "key") ||
+        strings.contains(kl, "token") ||
+        strings.contains(kl, "secret") ||
+        strings.contains(kl, "pass") ||
+        strings.contains(kl, "auth")
+    }
+    if is_secret_key && cur.kind == .String && cur.text.len > 0 {
+      strings.push(&b, marshal_json_str(SecretMaskPlaceholder, `"••••••••"`))
+    } else if cur.kind == .String {
+      strings.push(&b, marshal_json_str(cur.text, `""`))
+    } else {
+      strings.push(&b, `""`)
+    }
+    cur = cur.next
+  }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn api_provider_instances_list(response: *http.Response, _request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     rows := #alloc([]ProviderInstanceItem, 512)
@@ -1027,7 +1068,7 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
         accent_color: sq_text(&stmt, 4),
         shadow_home: sq_text(&stmt, 5),
         cli_args: sq_text(&stmt, 6),
-        env_json: sq_text(&stmt, 7),
+        env_json: mask_provider_env_json(sq_text(&stmt, 7)),
         model: sq_text(&stmt, 8),
         created_at: sqlite.integer(&stmt, 9),
       }
@@ -1039,6 +1080,44 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
   }
 }
 
+fn merge_provider_env_json(incoming_json: str, existing_json: str) str in region {
+  inc_t := strings.trim(incoming_json)
+  if inc_t.len <= 2 || inc_t == "{}" { return "{}" }
+  inc_root := json.parse(inc_t) catch nil
+  if inc_root == nil || !json.is_object(inc_root) { return inc_t }
+  ext_t := strings.trim(existing_json)
+  ext_root := if ext_t.len > 2 { json.parse(ext_t) catch nil } else { nil }
+  b := strings.make_builder(inc_t.len + 32)
+  strings.push_byte(&b, '{')
+  cur := inc_root.first
+  first := true
+  for cur != nil {
+    if !first { strings.push_byte(&b, ',') }
+    first = false
+    strings.push(&b, marshal_json_str(cur.key, `""`))
+    strings.push_byte(&b, ':')
+    if cur.kind == .String {
+      if cur.text == SecretMaskPlaceholder {
+        preserved: str = ""
+        if ext_root != nil && json.is_object(ext_root) {
+          prev := json.object_get(ext_root, cur.key)
+          if prev != nil && prev.kind == .String {
+            preserved = prev.text
+          }
+        }
+        strings.push(&b, marshal_json_str(preserved, `""`))
+      } else {
+        strings.push(&b, marshal_json_str(cur.text, `""`))
+      }
+    } else {
+      strings.push(&b, `""`)
+    }
+    cur = cur.next
+  }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn api_provider_instances_upsert(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<ProviderInstanceRequest>(request.body) catch {
@@ -1048,6 +1127,18 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
     now := unix_ms()
     iid := if req.id.len > 0 { req.id } else { strings.format("{}-{}", req.driver, now % 10000) }
     sqlite.checkout(&app.eng.db_gate)
+    existing_env: str = ""
+    p_ext := sq_prepare(app.eng.db, "SELECT env_json FROM provider_instances WHERE id = ?1 LIMIT 1") catch {
+      break sqlite.Prepared{}
+    }
+    if p_ext.statement.handle != nil {
+      s_ext := p_ext.statement
+      if sqlite.first(&s_ext, iid) catch false {
+        existing_env = sq_text(&s_ext, 0)
+      }
+      sqlite.finalize(&s_ext)
+    }
+    merged_env := merge_provider_env_json(req.env_json, existing_env)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO provider_instances(id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at)
@@ -1062,7 +1153,7 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
       return
     }
     stmt := prep.statement
-    sqlite.run(&stmt, iid, req.driver, req.display_name, req.instance_label, req.accent_color, req.shadow_home, req.cli_args, req.env_json, req.model, now) catch {}
+    sqlite.run(&stmt, iid, req.driver, req.display_name, req.instance_label, req.accent_color, req.shadow_home, req.cli_args, merged_env, req.model, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })

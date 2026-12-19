@@ -36,9 +36,20 @@ struct GitCheckoutPrRequest {
   use_worktree: bool,
 }
 
-fn api_git_sync_status(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn normalize_pr_issue_num(raw: str) str {
+  s := strings.trim(raw)
+  if s.len > 0 && s[0] == '#' { s = s[1..] }
+  if s.len == 0 || s.len > 9 || !is_digits_only(s) { return "" }
+  return s
+}
+
+fn api_git_sync_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try http.json(response, 200, `{"ok":false}`)
@@ -76,7 +87,9 @@ if tpl_path:
     for cand in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "docs/pull_request_template.md"):
         p = os.path.join(tpl_path, cand)
         if os.path.isfile(p):
-            try: pr_template = open(p).read()[:4000]
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as pf:
+                    pr_template = pf.read(4000)
             except Exception: pass
             break
 print(json.dumps({
@@ -107,13 +120,17 @@ print(json.dumps({
   }
 }
 
-fn api_git_sync_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_sync_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitSyncActionRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
     dir := if req.dir.len > 0 { req.dir } else { "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     action := "fetch"
     if strings.ends_with(request.path, "/push") { action = "push" } else if strings.ends_with(request.path, "/pull") { action = "pull" } else if strings.ends_with(request.path, "/rebase") { action = "rebase" }
     py := process.find_executable("python3") catch ""
@@ -123,6 +140,10 @@ fn api_git_sync_action(response: *http.Response, request: *const http.Request, _
     }
     remote := if req.remote.len > 0 { req.remote } else { "origin" }
     onto := if req.onto.len > 0 { req.onto } else { "origin/main" }
+    if !is_safe_git_ref_arg(remote) || !is_safe_git_ref_arg(onto) || (req.new_branch.len > 0 && !is_safe_git_ref_arg(req.new_branch)) {
+      try send_api_error(response, 400, "invalid git ref or branch name")
+      return
+    }
     hooks_flag := if req.approve_hooks { "1" } else { "0" }
     script := `
 import sys, subprocess, json
@@ -180,6 +201,14 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       try send_api_error(response, 400, "url required")
       return
     }
+    if strings.trim(req.dest_dir).len > 0 {
+      exp_dest := expand_home_path(req.dest_dir)
+      cp := canonical_parent_path(exp_dest)
+      if cp.len == 0 || is_forbidden_system_dir(cp) {
+        try send_api_error(response, 403, "destination path is not permitted")
+        return
+      }
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try send_api_error(response, 500, "python3 not found")
@@ -203,8 +232,17 @@ else:
     dest = os.path.expanduser(dest)
     if os.path.isdir(dest) and not os.path.isdir(os.path.join(dest, ".git")):
         dest = os.path.join(dest, repo_slug)
-os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-r = subprocess.run(["git", "clone", "--recurse-submodules", "--", url, dest], capture_output=True, text=True, timeout=180)
+abs_dest = os.path.realpath(os.path.abspath(dest))
+home_dir = os.path.realpath(os.path.expanduser("~"))
+cwd_dir = os.path.realpath(os.getcwd())
+in_home = abs_dest == home_dir or abs_dest.startswith(home_dir + os.sep)
+in_cwd = abs_dest == cwd_dir or abs_dest.startswith(cwd_dir + os.sep)
+forbidden_sub = any(abs_dest == os.path.join(home_dir, p) or abs_dest.startswith(os.path.join(home_dir, p) + os.sep) for p in (".ssh", ".gnupg", ".aws", ".config", ".local/share/duet"))
+if not (in_home or in_cwd) or forbidden_sub:
+    print(json.dumps({"ok": False, "error": "clone destination must be inside user home or workspace (outside protected dotfiles)"}))
+    sys.exit(0)
+os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
+r = subprocess.run(["git", "clone", "--recurse-submodules", "--", url, abs_dest], capture_output=True, text=True, timeout=180)
 print(json.dumps({
     "ok": r.returncode == 0,
     "path": os.path.abspath(dest),
@@ -220,13 +258,18 @@ print(json.dumps({
     }
     body := strings.trim(cap.output)
     if body.len == 0 { body = `{"ok":false,"error":"clone failed"}` }
+    invalidate_workspace_dir_cache()
     try http.json(response, 200, body)
   }
 }
 
-fn api_git_commits(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_commits(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try http.json(response, 200, `{"commits":[]}`)
@@ -258,12 +301,20 @@ print(json.dumps({"commits": commits}))
   }
 }
 
-fn api_git_commit_diff(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_commit_diff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     sha := qparam(request, "sha", "")
     base_ref := qparam(request, "base", "")
     ignore_ws := qparam(request, "ignore_ws", "0")
+    if (sha.len > 0 && !is_safe_git_ref_arg(sha)) || (base_ref.len > 0 && !is_safe_git_ref_arg(base_ref)) {
+      try send_api_error(response, 400, "invalid git ref")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try http.json(response, 200, `{"ok":false,"diff":""}`)
@@ -302,13 +353,22 @@ print(json.dumps({"ok": r.returncode == 0, "diff": r.stdout[:300000], "error": r
   }
 }
 
-fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<GitCheckoutPrRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
       return
     }
     dir := if req.dir.len > 0 { req.dir } else { "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside allowed workspaces")
+      return
+    }
+    raw_num := normalize_pr_issue_num(req.pr_number)
+    if raw_num.len == 0 {
+      try send_api_error(response, 400, "pr_number must be numeric (1..9 digits)")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try send_api_error(response, 500, "python3 not found")
@@ -318,22 +378,25 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, _
     script := `
 import sys, os, subprocess, json
 d, num, use_wt = sys.argv[1], sys.argv[2].lstrip("#"), sys.argv[3]
+if not num.isdigit():
+    print(json.dumps({"ok": False, "error": "pr_number must be numeric"}))
+    sys.exit(0)
 if use_wt == "1":
     br = f"pr-{num}"
     subprocess.run(["git", "-C", d, "fetch", "origin", f"pull/{num}/head:{br}"], capture_output=True, text=True, timeout=30)
     wt = os.path.join(d, ".duet", "worktrees", br)
     os.makedirs(os.path.dirname(wt), exist_ok=True)
     if not os.path.isdir(wt):
-        r = subprocess.run(["git", "-C", d, "worktree", "add", wt, br], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["git", "-C", d, "worktree", "add", "--", wt, br], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             print(json.dumps({"ok": False, "error": (r.stderr or r.stdout).strip()}))
             sys.exit(0)
     print(json.dumps({"ok": True, "path": os.path.abspath(wt), "branch": br}))
 else:
-    r = subprocess.run(["gh", "pr", "checkout", num], cwd=d, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["gh", "pr", "checkout", "--", num], cwd=d, capture_output=True, text=True, timeout=30)
     print(json.dumps({"ok": r.returncode == 0, "path": os.path.abspath(d), "branch": f"pr-{num}", "error": "" if r.returncode == 0 else (r.stderr or r.stdout).strip()}))
 `
-    argv: [6]str = [py, "-c", script, dir, req.pr_number, wt_flag]
+    argv: [6]str = [py, "-c", script, dir, raw_num, wt_flag]
     cap := run_lab_cmd(py, argv[..], ".") catch {
       try send_api_error(response, 500, "PR checkout failed")
       return
@@ -362,11 +425,12 @@ struct PrCommentRequest {
 
 struct PrMutateRequest {
   dir: str,
-  action: str, // "close"|"reopen"|"draft"|"ready"|"auto_merge"|"disable_auto_merge"|"update_branch"|"add_label"|"remove_label"|"add_reviewer"|"remove_reviewer"|"add_assignee"|"remove_assignee"|"approve_workflows"|"revert"|"merge_stack"|"rebase_stack"
+  action: str, // "close"|"reopen"|"draft"|"ready"|"auto_merge"|"disable_auto_merge"|"update_branch"|"add_label"|"remove_label"|"add_reviewer"|"remove_reviewer"|"add_assignee"|"remove_assignee"|"approve_workflows"|"revert"|"merge_stack"|"rebase_stack"|"merge_clean"
   value: str,
   comment: str,
   method: str,
   strip_agent_credits: bool,
+  delete_branch: bool,
 }
 
 struct PrLinkRequest {
@@ -384,8 +448,17 @@ struct PrGuideSaveRequest {
 
 fn api_prs_full(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    num := try http.param(request, "number")
+    raw_num := try http.param(request, "number")
+    num := normalize_pr_issue_num(raw_num)
+    if num.len == 0 {
+      try send_api_error(response, 400, "invalid PR number (digits only)")
+      return
+    }
     dir := qparam(request, "dir", ".")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     db_path := eng_database(app.eng)
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
@@ -540,14 +613,23 @@ print(json.dumps({
   }
 }
 
-fn api_prs_review_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_prs_review_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    num := try http.param(request, "number")
+    raw_num := try http.param(request, "number")
+    num := normalize_pr_issue_num(raw_num)
+    if num.len == 0 {
+      try send_api_error(response, 400, "invalid PR number (digits only)")
+      return
+    }
     req := json.unmarshal_bytes<PrCommentRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
       return
     }
     dir := if req.dir.len > 0 { req.dir } else { "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     mode := "comment"
     if strings.ends_with(request.path, "/review") { mode = "review" } else if strings.ends_with(request.path, "/reply") { mode = "reply" } else if strings.ends_with(request.path, "/resolve") { mode = "resolve" } else if strings.ends_with(request.path, "/react") { mode = "react" }
     py := process.find_executable("python3") catch ""
@@ -597,23 +679,33 @@ print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 el
   }
 }
 
-fn api_prs_mutate(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
+fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    num := try http.param(request, "number")
+    raw_num := try http.param(request, "number")
+    num := normalize_pr_issue_num(raw_num)
+    if num.len == 0 {
+      try send_api_error(response, 400, "invalid PR number (digits only)")
+      return
+    }
     req := json.unmarshal_bytes<PrMutateRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
       return
     }
     dir := if req.dir.len > 0 { req.dir } else { "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try send_api_error(response, 500, "python3 not found")
       return
     }
     strip_f := if req.strip_agent_credits { "1" } else { "0" }
+    delete_f := if req.delete_branch { "1" } else { "0" }
     script := `
 import sys, subprocess, json, re
-d, num, action, val, comment, method, strip_f = sys.argv[1:8]
+d, num, action, val, comment, method, strip_f, delete_f = sys.argv[1:9]
 def gh(*args):
     r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=30)
     return r.returncode, (r.stdout + "\n" + r.stderr).strip()
@@ -651,6 +743,8 @@ elif action == "merge_clean":
     # Strip recognized AI agent co-author trailers if requested
     mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
     args = ["pr", "merge", num, mflag]
+    if delete_f == "1":
+        args.append("--delete-branch")
     if strip_f == "1":
         rc_b, body_j = gh("pr", "view", num, "--json", "body")
         if rc_b == 0:
@@ -663,7 +757,10 @@ elif action == "merge_clean":
     rc, out = gh(*args)
 elif action == "merge_stack":
     mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
-    nums = [n.strip() for n in val.split(",") if n.strip()] or [num]
+    nums = [n.strip().lstrip("#") for n in val.split(",") if n.strip()] or [num]
+    if any(not re.fullmatch(r"[0-9]{1,9}", pn) for pn in nums):
+        print(json.dumps({"ok": False, "error": "invalid PR number in stack"}))
+        sys.exit(0)
     outs = []
     rc = 0
     for pn in nums:
@@ -672,7 +769,10 @@ elif action == "merge_stack":
         if r1 != 0: rc = r1
     out = "\n".join(outs)
 elif action == "rebase_stack":
-    nums = [n.strip() for n in val.split(",") if n.strip()] or [num]
+    nums = [n.strip().lstrip("#") for n in val.split(",") if n.strip()] or [num]
+    if any(not re.fullmatch(r"[0-9]{1,9}", pn) for pn in nums):
+        print(json.dumps({"ok": False, "error": "invalid PR number in stack"}))
+        sys.exit(0)
     outs = []
     rc = 0
     for pn in nums:
@@ -684,7 +784,7 @@ else:
     rc, out = 1, f"unsupported action {action}"
 print(json.dumps({"ok": rc == 0, "output": out[:1500], "error": "" if rc == 0 else out[:1000]}))
 `
-    argv: [10]str = [py, "-c", script, dir, num, req.action, req.value, req.comment, req.method, strip_f]
+    argv: [11]str = [py, "-c", script, dir, num, req.action, req.value, req.comment, req.method, strip_f, delete_f]
     cap := run_lab_cmd(py, argv[..], ".") catch {
       try send_api_error(response, 500, "PR mutation failed")
       return
@@ -770,11 +870,16 @@ struct IssueMutateRequest {
 fn api_issues_detail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
-    num := qparam(request, "number", "")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    raw_num := qparam(request, "number", "")
+    num := normalize_pr_issue_num(raw_num)
     db_path := eng_database(app.eng)
     py := process.find_executable("python3") catch ""
     if py.len == 0 || num.len == 0 {
-      try http.json(response, 200, `{"ok":false,"error":"number required"}`)
+      try http.json(response, 400, `{"ok":false,"error":"valid issue number required"}`)
       return
     }
     script := `
@@ -836,6 +941,15 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
       return
     }
     dir := if req.dir.len > 0 { req.dir } else { "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    clean_num := normalize_pr_issue_num(req.number)
+    if clean_num.len == 0 {
+      try send_api_error(response, 400, "invalid issue number (digits only)")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try send_api_error(response, 500, "python3 not found")
@@ -868,7 +982,7 @@ else:
     rc, out = 1, "unknown action"
 print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
 `
-    argv: [8]str = [py, "-c", script, dir, req.number, req.action, req.body, req.value]
+    argv: [8]str = [py, "-c", script, dir, clean_num, req.action, req.body, req.value]
     cap := run_lab_cmd(py, argv[..], ".") catch {
       try send_api_error(response, 500, "issue mutation failed")
       return
@@ -896,6 +1010,10 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     sub := qparam(request, "sub", "")
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    if sub.len > 0 && (!is_safe_rel_path(sub) || is_sensitive_rel_path(sub)) {
+      try send_api_error(response, 403, "protected directory path")
       return
     }
     py := process.find_executable("python3") catch ""
@@ -979,6 +1097,14 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
+    if !is_safe_rel_path(req.path) || is_sensitive_rel_path(req.path) {
+      try send_api_error(response, 400, "invalid or protected path")
+      return
+    }
+    if req.new_path.len > 0 && (!is_safe_rel_path(req.new_path) || is_sensitive_rel_path(req.new_path)) {
+      try send_api_error(response, 400, "invalid or protected destination path")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 {
       try send_api_error(response, 500, "python3 not found")
@@ -989,12 +1115,17 @@ import sys, os, shutil, json
 root = os.path.realpath(sys.argv[1] or ".")
 action, p1, p2 = sys.argv[2], sys.argv[3].lstrip("/"), sys.argv[4].lstrip("/")
 def safe_target(rel):
-    if not rel or ".." in rel.replace("\\", "/").split("/"):
+    parts = [p for p in rel.replace("\\", "/").split("/") if p]
+    blocked = {".git", ".jj", ".duet", "duet.dcf"}
+    if not parts or ".." in parts or any(p.lower() in blocked for p in parts):
         return None
     joined = os.path.join(root, rel)
     real = os.path.realpath(joined)
     try:
         if os.path.commonpath([root, real]) != root or real == root:
+            return None
+        real_parts = [p for p in os.path.relpath(real, root).replace("\\", "/").split("/") if p]
+        if any(p.lower() in blocked for p in real_parts):
             return None
     except ValueError:
         return None
@@ -1065,8 +1196,8 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
   region {
     dir := qparam(request, "dir", ".")
     rel := qparam(request, "path", "")
-    if !is_safe_rel_path(rel) {
-      try send_api_error(response, 400, "invalid path")
+    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
+      try send_api_error(response, 400, "invalid or protected path")
       return
     }
     if !is_allowed_workspace_dir(app.eng, dir) {
@@ -1076,6 +1207,11 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
     full := strings.format("{}/{}", dir, rel)
     if !is_path_within(dir, full) {
       try send_api_error(response, 403, "path resolves outside workspace")
+      return
+    }
+    canon_full := canonical_path(full)
+    if is_sensitive_canon_path(canon_full) {
+      try send_api_error(response, 403, "protected file path")
       return
     }
     if !fs.exists(full) {
@@ -1088,15 +1224,20 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
     }
     lower_rel := strings.ascii_lower(rel)
     mime := guess_mime_type(lower_rel)
-    is_active :=
-      strings.ends_with(lower_rel, ".html") ||
-      strings.ends_with(lower_rel, ".htm") ||
-      strings.ends_with(lower_rel, ".svg")
-    if is_active {
-      headers_sb: [3]http.Header = [
+    is_svg := strings.ends_with(lower_rel, ".svg")
+    is_html := strings.ends_with(lower_rel, ".html") || strings.ends_with(lower_rel, ".htm")
+    if is_svg || is_html {
+      csp_val := if is_svg {
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+      } else {
+        "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; sandbox allow-scripts"
+      }
+      headers_sb: [5]http.Header = [
         http.Header{ name: "Cache-Control", value: "no-store" },
         http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-        http.Header{ name: "Content-Security-Policy", value: "sandbox allow-scripts" },
+        http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+        http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+        http.Header{ name: "Content-Security-Policy", value: csp_val },
       ]
       try http.respond(
         response,
@@ -1109,9 +1250,11 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
       )
       return
     }
-    headers: [2]http.Header = [
+    headers: [4]http.Header = [
       http.Header{ name: "Cache-Control", value: "no-store" },
       http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+      http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
     ]
     try http.respond(
       response,
@@ -1137,6 +1280,15 @@ fn api_files_inspect(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
+    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
+      try send_api_error(response, 400, "invalid or protected path")
+      return
+    }
+    full_chk := strings.format("{}/{}", dir, rel)
+    if !is_path_within(dir, full_chk) || is_sensitive_canon_path(canonical_path(full_chk)) {
+      try send_api_error(response, 403, "path resolves outside workspace or is protected")
+      return
+    }
     py := process.find_executable("python3") catch ""
     if py.len == 0 || rel.len == 0 {
       try send_api_error(response, 400, "path required")
@@ -1147,13 +1299,16 @@ import sys, os, json, zipfile, tarfile, sqlite3, csv, xml.etree.ElementTree as E
 from urllib.parse import quote
 root = os.path.realpath(sys.argv[1] or ".")
 rel, kind, entry, table = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+SENSITIVE = {".duet", ".git", "duet.dcf"}
+def has_sensitive_seg(path_str):
+    return any(p.lower() in SENSITIVE for p in path_str.replace("\\", "/").split("/") if p)
 try:
     offset = max(0, int(sys.argv[6] or "0"))
 except ValueError:
     offset = 0
 full = os.path.realpath(os.path.join(root, rel.lstrip("/")))
 try:
-    inside = os.path.commonpath([root, full]) == root
+    inside = os.path.commonpath([root, full]) == root and not has_sensitive_seg(rel) and not has_sensitive_seg(os.path.relpath(full, root))
 except ValueError:
     inside = False
 if not inside or not os.path.isfile(full):
@@ -1208,18 +1363,37 @@ try:
         print(json.dumps({"ok": True, "kind": "document", "paragraphs": paras[:1000]}))
     elif ext == ".pptx":
         slides = []
+        MAX_ENTRY = 2 * 1024 * 1024
+        MAX_TOTAL = 8 * 1024 * 1024
+        total_bytes = 0
         with zipfile.ZipFile(full, "r") as zf:
             names = sorted([n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")])
             for idx, nm in enumerate(names[:100]):
-                root_el = ET.fromstring(zf.read(nm))
+                rem = MAX_TOTAL - total_bytes
+                if rem <= 0: break
+                lim = min(MAX_ENTRY, rem)
+                with zf.open(nm) as xf:
+                    raw_xml = xf.read(lim + 1)
+                if len(raw_xml) > lim:
+                    raise ValueError("pptx entry exceeds uncompressed size budget")
+                total_bytes += len(raw_xml)
+                root_el = ET.fromstring(raw_xml)
                 txt = "\n".join(t.strip() for t in root_el.itertext() if t.strip())
                 slides.append({"slide": idx + 1, "text": txt})
         print(json.dumps({"ok": True, "kind": "slides", "slides": slides}))
     elif ext == ".xlsx":
+        MAX_ENTRY = 2 * 1024 * 1024
+        MAX_TOTAL = 8 * 1024 * 1024
+        total_bytes = 0
         with zipfile.ZipFile(full, "r") as zf:
             shared = []
             if "xl/sharedStrings.xml" in zf.namelist():
-                sr = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                with zf.open("xl/sharedStrings.xml") as xf:
+                    raw_ss = xf.read(MAX_ENTRY + 1)
+                if len(raw_ss) > MAX_ENTRY:
+                    raise ValueError("xlsx sharedStrings exceeds size limit")
+                total_bytes += len(raw_ss)
+                sr = ET.fromstring(raw_ss)
                 for si in sr:
                     shared.append("".join(si.itertext()))
             sheet_names = sorted([n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")])
@@ -1227,7 +1401,13 @@ try:
             if table and table in sheet_names: sel = table
             rows = []
             if sel:
-                sh = ET.fromstring(zf.read(sel))
+                rem = MAX_TOTAL - total_bytes
+                lim = min(MAX_ENTRY, rem)
+                with zf.open(sel) as xf:
+                    raw_sh = xf.read(lim + 1)
+                if len(raw_sh) > lim:
+                    raise ValueError("xlsx worksheet exceeds size limit")
+                sh = ET.fromstring(raw_sh)
                 for row in sh.iter():
                     if row.tag.endswith("}row"):
                         vals = []
@@ -1242,18 +1422,31 @@ try:
                         if len(rows) >= 500: break
         print(json.dumps({"ok": True, "kind": "spreadsheet", "sheets": sheet_names, "sheet": sel, "rows": rows}))
     elif ext == ".epub":
+        import re
         chapters = []
+        MAX_ENTRY = 2 * 1024 * 1024
+        MAX_TOTAL = 8 * 1024 * 1024
+        total_bytes = 0
         with zipfile.ZipFile(full, "r") as zf:
             htmls = sorted([n for n in zf.namelist() if n.endswith((".xhtml", ".html", ".htm"))])
             for nm in htmls[:80]:
-                raw = zf.read(nm).decode("utf-8", "replace")
-                import re
+                rem = MAX_TOTAL - total_bytes
+                if rem <= 0: break
+                lim = min(MAX_ENTRY, rem)
+                with zf.open(nm) as xf:
+                    raw_b = xf.read(lim)
+                total_bytes += len(raw_b)
+                raw = raw_b.decode("utf-8", "replace")
                 txt = re.sub(r"<[^>]+>", " ", raw)
                 txt = re.sub(r"\s+", " ", txt).strip()
                 if txt: chapters.append({"name": os.path.basename(nm), "text": txt[:25000]})
         print(json.dumps({"ok": True, "kind": "epub", "chapters": chapters}))
     elif ext == ".ipynb":
-        nb = json.load(open(full))
+        if os.path.getsize(full) > 8_000_000:
+            print(json.dumps({"ok": False, "error": "notebook exceeds 8 MB inspect limit"}))
+            sys.exit(0)
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            nb = json.load(f)
         cells = []
         for idx, c in enumerate(nb.get("cells", [])[:200]):
             src = "".join(c.get("source", [])) if isinstance(c.get("source"), list) else str(c.get("source", ""))

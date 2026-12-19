@@ -1,9 +1,15 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import katex from "katex";
-import "katex/dist/katex.min.css";
-import { api } from "./api";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  getApiTarget,
+  needsAuthorizedFetch,
+  onApiTargetChange,
+  resolveAssetUrl,
+} from "./api";
+import { safeExternalOpenUrl, safeHttpUrl, safeImageUrl } from "./urlSafety";
 import {
   IconCheck,
   IconChevronsDownUp,
@@ -32,14 +38,57 @@ function looksLikePromptSpec(raw: string): boolean {
   }
 }
 
+function hasMathSyntax(md: string): boolean {
+  return md.includes("$") || md.includes("\\(") || md.includes("\\[");
+}
+
+function decodeHtmlEntities(raw: string): string {
+  if (!raw || !raw.includes("&")) return raw;
+  return raw
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, n: string) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+}
+
+type KatexApi = typeof import("katex").default;
+let katexLoader: Promise<KatexApi> | null = null;
+let cachedKatex: KatexApi | null = null;
+const [katexReady, setKatexReady] = createSignal(false);
+function ensureKatexLoaded(): void {
+  if (cachedKatex || katexLoader) return;
+  katexLoader = Promise.all([
+    import("katex"),
+    import("katex/dist/katex.min.css"),
+  ])
+    .then(([mod]) => {
+      cachedKatex = mod.default;
+      proseHtmlCache.clear();
+      setKatexReady(true);
+      return mod.default;
+    })
+    .catch((err) => {
+      katexLoader = null;
+      throw err;
+    });
+}
+
 let hlLoader: Promise<typeof import("./highlighter")> | null = null;
 let cachedHl: (typeof import("./highlighter")) | null = null;
 function loadHighlighter() {
   if (!hlLoader) {
-    hlLoader = import("./highlighter").then((mod) => {
-      cachedHl = mod;
-      return mod;
-    });
+    hlLoader = import("./highlighter")
+      .then((mod) => {
+        cachedHl = mod;
+        return mod;
+      })
+      .catch((err) => {
+        hlLoader = null;
+        throw err;
+      });
   }
   return hlLoader;
 }
@@ -84,7 +133,7 @@ const segmentsCache = new Map<string, Segment[]>();
  * Mermaid diagrams, SVG previews, and syntax-highlighted code blocks can mount
  * as reactive Solid components without clobbering state during live streaming.
  */
-function splitSegments(source: string): Segment[] {
+function splitSegments(source: string, skipCache = false): Segment[] {
   const cached = segmentsCache.get(source);
   if (cached) {
     segmentsCache.delete(source);
@@ -166,7 +215,7 @@ function splitSegments(source: string): Segment[] {
   }
   flushProse();
   // Only cache reasonably sized completed/reusable sources so fast streaming doesn't churn the LRU
-  if (source.length <= 24576) {
+  if (!skipCache && source.length <= 24576) {
     if (segmentsCache.size >= MAX_SEGMENTS_CACHE) {
       const oldest = segmentsCache.keys().next().value;
       if (oldest !== undefined) segmentsCache.delete(oldest);
@@ -232,7 +281,7 @@ function parseLocalFileHref(rawHref: string): { path: string; line: string } | n
   const href = rawHref.trim();
   if (!href) return null;
   if (/^(?:https?|mailto|tel|data|javascript|blob):/i.test(href)) return null;
-  if (href.startsWith("#") || href.startsWith("//") || href.startsWith("/api/")) return null;
+  if (href.startsWith("#") || /^\/[\\/]/.test(href) || href.startsWith("/api/")) return null;
 
   let decoded = href;
   try {
@@ -275,14 +324,6 @@ function parseLocalFileHref(rawHref: string): { path: string; line: string } | n
   return null;
 }
 
-function escapeHtmlAttr(val: string): string {
-  return val
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 function isMathEnabled(): boolean {
   try {
     return typeof localStorage === "undefined" || localStorage.getItem("duet.renderMath") !== "false";
@@ -291,28 +332,75 @@ function isMathEnabled(): boolean {
   }
 }
 
+function shieldInlineCodeSpans(md: string): { text: string; codeSpans: string[] } {
+  const codeSpans: string[] = [];
+  if (!md.includes("`")) return { text: md, codeSpans };
+  let out = "";
+  let i = 0;
+  const len = md.length;
+  while (i < len) {
+    if (md[i] !== "`") {
+      const next = md.indexOf("`", i);
+      if (next === -1) {
+        out += md.slice(i);
+        break;
+      }
+      out += md.slice(i, next);
+      i = next;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < len && md[tickEnd] === "`") tickEnd++;
+    const ticks = md.slice(i, tickEnd);
+    let searchFrom = tickEnd;
+    let foundClose = -1;
+    while (searchFrom < len) {
+      const cand = md.indexOf(ticks, searchFrom);
+      if (cand === -1) break;
+      const beforeOk = cand === tickEnd || md[cand - 1] !== "`";
+      const afterPos = cand + ticks.length;
+      const afterOk = afterPos >= len || md[afterPos] !== "`";
+      if (beforeOk && afterOk) {
+        foundClose = afterPos;
+        break;
+      }
+      searchFrom = cand + 1;
+    }
+    if (foundClose !== -1) {
+      const idx = codeSpans.length;
+      codeSpans.push(md.slice(i, foundClose));
+      out += `DUETCODESPAN${idx}END`;
+      i = foundClose;
+    } else {
+      out += ticks;
+      i = tickEnd;
+    }
+  }
+  return { text: out, codeSpans };
+}
+
 /**
  * Extracts $$...$$ display math and $...$ inline math outside of inline code spans,
  * returning tokenized markdown plus a map of placeholder -> KaTeX-rendered HTML.
  */
-function extractMathTokens(md: string): { text: string; tokens: Map<string, string> } {
+function extractMathTokens(md: string): { text: string; tokens: Map<string, string>; pending: boolean } {
   const tokens = new Map<string, string>();
-  if (!md.includes("$") || !isMathEnabled()) {
-    return { text: md, tokens };
+  if (!hasMathSyntax(md) || !isMathEnabled()) {
+    return { text: md, tokens, pending: false };
   }
+  if (!cachedKatex) {
+    ensureKatexLoaded();
+    return { text: md, tokens, pending: true };
+  }
+  const katex = cachedKatex;
 
-  // First protect inline code spans (`...`, ``...``, etc.) so $ inside code is never touched
-  const codeSpans: string[] = [];
-  const shielded = md.replace(/(`+)([\s\S]*?)\1/g, (m) => {
-    const idx = codeSpans.length;
-    codeSpans.push(m);
-    return `DUETCODESPAN${idx}END`;
-  });
+  // First protect inline code spans (`...`, ``...``, etc.) in linear time so $ inside code is never touched
+  const { text: shielded, codeSpans } = shieldInlineCodeSpans(md);
 
   let seq = 0;
-  const putMath = (expr: string, displayMode: boolean): string => {
+  const putMath = (expr: string, displayMode: boolean, fallbackRaw: string): string => {
     const cleaned = expr.trim();
-    if (!cleaned) return displayMode ? `$$${expr}$$` : `$${expr}$`;
+    if (!cleaned) return fallbackRaw;
     try {
       const rendered = katex.renderToString(cleaned, {
         displayMode,
@@ -328,30 +416,36 @@ function extractMathTokens(md: string): { text: string; tokens: Map<string, stri
       tokens.set(key, wrapped);
       return key;
     } catch {
-      return displayMode ? `$$${expr}$$` : `$${expr}$`;
+      return fallbackRaw;
     }
   };
 
-  // 1. Display math: $$...$$ (allows newlines)
-  let out = shielded.replace(/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$/g, (_m, expr: string) =>
-    putMath(expr, true),
+  // 1. Display math: $$...$$ and \[...\] (allows newlines)
+  let out = shielded.replace(/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$/g, (full, expr: string) =>
+    putMath(expr, true, full),
+  );
+  out = out.replace(/(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\]/g, (full, expr: string) =>
+    putMath(expr, true, full),
   );
 
-  // 2. Inline math: $...$ (single line, no leading/trailing space, avoids plain currency like $5 and $10)
+  // 2. Inline math: $...$ and \(...\) (single line, avoids plain currency like $5 and $10)
   out = out.replace(
     /(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\d)/g,
     (full, expr: string) => {
       // Avoid accidental matches like "$5 to $10" where the inside starts with digits and has plain prose
       if (/^\d[\d,.\s]*(?:to|and|or|-|–)\s*$/i.test(expr)) return full;
-      return putMath(expr, false);
+      return putMath(expr, false, full);
     },
+  );
+  out = out.replace(/(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g, (full, expr: string) =>
+    putMath(expr, false, full),
   );
 
   // Restore inline code spans before marked parses them
   if (codeSpans.length > 0) {
     out = out.replace(/DUETCODESPAN(\d+)END/g, (_m, i: string) => codeSpans[Number(i)] ?? "");
   }
-  return { text: out, tokens };
+  return { text: out, tokens, pending: false };
 }
 
 function buildTableToolbarHtml(): string {
@@ -527,6 +621,9 @@ async function copyTableAsPng(table: HTMLTableElement): Promise<void> {
 
 const MAX_PROSE_CACHE = 800;
 const proseHtmlCache = new Map<string, string>();
+onApiTargetChange(() => {
+  proseHtmlCache.clear();
+});
 
 const BARE_UPLOAD_MEDIA_RE =
   /(^|\s)(\/api\/uploads\/[A-Za-z0-9._-]+\.(?:mp4|webm|mov|mp3|wav|ogg|m4a)(?:\?[A-Za-z0-9_=&.%+-]*)?)/gi;
@@ -556,6 +653,8 @@ function hasSkippedAncestor(node: Node, tags: Set<string>): boolean {
 }
 
 function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
+  const resolvedUrl = resolveAssetUrl(url);
+  const useAuthFetch = needsAuthorizedFetch(resolvedUrl);
   if (VIDEO_EXT_RE.test(url)) {
     const wrap = document.createElement("div");
     wrap.className = "md-media-wrap";
@@ -564,7 +663,11 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
     video.controls = true;
     video.preload = "none";
     video.setAttribute("playsinline", "");
-    video.src = url;
+    if (useAuthFetch) {
+      video.setAttribute("data-auth-src", resolvedUrl);
+    } else {
+      video.src = resolvedUrl;
+    }
     video.setAttribute(
       "style",
       "max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--border);background:#000;display:block;",
@@ -584,7 +687,11 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
     const audio = document.createElement("audio");
     audio.controls = true;
     audio.preload = "none";
-    audio.src = url;
+    if (useAuthFetch) {
+      audio.setAttribute("data-auth-src", resolvedUrl);
+    } else {
+      audio.src = resolvedUrl;
+    }
     audio.setAttribute("style", "max-width:100%;height:34px;");
     wrap.appendChild(audio);
     if (label && label !== url) {
@@ -598,7 +705,12 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
   return null;
 }
 
-function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = false): string {
+function renderProseHtml(
+  md: string,
+  linkifyFiles: boolean,
+  linkifyThreads = false,
+  skipCache = false,
+): string {
   const mathOn = isMathEnabled();
   const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1" : "0") + (mathOn ? "1:" : "0:") + md;
   const cached = proseHtmlCache.get(key);
@@ -608,54 +720,204 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
     return cached;
   }
 
-  const { text: mdWithMathTokens, tokens: mathTokens } = mathOn
+  const { text: mdWithMathTokens, tokens: mathTokens, pending: mathPending } = mathOn
     ? extractMathTokens(md)
-    : { text: md, tokens: new Map<string, string>() };
+    : { text: md, tokens: new Map<string, string>(), pending: false };
+  const effectiveSkipCache = skipCache || mathPending;
 
   let raw = marked.parse(mdWithMathTokens, { async: false }) as string;
 
-  // Convert markdown thread/subagent links (t3://thread/..., duet://thread/..., conversation://...)
-  // and local file links BEFORE DOMPurify strips non-http(s) custom schemes.
+  // Extract trusted thread/subagent and local file links as opaque tokens BEFORE DOMPurify runs
+  // so DOMPurify strips ALL untrusted data-* attributes (ALLOW_DATA_ATTR: false) and cannot be spoofed.
+  type TrustedLinkToken =
+    | { kind: "thread"; ref: string; innerHtml: string }
+    | { kind: "file"; path: string; line?: number; innerHtml: string };
+  const linkTokens = new Map<string, TrustedLinkToken>();
+  let linkSeq = 0;
+
   if (linkifyFiles || linkifyThreads) {
     raw = raw.replace(
       /<a\s+[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
-      (full, href: string, inner: string) => {
+      (full, rawHref: string, inner: string) => {
+        const href = decodeHtmlEntities(rawHref);
         if (linkifyThreads) {
           const threadRef = parseThreadRefHref(href);
           if (threadRef) {
-            const safeRef = escapeHtmlAttr(threadRef);
+            const tok = `DUETLINKTOKEN${linkSeq++}END`;
             const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
-            return `<button type="button" class="md-thread-ref" data-thread-ref="${safeRef}" title="Open thread in the next chat column">${cleanInner}<span class="md-thread-ref-arrow" aria-hidden="true">↗</span></button>`;
+            linkTokens.set(tok, { kind: "thread", ref: threadRef, innerHtml: cleanInner });
+            return tok;
           }
         }
         if (linkifyFiles && !VIDEO_EXT_RE.test(href) && !AUDIO_EXT_RE.test(href)) {
           const parsed = parseLocalFileHref(href);
           if (!parsed) return full;
-          const safePath = escapeHtmlAttr(parsed.path);
-          const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
-          const lineSuffix = parsed.line ? `:${parsed.line}` : "";
+          const tok = `DUETLINKTOKEN${linkSeq++}END`;
           const cleanInner = inner.replace(/^<code>([\s\S]*)<\/code>$/i, "$1");
-          return `<button type="button" class="md-file-ref" data-file-path="${safePath}"${lineAttr} title="Open ${safePath}${lineSuffix} in Files pane">${cleanInner}</button>`;
+          const lineNum = parsed.line ? Number(parsed.line) : undefined;
+          linkTokens.set(tok, {
+            kind: "file",
+            path: parsed.path,
+            line: Number.isFinite(lineNum) ? lineNum : undefined,
+            innerHtml: cleanInner,
+          });
+          return tok;
         }
         return full;
       },
     );
   }
 
-  const frag = DOMPurify.sanitize(raw, {
-    ADD_ATTR: [
-      "target",
-      "rel",
-      "type",
-      "checked",
-      "disabled",
-      "data-file-path",
-      "data-file-line",
-      "data-thread-ref",
+  const sanitizeCfg = {
+    FORBID_TAGS: [
+      "style",
+      "form",
+      "textarea",
+      "select",
+      "iframe",
+      "object",
+      "embed",
+      "base",
+      "meta",
+      "link",
     ],
+    FORBID_ATTR: ["style"],
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: ["target", "rel", "type", "checked", "disabled"],
+  };
+
+  // Fast-path: when raw HTML contains no tags/tokens needing DOM post-processing,
+  // sanitize directly to a string (skipping DOM fragment + TreeWalker + querySelectorAll passes).
+  const needsDomPass =
+    mathTokens.size > 0 ||
+    linkTokens.size > 0 ||
+    /<(?:a|input|table|img|video|audio|code)\b/i.test(raw) ||
+    raw.includes("DUETMATHTOKEN") ||
+    raw.includes("DUETLINKTOKEN") ||
+    raw.includes("/api/uploads/") ||
+    raw.includes("/api/files/raw") ||
+    /\bclass\s*=/i.test(raw);
+  if (!needsDomPass) {
+    const cleanHtml = DOMPurify.sanitize(raw, sanitizeCfg) as string;
+    if (!effectiveSkipCache && md.length <= 24576) {
+      if (proseHtmlCache.size >= MAX_PROSE_CACHE) {
+        const oldest = proseHtmlCache.keys().next().value;
+        if (oldest !== undefined) proseHtmlCache.delete(oldest);
+      }
+      proseHtmlCache.set(key, cleanHtml);
+    }
+    return cleanHtml;
+  }
+
+  const frag = DOMPurify.sanitize(raw, {
+    ...sanitizeCfg,
     RETURN_DOM_FRAGMENT: true,
   });
   if (!frag) return "";
+
+  // Strip non-task inputs, spoofed internal UI classes, and enforce safe link attributes
+  for (const inp of Array.from(frag.querySelectorAll("input"))) {
+    if (inp.getAttribute("type") !== "checkbox" || !inp.closest("li")) {
+      inp.remove();
+    }
+  }
+  for (const el of Array.from(frag.querySelectorAll(".md-table-btn, .md-task-cb, .md-file-ref, .md-thread-ref"))) {
+    el.classList.remove("md-table-btn", "md-task-cb", "md-file-ref", "md-thread-ref");
+  }
+
+  // Restore trusted thread/file ref buttons post-sanitization
+  if (linkTokens.size > 0) {
+    const linkTextNodes: Text[] = [];
+    const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+    let n: Node | null;
+    while ((n = walker.nextNode())) {
+      const txt = n.nodeValue || "";
+      if (txt.includes("DUETLINKTOKEN")) {
+        linkTextNodes.push(n as Text);
+      }
+    }
+    for (const textNode of linkTextNodes) {
+      const txt = textNode.nodeValue || "";
+      const repl = document.createDocumentFragment();
+      let lastIdx = 0;
+      const re = /DUETLINKTOKEN(\d+)END/g;
+      let m: RegExpExecArray | null;
+      let changed = false;
+      while ((m = re.exec(txt)) !== null) {
+        const entry = linkTokens.get(m[0]);
+        if (!entry) continue;
+        if (m.index > lastIdx) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx, m.index)));
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const innerFrag = DOMPurify.sanitize(entry.innerHtml, {
+          ALLOWED_TAGS: [
+            "code",
+            "em",
+            "strong",
+            "b",
+            "i",
+            "s",
+            "del",
+            "span",
+            "sub",
+            "sup",
+            "mark",
+            "kbd",
+            "small",
+          ],
+          ALLOWED_ATTR: [],
+          ALLOW_DATA_ATTR: false,
+          FORBID_ATTR: ["style", "class"],
+          RETURN_DOM_FRAGMENT: true,
+        });
+        if (entry.kind === "thread") {
+          btn.className = "md-thread-ref";
+          btn.setAttribute("data-thread-ref", entry.ref);
+          btn.title = "Open thread in the next chat column";
+          if (innerFrag) btn.appendChild(innerFrag);
+          const arrow = document.createElement("span");
+          arrow.className = "md-thread-ref-arrow";
+          arrow.setAttribute("aria-hidden", "true");
+          arrow.textContent = "↗";
+          btn.appendChild(arrow);
+        } else {
+          btn.className = "md-file-ref";
+          btn.setAttribute("data-file-path", entry.path);
+          if (entry.line) btn.setAttribute("data-file-line", String(entry.line));
+          const lineSuffix = entry.line ? `:${entry.line}` : "";
+          btn.title = `Open ${entry.path}${lineSuffix} in Files pane`;
+          if (innerFrag) btn.appendChild(innerFrag);
+        }
+        repl.appendChild(btn);
+        lastIdx = m.index + m[0].length;
+        changed = true;
+      }
+      if (changed) {
+        if (lastIdx < txt.length) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx)));
+        }
+        textNode.parentNode?.replaceChild(repl, textNode);
+      }
+    }
+  }
+  for (const anchor of Array.from(frag.querySelectorAll("a[href]"))) {
+    const href = (anchor.getAttribute("href") || "").trim();
+    if (/^\/[\\/]/.test(href)) {
+      anchor.removeAttribute("href");
+      continue;
+    }
+    if (href && !href.startsWith("#") && !href.startsWith("/") && !safeHttpUrl(href)) {
+      anchor.removeAttribute("href");
+      continue;
+    }
+    anchor.setAttribute("rel", "noopener noreferrer");
+    if (/^https?:\/\//i.test(href)) {
+      anchor.setAttribute("target", "_blank");
+      anchor.setAttribute("referrerpolicy", "no-referrer");
+    }
+  }
 
   // Restore trusted KaTeX-rendered math HTML (katex runs with trust: false) in prose text nodes only.
   if (mathTokens.size > 0) {
@@ -780,13 +1042,55 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
   }
 
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
-  for (const img of Array.from(frag.querySelectorAll("img[src]"))) {
-    const src = img.getAttribute("src") || "";
-    if (!UPLOAD_THUMB_IMG_RE.test(src)) continue;
-    img.setAttribute("data-full-src", src);
-    img.setAttribute("src", `${src}?w=800`);
-    img.setAttribute("loading", "lazy");
-    img.setAttribute("decoding", "async");
+  // Always strip data-full-src on any <img> that isn't a verified /api/uploads/ or /api/files/raw path.
+  // When a remote bearer token is active, defer loading via data-auth-src so ProseSegment hydrates blob URLs without 401s.
+  const activeTargetUrl = getApiTarget()?.url || "";
+  const isApiMediaPath = (s: string) =>
+    s.startsWith("/api/uploads/") ||
+    s.startsWith("/api/files/raw") ||
+    (activeTargetUrl !== "" &&
+      (s.startsWith(`${activeTargetUrl}/api/uploads/`) || s.startsWith(`${activeTargetUrl}/api/files/raw`)));
+
+  for (const img of Array.from(frag.querySelectorAll("img"))) {
+    img.removeAttribute("data-full-src");
+    img.removeAttribute("data-auth-src");
+    const src = (img.getAttribute("src") || "").trim();
+    if (UPLOAD_THUMB_IMG_RE.test(src)) {
+      const fullResolved = resolveAssetUrl(src);
+      const thumbResolved = resolveAssetUrl(`${src}?w=800`);
+      img.setAttribute("data-full-src", fullResolved);
+      if (needsAuthorizedFetch(thumbResolved)) {
+        img.removeAttribute("src");
+        img.setAttribute("data-auth-src", thumbResolved);
+      } else {
+        img.setAttribute("src", thumbResolved);
+      }
+      img.setAttribute("loading", "lazy");
+      img.setAttribute("decoding", "async");
+    } else if (isApiMediaPath(src)) {
+      const resolved = resolveAssetUrl(src);
+      img.setAttribute("data-full-src", resolved);
+      if (needsAuthorizedFetch(resolved)) {
+        img.removeAttribute("src");
+        img.setAttribute("data-auth-src", resolved);
+      } else {
+        img.setAttribute("src", resolved);
+      }
+      img.setAttribute("loading", "lazy");
+      img.setAttribute("decoding", "async");
+    }
+  }
+
+  for (const media of Array.from(frag.querySelectorAll("video[src], audio[src]"))) {
+    const src = (media.getAttribute("src") || "").trim();
+    if (!isApiMediaPath(src)) continue;
+    const resolved = resolveAssetUrl(src);
+    if (needsAuthorizedFetch(resolved)) {
+      media.removeAttribute("src");
+      media.setAttribute("data-auth-src", resolved);
+    } else {
+      media.setAttribute("src", resolved);
+    }
   }
 
   if (linkifyFiles) {
@@ -811,7 +1115,7 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
   container.appendChild(frag);
   const html = container.innerHTML;
 
-  if (md.length <= 24576) {
+  if (!effectiveSkipCache && md.length <= 24576) {
     if (proseHtmlCache.size >= MAX_PROSE_CACHE) {
       const oldest = proseHtmlCache.keys().next().value;
       if (oldest !== undefined) proseHtmlCache.delete(oldest);
@@ -823,6 +1127,8 @@ function renderProseHtml(md: string, linkifyFiles: boolean, linkifyThreads = fal
 
 let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
 let mermaidSeq = 0;
+const MAX_MERMAID_SVG_CACHE = 64;
+const mermaidSvgCache = new Map<string, string>();
 
 /** Rejects dangerous scripting/click-href directives before passing Mermaid code to the renderer. */
 function isUnsafeMermaid(code: string): string | null {
@@ -840,38 +1146,53 @@ function isUnsafeMermaid(code: string): string | null {
 
 function getMermaid() {
   if (!mermaidLoader) {
-    mermaidLoader = import("mermaid").then((mod) => {
-      const m = mod.default;
-      m.initialize({
-        startOnLoad: false,
-        theme: "dark",
-        securityLevel: "strict",
-        fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-        themeVariables: {
-          darkMode: true,
-          background: "#0c0e13",
-          primaryColor: "#1a2232",
-          primaryTextColor: "#eceef2",
-          primaryBorderColor: "#4f6b8a",
-          secondaryColor: "#181d2b",
-          secondaryTextColor: "#dbe7f5",
-          tertiaryColor: "#141822",
-          lineColor: "#7dd3fc",
-          textColor: "#eceef2",
-          mainBkg: "#161c28",
-          nodeBorder: "#4e6b8a",
-          clusterBkg: "#111520",
-          clusterBorder: "#334155",
-          edgeLabelBackground: "#111318",
-          actorBkg: "#161c28",
-          actorBorder: "#7dd3fc",
-          actorTextColor: "#eceef2",
-          signalColor: "#94a3b8",
-          signalTextColor: "#eceef2",
-        },
+    mermaidLoader = import("mermaid")
+      .then((mod) => {
+        const m = mod.default;
+        m.initialize({
+          startOnLoad: false,
+          theme: "dark",
+          securityLevel: "strict",
+          secure: [
+            "secure",
+            "securityLevel",
+            "startOnLoad",
+            "maxTextSize",
+            "suppressErrorRendering",
+            "themeCSS",
+            "fontFamily",
+            "altFontFamily",
+          ],
+          fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+          themeVariables: {
+            darkMode: true,
+            background: "#0c0e13",
+            primaryColor: "#1a2232",
+            primaryTextColor: "#eceef2",
+            primaryBorderColor: "#4f6b8a",
+            secondaryColor: "#181d2b",
+            secondaryTextColor: "#dbe7f5",
+            tertiaryColor: "#141822",
+            lineColor: "#7dd3fc",
+            textColor: "#eceef2",
+            mainBkg: "#161c28",
+            nodeBorder: "#4e6b8a",
+            clusterBkg: "#111520",
+            clusterBorder: "#334155",
+            edgeLabelBackground: "#111318",
+            actorBkg: "#161c28",
+            actorBorder: "#7dd3fc",
+            actorTextColor: "#eceef2",
+            signalColor: "#94a3b8",
+            signalTextColor: "#eceef2",
+          },
+        });
+        return m;
+      })
+      .catch((err) => {
+        mermaidLoader = null;
+        throw err;
       });
-      return m;
-    });
   }
   return mermaidLoader;
 }
@@ -1011,27 +1332,42 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
         setError(unsafeMsg);
         return;
       }
+      const cachedSvg = mermaidSvgCache.get(code);
+      if (cachedSvg !== undefined) {
+        mermaidSvgCache.delete(code);
+        mermaidSvgCache.set(code, cachedSvg);
+        setSvg(cachedSvg);
+        setError("");
+        return;
+      }
       let cancelled = false;
       const renderId = `duet-mmd-${++mermaidSeq}`;
       void getMermaid()
         .then((m) => m.render(renderId, code))
         .then((res) => {
+          document.getElementById(`d${renderId}`)?.remove();
           if (cancelled) return;
           const clean = DOMPurify.sanitize(res.svg, {
             USE_PROFILES: { svg: true, svgFilters: true },
             ADD_TAGS: ["foreignObject"],
           });
+          if (mermaidSvgCache.size >= MAX_MERMAID_SVG_CACHE) {
+            const oldest = mermaidSvgCache.keys().next().value;
+            if (oldest !== undefined) mermaidSvgCache.delete(oldest);
+          }
+          mermaidSvgCache.set(code, clean);
           setSvg(clean);
           setError("");
         })
         .catch((err) => {
-          if (cancelled) return;
-          // Clean up any stray error element mermaid may have appended
+          // Clean up any stray error element mermaid may have appended, even if cancelled
           document.getElementById(`d${renderId}`)?.remove();
+          if (cancelled) return;
           setError(err instanceof Error ? err.message : "Invalid Mermaid syntax");
         });
       return () => {
         cancelled = true;
+        document.getElementById(`d${renderId}`)?.remove();
       };
     },
   );
@@ -1111,7 +1447,11 @@ function SvgPreview(props: { code: string }) {
   const [view, setView] = createSignal<"preview" | "source">("preview");
   const [copied, setCopied] = createSignal(false);
   const safeSvg = createMemo(() =>
-    DOMPurify.sanitize(props.code, { USE_PROFILES: { svg: true, svgFilters: true } }),
+    DOMPurify.sanitize(props.code, {
+      USE_PROFILES: { svg: true, svgFilters: true },
+      FORBID_TAGS: ["style", "foreignObject", "script"],
+      FORBID_ATTR: ["style"],
+    }),
   );
   const copy = () => {
     void navigator.clipboard?.writeText(props.code).then(() => {
@@ -1179,7 +1519,9 @@ function CodeBlock(props: {
     () => hlReady(),
     (ready) => {
       if (ready) return;
-      void loadHighlighter().then(() => setHlReady(true));
+      void loadHighlighter()
+        .then(() => setHlReady(true))
+        .catch(() => {});
     },
   );
 
@@ -1194,6 +1536,7 @@ function CodeBlock(props: {
     // Skip O(N^2) syntax highlighting on every token while a code fence is still streaming
     if (props.closed === false) return "";
     if (!hlReady() || !cachedHl) return "";
+    void cachedHl.highlighterGrammarVersion();
     return cachedHl.highlightCode(props.text, props.lang);
   });
 
@@ -1391,17 +1734,83 @@ function ProseSegment(props: {
   text: string;
   hasFileOpener: boolean;
   hasThreadOpener: boolean;
+  skipCache?: boolean;
   onClick: (e: MouseEvent) => void;
 }) {
-  const html = createMemo(() =>
-    renderProseHtml(props.text, props.hasFileOpener, props.hasThreadOpener),
+  let containerRef: HTMLDivElement | undefined;
+  const html = createMemo(() => {
+    if (hasMathSyntax(props.text)) void katexReady();
+    return renderProseHtml(props.text, props.hasFileOpener, props.hasThreadOpener, Boolean(props.skipCache));
+  });
+
+  createEffect(
+    () => html(),
+    () => {
+      const root = containerRef;
+      if (!root) return;
+      const mediaEls = Array.from(
+        root.querySelectorAll<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>(
+          "img[data-auth-src], video[data-auth-src], audio[data-auth-src]",
+        ),
+      );
+      if (mediaEls.length === 0) return;
+
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const revokers: Array<() => void> = [];
+      const revokeAll = () => {
+        while (revokers.length > 0) {
+          const fn = revokers.pop();
+          try {
+            fn?.();
+          } catch {}
+        }
+      };
+
+      const byUrl = new Map<string, Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>>();
+      for (const el of mediaEls) {
+        const authSrc = (el.getAttribute("data-auth-src") || "").trim();
+        if (!authSrc || !needsAuthorizedFetch(authSrc)) continue;
+        const list = byUrl.get(authSrc);
+        if (list) list.push(el);
+        else byUrl.set(authSrc, [el]);
+      }
+
+      for (const [authSrc, els] of byUrl) {
+        void fetchAuthorizedBlobUrl(authSrc, { signal: ctrl?.signal })
+          .then((res) => {
+            if (cancelled) {
+              res.revoke();
+              return;
+            }
+            revokers.push(res.revoke);
+            for (const el of els) {
+              if (el.isConnected) {
+                el.src = res.url;
+              }
+            }
+          })
+          .catch(() => {
+            // Ignore aborted or failed media loads
+          });
+      }
+
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        revokeAll();
+      };
+    },
   );
-  return <div class="md-html" onClick={props.onClick} innerHTML={html()} />;
+
+  return <div ref={containerRef} class="md-html" onClick={props.onClick} innerHTML={html()} />;
 }
 
 export function RichText(props: {
   text: string;
   mono?: boolean;
+  streaming?: boolean;
+  allowHtmlRender?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenThreadRef?: (threadRef: string) => void;
   onOpenPr?: (pr: PrReference) => void;
@@ -1416,10 +1825,9 @@ export function RichText(props: {
   defaultShowSource?: boolean;
 }) {
   const [showSource, setShowSource] = createSignal(Boolean(props.defaultShowSource));
-  const [hovered, setHovered] = createSignal(false);
   const [sourceCopied, setSourceCopied] = createSignal(false);
 
-  const segments = createMemo(() => splitSegments(props.text));
+  const segments = createMemo(() => splitSegments(props.text, Boolean(props.streaming)));
   // Anchor each PR owned by this turn right below the exact markdown paragraph where it first appears
   const prPlacementBySegIdx = createMemo(() => {
     const map = new Map<number, PrReference[]>();
@@ -1523,45 +1931,65 @@ export function RichText(props: {
     if (img && props.onPreviewImage) {
       e.preventDefault();
       e.stopPropagation();
-      props.onPreviewImage(img.getAttribute("data-full-src") || img.src, img.alt || "Image");
+      const fullAttr = img.getAttribute("data-full-src") || "";
+      const targetUrl = getApiTarget()?.url || "";
+      const trustedFull =
+        UPLOAD_THUMB_IMG_RE.test(fullAttr) ||
+        fullAttr.startsWith("/api/uploads/") ||
+        fullAttr.startsWith("/api/files/raw") ||
+        (targetUrl !== "" &&
+          (fullAttr.startsWith(`${targetUrl}/api/uploads/`) ||
+            fullAttr.startsWith(`${targetUrl}/api/files/raw`)))
+          ? fullAttr
+          : "";
+      const rawCandidate = trustedFull || img.getAttribute("data-auth-src") || img.getAttribute("src") || "";
+      const safeUrl = safeImageUrl(rawCandidate);
+      if (safeUrl) {
+        props.onPreviewImage(safeUrl, img.alt || "Image");
+      }
       return;
     }
     const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
     if (anchor) {
       const href = (anchor.getAttribute("href") || "").trim();
-      if (href.startsWith("http://") || href.startsWith("https://")) {
+      if (/^\/[\\/]/.test(href)) {
         e.preventDefault();
         e.stopPropagation();
+        return;
+      }
+      if (/^https?:\/\//i.test(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const safeHref = safeExternalOpenUrl(href);
+        if (!safeHref) return;
         if (!e.ctrlKey && !e.metaKey && !e.shiftKey && props.onOpenPr) {
-          const pr = parsePrUrl(href);
+          const pr = parsePrUrl(safeHref);
           if (pr) {
             props.onOpenPr(pr);
             return;
           }
         }
-        openInExternalBrowser(href);
+        openInExternalBrowser(safeHref);
       }
     }
   };
 
-  if (props.mono) {
-    return (
-      <pre class="md-shell-pre">
-        <code>{props.text}</code>
-      </pre>
-    );
-  }
-
   return (
+    <Show
+      when={!props.mono}
+      fallback={
+        <pre class="md-shell-pre">
+          <code>{props.text}</code>
+        </pre>
+      }
+    >
     <div
       class="md-prose"
       style="position:relative;"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
     >
-      <Show when={allowToggle() && (hovered() || showSource() || props.showSourceToggle === true)}>
+      <Show when={allowToggle()}>
         <div
-          class="md-source-toggle-bar"
+          class={`md-source-toggle-bar ${showSource() || props.showSourceToggle === true ? "is-pinned" : ""}`}
           style="position:absolute;top:0;right:0;z-index:4;display:flex;align-items:center;gap:4px;"
         >
           <Show when={showSource()}>
@@ -1621,6 +2049,7 @@ export function RichText(props: {
                       text={seg().text}
                       hasFileOpener={Boolean(props.onOpenFile)}
                       hasThreadOpener={Boolean(props.onOpenThreadRef)}
+                      skipCache={Boolean(props.streaming) && idx === segments().length - 1}
                       onClick={handleProseClick}
                     />
                   }
@@ -1633,12 +2062,13 @@ export function RichText(props: {
                           when={cs().lang === "svg" && cs().closed}
                           fallback={
                             <Show
-                              when={
-                                (cs().lang === "html-render" ||
-                                  cs().lang === "html-preview" ||
-                                  cs().lang === "duet-html") &&
-                                cs().closed
-                              }
+                                when={
+                                  Boolean(props.allowHtmlRender) &&
+                                  (cs().lang === "html-render" ||
+                                    cs().lang === "html-preview" ||
+                                    cs().lang === "duet-html") &&
+                                  cs().closed
+                                }
                               fallback={
                                 <Show
                                   when={
@@ -1703,5 +2133,6 @@ export function RichText(props: {
         </For>
       </Show>
     </div>
+    </Show>
   );
 }

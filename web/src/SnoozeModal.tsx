@@ -155,11 +155,19 @@ export function SnoozeModal(props: SnoozeModalProps) {
       setRelAmount("2");
       setRelUnit("hours");
       setLimitAutoResume(false);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
 
-  const customValidation = createMemo(() => {
-    const now = Date.now();
+  const computeCustomSnooze = (now = Date.now()) => {
     if (customMode() === "relative") {
       const amt = Number(relAmount().trim());
       if (!Number.isFinite(amt) || amt <= 0) {
@@ -190,7 +198,9 @@ export function SnoozeModal(props: SnoozeModalProps) {
     }
     const mins = Math.max(1, Math.round((ms - now) / 60000));
     return { valid: true, untilMs: ms, durationMins: mins, error: "" };
-  });
+  };
+
+  const customValidation = createMemo(() => computeCustomSnooze());
 
   const submitSnooze = async (untilMs: number, durationMins: number) => {
     const ids = props.runIds.filter(Boolean);
@@ -455,8 +465,9 @@ export function SnoozeModal(props: SnoozeModalProps) {
                         disabled={submitting()}
                         style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:8px 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);cursor:pointer;text-align:left;transition:border-color 90ms ease, background 90ms ease;"
                         onClick={() => {
-                          const ms = targetMs();
-                          const mins = Math.max(1, Math.round((ms - Date.now()) / 60000));
+                          const now = Date.now();
+                          const ms = resolvePresetTargetMs(p(), now);
+                          const mins = Math.max(1, Math.round((ms - now) / 60000));
                           void submitSnooze(ms, mins);
                         }}
                       >
@@ -593,8 +604,11 @@ export function SnoozeModal(props: SnoozeModalProps) {
                 class="send-btn primary"
                 disabled={!customValidation().valid || submitting() || props.runIds.length === 0}
                 onClick={() => {
-                  const v = customValidation();
-                  if (!v.valid) return;
+                  const v = computeCustomSnooze(Date.now());
+                  if (!v.valid) {
+                    setErrMsg(v.error);
+                    return;
+                  }
                   void submitSnooze(v.untilMs, v.durationMins);
                 }}
               >

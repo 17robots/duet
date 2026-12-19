@@ -4,6 +4,8 @@ import {
   type AppearanceMode,
   type AppearancePrefs,
   sanitizeCustomCss,
+  sanitizeCustomVars,
+  sanitizeFontFamily,
 } from "./themes";
 
 export interface ThemeEditorModalProps {
@@ -371,12 +373,13 @@ function parseVsCodeThemeJson(text: string): {
       duetVars?: Record<string, string>;
     };
     if (parsed.duetVars && typeof parsed.duetVars === "object") {
-      const canvas = parsed.duetVars["--canvas"] || "#0c0c0d";
+      const cleanVars = sanitizeCustomVars(parsed.duetVars) ?? {};
+      const canvas = cleanVars["--canvas"] || "#0c0c0d";
       return {
         ok: true,
         name: parsed.name || "Imported Duet Theme",
         mode: relativeLum(canvas) > 0.42 ? "light" : "dark",
-        vars: parsed.duetVars,
+        vars: cleanVars,
       };
     }
     const colors = parsed.colors;
@@ -490,7 +493,9 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
   };
 
   const setSemanticVar = (varName: string, value: string) => {
-    const next = { ...currentVars(), [varName]: value };
+    const clean = sanitizeCustomVars({ [varName]: value });
+    if (!clean) return;
+    const next = { ...currentVars(), ...clean };
     props.onUpdatePrefs({ customThemeVars: next });
   };
 
@@ -565,7 +570,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
     a.href = url;
     a.download = `duet-theme-${props.prefs.theme}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     props.onToast?.("Exported VS Code compatible theme .json");
   };
 
@@ -576,7 +581,13 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
         .queryLocalFonts;
       if (typeof q === "function") {
         const raw = await q();
-        const uniq = Array.from(new Set(raw.map((f) => f.family).filter(Boolean))).sort();
+        const uniq = Array.from(
+          new Set(
+            raw
+              .map((f) => sanitizeFontFamily(f.family))
+              .filter((f): f is string => Boolean(f)),
+          ),
+        ).sort();
         if (uniq.length > 0) {
           const mapped = uniq.slice(0, 120).map((family) => ({
             family,
@@ -1081,7 +1092,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       class="settings-input"
                       value={props.prefs.uiFont ?? ""}
                       onChange={(e) =>
-                        props.onUpdatePrefs({ uiFont: e.currentTarget.value || undefined })
+                        props.onUpdatePrefs({ uiFont: sanitizeFontFamily(e.currentTarget.value) })
                       }
                     >
                       <option value="">Default (Inter / System Sans)</option>
@@ -1117,7 +1128,9 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       class="settings-input"
                       value={props.prefs.composerFont ?? ""}
                       onChange={(e) =>
-                        props.onUpdatePrefs({ composerFont: e.currentTarget.value || undefined })
+                        props.onUpdatePrefs({
+                          composerFont: sanitizeFontFamily(e.currentTarget.value),
+                        })
                       }
                     >
                       <option value="">Inherit Interface Font</option>
@@ -1153,7 +1166,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       class="settings-input"
                       value={props.prefs.codeFont ?? ""}
                       onChange={(e) =>
-                        props.onUpdatePrefs({ codeFont: e.currentTarget.value || undefined })
+                        props.onUpdatePrefs({ codeFont: sanitizeFontFamily(e.currentTarget.value) })
                       }
                     >
                       <option value="">Default (JetBrains Mono)</option>
@@ -1189,7 +1202,9 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       class="settings-input"
                       value={props.prefs.terminalFont ?? ""}
                       onChange={(e) =>
-                        props.onUpdatePrefs({ terminalFont: e.currentTarget.value || undefined })
+                        props.onUpdatePrefs({
+                          terminalFont: sanitizeFontFamily(e.currentTarget.value),
+                        })
                       }
                     >
                       <option value="">Default Monospace</option>
@@ -1280,7 +1295,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                   <div style="padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);">
                     <div style="font-size:10px;color:var(--text-muted);margin-bottom:4px;">INTERFACE &amp; COMPOSER PREVIEW</div>
                     <div
-                      style={`font-family:${props.prefs.uiFont || "var(--sans)"};font-size:${
+                      style={`font-family:${sanitizeFontFamily(props.prefs.uiFont) || "var(--sans)"};font-size:${
                         props.prefs.uiFontSize ?? 13.5
                       }px;color:var(--text);margin-bottom:6px;`}
                     >
@@ -1288,7 +1303,9 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                     </div>
                     <div
                       style={`padding:7px 9px;border-radius:6px;border:1px solid var(--border);background:var(--surface-elevated);font-family:${
-                        props.prefs.composerFont || props.prefs.uiFont || "var(--sans)"
+                        sanitizeFontFamily(props.prefs.composerFont) ||
+                        sanitizeFontFamily(props.prefs.uiFont) ||
+                        "var(--sans)"
                       };font-size:${props.prefs.composerFontSize ?? 14}px;color:var(--text-soft);`}
                     >
                       Refactor the token parser and add unit tests…
@@ -1298,12 +1315,12 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                     <div style="font-size:10px;color:var(--text-muted);margin-bottom:4px;">CODE &amp; TERMINAL PREVIEW</div>
                     <pre
                       style={`margin:0 0 6px;padding:6px 8px;border-radius:6px;background:var(--canvas);font-family:${
-                        props.prefs.codeFont || "var(--mono)"
+                        sanitizeFontFamily(props.prefs.codeFont) || "var(--mono)"
                       };font-size:${props.prefs.codeFontSize ?? 12.5}px;color:var(--ok);overflow:hidden;`}
                     >{`+ const palette = deriveTheme(bg, accent);`}</pre>
                     <div
                       style={`padding:6px 8px;border-radius:6px;background:#08090c;font-family:${
-                        props.prefs.terminalFont || "var(--mono)"
+                        sanitizeFontFamily(props.prefs.terminalFont) || "var(--mono)"
                       };font-size:${props.prefs.terminalFontSize ?? 13}px;color:var(--accent);`}
                     >
                       $ bun run typecheck ✓ 0 errors

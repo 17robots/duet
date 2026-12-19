@@ -10,14 +10,83 @@ use "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/sync"
 use "std/time"
+
+struct CuBinCacheEntry {
+  name_buf: [32]u8,
+  name_len: usize,
+  path_buf: [256]u8,
+  path_len: usize,
+  checked_ms: i64,
+}
+
+struct CuBinCache {
+  lock: sync.Mutex,
+  count: usize,
+  entries: [16]CuBinCacheEntry,
+}
+
+g_cu_bin_cache: CuBinCache
+
+fn cu_discover_binary(name: str) str in region {
+  if name.len == 0 || name.len > 32 { return discover_binary(name) }
+  now := unix_ms()
+  path_copy: [256]u8
+  copy_len: usize = 0
+  found_hit := false
+
+  sync.lock(&g_cu_bin_cache.lock)
+  for i in 0..g_cu_bin_cache.count {
+    ent := &g_cu_bin_cache.entries[i]
+    if ent.name_len == name.len && strings.from_bytes(ent.name_buf[..ent.name_len]) == name {
+      if now - ent.checked_ms < 60_000 {
+        copy_len = ent.path_len
+        for k in 0..copy_len { path_copy[k] = ent.path_buf[k] }
+        found_hit = true
+      }
+      break
+    }
+  }
+  sync.unlock(&g_cu_bin_cache.lock)
+  if found_hit {
+    return #clone(strings.from_bytes(path_copy[..copy_len]))
+  }
+
+  resolved := discover_binary(name)
+  if resolved.len <= 256 {
+    sync.lock(&g_cu_bin_cache.lock)
+    slot_idx: isize = -1
+    for i in 0..g_cu_bin_cache.count {
+      ent := &g_cu_bin_cache.entries[i]
+      if ent.name_len == name.len && strings.from_bytes(ent.name_buf[..ent.name_len]) == name {
+        slot_idx = #cast(isize, i)
+        break
+      }
+    }
+    if slot_idx < 0 && g_cu_bin_cache.count < g_cu_bin_cache.entries.len {
+      slot_idx = #cast(isize, g_cu_bin_cache.count)
+      g_cu_bin_cache.count += 1
+    }
+    if slot_idx >= 0 {
+      ent := &g_cu_bin_cache.entries[#cast(usize, slot_idx)]
+      for k in 0..name.len { ent.name_buf[k] = name[k] }
+      ent.name_len = name.len
+      for k in 0..resolved.len { ent.path_buf[k] = resolved[k] }
+      ent.path_len = resolved.len
+      ent.checked_ms = now
+    }
+    sync.unlock(&g_cu_bin_cache.lock)
+  }
+  return resolved
+}
 
 fn cu_resolve_abs_cwd() str in region {
   // Always prefer kernel getcwd (`process.current_directory`) over inherited `$PWD`,
   // because systemd sets WorkingDirectory while leaving `$PWD` pointing at $HOME.
   cur := strings.trim(process.current_directory() catch "")
   if cur.len > 0 && strings.starts_with(cur, "/") { return trim_trailing_slash(cur) }
-  pwd_bin := discover_binary("pwd")
+  pwd_bin := cu_discover_binary("pwd")
   if pwd_bin.len > 0 {
     argv: [2]str = [pwd_bin, "-P"]
     cap := run_lab_cmd(pwd_bin, argv[..], ".") catch { break CmdCaptured{} }
@@ -30,17 +99,17 @@ fn cu_resolve_abs_cwd() str in region {
 }
 
 fn cu_detect_screenshot_backend() str in region {
-  if discover_binary("niri").len > 0 { return "niri" }
-  if discover_binary("grim").len > 0 { return "grim" }
-  if discover_binary("scrot").len > 0 { return "scrot" }
+  if cu_discover_binary("niri").len > 0 { return "niri" }
+  if cu_discover_binary("grim").len > 0 { return "grim" }
+  if cu_discover_binary("scrot").len > 0 { return "scrot" }
   return ""
 }
 
 fn cu_detect_input_backend() str in region {
-  has_ydotool := discover_binary("ydotool").len > 0
-  has_wtype := discover_binary("wtype").len > 0
-  has_dotool := discover_binary("dotool").len > 0
-  has_xdotool := discover_binary("xdotool").len > 0
+  has_ydotool := cu_discover_binary("ydotool").len > 0
+  has_wtype := cu_discover_binary("wtype").len > 0
+  has_dotool := cu_discover_binary("dotool").len > 0
+  has_xdotool := cu_discover_binary("xdotool").len > 0
   if has_ydotool && has_wtype { return "ydotool+wtype" }
   if has_ydotool { return "ydotool" }
   if has_dotool { return "dotool" }
@@ -50,10 +119,10 @@ fn cu_detect_input_backend() str in region {
 }
 
 fn cu_detect_clipboard_backend() str in region {
-  if discover_binary("wl-copy").len > 0 && discover_binary("wl-paste").len > 0 {
+  if cu_discover_binary("wl-copy").len > 0 && cu_discover_binary("wl-paste").len > 0 {
     return "wl-clipboard"
   }
-  if discover_binary("xclip").len > 0 { return "xclip" }
+  if cu_discover_binary("xclip").len > 0 { return "xclip" }
   return ""
 }
 
@@ -97,7 +166,7 @@ fn cu_append_log(
 
 fn cu_list_niri_outputs() []ComputerOutputInfo in region {
   empty: []ComputerOutputInfo
-  niri := discover_binary("niri")
+  niri := cu_discover_binary("niri")
   if niri.len == 0 { return empty }
   argv: [4]str = [niri, "msg", "--json", "outputs"]
   cap := run_lab_cmd(niri, argv[..], ".") catch { return empty }
@@ -132,7 +201,7 @@ fn cu_list_niri_outputs() []ComputerOutputInfo in region {
 
 fn cu_list_niri_windows() []ComputerWindowInfo in region {
   empty: []ComputerWindowInfo
-  niri := discover_binary("niri")
+  niri := cu_discover_binary("niri")
   if niri.len == 0 { return empty }
   argv: [4]str = [niri, "msg", "--json", "windows"]
   cap := run_lab_cmd(niri, argv[..], ".") catch { return empty }
@@ -216,15 +285,21 @@ fn computer_set_safety(eng: *Engine, req: *const ComputerSafetyRequest) Computer
 }
 
 fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotRequest) ComputerScreenshotResponse in region {
+  if get_kv_setting_db(eng, "computer.halted") == "1" {
+    return ComputerScreenshotResponse{
+      ok: false,
+      error: "Emergency Stop is active — resume Computer Use to capture screenshots",
+    }
+  }
   fs.make_directory_all(".duet/uploads") catch {}
   ts := unix_ms()
-  fname := strings.format("cu-{}.png", ts)
+  fname := strings.format("cu-{}-{}.png", ts, generate_random_hex(6))
   rel_path := strings.format(".duet/uploads/{}", fname)
   abs_cwd := cu_resolve_abs_cwd()
   abs_path := strings.format("{}/{}", abs_cwd, rel_path)
   target_label: str = "screen"
 
-  niri := discover_binary("niri")
+  niri := cu_discover_binary("niri")
   if niri.len > 0 {
     if req.window_id > 0 {
       target_label = strings.format("window:{}", req.window_id)
@@ -274,7 +349,7 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
       time.sleep(50 * time.Millisecond)
     }
   } else {
-    grim := discover_binary("grim")
+    grim := cu_discover_binary("grim")
     if grim.len > 0 {
       argv: [2]str = [grim, abs_path]
       cap := run_lab_cmd(grim, argv[..], ".") catch { break CmdCaptured{} }
@@ -282,7 +357,7 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
         return ComputerScreenshotResponse{ ok: false, error: "grim screenshot failed" }
       }
     } else {
-      scrot := discover_binary("scrot")
+      scrot := cu_discover_binary("scrot")
       if scrot.len > 0 {
         argv: [2]str = [scrot, abs_path]
         cap := run_lab_cmd(scrot, argv[..], ".") catch { break CmdCaptured{} }
@@ -323,6 +398,34 @@ fn is_safe_computer_key(k: str) bool {
   return true
 }
 
+fn has_shell_metachars(s: str) bool {
+  for i in 0..s.len {
+    ch := s[i]
+    if ch == ';' || ch == '|' || ch == '&' || ch == '$' || ch == '`' ||
+      ch == '(' || ch == ')' || ch == '<' || ch == '>' ||
+      ch == '\n' || ch == '\r' || ch == '\'' || ch == '"' || ch == '\\'
+    {
+      return true
+    }
+  }
+  return false
+}
+
+fn is_safe_app_binary_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  if strings.contains(name, "..") || name[0] == '-' { return false }
+  for i in 0..name.len {
+    ch := name[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == '+'
+    if !ok { return false }
+  }
+  return true
+}
+
 fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) ComputerActionResponse in region {
   if get_kv_setting_db(eng, "computer.halted") == "1" {
     return ComputerActionResponse{
@@ -332,11 +435,19 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   }
   mode := get_kv_setting_db(eng, "computer.safety_mode")
-  if mode == "observe" && req.action != "clipboard_get" {
+  if mode.len == 0 { mode = "confirm" }
+  if mode == "observe" {
     return ComputerActionResponse{
       ok: false,
       action: req.action,
-      error: "Computer Use is in Observe-only mode — switch to Confirm or Auto to control the desktop",
+      error: "Computer Use is in Observe-only mode — switch to Confirm or Auto to run actions or read clipboard",
+    }
+  }
+  if mode == "confirm" && !req.confirmed {
+    return ComputerActionResponse{
+      ok: false,
+      action: req.action,
+      error: "Computer Use is in Confirm mode — explicit user confirmation is required before running desktop actions",
     }
   }
 
@@ -348,7 +459,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
   target: str = ""
 
   if act == "focus_window" {
-    niri := discover_binary("niri")
+    niri := cu_discover_binary("niri")
     if niri.len == 0 || req.window_id <= 0 {
       err_msg = "compositor IPC and a valid window_id are required"
     } else {
@@ -360,7 +471,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       if ok { detail = strings.format("Focused window {}", req.window_id) } else { err_msg = "Failed focusing window" }
     }
   } else if act == "close_window" {
-    niri := discover_binary("niri")
+    niri := cu_discover_binary("niri")
     if niri.len == 0 || req.window_id <= 0 {
       err_msg = "compositor IPC and a valid window_id are required"
     } else {
@@ -372,20 +483,94 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       if ok { detail = strings.format("Closed window {}", req.window_id) } else { err_msg = "Failed closing window" }
     }
   } else if act == "launch_app" {
-    niri := discover_binary("niri")
+    niri := cu_discover_binary("niri")
     cmd := strings.trim(req.text)
-    if niri.len == 0 || cmd.len == 0 {
-      err_msg = "compositor IPC and a command/app name are required"
+    if cmd.len == 0 {
+      err_msg = "an application binary name is required"
+    } else if has_shell_metachars(cmd) {
+      err_msg = "Shell metacharacters are not permitted in launch_app"
     } else {
       target = cmd
-      sh := discover_binary("sh")
-      argv: [8]str = [niri, "msg", "action", "spawn", "--", sh, "-lc", cmd]
-      cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
-      ok = cap.exit.code == 0
-      if ok { detail = strings.format("Launched {}", cmd) } else { err_msg = "Failed launching app" }
+      // Split whitespace-delimited binary + up to 6 simple arguments (no shell invocation)
+      toks: [7]str
+      tcnt: usize = 0
+      pos: usize = 0
+      for pos < cmd.len && tcnt < toks.len {
+        for pos < cmd.len && (cmd[pos] == ' ' || cmd[pos] == '\t') { pos += 1 }
+        if pos >= cmd.len { break }
+        start := pos
+        for pos < cmd.len && cmd[pos] != ' ' && cmd[pos] != '\t' { pos += 1 }
+        toks[tcnt] = cmd[start..pos]
+        tcnt += 1
+      }
+      if tcnt == 0 || !is_safe_app_binary_name(toks[0]) {
+        err_msg = "Invalid application executable name"
+      } else if strings.ends_with(toks[0], ".desktop") && !strings.contains(toks[0], "/") {
+        gtkl := cu_discover_binary("gtk-launch")
+        if gtkl.len == 0 {
+          err_msg = "gtk-launch not found on PATH for .desktop app launch"
+        } else if niri.len > 0 {
+          argv: [7]str = [niri, "msg", "action", "spawn", "--", gtkl, toks[0]]
+          cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
+          ok = cap.exit.code == 0
+          if ok { detail = strings.format("Launched {}", toks[0]) } else { err_msg = "Failed launching desktop app" }
+        } else {
+          argv: [2]str = [gtkl, toks[0]]
+          spawn_detached_no_zombie(gtkl, argv[..]) catch {
+            err_msg = "Failed launching desktop app"
+          }
+          if err_msg.len == 0 {
+            ok = true
+            detail = strings.format("Launched {}", toks[0])
+          }
+        }
+      } else {
+        exe := cu_discover_binary(toks[0])
+        if exe.len == 0 {
+          err_msg = strings.format("Application binary '{}' not found on PATH", toks[0])
+        } else if niri.len > 0 {
+          argv: [12]str
+          argc: usize = 0
+          argv[argc] = niri
+          argc += 1
+          argv[argc] = "msg"
+          argc += 1
+          argv[argc] = "action"
+          argc += 1
+          argv[argc] = "spawn"
+          argc += 1
+          argv[argc] = "--"
+          argc += 1
+          argv[argc] = exe
+          argc += 1
+          for i in 1..tcnt {
+            argv[argc] = toks[i]
+            argc += 1
+          }
+          cap := run_lab_cmd(niri, argv[..argc], ".") catch { break CmdCaptured{} }
+          ok = cap.exit.code == 0
+          if ok { detail = strings.format("Launched {}", toks[0]) } else { err_msg = "Failed launching app" }
+        } else {
+          argv: [8]str
+          argc: usize = 0
+          argv[argc] = exe
+          argc += 1
+          for i in 1..tcnt {
+            argv[argc] = toks[i]
+            argc += 1
+          }
+          spawn_detached_no_zombie(exe, argv[..argc]) catch {
+            err_msg = "Failed launching app"
+          }
+          if err_msg.len == 0 {
+            ok = true
+            detail = strings.format("Launched {}", toks[0])
+          }
+        }
+      }
     }
   } else if act == "clipboard_get" {
-    wlp := discover_binary("wl-paste")
+    wlp := cu_discover_binary("wl-paste")
     target = "clipboard"
     if wlp.len > 0 {
       argv: [2]str = [wlp, "--no-newline"]
@@ -397,7 +582,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       err_msg = "wl-paste not installed"
     }
   } else if act == "clipboard_set" {
-    wlc := discover_binary("wl-copy")
+    wlc := cu_discover_binary("wl-copy")
     target = "clipboard"
     if wlc.len > 0 {
       argv: [3]str = [wlc, "--", req.text]
@@ -409,8 +594,8 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   } else if act == "click" || act == "double_click" || act == "right_click" || act == "move" {
     target = strings.format("({},{})", req.x, req.y)
-    ydo := discover_binary("ydotool")
-    xdo := discover_binary("xdotool")
+    ydo := cu_discover_binary("ydotool")
+    xdo := cu_discover_binary("xdotool")
     xs := strings.format("{}", req.x)
     ys := strings.format("{}", req.y)
     if ydo.len > 0 {
@@ -432,19 +617,23 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       }
       if ok { detail = strings.format("{} at {}", act, target) } else { err_msg = "ydotool failed (is ydotoold running?)" }
     } else if xdo.len > 0 {
+      cx := if req.x < 0 { 0 } else { req.x }
+      cy := if req.y < 0 { 0 } else { req.y }
+      cxs := strings.format("{}", cx)
+      cys := strings.format("{}", cy)
       if act == "move" {
-        argv: [4]str = [xdo, "mousemove", xs, ys]
+        argv: [5]str = [xdo, "mousemove", "--", cxs, cys]
         cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
         ok = cap.exit.code == 0
       } else {
         btn: str = "1"
         if act == "right_click" { btn = "3" }
         if act == "double_click" {
-          argv: [8]str = [xdo, "mousemove", xs, ys, "click", "--repeat", "2", btn]
+          argv: [9]str = [xdo, "mousemove", "--", cxs, cys, "click", "--repeat", "2", btn]
           cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
           ok = cap.exit.code == 0
         } else {
-          argv: [6]str = [xdo, "mousemove", xs, ys, "click", btn]
+          argv: [7]str = [xdo, "mousemove", "--", cxs, cys, "click", btn]
           cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
           ok = cap.exit.code == 0
         }
@@ -455,9 +644,9 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   } else if act == "type" {
     target = strings.format("{} chars", req.text.len)
-    wt := discover_binary("wtype")
-    ydo := discover_binary("ydotool")
-    xdo := discover_binary("xdotool")
+    wt := cu_discover_binary("wtype")
+    ydo := cu_discover_binary("ydotool")
+    xdo := cu_discover_binary("xdotool")
     if wt.len > 0 {
       argv: [3]str = [wt, "--", req.text]
       cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
@@ -481,8 +670,8 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     if !is_safe_computer_key(req.key) {
       err_msg = "Invalid key name"
     } else {
-      wt := discover_binary("wtype")
-      xdo := discover_binary("xdotool")
+      wt := cu_discover_binary("wtype")
+      xdo := cu_discover_binary("xdotool")
       if wt.len > 0 {
         argv: [3]str = [wt, "-k", req.key]
         cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
@@ -499,7 +688,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   } else if act == "scroll" {
     target = strings.format("dy={}", req.delta_y)
-    ydo := discover_binary("ydotool")
+    ydo := cu_discover_binary("ydotool")
     if ydo.len > 0 {
       dy := strings.format("{}", req.delta_y)
       argv: [6]str = [ydo, "mousemove", "--wheel", "--", "0", dy]

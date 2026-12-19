@@ -1,5 +1,11 @@
 import { Show, createEffect, createMemo, createSignal } from "solid-js";
-import { api, resolveAssetUrl } from "./api";
+import {
+  api,
+  fetchAuthenticatedText,
+  fetchAuthorized,
+  getApiTarget,
+  onApiTargetChange,
+} from "./api";
 import {
   IconCheck,
   IconCode,
@@ -25,6 +31,15 @@ const MAX_HTML_HEIGHT_CACHE = 64;
 const htmlDocCache = new Map<string, string>();
 const htmlHeightCache = new Map<string, number>();
 
+onApiTargetChange(() => {
+  htmlDocCache.clear();
+  htmlHeightCache.clear();
+});
+
+function scopedDocKey(url: string): string {
+  return `${getApiTarget()?.url ?? ""}::${url}`;
+}
+
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -35,10 +50,21 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
   }
 }
 
+function sanitizeCssVarValue(val: string): string {
+  return val
+    .replace(/<\/style/gi, "")
+    .replace(/<\/script/gi, "")
+    .replace(/\/\*|\*\//g, "")
+    .replace(/(?:url|image-set|cross-fade|expression)\s*\(/gi, "")
+    .replace(/[;{}<>\\\u0000-\u001f\u007f]/g, "")
+    .trim();
+}
+
 function readThemeVars(): Record<string, string> {
   const root = document.documentElement;
   const cs = getComputedStyle(root);
-  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const v = (name: string, fallback: string) =>
+    sanitizeCssVarValue(cs.getPropertyValue(name).trim()) || fallback;
   const isLight = root.getAttribute("data-theme") === "paper";
   const bg = v("--bg", isLight ? "#f5f5f7" : "#0c0c0d");
   const fg = v("--text", isLight ? "#111318" : "#f2f2f3");
@@ -96,12 +122,14 @@ function readThemeVars(): Record<string, string> {
   };
 }
 
+const SANDBOX_CSP =
+  "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; form-action 'none'; base-uri 'none';";
+
 function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<string, string>): string {
   const varLines = Object.entries(vars)
-    .map(([k, val]) => `${k}: ${val};`)
+    .map(([k, val]) => `${k}: ${sanitizeCssVarValue(val)};`)
     .join("\n    ");
-  const injectedHead = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none';" />
-<style id="__duet_theme_base">
+  const baseCssText = `
   :root {
     ${varLines}
   }
@@ -118,10 +146,11 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
     overflow-y: hidden;
     -webkit-font-smoothing: antialiased;
   }
-</style>
-<script>
+`;
+  const safeFrameId = JSON.stringify(frameId).replace(/</g, "\\u003c");
+  const bridgeScriptText = `
 (function() {
-  var FID = ${JSON.stringify(frameId)};
+  var FID = ${safeFrameId};
   var lastH = 0;
   var rafId = 0;
   function measureNow() {
@@ -145,6 +174,7 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
     rafId = requestAnimationFrame(measureNow);
   }
   window.addEventListener("message", function(ev) {
+    if (ev.source !== window.parent) return;
     var d = ev && ev.data;
     if (!d || d.type !== "duet:html-theme" || !d.vars) return;
     var root = document.documentElement;
@@ -172,32 +202,63 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
   });
   document.addEventListener("DOMContentLoaded", measureNow);
 })();
-</script>`;
+`;
 
   const trimmed = rawHtml.trim();
-  const hasHtmlTag = /<html[\s>]/i.test(trimmed);
-  const hasHeadClose = /<\/head>/i.test(trimmed);
-  const hasHeadOpen = /<head[\s>]/i.test(trimmed);
+  if (typeof DOMParser !== "undefined") {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(trimmed, "text/html");
+      // Remove any pre-existing CSP meta tags or <base> tags so our CSP is authoritative
+      doc
+        .querySelectorAll('meta[http-equiv="content-security-policy" i], base')
+        .forEach((el) => el.remove());
 
-  if (hasHeadOpen) {
-    return trimmed.replace(/<head([^>]*)>/i, `<head$1>\n${injectedHead}`);
+      let head = doc.head;
+      if (!head && doc.documentElement) {
+        head = doc.createElement("head");
+        doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+      }
+      if (head && doc.documentElement) {
+        const cspMeta = doc.createElement("meta");
+        cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
+        cspMeta.setAttribute("content", SANDBOX_CSP);
+
+        const styleEl = doc.createElement("style");
+        styleEl.id = "__duet_theme_base";
+        styleEl.textContent = baseCssText;
+
+        const scriptEl = doc.createElement("script");
+        scriptEl.textContent = bridgeScriptText;
+
+        const first = head.firstChild;
+        head.insertBefore(cspMeta, first);
+        head.insertBefore(styleEl, first);
+        head.insertBefore(scriptEl, first);
+        return `<!doctype html>\n${doc.documentElement.outerHTML}`;
+      }
+    } catch {
+      // Fall through to safe prefix wrapper below
+    }
   }
-  if (hasHeadClose) {
-    return trimmed.replace(/<\/head>/i, `${injectedHead}\n</head>`);
-  }
-  if (hasHtmlTag) {
-    return trimmed.replace(/<html([^>]*)>/i, `<html$1>\n<head><meta charset="utf-8" />${injectedHead}</head>`);
-  }
-  return `<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />${injectedHead}</head><body>${trimmed}</body></html>`;
+
+  const escapedStyle = baseCssText.replace(/<\/style/gi, "<\\/style");
+  const escapedScript = bridgeScriptText.replace(/<\/script/gi, "<\\/script");
+  return `<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}" /><style id="__duet_theme_base">${escapedStyle}</style><script>${escapedScript}</script></head><body>${trimmed}</body></html>`;
 }
 
 export function HtmlRenderCard(props: HtmlRenderCardProps) {
   const frameId = props.id || `duet-html-${++frameSeq}`;
-  const cacheKey = () => props.url || props.id || "";
-  const initialCachedHtml = props.html || (props.url ? htmlDocCache.get(props.url) ?? "" : "");
+  const cacheKey = () => {
+    const raw = props.url || props.id || "";
+    return raw ? scopedDocKey(raw) : "";
+  };
+  const initialDocKey = props.url ? scopedDocKey(props.url) : "";
+  const initialCachedHtml =
+    props.html || (initialDocKey ? htmlDocCache.get(initialDocKey) ?? "" : "");
   const cachedHeight =
-    (props.url ? htmlHeightCache.get(props.url) : undefined) ??
-    (props.id ? htmlHeightCache.get(props.id) : undefined);
+    (initialDocKey ? htmlHeightCache.get(initialDocKey) : undefined) ??
+    (props.id ? htmlHeightCache.get(scopedDocKey(props.id)) : undefined);
   const initialHeightVal = cachedHeight ?? props.initialHeight ?? 180;
 
   const [view, setView] = createSignal<"preview" | "source">(props.defaultView ?? "preview");
@@ -216,7 +277,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
   let iframeRef: HTMLIFrameElement | undefined;
   let modalIframeRef: HTMLIFrameElement | undefined;
   let stageRef: HTMLDivElement | undefined;
-  let loadedUrl = initialCachedHtml && props.url ? props.url : "";
+  let loadedUrl = initialCachedHtml && initialDocKey ? initialDocKey : "";
 
   // Keep rawSource synced without unmounting/refetching when the same URL re-renders on live sync
   createEffect(
@@ -229,30 +290,28 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         return;
       }
       if (!url) return;
-      if (url === loadedUrl && rawSource()) {
+      const docKey = scopedDocKey(url);
+      if (docKey === loadedUrl && rawSource()) {
         setLoading(false);
         return;
       }
-      const cached = htmlDocCache.get(url);
+      const cached = htmlDocCache.get(docKey);
       if (cached) {
-        loadedUrl = url;
+        loadedUrl = docKey;
         if (rawSource() !== cached) setRawSource(cached);
         setLoading(false);
         setLoadErr("");
         return;
       }
       let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       setLoading(true);
       setLoadErr("");
-      void fetch(resolveAssetUrl(url))
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return await res.text();
-        })
+      void fetchAuthenticatedText(url, ctrl?.signal)
         .then((txt) => {
           if (cancelled) return;
-          setBoundedMap(htmlDocCache, url, txt, MAX_HTML_DOC_CACHE);
-          loadedUrl = url;
+          setBoundedMap(htmlDocCache, docKey, txt, MAX_HTML_DOC_CACHE);
+          loadedUrl = docKey;
           setRawSource(txt);
           setLoading(false);
         })
@@ -263,6 +322,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         });
       return () => {
         cancelled = true;
+        ctrl?.abort();
       };
     },
   );
@@ -288,7 +348,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
       };
       window.addEventListener("message", onMsg);
 
-      const obs = new MutationObserver(() => {
+      const syncTheme = () => {
         const vars = readThemeVars();
         try {
           iframeRef?.contentWindow?.postMessage({ type: "duet:html-theme", vars }, "*");
@@ -296,14 +356,17 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         } catch {
           // ignore cross-origin postMessage errors
         }
-      });
+      };
+      const obs = new MutationObserver(syncTheme);
       obs.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["data-theme", "data-accent"],
+        attributeFilter: ["data-theme", "data-accent", "style"],
       });
+      window.addEventListener("duet:theme-change", syncTheme);
 
       return () => {
         window.removeEventListener("message", onMsg);
+        window.removeEventListener("duet:theme-change", syncTheme);
         obs.disconnect();
       };
     },
@@ -357,7 +420,10 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
       if (!res.ok || !res.screenshot_url) {
         throw new Error(res.error || "Render failed");
       }
-      const imgRes = await fetch(resolveAssetUrl(res.screenshot_url));
+      const imgRes = await fetchAuthorized(res.screenshot_url);
+      if (!imgRes.ok) {
+        throw new Error(`Screenshot fetch failed (HTTP ${imgRes.status})`);
+      }
       const blob = await imgRes.blob();
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
@@ -490,6 +556,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                   class={`html-render-iframe ${frameReady() ? "is-ready" : ""}`}
                   title={props.title || "Interactive HTML"}
                   sandbox="allow-scripts"
+                  referrerpolicy="no-referrer"
                   srcdoc={srcDoc()}
                   style={{ height: `${height()}px` }}
                   onLoad={() => setFrameReady(true)}
@@ -539,6 +606,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                 class="html-modal-iframe"
                 title={props.title || "Interactive HTML"}
                 sandbox="allow-scripts"
+                referrerpolicy="no-referrer"
                 srcdoc={srcDoc()}
               />
             </div>

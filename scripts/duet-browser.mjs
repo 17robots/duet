@@ -112,6 +112,136 @@ async function getPages() {
   }
 }
 
+function isObfuscatedIpHost(rawHost) {
+  const h = String(rawHost || "").toLowerCase().replace(/\.+$/, "");
+  if (!h) return false;
+  if (/^\d+$/.test(h)) return true;
+  if (h.startsWith("0x") || h.startsWith("0.") || h.startsWith("0177.") || h.startsWith("0251.")) return true;
+  const parts = h.split(".");
+  const allNumOrHex = parts.length > 0 && parts.every((p) => /^(0x[0-9a-f]+|\d+)$/.test(p));
+  if (allNumOrHex) {
+    if (parts.length < 4) return true;
+    if (parts.some((p) => p.startsWith("0x") || (p.length > 1 && p.startsWith("0")))) return true;
+  }
+  return false;
+}
+
+function isIpv6MappedOrSpecial(host) {
+  if (!host.includes(":")) return false;
+  if (host === "::") return true;
+  if (host.startsWith("fe80:") || host === "fd00:ec2::254") return true;
+  // Block all IPv4-mapped IPv6 (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6
+  if (host.includes(":ffff:") || host.startsWith("::ffff:") || host.includes(".")) return true;
+  // Block expanded IPv6 unspecified/loopback other than canonical "::1"
+  if (host !== "::1" && /^[0:]+1?$/.test(host)) return true;
+  return false;
+}
+
+function isSafeNavigationUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  const rawMatch = trimmed.match(/^https?:\/\/([^/?#]+)/i);
+  if (!rawMatch) return false;
+  const rawAuth = rawMatch[1].toLowerCase();
+  if (!rawAuth || rawAuth.includes("@")) return false;
+  let rawHost = rawAuth;
+  if (rawAuth.startsWith("[")) {
+    const rb = rawAuth.indexOf("]");
+    if (rb < 0) return false;
+    rawHost = rawAuth.slice(1, rb);
+  } else {
+    const ci = rawAuth.indexOf(":");
+    if (ci >= 0) rawHost = rawAuth.slice(0, ci);
+  }
+  rawHost = rawHost.replace(/\.+$/, "");
+  if (!rawHost || isObfuscatedIpHost(rawHost) || isIpv6MappedOrSpecial(rawHost)) {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    !host ||
+    host === "0.0.0.0" ||
+    host === "0" ||
+    host === "::" ||
+    host.endsWith(".localhost") ||
+    host.startsWith("169.254.") ||
+    host.includes("169.254.") ||
+    host === "100.100.100.200" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    isObfuscatedIpHost(host) ||
+    isIpv6MappedOrSpecial(host)
+  ) {
+    return false;
+  }
+  const duetPort = Number(process.env.DUET_PORT || 4321);
+  const effPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  const isLoop = host === "localhost" || host === "127.0.0.1" || host.startsWith("127.") || host === "::1";
+  if (isLoop && (effPort === duetPort || effPort === 4321 || effPort === CDP_PORT)) {
+    return false;
+  }
+  return true;
+}
+
+async function launchChromeProcess(chrome, noSandbox) {
+  const args = [
+    "--headless=new",
+    ...(noSandbox ? ["--no-sandbox"] : []),
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--mute-audio",
+    "--js-flags=--max-old-space-size=256",
+    `--remote-debugging-port=${CDP_PORT}`,
+    `--user-data-dir=${PROFILE_DIR}`,
+    "--window-size=1280,820",
+    "about:blank",
+  ];
+  const child = spawn(chrome, args, { detached: true, stdio: "ignore" });
+  if (child.pid) {
+    try {
+      fs.writeFileSync(PID_FILE, String(child.pid));
+    } catch {}
+  }
+  child.unref();
+
+  const waitSteps = noSandbox ? 40 : 20;
+  for (let i = 0; i < waitSteps; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    const pages = await getPages();
+    if (pages !== null && pages.length > 0) return pages;
+  }
+  return null;
+}
+
+function shouldDefaultNoSandbox() {
+  if (process.env.DUET_BROWSER_NO_SANDBOX === "1" || process.env.DUET_CHROME_NO_SANDBOX === "1") {
+    return true;
+  }
+  if (typeof process.getuid === "function" && process.getuid() === 0) return true;
+  try {
+    const val = fs.readFileSync("/proc/sys/kernel/unprivileged_userns_clone", "utf8").trim();
+    if (val === "0") return true;
+  } catch {}
+  return false;
+}
+
 async function ensureChrome() {
   touchLastUsed();
   let pages = await getPages();
@@ -122,40 +252,13 @@ async function ensureChrome() {
     throw new Error("No Chrome/Chromium binary found (install google-chrome or chromium)");
   }
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
-  const child = spawn(
-    chrome,
-    [
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--disable-background-networking",
-      "--disable-component-update",
-      "--disable-sync",
-      "--disable-default-apps",
-      "--mute-audio",
-      "--js-flags=--max-old-space-size=256",
-      `--remote-debugging-port=${CDP_PORT}`,
-      `--user-data-dir=${PROFILE_DIR}`,
-      "--window-size=1280,820",
-      "about:blank",
-    ],
-    { detached: true, stdio: "ignore" },
-  );
-  if (child.pid) {
-    try {
-      fs.writeFileSync(PID_FILE, String(child.pid));
-    } catch {}
-  }
-  child.unref();
-
-  for (let i = 0; i < 40; i++) {
-    await new Promise((r) => setTimeout(r, 150));
-    pages = await getPages();
-    if (pages !== null && pages.length > 0) return pages;
+  const forceNoSandbox = shouldDefaultNoSandbox();
+  pages = await launchChromeProcess(chrome, forceNoSandbox);
+  if (pages !== null) return pages;
+  if (!forceNoSandbox) {
+    // Fallback only if kernel user namespaces prohibit Chrome's sandbox
+    pages = await launchChromeProcess(chrome, true);
+    if (pages !== null) return pages;
   }
   throw new Error("Timed out starting headless Chrome CDP server");
 }
@@ -356,6 +459,26 @@ async function cmdHtmlPreview(flags) {
     await cdp.connect();
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
+    // Block all outbound/internal/file network requests while rendering untrusted HTML previews
+    await cdp.send("Network.enable").catch(() => {});
+    await cdp.send("Network.setBlockedURLs", { urls: ["*"] }).catch(() => {});
+    await cdp
+      .send("Network.emulateNetworkConditions", {
+        offline: true,
+        latency: 0,
+        downloadThroughput: 0,
+        uploadThroughput: 0,
+      })
+      .catch(() => {});
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
+    cdp.on("Fetch.requestPaused", (p) => {
+      const reqUrl = String(p?.request?.url || "");
+      if (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:") || reqUrl === "about:blank") {
+        cdp.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
+      } else {
+        cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+      }
+    });
     cdp.on("Runtime.consoleAPICalled", (p) => {
       const txt = (p.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
       if (txt) consoleMessages.push(`[${p.type || "log"}] ${txt}`);
@@ -433,11 +556,28 @@ async function cmdStatus() {
 async function cmdOpen(flags) {
   const url = flags.url || flags._[0] || "";
   if (!url) throw new Error("open requires --url <url>");
+  if (!isSafeNavigationUrl(url)) {
+    throw new Error("Blocked URL: only http(s) URLs outside metadata and Duet loopback ports are allowed");
+  }
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   const liveErrs = [];
   attachErrorListeners(cdp, liveErrs);
   try {
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
+    cdp.on("Fetch.requestPaused", (p) => {
+      const reqUrl = String(p?.request?.url || "");
+      if (
+        reqUrl.startsWith("data:") ||
+        reqUrl.startsWith("blob:") ||
+        reqUrl === "about:blank" ||
+        isSafeNavigationUrl(reqUrl)
+      ) {
+        cdp.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
+      } else {
+        cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+      }
+    });
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: ERROR_HOOK_SCRIPT }).catch(() => {});
     const loaded = new Promise((resolve) => {
       cdp.on("Page.loadEventFired", () => resolve());
@@ -764,12 +904,19 @@ async function cmdClose() {
     if (fs.existsSync(PID_FILE)) {
       const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
       if (pid > 1) {
+        let isChrome = false;
         try {
-          process.kill(-pid, "SIGTERM");
-        } catch {
+          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").toLowerCase();
+          isChrome = cmdline.includes("chrom") || cmdline.includes("brave") || cmdline.includes("edge");
+        } catch {}
+        if (isChrome) {
           try {
-            process.kill(pid, "SIGTERM");
-          } catch {}
+            process.kill(-pid, "SIGTERM");
+          } catch {
+            try {
+              process.kill(pid, "SIGTERM");
+            } catch {}
+          }
         }
       }
       fs.rmSync(PID_FILE, { force: true });
@@ -794,7 +941,7 @@ async function main() {
   else if (cmd === "screenshot") res = await cmdScreenshot(flags);
   else if (cmd === "inspect_at") res = await cmdInspectAt(flags);
   else if (cmd === "errors") res = await cmdErrors();
-  else if (cmd === "close") res = await cmdClose();
+  else if (cmd === "close" || cmd === "stop") res = await cmdClose();
   else throw new Error(`Unknown command: ${cmd}`);
   process.stdout.write(JSON.stringify(res) + "\n");
   process.exit(0);

@@ -1,5 +1,6 @@
 export interface PairedHost {
   id: string;
+  hostId?: string;
   name: string;
   deviceId: string;
   token: string;
@@ -178,6 +179,7 @@ export interface SyncStatePayload {
 export interface ClaimPairingResponse {
   ok: boolean;
   device_id: string;
+  host_id?: string;
   token: string;
   host_name: string;
   primary_url: string;

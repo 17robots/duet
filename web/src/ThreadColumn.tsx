@@ -58,6 +58,8 @@ import {
   WorkflowFileInfo,
 } from "./types";
 
+const EMPTY_ARR: never[] = [];
+
 export const MODEL_PRESETS: Record<string, string[]> = {
   claude: ["", "sonnet", "opus", "haiku"],
   codex: ["", "gpt-5.4", "o3"],
@@ -445,6 +447,8 @@ export interface SideChatSummaryItem {
   liveSubagents?: number;
 }
 
+let activeFindOwner: symbol | null = null;
+
 export interface ThreadPaneProps {
   detail: RunDetailResponse;
   providers: ProviderStatus[];
@@ -563,13 +567,15 @@ export interface ThreadPaneProps {
   onMoveWorkspace?: (runId: string, ws: string) => void;
   onRefreshRuns?: () => void;
   onReorderQueued?: (fromIndex: number, toIndex: number) => void;
+  sendShortcut?: "enter" | "mod-enter";
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
-  const draftStorageKey = () => `duet.thread.draft.${props.detail.run.id}`;
-  const loadSavedDraft = () => {
+  const draftKeyFor = (rid: string) => `duet.thread.draft.${rid}`;
+  const draftStorageKey = () => draftKeyFor(props.detail.run.id);
+  const loadSavedDraft = (rid = props.detail.run.id) => {
     try {
-      return localStorage.getItem(draftStorageKey()) || "";
+      return localStorage.getItem(draftKeyFor(rid)) || "";
     } catch {
       return "";
     }
@@ -577,31 +583,55 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [composerText, setComposerText] = createSignal(loadSavedDraft());
   const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
   const [attachPulse, setAttachPulse] = createSignal(0);
-
-  // Never let unsent tags/images or drafts leak across threads if a ThreadPane updates its run ID
-  createEffect(
-    () => props.detail.run.id,
-    (id, prev) => {
-      if (prev && id !== prev) {
-        setComposerTags([]);
-        setComposerText(loadSavedDraft());
-      }
-    },
-  );
   const [voiceInterim, setVoiceInterim] = createSignal("");
   const [optimisticMsg, setOptimisticMsg] = createSignal<{
     text: string;
     attachments: ParsedAttachment[];
   } | null>(null);
+  const [composerProvider, setComposerProvider] = createSignal(
+    props.detail.steps[0]?.provider || props.defaultProvider,
+  );
+  const [composerModel, setComposerModel] = createSignal(props.detail.steps[0]?.model || "");
+  const [composerEffort, setComposerEffort] = createSignal(props.detail.run.effort || "");
+  const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
 
-  // Persist unsent per-thread draft automatically & clear optimistic bubble once server step arrives
+  let loadedDraftRunId = props.detail.run.id;
+  let draftSaveTimer: number | null = null;
+  let pendingDraftKey = "";
+  let pendingDraftVal = "";
+
+  const flushPendingDraft = () => {
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    if (!pendingDraftKey) return;
+    const key = pendingDraftKey;
+    const val = pendingDraftVal;
+    pendingDraftKey = "";
+    pendingDraftVal = "";
+    try {
+      if (val.trim()) localStorage.setItem(key, val);
+      else localStorage.removeItem(key);
+    } catch {}
+  };
+
+  // Debounce unsent per-thread draft persistence (~350ms) & clear optimistic bubble once server step arrives
   createEffect(
-    () => composerText(),
-    (txt) => {
-      try {
-        if (txt.trim()) localStorage.setItem(draftStorageKey(), txt);
-        else localStorage.removeItem(draftStorageKey());
-      } catch {}
+    () => [props.detail.run.id, composerText()] as const,
+    ([runId, txt]) => {
+      // Ignore stale composerText() during a run.id transition until the switch effect loads runId's draft.
+      if (runId !== loadedDraftRunId) return;
+      const key = draftKeyFor(runId);
+      if (pendingDraftKey && pendingDraftKey !== key) {
+        flushPendingDraft();
+      }
+      pendingDraftKey = key;
+      pendingDraftVal = txt;
+      if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = window.setTimeout(() => {
+        flushPendingDraft();
+      }, 350);
     },
   );
   createEffect(
@@ -610,17 +640,61 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (optimisticMsg()) setOptimisticMsg(null);
     },
   );
-  const [composerProvider, setComposerProvider] = createSignal(
-    props.detail.steps[0]?.provider || props.defaultProvider,
-  );
-  const [composerModel, setComposerModel] = createSignal(props.detail.steps[0]?.model || "");
-  const [composerEffort, setComposerEffort] = createSignal(props.detail.run.effort || "");
-  const [composerMode, setComposerMode] = createSignal(props.detail.run.interaction_mode || "default");
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
   const run = () => props.detail.run;
   const steps = () => props.detail.steps;
   const events = () => props.detail.events;
+
+  // Narrow, structurally-equal step metadata memos so pure SSE token chunks
+  // (which only grow step.output) do NOT trigger O(N) re-scans in eventsByStep,
+  // htmlRendersByStep, promptsByStep, subagentsByStep, or turnTickItems.
+  const stepIdsMemo = createMemo<string[]>(
+    () => steps().map((s) => s.step_id),
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+      },
+    },
+  );
+  const stepTimingMetaMemo = createMemo<Array<{ step_id: string; started_at: number; finished_at: number }>>(
+    () => steps().map((s) => ({ step_id: s.step_id, started_at: s.started_at, finished_at: s.finished_at })),
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (
+            a[i].step_id !== b[i].step_id ||
+            a[i].started_at !== b[i].started_at ||
+            a[i].finished_at !== b[i].finished_at
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    },
+  );
+  const stepTickMetaMemo = createMemo<Array<{ step_id: string; status: string; prompt: string }>>(
+    () => steps().map((s) => ({ step_id: s.step_id, status: s.status, prompt: s.prompt || "" })),
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (
+            a[i].step_id !== b[i].step_id ||
+            a[i].status !== b[i].status ||
+            a[i].prompt !== b[i].prompt
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    },
+  );
 
   const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(5);
   const [stickBottom, setStickBottom] = createSignal(true);
@@ -632,10 +706,33 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [findIdx, setFindIdx] = createSignal(0);
   const [findTotalMarks, setFindTotalMarks] = createSignal(0);
   let findInputRef: HTMLInputElement | undefined;
-  let activeFindMarks: HTMLElement[] = [];
+  let activeFindMarks: Range[] = [];
+  const findOwnerToken = Symbol("duet-find-owner");
 
   const [selectionPop, setSelectionPop] = createSignal<{ text: string; x: number; y: number } | null>(null);
   const [replyingTo, setReplyingTo] = createSignal<{ stepId: string; excerpt: string } | null>(null);
+
+  // Never let unsent tags/images, optimistic bubbles, approval notes, reply context,
+  // scroll window, or composer settings leak across threads when run.id changes.
+  createEffect(
+    () => props.detail.run.id,
+    (id, prev) => {
+      if (prev && id !== prev) {
+        flushPendingDraft();
+        loadedDraftRunId = id;
+        setComposerTags([]);
+        setOptimisticMsg(null);
+        setReplyingTo(null);
+        setVisibleTurnLimit(5);
+        setApprovalNotes({});
+        setComposerText(loadSavedDraft(id));
+        setComposerProvider(props.detail.steps[0]?.provider || props.defaultProvider);
+        setComposerModel(props.detail.steps[0]?.model || "");
+        setComposerEffort(props.detail.run.effort || "");
+        setComposerMode(props.detail.run.interaction_mode || "default");
+      }
+    },
+  );
   const [stashItems, setStashItems] = createSignal<ComposerStashItem[]>(loadComposerStash());
   const [stashOpen, setStashOpen] = createSignal(false);
   const [ghostSuggestion, setGhostSuggestion] = createSignal("");
@@ -668,8 +765,14 @@ export function ThreadPane(props: ThreadPaneProps) {
     return ids;
   });
 
+  let fallbackFindMarkEls: HTMLElement[] = [];
+
   const scrollToTurn = (stepId: string) => {
     if (!streamRef || !stepId) return;
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(stepId)
+        : stepId.replace(/["\\]/g, "\\$&");
     const scrollElIntoStream = (el: HTMLElement | null) => {
       if (!el || !streamRef) return;
       const cRect = streamRef.getBoundingClientRect();
@@ -683,40 +786,49 @@ export function ThreadPane(props: ThreadPaneProps) {
       setVisibleTurnLimit(all.length);
       requestAnimationFrame(() => {
         scrollElIntoStream(
-          streamRef?.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null,
+          streamRef?.querySelector(`[data-turn-id="${escapedId}"]`) as HTMLElement | null,
         );
       });
       return;
     }
     scrollElIntoStream(
-      streamRef.querySelector(`[data-turn-id="${stepId}"]`) as HTMLElement | null,
+      streamRef.querySelector(`[data-turn-id="${escapedId}"]`) as HTMLElement | null,
     );
   };
 
-  const clearFindMarks = (root?: HTMLElement) => {
-    const container = root ?? streamInnerRef ?? streamRef;
-    if (!container) return;
-    const marks = container.querySelectorAll("mark.duet-find-mark");
-    if (marks.length === 0) return;
-    const touchedParents = new Set<Node>();
-    for (let i = 0; i < marks.length; i++) {
-      const mark = marks[i];
-      const parent = mark.parentNode;
-      if (!parent) continue;
-      parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
-      touchedParents.add(parent);
+  const clearFindMarks = () => {
+    if (
+      typeof CSS !== "undefined" &&
+      "highlights" in CSS &&
+      activeFindOwner === findOwnerToken
+    ) {
+      const highlights = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
+      highlights.delete("duet-find");
+      highlights.delete("duet-find-active");
+      activeFindOwner = null;
     }
-    for (const parent of touchedParents) {
-      parent.normalize();
+    if (fallbackFindMarkEls.length > 0) {
+      for (const mark of fallbackFindMarkEls) {
+        const parent = mark.parentNode;
+        if (!parent) continue;
+        while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+        parent.removeChild(mark);
+      }
+      fallbackFindMarkEls = [];
     }
   };
 
-  const applyFindMarks = (query: string, caseSensitive: boolean): HTMLElement[] => {
+  const applyFindMarks = (query: string, caseSensitive: boolean): Range[] => {
     const container = streamInnerRef ?? streamRef;
     if (!container) return [];
-    clearFindMarks(container);
+    clearFindMarks();
     const needle = caseSensitive ? query : query.toLowerCase();
     if (!needle) return [];
+
+    const hasCustomHighlights =
+      typeof CSS !== "undefined" &&
+      "highlights" in CSS &&
+      typeof Highlight !== "undefined";
 
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
       acceptNode: (node) => {
@@ -731,62 +843,121 @@ export function ThreadPane(props: ThreadPaneProps) {
         ) {
           return NodeFilter.FILTER_REJECT;
         }
+        // Fallback when CSS.highlights is unavailable: NEVER touch Solid-managed text nodes;
+        // restrict DOM <mark> wrapping strictly to isolated innerHTML `.md-html` containers.
+        if (!hasCustomHighlights && !parent.closest(".md-html")) {
+          return NodeFilter.FILTER_REJECT;
+        }
         return NodeFilter.FILTER_ACCEPT;
       },
     });
 
-    const textNodes: Text[] = [];
-    let current = walker.nextNode();
-    while (current) {
-      textNodes.push(current as Text);
-      current = walker.nextNode();
-    }
-
-    const createdMarks: HTMLElement[] = [];
+    const ranges: Range[] = [];
     const MAX_MARKS = 800;
 
-    for (const textNode of textNodes) {
-      if (createdMarks.length >= MAX_MARKS) break;
-      const raw = textNode.nodeValue || "";
-      const hay = caseSensitive ? raw : raw.toLowerCase();
-      let idx = hay.indexOf(needle);
-      if (idx === -1) continue;
-
-      const frag = document.createDocumentFragment();
-      let lastPos = 0;
-      while (idx !== -1 && createdMarks.length < MAX_MARKS) {
-        if (idx > lastPos) {
-          frag.appendChild(document.createTextNode(raw.slice(lastPos, idx)));
+    if (hasCustomHighlights) {
+      let current = walker.nextNode();
+      while (current && ranges.length < MAX_MARKS) {
+        const textNode = current as Text;
+        const raw = textNode.nodeValue || "";
+        const hay = caseSensitive ? raw : raw.toLowerCase();
+        let idx = hay.indexOf(needle);
+        while (idx !== -1 && ranges.length < MAX_MARKS) {
+          const range = document.createRange();
+          range.setStart(textNode, idx);
+          range.setEnd(textNode, idx + query.length);
+          ranges.push(range);
+          idx = hay.indexOf(needle, idx + query.length);
         }
-        const mark = document.createElement("mark");
-        mark.className = "duet-find-mark";
-        mark.textContent = raw.slice(idx, idx + query.length);
-        frag.appendChild(mark);
-        createdMarks.push(mark);
-        lastPos = idx + query.length;
-        idx = hay.indexOf(needle, lastPos);
+        current = walker.nextNode();
       }
-      if (lastPos < raw.length) {
-        frag.appendChild(document.createTextNode(raw.slice(lastPos)));
+      if (ranges.length > 0) {
+        const highlights = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
+        highlights.set("duet-find", new Highlight(...ranges));
+        activeFindOwner = findOwnerToken;
       }
-      textNode.parentNode?.replaceChild(frag, textNode);
+    } else {
+      const matchedNodes: Text[] = [];
+      let current = walker.nextNode();
+      while (current) {
+        const textNode = current as Text;
+        const raw = textNode.nodeValue || "";
+        const hay = caseSensitive ? raw : raw.toLowerCase();
+        if (hay.includes(needle)) matchedNodes.push(textNode);
+        current = walker.nextNode();
+      }
+      for (const textNode of matchedNodes) {
+        if (ranges.length >= MAX_MARKS) break;
+        const raw = textNode.nodeValue || "";
+        const hay = caseSensitive ? raw : raw.toLowerCase();
+        const frag = document.createDocumentFragment();
+        let lastIdx = 0;
+        let idx = hay.indexOf(needle);
+        while (idx !== -1 && ranges.length < MAX_MARKS) {
+          if (idx > lastIdx) {
+            frag.appendChild(document.createTextNode(raw.slice(lastIdx, idx)));
+          }
+          const mark = document.createElement("mark");
+          mark.className = "duet-find-mark";
+          mark.textContent = raw.slice(idx, idx + query.length);
+          frag.appendChild(mark);
+          fallbackFindMarkEls.push(mark);
+          const range = document.createRange();
+          range.selectNodeContents(mark);
+          ranges.push(range);
+          lastIdx = idx + query.length;
+          idx = hay.indexOf(needle, lastIdx);
+        }
+        if (lastIdx < raw.length) {
+          frag.appendChild(document.createTextNode(raw.slice(lastIdx)));
+        }
+        textNode.parentNode?.replaceChild(frag, textNode);
+      }
     }
 
-    return createdMarks;
+    return ranges;
   };
 
   const focusFindMark = (index: number) => {
     if (activeFindMarks.length === 0) return;
-    const clamped = ((index % activeFindMarks.length) + activeFindMarks.length) % activeFindMarks.length;
-    for (let i = 0; i < activeFindMarks.length; i++) {
-      activeFindMarks[i].classList.toggle("active", i === clamped);
-    }
+    const clamped =
+      ((index % activeFindMarks.length) + activeFindMarks.length) % activeFindMarks.length;
     setFindIdx(clamped);
     const target = activeFindMarks[clamped];
-    if (target && target.isConnected) {
+    if (
+      target &&
+      typeof CSS !== "undefined" &&
+      "highlights" in CSS &&
+      typeof Highlight !== "undefined"
+    ) {
+      const highlights = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
+      highlights.set("duet-find-active", new Highlight(target));
+      activeFindOwner = findOwnerToken;
+    } else if (fallbackFindMarkEls.length > 0) {
+      for (let i = 0; i < fallbackFindMarkEls.length; i++) {
+        fallbackFindMarkEls[i].classList.toggle("active", i === clamped);
+      }
+    }
+    if (target && target.startContainer.isConnected) {
       programmaticScrollUntil = performance.now() + 300;
       setStickBottom(false);
-      target.scrollIntoView({ block: "center" });
+      const el =
+        target.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (target.startContainer as HTMLElement)
+          : target.startContainer.parentElement;
+      if (el && streamRef) {
+        const rect = target.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          const stRect = streamRef.getBoundingClientRect();
+          const nextTop =
+            streamRef.scrollTop + (rect.top - stRect.top) - streamRef.clientHeight * 0.4;
+          streamRef.scrollTop = Math.max(0, nextTop);
+        } else {
+          el.scrollIntoView({ block: "center" });
+        }
+      } else {
+        el?.scrollIntoView({ block: "center" });
+      }
     }
   };
 
@@ -885,6 +1056,25 @@ export function ThreadPane(props: ThreadPaneProps) {
   // unchanged steps across 400ms live sync ticks, avoiding repeated regex scans over 100+ turns).
   const stepPrCache = new WeakMap<StepRecord, PrReference[]>();
   const eventPrCache = new WeakMap<EventRecord, PrReference[]>();
+  let prevPrsResult: {
+    byStep: Map<string, PrReference[]>;
+    orphans: PrReference[];
+    all: PrReference[];
+  } | null = null;
+
+  const prListsEqual = (a: PrReference[], b: PrReference[]): boolean => {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (
+        prCacheKey(a[i]) !== prCacheKey(b[i]) ||
+        a[i].titleHint !== b[i].titleHint ||
+        a[i].draftHint !== b[i].draftHint
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   // Detect GitHub Pull Requests opened or linked in chat turns / events and pin each
   // unique PR ONCE to the exact turn where it was first generated (never jumping down on later turns).
@@ -1002,7 +1192,23 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
 
     void stepIdxById;
-    return { byStep, orphans, all };
+    if (prevPrsResult) {
+      let sameAll =
+        prevPrsResult.byStep.size === byStep.size &&
+        prListsEqual(prevPrsResult.orphans, orphans) &&
+        prListsEqual(prevPrsResult.all, all);
+      for (const [sid, arr] of byStep) {
+        const oldArr = prevPrsResult.byStep.get(sid);
+        if (oldArr && prListsEqual(oldArr, arr)) {
+          byStep.set(sid, oldArr);
+        } else {
+          sameAll = false;
+        }
+      }
+      if (sameAll) return prevPrsResult;
+    }
+    prevPrsResult = { byStep, orphans, all };
+    return prevPrsResult;
   });
 
   // Combined PR list for Thread Info: PRs in this thread + branch ship PR + PRs from non-empty side chats
@@ -1035,17 +1241,16 @@ export function ThreadPane(props: ThreadPaneProps) {
   let userScrollIntentUntil = 0;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
-  let pinBottomQueued = false;
+  let pinBottomRaf: number | null = null;
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
     programmaticScrollUntil = performance.now() + 180;
     streamRef.scrollTop = streamRef.scrollHeight;
   };
   const schedulePinBottom = () => {
-    if (pinBottomQueued || !streamRef || isInactive() || !stickBottom()) return;
-    pinBottomQueued = true;
-    queueMicrotask(() => {
-      pinBottomQueued = false;
+    if (pinBottomRaf !== null || !streamRef || isInactive() || !stickBottom()) return;
+    pinBottomRaf = requestAnimationFrame(() => {
+      pinBottomRaf = null;
       pinStreamToBottom();
     });
   };
@@ -1118,7 +1323,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const unpinned: SubagentSummary[] = [];
     const all = subagents();
     if (all.length === 0) return { byStep, unpinned };
-    const list = steps();
+    const list = stepTimingMetaMemo();
     if (list.length === 0) return { byStep, unpinned: [...all] };
 
     const stepIds = new Set(list.map((s) => s.step_id));
@@ -1456,7 +1661,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           requestAnimationFrame(() => {
             if (!scrollToLastUserMessage()) {
               setStickBottom(true);
-              pinStreamToBottom();
+              schedulePinBottom();
             }
           });
           return;
@@ -1464,9 +1669,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         setStickBottom(true);
         setHasUnreadBelow(false);
         schedulePinBottom();
-        requestAnimationFrame(() => {
-          if (stickBottom()) pinStreamToBottom();
-        });
         return;
       }
       const changed = lastStreamSig !== -1 && sig !== lastStreamSig;
@@ -1476,12 +1678,8 @@ export function ThreadPane(props: ThreadPaneProps) {
         return;
       }
       setHasUnreadBelow(false);
-      // Batch before Frame 0 paints so freshly mounted threads never flash at scrollTop=0
-      // without interleaving synchronous forced layouts across sibling panes
+      // Coalesce into a single RAF-scheduled scroll pin per frame
       schedulePinBottom();
-      requestAnimationFrame(() => {
-        if (stickBottom()) pinStreamToBottom();
-      });
     },
   );
 
@@ -1496,7 +1694,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         if (!streamRef || autoLoadingHistory || isInactive()) return;
         if (performance.now() < programmaticScrollUntil) return;
         if (stickBottom() && streamRef.clientHeight > 0) {
-          pinStreamToBottom();
+          schedulePinBottom();
         }
       });
       ro.observe(streamInnerRef);
@@ -1664,7 +1862,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   };
 
   const turnTickItems = createMemo(() => {
-    const list = steps();
+    const list = stepTickMetaMemo();
     if (list.length < 3) return [];
     const maxTicks = 36;
     const picked: Array<{ step_id: string; num: number; label: string; status: string }> = [];
@@ -1696,7 +1894,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       const t = window.setTimeout(() => {
         if (stickBottom() && visibleTurnLimit() > 12 && !autoLoadingHistory) {
           setVisibleTurnLimit(10);
-          requestAnimationFrame(() => pinStreamToBottom());
+          schedulePinBottom();
         }
       }, 2200);
       return () => window.clearTimeout(t);
@@ -1729,11 +1927,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
   const stMeta = createMemo(() => statusMeta(run().status));
 
+  let prevEventsByStepMap = new Map<string, EventRecord[]>();
   const eventsByStep = createMemo(() => {
     const map = new Map<string, EventRecord[]>();
-    const list = steps();
-    const stepIds = new Set(list.map((s) => s.step_id));
-    const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
+    const ids = stepIdsMemo();
+    const stepIds = new Set(ids);
+    const lastStepId = ids.length > 0 ? ids[ids.length - 1] : "";
     for (const ev of events()) {
       // Surface genuine thinking, commands, tools, and live status info (background tasks, active checklist step, errors)
       if (
@@ -1750,13 +1949,29 @@ export function ThreadPane(props: ThreadPaneProps) {
       bucket.push(ev);
       map.set(targetStepId, bucket);
     }
+    let unchanged = map.size === prevEventsByStepMap.size;
+    for (const [sid, arr] of map) {
+      const prevArr = prevEventsByStepMap.get(sid);
+      if (
+        prevArr &&
+        prevArr.length === arr.length &&
+        (arr.length === 0 ||
+          (prevArr[0] === arr[0] && prevArr[arr.length - 1] === arr[arr.length - 1]))
+      ) {
+        map.set(sid, prevArr);
+      } else {
+        unchanged = false;
+      }
+    }
+    if (unchanged) return prevEventsByStepMap;
+    prevEventsByStepMap = map;
     return map;
   });
 
   const htmlRendersByStep = createMemo(
     () => {
       const map = new Map<string, HtmlRenderEventPayload[]>();
-      const stepIds = new Set(steps().map((s) => s.step_id));
+      const stepIds = new Set(stepIdsMemo());
       const orphans: HtmlRenderEventPayload[] = [];
       const seen = new Set<string>();
       for (const ev of events()) {
@@ -1870,7 +2085,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const promptsByStep = createMemo(() => {
     const all = (props.detail.prompts ?? []).filter((p) => p.status && p.status !== "pending");
-    const stepList = steps();
+    const stepList = stepTimingMetaMemo();
     const stepIds = new Set(stepList.map((s) => s.step_id));
     const byStep = new Map<string, RunPromptRecord[]>();
     const orphans: RunPromptRecord[] = [];
@@ -2013,7 +2228,13 @@ export function ThreadPane(props: ThreadPaneProps) {
         setProjCtx(null);
         return;
       }
-      void getCachedProjectContext(dir).then((ctx) => setProjCtx(ctx));
+      let cancelled = false;
+      void getCachedProjectContext(dir).then((ctx) => {
+        if (!cancelled) setProjCtx(ctx);
+      });
+      return () => {
+        cancelled = true;
+      };
     },
   );
 
@@ -2302,6 +2523,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const note = composerText().trim();
     const tags = composerTags();
     if (!note && tags.length === 0) return;
+    const targetRunId = run().id;
     const replyCtx = replyingTo();
     const effectiveNote = replyCtx
       ? `> Replying to: "${replyCtx.excerpt}"\n\n${note}`
@@ -2312,8 +2534,14 @@ export function ThreadPane(props: ThreadPaneProps) {
     setComposerTags([]);
     setReplyingTo(null);
     setGhostSuggestion("");
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    pendingDraftKey = "";
+    pendingDraftVal = "";
     try {
-      localStorage.removeItem(draftStorageKey());
+      localStorage.removeItem(draftKeyFor(targetRunId));
     } catch {}
     const cwd = run().cwd || ".";
     const running = isActiveRun();
@@ -2327,13 +2555,15 @@ export function ThreadPane(props: ThreadPaneProps) {
       });
     }
     void buildTaggedPrompt(effectiveNote, tags, cwd).then((finalText) => {
+      if (run().id !== targetRunId) return;
       if (shouldQueue) {
         props.onQueueMessage(finalText);
       } else if (shouldInterruptSteer) {
         void api
-          .cancelRun(run().id)
+          .cancelRun(targetRunId)
           .catch(() => {})
           .finally(() => {
+            if (run().id !== targetRunId) return;
             props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
           });
       } else {
@@ -2497,8 +2727,17 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   onCleanup(() => {
+    flushPendingDraft();
     clearFindMarks();
     activeFindMarks = [];
+    if (activeTurnRaf !== null) {
+      cancelAnimationFrame(activeTurnRaf);
+      activeTurnRaf = null;
+    }
+    if (pinBottomRaf !== null) {
+      cancelAnimationFrame(pinBottomRaf);
+      pinBottomRaf = null;
+    }
   });
 
   // Predictive next-prompt ghost suggestion when a run finishes (debounced & cached)
@@ -2597,8 +2836,8 @@ export function ThreadPane(props: ThreadPaneProps) {
           return;
         }
 
-        // Respect loadAppearance().sendShortcut ("enter" vs "mod-enter")
-        const shortcut = loadAppearance().sendShortcut || "enter";
+        // Respect reactive sendShortcut prop ("enter" vs "mod-enter")
+        const shortcut = props.sendShortcut || loadAppearance().sendShortcut || "enter";
         if (shortcut === "mod-enter" && e.key === "Enter" && !e.altKey) {
           if ((e.metaKey || e.ctrlKey) && !e.shiftKey) {
             e.preventDefault();
@@ -3589,7 +3828,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       window.open(
                         `/?popout=${encodeURIComponent(run().id)}`,
                         "_blank",
-                        "width=920,height=840",
+                        "width=920,height=840,noopener,noreferrer",
                       );
                     }}
                   >
@@ -4386,7 +4625,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 (isSteer() &&
                   Boolean(step().provider) &&
                   step().provider !== (steps()[0]?.provider || props.defaultProvider));
-              const stepEvs = () => eventsByStep().get(step().step_id) ?? [];
+              const stepEvs = () => eventsByStep().get(step().step_id) ?? EMPTY_ARR;
 
               const isFindHit = () => {
                 const m = findMatches();
@@ -4426,6 +4665,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         <div class="compact-boundary-body">
                           <RichText
                             text={step().output}
+                            allowHtmlRender
                             onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln)}
                             onPreviewImage={(url, alt) => props.onPreviewImage?.(url, alt)}
                           />
@@ -4508,7 +4748,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().status !== "running"}>
                     <ActivityWindow
                       events={stepEvs()}
-                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? []}
+                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? EMPTY_ARR}
                       running={false}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
@@ -4516,9 +4756,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
 
                   {/* Subagents spawned during this turn (slim inline rows right under the tool activity — main & side chats) */}
-                  <Show when={step().status !== "running" && (subagentsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                  <Show when={step().status !== "running" && (subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                     <div class="turn-subagents-inline">
-                      <For each={subagentsByStep().byStep.get(step().step_id) ?? []} keyed={(s) => s.run.id}>
+                      <For each={subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR} keyed={(s) => s.run.id}>
                         {(sub) => (
                           <SubagentCard
                             subagent={sub()}
@@ -4572,11 +4812,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
 
                   {/* Interactive HTML Renders attached to this turn (kept mounted across Overview/ws switches to prevent iframe reload flicker) */}
-                  <Show when={(htmlRendersByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                  <Show when={(htmlRendersByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                     <Loading fallback={null}>
                       <div class="turn-html-renders">
                         <For
-                          each={htmlRendersByStep().byStep.get(step().step_id) ?? []}
+                          each={htmlRendersByStep().byStep.get(step().step_id) ?? EMPTY_ARR}
                           keyed={(hr) => hr.id || hr.url}
                         >
                           {(hr) => (
@@ -4594,15 +4834,21 @@ export function ThreadPane(props: ThreadPaneProps) {
 
                   <Show when={step().output}>
                     {(() => {
-                      const extractedPlan = createMemo(() =>
-                        step().kind !== "shell" && step().output
-                          ? extractProposedPlan(step().output)
-                          : null,
-                      );
+                      const extractedPlan = createMemo(() => {
+                        if (step().kind === "shell" || step().status === "running") return null;
+                        const out = step().output;
+                        if (!out) return null;
+                        if (!out.includes("plan") && !out.includes("Plan") && !out.includes("PLAN")) {
+                          return null;
+                        }
+                        return extractProposedPlan(out);
+                      });
                       const renderRichBlock = (getTxt: () => string) => (
                         <RichText
                           text={getTxt()}
                           mono={step().kind === "shell"}
+                          streaming={step().status === "running"}
+                          allowHtmlRender={step().kind !== "shell"}
                           onOpenFile={props.onOpenFileRef}
                           onOpenThreadRef={(refId) => {
                             const directSub = subagents().find(
@@ -4619,7 +4865,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             props.onOpenThreadRef?.(refId);
                           }}
                           onOpenPr={togglePeekPr}
-                          embedPrs={prsByStep().byStep.get(step().step_id) ?? []}
+                          embedPrs={prsByStep().byStep.get(step().step_id) ?? EMPTY_ARR}
                           embedPrDir={run().worktree_path || run().cwd || "."}
                           activePrKey={peekingPr() ? prCacheKey(peekingPr()!) : ""}
                           onPreviewImage={props.onPreviewImage}
@@ -4770,7 +5016,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                                   title="Quote this response into another open column's composer"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    const targets = props.quoteTargets ?? [];
+                                    const targets = props.quoteTargets ?? EMPTY_ARR;
                                     if (targets.length === 1) {
                                       props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
                                       setQuoteMenuStepId("");
@@ -4788,7 +5034,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                                   >
                                     <div class="menu-section-label">Send quote to column</div>
                                     <div class="menu-list">
-                                      <For each={props.quoteTargets ?? []} keyed={(t) => t.paneId}>
+                                      <For each={props.quoteTargets ?? EMPTY_ARR} keyed={(t) => t.paneId}>
                                         {(tgt) => (
                                           <button
                                             type="button"
@@ -4836,15 +5082,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <Show when={step().status === "running"}>
                     <ActivityWindow
                       events={stepEvs()}
-                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? []}
+                      approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? EMPTY_ARR}
                       running={true}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
                       nowMs={props.nowMs}
                     />
-                    <Show when={(subagentsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                    <Show when={(subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                       <div class="turn-subagents-inline">
-                        <For each={subagentsByStep().byStep.get(step().step_id) ?? []} keyed={(s) => s.run.id}>
+                        <For each={subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR} keyed={(s) => s.run.id}>
                           {(sub) => (
                             <SubagentCard
                               subagent={sub()}
@@ -4890,11 +5136,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Show>
 
                   {/* Interactive Multi-Type Prompt Cards attached to this turn (duet ask + T3 Code user_input_request) */}
-                  <Show when={(promptsByStep().byStep.get(step().step_id) ?? []).length > 0}>
+                  <Show when={(promptsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                     <Loading fallback={null}>
                       <div class="turn-prompts-stack">
                         <For
-                          each={promptsByStep().byStep.get(step().step_id) ?? []}
+                          each={promptsByStep().byStep.get(step().step_id) ?? EMPTY_ARR}
                           keyed={(p) => p.id}
                         >
                           {(prm) => {
@@ -5131,7 +5377,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   }
                   pendingActions={threadInfoPendingActions()}
                   prs={allInfoPrs()}
-                  sideChats={props.sideChats ?? []}
+                  sideChats={props.sideChats ?? EMPTY_ARR}
                   subagents={subagents()}
                   nowMs={props.nowMs}
                   projectFree={props.projectFree}
@@ -6044,7 +6290,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                   class={`send-btn ${isActiveRun() ? "queue-mode" : ""}`}
                   disabled={!composerText().trim() && composerTags().length === 0}
                   title={(() => {
-                    const keyLabel = loadAppearance().sendShortcut === "mod-enter" ? "⌘↵" : "Enter";
+                    const keyLabel =
+                      (props.sendShortcut || loadAppearance().sendShortcut) === "mod-enter"
+                        ? "⌘↵"
+                        : "Enter";
                     if (!isActiveRun()) return `Send (${keyLabel})`;
                     return followUpMode() === "steer"
                       ? `Interrupt and steer immediately (${keyLabel} · ⌘⇧↵ to queue)`

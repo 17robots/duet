@@ -166,43 +166,141 @@ function clampNum(val: unknown, min: number, max: number): number | undefined {
   return Math.min(max, Math.max(min, val));
 }
 
-function sanitizeCustomVars(raw: unknown): Record<string, string> | undefined {
+export function sanitizeFontFamily(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 120) return undefined;
+  if (/[;{}()<>\\\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  if (!/^[a-zA-Z0-9\s,'"_.-]{1,120}$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function sanitizeCustomVars(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (
       typeof k === "string" &&
       /^--[a-zA-Z0-9_-]{1,64}$/.test(k) &&
-      typeof v === "string" &&
-      v.trim().length > 0 &&
-      v.length <= 160 &&
-      !/[;{}<>]/.test(v)
+      typeof v === "string"
     ) {
-      out[k] = v.trim();
+      const trimmed = v.trim();
+      if (
+        trimmed.length > 0 &&
+        trimmed.length <= 160 &&
+        !/[;{}<>\\@\u0000-\u001f\u007f]/.test(trimmed) &&
+        !/\/\*|\*\//.test(trimmed) &&
+        !/(?:url|image-set|cross-fade|expression)\s*\(/i.test(trimmed) &&
+        !/(?<![a-zA-Z0-9_-])src\s*\(/i.test(trimmed)
+      ) {
+        out[k] = trimmed;
+      }
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Strips remote @import rules, remote http(s):// / protocol-relative url(...) calls, and legacy expression() rules. */
+const DANGEROUS_CSS_RULE_RE =
+  /@import\b|(?:url|image-set|cross-fade|expression)\s*\(|(?<![a-zA-Z0-9_-])src\s*\(|-moz-binding\s*:|behavior\s*:/i;
+
+function filterCssRuleList(rules: CSSRuleList): { kept: string[]; dropped: number } {
+  const kept: string[] = [];
+  let dropped = 0;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    const cssText = rule.cssText || "";
+    if (
+      (typeof CSSImportRule !== "undefined" && rule instanceof CSSImportRule) ||
+      /^@import\b/i.test(cssText.trim())
+    ) {
+      dropped++;
+      continue;
+    }
+    const maybeGrouping = rule as CSSGroupingRule;
+    if (maybeGrouping.cssRules && maybeGrouping.cssRules.length > 0) {
+      const inner = filterCssRuleList(maybeGrouping.cssRules);
+      dropped += inner.dropped;
+      if (inner.dropped === 0) {
+        if (DANGEROUS_CSS_RULE_RE.test(cssText)) {
+          dropped++;
+        } else {
+          kept.push(cssText);
+        }
+      } else if (inner.kept.length > 0) {
+        const openIdx = cssText.indexOf("{");
+        if (openIdx > 0) {
+          const prelude = cssText.slice(0, openIdx).trim();
+          if (!DANGEROUS_CSS_RULE_RE.test(prelude)) {
+            kept.push(`${prelude} {\n${inner.kept.join("\n")}\n}`);
+          } else {
+            dropped++;
+          }
+        }
+      }
+      continue;
+    }
+    if (DANGEROUS_CSS_RULE_RE.test(cssText)) {
+      dropped++;
+      continue;
+    }
+    kept.push(cssText);
+  }
+  return { kept, dropped };
+}
+
+/** Strips CSS comments, backslash/unicode escapes, @import, url/image-set/src/cross-fade/expression, -moz-binding, and behavior rules. */
 export function sanitizeCustomCss(raw: string): { css: string; strippedCount: number } {
   if (!raw) return { css: "", strippedCount: 0 };
   let strippedCount = 0;
-  let css = raw.replace(/@import\b[^;]*;?/gi, () => {
+  let css = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  // 1. Strip CSS comments repeatedly so nested comment-splitting cannot bypass checks
+  let prev = "";
+  while (prev !== css) {
+    prev = css;
+    css = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  }
+  css = css.replace(/\/\*|\*\//g, "");
+  // 2. Reject backslash & unicode escapes (e.g. @\69mport, u\72l(...))
+  css = css.replace(/\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, () => {
     strippedCount++;
-    return "/* blocked @import */";
+    return "";
   });
-  css = css.replace(
-    /url\(\s*(['"]?)\s*(?:https?:|\/\/|ftp:|file:|javascript:|data:text\/html)[^)]*\1\s*\)/gi,
-    () => {
-      strippedCount++;
-      return "none";
-    },
-  );
-  css = css.replace(/expression\s*\([^)]*\)/gi, () => {
+  // 3. Block @import rules
+  css = css.replace(/@import\b[^;{}]*;?/gi, () => {
+    strippedCount++;
+    return "";
+  });
+  // 4. Block url(...), image-set(...), cross-fade(...), src(...), expression(...), -moz-binding, behavior
+  css = css.replace(/\b(?:url|image-set|cross-fade|expression)\s*\([^)]*\)/gi, () => {
     strippedCount++;
     return "none";
   });
+  css = css.replace(/(?<![a-zA-Z0-9_-])src\s*\([^)]*\)/gi, () => {
+    strippedCount++;
+    return "none";
+  });
+  css = css.replace(/(?:-moz-binding|behavior)\s*:[^;{}]*;?/gi, () => {
+    strippedCount++;
+    return "";
+  });
+  // 5. Inspect parsed stylesheet via CSSStyleSheet.replaceSync when available
+  if (
+    css.trim() &&
+    typeof CSSStyleSheet !== "undefined" &&
+    typeof CSSStyleSheet.prototype?.replaceSync === "function"
+  ) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      const { kept, dropped } = filterCssRuleList(sheet.cssRules);
+      if (dropped > 0) {
+        strippedCount += dropped;
+        css = kept.join("\n");
+      }
+    } catch {
+      // Fall back to regex-sanitized CSS if replaceSync is unavailable
+    }
+  }
   return { css, strippedCount };
 }
 
@@ -301,16 +399,20 @@ export function loadAppearance(): AppearancePrefs {
       const customVars = sanitizeCustomVars(parsed.customThemeVars);
       if (customVars) out.customThemeVars = customVars;
       if (typeof parsed.customCss === "string") out.customCss = parsed.customCss;
-      if (typeof parsed.uiFont === "string") out.uiFont = parsed.uiFont;
+      const uiFont = sanitizeFontFamily(parsed.uiFont);
+      if (uiFont) out.uiFont = uiFont;
       const uiFontSize = clampNum(parsed.uiFontSize, 12, 19);
       if (uiFontSize !== undefined) out.uiFontSize = uiFontSize;
-      if (typeof parsed.composerFont === "string") out.composerFont = parsed.composerFont;
+      const composerFont = sanitizeFontFamily(parsed.composerFont);
+      if (composerFont) out.composerFont = composerFont;
       const composerFontSize = clampNum(parsed.composerFontSize, 12, 19);
       if (composerFontSize !== undefined) out.composerFontSize = composerFontSize;
-      if (typeof parsed.codeFont === "string") out.codeFont = parsed.codeFont;
+      const codeFont = sanitizeFontFamily(parsed.codeFont);
+      if (codeFont) out.codeFont = codeFont;
       const codeFontSize = clampNum(parsed.codeFontSize, 11, 18);
       if (codeFontSize !== undefined) out.codeFontSize = codeFontSize;
-      if (typeof parsed.terminalFont === "string") out.terminalFont = parsed.terminalFont;
+      const terminalFont = sanitizeFontFamily(parsed.terminalFont);
+      if (terminalFont) out.terminalFont = terminalFont;
       const terminalFontSize = clampNum(parsed.terminalFontSize, 11, 18);
       if (terminalFontSize !== undefined) out.terminalFontSize = terminalFontSize;
       const contrast = clampNum(parsed.contrast, 75, 135);
@@ -560,29 +662,38 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     }
   };
 
-  setOrClearVar("--duet-ui-font", prefs.uiFont);
-  if (prefs.uiFont && prefs.uiFont.trim()) {
-    root.style.setProperty("--sans", prefs.uiFont.trim());
+  const safeUiFont = sanitizeFontFamily(prefs.uiFont);
+  const safeComposerFont = sanitizeFontFamily(prefs.composerFont);
+  const safeCodeFont = sanitizeFontFamily(prefs.codeFont);
+  const safeTerminalFont = sanitizeFontFamily(prefs.terminalFont);
+  const safeUiFontSize = clampNum(prefs.uiFontSize, 12, 19);
+  const safeComposerFontSize = clampNum(prefs.composerFontSize, 12, 19);
+  const safeCodeFontSize = clampNum(prefs.codeFontSize, 11, 18);
+  const safeTerminalFontSize = clampNum(prefs.terminalFontSize, 11, 18);
+
+  setOrClearVar("--duet-ui-font", safeUiFont);
+  if (safeUiFont) {
+    root.style.setProperty("--sans", safeUiFont);
   } else if (!customVars?.["--sans"]) {
     root.style.removeProperty("--sans");
   }
-  setOrClearVar("--duet-ui-font-size", prefs.uiFontSize ? `${prefs.uiFontSize}px` : undefined);
-  setOrClearVar("--duet-composer-font", prefs.composerFont);
+  setOrClearVar("--duet-ui-font-size", safeUiFontSize ? `${safeUiFontSize}px` : undefined);
+  setOrClearVar("--duet-composer-font", safeComposerFont);
   setOrClearVar(
     "--duet-composer-font-size",
-    prefs.composerFontSize ? `${prefs.composerFontSize}px` : undefined,
+    safeComposerFontSize ? `${safeComposerFontSize}px` : undefined,
   );
-  setOrClearVar("--duet-code-font", prefs.codeFont);
-  if (prefs.codeFont && prefs.codeFont.trim()) {
-    root.style.setProperty("--mono", prefs.codeFont.trim());
+  setOrClearVar("--duet-code-font", safeCodeFont);
+  if (safeCodeFont) {
+    root.style.setProperty("--mono", safeCodeFont);
   } else if (!customVars?.["--mono"]) {
     root.style.removeProperty("--mono");
   }
-  setOrClearVar("--duet-code-font-size", prefs.codeFontSize ? `${prefs.codeFontSize}px` : undefined);
-  setOrClearVar("--duet-terminal-font", prefs.terminalFont);
+  setOrClearVar("--duet-code-font-size", safeCodeFontSize ? `${safeCodeFontSize}px` : undefined);
+  setOrClearVar("--duet-terminal-font", safeTerminalFont);
   setOrClearVar(
     "--duet-terminal-font-size",
-    prefs.terminalFontSize ? `${prefs.terminalFontSize}px` : undefined,
+    safeTerminalFontSize ? `${safeTerminalFontSize}px` : undefined,
   );
 
   // Contrast & Glass opacity
@@ -603,28 +714,28 @@ export function applyAppearance(prefs: AppearancePrefs): void {
 
   // Dynamic typography overrides (scoped safely without breaking layout)
   const typoRules: string[] = [];
-  if (prefs.uiFontSize) {
-    typoRules.push(`html, body, #app { font-size: ${prefs.uiFontSize}px; }`);
+  if (safeUiFontSize) {
+    typoRules.push(`html, body, #app { font-size: ${safeUiFontSize}px; }`);
   }
-  if (prefs.composerFont || prefs.composerFontSize) {
+  if (safeComposerFont || safeComposerFontSize) {
     typoRules.push(
       `.composer-textarea, .mention-textarea, .chat-input textarea { ${
-        prefs.composerFont ? `font-family: ${prefs.composerFont};` : ""
-      } ${prefs.composerFontSize ? `font-size: ${prefs.composerFontSize}px;` : ""} }`,
+        safeComposerFont ? `font-family: ${safeComposerFont};` : ""
+      } ${safeComposerFontSize ? `font-size: ${safeComposerFontSize}px;` : ""} }`,
     );
   }
-  if (prefs.codeFont || prefs.codeFontSize) {
+  if (safeCodeFont || safeCodeFontSize) {
     typoRules.push(
       `pre, code, .diff-code, .diff-line-text, .code-block { ${
-        prefs.codeFont ? `font-family: ${prefs.codeFont};` : ""
-      } ${prefs.codeFontSize ? `font-size: ${prefs.codeFontSize}px;` : ""} }`,
+        safeCodeFont ? `font-family: ${safeCodeFont};` : ""
+      } ${safeCodeFontSize ? `font-size: ${safeCodeFontSize}px;` : ""} }`,
     );
   }
-  if (prefs.terminalFont || prefs.terminalFontSize) {
+  if (safeTerminalFont || safeTerminalFontSize) {
     typoRules.push(
       `.xterm, .xterm-rows { ${
-        prefs.terminalFont ? `font-family: ${prefs.terminalFont};` : ""
-      } ${prefs.terminalFontSize ? `font-size: ${prefs.terminalFontSize}px;` : ""} }`,
+        safeTerminalFont ? `font-family: ${safeTerminalFont};` : ""
+      } ${safeTerminalFontSize ? `font-size: ${safeTerminalFontSize}px;` : ""} }`,
     );
   }
   if (glassVal < 100) {
@@ -664,6 +775,9 @@ export function applyAppearance(prefs: AppearancePrefs): void {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bg }),
     }).catch(() => {});
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("duet:theme-change"));
   }
 }
 

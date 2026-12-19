@@ -1,97 +1,90 @@
+import { createSignal } from "solid-js";
 import hljs from "highlight.js/lib/core";
+import type { LanguageFn } from "highlight.js";
 import bash from "highlight.js/lib/languages/bash";
-import c from "highlight.js/lib/languages/c";
-import clojure from "highlight.js/lib/languages/clojure";
-import cmake from "highlight.js/lib/languages/cmake";
-import cpp from "highlight.js/lib/languages/cpp";
-import csharp from "highlight.js/lib/languages/csharp";
 import css from "highlight.js/lib/languages/css";
-import dart from "highlight.js/lib/languages/dart";
 import diff from "highlight.js/lib/languages/diff";
-import dockerfile from "highlight.js/lib/languages/dockerfile";
-import elixir from "highlight.js/lib/languages/elixir";
-import fsharp from "highlight.js/lib/languages/fsharp";
-import glsl from "highlight.js/lib/languages/glsl";
 import go from "highlight.js/lib/languages/go";
-import graphql from "highlight.js/lib/languages/graphql";
-import groovy from "highlight.js/lib/languages/groovy";
-import haskell from "highlight.js/lib/languages/haskell";
-import ini from "highlight.js/lib/languages/ini";
-import java from "highlight.js/lib/languages/java";
 import javascript from "highlight.js/lib/languages/javascript";
 import json from "highlight.js/lib/languages/json";
-import julia from "highlight.js/lib/languages/julia";
-import kotlin from "highlight.js/lib/languages/kotlin";
-import lua from "highlight.js/lib/languages/lua";
-import makefile from "highlight.js/lib/languages/makefile";
-import markdown from "highlight.js/lib/languages/markdown";
-import nginx from "highlight.js/lib/languages/nginx";
-import nix from "highlight.js/lib/languages/nix";
-import objectivec from "highlight.js/lib/languages/objectivec";
-import perl from "highlight.js/lib/languages/perl";
-import php from "highlight.js/lib/languages/php";
-import powershell from "highlight.js/lib/languages/powershell";
-import protobuf from "highlight.js/lib/languages/protobuf";
 import python from "highlight.js/lib/languages/python";
-import r from "highlight.js/lib/languages/r";
-import ruby from "highlight.js/lib/languages/ruby";
 import rust from "highlight.js/lib/languages/rust";
-import scala from "highlight.js/lib/languages/scala";
-import scss from "highlight.js/lib/languages/scss";
-import shell from "highlight.js/lib/languages/shell";
 import sql from "highlight.js/lib/languages/sql";
-import swift from "highlight.js/lib/languages/swift";
 import typescript from "highlight.js/lib/languages/typescript";
-import wasm from "highlight.js/lib/languages/wasm";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 
+// Top 12 languages registered eagerly; remaining grammars are lazy-loaded on demand.
 hljs.registerLanguage("bash", bash);
-hljs.registerLanguage("c", c);
-hljs.registerLanguage("clojure", clojure);
-hljs.registerLanguage("cmake", cmake);
-hljs.registerLanguage("cpp", cpp);
-hljs.registerLanguage("csharp", csharp);
 hljs.registerLanguage("css", css);
-hljs.registerLanguage("dart", dart);
 hljs.registerLanguage("diff", diff);
-hljs.registerLanguage("dockerfile", dockerfile);
-hljs.registerLanguage("elixir", elixir);
-hljs.registerLanguage("fsharp", fsharp);
-hljs.registerLanguage("glsl", glsl);
 hljs.registerLanguage("go", go);
-hljs.registerLanguage("graphql", graphql);
-hljs.registerLanguage("groovy", groovy);
-hljs.registerLanguage("haskell", haskell);
-hljs.registerLanguage("ini", ini);
-hljs.registerLanguage("java", java);
 hljs.registerLanguage("javascript", javascript);
 hljs.registerLanguage("json", json);
-hljs.registerLanguage("julia", julia);
-hljs.registerLanguage("kotlin", kotlin);
-hljs.registerLanguage("lua", lua);
-hljs.registerLanguage("makefile", makefile);
-hljs.registerLanguage("markdown", markdown);
-hljs.registerLanguage("nginx", nginx);
-hljs.registerLanguage("nix", nix);
-hljs.registerLanguage("objectivec", objectivec);
-hljs.registerLanguage("perl", perl);
-hljs.registerLanguage("php", php);
-hljs.registerLanguage("powershell", powershell);
-hljs.registerLanguage("protobuf", protobuf);
 hljs.registerLanguage("python", python);
-hljs.registerLanguage("r", r);
-hljs.registerLanguage("ruby", ruby);
 hljs.registerLanguage("rust", rust);
-hljs.registerLanguage("scala", scala);
-hljs.registerLanguage("scss", scss);
-hljs.registerLanguage("shell", shell);
 hljs.registerLanguage("sql", sql);
-hljs.registerLanguage("swift", swift);
 hljs.registerLanguage("typescript", typescript);
-hljs.registerLanguage("wasm", wasm);
 hljs.registerLanguage("xml", xml);
 hljs.registerLanguage("yaml", yaml);
+
+const LAZY_LANG_LOADERS: Record<string, () => Promise<{ default: LanguageFn }>> = {
+  c: () => import("highlight.js/lib/languages/c"),
+  clojure: () => import("highlight.js/lib/languages/clojure"),
+  cmake: () => import("highlight.js/lib/languages/cmake"),
+  cpp: () => import("highlight.js/lib/languages/cpp"),
+  csharp: () => import("highlight.js/lib/languages/csharp"),
+  dart: () => import("highlight.js/lib/languages/dart"),
+  dockerfile: () => import("highlight.js/lib/languages/dockerfile"),
+  elixir: () => import("highlight.js/lib/languages/elixir"),
+  fsharp: () => import("highlight.js/lib/languages/fsharp"),
+  glsl: () => import("highlight.js/lib/languages/glsl"),
+  graphql: () => import("highlight.js/lib/languages/graphql"),
+  groovy: () => import("highlight.js/lib/languages/groovy"),
+  haskell: () => import("highlight.js/lib/languages/haskell"),
+  ini: () => import("highlight.js/lib/languages/ini"),
+  java: () => import("highlight.js/lib/languages/java"),
+  julia: () => import("highlight.js/lib/languages/julia"),
+  kotlin: () => import("highlight.js/lib/languages/kotlin"),
+  lua: () => import("highlight.js/lib/languages/lua"),
+  makefile: () => import("highlight.js/lib/languages/makefile"),
+  markdown: () => import("highlight.js/lib/languages/markdown"),
+  nginx: () => import("highlight.js/lib/languages/nginx"),
+  nix: () => import("highlight.js/lib/languages/nix"),
+  objectivec: () => import("highlight.js/lib/languages/objectivec"),
+  perl: () => import("highlight.js/lib/languages/perl"),
+  php: () => import("highlight.js/lib/languages/php"),
+  powershell: () => import("highlight.js/lib/languages/powershell"),
+  protobuf: () => import("highlight.js/lib/languages/protobuf"),
+  r: () => import("highlight.js/lib/languages/r"),
+  ruby: () => import("highlight.js/lib/languages/ruby"),
+  scala: () => import("highlight.js/lib/languages/scala"),
+  scss: () => import("highlight.js/lib/languages/scss"),
+  shell: () => import("highlight.js/lib/languages/shell"),
+  swift: () => import("highlight.js/lib/languages/swift"),
+  wasm: () => import("highlight.js/lib/languages/wasm"),
+};
+
+const loadingLazyLangs = new Set<string>();
+const [highlighterGrammarVersion, setHighlighterGrammarVersion] = createSignal(0);
+export { highlighterGrammarVersion };
+
+function triggerLazyLanguage(name: string): void {
+  if (hljs.getLanguage(name) || loadingLazyLangs.has(name)) return;
+  const loader = LAZY_LANG_LOADERS[name];
+  if (!loader) return;
+  loadingLazyLangs.add(name);
+  void loader()
+    .then((mod) => {
+      if (!hljs.getLanguage(name)) {
+        hljs.registerLanguage(name, mod.default);
+        setHighlighterGrammarVersion((v) => v + 1);
+      }
+    })
+    .catch(() => {
+      loadingLazyLangs.delete(name);
+    });
+}
 
 // Helpful aliases for languages or extensions that highlight.js doesn't map directly by default
 const LANG_ALIASES: Record<string, string> = {
@@ -149,10 +142,10 @@ const LANG_ALIASES: Record<string, string> = {
   prisma: "graphql",
   ex: "elixir",
   exs: "elixir",
-  erl: "erlang",
+  erl: "elixir",
   hs: "haskell",
-  ml: "ocaml",
-  mli: "ocaml",
+  ml: "fsharp",
+  mli: "fsharp",
   clj: "clojure",
   cljs: "clojure",
   fs: "fsharp",
@@ -160,12 +153,11 @@ const LANG_ALIASES: Record<string, string> = {
   jl: "julia",
   pl: "perl",
   pm: "perl",
-  tex: "latex",
+  less: "scss",
   zig: "rust",
   sol: "javascript",
   solidity: "javascript",
-  wat: "lisp",
-  wasm: "lisp",
+  wat: "wasm",
   dyn: "rust",
   dcf: "ini",
   jsonl: "json",
@@ -221,7 +213,7 @@ const EXT_TO_LANG: Record<string, string> = {
   svg: "xml",
   css: "css",
   scss: "scss",
-  less: "less",
+  less: "scss",
   md: "markdown",
   mdx: "markdown",
   diff: "diff",
@@ -229,17 +221,16 @@ const EXT_TO_LANG: Record<string, string> = {
   lua: "lua",
   ex: "elixir",
   exs: "elixir",
-  erl: "erlang",
+  erl: "elixir",
   hs: "haskell",
-  ml: "ocaml",
+  ml: "fsharp",
+  mli: "fsharp",
   scala: "scala",
   dart: "dart",
   r: "r",
   pl: "perl",
   nix: "nix",
   proto: "protobuf",
-  vim: "vim",
-  tex: "latex",
   glsl: "glsl",
   cmake: "cmake",
   groovy: "groovy",
@@ -247,6 +238,8 @@ const EXT_TO_LANG: Record<string, string> = {
   clj: "clojure",
   fs: "fsharp",
   jl: "julia",
+  wat: "wasm",
+  wasm: "wasm",
   zig: "rust",
   sol: "javascript",
   dyn: "rust",
@@ -282,22 +275,47 @@ const AUTO_DETECT_SUBSET = [
   "xml",
   "sql",
   "diff",
-  "c",
-  "cpp",
-  "markdown",
-  "ini",
 ];
 
 const MAX_HIGHLIGHT_CACHE = 500;
+const MAX_HIGHLIGHT_CHARS = 65_536;
+const MAX_HIGHLIGHT_CACHE_BYTES = 32_768;
 const highlightCache = new Map<string, string>();
+
+/** Fast deterministic 64-bit string hash (dual 32-bit FNV/Murmur-style lanes) to avoid storing raw source text in Map keys. */
+function fastHash64(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+function makeHighlightCacheKey(prefix: string, text: string): string {
+  return `${prefix}:${text.length}:${fastHash64(text)}:${text.slice(0, 12)}:${text.slice(-12)}`;
+}
 
 export function resolveHighlightLanguage(lang?: string): string {
   if (!lang) return "";
   const cleaned = lang.trim().toLowerCase().replace(/^\./, "");
   if (!cleaned || PLAIN_TEXT_LANGS.has(cleaned)) return "";
   if (hljs.getLanguage(cleaned)) return cleaned;
+  if (LAZY_LANG_LOADERS[cleaned]) {
+    triggerLazyLanguage(cleaned);
+    return "";
+  }
   const mapped = LANG_ALIASES[cleaned];
-  if (mapped && hljs.getLanguage(mapped)) return mapped;
+  if (mapped) {
+    if (hljs.getLanguage(mapped)) return mapped;
+    if (LAZY_LANG_LOADERS[mapped]) {
+      triggerLazyLanguage(mapped);
+    }
+  }
   return "";
 }
 
@@ -314,17 +332,20 @@ export function languageFromPath(filePath: string): string {
 }
 
 export function highlightCode(text: string, lang?: string): string {
-  if (!text) return "";
+  if (!text || text.length > MAX_HIGHLIGHT_CHARS) return "";
   const cleanedLang = (lang || "").trim().toLowerCase().replace(/^\./, "");
   if (cleanedLang && PLAIN_TEXT_LANGS.has(cleanedLang)) return "";
   const resolved = resolveHighlightLanguage(cleanedLang);
   if (!resolved && (text.length < 16 || text.length > 8000)) return "";
-  const cacheKey = `${resolved || "auto"}:${text.length}:${text}`;
-  const cached = highlightCache.get(cacheKey);
-  if (cached !== undefined) {
-    highlightCache.delete(cacheKey);
-    highlightCache.set(cacheKey, cached);
-    return cached;
+  const cacheable = text.length <= MAX_HIGHLIGHT_CACHE_BYTES;
+  const cacheKey = cacheable ? makeHighlightCacheKey(resolved || "auto", text) : "";
+  if (cacheable) {
+    const cached = highlightCache.get(cacheKey);
+    if (cached !== undefined) {
+      highlightCache.delete(cacheKey);
+      highlightCache.set(cacheKey, cached);
+      return cached;
+    }
   }
   let result = "";
   try {
@@ -337,25 +358,53 @@ export function highlightCode(text: string, lang?: string): string {
     // Fallback to plain escaped text
     result = "";
   }
-  if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
-    const oldest = highlightCache.keys().next().value;
-    if (oldest !== undefined) highlightCache.delete(oldest);
+  if (cacheable) {
+    if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
+      const oldest = highlightCache.keys().next().value;
+      if (oldest !== undefined) highlightCache.delete(oldest);
+    }
+    highlightCache.set(cacheKey, result);
   }
-  highlightCache.set(cacheKey, result);
   return result;
 }
 
-/** Highlights a single line (e.g. inside DiffPane) using an explicit language or filename. */
+const MAX_LINE_HIGHLIGHT_CACHE = 1024;
+const MAX_LINE_CACHE_LEN = 4096;
+const lineHighlightCache = new Map<string, string>();
+
+/** Highlights a single line (e.g. inside DiffPane or virtualized FilesPane) using an explicit language or filename. */
 export function highlightLine(line: string, lang?: string): string {
   if (!line) return "";
-  try {
-    const resolved =
-      resolveHighlightLanguage(lang) || (lang && lang.includes(".") ? languageFromPath(lang) : "");
-    if (resolved) {
-      return hljs.highlight(line, { language: resolved, ignoreIllegals: true }).value;
+  const resolved =
+    resolveHighlightLanguage(lang) || (lang && lang.includes(".") ? languageFromPath(lang) : "");
+  if (!resolved) return "";
+  const cacheable = line.length <= MAX_LINE_CACHE_LEN;
+  const cacheKey = cacheable
+    ? line.length > 128
+      ? makeHighlightCacheKey(resolved, line)
+      : `${resolved}:${line}`
+    : "";
+  if (cacheable) {
+    const cached = lineHighlightCache.get(cacheKey);
+    if (cached !== undefined) {
+      lineHighlightCache.delete(cacheKey);
+      lineHighlightCache.set(cacheKey, cached);
+      return cached;
     }
+  }
+  let result = "";
+  try {
+    result = hljs.highlight(line, { language: resolved, ignoreIllegals: true }).value;
   } catch {
     // Fallback to plain text
+    result = "";
   }
-  return "";
+  if (cacheable) {
+    if (lineHighlightCache.size >= MAX_LINE_HIGHLIGHT_CACHE) {
+      const oldest = lineHighlightCache.keys().next().value;
+      if (oldest !== undefined) lineHighlightCache.delete(oldest);
+    }
+    lineHighlightCache.set(cacheKey, result);
+  }
+  return result;
 }

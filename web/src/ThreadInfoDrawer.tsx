@@ -112,7 +112,7 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
 
   // Escape closes the Thread Info drawer
   createEffect(
-    () => props.threadTitle,
+    () => true,
     () => {
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {

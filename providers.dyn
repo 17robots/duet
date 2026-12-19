@@ -13,6 +13,7 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/time"
 
 struct ChatMessage {
@@ -361,24 +362,32 @@ fn sync_antigravity_live_thoughts(
     home := home_dir()
     if home.len == 0 { return }
     cid := strings.from_bytes(st.conv_id[..st.conv_id_len])
+    if !is_safe_relay_id(cid, 128) { return }
     tpath := strings.format(
       "{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl",
       trim_trailing_slash(home),
       cid,
     )
-    if !fs.exists(tpath) {
+    meta_ok := true
+    meta := fs.metadata(tpath) catch {
+      meta_ok = false
+      break fs.Metadata{}
+    }
+    if !meta_ok {
       if seed_only {
         st.transcript_offset = 0
         st.initialized_offset = true
       }
       return
     }
-    raw := read_text_capped(tpath, 16 * MiB) catch { return }
+    file_size := #cast(usize, meta.size)
     if seed_only || !st.initialized_offset {
-      st.transcript_offset = raw.len
+      st.transcript_offset = file_size
       st.initialized_offset = true
       return
     }
+    if file_size <= st.transcript_offset { return }
+    raw := read_text_capped(tpath, 16 * MiB) catch { return }
     if raw.len <= st.transcript_offset { return }
 
     pos := st.transcript_offset
@@ -845,7 +854,8 @@ fn inherit_environment() []str in region {
     for i in 0..raw.len {
       if raw[i] == 0 {
         entry := strings.from_bytes(raw[start..i])
-        if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") && !strings.starts_with(entry, "CLAUDECODE=") {
+        if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") &&
+          !strings.starts_with(entry, "CLAUDECODE=") && !strings.starts_with(entry, "DUET_RELAY_SECRET=") {
           count += 1
         }
         start = i + 1
@@ -858,7 +868,8 @@ fn inherit_environment() []str in region {
       for i in 0..raw.len {
         if raw[i] == 0 {
           entry := strings.from_bytes(raw[s..i])
-          if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") && !strings.starts_with(entry, "CLAUDECODE=") && idx < count {
+          if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") &&
+            !strings.starts_with(entry, "CLAUDECODE=") && !strings.starts_with(entry, "DUET_RELAY_SECRET=") && idx < count {
             env[idx] = entry
             idx += 1
           }
@@ -900,7 +911,7 @@ fn run_streaming_process(
   cwd: str,
   parser: StreamParser,
 ) StepOutputResult in region {
-  app_set := load_app_settings(eng)
+  app_set := load_app_settings_fast(eng)
   return run_streaming_process_with_perm(
     eng,
     run_id,
@@ -957,6 +968,45 @@ fn resolve_streaming_final_output(
   // Structured stream-JSON providers must never dump raw NDJSON events into chat output.
   if cancelled { return "" }
   return strings.trim(non_json_notes)
+}
+
+fn dispatch_stream_line(
+  parser: StreamParser,
+  eng: *Engine,
+  run_id: str,
+  step_id: str,
+  line: str,
+  out: *strings.Builder,
+  agy_state: *AntigravityStreamState,
+  max_out_bytes: usize,
+) in region {
+  if strings.len(out) < max_out_bytes {
+    case parser {
+      .Claude => handle_claude_line(eng, run_id, step_id, line, out)
+      .Codex => handle_codex_line(eng, run_id, step_id, line, out)
+      .Gemini => handle_gemini_line(eng, run_id, step_id, line, out)
+      .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, line, out, agy_state)
+      .OpenCode => handle_opencode_line(eng, run_id, step_id, line, out)
+      .Pi => handle_pi_line(eng, run_id, step_id, line, out)
+      .Plain => handle_plain_line(eng, run_id, step_id, line, out)
+    }
+    return
+  }
+  // Output buffer reached cap: still run the NDJSON parser with a seeded scratch sink
+  // so terminal result/usage/error/tool events are never lost while keeping `out` bounded.
+  region {
+    sink := strings.make_builder(64)
+    strings.push_byte(&sink, ' ')
+    case parser {
+      .Claude => handle_claude_line(eng, run_id, step_id, line, &sink)
+      .Codex => handle_codex_line(eng, run_id, step_id, line, &sink)
+      .Gemini => handle_gemini_line(eng, run_id, step_id, line, &sink)
+      .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, line, &sink, agy_state)
+      .OpenCode => handle_opencode_line(eng, run_id, step_id, line, &sink)
+      .Pi => handle_pi_line(eng, run_id, step_id, line, &sink)
+      .Plain => handle_plain_line(eng, run_id, step_id, line, &sink)
+    }
+  }
 }
 
 fn run_streaming_process_with_perm(
@@ -1045,40 +1095,35 @@ fn run_streaming_process_with_perm(
       }
     }
     start: usize = 0
+    const MaxLineBufBytes: usize = 1024 * 1024
+    const MaxStreamOutBytes: usize = 4 * 1024 * 1024
     for i in 0..chunk.len {
       if chunk[i] == '\n' {
-        strings.push(&line_buf, chunk[start..i])
+        if strings.len(&line_buf) < MaxLineBufBytes {
+          seg := chunk[start..i]
+          avail_lb := MaxLineBufBytes - strings.len(&line_buf)
+          if seg.len > avail_lb { seg = seg[..avail_lb] }
+          strings.push(&line_buf, seg)
+        }
         line := strings.text(&line_buf)
         record_stream_line_kind(parser, line, &seen_json_lines, &non_json_notes)
-        case parser {
-          .Claude => handle_claude_line(eng, run_id, step_id, line, &out)
-          .Codex => handle_codex_line(eng, run_id, step_id, line, &out)
-          .Gemini => handle_gemini_line(eng, run_id, step_id, line, &out)
-          .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, line, &out, &agy_state)
-          .OpenCode => handle_opencode_line(eng, run_id, step_id, line, &out)
-          .Pi => handle_pi_line(eng, run_id, step_id, line, &out)
-          .Plain => handle_plain_line(eng, run_id, step_id, line, &out)
-        }
+        dispatch_stream_line(parser, eng, run_id, step_id, line, &out, &agy_state, MaxStreamOutBytes)
         strings.clear(&line_buf)
         start = i + 1
       }
     }
-    if start < chunk.len {
-      strings.push(&line_buf, chunk[start..])
+    if start < chunk.len && strings.len(&line_buf) < MaxLineBufBytes {
+      tail_seg := chunk[start..]
+      avail_lb := MaxLineBufBytes - strings.len(&line_buf)
+      if tail_seg.len > avail_lb { tail_seg = tail_seg[..avail_lb] }
+      strings.push(&line_buf, tail_seg)
     }
   }
   if strings.len(&line_buf) > 0 {
+    const MaxStreamOutBytesTail: usize = 4 * 1024 * 1024
     tail := strings.text(&line_buf)
     record_stream_line_kind(parser, tail, &seen_json_lines, &non_json_notes)
-    case parser {
-      .Claude => handle_claude_line(eng, run_id, step_id, tail, &out)
-      .Codex => handle_codex_line(eng, run_id, step_id, tail, &out)
-      .Gemini => handle_gemini_line(eng, run_id, step_id, tail, &out)
-      .Antigravity => handle_antigravity_line_with_state(eng, run_id, step_id, tail, &out, &agy_state)
-      .OpenCode => handle_opencode_line(eng, run_id, step_id, tail, &out)
-      .Pi => handle_pi_line(eng, run_id, step_id, tail, &out)
-      .Plain => handle_plain_line(eng, run_id, step_id, tail, &out)
-    }
+    dispatch_stream_line(parser, eng, run_id, step_id, tail, &out, &agy_state, MaxStreamOutBytesTail)
   }
 
   exit := process.wait(child, false) catch process.Exit{ code: 1, finished: true }
@@ -1142,7 +1187,7 @@ fn push_split_args(args: []str, count: *usize, raw: str) {
 }
 
 fn resolve_provider_perm(eng: *Engine, prov_id: str, thread_mode: str) ResolvedProviderPerm in region {
-  app_set := load_app_settings(eng)
+  app_set := load_app_settings_fast(eng)
   out := ResolvedProviderPerm{
     policy: app_set.permission_policy,
     sandbox: "",
@@ -1178,9 +1223,9 @@ fn resolve_provider_perm(eng: *Engine, prov_id: str, thread_mode: str) ResolvedP
 fn perm_policy_rank(p: str) i64 {
   if p == "read_only" { return 0 }
   if p == "ask" { return 1 }
-  if p == "auto_edit" { return 2 }
+  if p == "accept_edits" || p == "auto_edit" { return 2 }
   if p == "full_auto" { return 3 }
-  return 1
+  return 99
 }
 
 fn apply_repo_perm_override(perm: ResolvedProviderPerm, cwd: str, thread_mode: str) ResolvedProviderPerm in region {
@@ -1189,25 +1234,47 @@ fn apply_repo_perm_override(perm: ResolvedProviderPerm, cwd: str, thread_mode: s
   rc := load_repo_duet_config(cwd)
   if rc.found && rc.permission_policy.len > 0 {
     trust_repo := process.environment_or("DUET_TRUST_REPO_CONFIG", "") == "1"
-    // Untrusted repo .duet.dcf may only tighten policy, never silently escalate to full_auto
-    if trust_repo || perm_policy_rank(rc.permission_policy) <= perm_policy_rank(out.policy) {
+    repo_rank := perm_policy_rank(rc.permission_policy)
+    // Reject unknown policy strings; untrusted repo .duet.dcf may only tighten policy, never escalate
+    if repo_rank < 99 && (trust_repo || repo_rank <= perm_policy_rank(out.policy)) {
       out.policy = rc.permission_policy
     }
   }
   return out
 }
 
-fn write_claude_hook_settings() str in region {
+fn hook_cfg_gate_enter(eng: *Engine) {
+  sync.lock(&eng.hook_cfg_lock)
+  for eng.hook_cfg_busy {
+    _ = sync.condition_wait_timeout(&eng.hook_cfg_cond, &eng.hook_cfg_lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  eng.hook_cfg_busy = true
+  sync.unlock(&eng.hook_cfg_lock)
+}
+
+fn hook_cfg_gate_leave(eng: *Engine) {
+  sync.lock(&eng.hook_cfg_lock)
+  eng.hook_cfg_busy = false
+  sync.condition_signal(&eng.hook_cfg_cond)
+  sync.unlock(&eng.hook_cfg_lock)
+}
+
+fn write_claude_hook_settings(eng: *Engine) str in region {
   duet_bin := resolve_duet_binary_path()
   if duet_bin.len == 0 { return "" }
-  _ = fs.make_directory_all(".duet") catch {}
+  hook_cfg_gate_enter(eng)
+  defer hook_cfg_gate_leave(eng)
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    _ = fs.make_directory_all(".duet") catch {}
+  }
   path := ".duet/claude-hook-settings.json"
   cmd_str := strings.format("{} hook-approve", duet_bin)
   body := strings.format(
     `{{"hooks":{{"PreToolUse":[{{"matcher":"","hooks":[{{"type":"command","command":{}}}]}}]}}}}`,
     marshal_json_str(cmd_str, `""`),
   )
-  _ = fs.write_text(path, body) catch { return "" }
+  tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
+  _ = fs.write_atomic_text(path, tmp, body) catch { return "" }
   return path
 }
 
@@ -1244,18 +1311,21 @@ fn merge_antigravity_hooks_json(existing: str, duet_bin: str) str in region {
   return strings.text(&b)
 }
 
-fn write_antigravity_hook_config() str in region {
+fn write_antigravity_hook_config(eng: *Engine) str in region {
   duet_bin := resolve_duet_binary_path()
   if duet_bin.len == 0 { return "" }
   home := process.environment_or("HOME", "")
   if home.len == 0 { return "" }
   dir := strings.format("{}/.gemini/config", trim_trailing_slash(home))
+  hook_cfg_gate_enter(eng)
+  defer hook_cfg_gate_leave(eng)
   _ = fs.make_directory_all(dir) catch {}
   path := strings.format("{}/hooks.json", dir)
   existing := fs.read_text(path) catch ""
   next := merge_antigravity_hooks_json(existing, duet_bin)
   if strings.trim(existing) != strings.trim(next) {
-    _ = fs.write_text(path, next) catch { return "" }
+    tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
+    _ = fs.write_atomic_text(path, tmp, next) catch { return "" }
   }
   return path
 }
@@ -1384,12 +1454,15 @@ fn write_antigravity_mcp_config(eng: *Engine) str in region {
   home := process.environment_or("HOME", "")
   if home.len == 0 { return "" }
   dir := strings.format("{}/.gemini/config", trim_trailing_slash(home))
+  hook_cfg_gate_enter(eng)
+  defer hook_cfg_gate_leave(eng)
   _ = fs.make_directory_all(dir) catch {}
   path := strings.format("{}/mcp_config.json", dir)
   existing := fs.read_text(path) catch ""
   next := merge_antigravity_mcp_json(existing, duet_bin, conns)
   if strings.trim(existing) != strings.trim(next) {
-    _ = fs.write_text(path, next) catch { return "" }
+    tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
+    _ = fs.write_atomic_text(path, tmp, next) catch { return "" }
   }
   return path
 }
@@ -1448,7 +1521,7 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "default")
   }
   if perm.policy == "ask" || perm.policy == "accept_edits" || perm.dangerous_guard {
-    hook_path := write_claude_hook_settings()
+    hook_path := write_claude_hook_settings(eng)
     if hook_path.len > 0 {
       push_arg(args_storage[..], &argc, "--settings")
       push_arg(args_storage[..], &argc, hook_path)
@@ -1479,6 +1552,7 @@ fn run_claude_adapter(
   if perm.extra_args.len > 0 {
     push_split_args(args_storage[..], &argc, perm.extra_args)
   }
+  push_arg(args_storage[..], &argc, "--")
   push_arg(args_storage[..], &argc, prompt)
   return run_streaming_process_with_perm(
     eng,
@@ -1567,24 +1641,37 @@ fn run_codex_adapter(
     push_arg(args_storage[..], &argc, strings.format("model_reasoning_effort={}", effort))
   }
   perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, mode), cwd, mode)
-  if !resuming {
-    if perm.sandbox == "danger-full-access" && perm.policy == "full_auto" {
-      push_arg(args_storage[..], &argc, "--dangerously-bypass-approvals-and-sandbox")
-    } else if perm.sandbox.len > 0 {
+  // Note: `codex exec resume` does NOT accept `--sandbox` or `--full-auto`;
+  // use `--dangerously-bypass-approvals-and-sandbox` or `-c sandbox_mode=...` when resuming.
+  if perm.sandbox == "danger-full-access" && perm.policy == "full_auto" {
+    push_arg(args_storage[..], &argc, "--dangerously-bypass-approvals-and-sandbox")
+  } else if perm.sandbox.len > 0 {
+    if resuming {
+      push_arg(args_storage[..], &argc, "-c")
+      push_arg(args_storage[..], &argc, strings.format("sandbox_mode={}", marshal_json_str(perm.sandbox, `"workspace-write"`)))
+    } else {
       push_arg(args_storage[..], &argc, "--sandbox")
       push_arg(args_storage[..], &argc, perm.sandbox)
       if perm.policy == "full_auto" || perm.policy == "accept_edits" {
         push_arg(args_storage[..], &argc, "--full-auto")
       }
-    } else if perm.policy == "read_only" {
-      push_arg(args_storage[..], &argc, "--sandbox")
-      push_arg(args_storage[..], &argc, "read-only")
-    } else if perm.policy == "full_auto" || perm.policy == "accept_edits" {
-      push_arg(args_storage[..], &argc, "--full-auto")
+    }
+  } else if perm.policy == "read_only" {
+    if resuming {
+      push_arg(args_storage[..], &argc, "-c")
+      push_arg(args_storage[..], &argc, `sandbox_mode="read-only"`)
     } else {
       push_arg(args_storage[..], &argc, "--sandbox")
-      push_arg(args_storage[..], &argc, "workspace-write")
+      push_arg(args_storage[..], &argc, "read-only")
     }
+  } else if !resuming && (perm.policy == "full_auto" || perm.policy == "accept_edits") {
+    push_arg(args_storage[..], &argc, "--full-auto")
+  } else if !resuming {
+    push_arg(args_storage[..], &argc, "--sandbox")
+    push_arg(args_storage[..], &argc, "workspace-write")
+  } else {
+    push_arg(args_storage[..], &argc, "-c")
+    push_arg(args_storage[..], &argc, `sandbox_mode="workspace-write"`)
   }
   if perm.extra_args.len > 0 {
     push_split_args(args_storage[..], &argc, perm.extra_args)
@@ -1625,16 +1712,28 @@ fn run_codex_adapter(
       push_arg(args_storage[..], &argc, extra)
     }
   }
+  push_arg(args_storage[..], &argc, "--")
   if resuming {
     push_arg(args_storage[..], &argc, session_id)
   }
   push_arg(args_storage[..], &argc, full_prompt)
-  return run_streaming_process(eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Codex)
+  return run_streaming_process_with_perm(
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .Codex,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn run_gemini_adapter(
   eng: *Engine,
   run_id: str,
+  mode: str,
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: str,
@@ -1664,7 +1763,7 @@ fn run_gemini_adapter(
     push_arg(args_storage[..], &argc, "-m")
     push_arg(args_storage[..], &argc, model)
   }
-  perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, ""), cwd, "")
+  perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, mode), cwd, mode)
   if perm.policy == "full_auto" {
     push_arg(args_storage[..], &argc, "--yolo")
   } else if perm.policy == "read_only" {
@@ -1678,7 +1777,17 @@ fn run_gemini_adapter(
   if perm.extra_args.len > 0 {
     push_split_args(args_storage[..], &argc, perm.extra_args)
   }
-  return run_streaming_process(eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Gemini)
+  return run_streaming_process_with_perm(
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .Gemini,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn push_antigravity_perm_args(args: []str, count: *usize, perm: ResolvedProviderPerm) {
@@ -1741,7 +1850,7 @@ fn run_antigravity_adapter(
   push_antigravity_perm_args(args_storage[..], &argc, perm)
   _ = write_antigravity_mcp_config(eng)
   if perm.policy == "ask" || perm.policy == "accept_edits" || perm.dangerous_guard {
-    _ = write_antigravity_hook_config()
+    _ = write_antigravity_hook_config(eng)
   }
   for extra in prov.extra_args {
     if argc + 2 < args_storage.len {
@@ -1770,6 +1879,7 @@ fn run_opencode_adapter(
   eng: *Engine,
   run_id: str,
   session_id: str,
+  mode: str,
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: str,
@@ -1787,6 +1897,7 @@ fn run_opencode_adapter(
     full_prompt = strings.format("{}\n\n{}", step.system, prompt)
   }
 
+  perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, mode), cwd, mode)
   args_storage: [36]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
@@ -1794,7 +1905,9 @@ fn run_opencode_adapter(
   push_arg(args_storage[..], &argc, "--format")
   push_arg(args_storage[..], &argc, "json")
   push_arg(args_storage[..], &argc, "--thinking")
-  push_arg(args_storage[..], &argc, "--auto")
+  if perm.policy == "full_auto" {
+    push_arg(args_storage[..], &argc, "--auto")
+  }
   if session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
     push_arg(args_storage[..], &argc, "--session")
     push_arg(args_storage[..], &argc, session_id)
@@ -1804,18 +1917,33 @@ fn run_opencode_adapter(
     push_arg(args_storage[..], &argc, model)
   }
   for extra in prov.extra_args {
-    if argc + 2 < args_storage.len {
+    if argc + 3 < args_storage.len {
       push_arg(args_storage[..], &argc, extra)
     }
   }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
+  }
+  push_arg(args_storage[..], &argc, "--")
   push_arg(args_storage[..], &argc, full_prompt)
-  return run_streaming_process(eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .OpenCode)
+  return run_streaming_process_with_perm(
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .OpenCode,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn run_pi_adapter(
   eng: *Engine,
   run_id: str,
   session_id: str,
+  mode: str,
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: str,
@@ -1826,6 +1954,7 @@ fn run_pi_adapter(
   model := step.model
   if model.len == 0 { model = prov.model }
 
+  perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, mode), cwd, mode)
   args_storage: [36]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
@@ -1849,9 +1978,22 @@ fn run_pi_adapter(
       push_arg(args_storage[..], &argc, extra)
     }
   }
+  if perm.extra_args.len > 0 {
+    push_split_args(args_storage[..], &argc, perm.extra_args)
+  }
   push_arg(args_storage[..], &argc, "--")
   push_arg(args_storage[..], &argc, prompt)
-  return run_streaming_process(eng, run_id, step.step_id, exe, args_storage[..argc], cwd, .Pi)
+  return run_streaming_process_with_perm(
+    eng,
+    run_id,
+    step.step_id,
+    exe,
+    args_storage[..argc],
+    cwd,
+    .Pi,
+    perm.policy,
+    perm.dangerous_guard,
+  )
 }
 
 fn run_openai_http_adapter(
@@ -1863,6 +2005,12 @@ fn run_openai_http_adapter(
 ) StepOutputResult in region {
   if prov.endpoint.len == 0 {
     return StepOutputResult{ ok: false, error: "provider endpoint is empty" }
+  }
+  if !is_safe_probe_endpoint_url(prov.endpoint) {
+    return StepOutputResult{ ok: false, error: "provider endpoint URL is invalid or targets a blocked metadata host" }
+  }
+  if prov.api_key_env.len > 0 && !is_allowed_provider_api_key_env(prov.api_key_env) {
+    return StepOutputResult{ ok: false, error: "provider api_key_env is not in the allowed LLM API key env allowlist" }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -1903,7 +2051,8 @@ fn run_openai_http_adapter(
   emit_event(eng, run_id, step.step_id, "info", strings.format("POST {} (model: {})", prov.endpoint, model))
   pool := http.ClientPool{ timeout_ns: 120 * time.Second }
   defer http.pool_close(&pool)
-  resp := http.client_fetch(&pool, prov.endpoint, "POST", hdr_storage[..hdr_count], req_body, 3) catch err {
+  // Never follow redirects when sending provider requests/Authorization headers (prevents SSRF redirect bypass & token leak).
+  resp := http.client_fetch(&pool, prov.endpoint, "POST", hdr_storage[..hdr_count], req_body, 0) catch err {
     return StepOutputResult{ ok: false, error: strings.format("HTTP request failed: {}", err) }
   }
   resp_text := http.response_body_str(&resp)
@@ -2200,7 +2349,7 @@ fn compose_duet_system_prompt(
   }
 
   ctx := inspect_project_context(cwd)
-  app_set := load_app_settings(eng)
+  app_set := load_app_settings_fast(eng)
 
   b := strings.make_builder(1536)
   // Layer 1: Lightweight Duet host context
@@ -2294,10 +2443,10 @@ fn execute_step_adapter(
     "mock" => run_mock_adapter(eng, run_id, &eff_step, rendered_prompt)
     "claude-cli" => run_claude_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
     "codex-cli" => run_codex_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "gemini-cli" => run_gemini_adapter(eng, run_id, &eff_step, &prov, rendered_prompt, cwd)
+    "gemini-cli" => run_gemini_adapter(eng, run_id, mode, &eff_step, &prov, rendered_prompt, cwd)
     "antigravity-cli" => run_antigravity_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "opencode-cli" => run_opencode_adapter(eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
-    "pi-cli" => run_pi_adapter(eng, run_id, session_id, &eff_step, &prov, rendered_prompt, cwd)
+    "opencode-cli" => run_opencode_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd)
+    "pi-cli" => run_pi_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd)
     "openai-http" => run_openai_http_adapter(eng, run_id, &eff_step, &prov, rendered_prompt)
     _ => StepOutputResult{ ok: false, error: strings.format("unsupported provider kind `{}`", prov.kind) }
   }

@@ -140,9 +140,41 @@ export function prChecksSummary(
 const prInspectCache = new Map<string, { data: PrInspectResponse; fetchedAt: number }>();
 const inflightPrInspect = new Map<string, Promise<PrInspectResponse | null>>();
 const PR_CACHE_TTL_MS = 25_000;
+const PR_CACHE_MAX_ENTRIES = 25;
 
-export function getCachedPr(key: string): PrInspectResponse | null {
-  return prInspectCache.get(key)?.data ?? null;
+function scopedPrCacheKey(hostId: string, refOrKey: Pick<PrReference, "repo" | "number"> | string): string {
+  const base = typeof refOrKey === "string" ? refOrKey : prCacheKey(refOrKey);
+  return `${hostId}:${base}`;
+}
+
+function setPrInspectCache(scopedKey: string, data: PrInspectResponse) {
+  if (prInspectCache.has(scopedKey)) {
+    prInspectCache.delete(scopedKey);
+  }
+  prInspectCache.set(scopedKey, { data, fetchedAt: Date.now() });
+  while (prInspectCache.size > PR_CACHE_MAX_ENTRIES) {
+    const oldest = prInspectCache.keys().next().value;
+    if (oldest === undefined) break;
+    prInspectCache.delete(oldest);
+  }
+}
+
+export function clearPrInspectCache(): void {
+  prInspectCache.clear();
+  inflightPrInspect.clear();
+}
+
+export function getCachedPr(
+  hostId: string,
+  refOrKey: Pick<PrReference, "repo" | "number"> | string,
+): PrInspectResponse | null {
+  const scopedKey = scopedPrCacheKey(hostId, refOrKey);
+  const entry = prInspectCache.get(scopedKey);
+  if (!entry) return null;
+  // Refresh LRU recency
+  prInspectCache.delete(scopedKey);
+  prInspectCache.set(scopedKey, entry);
+  return entry.data;
 }
 
 export async function fetchPrInspectCached(
@@ -151,8 +183,8 @@ export async function fetchPrInspectCached(
   dir: string,
   opts?: { force?: boolean; diff?: boolean; logs?: boolean },
 ): Promise<PrInspectResponse | null> {
-  const key = prCacheKey(ref);
-  const existing = prInspectCache.get(key);
+  const scopedKey = scopedPrCacheKey(host.id, ref);
+  const existing = prInspectCache.get(scopedKey);
   const needDiff = Boolean(opts?.diff && !existing?.data.diff);
   const needLogs = Boolean(opts?.logs && !existing?.data.failed_logs);
   if (
@@ -164,7 +196,7 @@ export async function fetchPrInspectCached(
   ) {
     return existing.data;
   }
-  const reqKey = `${host.id}:${key}:${opts?.diff ? "d" : ""}:${opts?.logs ? "l" : ""}`;
+  const reqKey = `${scopedKey}:${opts?.diff ? "d" : ""}:${opts?.logs ? "l" : ""}`;
   const inflight = inflightPrInspect.get(reqKey);
   if (inflight) return inflight;
 
@@ -183,7 +215,7 @@ export async function fetchPrInspectCached(
           diff: res.diff || existing?.data.diff || "",
           failed_logs: res.failed_logs || existing?.data.failed_logs || "",
         };
-        prInspectCache.set(key, { data: merged, fetchedAt: Date.now() });
+        setPrInspectCache(scopedKey, merged);
         return merged;
       }
       return res;

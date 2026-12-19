@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api } from "./api";
 import {
   IconBranch,
@@ -9,9 +9,7 @@ import {
   ProviderIcon,
 } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
-import { SnoozeModal, formatWakeTime } from "./SnoozeModal";
 import { HOME_WS } from "./stripState";
-import { ThreadGroupModal, hexToRgba } from "./ThreadGroupModal";
 import {
   importSourceLabel,
   type ProjectMetaRecord,
@@ -19,6 +17,73 @@ import {
   type RunSearchHit,
   type ThreadGroupRecord,
 } from "./types";
+import { safeCssColor } from "./urlSafety";
+
+const SnoozeModal = lazy(() => import("./SnoozeModal"), { export: "SnoozeModal" });
+const ThreadGroupModal = lazy(() => import("./ThreadGroupModal"), { export: "ThreadGroupModal" });
+
+const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function formatWakeTime(untilMs: number): string {
+  if (!untilMs || untilMs <= 0) return "";
+  const d = new Date(untilMs);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const isTomorrow =
+    d.getFullYear() === tomorrow.getFullYear() &&
+    d.getMonth() === tomorrow.getMonth() &&
+    d.getDate() === tomorrow.getDate();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (sameDay) return `Today ${hh}:${mm}`;
+  if (isTomorrow) return `Tomorrow ${hh}:${mm}`;
+  const day = WEEKDAY_SHORT[d.getDay()];
+  const mon = d.toLocaleString(undefined, { month: "short" });
+  return `${day}, ${mon} ${d.getDate()} ${hh}:${mm}`;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = (hex || "").trim().replace(/^#/, "");
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  } else if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return `rgba(99, 102, 241, ${alpha})`;
+}
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+const cleanPromptCache = new WeakMap<RunRecord, string>();
+function cachedCleanPrompt(r: RunRecord, fallback: string): string {
+  let cached = cleanPromptCache.get(r);
+  if (cached === undefined) {
+    cached = cleanPromptText(r.prompt || "", "");
+    cleanPromptCache.set(r, cached);
+  }
+  return cached || fallback;
+}
 
 export type VerticalTabsFilter =
   | "inbox"
@@ -181,16 +246,16 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const [wsOnly, setWsOnly] = createSignal(false);
   const [statusFilter, setStatusFilter] = createSignal<StatusSubFilter>("all");
   const [grouped, setGrouped] = createSignal(
-    localStorage.getItem("duet.ui.vtabsGrouped") !== "0",
+    safeStorageGet("duet.ui.vtabsGrouped") !== "0",
   );
   const [sortBy, setSortBy] = createSignal<SortOrderMode>(
-    localStorage.getItem(SORT_KEY) === "created" ? "created" : "updated",
+    safeStorageGet(SORT_KEY) === "created" ? "created" : "updated",
   );
   const [density, setDensity] = createSignal<DensityMode>(
-    localStorage.getItem(DENSITY_KEY) === "compact" ? "compact" : "comfortable",
+    safeStorageGet(DENSITY_KEY) === "compact" ? "compact" : "comfortable",
   );
   const [workingShelfCollapsed, setWorkingShelfCollapsed] = createSignal(
-    localStorage.getItem(WORKING_SHELF_KEY) === "1",
+    safeStorageGet(WORKING_SHELF_KEY) === "1",
   );
   const [collapsedGroups, setCollapsedGroups] = createSignal<Record<string, boolean>>({});
   const [expandedParents, setExpandedParents] = createSignal<Record<string, boolean>>({});
@@ -240,7 +305,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   // Optimistic local patches & notices
   const [localPatches, setLocalPatches] = createSignal<Record<string, Partial<RunRecord>>>({});
   const [localDeletedIds, setLocalDeletedIds] = createSignal<Set<string>>(new Set());
-  const [localUnreadIds, setLocalUnreadIds] = createSignal<Set<string>>(new Set());
   const [noticeText, setNoticeText] = createSignal("");
 
   let searchRef: HTMLInputElement | undefined;
@@ -258,8 +322,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
   const isParked = (id: string): boolean => Boolean(props.parkedRunIds?.has(id));
 
-  const isUnread = (id: string): boolean =>
-    Boolean(props.unreadRunIds?.has(id) || localUnreadIds().has(id));
+  const isUnread = (id: string): boolean => Boolean(props.unreadRunIds?.has(id));
 
   const isSnoozed = (r: RunRecord): boolean =>
     Boolean(r.snoozed_until && r.snoozed_until > nowTick());
@@ -305,6 +368,24 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     }));
   };
 
+  const snapshotLocalPatches = (runIds: string[]) => {
+    const cur = localPatches();
+    return runIds.map((id) => [id, cur[id]] as const);
+  };
+
+  const restoreLocalPatches = (
+    snap: ReadonlyArray<readonly [string, Partial<RunRecord> | undefined]>,
+  ) => {
+    setLocalPatches((prev) => {
+      const next = { ...prev };
+      for (const [id, oldVal] of snap) {
+        if (oldVal === undefined) delete next[id];
+        else next[id] = oldVal;
+      }
+      return next;
+    });
+  };
+
   const loadSidebarMetadata = async () => {
     try {
       const [gRes, mRes] = await Promise.all([
@@ -320,6 +401,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
   // Memos in strict topological order (zero forward references)
   const effectiveRuns = createMemo<RunRecord[]>(() => {
+    if (!props.open) return [];
     const patches = localPatches();
     const deleted = localDeletedIds();
     const hasPatches = Object.keys(patches).length > 0;
@@ -465,6 +547,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
   // Base runs before status sub-filter (used for sub-filter chip counts)
   const tabScopedRuns = createMemo(() => {
+    if (!props.open) return [];
     const q = props.search.trim().toLowerCase();
     const tab = props.tab;
     const onlyWs = wsOnly();
@@ -476,6 +559,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     const runs = effectiveRuns();
 
     const visibleParentIds = new Set<string>();
+    const scopedCandidates: RunRecord[] = [];
     for (const r of runs) {
       if (r.thread_kind === "subagent") continue;
       if (tab === "snoozed" && (r.archived || !isSnoozed(r))) continue;
@@ -486,18 +570,10 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       if (onlyWs && (r.workspace || "main") !== curWs) continue;
       if (grpFilter && (r.thread_group_id || "") !== grpFilter) continue;
       visibleParentIds.add(r.id);
+      scopedCandidates.push(r);
     }
 
-    const baseMatches = runs.filter((r) => {
-      if (r.thread_kind === "subagent") return false;
-      if (tab === "snoozed" && (r.archived || !isSnoozed(r))) return false;
-      if (tab === "inbox" && (r.archived || isParked(r.id) || isSnoozed(r))) return false;
-      if (tab === "working" && (r.archived || isSnoozed(r))) return false;
-      if (tab === "parked" && (r.archived || !isParked(r.id))) return false;
-      if (tab === "settled" && !r.archived) return false;
-      if (onlyWs && (r.workspace || "main") !== curWs) return false;
-      if (grpFilter && (r.thread_group_id || "") !== grpFilter) return false;
-
+    const baseMatches = scopedCandidates.filter((r) => {
       if (!r.archived) {
         const pid = (r.thread_kind === "side" && r.parent_run_id) || meta[r.id]?.parentRunId || "";
         if (pid && pid !== r.id && visibleParentIds.has(pid)) {
@@ -891,8 +967,9 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   );
 
   createEffect(
-    () => navOrderedRuns(),
+    () => (props.open ? navOrderedRuns() : null),
     (list) => {
+      if (!list) return;
       if (list.length === 0) {
         setActiveRunId("");
         return;
@@ -905,6 +982,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   );
 
   onCleanup(() => {
+    props.onRegisterJumpIndex?.(null);
     if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
@@ -1040,24 +1118,28 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   };
 
   const handleWakeRun = async (runId: string) => {
+    const snap = snapshotLocalPatches([runId]);
     patchRunLocal(runId, { snoozed_until: 0, woke_from_snooze: true });
     try {
       await api.wakeRun(runId);
       props.onRefreshRuns?.();
       notify("Thread woken");
     } catch {
+      restoreLocalPatches(snap);
       notify("Failed to wake thread");
     }
   };
 
   const handleTogglePinRun = async (run: RunRecord) => {
     const nextPinned = !run.pinned;
+    const snap = snapshotLocalPatches([run.id]);
     patchRunLocal(run.id, { pinned: nextPinned });
     try {
       await api.updateRunMeta(run.id, { pinned: nextPinned });
       props.onRefreshRuns?.();
       notify(nextPinned ? "Pinned thread" : "Unpinned thread");
     } catch {
+      restoreLocalPatches(snap);
       notify("Failed to update pin");
     }
   };
@@ -1080,6 +1162,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
   const handleAssignGroup = async (runIds: string[], groupId: string) => {
     if (runIds.length === 0) return;
+    const snap = snapshotLocalPatches(runIds);
     for (const id of runIds) patchRunLocal(id, { thread_group_id: groupId });
     try {
       await api.bulkTriageRuns({
@@ -1090,12 +1173,14 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       props.onRefreshRuns?.();
       notify(groupId ? "Updated group" : "Removed from group");
     } catch {
+      restoreLocalPatches(snap);
       notify("Failed to update group");
     }
   };
 
   const handleMoveToProject = async (run: RunRecord, targetWs: string) => {
     const cwd = props.workspaceDirs?.[targetWs] ?? "";
+    const snap = snapshotLocalPatches([run.id]);
     patchRunLocal(run.id, { workspace: targetWs });
     try {
       await api.moveWorkspace(run.id, targetWs, cwd);
@@ -1103,12 +1188,14 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       props.onRefreshRuns?.();
       notify(`Moved to /${targetWs}`);
     } catch {
+      restoreLocalPatches(snap);
       notify("Failed to move thread");
     }
   };
 
   const handleVaultArchive = async (run: RunRecord) => {
     const isVaulted = Boolean(run.vault_archived_at && run.vault_archived_at > 0);
+    const snap = snapshotLocalPatches([run.id]);
     if (isVaulted) {
       patchRunLocal(run.id, { vault_archived_at: 0, archived: false });
       try {
@@ -1116,6 +1203,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         props.onRefreshRuns?.();
         notify("Restored from vault");
       } catch {
+        restoreLocalPatches(snap);
         notify("Failed to restore from vault");
       }
     } else {
@@ -1125,18 +1213,21 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         props.onRefreshRuns?.();
         notify("Archived to vault");
       } catch {
+        restoreLocalPatches(snap);
         notify("Failed to archive to vault");
       }
     }
   };
 
   const handleReopenRun = async (run: RunRecord) => {
+    const snap = snapshotLocalPatches([run.id]);
     patchRunLocal(run.id, { archived: false, vault_archived_at: 0, snoozed_until: 0 });
     try {
       await api.unarchiveRun(run.id);
       props.onRefreshRuns?.();
       notify("Reopened thread");
     } catch {
+      restoreLocalPatches(snap);
       props.onOpenRun(run);
     }
   };
@@ -1415,7 +1506,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const renderRunRow = (r: () => RunRecord, hideWsTag = false) => {
     const title = () =>
       (r().title || "").trim() ||
-      cleanPromptText(r().prompt, r().workflow_name || "Thread");
+      cachedCleanPrompt(r(), r().workflow_name || "Thread");
     const st = () => liveStatusOf(r());
     const parked = () => !r().archived && isParked(r().id);
     const unread = () => !r().archived && isUnread(r().id);
@@ -1460,7 +1551,10 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       if (isMultiSelected()) {
         parts.push("outline:1px solid var(--accent);background:var(--accent-soft);");
       } else if (g && g.tint) {
-        parts.push(`background:${hexToRgba(g.color, 0.11)};border-left:2px solid ${g.color};`);
+        const gColor = safeCssColor(g.color);
+        if (gColor) {
+          parts.push(`background:${hexToRgba(gColor, 0.11)};border-left:2px solid ${gColor};`);
+        }
       }
       if (isCompact()) {
         parts.push("padding-top:3px;padding-bottom:3px;min-height:30px;");
@@ -1474,7 +1568,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     const hasNestedChildren = () => childSides().length > 0 || childSubs().length > 0;
     const isStandaloneSide = () =>
       r().thread_kind === "side" || Boolean(props.sideMeta?.[r().id]);
-    const childrenExpanded = () => {
+    const childrenExpanded = createMemo(() => {
       if (!hasNestedChildren()) return false;
       const override = expandedParents()[r().id];
       if (override !== undefined) return override;
@@ -1499,7 +1593,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         if (childSubs().some((s) => s.id === fid)) return true;
       }
       return false;
-    };
+    });
     const toggleChildren = (e: MouseEvent) => {
       e.stopPropagation();
       const cur = childrenExpanded();
@@ -1586,7 +1680,16 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                     {(g) => (
                       <span
                         title={`Group: ${g().name}`}
-                        style={`display:inline-block;width:7px;height:7px;border-radius:999px;background:${g().color};margin-right:4px;flex-shrink:0;vertical-align:middle;`}
+                        style={{
+                          display: "inline-block",
+                          width: "7px",
+                          height: "7px",
+                          "border-radius": "999px",
+                          background: safeCssColor(g().color) || "var(--accent)",
+                          "margin-right": "4px",
+                          "flex-shrink": "0",
+                          "vertical-align": "middle",
+                        }}
                       />
                     )}
                   </Show>
@@ -1643,14 +1746,27 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                     )}
                   </Show>
                   <Show when={grp()}>
-                    {(g) => (
-                      <span
-                        style={`display:inline-flex;align-items:center;gap:2px;padding:0 5px;border-radius:999px;border:1px solid ${hexToRgba(g().color, 0.35)};background:${hexToRgba(g().color, 0.12)};color:var(--text-soft);font-size:9.5px;`}
-                      >
-                        <span>{g().icon}</span>
-                        <span>{g().name}</span>
-                      </span>
-                    )}
+                    {(g) => {
+                      const safeCol = () => safeCssColor(g().color) || "var(--accent)";
+                      return (
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            "align-items": "center",
+                            gap: "2px",
+                            padding: "0 5px",
+                            "border-radius": "999px",
+                            border: `1px solid ${hexToRgba(safeCol(), 0.35)}`,
+                            background: hexToRgba(safeCol(), 0.12),
+                            color: "var(--text-soft)",
+                            "font-size": "9.5px",
+                          }}
+                        >
+                          <span>{g().icon}</span>
+                          <span>{g().name}</span>
+                        </span>
+                      );
+                    }}
                   </Show>
                   <Show when={snoozed()}>
                     <span
@@ -2276,7 +2392,15 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                   <button
                     type="button"
                     class={`vtabs-filter-chip ${isActive() ? "active" : ""}`}
-                    style={`flex-shrink:0;border-color:${isActive() ? g().color : hexToRgba(g().color, 0.32)};background:${isActive() ? hexToRgba(g().color, 0.2) : "var(--surface-2)"};`}
+                    style={{
+                      "flex-shrink": "0",
+                      "border-color": isActive()
+                        ? safeCssColor(g().color) || "var(--accent)"
+                        : hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.32),
+                      background: isActive()
+                        ? hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.2)
+                        : "var(--surface-2)",
+                    }}
                     title={`Filter by ${g().name} (right-click to edit)`}
                     onClick={() => setActiveGroupFilter((cur) => (cur === g().id ? "" : g().id))}
                     onContextMenu={(e) => {
@@ -2639,10 +2763,18 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                             <Show when={pm()?.icon}>
                               <span style="font-size:12px;line-height:1;">{pm()?.icon}</span>
                             </Show>
-                            <Show when={pm()?.color}>
-                              <span
-                                style={`width:7px;height:7px;border-radius:999px;background:${pm()?.color};flex-shrink:0;`}
-                              />
+                            <Show when={safeCssColor(pm()?.color)}>
+                              {(c) => (
+                                <span
+                                  style={{
+                                    width: "7px",
+                                    height: "7px",
+                                    "border-radius": "999px",
+                                    background: c(),
+                                    "flex-shrink": "0",
+                                  }}
+                                />
+                              )}
                             </Show>
                             <span class="vtabs-group-name">{wsDisplayName()}</span>
                             <Show
@@ -2913,11 +3045,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                           onClick={() => {
                             const r0 = run();
                             setCtxMenu(null);
-                            setLocalUnreadIds((prev) => {
-                              const next = new Set(prev);
-                              next.add(r0.id);
-                              return next;
-                            });
                             props.onMarkUnread?.(r0.id);
                             notify("Marked unread");
                           }}
@@ -3052,7 +3179,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
                             window.open(
                               `/?popout=${encodeURIComponent(r0.id)}`,
                               "_blank",
-                              "width=920,height=840",
+                              "width=920,height=840,noopener,noreferrer",
                             );
                           }}
                         >
@@ -3155,39 +3282,47 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           )}
         </Show>
 
-        {/* Snooze Modal */}
-        <SnoozeModal
-          open={Boolean(snoozeTarget())}
-          runIds={snoozeTarget()?.runIds ?? []}
-          runTitle={snoozeTarget()?.title}
-          onClose={() => setSnoozeTarget(null)}
-          onDone={(untilMs) => {
-            const ids = snoozeTarget()?.runIds ?? [];
-            for (const id of ids) {
-              patchRunLocal(id, { snoozed_until: untilMs, woke_from_snooze: false });
-            }
-            if (ids.length > 1) clearSelection();
-            props.onRefreshRuns?.();
-            notify(`Snoozed until ${formatWakeTime(untilMs)}`);
-          }}
-        />
+        {/* Snooze Modal (lazy-loaded on demand) */}
+        <Show when={Boolean(snoozeTarget())}>
+          <Loading fallback={null}>
+            <SnoozeModal
+              open={Boolean(snoozeTarget())}
+              runIds={snoozeTarget()?.runIds ?? []}
+              runTitle={snoozeTarget()?.title}
+              onClose={() => setSnoozeTarget(null)}
+              onDone={(untilMs) => {
+                const ids = snoozeTarget()?.runIds ?? [];
+                for (const id of ids) {
+                  patchRunLocal(id, { snoozed_until: untilMs, woke_from_snooze: false });
+                }
+                if (ids.length > 1) clearSelection();
+                props.onRefreshRuns?.();
+                notify(`Snoozed until ${formatWakeTime(untilMs)}`);
+              }}
+            />
+          </Loading>
+        </Show>
 
-        {/* Thread Group Modal */}
-        <ThreadGroupModal
-          open={groupModalState().open}
-          group={groupModalState().group}
-          onClose={() => setGroupModalState({ open: false, group: null })}
-          onSaved={() => {
-            void loadSidebarMetadata();
-            notify("Saved thread group");
-          }}
-          onDeleted={(deletedId) => {
-            if (activeGroupFilter() === deletedId) setActiveGroupFilter("");
-            void loadSidebarMetadata();
-            props.onRefreshRuns?.();
-            notify("Deleted thread group");
-          }}
-        />
+        {/* Thread Group Modal (lazy-loaded on demand) */}
+        <Show when={groupModalState().open}>
+          <Loading fallback={null}>
+            <ThreadGroupModal
+              open={groupModalState().open}
+              group={groupModalState().group}
+              onClose={() => setGroupModalState({ open: false, group: null })}
+              onSaved={() => {
+                void loadSidebarMetadata();
+                notify("Saved thread group");
+              }}
+              onDeleted={(deletedId) => {
+                if (activeGroupFilter() === deletedId) setActiveGroupFilter("");
+                void loadSidebarMetadata();
+                props.onRefreshRuns?.();
+                notify("Deleted thread group");
+              }}
+            />
+          </Loading>
+        </Show>
 
         {/* Inline Project Icon / Color Editor Modal */}
         <Show when={projectEditWs()}>

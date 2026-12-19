@@ -204,16 +204,20 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
     }
   };
 
+  let refreshSeq = 0;
   const refresh = async (p: "24h" | "7d" | "30d" = period()) => {
+    const seq = ++refreshSeq;
     setLoading(true);
     setErrorMsg("");
     try {
       const res = await api.usageDashboard(p);
+      if (seq !== refreshSeq) return;
       setData(res);
     } catch (err) {
+      if (seq !== refreshSeq) return;
       setErrorMsg(err instanceof Error ? err.message : "Failed to load usage dashboard");
     } finally {
-      setLoading(false);
+      if (seq === refreshSeq) setLoading(false);
     }
   };
 
@@ -241,15 +245,21 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
     const mapTo = priceMapTo().trim();
     const inVal = priceIn().trim() === "" ? 0 : Number(priceIn());
     const outVal = priceOut().trim() === "" ? 0 : Number(priceOut());
-    const crVal = priceCr().trim() === "" ? -1 : Number(priceCr());
-    const cwVal = priceCw().trim() === "" ? -1 : Number(priceCw());
+    const crTrim = priceCr().trim();
+    const cwTrim = priceCw().trim();
+    const crVal = crTrim === "" ? -1 : Number(crTrim);
+    const cwVal = cwTrim === "" ? -1 : Number(cwTrim);
     if (
       !Number.isFinite(inVal) ||
       !Number.isFinite(outVal) ||
       !Number.isFinite(crVal) ||
-      !Number.isFinite(cwVal)
+      !Number.isFinite(cwVal) ||
+      inVal < 0 ||
+      outVal < 0 ||
+      (crTrim !== "" && crVal < 0) ||
+      (cwTrim !== "" && cwVal < 0)
     ) {
-      setPriceStatus("Enter valid numeric $/1M values.");
+      setPriceStatus("Enter valid non-negative $/1M values.");
       return;
     }
     setSavingPrice(true);
@@ -317,19 +327,41 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
     return Array.from(keys);
   });
 
+  const bucketAllowedTotal = (
+    pt: { cost: number; tokens: number; by_provider?: Record<string, number> },
+    m: "cost" | "tokens",
+  ): number => {
+    const provMap = pt.by_provider ?? {};
+    const allEntries = Object.entries(provMap);
+    if (allEntries.length === 0) {
+      return m === "cost" ? pt.cost : pt.tokens;
+    }
+    let allSum = 0;
+    let allowedSum = 0;
+    for (const [k, v] of allEntries) {
+      if (v > 0) {
+        allSum += v;
+        if (isProviderAllowed(k)) allowedSum += v;
+      }
+    }
+    if (m === "cost") return allowedSum;
+    if (allSum <= 0) return allowedSum > 0 ? pt.tokens : 0;
+    return pt.tokens * (allowedSum / allSum);
+  };
+
   const chartMaxVal = createMemo(() => {
     const pts = data()?.series ?? [];
     const m = metric();
     let max = 0;
     for (const pt of pts) {
-      const val = m === "cost" ? pt.cost : pt.tokens;
+      const val = bucketAllowedTotal(pt, m);
       if (val > max) max = val;
     }
     return max > 0 ? max : 1;
   });
 
   const totalProviderCost = createMemo(() => {
-    const list = data()?.by_provider ?? [];
+    const list = (data()?.by_provider ?? []).filter((p) => isProviderAllowed(p.provider));
     return list.reduce((sum, p) => sum + (p.cost || 0), 0);
   });
 
@@ -357,17 +389,20 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
     (isOpen) => {
       if (!isOpen) return;
       setNowMs(Date.now());
-      const timer = window.setInterval(() => setNowMs(Date.now()), 10_000);
+      const timer = window.setInterval(() => {
+        if (!document.hidden) setNowMs(Date.now());
+      }, 10_000);
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           props.onClose();
         }
       };
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       return () => {
         window.clearInterval(timer);
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     },
   );
@@ -753,14 +788,15 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                               const slotW = totalW / Math.max(1, dash().series.length);
                               const barW = Math.max(6, Math.min(26, slotW * 0.64));
                               const x = () => idx() * slotW + (slotW - barW) / 2;
-                              const totalVal = () => (metric() === "cost" ? pt.cost : pt.tokens);
+                              const totalVal = () => bucketAllowedTotal(pt, metric());
                               const totalH = () => Math.max(totalVal() > 0 ? 2 : 0, (totalVal() / chartMaxVal()) * 124);
                               const segments = () => {
                                 const entries = Object.entries(pt.by_provider ?? {}).filter(
                                   ([k, v]) => isProviderAllowed(k) && v > 0,
                                 );
                                 if (entries.length === 0) {
-                                  return totalH() > 0
+                                  const hasAnyProv = Object.keys(pt.by_provider ?? {}).length > 0;
+                                  return !hasAnyProv && totalH() > 0
                                     ? [{ provider: "all", y: 140 - totalH(), h: totalH(), color: "var(--accent)" }]
                                     : [];
                                 }
@@ -833,7 +869,11 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                           {(ptAccessor) => {
                             const pt = () => ptAccessor();
                             const entries = () =>
-                              Object.entries(pt().by_provider ?? {}).filter(([, v]) => v > 0);
+                              Object.entries(pt().by_provider ?? {}).filter(
+                                ([k, v]) => isProviderAllowed(k) && v > 0,
+                              );
+                            const allowedCost = () => bucketAllowedTotal(pt(), "cost");
+                            const allowedTok = () => bucketAllowedTotal(pt(), "tokens");
                             return (
                               <div
                                 style="position:absolute;top:6px;right:6px;pointer-events:none;background:var(--surface);border:1px solid var(--border-strong);border-radius:8px;padding:7px 10px;font-size:11px;box-shadow:0 8px 20px rgba(0,0,0,0.45);min-width:155px;"
@@ -842,16 +882,21 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                                   {fmtBucketLabel(pt().ts, period())}
                                 </div>
                                 <div style="font-family:var(--mono);color:var(--accent);">
-                                  {fmtUsd(pt().cost)} · {fmtTokens(pt().tokens)} tok
+                                  {fmtUsd(allowedCost())} · {fmtTokens(allowedTok())} tok
                                 </div>
                                 <Show when={entries().length > 0}>
                                   <div style="margin-top:4px;border-top:1px solid var(--border);padding-top:4px;display:flex;flex-direction:column;gap:2px;">
+                                    <Show when={metric() === "tokens"}>
+                                      <div style="font-size:9.5px;color:var(--text-muted);margin-bottom:1px;">
+                                        Provider breakdown (USD cost)
+                                      </div>
+                                    </Show>
                                     <For each={entries()}>
                                       {([k, v], i) => (
                                         <div style="display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:10.5px;">
                                           <span style={`color:${providerColor(k, i())};`}>{k}</span>
                                           <span style="color:var(--text-soft);">
-                                            {metric() === "cost" ? fmtUsd(v) : fmtTokens(v)}
+                                            {fmtUsd(v)}
                                           </span>
                                         </div>
                                       )}
@@ -931,7 +976,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                           </tr>
                         </thead>
                         <tbody>
-                          <For each={dash().by_model ?? []}>
+                          <For each={(dash().by_model ?? []).filter((m) => isProviderAllowed(m.provider))}>
                             {(m) => (
                               <tr style="border-bottom:1px solid var(--border);">
                                 <td style="padding:8px 10px;font-family:var(--mono);font-size:11.5px;color:var(--text);">
@@ -1009,6 +1054,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                         <input
                           class="settings-input"
                           type="number"
+                          min="0"
                           step="0.01"
                           placeholder="3.00"
                           value={priceIn()}
@@ -1020,6 +1066,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                         <input
                           class="settings-input"
                           type="number"
+                          min="0"
                           step="0.01"
                           placeholder="15.00"
                           value={priceOut()}
@@ -1031,6 +1078,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                         <input
                           class="settings-input"
                           type="number"
+                          min="0"
                           step="0.01"
                           placeholder="0.30"
                           value={priceCr()}
@@ -1042,6 +1090,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
                         <input
                           class="settings-input"
                           type="number"
+                          min="0"
                           step="0.01"
                           placeholder="3.75"
                           value={priceCw()}

@@ -55,7 +55,7 @@ fn home_dir() str in region {
 }
 
 fn antigravity_cli_has_conversation(sid: str) bool in region {
-  if sid.len == 0 { return false }
+  if sid.len == 0 || !is_safe_relay_id(sid, 128) { return false }
   home := home_dir()
   if home.len == 0 { return false }
   conv_db := strings.format("{}/.gemini/antigravity-cli/conversations/{}.db", home, sid)
@@ -109,8 +109,58 @@ fn fnv1a64_hex(data: str) str in region {
   return strings.from_bytes(buf[..])
 }
 
+fn is_safe_import_image_source(src_path: str) bool in region {
+  if src_path.len == 0 || ends_with_ascii_ci(src_path, ".svg") || strings.contains(src_path, "..") {
+    return false
+  }
+  // Reject symlinks directly so untrusted markdown cannot bounce outside attachment/workspace dirs
+  linfo := fs.link_metadata(src_path) catch { return false }
+  if fs.is_symbolic_link(linfo) { return false }
+  canon := canonical_path(src_path)
+  if canon.len == 0 { return false }
+
+  // Explicitly allow images stored in Duet's own uploads directories BEFORE checking is_forbidden_system_dir
+  // (which blocks general /.duet/ internals), while still disallowing nested /.duet/ segments.
+  cwd_uploads := canonical_path(".duet/uploads")
+  if cwd_uploads.len > 0 && is_path_within_canonical(cwd_uploads, canon) &&
+    !strings.contains(canon[cwd_uploads.len..], "/.duet/") &&
+    !strings.ends_with(canon[cwd_uploads.len..], "/.duet")
+  {
+    return true
+  }
+  home := home_dir()
+  if home.len > 0 {
+    home_uploads := canonical_path(strings.format("{}/.duet/uploads", home))
+    if home_uploads.len > 0 && is_path_within_canonical(home_uploads, canon) &&
+      !strings.contains(canon[home_uploads.len..], "/.duet/") &&
+      !strings.ends_with(canon[home_uploads.len..], "/.duet")
+    {
+      return true
+    }
+  }
+
+  if is_forbidden_system_dir(canon) { return false }
+  cwd_c := canonical_path(".")
+  if cwd_c.len > 0 && is_path_within_canonical(cwd_c, canon) { return true }
+  if is_path_within_canonical("/tmp", canon) { return true }
+  if home.len > 0 {
+    roots: [5]str = [
+      strings.format("{}/.t3", home),
+      strings.format("{}/.claude", home),
+      strings.format("{}/.codex", home),
+      strings.format("{}/.gemini", home),
+      strings.format("{}/.local/share/opencode", home),
+    ]
+    for r in roots {
+      if is_path_within(r, canon) { return true }
+    }
+  }
+  return false
+}
+
 fn copy_local_image_to_uploads(src_path: str, dest_fname: str) str in region {
   if src_path.len == 0 || dest_fname.len == 0 { return "" }
+  if !is_safe_import_image_source(src_path) { return "" }
   rel_path := strings.format(".duet/uploads/{}", dest_fname)
   if fs.exists(rel_path) { return dest_fname }
   if !fs.exists(src_path) { return "" }
@@ -2408,8 +2458,8 @@ fn load_codex_thread_turns(
   t_cnt: usize = 0
 
   home := home_dir()
-  codex_root := strings.format("{}/.codex/", home)
-  if rollout.len > 0 && strings.starts_with(rollout, codex_root) && !strings.contains(rollout, "..") && fs.exists(rollout) {
+  codex_root := strings.format("{}/.codex", home)
+  if rollout.len > 0 && is_path_within(codex_root, rollout) && fs.exists(rollout) {
     raw: str = read_text_capped(rollout, 8 * MiB) catch ""
     if raw.len > 0 {
       cur_user := strings.make_builder(256)
@@ -3394,10 +3444,11 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
             skipped += 1
             continue
           }
+          // Never auto-enable imported stdio MCP commands without explicit user review
           creq := UpsertConnectionRequest{
             kind: "mcp",
             name: m.name,
-            enabled: true,
+            enabled: false,
             endpoint: m.endpoint,
             command: m.command,
             args: m.args,
@@ -3527,6 +3578,13 @@ g_t3_sigs: [MaxT3SigCache]T3SigEntry
 g_t3_sig_cursor: usize = 0
 g_t3_db_stat_sig: u64 = 0
 g_t3_db_stat_count: usize = 0
+g_oc_db_stat_sig: u64 = 0
+g_oc_db_stat_count: usize = 0
+g_agy_db_stat_sig: u64 = 0
+
+fn init_import_globals() {
+  g_t3_sig_lock = sync.mutex()
+}
 
 fn t3_db_files_stat_sig(db_path: str) u64 in region {
   if db_path.len == 0 { return 0 }
@@ -4562,7 +4620,7 @@ fn sync_antigravity_subagents_for_parent(
 fn sync_antigravity_subagent_by_run(eng: *Engine, run: RunRecord) bool in region {
   if !strings.starts_with(run.external_ref, "antigravity:subagent:") { return false }
   conv_id := run.external_ref[21..]
-  if conv_id.len == 0 || run.parent_run_id.len == 0 { return false }
+  if conv_id.len == 0 || !is_safe_relay_id(conv_id, 128) || run.parent_run_id.len == 0 { return false }
   db_path := antigravity_summaries_db_path()
   if db_path.len == 0 { return false }
 
@@ -5088,8 +5146,10 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
   candidates := list_active_imported_runs_db(eng, 64)
 
   t3_cand_count: usize = 0
+  oc_cand_count: usize = 0
   for c in candidates {
     if strings.starts_with(c.external_ref, "t3code:") { t3_cand_count += 1 }
+    if strings.starts_with(c.external_ref, "opencode:") { oc_cand_count += 1 }
   }
   t3_path := t3_db_path()
   t3_stat_sig: u64 = 0
@@ -5105,6 +5165,23 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
     }
   } else {
     skip_t3 = true
+  }
+
+  oc_home := home_dir()
+  oc_path := if oc_home.len > 0 { strings.format("{}/.local/share/opencode/opencode.db", oc_home) } else { "" }
+  oc_stat_sig: u64 = 0
+  skip_oc := false
+  if oc_cand_count > 0 && oc_path.len > 0 && fs.exists(oc_path) {
+    oc_stat_sig = t3_db_files_stat_sig(oc_path)
+    if !force && oc_stat_sig != 0 {
+      sync.lock(&g_t3_sig_lock)
+      if g_oc_db_stat_sig == oc_stat_sig && g_oc_db_stat_count == oc_cand_count {
+        skip_oc = true
+      }
+      sync.unlock(&g_t3_sig_lock)
+    }
+  } else {
+    skip_oc = true
   }
 
   t3_db: sqlite.Database
@@ -5137,6 +5214,7 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
     is_jsonl := strings.starts_with(c.external_ref, "claude:") || strings.starts_with(c.external_ref, "codex:")
     if !is_t3 && !is_oc && !is_jsonl { continue }
     if is_t3 && skip_t3 { continue }
+    if is_oc && skip_oc { continue }
     if is_jsonl && !include_jsonl && !force { continue }
 
     if is_t3 && !t3_db_tried {
@@ -5166,18 +5244,38 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
     g_t3_db_stat_count = t3_cand_count
     sync.unlock(&g_t3_sig_lock)
   }
+  if !skip_oc && oc_stat_sig != 0 {
+    sync.lock(&g_t3_sig_lock)
+    g_oc_db_stat_sig = oc_stat_sig
+    g_oc_db_stat_count = oc_cand_count
+    sync.unlock(&g_t3_sig_lock)
+  }
 
-  // Also keep native Antigravity subagents synced in real time for actively running parent runs
+  // Keep native Antigravity subagents synced only when Antigravity summaries DB actually changed on disk
   agy_db_path := antigravity_summaries_db_path()
   if agy_db_path.len > 0 {
-    recent_runs := list_runs(eng, 48)
-    for r in recent_runs {
-      if r.archived || r.thread_kind == "subagent" || r.session_id.len == 0 { continue }
-      if r.status != "running" && r.status != "waiting_input" && r.status != "waiting_approval" { continue }
-      region {
-        if sync_antigravity_subagents_for_parent(eng, r.session_id, r.id, r.workspace, r.cwd, force) {
-          synced += 1
+    agy_sig := t3_db_files_stat_sig(agy_db_path)
+    skip_agy := false
+    if !force && agy_sig != 0 {
+      sync.lock(&g_t3_sig_lock)
+      if g_agy_db_stat_sig == agy_sig { skip_agy = true }
+      sync.unlock(&g_t3_sig_lock)
+    }
+    if !skip_agy {
+      recent_runs := list_runs(eng, 48)
+      for r in recent_runs {
+        if r.archived || r.thread_kind == "subagent" || r.session_id.len == 0 { continue }
+        if r.status != "running" && r.status != "waiting_input" && r.status != "waiting_approval" { continue }
+        region {
+          if sync_antigravity_subagents_for_parent(eng, r.session_id, r.id, r.workspace, r.cwd, force) {
+            synced += 1
+          }
         }
+      }
+      if agy_sig != 0 {
+        sync.lock(&g_t3_sig_lock)
+        g_agy_db_stat_sig = agy_sig
+        sync.unlock(&g_t3_sig_lock)
       }
     }
   }

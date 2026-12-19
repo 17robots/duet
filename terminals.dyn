@@ -18,8 +18,10 @@ const TermRingSize: usize = 65536
 struct TerminalSlot {
   active: bool,
   starting: bool,
+  closing: bool,
   exited: bool,
   needs_join: bool,
+  in_use: i32,
   exit_code: u32,
   id_buf: [32]u8,
   id_len: usize,
@@ -44,7 +46,7 @@ struct TermReaderArgs {
 
 fn find_terminal_slot_locked(eng: *Engine, id: str) isize {
   for *slot, i in eng.terminals[..] {
-    if slot.active && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
+    if slot.active && !slot.closing && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
       return #cast(isize, i)
     }
   }
@@ -85,52 +87,103 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
   for {
     sync.lock(&eng.term_lock)
     slot := &eng.terminals[idx]
-    if !slot.active || !slot.has_term {
+    if !slot.active || slot.closing || !slot.has_term {
       sync.unlock(&eng.term_lock)
       return
     }
+    slot.in_use += 1
     term := slot.term
     sync.unlock(&eng.term_lock)
 
     ready := pty.readable(&term, 150 * time.Millisecond) catch {
+      sync.lock(&eng.term_lock)
+      eng.terminals[idx].in_use -= 1
+      if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
+        sync.condition_broadcast(&eng.term_cond)
+      }
+      sync.unlock(&eng.term_lock)
       break
     }
-    if !ready { continue }
+    if !ready {
+      sync.lock(&eng.term_lock)
+      eng.terminals[idx].in_use -= 1
+      if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
+        sync.condition_broadcast(&eng.term_cond)
+      }
+      sync.unlock(&eng.term_lock)
+      continue
+    }
     n := pty.read(&term, buf[..]) catch err {
+      sync.lock(&eng.term_lock)
+      eng.terminals[idx].in_use -= 1
+      if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
+        sync.condition_broadcast(&eng.term_cond)
+      }
+      sync.unlock(&eng.term_lock)
       if err == .WouldBlock { continue }
       break
     }
-    if n == 0 { break }
     sync.lock(&eng.term_lock)
     s := &eng.terminals[idx]
-    if s.active {
+    s.in_use -= 1
+    if s.closing && s.in_use == 0 {
+      sync.condition_broadcast(&eng.term_cond)
+    }
+    if n == 0 {
+      sync.unlock(&eng.term_lock)
+      break
+    }
+    if s.active && !s.closing {
       append_terminal_bytes_locked(s, strings.from_bytes(buf[..n]))
       sync.condition_broadcast(&eng.term_cond)
     }
     sync.unlock(&eng.term_lock)
   }
 
+  // Reap exited child and close master PTY FD cleanly once no writers/resizers are using it.
   has_wait := false
   wait_term := pty.Terminal{}
   sync.lock(&eng.term_lock)
   slot_end := &eng.terminals[idx]
-  if slot_end.active && slot_end.has_term {
+  if slot_end.active && !slot_end.closing && slot_end.has_term {
+    slot_end.in_use += 1
     has_wait = true
     wait_term = slot_end.term
   }
   sync.unlock(&eng.term_lock)
 
   if has_wait {
-    exit := pty.wait(&wait_term, true) catch process.Exit{ code: 0, finished: true }
+    exit := process.Exit{ code: 0, finished: false }
+    // Give the kernel up to 400ms to finish exiting after slave hangup so we reap cleanly without zombies
+    for _ in 0..8 {
+      exit = pty.wait(&wait_term, true) catch process.Exit{ code: 0, finished: true }
+      if exit.finished { break }
+      time.sleep(50 * time.Millisecond)
+    }
+    should_close := false
     sync.lock(&eng.term_lock)
     slot_fin := &eng.terminals[idx]
-    if slot_fin.active && slot_fin.has_term && slot_fin.term.process == wait_term.process {
-      slot_fin.term.running = wait_term.running
+    slot_fin.in_use -= 1
+    if slot_fin.closing && slot_fin.in_use == 0 {
+      sync.condition_broadcast(&eng.term_cond)
+    }
+    if slot_fin.active && !slot_fin.closing && slot_fin.has_term && slot_fin.term.process == wait_term.process {
+      slot_fin.closing = true
       slot_fin.exited = true
       slot_fin.exit_code = exit.code
+      for slot_fin.in_use > 0 {
+        _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
+      }
+      slot_fin.has_term = false
+      slot_fin.term = pty.Terminal{}
+      slot_fin.closing = false
+      should_close = true
       sync.condition_broadcast(&eng.term_cond)
     }
     sync.unlock(&eng.term_lock)
+    if should_close {
+      pty.close(&wait_term)
+    }
   }
 }
 
@@ -230,10 +283,15 @@ fn is_safe_ssh_target(t: str) bool {
 }
 
 fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo!io.IoErr in region out {
+  req_cwd_trim := strings.trim(req.cwd)
+  checked_cwd := resolve_terminal_cwd(req.cwd)
+  if req_cwd_trim.len > 0 && !is_allowed_workspace_dir(eng, checked_cwd) {
+    fail .PermissionDenied
+  }
   sync.lock(&eng.term_lock)
   slot_idx: isize = -1
   for *slot, i in eng.terminals[..] {
-    if !slot.active && !slot.starting {
+    if !slot.active && !slot.starting && !slot.closing {
       if slot.needs_join && slot.thread != nil {
         slot.starting = true
         slot.needs_join = false
@@ -259,6 +317,8 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   empty_ring_init: []u8
   eng.terminals[idx].active = true
   eng.terminals[idx].starting = true
+  eng.terminals[idx].closing = false
+  eng.terminals[idx].in_use = 0
   eng.terminals[idx].has_term = false
   eng.terminals[idx].id_len = 0
   eng.terminals[idx].shell_len = 0
@@ -284,7 +344,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       }
     }
 
-    cwd := resolve_terminal_cwd(req.cwd)
+    cwd := checked_cwd
 
     cols := req.cols
     if cols == 0 { cols = 90 }
@@ -413,12 +473,21 @@ fn write_terminal_input(eng: *Engine, id: str, data: str) !io.IoErr {
     fail .NotFound
   }
   slot := &eng.terminals[#cast(usize, idx)]
-  if slot.exited || !slot.has_term {
+  if slot.exited || slot.closing || !slot.has_term {
     sync.unlock(&eng.term_lock)
     fail .InvalidInput
   }
+  slot.in_use += 1
   term := slot.term
   sync.unlock(&eng.term_lock)
+  defer {
+    sync.lock(&eng.term_lock)
+    slot.in_use -= 1
+    if slot.closing && slot.in_use == 0 {
+      sync.condition_broadcast(&eng.term_cond)
+    }
+    sync.unlock(&eng.term_lock)
+  }
 
   offset: usize = 0
   deadline_ms := unix_ms() + 3_000
@@ -445,12 +514,21 @@ fn resize_terminal_session(eng: *Engine, id: str, cols: u16, rows: u16) !io.IoEr
     fail .NotFound
   }
   slot := &eng.terminals[#cast(usize, idx)]
-  if slot.exited || !slot.has_term {
+  if slot.exited || slot.closing || !slot.has_term {
     sync.unlock(&eng.term_lock)
     return
   }
+  slot.in_use += 1
   term := slot.term
   sync.unlock(&eng.term_lock)
+  defer {
+    sync.lock(&eng.term_lock)
+    slot.in_use -= 1
+    if slot.closing && slot.in_use == 0 {
+      sync.condition_broadcast(&eng.term_cond)
+    }
+    sync.unlock(&eng.term_lock)
+  }
   try pty.resize(&term, pty.Size{ columns: cols, rows: rows })
 }
 
@@ -567,14 +645,37 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
     return false
   }
   slot := &eng.terminals[#cast(usize, idx)]
+  // Refuse/wait while spawn startup is in progress so we never race with errdefer pty.close
+  for slot.starting {
+    _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  if !slot.active || slot.closing {
+    sync.unlock(&eng.term_lock)
+    return false
+  }
+  // Mark closing while keeping active=true so no concurrent spawn can reuse this slot until in_use drains.
+  slot.closing = true
+  slot.exited = true
   has_term := slot.has_term
   term := slot.term
-  slot.active = false
-  slot.exited = true
+  sync.condition_broadcast(&eng.term_cond)
+  if has_term {
+    // Terminate the child process group immediately so reader_entry wakes up without orphaning shells.
+    sync.unlock(&eng.term_lock)
+    pty.terminate(&term) catch {}
+    sync.lock(&eng.term_lock)
+  }
+  for slot.in_use > 0 {
+    _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
+  }
+  has_term = slot.has_term
+  term = slot.term
   slot.has_term = false
   slot.term = pty.Terminal{}
   empty_ring: []u8
   slot.ring = empty_ring
+  slot.active = false
+  slot.closing = false
   sync.condition_broadcast(&eng.term_cond)
   sync.unlock(&eng.term_lock)
 

@@ -21,6 +21,7 @@ export function BroadcastModal(props: BroadcastModalProps) {
   const [prompt, setPrompt] = createSignal("");
   const [selectedIds, setSelectedIds] = createSignal<string[]>([]);
   const [sending, setSending] = createSignal(false);
+  const [errMsg, setErrMsg] = createSignal("");
   let taRef: HTMLTextAreaElement | undefined;
 
   createEffect(
@@ -31,7 +32,17 @@ export function BroadcastModal(props: BroadcastModalProps) {
       const inActive = props.targets.filter((t) => t.ws === props.activeWorkspace).map((t) => t.paneId);
       setSelectedIds(inActive.length > 0 ? inActive : props.targets.slice(0, 3).map((t) => t.paneId));
       setSending(false);
+      setErrMsg("");
       requestAnimationFrame(() => taRef?.focus());
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
 
@@ -52,10 +63,13 @@ export function BroadcastModal(props: BroadcastModalProps) {
     const chosen = props.targets.filter((t) => selectedIds().includes(t.paneId));
     if (!body || chosen.length === 0 || sending()) return;
     setSending(true);
+    setErrMsg("");
     try {
       await props.onDispatch(chosen, body);
       setPrompt("");
       props.onClose();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to broadcast prompt");
     } finally {
       setSending(false);
     }
@@ -152,6 +166,10 @@ export function BroadcastModal(props: BroadcastModalProps) {
                 }
               }}
             />
+
+            <Show when={errMsg()}>
+              <div class="turn-error">{errMsg()}</div>
+            </Show>
 
             <div class="broadcast-foot">
               <span class="ql-tab-hint">Ctrl+Enter to broadcast</span>

@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
 import { useTheme } from "./theme";
@@ -34,18 +34,22 @@ export function UsagePanel({ host }: { host: PairedHost }) {
   const [data, setData] = useState<UsageDashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
+  const reqIdRef = useRef(0);
 
   const load = useCallback(
     async (p: "24h" | "7d" | "30d") => {
+      const reqId = ++reqIdRef.current;
       setLoading(true);
       setErr("");
       try {
         const res = await duetApi.usageDashboard(host, p);
+        if (reqId !== reqIdRef.current) return;
         setData(res);
       } catch (e) {
+        if (reqId !== reqIdRef.current) return;
         setErr(e instanceof Error ? e.message : "Could not load usage");
       } finally {
-        setLoading(false);
+        if (reqId === reqIdRef.current) setLoading(false);
       }
     },
     [host],

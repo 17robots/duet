@@ -1,6 +1,14 @@
-import { Show, createSignal } from "solid-js";
-import { api } from "./api";
+import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  getApiTarget,
+  isRemoteApiTarget,
+  needsAuthorizedFetch,
+  resolveAssetUrl,
+} from "./api";
 import type { ColumnWidthPreset } from "./types";
+import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
 
 export interface ImagePaneProps {
   url: string;
@@ -31,6 +39,63 @@ export function ImagePane(props: ImagePaneProps) {
   const [naturalSize, setNaturalSize] = createSignal<{ w: number; h: number } | null>(null);
   const [zoom, setZoom] = createSignal<number | "fit">("fit");
   const [dragging, setDragging] = createSignal(false);
+  const validatedImgUrl = createMemo(() => safeImageUrl(props.url));
+  const [resolvedImgSrc, setResolvedImgSrc] = createSignal("");
+
+  let activeRevoke: (() => void) | null = null;
+  let activeBlobShared = false;
+  const revokeActive = () => {
+    if (activeRevoke) {
+      activeRevoke();
+      activeRevoke = null;
+      activeBlobShared = false;
+    }
+  };
+  onCleanup(revokeActive);
+
+  createEffect(
+    () => validatedImgUrl(),
+    (safe) => {
+      revokeActive();
+      setNaturalSize(null);
+      setZoom("fit");
+      if (!safe) {
+        setResolvedImgSrc("");
+        return;
+      }
+      const isAlreadyInline = /^(?:blob:|data:)/i.test(safe);
+      const isHttp = /^https?:\/\//i.test(safe);
+      const activeTarget = getApiTarget();
+      const isTargetAsset = !isHttp || Boolean(activeTarget && safe.startsWith(`${activeTarget.url}/`));
+      const isSvg = /\.svg(?:[?#]|$)/i.test(safe);
+      const needsBlob = !isAlreadyInline && isTargetAsset && (isRemoteApiTarget() || isSvg);
+      if (!needsBlob) {
+        setResolvedImgSrc(resolveAssetUrl(safe));
+        return;
+      }
+      setResolvedImgSrc("");
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void fetchAuthorizedBlobUrl(safe, { signal: ctrl?.signal })
+        .then((res) => {
+          if (cancelled) {
+            res.revoke();
+            return;
+          }
+          activeRevoke = res.revoke;
+          activeBlobShared = false;
+          setResolvedImgSrc(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedImgSrc("");
+        });
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        revokeActive();
+      };
+    },
+  );
 
   let stageRef: HTMLDivElement | undefined;
   let dragStartX = 0;
@@ -51,6 +116,28 @@ export function ImagePane(props: ImagePaneProps) {
 
   const handleOpenExternal = async () => {
     const url = props.url;
+    if (needsAuthorizedFetch(url)) {
+      const cur = resolvedImgSrc();
+      if (cur && cur.startsWith("blob:")) {
+        const prevRevoke = activeRevoke;
+        if (prevRevoke && !activeBlobShared) {
+          activeBlobShared = true;
+          activeRevoke = () => {
+            window.setTimeout(prevRevoke, 60_000);
+          };
+        }
+        window.open(cur, "_blank", "noopener,noreferrer");
+        return;
+      }
+      try {
+        const res = await fetchAuthorizedBlobUrl(url);
+        window.open(res.url, "_blank", "noopener,noreferrer");
+        window.setTimeout(res.revoke, 60_000);
+      } catch (err) {
+        props.onNotify?.(err instanceof Error ? err.message : "Could not open image externally");
+      }
+      return;
+    }
     if (url.startsWith("/api/uploads/")) {
       try {
         const res = await api.uploadOpen(url);
@@ -61,7 +148,12 @@ export function ImagePane(props: ImagePaneProps) {
         props.onNotify?.(err instanceof Error ? err.message : "Could not open image externally");
       }
     } else {
-      window.open(url, "_blank", "noopener,noreferrer");
+      const safeUrl = safeExternalOpenUrl(url);
+      if (!safeUrl || !/^https?:\/\//i.test(safeUrl)) {
+        props.onNotify?.("Blocked opening unsupported image URL");
+        return;
+      }
+      window.open(safeUrl, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -226,19 +318,40 @@ export function ImagePane(props: ImagePaneProps) {
         onWheel={onWheel}
         onDblClick={() => setZoom((z) => (z === "fit" ? 1 : "fit"))}
       >
-        <img
-          src={props.url}
-          alt={props.name}
-          class="img-pane-img"
-          style={imgStyle()}
-          draggable={false}
-          onLoad={(e) => {
-            const el = e.currentTarget;
-            if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-              setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+        <Show
+          when={validatedImgUrl()}
+          fallback={
+            <div class="tinfo-empty" style="padding:24px;">
+              Unsupported or unsafe image URL.
+            </div>
+          }
+        >
+          <Show
+            when={resolvedImgSrc()}
+            fallback={
+              <div class="tinfo-empty" style="padding:24px;">
+                Loading image…
+              </div>
             }
-          }}
-        />
+          >
+            {(src) => (
+              <img
+                src={src()}
+                alt={props.name}
+                class="img-pane-img"
+                referrerpolicy="no-referrer"
+                style={imgStyle()}
+                draggable={false}
+                onLoad={(e) => {
+                  const el = e.currentTarget;
+                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                    setNaturalSize({ w: el.naturalWidth, h: el.naturalHeight });
+                  }
+                }}
+              />
+            )}
+          </Show>
+        </Show>
       </div>
     </article>
   );

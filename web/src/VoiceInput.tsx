@@ -646,8 +646,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   let timerId = 0;
   let silenceTimer = 0;
   let cancelled = false;
+  let disposed = false;
+  let captureGen = 0;
+  let micTestGen = 0;
   let chunks: Blob[] = [];
   let holdStartedAt = 0;
+  let suppressNextClick = false;
+  let removePttListeners: (() => void) | null = null;
 
   const refreshMics = async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -663,6 +668,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   };
 
   const stopMicTest = () => {
+    micTestGen += 1;
     if (micTestTimer) {
       window.clearInterval(micTestTimer);
       micTestTimer = 0;
@@ -689,8 +695,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       URL.revokeObjectURL(micTestUrl());
       setMicTestUrl("");
     }
+    const gen = ++micTestGen;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+      if (disposed || gen !== micTestGen) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return;
+      }
       micTestStream = stream;
       void refreshMics();
       const testChunks: Blob[] = [];
@@ -701,10 +712,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       };
       mr.onstop = () => {
         for (const tr of stream.getTracks()) tr.stop();
-        micTestStream = null;
-        micTestRecorder = null;
+        if (micTestStream === stream) micTestStream = null;
+        if (micTestRecorder === mr) micTestRecorder = null;
+        if (disposed) return;
         const blob = new Blob(testChunks, { type: mr.mimeType || "audio/webm" });
         if (blob.size > 0) {
+          const prevUrl = micTestUrl();
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
           setMicTestUrl(URL.createObjectURL(blob));
         }
         setMicTestSecLeft(0);
@@ -713,6 +727,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       let left = durationSec;
       setMicTestSecLeft(left);
       micTestTimer = window.setInterval(() => {
+        if (disposed || gen !== micTestGen) {
+          stopMicTest();
+          return;
+        }
         left -= 1;
         setMicTestSecLeft(left);
         if (left <= 0) {
@@ -720,7 +738,9 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         }
       }, 1000);
     } catch (err) {
-      props.onError?.(err instanceof Error ? err.message : "Could not access microphone for test");
+      if (!disposed) {
+        props.onError?.(err instanceof Error ? err.message : "Could not access microphone for test");
+      }
     }
   };
 
@@ -759,6 +779,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
 
   const startWaveform = (stream?: MediaStream) => {
     stopWaveform();
+    if (disposed) return;
     const t0 = Date.now();
     timerId = window.setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - t0) / 1000));
@@ -823,6 +844,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   };
 
   const flushAndStop = (shouldCancel = false, forceSubmit = false) => {
+    captureGen += 1;
     cancelled = shouldCancel;
     const accumulated = [bufferedFinal(), interimText()].filter(Boolean).join(" ").trim();
     if (recognition) {
@@ -854,8 +876,18 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   };
 
   onCleanup(() => {
+    disposed = true;
+    captureGen += 1;
+    micTestGen += 1;
+    if (removePttListeners) {
+      removePttListeners();
+      removePttListeners = null;
+    }
     stopMicTest();
-    if (micTestUrl()) URL.revokeObjectURL(micTestUrl());
+    if (micTestUrl()) {
+      URL.revokeObjectURL(micTestUrl());
+      setMicTestUrl("");
+    }
     flushAndStop(true);
   });
 
@@ -864,8 +896,13 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       props.onError?.("Microphone capture is not supported in this browser.");
       return;
     }
+    const gen = ++captureGen;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+      if (disposed || gen !== captureGen) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return;
+      }
       mediaStream = stream;
       chunks = [];
       cancelled = false;
@@ -884,10 +921,10 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         const blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
         chunks = [];
         for (const tr of stream.getTracks()) tr.stop();
-        mediaStream = null;
-        mediaRecorder = null;
-        if (wasCancelled || blob.size < 200) {
-          emitStatus(false, "", false);
+        if (mediaStream === stream) mediaStream = null;
+        if (mediaRecorder === mr) mediaRecorder = null;
+        if (disposed || wasCancelled || blob.size < 200) {
+          if (!disposed) emitStatus(false, "", false);
           return;
         }
         if (rawAttachOnly && props.onAttachAudio) {
@@ -900,11 +937,21 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         setTranscribing(true);
         emitStatus(false, "", true);
         const reader = new FileReader();
+        const onReadAbortOrError = () => {
+          if (disposed) return;
+          setTranscribing(false);
+          emitStatus(false, "", false);
+          props.onError?.("Failed to read recorded audio.");
+        };
+        reader.onerror = onReadAbortOrError;
+        reader.onabort = onReadAbortOrError;
         reader.onload = () => {
+          if (disposed) return;
           const dataUrl = typeof reader.result === "string" ? reader.result : "";
           void api
             .transcribeVoice(blob.type || "audio/webm", dataUrl)
             .then((res) => {
+              if (disposed) return;
               if (res.ok && res.text.trim()) {
                 deliverTranscript(res.text.trim(), false);
               } else if (res.error) {
@@ -912,9 +959,11 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               }
             })
             .catch((err) => {
+              if (disposed) return;
               props.onError?.(err instanceof Error ? err.message : "Voice transcription failed");
             })
             .finally(() => {
+              if (disposed) return;
               setTranscribing(false);
               emitStatus(false, "", false);
             });
@@ -927,7 +976,9 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       if (props.soundEnabled !== false) playVoiceTick(true);
       emitStatus(true, rawAttachOnly ? "Recording audio clip…" : "Listening…", false);
     } catch (err) {
-      props.onError?.(err instanceof Error ? err.message : "Microphone permission denied");
+      if (!disposed) {
+        props.onError?.(err instanceof Error ? err.message : "Microphone permission denied");
+      }
     }
   };
 
@@ -959,11 +1010,15 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             if (r.isFinal) finalChunk += r[0].transcript;
             else interim += r[0].transcript;
           }
-          if (finalChunk.trim()) {
-            setBufferedFinal((prev) => (prev ? `${prev} ${finalChunk.trim()}` : finalChunk.trim()));
+          const trimmedFinal = finalChunk.trim();
+          let nextFinal = bufferedFinal();
+          if (trimmedFinal) {
+            nextFinal = nextFinal ? `${nextFinal} ${trimmedFinal}` : trimmedFinal;
+            setBufferedFinal(nextFinal);
           }
-          setInterimText(interim.trim());
-          const combined = [bufferedFinal(), interim.trim()].filter(Boolean).join(" ").trim();
+          const nextInterim = interim.trim();
+          setInterimText(nextInterim);
+          const combined = [nextFinal, nextInterim].filter(Boolean).join(" ").trim();
           emitStatus(true, combined, false);
 
           // In hands-free Auto-Send mode, cleanly auto-submit after 1.4s pause on a final chunk
@@ -1003,6 +1058,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
           }
         };
         recognition = rec;
+        const gen = ++captureGen;
         rec.start();
         setRecording(true);
         // Grab selected mic stream for real-time audio waveform visualization
@@ -1010,14 +1066,16 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
           void navigator.mediaDevices
             .getUserMedia({ audio: audioConstraints() })
             .then((s) => {
-              if (!recording()) {
+              if (disposed || gen !== captureGen || !recording()) {
                 for (const tr of s.getTracks()) tr.stop();
                 return;
               }
               mediaStream = s;
               startWaveform(s);
             })
-            .catch(() => startWaveform());
+            .catch(() => {
+              if (!disposed && gen === captureGen && recording()) startWaveform();
+            });
         } else {
           startWaveform();
         }
@@ -1130,20 +1188,53 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
               type="button"
               class="composer-pill quiet voice-btn"
               title={`Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Space")} (hold to push-to-talk; right-click for mic settings)`}
-              onPointerDown={() => {
+              onPointerDown={(e) => {
+                if (e.button !== 0 || recording() || transcribing()) return;
                 holdStartedAt = Date.now();
-              }}
-              onPointerUp={() => {
-                const heldMs = Date.now() - holdStartedAt;
-                if (heldMs > 380 && recording()) {
-                  flushAndStop(false, true);
+                suppressNextClick = true;
+                if (removePttListeners) {
+                  removePttListeners();
+                  removePttListeners = null;
                 }
+                startVoice();
+                const onUp = () => {
+                  if (removePttListeners) {
+                    removePttListeners();
+                    removePttListeners = null;
+                  }
+                  const heldMs = Date.now() - holdStartedAt;
+                  if (heldMs >= 380 && recording()) {
+                    flushAndStop(false, true);
+                  }
+                  queueMicrotask(() => {
+                    suppressNextClick = false;
+                  });
+                };
+                const onCancel = () => {
+                  if (removePttListeners) {
+                    removePttListeners();
+                    removePttListeners = null;
+                  }
+                  suppressNextClick = false;
+                };
+                window.addEventListener("pointerup", onUp, { once: true });
+                window.addEventListener("pointercancel", onCancel, { once: true });
+                removePttListeners = () => {
+                  window.removeEventListener("pointerup", onUp);
+                  window.removeEventListener("pointercancel", onCancel);
+                };
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setSettingsOpen((v) => !v);
               }}
-              onClick={() => toggleVoice()}
+              onClick={() => {
+                if (suppressNextClick) {
+                  suppressNextClick = false;
+                  return;
+                }
+                toggleVoice();
+              }}
             >
               <IconMic size={12} />
             </button>
@@ -1163,11 +1254,11 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         <div class={`codex-voice-bar ${transcribing() ? "transcribing" : ""}`}>
           <span class="codex-voice-dot" />
           <div class="codex-wave" aria-hidden="true">
-            <For each={levels()}>
+            <For each={levels()} keyed={false}>
               {(lvl) => (
                 <span
                   class="codex-wave-bar"
-                  style={{ transform: `scaleY(${Math.max(0.16, Math.min(1, lvl))})` }}
+                  style={{ transform: `scaleY(${Math.max(0.16, Math.min(1, lvl()))})` }}
                 />
               )}
             </For>

@@ -204,20 +204,39 @@ fn mcp_wait_prompt_answer(
   return `{"ok":false,"error":"Timed out waiting for user answer"}`
 }
 
+fn secret_temp_dir() str {
+  ensure_secrets_dir()
+  return ".duet/secrets"
+}
+
 fn write_secret_temp_file(secret_val: str) str in region {
-  _ = fs.make_directory_all(".duet/secrets") catch {}
-  chmod_exe := process.find_executable("chmod") catch ""
-  if chmod_exe.len > 0 {
-    d_argv: [3]str = [chmod_exe, "700", ".duet/secrets"]
-    _ = run_lab_cmd(chmod_exe, d_argv[..], ".") catch { break CmdCaptured{} }
-  }
-  path := strings.format(".duet/secrets/tmp-secret-{}.txt", generate_random_hex(12))
-  fs.write_text(path, strings.format("{}\n", secret_val)) catch { return "" }
-  if chmod_exe.len > 0 {
-    argv: [3]str = [chmod_exe, "600", path]
-    _ = run_lab_cmd(chmod_exe, argv[..], ".") catch { break CmdCaptured{} }
+  dir := secret_temp_dir()
+  path := strings.format("{}/tmp-secret-{}-{}.txt", dir, unix_ms(), generate_random_hex(8))
+  if !write_private_text(path, strings.format("{}\n", secret_val)) {
+    return ""
   }
   return path
+}
+
+fn url_encode_query_val(raw: str) str in region {
+  hex := "0123456789ABCDEF"
+  b := strings.make_builder(raw.len + 16)
+  for i in 0..raw.len {
+    ch := raw[i]
+    ok :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if ok {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[(ch >> 4) & 0x0f])
+      strings.push_byte(&b, hex[ch & 0x0f])
+    }
+  }
+  return strings.text(&b)
 }
 
 fn mcp_handle_tool_call(
@@ -227,7 +246,7 @@ fn mcp_handle_tool_call(
   args: *const json.Value,
 ) str in region out {
   if run_id.len > 0 && !is_safe_relay_id(run_id, 128) {
-    return `{"ok":false,"error":"Invalid DUET_RUN_ID"}`
+    return mcp_tool_text_result("Invalid DUET_RUN_ID", true)
   }
   if name == "ask_question" {
     if run_id.len == 0 {
@@ -333,7 +352,7 @@ fn mcp_handle_tool_call(
       parsed := json.parse(body) catch nil
       run_obj := json.object_get(parsed, "run")
       child_id := json_str(run_obj, "id")
-      if child_id.len > 0 {
+      if child_id.len > 0 && is_safe_relay_id(child_id, 128) {
         wait_pool := http.ClientPool{ timeout_ns: 10 * time.Second }
         defer http.pool_close(&wait_pool)
         deadline := unix_ms() + 300 * 1000
@@ -356,6 +375,9 @@ fn mcp_handle_tool_call(
 
   if name == "task_status" {
     rid := json_str(args, "run_id")
+    if rid.len == 0 || !is_safe_relay_id(rid, 128) {
+      return mcp_tool_text_result("Invalid or missing run_id", true)
+    }
     body := mcp_http_get(strings.format("{}/api/runs/{}", base_url, rid), 10)
     return mcp_tool_text_result(body, false)
   }
@@ -372,7 +394,7 @@ fn mcp_handle_tool_call(
 
   if name == "steer_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    if rid.len == 0 || !is_safe_relay_id(rid, 128) { return mcp_tool_text_result("Valid run_id is required", true) }
     req_body := json.marshal<NoteRequest>(NoteRequest{
       note: json_str(args, "note"),
       provider: json_str(args, "provider"),
@@ -384,7 +406,7 @@ fn mcp_handle_tool_call(
 
   if name == "cancel_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    if rid.len == 0 || !is_safe_relay_id(rid, 128) { return mcp_tool_text_result("Valid run_id is required", true) }
     body := mcp_http_post(strings.format("{}/api/runs/{}/cancel", base_url, rid), "{}", 10)
     return mcp_tool_text_result(body, false)
   }
@@ -410,7 +432,7 @@ fn mcp_handle_tool_call(
 
   if name == "promote_worker" {
     rid := json_str(args, "run_id")
-    if rid.len == 0 { return mcp_tool_text_result("run_id is required", true) }
+    if rid.len == 0 || !is_safe_relay_id(rid, 128) { return mcp_tool_text_result("Valid run_id is required", true) }
     req_body := json.marshal<PromoteRunRequest>(PromoteRunRequest{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
@@ -466,7 +488,7 @@ fn mcp_handle_tool_call(
   if name == "memory_read" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
-    body := mcp_http_get(strings.format("{}/api/memory?workspace={}", base_url, ws), 10)
+    body := mcp_http_get(strings.format("{}/api/memory?workspace={}", base_url, url_encode_query_val(ws)), 10)
     return mcp_tool_text_result(body, false)
   }
 

@@ -572,6 +572,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
 
     for c in conns {
       if !c.enabled || c.kind != "webhook" || c.endpoint.len == 0 { continue }
+      if !is_safe_probe_endpoint_url(c.endpoint) { continue }
       if c.scope.len > 0 && c.scope != "global" && !strings.contains(c.scope, event_name) { continue }
       _ = http.client_fetch(&pool, c.endpoint, "POST", hdrs[..], body, 1) catch { continue }
     }
@@ -596,7 +597,7 @@ fn resolve_worktree_repo_dir(run: *const RunRecord) str {
 fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explicit: bool) in region {
   if run.worktree_path.len == 0 { return }
   if !force_explicit {
-    s := load_app_settings(eng)
+    s := load_app_settings_fast(eng)
     if !s.vcs_auto_cleanup { return }
   }
   repo_dir := resolve_worktree_repo_dir(run)
@@ -617,10 +618,12 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
       }
     }
   }
-  if strings.contains(run.worktree_path, "/.duet/") && fs.exists(run.worktree_path) {
+  canon_wt := canonical_path(run.worktree_path)
+  repo_duet_dir := strings.format("{}/.duet", trim_trailing_slash(repo_dir))
+  if canon_wt.len > 0 && is_path_within(repo_duet_dir, canon_wt) && strings.contains(canon_wt, "/.duet/worktrees/") && fs.exists(canon_wt) {
     rm_bin := process.find_executable("rm") catch ""
     if rm_bin.len > 0 {
-      rm_argv: [3]str = [rm_bin, "-rf", run.worktree_path]
+      rm_argv: [4]str = [rm_bin, "-rf", "--", canon_wt]
       _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch { break CmdCaptured{} }
     }
   }

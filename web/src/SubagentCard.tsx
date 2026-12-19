@@ -45,22 +45,48 @@ export function SubagentCard(props: SubagentCardProps) {
   createEffect(
     () => ({ exp: expanded(), id: props.subagent.run.id, st: props.subagent.run.status }),
     ({ exp, id, st }) => {
-      if (!exp || !id || st === "running") return;
+      const curPeek = peekDetail();
+      if (curPeek && (curPeek.run.id !== id || st === "running")) {
+        setPeekDetail(null);
+      }
+      if (!exp || !id || st === "running") {
+        setPeekLoading(false);
+        return;
+      }
       if (peekDetail()?.run.id === id) return;
+      let cancelled = false;
       setPeekLoading(true);
       void api
         .runDetail(id)
         .then((d) => {
-          if (d.run.id === id) setPeekDetail(d);
+          if (
+            !cancelled &&
+            d.run.id === id &&
+            props.subagent.run.id === id &&
+            props.subagent.run.status !== "running"
+          ) {
+            setPeekDetail(d);
+          }
         })
         .catch(() => {})
-        .finally(() => setPeekLoading(false));
+        .finally(() => {
+          if (!cancelled) setPeekLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     },
   );
 
-  const run = () => peekDetail()?.run ?? props.subagent.run;
-  const steps = () => peekDetail()?.steps ?? props.subagent.steps;
-  const events = () => peekDetail()?.events ?? props.subagent.events;
+  const activePeek = () => {
+    const p = peekDetail();
+    return p && p.run.id === props.subagent.run.id && props.subagent.run.status !== "running"
+      ? p
+      : null;
+  };
+  const run = () => activePeek()?.run ?? props.subagent.run;
+  const steps = () => activePeek()?.steps ?? props.subagent.steps;
+  const events = () => activePeek()?.events ?? props.subagent.events;
   const isExternalT3 = () => (run().external_ref || "").startsWith("t3code:");
   const isExternalAgy = () => (run().external_ref || "").startsWith("antigravity:");
   const isExternalSub = () => isExternalT3() || isExternalAgy();
@@ -280,7 +306,7 @@ export function SubagentCard(props: SubagentCardProps) {
             }
           >
             <div class="subagent-output">
-              <RichText text={outputText()} />
+              <RichText text={outputText()} allowHtmlRender />
             </div>
           </Show>
 

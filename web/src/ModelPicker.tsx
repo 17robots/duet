@@ -67,6 +67,20 @@ function writeCustomModels(list: SavedCustomModel[]): void {
   } catch {}
 }
 
+// Module-level reactive signals shared across all mounted ModelPicker instances
+// so editing favorites / hidden / custom models in one column never desyncs or overwrites another.
+const [sharedFavorites, setSharedFavorites] = createSignal<string[]>(readStringSet(FAVORITES_KEY));
+const [sharedHiddenModels, setSharedHiddenModels] = createSignal<string[]>(readStringSet(HIDDEN_MODELS_KEY));
+const [sharedCustomModels, setSharedCustomModels] = createSignal<SavedCustomModel[]>(readCustomModels());
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (e.key === FAVORITES_KEY) setSharedFavorites(readStringSet(FAVORITES_KEY));
+    else if (e.key === HIDDEN_MODELS_KEY) setSharedHiddenModels(readStringSet(HIDDEN_MODELS_KEY));
+    else if (e.key === CUSTOM_MODELS_KEY) setSharedCustomModels(readCustomModels());
+  });
+}
+
 export function getSavedServiceTier(): ServiceTier {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(SERVICE_TIER_KEY) : null;
@@ -153,10 +167,13 @@ export function ModelPicker(props: ModelPickerProps) {
   const [open, setOpen] = createSignal(false);
   const [query, setQuery] = createSignal("");
   const [tab, setTab] = createSignal<"all" | "favorites">("all");
-  const [favorites, setFavorites] = createSignal<string[]>(readStringSet(FAVORITES_KEY));
-  const [hiddenModels, setHiddenModels] = createSignal<string[]>(readStringSet(HIDDEN_MODELS_KEY));
+  const favorites = sharedFavorites;
+  const setFavorites = setSharedFavorites;
+  const hiddenModels = sharedHiddenModels;
+  const setHiddenModels = setSharedHiddenModels;
   const [showHidden, setShowHidden] = createSignal(false);
-  const [customModels, setCustomModels] = createSignal<SavedCustomModel[]>(readCustomModels());
+  const customModels = sharedCustomModels;
+  const setCustomModels = setSharedCustomModels;
   const [addingCustom, setAddingCustom] = createSignal(false);
   const [customProv, setCustomProv] = createSignal("");
   const [customId, setCustomId] = createSignal("");
@@ -308,13 +325,17 @@ export function ModelPicker(props: ModelPickerProps) {
         }
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setOpen(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
       };
       window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       return () => {
         window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     },
   );
@@ -636,6 +657,12 @@ export function ModePicker(props: ModePickerProps) {
   const [open, setOpen] = createSignal(false);
   let rootRef: HTMLDivElement | undefined;
 
+  const validWorkflows = createMemo(() =>
+    (props.workflows ?? []).filter(
+      (w) => Boolean(w && w.workflow && typeof w.workflow.name === "string" && w.workflow.name.trim() && Array.isArray(w.workflow.steps)),
+    ),
+  );
+
   createEffect(
     () => open(),
     (isOpen) => {
@@ -644,13 +671,17 @@ export function ModePicker(props: ModePickerProps) {
         if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setOpen(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
       };
       window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       return () => {
         window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     },
   );
@@ -691,11 +722,11 @@ export function ModePicker(props: ModePickerProps) {
             </button>
           </div>
 
-          <Show when={props.workflows.length > 0}>
+          <Show when={validWorkflows().length > 0}>
             <div class="menu-divider" />
             <div class="menu-section-label">Workflows (.dcf)</div>
             <div class="menu-list">
-              <For each={props.workflows} keyed={(w) => w.workflow.name}>
+              <For each={validWorkflows()} keyed={(w) => w.workflow.name}>
                 {(w) => {
                   const isSel = () => props.workflow === w().workflow.name;
                   return (
@@ -811,13 +842,17 @@ export function EffortModePicker(props: EffortModePickerProps) {
         if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setOpen(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
       };
       window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       return () => {
         window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     },
   );

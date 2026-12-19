@@ -1,10 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
-import { api, resolveStreamUrl } from "./api";
+import { api, openEventStream } from "./api";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconSearch } from "./icons";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
+import { safeExternalOpenUrl } from "./urlSafety";
 
 const THEME_ANSI: Record<string, Partial<ITheme>> = {
   codex: {
@@ -169,12 +170,17 @@ function loadXterm() {
       import("@xterm/addon-web-links"),
       import("@xterm/addon-search"),
       import("@xterm/xterm/css/xterm.css"),
-    ]).then(([xt, fit, webLinks, search]) => ({
-      Terminal: xt.Terminal,
-      FitAddon: fit.FitAddon,
-      WebLinksAddon: webLinks.WebLinksAddon,
-      SearchAddon: search.SearchAddon,
-    }));
+    ])
+      .then(([xt, fit, webLinks, search]) => ({
+        Terminal: xt.Terminal,
+        FitAddon: fit.FitAddon,
+        WebLinksAddon: webLinks.WebLinksAddon,
+        SearchAddon: search.SearchAddon,
+      }))
+      .catch((err) => {
+        xtermLoader = null;
+        throw err;
+      });
   }
   return xtermLoader;
 }
@@ -211,6 +217,7 @@ interface TerminalSlotHandle {
   getSelection: () => string;
   extractExcerpt: () => string;
   sendInput: (data: string) => void;
+  paste: (data: string) => void;
   findNext: (query: string, opts: ISearchOptions) => boolean;
   findPrevious: (query: string, opts: ISearchOptions) => boolean;
   clearSearch: () => void;
@@ -275,6 +282,8 @@ function TerminalSlot(props: {
   let hostRef: HTMLDivElement | undefined;
   let termInstance: Terminal | null = null;
   let searchInstance: SearchAddon | null = null;
+  let reconnectStreamFn: (() => void) | null = null;
+  const [streamDisconnected, setStreamDisconnected] = createSignal(false);
 
   createEffect(
     () => props.split.info.id,
@@ -282,25 +291,28 @@ function TerminalSlot(props: {
       if (!hostRef) return;
       let disposed = false;
       let cleanupFn: (() => void) | null = null;
+      setStreamDisconnected(false);
 
-      void loadXterm().then(
-        ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks, SearchAddon: XSearch }) => {
-          if (disposed || !hostRef) return;
-          const term = new XTerm({
-            cursorBlink: props.paneFocused && props.active && !props.overviewMode,
-            fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
-            fontSize: 13,
-            lineHeight: 1.0,
-            letterSpacing: 0,
-            customGlyphs: true,
-            scrollback: 3000,
-            allowProposedApi: true,
-            theme: readXtermTheme(),
-          });
-          const fit = new XFit();
-          const webLinks = new XWebLinks((_event, uri) => {
-            window.open(uri, "_blank", "noopener,noreferrer");
-          });
+      void loadXterm()
+        .then(
+          ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks, SearchAddon: XSearch }) => {
+            if (disposed || !hostRef) return;
+            const term = new XTerm({
+              cursorBlink: props.paneFocused && props.active && !props.overviewMode,
+              fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: 13,
+              lineHeight: 1.0,
+              letterSpacing: 0,
+              customGlyphs: true,
+              scrollback: 3000,
+              allowProposedApi: true,
+              theme: readXtermTheme(),
+            });
+            const fit = new XFit();
+            const webLinks = new XWebLinks((_event, uri) => {
+              const safe = safeExternalOpenUrl(uri);
+              if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+            });
           const search = new XSearch({ highlightLimit: 1000 });
 
           term.loadAddon(fit);
@@ -354,6 +366,13 @@ function TerminalSlot(props: {
             sendInput: (data: string) => {
               enqueueInput(data);
             },
+            paste: (data: string) => {
+              if (termInstance) {
+                termInstance.paste(data);
+              } else {
+                enqueueInput(data);
+              }
+            },
             findNext: (query: string, opts: ISearchOptions) => {
               if (!searchInstance || !query) return false;
               return searchInstance.findNext(query, {
@@ -376,13 +395,15 @@ function TerminalSlot(props: {
           };
           props.onRegister(termId, handle);
 
-          const themeObs = new MutationObserver(() => {
+          const syncXtermTheme = () => {
             term.options.theme = readXtermTheme();
-          });
+          };
+          const themeObs = new MutationObserver(syncXtermTheme);
           themeObs.observe(document.documentElement, {
             attributes: true,
-            attributeFilter: ["data-theme", "data-accent"],
+            attributeFilter: ["data-theme", "data-accent", "style"],
           });
+          window.addEventListener("duet:theme-change", syncXtermTheme);
 
           // Coalesce ResizeObserver bursts via rAF and deduplicate/debounce PTY SIGWINCH resizes.
           let lastSentCols = 0;
@@ -492,35 +513,58 @@ function TerminalSlot(props: {
             term.write(chunk);
           };
 
-          const es = new EventSource(
-            resolveStreamUrl(`/api/terminals/${encodeURIComponent(termId)}/stream`),
-          );
-          es.addEventListener("data", (msg) => {
-            try {
-              const parsed = JSON.parse((msg as MessageEvent).data) as { data: string };
-              if (!parsed.data) return;
-              pendingOut += parsed.data;
-              if (pendingOut.length >= 32768) {
-                flushOutput();
-              } else if (!writeRafId) {
-                writeRafId = requestAnimationFrame(flushOutput);
-              }
-            } catch {
-              // Ignore malformed chunk
-            }
-          });
-          es.addEventListener("exit", () => {
-            flushOutput();
-            props.onExited();
-            es.close();
-          });
           let consecutiveErrors = 0;
-          es.onerror = () => {
-            consecutiveErrors += 1;
-            if (disposed || props.split.exited || consecutiveErrors >= 6) {
-              es.close();
-            }
+          let activeStream: { close: () => void } | null = null;
+          const connectStream = () => {
+            if (disposed || props.split.exited) return;
+            activeStream?.close();
+            consecutiveErrors = 0;
+            setStreamDisconnected(false);
+            const stream = openEventStream(`/api/terminals/${encodeURIComponent(termId)}/stream`, {
+              events: ["data", "exit"],
+              onOpen: () => {
+                consecutiveErrors = 0;
+                if (!disposed) setStreamDisconnected(false);
+              },
+              onMessage: (event, data) => {
+                consecutiveErrors = 0;
+                if (!disposed && streamDisconnected()) setStreamDisconnected(false);
+                if (event === "exit") {
+                  flushOutput();
+                  if (!disposed) setStreamDisconnected(false);
+                  props.onExited();
+                  stream.close();
+                  return;
+                }
+                if (event === "data") {
+                  try {
+                    const parsed = JSON.parse(data) as { data: string };
+                    if (!parsed.data) return;
+                    pendingOut += parsed.data;
+                    if (pendingOut.length >= 32768) {
+                      flushOutput();
+                    } else if (!writeRafId) {
+                      writeRafId = requestAnimationFrame(flushOutput);
+                    }
+                  } catch {
+                    // Ignore malformed chunk
+                  }
+                }
+              },
+              onError: () => {
+                consecutiveErrors += 1;
+                if (disposed || props.split.exited || consecutiveErrors >= 6) {
+                  stream.close();
+                  if (!disposed && !props.split.exited) {
+                    setStreamDisconnected(true);
+                  }
+                }
+              },
+            });
+            activeStream = stream;
           };
+          reconnectStreamFn = connectStream;
+          connectStream();
 
           if (props.paneFocused && props.active && !props.overviewMode) {
             focusTimerId = window.setTimeout(() => {
@@ -537,18 +581,22 @@ function TerminalSlot(props: {
             if (focusTimerId) window.clearTimeout(focusTimerId);
             pendingInput = "";
             pendingOut = "";
+            reconnectStreamFn = null;
             props.onRegister(termId, null);
             searchDisp.dispose();
             themeObs.disconnect();
+            window.removeEventListener("duet:theme-change", syncXtermTheme);
             ro.disconnect();
             dataDisp.dispose();
-            es.close();
+            activeStream?.close();
+            activeStream = null;
             term.dispose();
             termInstance = null;
             searchInstance = null;
           };
         },
-      );
+        )
+        .catch(() => {});
 
       return () => {
         disposed = true;
@@ -601,6 +649,21 @@ function TerminalSlot(props: {
               ×
             </button>
           </Show>
+        </div>
+      </Show>
+      <Show when={streamDisconnected() && !props.split.exited}>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;border-bottom:1px solid var(--warn-border);background:var(--warn-soft);color:var(--warn);font-size:11.5px;flex-shrink:0;">
+          <span>Terminal stream disconnected after repeated errors.</span>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              reconnectStreamFn?.();
+            }}
+          >
+            Reconnect
+          </button>
         </div>
       </Show>
       <div ref={hostRef} class="term-host" style="flex:1;min-height:0;" />
@@ -724,18 +787,23 @@ export function TerminalPane(props: TerminalPaneProps) {
     if (excerpt) props.onSendToAgent(excerpt);
   };
 
+  let paneDisposed = false;
   const spawnSplit = async (direction: "right" | "down") => {
-    if (splitting() || splits().length >= 4) return;
+    if (splitting() || splits().length >= 4 || paneDisposed) return;
     setSplitting(true);
     try {
       const info = await api.createTerminal({ cwd: props.info.cwd });
+      if (paneDisposed || paneClosedCleanly) {
+        void api.closeTerminal(info.id).catch(() => {});
+        return;
+      }
       setSplitDir(direction);
       setSplits((prev) => [...prev, { info, isPrimary: false, exited: info.exited }]);
       setActiveSplitId(info.id);
     } catch {
       // Ignore transient terminal spawn error
     } finally {
-      setSplitting(false);
+      if (!paneDisposed) setSplitting(false);
     }
   };
 
@@ -771,6 +839,7 @@ export function TerminalPane(props: TerminalPaneProps) {
   };
 
   onCleanup(() => {
+    paneDisposed = true;
     if (paneClosedCleanly) return;
     for (const s of splits()) {
       if (!s.isPrimary && !s.exited) {
@@ -806,15 +875,18 @@ export function TerminalPane(props: TerminalPaneProps) {
       sep: Boolean(props.onSendToAgent),
       onSelect: () => {
         const sel = h.getSelection();
-        if (sel) void navigator.clipboard?.writeText(sel);
+        if (sel) void navigator.clipboard?.writeText(sel).catch(() => {});
       },
     });
     items.push({
       label: "Paste",
       onSelect: () => {
-        void navigator.clipboard?.readText().then((txt) => {
-          if (txt) h.sendInput(txt);
-        });
+        void navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            if (txt) h.paste(txt);
+          })
+          .catch(() => {});
       },
     });
     items.push({
