@@ -2292,8 +2292,48 @@ function AppMain() {
 
   const workspaceDirOf = (ws: string) => {
     if (ws === HOME_WS) return "";
-    return (workspaceDirs()[ws] ?? ".").trim() || ".";
+    const mapped = (workspaceDirs()[ws] ?? "").trim();
+    if (mapped && mapped !== ".") return mapped;
+    const existing = runs().find(
+      (r) =>
+        (r.workspace || "main") === ws &&
+        r.cwd &&
+        r.cwd.trim() !== "" &&
+        r.cwd.trim() !== "." &&
+        !r.worktree_path,
+    );
+    if (existing?.cwd) return existing.cwd.trim();
+    return ".";
   };
+
+  // Whenever workspaceDirs hydrates or changes (sync_state, project import, settings),
+  // heal any open draft panes in non-Home workspaces that still carry a placeholder "." cwd.
+  createEffect(
+    () => workspaceDirs(),
+    (dirs) => {
+      const colsMap = columnsByWs();
+      const curDrafts = drafts();
+      let updates: Record<string, DraftState> | null = null;
+      for (const [wsName, cols] of Object.entries(colsMap)) {
+        if (wsName === HOME_WS) continue;
+        const mapped = (dirs[wsName] ?? "").trim();
+        if (!mapped || mapped === ".") continue;
+        for (const col of cols) {
+          for (const id of col.runIds) {
+            if (!id.startsWith("draft-")) continue;
+            const d = curDrafts[id];
+            if (!d) continue;
+            const curCwd = (d.cwd || "").trim();
+            if (!curCwd || curCwd === ".") {
+              if (!updates) updates = { ...curDrafts };
+              updates[id] = { ...d, cwd: mapped };
+            }
+          }
+        }
+      }
+      if (updates) setDrafts(updates);
+    },
+  );
 
   const goToWorkspace = (ws: string) => {
     ensureWorkspaceRegistered(ws);
@@ -2333,9 +2373,10 @@ function AppMain() {
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "");
     const name = clean || `ws-${workspaces().length + 1}`;
+    const cleanDir = rawDir.trim();
     ensureWorkspaceRegistered(name);
-    if (rawDir.trim()) {
-      setWorkspaceDirs((prev) => ({ ...prev, [name]: rawDir.trim() }));
+    if (cleanDir) {
+      setWorkspaceDirs((prev) => ({ ...prev, [name]: cleanDir }));
     }
     setActiveWorkspace(name);
     setWsMenuOpen(false);
@@ -2345,7 +2386,8 @@ function AppMain() {
     setZenFocusMode(false);
     const existing = columnsByWs()[name] ?? [];
     if (existing.length === 0) {
-      spawnDraftColumn("quick", name);
+      // Pass cleanDir explicitly because Solid 2.0 defers setWorkspaceDirs flush until next microtask.
+      spawnDraftColumn("quick", name, "", undefined, cleanDir || undefined);
     } else {
       focusColumn(existing[existing.length - 1].id, name);
     }
@@ -8437,7 +8479,9 @@ function AppMain() {
     setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
     beginLocalCreate();
     try {
-      const cwd = draft.cwd.trim() || ".";
+      const rawDraftCwd = draft.cwd.trim();
+      const wsDir = ws === HOME_WS ? "." : workspaceDirOf(ws);
+      const cwd = rawDraftCwd && rawDraftCwd !== "." ? rawDraftCwd : wsDir || ".";
       const basePrompt = prompt || (draft.workflow === "quick" ? "" : `Run ${draft.workflow}`);
       let finalPrompt = await buildTaggedPrompt(basePrompt, draft.tags, cwd);
       if (draft.sideOf?.parentContext) {
@@ -13928,7 +13972,13 @@ function AppMain() {
               setPrInboxOpen(false);
               void api.gitCheckoutPr(dir, String(prNum), true).then((res) => {
                 if (res.ok && res.path) {
-                  spawnDraftColumn("quick", activeWorkspace(), `Review and work on PR #${prNum} checked out at ${res.path}`);
+                  spawnDraftColumn(
+                    "quick",
+                    activeWorkspace(),
+                    `Review and work on PR #${prNum} checked out at ${res.path}`,
+                    undefined,
+                    res.path,
+                  );
                   showToast(`Checked out PR #${prNum} into worktree`);
                 } else {
                   showError(res.error || "Checkout failed");
